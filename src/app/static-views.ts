@@ -8,7 +8,7 @@ export interface TitlebarViewData {
 
 export function renderTitlebarView({ platform, server }: TitlebarViewData): string {
   return `<header class="titlebar" data-tauri-drag-region data-platform="${platform}">
-    <div class="titlebar-brand"><span class="titlebar-mark">${icon("logo")}</span><span>Serverbox</span></div>
+    <div class="titlebar-brand"><span class="titlebar-mark">${icon("logo")}</span><span>servmgrbox</span></div>
     <div class="titlebar-caption"><strong>${escapeHtml(server?.name ?? "Your server room")}</strong><span>${server ? escapeHtml(server.host) : "Agentless SSH control"}</span></div>
     <div class="window-controls" aria-label="Window controls">
       <button class="window-control window-control-minimize" data-window="minimize" title="Minimize window" aria-label="Minimize window">${icon("minus")}</button>
@@ -31,7 +31,7 @@ export function renderEmptyWorkspaceView(): string {
 }
 
 export function renderErrorView(error: string): string {
-  return `<div class="error-state"><div class="error-icon">${icon("info")}</div><div><strong>Serverbox couldn't complete that request</strong><p>${escapeHtml(error)}</p><button class="button button-quiet" data-action="retry">${icon("refresh")} Refresh this view</button></div></div>`;
+  return `<div class="error-state"><div class="error-icon">${icon("info")}</div><div><strong>servmgrbox couldn't complete that request</strong><p>${escapeHtml(error)}</p><button class="button button-quiet" data-action="retry">${icon("refresh")} Refresh this view</button></div></div>`;
 }
 
 export function renderInlineErrorView(error: string): string {

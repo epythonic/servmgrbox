@@ -3424,7 +3424,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "serverbox"
+name = "servmgrbox"
 version = "1.0.7"
 dependencies = [
  "aes-gcm",

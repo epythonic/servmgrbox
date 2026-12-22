@@ -380,7 +380,7 @@ impl SshClient {
 
     pub fn disconnect(&self) -> Result<(), String> {
         self.session
-            .disconnect(None, "Disconnected by Serverbox", None)
+            .disconnect(None, "Disconnected by servmgrbox", None)
             .map_err(|error| format!("Could not disconnect SSH session: {error}"))
     }
 }
@@ -463,7 +463,7 @@ fn jump_stream(
         .map_err(|error| format!("Could not prepare the bastion relay: {error}"))?;
     thread::spawn(move || {
         if let Err(error) = relay_jump(&mut jump_client, channel, relay, cancellation.as_ref()) {
-            eprintln!("Serverbox bastion relay closed: {error}");
+            eprintln!("servmgrbox bastion relay closed: {error}");
         }
     });
     Ok(transport)
@@ -791,7 +791,7 @@ fn append_known_host_line(profile: &ServerProfile, key: &[u8]) -> Result<(), Str
     } else {
         format!("[{}]:{}", profile.host, profile.port)
     };
-    let line = format!("{host} {algorithm} {encoded} added by Serverbox\n");
+    let line = format!("{host} {algorithm} {encoded} added by servmgrbox\n");
     let known_hosts_path = ssh_dir.join("known_hosts");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -1001,7 +1001,7 @@ pub fn replace_host_key(
         format!("[{}]:{}", profile.host, profile.port)
     };
     known_hosts
-        .add(&host, key, "replaced by Serverbox", key_type.into())
+        .add(&host, key, "replaced by servmgrbox", key_type.into())
         .map_err(|error| format!("Could not record the new SSH host key: {error}"))?;
     known_hosts
         .write_file(&known_hosts_path, KnownHostFileKind::OpenSSH)
@@ -1386,7 +1386,7 @@ pub(crate) fn bounded_output(mut value: String) -> String {
         boundary -= 1;
     }
     value.truncate(boundary);
-    value.push_str("\n\n[Output truncated at 1 MB by Serverbox]");
+    value.push_str("\n\n[Output truncated at 1 MB by servmgrbox]");
     value
 }
 
@@ -1482,12 +1482,12 @@ pub(crate) fn validate_sudo_password(client: &mut SshClient, password: &str) -> 
 /// parent shell, which is required by stock non-TTY sudo timestamp scoping.
 fn sudo_password_command(command: &str) -> String {
     let script = format!(
-        "IFS= read -r serverbox_sudo_password || exit 1\n\
-         if printf '%s\\n' \"$serverbox_sudo_password\" | sudo -S -k -p '' -v; then\n\
-           unset serverbox_sudo_password\n\
+        "IFS= read -r servmgrbox_sudo_password || exit 1\n\
+         if printf '%s\\n' \"$servmgrbox_sudo_password\" | sudo -S -k -p '' -v; then\n\
+           unset servmgrbox_sudo_password\n\
            {command}\n\
          else\n\
-           unset serverbox_sudo_password\n\
+           unset servmgrbox_sudo_password\n\
            exit 1\n\
          fi"
     );

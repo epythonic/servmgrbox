@@ -1,14 +1,14 @@
 [package]
-name = "serverbox"
+name = "servmgrbox"
 version = "1.0.7"
-description = "Serverbox is an open-source, agentless desktop control panel for Linux servers. It connects over SSH, so there is nothing to install on the servers you manage."
-authors = ["Serverbox"]
+description = "Agentless desktop control panel for Linux servers over SSH. Based on Serverbox."
+authors = ["epythonic", "Serverbox contributors"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.88.0"
 
 [lib]
-name = "serverbox_lib"
+name = "servmgrbox_lib"
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [build-dependencies]

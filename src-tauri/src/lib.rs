@@ -158,8 +158,8 @@ impl AppState {
     fn open(data_path: PathBuf) -> Result<Self, String> {
         Ok(Self {
             store: storage::Store::open(
-                &data_path.join("serverbox.sqlite3"),
-                &data_path.join("serverbox.credentials"),
+                &data_path.join("servmgrbox.sqlite3"),
+                &data_path.join("servmgrbox.credentials"),
             )?,
             terminals: Arc::new(Mutex::new(HashMap::new())),
             log_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -1501,5 +1501,5 @@ pub fn run() {
             close_terminal
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Serverbox application");
+        .expect("error while running servmgrbox application");
 }

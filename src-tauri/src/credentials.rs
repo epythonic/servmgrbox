@@ -19,6 +19,8 @@ pub const MASTER_PASSWORD_SETUP_REQUIRED: &str = "MASTER_PASSWORD_SETUP_REQUIRED
 pub const MASTER_PASSWORD_INVALID: &str = "MASTER_PASSWORD_INVALID";
 pub const MASTER_PASSWORD_NOT_CONFIGURED: &str = "MASTER_PASSWORD_NOT_CONFIGURED";
 
+/// Identifies the vault format, not the app. It keeps the name of Serverbox, the
+/// project this one is based on, so that its vaults stay readable.
 const FILE_MAGIC: &[u8] = b"SERVERBOX-CREDENTIALS";
 const FILE_VERSION: u8 = 1;
 const SALT_LENGTH: usize = 16;

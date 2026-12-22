@@ -152,7 +152,7 @@ To try things out, there are three disposable Alpine servers in Docker:
 ./scripts/alpine-ssh-test-servers.sh up
 ```
 
-In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `serverbox123`. The same command with `down` removes the servers.
+In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `servmgrbox123`. The same command with `down` removes the servers.
 
 `npm run tauri build` makes an installer for the current system.
 
@@ -163,9 +163,9 @@ npm run check                                            # frontend and Rust che
 cargo clippy --manifest-path src-tauri/Cargo.toml        # Rust linter
 ```
 
-There are no automated tests yet, so try changes on the test servers.
+There are hardly any automated tests yet: `cargo test --manifest-path src-tauri/Cargo.toml` covers only the cron marks. Try everything else on the test servers.
 
-Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/com.serverbox.desktop`. Inside, the app is still called Serverbox and shares that folder with the original.
+Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
 Logos are in `docs/brand/`, the app icons in `src-tauri/icons/`, and the logo shown inside the window is `src/app-icon.svg`.
 
@@ -203,11 +203,11 @@ servmgrbox/
 
 - [x] Audit of the original code
 - [x] Cleanup, a logo and a README of its own
+- [x] Its own name and identifier
 - [ ] Update the dependencies with known vulnerabilities
 - [ ] Fix the bugs that can cost access or data
 - [ ] SOCKS5 on macOS: does not work now
 - [ ] Automated tests and CI
-- [ ] Its own name and identifier inside the app
 - [ ] Split `main.ts` and `providers.rs` into modules
 - [ ] Its own installer builds
 

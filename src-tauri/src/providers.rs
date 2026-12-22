@@ -27,11 +27,11 @@ const MAX_OVERVIEW_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_DOCKER_PAGE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RUNTIME_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-const OVERVIEW_SECTION_MARKER: &str = "__SERVERBOX_OVERVIEW_V1__";
-const DOCKER_ITEMS_MARKER: &str = "__SERVERBOX_DOCKER_ITEMS_V1__";
-const DOCKER_STATS_MARKER: &str = "__SERVERBOX_DOCKER_STATS_V1__";
+const OVERVIEW_SECTION_MARKER: &str = "__SERVMGRBOX_OVERVIEW_V1__";
+const DOCKER_ITEMS_MARKER: &str = "__SERVMGRBOX_DOCKER_ITEMS_V1__";
+const DOCKER_STATS_MARKER: &str = "__SERVMGRBOX_DOCKER_STATS_V1__";
 const OVERVIEW_SCRIPT: &str = r#"
-marker() { printf '\n__SERVERBOX_OVERVIEW_V1__%s\n' "$1"; }
+marker() { printf '\n__SERVMGRBOX_OVERVIEW_V1__%s\n' "$1"; }
 
 cpu_before=$(awk '/^cpu / {print $2,$3,$4,$5,$6,$7,$8,$9; exit}' /proc/stat 2>/dev/null)
 
@@ -134,8 +134,8 @@ case "$section" in
   *) printf 'Unknown container resource section\n' >&2; exit 64 ;;
 esac
 
-printf '__SERVERBOX_DOCKER_ITEMS_V1__\n%s\n' "$items"
-printf '__SERVERBOX_DOCKER_STATS_V1__\n'
+printf '__SERVMGRBOX_DOCKER_ITEMS_V1__\n%s\n' "$items"
+printf '__SERVMGRBOX_DOCKER_STATS_V1__\n'
 if [ "$section" = containers ] && [ -n "$items" ]; then
   ids=$(printf '%s\n' "$items" | sed -n 's/.*"ID"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '/^[[:alnum:]_.:-][[:alnum:]_.:-]*$/p' | sed -n "1,${limit}p")
   if [ -n "$ids" ]; then
@@ -302,12 +302,12 @@ pub fn processes(
         let fallback_start = start.saturating_add(1);
         let fallback_end = end.saturating_add(1);
         let output = client.exec_ok(&format!(
-            "if ps -eo pid=,user=,%cpu=,%mem=,rss=,etimes=,args= --sort=-%cpu >/dev/null 2>&1; then printf 'serverbox-eo\\n'; ps -eo pid=,user=,%cpu=,%mem=,rss=,etimes=,args= --sort=-%cpu | sed -n '{start},{end}p'; else printf 'serverbox-aux\\n'; ps aux | sed -n '1p;{fallback_start},{fallback_end}p'; fi",
+            "if ps -eo pid=,user=,%cpu=,%mem=,rss=,etimes=,args= --sort=-%cpu >/dev/null 2>&1; then printf 'servmgrbox-eo\\n'; ps -eo pid=,user=,%cpu=,%mem=,rss=,etimes=,args= --sort=-%cpu | sed -n '{start},{end}p'; else printf 'servmgrbox-aux\\n'; ps aux | sed -n '1p;{fallback_start},{fallback_end}p'; fi",
         ))?;
         let mut lines = output.lines();
         let layout = lines.next().unwrap_or_default();
         let mut processes = Vec::new();
-        if layout == "serverbox-aux" {
+        if layout == "servmgrbox-aux" {
             let headers = lines
                 .next()
                 .unwrap_or_default()
@@ -500,12 +500,9 @@ pub fn cron_action(
                 if action == "delete" {
                     continue;
                 }
-                let raw = line
-                    .trim()
-                    .strip_prefix("# SERVERBOX_DISABLED ")
-                    .unwrap_or(line.trim());
+                let raw = strip_cron_disabled(line).unwrap_or(line.trim());
                 result.push(if action == "disable" {
-                    format!("# SERVERBOX_DISABLED {raw}")
+                    format!("{CRON_DISABLED}{raw}")
                 } else {
                     raw.to_string()
                 });
@@ -927,11 +924,9 @@ fn parse_user_crontab(text: &str, user: &str) -> Vec<CronJob> {
         .enumerate()
         .filter_map(|(index, original)| {
             let trimmed = original.trim();
-            let (enabled, line) = if let Some(line) = trimmed.strip_prefix("# SERVERBOX_DISABLED ")
-            {
-                (false, line)
-            } else {
-                (true, trimmed)
+            let (enabled, line) = match strip_cron_disabled(trimmed) {
+                Some(line) => (false, line),
+                None => (true, trimmed),
             };
             if line.is_empty() || line.starts_with('#') || line.contains('=') && !line.contains(' ')
             {
@@ -942,11 +937,9 @@ fn parse_user_crontab(text: &str, user: &str) -> Vec<CronJob> {
                 return None;
             }
             let schedule = fields[..5].join(" ");
-            let command = fields[5..]
-                .join(" ")
-                .split(" # serverbox:")
-                .next()
-                .unwrap_or_default()
+            let command = fields[5..].join(" ");
+            let command = split_cron_id(&command)
+                .map_or(command.as_str(), |(command, _)| command)
                 .trim()
                 .to_string();
             Some(CronJob {
@@ -964,19 +957,37 @@ fn parse_user_crontab(text: &str, user: &str) -> Vec<CronJob> {
         .collect()
 }
 
+const CRON_ID: &str = " # servmgrbox:";
+const CRON_DISABLED: &str = "# SERVMGRBOX_DISABLED ";
+/// Marks left in crontabs by Serverbox, the project this one is based on. They
+/// are still understood, and replaced when a job is edited.
+const LEGACY_CRON_ID: &str = " # serverbox:";
+const LEGACY_CRON_DISABLED: &str = "# SERVERBOX_DISABLED ";
+
+fn strip_cron_disabled(line: &str) -> Option<&str> {
+    let line = line.trim();
+    line.strip_prefix(CRON_DISABLED)
+        .or_else(|| line.strip_prefix(LEGACY_CRON_DISABLED))
+}
+
+fn split_cron_id(line: &str) -> Option<(&str, &str)> {
+    line.rsplit_once(CRON_ID)
+        .or_else(|| line.rsplit_once(LEGACY_CRON_ID))
+}
+
 fn cron_line_id(line: &str, index: usize) -> String {
-    line.rsplit_once(" # serverbox:")
+    split_cron_id(line)
         .map(|(_, id)| id.trim().to_string())
         .filter(|id| id.starts_with("user:"))
         .unwrap_or_else(|| format!("user:line:{index}"))
 }
 
 fn cron_job_line(id: &str, schedule: &str, command: &str, enabled: bool) -> String {
-    let line = format!("{} {} # serverbox:{}", schedule.trim(), command.trim(), id);
+    let line = format!("{} {}{CRON_ID}{}", schedule.trim(), command.trim(), id);
     if enabled {
         line
     } else {
-        format!("# SERVERBOX_DISABLED {line}")
+        format!("{CRON_DISABLED}{line}")
     }
 }
 
@@ -2646,7 +2657,7 @@ pub fn write_file(
             .filter(|name| !name.is_empty())
             .ok_or_else(|| "Choose a file to save".to_string())?;
         let temporary_path = path.with_file_name(format!(
-            ".{}.serverbox-{}.tmp",
+            ".{}.servmgrbox-{}.tmp",
             name.to_string_lossy(),
             Uuid::new_v4()
         ));
@@ -2928,8 +2939,8 @@ pub fn download_path(
     let local_target = resolve_local_path(local_target);
     let transfer_id = Uuid::new_v4().to_string();
     let file_staging =
-        local_target.with_file_name(format!(".serverbox-download-{transfer_id}.part"));
-    let directory_staging = local_target.join(format!(".serverbox-download-{transfer_id}"));
+        local_target.with_file_name(format!(".servmgrbox-download-{transfer_id}.part"));
+    let directory_staging = local_target.join(format!(".servmgrbox-download-{transfer_id}"));
     let mut created_directories = Vec::new();
     let mut file_staging_created = false;
     let mut directory_staging_created = false;
@@ -3270,7 +3281,7 @@ fn upload_file(
         .filter(|name| !name.is_empty())
         .ok_or_else(|| "Choose a remote file destination".to_string())?;
     let temporary_path = destination.with_file_name(format!(
-        ".{}.serverbox-upload-{}.part",
+        ".{}.servmgrbox-upload-{}.part",
         name.to_string_lossy(),
         Uuid::new_v4()
     ));
@@ -3635,4 +3646,36 @@ fn progress(
 
 fn emit_progress(app: &AppHandle, payload: &TransferProgress) {
     let _ = app.emit("transfer-progress", payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_cron_marks_of_both_apps() {
+        for (id_mark, disabled_mark) in [
+            (CRON_ID, CRON_DISABLED),
+            (LEGACY_CRON_ID, LEGACY_CRON_DISABLED),
+        ] {
+            let line = format!("0 1 * * * /backup{id_mark}user:42");
+            let jobs = parse_user_crontab(&format!("{line}\n{disabled_mark}{line}\n"), "root");
+            assert_eq!(jobs.len(), 2);
+            for (job, enabled) in jobs.iter().zip([true, false]) {
+                assert_eq!(job.id, "user:42");
+                assert_eq!(job.command, "/backup");
+                assert_eq!(job.enabled, enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn editing_a_job_replaces_the_old_mark() {
+        let existing = "0 1 * * * /backup # serverbox:user:42\n";
+        let line = cron_job_line("user:42", "0 2 * * *", "/backup", false);
+        assert_eq!(
+            replace_cron_line(existing, Some("user:42"), Some(&line)).unwrap(),
+            "# SERVMGRBOX_DISABLED 0 2 * * * /backup # servmgrbox:user:42\n"
+        );
+    }
 }

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Serverbox",
+  "productName": "servmgrbox",
   "version": "1.0.7",
-  "identifier": "com.serverbox.desktop",
+  "identifier": "io.github.epythonic.servmgrbox",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Serverbox — control for your servers",
+        "title": "servmgrbox — control for your servers",
         "width": 1200,
         "height": 780,
         "minWidth": 640,
@@ -32,8 +32,9 @@
     "active": true,
     "targets": "all",
     "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
+    "publisher": "epythonic",
     "category": "DeveloperTool",
     "shortDescription": "Calm control for your SSH servers",
-    "longDescription": "Serverbox is an agentless desktop control panel for Linux servers over SSH."
+    "longDescription": "servmgrbox is an agentless desktop control panel for Linux servers over SSH."
   }
 }

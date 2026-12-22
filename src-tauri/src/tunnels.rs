@@ -145,7 +145,7 @@ fn run_local(
                         },
                     ) {
                         Ok(()) => {}
-                        Err(error) => eprintln!("Serverbox tunnel connection failed: {error}"),
+                        Err(error) => eprintln!("servmgrbox tunnel connection failed: {error}"),
                     }
                 });
             }
@@ -181,7 +181,7 @@ fn run_remote(
                         .map_err(|error| format!("Could not reach local tunnel target: {error}"))
                         .and_then(|socket| pump(channel, socket, &running));
                     if let Err(error) = result {
-                        eprintln!("Serverbox remote tunnel connection failed: {error}");
+                        eprintln!("servmgrbox remote tunnel connection failed: {error}");
                     }
                 });
             }

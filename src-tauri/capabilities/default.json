@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
-  "description": "Main window capabilities for Serverbox",
+  "description": "Main window capabilities for servmgrbox",
   "windows": ["main"],
   "permissions": [
     "core:default",

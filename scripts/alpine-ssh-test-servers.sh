@@ -2,7 +2,7 @@
 #
 # =============================================================================
 # Alpine SSH Test Servers — spin up temporary Docker-based Alpine servers
-# for testing serverbox's multi-server features.
+# for testing servmgrbox's multi-server features.
 #
 # What it does:
 #   - Creates 3 Alpine containers with OpenSSH server installed
@@ -26,7 +26,7 @@
 #   Host:      localhost
 #   Ports:     2221, 2222, 2223   (never port 22)
 #   User:      root
-#   Password:  serverbox123
+#   Password:  servmgrbox123
 #
 #   Connect manually:
 #     ssh -p 2221 root@localhost
@@ -34,10 +34,10 @@
 #     ssh -p 2223 root@localhost
 #
 #   Connect with a password flag (requires sshpass, `brew install sshpass`):
-#     sshpass -p 'serverbox123' ssh -p 2221 root@localhost
+#     sshpass -p 'servmgrbox123' ssh -p 2221 root@localhost
 #
-#   For serverbox: add each server as host "localhost", user "root",
-#   password "serverbox123", port 2221 / 2222 / 2223.
+#   For servmgrbox: add each server as host "localhost", user "root",
+#   password "servmgrbox123", port 2221 / 2222 / 2223.
 #
 # -----------------------------------------------------------------------------
 # STOPPING / REMOVING
@@ -75,7 +75,7 @@
 
 set -euo pipefail
 
-PASSWORD="serverbox123"
+PASSWORD="servmgrbox123"
 IMAGES=("alpine:latest" "alpine:latest" "alpine:latest")
 PORTS=(2221 2222 2223)
 

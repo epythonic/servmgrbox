@@ -152,7 +152,7 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 ./scripts/alpine-ssh-test-servers.sh up
 ```
 
-În aplicație, adăugați hostul `localhost` cu portul `2221`, `2222` sau `2223`, utilizatorul `root` și parola `serverbox123`. Aceeași comandă cu `down` șterge serverele.
+În aplicație, adăugați hostul `localhost` cu portul `2221`, `2222` sau `2223`, utilizatorul `root` și parola `servmgrbox123`. Aceeași comandă cu `down` șterge serverele.
 
 `npm run tauri build` creează programul de instalare pentru sistemul curent.
 
@@ -163,9 +163,9 @@ npm run check                                            # interfața și verifi
 cargo clippy --manifest-path src-tauri/Cargo.toml        # linter Rust
 ```
 
-Nu există încă teste automate, așa că verificați modificările pe serverele de test.
+Deocamdată aproape că nu există teste automate: `cargo test --manifest-path src-tauri/Cargo.toml` verifică doar marcajele cron. Restul verificați-l pe serverele de test.
 
-Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/com.serverbox.desktop`. În interior aplicația se numește încă Serverbox și folosește același dosar ca originalul.
+Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. Serverbox, aplicația originală, își ține datele în alt dosar, așa că cele două nu se influențează.
 
 Logourile sunt în `docs/brand/`, pictogramele aplicației în `src-tauri/icons/`, iar logoul din fereastră este `src/app-icon.svg`.
 
@@ -203,11 +203,11 @@ servmgrbox/
 
 - [x] Auditul codului original
 - [x] Curățenie, logo și README proprii
+- [x] Nume și identificator proprii
 - [ ] Actualizarea dependențelor cu vulnerabilități cunoscute
 - [ ] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
 - [ ] SOCKS5 pe macOS: acum nu funcționează
 - [ ] Teste automate și CI
-- [ ] Nume și identificator proprii în aplicație
 - [ ] Împărțirea `main.ts` și `providers.rs` în module
 - [ ] Programe de instalare proprii
 

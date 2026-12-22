@@ -16,10 +16,10 @@ impl Store {
     pub fn open(path: &Path, credentials_path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|error| format!("Could not create Serverbox data directory: {error}"))?;
+                .map_err(|error| format!("Could not create servmgrbox data directory: {error}"))?;
         }
         let connection = Connection::open(path)
-            .map_err(|error| format!("Could not open Serverbox database: {error}"))?;
+            .map_err(|error| format!("Could not open servmgrbox database: {error}"))?;
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
@@ -64,17 +64,17 @@ impl Store {
                  INSERT INTO schema_version(version)
                  SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version);",
             )
-            .map_err(|error| format!("Could not initialize Serverbox database: {error}"))?;
+            .map_err(|error| format!("Could not initialize servmgrbox database: {error}"))?;
         let has_jump_host = {
             let mut statement = connection
                 .prepare("PRAGMA table_info(servers)")
-                .map_err(|error| format!("Could not inspect Serverbox database: {error}"))?;
+                .map_err(|error| format!("Could not inspect servmgrbox database: {error}"))?;
             let columns = statement
                 .query_map([], |row| row.get::<_, String>(1))
-                .map_err(|error| format!("Could not inspect Serverbox database: {error}"))?;
+                .map_err(|error| format!("Could not inspect servmgrbox database: {error}"))?;
             columns
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|error| format!("Could not inspect Serverbox database: {error}"))?
+                .map_err(|error| format!("Could not inspect servmgrbox database: {error}"))?
                 .iter()
                 .any(|column| column == "jump_host_id")
         };
@@ -84,7 +84,7 @@ impl Store {
                     "ALTER TABLE servers ADD COLUMN jump_host_id TEXT REFERENCES servers(id) ON DELETE SET NULL",
                     [],
                 )
-                .map_err(|error| format!("Could not add bastion support to Serverbox database: {error}"))?;
+                .map_err(|error| format!("Could not add bastion support to servmgrbox database: {error}"))?;
         }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
@@ -123,7 +123,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         let mut statement = connection
             .prepare(
                 "SELECT id, name, host, username, port, auth_method, key_path, group_name,
@@ -144,7 +144,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection
             .query_row(
                 "SELECT id, name, host, username, port, auth_method, key_path, group_name,
@@ -221,7 +221,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection
             .execute(
                 "INSERT INTO servers
@@ -313,7 +313,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection
             .execute("DELETE FROM servers WHERE id = ?1", [id])
             .map_err(|error| format!("Could not delete server: {error}"))?;
@@ -347,7 +347,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection
             .execute(
                 "UPDATE servers SET last_connected_at = ?1 WHERE id = ?2",
@@ -364,7 +364,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         let mut statement = connection.prepare(
             "SELECT id, server_id, name, command FROM saved_commands WHERE server_id IS NULL OR server_id = ?1 ORDER BY name COLLATE NOCASE"
         ).map_err(|error| format!("Could not read saved commands: {error}"))?;
@@ -402,7 +402,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection.execute(
             "INSERT INTO saved_commands(id, server_id, name, command) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, name=excluded.name, command=excluded.command",
             params![id, input.server_id, name, command],
@@ -419,7 +419,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection
             .execute("DELETE FROM saved_commands WHERE id = ?1", [id])
             .map_err(|error| format!("Could not delete command: {error}"))?;
@@ -433,7 +433,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         let mut statement = connection.prepare("SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port FROM tunnels WHERE server_id=?1 ORDER BY name COLLATE NOCASE")
             .map_err(|error| format!("Could not read tunnels: {error}"))?;
         let rows = statement
@@ -458,7 +458,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection
             .query_row(
                 "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port FROM tunnels WHERE id=?1",
@@ -506,7 +506,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection.execute("INSERT INTO tunnels(id,server_id,name,kind,bind_host,bind_port,target_host,target_port) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,bind_host=excluded.bind_host,bind_port=excluded.bind_port,target_host=excluded.target_host,target_port=excluded.target_port", params![tunnel.id,tunnel.server_id,tunnel.name,tunnel.kind,tunnel.bind_host,tunnel.bind_port,tunnel.target_host,tunnel.target_port])
             .map_err(|error| format!("Could not save tunnel: {error}"))?;
         Ok(tunnel)
@@ -516,7 +516,7 @@ impl Store {
         let connection = self
             .connection
             .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
         connection
             .execute("DELETE FROM tunnels WHERE id=?1", [id])
             .map_err(|error| format!("Could not delete tunnel: {error}"))?;
