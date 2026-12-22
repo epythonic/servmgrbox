@@ -250,15 +250,6 @@ fn save_server(
 }
 
 #[tauri::command(async)]
-fn rename_server(
-    state: State<'_, AppState>,
-    server_id: String,
-    name: String,
-) -> Result<ServerProfile, AppError> {
-    Ok(state.store.rename_server(&server_id, &name)?)
-}
-
-#[tauri::command(async)]
 fn delete_server(state: State<'_, AppState>, server_id: String) -> Result<(), AppError> {
     let affected = affected_server_ids(&state.store, &server_id)?;
     close_server_activity(&state, &affected)?;
@@ -907,25 +898,6 @@ fn container_exec(
 }
 
 #[tauri::command(async)]
-fn docker_logs(
-    state: State<'_, AppState>,
-    server_id: String,
-    container: String,
-    lines: u32,
-    since: Option<String>,
-    operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(providers::docker_logs(
-        &state.store,
-        &server_id,
-        &container,
-        lines,
-        since.as_deref(),
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
 fn docker_inspect(
     state: State<'_, AppState>,
     server_id: String,
@@ -1463,7 +1435,6 @@ pub fn run() {
             reset_credentials,
             get_state,
             save_server,
-            rename_server,
             delete_server,
             duplicate_server,
             cancel_operation,
@@ -1510,7 +1481,6 @@ pub fn run() {
             get_docker,
             docker_action,
             container_exec,
-            docker_logs,
             docker_inspect,
             docker_pull,
             docker_create,

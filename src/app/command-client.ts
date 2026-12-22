@@ -19,7 +19,6 @@ export const remoteOperationLabels: Record<string, string> = {
   get_docker: "Checking the container runtime…",
   docker_action: "Applying the Docker action…",
   container_exec: "Preparing the container shell…",
-  docker_logs: "Fetching container logs…",
   docker_inspect: "Inspecting the Docker resource…",
   docker_pull: "Pulling the image on the server…",
   docker_create: "Creating the container…",

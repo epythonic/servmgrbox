@@ -308,26 +308,6 @@ impl Store {
         }
     }
 
-    pub fn rename_server(&self, id: &str, name: &str) -> Result<ServerProfile, String> {
-        let name = required(name, "server name")?;
-        let now = Utc::now().to_rfc3339();
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "Serverbox database lock was poisoned".to_string())?;
-        let updated = connection
-            .execute(
-                "UPDATE servers SET name = ?1, updated_at = ?2 WHERE id = ?3",
-                params![name, now, id],
-            )
-            .map_err(|error| format!("Could not rename server: {error}"))?;
-        if updated == 0 {
-            return Err("That server no longer exists".to_string());
-        }
-        drop(connection);
-        self.get_server(id)
-    }
-
     pub fn delete_server(&self, id: &str) -> Result<(), String> {
         self.credentials.remove_server(id)?;
         let connection = self

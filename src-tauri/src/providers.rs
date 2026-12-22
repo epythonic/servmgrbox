@@ -1327,24 +1327,6 @@ pub fn container_exec(
     })
 }
 
-pub fn docker_logs(
-    store: &Store,
-    server_id: &str,
-    container: &str,
-    lines: u32,
-    since: Option<&str>,
-    operation_id: Option<&str>,
-) -> Result<String, String> {
-    if container.trim().is_empty() {
-        return Err("Choose a container first".to_string());
-    }
-    with_client(store, server_id, operation_id, |client, profile| {
-        let runtime = docker_runtime(client)?;
-        let command = docker_logs_command(&runtime, container, lines, since)?;
-        run_log_command(client, profile, store, &command)
-    })
-}
-
 pub fn docker_inspect(
     store: &Store,
     server_id: &str,

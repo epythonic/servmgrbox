@@ -11,10 +11,6 @@ export function normalizeLogOutput(value: string): string {
   return value.replace(ANSI_ESCAPE_SEQUENCE, "").replace(/\r\n?/g, "");
 }
 
-export function quoteShellArgument(value: string): string {
-  return `'${value.replaceAll("'", "'\"'\"'")}'`;
-}
-
 export function formatBytes(value?: number): string {
   const bytes = Number(value ?? 0);
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
