@@ -397,6 +397,7 @@ mod tests {
         format!("{kind} {} token", STANDARD.encode(blob))
     }
 
+    /// Отпечатки совпадают с выводом `ssh-keygen -lf`.
     #[test]
     fn fingerprints_match_ssh_keygen() {
         for (line, print, kind, comment) in [
@@ -411,6 +412,7 @@ mod tests {
         }
     }
 
+    /// Параметры перед ключом пропускаются, даже с пробелами в кавычках.
     #[test]
     fn options_before_the_key_are_skipped_even_with_spaces_in_quotes() {
         for options in [
@@ -431,6 +433,7 @@ mod tests {
         );
     }
 
+    /// Посторонний текст ключом не считается.
     #[test]
     fn text_that_is_not_a_key_is_not_a_key() {
         for line in [
@@ -450,6 +453,7 @@ mod tests {
         }
     }
 
+    /// Мусорные строки не мешают показать ключи.
     #[test]
     fn junk_lines_do_not_hide_the_keys() {
         let file = format!("{ED}\nfrom=\"10.0.0.1\" {RSA}\nrandom text\n{EC}\n   \n");
@@ -466,6 +470,7 @@ mod tests {
         assert!(list_keys(b"").is_empty());
     }
 
+    /// Новый ключ пишется с новой строки, даже если файл не кончается переводом строки.
     #[test]
     fn a_new_key_gets_its_own_line_when_the_file_has_no_final_newline() {
         let file = format!("{ED}\n{RSA}");
@@ -480,6 +485,7 @@ mod tests {
         assert_eq!(written(add_key(b"", NEW)), format!("{NEW}\n"));
     }
 
+    /// Ключ, который уже есть в файле, второй раз не добавляется.
     #[test]
     fn a_key_that_is_already_there_is_not_added_twice() {
         assert_eq!(
@@ -493,6 +499,7 @@ mod tests {
         );
     }
 
+    /// Добавить можно только настоящий ключ.
     #[test]
     fn only_a_real_key_can_be_added() {
         assert!(validate(&KeyAction::Add { key: ED }).is_ok());
@@ -511,6 +518,7 @@ mod tests {
         assert!(validate(&KeyAction::Remove { id: ED }).is_err());
     }
 
+    /// Остальные строки файла сохраняются байт в байт.
     #[test]
     fn other_lines_are_kept_byte_for_byte() {
         let options = format!("from=\"10.0.0.0/8\",command=\"/usr/bin/backup  --all\" {RSA}");
@@ -536,6 +544,7 @@ mod tests {
         assert!(added.starts_with(&raw));
     }
 
+    /// Удаляется только та строка, которая выбрана.
     #[test]
     fn removing_takes_only_the_exact_line() {
         let with_options = format!("no-pty {ED}");
@@ -556,6 +565,7 @@ mod tests {
         );
     }
 
+    /// Показанный ключ удаляется при любых пробелах и кодировке строки.
     #[test]
     fn a_listed_key_can_be_removed_whatever_its_spaces_and_encoding() {
         // Пробел в конце строки и комментарий в CP1251: текстом такую строку
@@ -584,6 +594,7 @@ mod tests {
         assert_eq!(updated, file[format!("{ED} \n").len()..]);
     }
 
+    /// Если ключа уже нет, об этом сообщается и ничего не пишется.
     #[test]
     fn a_key_that_is_gone_is_reported_and_nothing_is_written() {
         assert_eq!(
@@ -593,6 +604,7 @@ mod tests {
         assert_eq!(remove_key(b"", &id(RSA), true), KeyEdit::NotFound);
     }
 
+    /// Удаление последнего ключа требует отдельного подтверждения.
     #[test]
     fn the_last_key_needs_its_own_confirmation() {
         let file = format!("# only one\n\n{ED}\n");
@@ -612,6 +624,7 @@ mod tests {
         );
     }
 
+    /// Посторонний текст не считается ещё одним ключом при проверке «последний ли».
     #[test]
     fn text_that_is_not_a_key_does_not_count_as_one_more_key() {
         // Рядом с единственным ключом лежит обрывок строки и случайный текст.
@@ -622,6 +635,7 @@ mod tests {
         );
     }
 
+    /// Последний ли ключ, решает файл на сервере, а не список на экране.
     #[test]
     fn the_file_decides_what_the_last_key_is_not_the_list_on_screen() {
         // На экране ещё два ключа, но RSA уже удалён на сервере.
@@ -689,6 +703,7 @@ mod live_tests {
         list_keys(&file)
     }
 
+    /// На сервере: список ключей совпадает с `ssh-keygen` и переживает мусорные строки.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_the_key_list_matches_ssh_keygen_and_survives_junk() {
@@ -757,6 +772,7 @@ mod live_tests {
         assert_eq!(result, KeyActionResult::LastKey);
     }
 
+    /// На сервере: первый ключ создаёт закрытые `.ssh` и `authorized_keys`.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_first_key_creates_a_private_directory_and_file() {
@@ -786,6 +802,7 @@ mod live_tests {
         );
     }
 
+    /// На сервере: ключи добавляются и удаляются, не задевая остальные строки.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_keys_are_added_and_removed_without_touching_other_lines() {

@@ -139,42 +139,45 @@ main() {
     esac
   }
 
+  # Создаёт целевой файл копированием загрузки и завершает скрипт. Нужна,
+  # когда загрузка лежит не в каталоге цели (в него нельзя писать или в нём
+  # нельзя сделать закрытый каталог) и жёсткой ссылкой файл не создать.
+  # Оболочка с set -C открывает файл только если его нет и не идёт по
+  # ссылке; права задаёт umask в момент создания, а не chmod по пути.
+  create_by_copy() {
+    case "$newmode" in
+      [0-7][0-7][0-7]) ;;
+      *) leave 16 ;;
+    esac
+    [ -n "$temp_sum" ] || temp_sum=$(sum_of "$upload") || leave 12
+    if (
+      umask "$(printf '%03o' $((0777 & ~0$newmode)))"
+      set -C
+      cat "$upload" >"$target"
+    ) 2>/dev/null; then
+      if [ "$(sum_of "$target")" = "$temp_sum" ]; then
+        echo replaced
+        leave 0
+      fi
+      # Запись оборвалась: недописанный файл наш, его некому было читать.
+      rm -f "$target"
+      echo "The file could not be written whole" >&2
+      leave 16
+    fi
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      echo exists
+      leave 10
+    fi
+    echo "The file could not be created" >&2
+    leave 16
+  }
+
   if [ "$expect" = absent ]; then
     if [ -e "$target" ] || [ -L "$target" ]; then
       echo exists
       leave 10
     fi
-    if [ "$mode" != auto ]; then
-      # Загрузка лежит не в каталоге цели (в него нельзя писать или в нём
-      # нельзя сделать закрытый каталог), поэтому файл создаётся копированием.
-      # Оболочка с set -C открывает файл только если его нет и не идёт по
-      # ссылке; права задаёт umask в момент создания, а не chmod по пути.
-      case "$newmode" in
-        [0-7][0-7][0-7]) ;;
-        *) leave 16 ;;
-      esac
-      [ -n "$temp_sum" ] || temp_sum=$(sum_of "$upload") || leave 12
-      if (
-        umask "$(printf '%03o' $((0777 & ~0$newmode)))"
-        set -C
-        cat "$upload" >"$target"
-      ) 2>/dev/null; then
-        if [ "$(sum_of "$target")" = "$temp_sum" ]; then
-          echo replaced
-          leave 0
-        fi
-        # Запись оборвалась: недописанный файл наш, его некому было читать.
-        rm -f "$target"
-        echo "The file could not be written whole" >&2
-        leave 16
-      fi
-      if [ -e "$target" ] || [ -L "$target" ]; then
-        echo exists
-        leave 10
-      fi
-      echo "The file could not be created" >&2
-      leave 16
-    fi
+    [ "$mode" = auto ] || create_by_copy
     new_rights
     # Жёсткая ссылка не заменяет существующий файл: если он появился за это
     # время, ln откажет. -T не даёт положить файл внутрь каталога или пойти
@@ -202,7 +205,10 @@ main() {
     leave 16
   fi
   if [ ! -e "$target" ]; then
-    if [ "$expect" = any ] && [ "$mode" = auto ]; then
+    if [ "$expect" = any ]; then
+      # Замена разрешена, а файла нет: он создаётся. Появившийся в это
+      # мгновение файл create_by_copy не заменит и сообщит exists.
+      [ "$mode" = auto ] || create_by_copy
       new_rights
       mv -fT "$upload" "$target" 2>/dev/null || leave 16
       echo replaced

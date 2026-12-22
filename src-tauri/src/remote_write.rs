@@ -23,6 +23,7 @@ use ssh2::{ErrorCode, FileStat, OpenFlags, OpenType, Sftp};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Скрипт замены файла. Тот же файл запускают сценарии в `scripts/remote-writes/`.
@@ -226,6 +227,14 @@ pub(crate) fn replace_file(
     remote.check_cancelled()?;
     if target.file_name().is_none() {
         return Err("Choose a file to write".to_string());
+    }
+    // Скрипт переходит в каталог загрузки и видит цель оттуда: относительный
+    // путь указал бы на файл внутри этого каталога, а не на настоящий.
+    if !target.is_absolute() {
+        return Err(format!(
+            "{} is not an absolute path on the server",
+            target.display()
+        ));
     }
     let exists = remote.exists(target)?;
     match (expected, exists) {
@@ -470,12 +479,24 @@ impl<'a> SshRemote<'a> {
         script: &str,
         arguments: &[&str],
     ) -> Result<(i32, String, String), String> {
+        self.run_script_within(script, arguments, LONG_COMMAND_TIMEOUT)
+    }
+
+    /// То же, что `run_script`, но с заданным сроком молчания скрипта. Скрипт
+    /// замены ничего не печатает, пока считает суммы и переписывает файл,
+    /// поэтому для большого файла обычного срока не хватает.
+    fn run_script_within(
+        &mut self,
+        script: &str,
+        arguments: &[&str],
+        idle_timeout: Duration,
+    ) -> Result<(i32, String, String), String> {
         let command = posix_script_command("env LC_ALL=C sh -s", arguments);
         let output = self.client.exec_raw(
             &command,
             Some(script.as_bytes()),
             Some(SCRIPT_OUTPUT_LIMIT),
-            LONG_COMMAND_TIMEOUT,
+            idle_timeout,
             false,
         )?;
         Ok((
@@ -484,6 +505,17 @@ impl<'a> SshRemote<'a> {
             String::from_utf8_lossy(&output.stderr).to_string(),
         ))
     }
+}
+
+/// Сколько ждать молчащий скрипт замены для загрузки такого размера.
+///
+/// При записи в тот же файл скрипт несколько раз читает и переписывает файл
+/// целиком и всё это время молчит. К обычному сроку добавляется секунда на
+/// каждый мебибайт: это запас для медленного диска, а не оценка скорости.
+/// Преждевременный отказ хуже долгого ожидания: приложение сообщило бы
+/// «результат неизвестен», пока сервер ещё пишет файл.
+fn script_timeout(upload_size: u64) -> Duration {
+    LONG_COMMAND_TIMEOUT + Duration::from_secs(upload_size / (1024 * 1024))
 }
 
 impl Remote for SshRemote<'_> {
@@ -573,7 +605,14 @@ impl Remote for SshRemote<'_> {
     }
 
     fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String> {
-        self.run_script(REPLACE_SCRIPT, arguments)
+        // Второй аргумент скрипта — каталог загрузки. Размер нужен только для
+        // срока ожидания; если его не узнать, действует обычный срок.
+        let size = arguments
+            .get(1)
+            .and_then(|dir| self.sftp.stat(&Path::new(dir).join(UPLOAD_NAME)).ok())
+            .and_then(|stat| stat.size)
+            .unwrap_or(0);
+        self.run_script_within(REPLACE_SCRIPT, arguments, script_timeout(size))
     }
 }
 
@@ -772,6 +811,7 @@ mod tests {
         )
     }
 
+    /// Каждый код выхода скрипта замены превращается в свой исход.
     #[test]
     fn every_exit_status_has_its_outcome() {
         assert_eq!(
@@ -816,6 +856,7 @@ mod tests {
         );
     }
 
+    /// Код 0 без слова `replaced` успехом не считается.
     #[test]
     fn success_needs_the_word_the_script_prints() {
         // Скрипт, обрезанный после тела функции, выходит с кодом 0 и ничего
@@ -830,6 +871,7 @@ mod tests {
         ));
     }
 
+    /// Неизвестный код выхода даёт исход «неизвестно», а не успех.
     #[test]
     fn unexpected_statuses_are_unknown_not_success() {
         for status in [1, 137, 143, 255, -1] {
@@ -855,6 +897,7 @@ mod tests {
         ));
     }
 
+    /// Текст с сервера не может подделать служебную отметку в ответе скрипта.
     #[test]
     fn server_text_cannot_forge_a_control_marker() {
         let outcome = interpret(16, "", "HOST_KEY_MISMATCH:{}");
@@ -866,6 +909,7 @@ mod tests {
         );
     }
 
+    /// Обрыв связи во время замены даёт исход «неизвестно» с путём к копии.
     #[test]
     fn a_lost_connection_during_the_swap_is_unknown() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
@@ -881,6 +925,7 @@ mod tests {
         assert!(!fake.kinds().contains(&"rmdir"));
     }
 
+    /// Замена сначала загружает содержимое, затем один раз запускает скрипт.
     #[test]
     fn replace_uploads_then_runs_the_script_once() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
@@ -905,6 +950,7 @@ mod tests {
         assert_eq!(fake.staging_files(), 0);
     }
 
+    /// Редактор раскрывает ссылку до загрузки, чтобы каталог загрузки лёг рядом с настоящим файлом.
     #[test]
     fn a_symlink_is_resolved_before_staging() {
         let mut fake = Fake::with_file("/etc/link", b"old");
@@ -917,6 +963,7 @@ mod tests {
             .starts_with("script /srv/real/conf /srv/real/.servmgrbox-"));
     }
 
+    /// Отмена во время загрузки убирает каталог загрузки и не запускает скрипт.
     #[test]
     fn cancelling_during_the_upload_removes_staging_and_skips_the_script() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
@@ -931,6 +978,7 @@ mod tests {
         assert_eq!(fake.files.borrow()[Path::new("/etc/app.conf")], b"old");
     }
 
+    /// Сбой загрузки не оставляет каталог загрузки на сервере.
     #[test]
     fn a_failed_upload_removes_staging() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
@@ -950,6 +998,7 @@ mod tests {
         assert_eq!(fake.staging_files(), 0);
     }
 
+    /// Если ожидаемого файла нет, исход «изменён» выдаётся без загрузки.
     #[test]
     fn a_missing_file_is_reported_as_changed_without_uploading() {
         let mut fake = Fake::default();
@@ -958,6 +1007,7 @@ mod tests {
         assert_eq!(fake.kinds(), ["exists"]);
     }
 
+    /// Новый файл создаёт скрипт, а не операции SFTP по пути.
     #[test]
     fn a_new_file_is_created_by_the_script_not_by_path_operations() {
         let mut fake = Fake::default();
@@ -976,6 +1026,7 @@ mod tests {
         assert_eq!(fake.staging_files(), 0);
     }
 
+    /// Создание нового файла не заменяет существующий.
     #[test]
     fn creating_never_replaces_an_existing_file() {
         let mut fake = Fake::with_file("/srv/taken.txt", b"theirs");
@@ -991,6 +1042,7 @@ mod tests {
         assert_eq!(fake.staging_files(), 0);
     }
 
+    /// В каталоге без права записи загрузка идёт через домашний каталог, файл пишется на месте.
     #[test]
     fn an_unwritable_directory_stages_in_home_and_writes_in_place() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
@@ -1011,6 +1063,7 @@ mod tests {
         assert_eq!(fake.staging_files(), 0);
     }
 
+    /// Загрузка не раскрывает ссылку: отказать должен скрипт, видящий её сам.
     #[test]
     fn an_upload_does_not_resolve_a_link_so_the_script_can_refuse_it() {
         // Редактор раскрывает ссылку и пишет в её цель...
@@ -1041,6 +1094,7 @@ mod tests {
             .starts_with("script /etc/link /etc/.servmgrbox-"));
     }
 
+    /// Если каталог рядом с файлом нельзя закрыть от других, загрузка идёт через домашний каталог.
     #[test]
     fn a_filesystem_that_cannot_hide_a_directory_stages_in_home() {
         // vfat или CIFS: права задаёт монтирование, каталог рядом с файлом
@@ -1062,6 +1116,7 @@ mod tests {
         assert!(fake.call("script").ends_with(" absent size:3 inplace 666"));
     }
 
+    /// Права нового файла: по umask сервера для загрузки и только владельцу для редактора.
     #[test]
     fn a_new_file_follows_the_server_umask_or_stays_private() {
         let mut fake = Fake::default();
@@ -1095,6 +1150,7 @@ mod tests {
         assert!(!fake.kinds().contains(&"mode"));
     }
 
+    /// После отказа скрипта каталог загрузки убирается.
     #[test]
     fn a_refusal_leaves_no_staging_behind() {
         // Код 11: на сервере нет нужной программы. Код 2 без вывода: оболочка
@@ -1111,6 +1167,7 @@ mod tests {
         }
     }
 
+    /// Если файл загрузки не удалось создать, каталог для него удаляется.
     #[test]
     fn an_upload_that_cannot_start_removes_its_directory() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
@@ -1120,6 +1177,7 @@ mod tests {
         assert_eq!(fake.staging_files(), 0);
     }
 
+    /// Копию прежнего содержимого, оставленную скриптом, уборка не трогает.
     #[test]
     fn a_backup_left_by_the_script_is_not_removed() {
         for status in [14, 15] {
@@ -1134,6 +1192,35 @@ mod tests {
         }
     }
 
+    /// Срок ожидания скрипта растёт с размером загрузки и не бывает меньше обычного.
+    #[test]
+    fn a_large_upload_gets_more_time_for_the_script() {
+        assert_eq!(script_timeout(0), LONG_COMMAND_TIMEOUT);
+        assert_eq!(script_timeout(1024 * 1024 - 1), LONG_COMMAND_TIMEOUT);
+        assert_eq!(
+            script_timeout(4 * 1024 * 1024 * 1024),
+            LONG_COMMAND_TIMEOUT + Duration::from_secs(4096)
+        );
+    }
+
+    /// Относительный путь отклоняется до загрузки: скрипт увидел бы его из каталога загрузки.
+    #[test]
+    fn a_relative_target_is_refused_before_anything_is_uploaded() {
+        let mut remote = Fake::default();
+        let error = replace_file(
+            &mut remote,
+            Path::new("data/app.conf"),
+            &Expected::Any,
+            NewFileMode::Umask,
+            Links::Refuse,
+            &mut |_| Ok(Verify::Size(0)),
+        )
+        .unwrap_err();
+        assert!(error.contains("not an absolute path"), "{error}");
+        assert!(remote.calls.is_empty(), "{:?}", remote.calls);
+    }
+
+    /// Контрольная сумма записывается строчными шестнадцатеричными цифрами, как у `sha256sum`.
     #[test]
     fn checksums_are_lowercase_hex() {
         assert_eq!(
@@ -1142,6 +1229,7 @@ mod tests {
         );
     }
 
+    /// Пустой путь означает текущий каталог сервера.
     #[test]
     fn an_empty_path_means_the_current_directory() {
         assert_eq!(remote_path(""), PathBuf::from("."));
@@ -1246,6 +1334,7 @@ pub(crate) mod live_tests {
         )
     }
 
+    /// На сервере: сохранение оставляет владельца и права и не оставляет временных файлов.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_save_keeps_owner_mode_and_leaves_nothing_behind() {
@@ -1271,6 +1360,7 @@ pub(crate) mod live_tests {
         assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "conf");
     }
 
+    /// На сервере: файл, изменённый кем-то другим, не перезаписывается.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_a_file_changed_on_the_server_is_not_overwritten() {
@@ -1333,6 +1423,7 @@ pub(crate) mod live_tests {
         assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "");
     }
 
+    /// На сервере: символические и жёсткие ссылки остаются ссылками после сохранения.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_links_stay_links() {
@@ -1375,6 +1466,7 @@ pub(crate) mod live_tests {
         );
     }
 
+    /// На сервере: загрузка поверх файла сохраняет его владельца и права.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_upload_over_a_file_keeps_its_owner_and_mode() {
@@ -1414,6 +1506,7 @@ pub(crate) mod live_tests {
         assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "index.html");
     }
 
+    /// На сервере: отменённая загрузка папки не портит прежние файлы и не оставляет каталогов загрузки.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_a_cancelled_folder_upload_leaves_existing_files_and_no_staging() {
@@ -1464,6 +1557,7 @@ pub(crate) mod live_tests {
             .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up")
     }
 
+    /// На сервере: загруженный новый файл получает права по umask пользователя.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_a_new_file_follows_the_umask_of_the_server() {
@@ -1519,6 +1613,7 @@ pub(crate) mod live_tests {
         );
     }
 
+    /// На сервере: новый файл в каталоге с битом setgid получает группу каталога.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_a_new_file_in_a_setgid_directory_gets_the_group_of_the_directory() {
@@ -1539,6 +1634,7 @@ pub(crate) mod live_tests {
         assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "page");
     }
 
+    /// На сервере: загрузка поверх символической ссылки отклоняется, ссылка и её цель не меняются.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_an_upload_over_a_symbolic_link_is_refused() {
@@ -1582,6 +1678,7 @@ pub(crate) mod live_tests {
         );
     }
 
+    /// На сервере: `is_link` отличает ссылку от обычного файла.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_a_symbolic_link_is_told_apart_from_a_file() {
@@ -1600,6 +1697,7 @@ pub(crate) mod live_tests {
         assert!(!is_link("missing"));
     }
 
+    /// На сервере: сохранение работает у пользователя с оболочкой входа tcsh.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_saving_works_for_a_user_whose_login_shell_is_tcsh() {
@@ -1624,6 +1722,7 @@ pub(crate) mod live_tests {
         assert_eq!(sh(&mut root, "ls -A /home/cshuser/csh-save"), "conf");
     }
 
+    /// На сервере: создание не заменяет существующий файл, а каталог загрузки закрыт от других.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_creating_never_replaces_and_staging_is_private() {

@@ -338,6 +338,19 @@
     await until(() => fake.argsOf("list_remote_files").length > listed, "the folder to be read again");
     check("upload: the folder is read again after a cancelled upload", true);
 
+    // Редактор: отказ в сохранении, пришедший на другом сервере, называет сервер.
+    await openEditor();
+    await fill(editorArea, "typed on the first server\n");
+    fake.hold("write_remote_file");
+    fake.next.write_remote_file = () => ({ status: "refused", message: "the disk is full" });
+    await submit(editorForm);
+    await switchTo("s2");
+    fake.release("write_remote_file");
+    await pause(200);
+    check("editor: the outcome of a save on another server names the server", notice().includes("On Test:") && notice().includes("the disk is full"), notice());
+    await switchTo("s1");
+    await closeEditor();
+
     // Cron: исход действия на одном сервере не показывается как событие другого.
     await click('[data-view="cron"]');
     await until(() => $("[data-cron-action]"), "the cron list");

@@ -183,6 +183,7 @@ mod tests {
         "кириллица и emoji 🙂\n".as_bytes(),
     ];
 
+    /// Открытие и сохранение без правок не меняет ни одного байта.
     #[test]
     fn opening_and_saving_without_edits_keeps_every_byte() {
         for original in ROUND_TRIP {
@@ -193,6 +194,7 @@ mod tests {
         assert_eq!(encode_text("", LineEnding::Lf), b"");
     }
 
+    /// Вид окончаний строк определяется по содержимому.
     #[test]
     fn line_endings_are_detected() {
         assert_eq!(decode_text(b"a\nb\n").unwrap().1, LineEnding::Lf);
@@ -203,6 +205,7 @@ mod tests {
         assert_eq!(decode_text(b"one line").unwrap().1, LineEnding::Lf);
     }
 
+    /// Правка в файле с CRLF оставляет CRLF во всех строках.
     #[test]
     fn an_edit_in_a_crlf_file_keeps_crlf_everywhere() {
         let (text, ending) = decode_text(b"listen 80;\r\nroot /var/www;\r\n").unwrap();
@@ -215,6 +218,7 @@ mod tests {
         assert_eq!(encode_text("a\r\nb\n", LineEnding::Crlf), b"a\r\nb\r\n");
     }
 
+    /// Файл, который нельзя сохранить без потерь, не открывается для правки.
     #[test]
     fn files_that_cannot_be_saved_losslessly_are_refused() {
         // «привет» в CP1251: это не UTF-8.
@@ -236,6 +240,7 @@ mod tests {
         assert!(decode_text(b"bin\0ary").unwrap_err().contains("binary"));
     }
 
+    /// Ожидаемой версией файла принимается только sha256.
     #[test]
     fn only_a_sha256_is_accepted_as_the_expected_version() {
         assert!(is_sha256(&sha256_hex(b"x")));
@@ -251,6 +256,7 @@ mod live_tests {
     use super::*;
     use crate::remote_write::live_tests::{connect, get, put, workspace};
 
+    /// На сервере: редактор сохраняет CRLF и пустую первую строку.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_editor_round_trip_keeps_crlf_and_the_empty_first_line() {

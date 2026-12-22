@@ -1127,6 +1127,11 @@ function renderAppDialog(): string {
   return `<div class="backdrop app-dialog-backdrop" data-app-dialog><div class="modal modal-small app-dialog" role="alertdialog" aria-modal="true"><div class="modal-head"><div><div class="eyebrow">servmgrbox</div><h2>${escapeHtml(prompt.title)}</h2></div><button class="close-button" data-action="cancel-app-dialog" aria-label="Close dialog">${icon("close")}</button></div><div class="modal-body form-stack"><div class="app-dialog-message ${prompt.kind}">${icon(iconName)}<p>${escapeHtml(prompt.message)}</p></div><div class="modal-actions"><span></span><div class="modal-actions-right">${prompt.cancelLabel ? `<button class="button button-quiet" data-action="cancel-app-dialog">${escapeHtml(prompt.cancelLabel)}</button>` : ""}<button class="button ${prompt.kind === "warning" ? "button-danger" : "button-primary"}" data-action="accept-app-dialog">${escapeHtml(prompt.confirmLabel)}</button></div></div></div></div></div>`;
 }
 
+/**
+ * Спрашивает подтверждение в окне приложения и возвращает ответ. Вопрос
+ * относится к экрану, открытому в момент вызова: после ответа вызывающий
+ * обязан проверить, что сервер не сменился.
+ */
 function confirm(messageText: string, options: { title?: string; kind?: string; confirmLabel?: string; cancelLabel?: string } = {}): Promise<boolean> {
   if (finishAppDialogWaiter) return Promise.resolve(false);
   appDialogPrompt = { title: options.title ?? "Confirm action", message: messageText, kind: options.kind === "warning" ? "warning" : "info", confirmLabel: options.confirmLabel ?? "Continue", cancelLabel: options.cancelLabel ?? "Cancel" };
@@ -2670,7 +2675,11 @@ async function saveEditor(content: string, expectedSha256: string | null): Promi
   const editorOnScreen = modal === "editor" && activeServerId === serverId && editorPath === path;
   if (!editorOnScreen) {
     // Редактора уже нет, но человек должен узнать, что стало с файлом.
-    if (notice) { errorMessage = notice; render(); }
+    if (notice) {
+      // На другом сервере исход называет сервер, к которому относится.
+      if (activeServerId !== serverId) reportForOtherServer(serverId, notice);
+      else { errorMessage = notice; render(); }
+    }
     return;
   }
   if (!saved) {

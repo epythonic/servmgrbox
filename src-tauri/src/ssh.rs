@@ -1976,6 +1976,7 @@ mod tests {
         }
     }
 
+    /// Вывод команды сохраняет байты, которые не являются UTF-8.
     #[test]
     fn output_keeps_bytes_that_are_not_utf8() {
         let mut buffer = Vec::new();
@@ -1984,6 +1985,7 @@ mod tests {
         assert_eq!(buffer, chunk);
     }
 
+    /// Вывод сверх предела помечается как обрезанный.
     #[test]
     fn output_over_the_limit_is_reported() {
         let mut buffer = Vec::new();
@@ -1994,6 +1996,7 @@ mod tests {
         assert!(!append_output(&mut buffer, b"", Some(6)));
     }
 
+    /// Без предела вывод не обрезается.
     #[test]
     fn output_without_a_limit_is_never_truncated() {
         let mut buffer = Vec::new();

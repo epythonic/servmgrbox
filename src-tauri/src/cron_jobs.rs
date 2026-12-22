@@ -680,6 +680,7 @@ mod tests {
             .id
     }
 
+    /// Прочитанный crontab возвращается без изменений.
     #[test]
     fn a_readable_crontab_is_returned_as_is() {
         let raw = b"MAILTO=ops\n# \xEA\xEE\xEC\xEC\xE5\xED\xF2\n0 1 * * * /backup\n";
@@ -687,6 +688,7 @@ mod tests {
         assert_eq!(listing(&output(0, b"", "")).unwrap().unwrap(), b"");
     }
 
+    /// Только известные ответы `crontab -l` означают, что crontab нет.
     #[test]
     fn only_the_known_replies_mean_there_is_no_crontab() {
         for reply in [
@@ -698,6 +700,7 @@ mod tests {
         }
     }
 
+    /// Любой другой сбой чтения — ошибка, а не пустой crontab.
     #[test]
     fn any_other_failure_to_read_is_an_error_not_an_empty_crontab() {
         for (code, reply) in [
@@ -715,6 +718,7 @@ mod tests {
         assert!(listing(&output(1, b"0 1 * * * /x\n", "no crontab for root\n")).is_err());
     }
 
+    /// Crontab, обрезанный пределом вывода, не принимается: запись стёрла бы его хвост.
     #[test]
     fn a_crontab_cut_off_by_the_output_limit_is_refused() {
         let mut cut = output(0, b"0 1 * * * /backup\n", "");
@@ -722,6 +726,7 @@ mod tests {
         assert!(listing(&cut).unwrap_err().contains("too large"));
     }
 
+    /// Команда задачи показывается в точности как записана.
     #[test]
     fn jobs_are_listed_with_their_command_exactly_as_written() {
         let crontab = b"# nightly\nMAILTO=ops@example.com\n\n0 1 * * * echo \"a   b\"  |  tee /tmp/x\n*/5  *\t* * *   /usr/bin/flock -n /run/x.lock  /opt/job\n@reboot /skipped\n";
@@ -734,6 +739,7 @@ mod tests {
         assert!(jobs.iter().all(|job| job.enabled));
     }
 
+    /// Отметки прежних версий приложения читаются и не показываются в команде.
     #[test]
     fn marks_from_older_versions_are_read_and_hidden() {
         for (id_mark, disabled) in [
@@ -753,6 +759,7 @@ mod tests {
         assert_eq!(jobs[0].command, "/backup # servmgrbox: keep this note");
     }
 
+    /// Правка задачи убирает старую отметку и сохраняет пробелы внутри команды.
     #[test]
     fn editing_a_job_drops_the_old_mark_and_keeps_inner_spaces() {
         let crontab = b"0 1 * * * echo \"a   b\" # serverbox:user:42\n";
@@ -773,6 +780,7 @@ mod tests {
         );
     }
 
+    /// Действие находит свою задачу, даже если строки сдвинулись.
     #[test]
     fn an_action_follows_its_job_when_lines_shift() {
         let listed = b"0 1 * * * /first\n0 2 * * * /second\n";
@@ -783,6 +791,7 @@ mod tests {
         assert_eq!(text(updated), "MAILTO=ops\n0 1 * * * /first\n");
     }
 
+    /// Задача, изменённая на сервере, не трогается.
     #[test]
     fn a_job_changed_on_the_server_is_not_touched() {
         let listed = b"0 1 * * * /backup --fast\n0 2 * * * /other\n";
@@ -801,6 +810,7 @@ mod tests {
         assert!(apply(b"", &Change::Delete { id: &id }).is_err());
     }
 
+    /// Две задачи с одной старой отметкой остаются разными задачами.
     #[test]
     fn two_jobs_sharing_an_old_mark_are_separate_jobs() {
         // Прежняя версия могла записать один идентификатор двум разным задачам.
@@ -814,6 +824,7 @@ mod tests {
         );
     }
 
+    /// Одинаковые строки различаются по порядку.
     #[test]
     fn identical_lines_are_told_apart_by_position() {
         let crontab = b"0 1 * * * /same\n# note\n0 1 * * * /same\n";
@@ -826,6 +837,7 @@ mod tests {
         );
     }
 
+    /// Чужие строки сохраняют байты не в UTF-8.
     #[test]
     fn other_lines_keep_bytes_that_are_not_utf8() {
         // «# комментарий» в CP1251, затем задача, затем задача с CP1251 внутри.
@@ -858,6 +870,7 @@ mod tests {
         assert!(added.ends_with(b"\n0 6 * * * /new\n"));
     }
 
+    /// Задачу не в UTF-8 можно включить, отключить и удалить, но не изменить.
     #[test]
     fn a_job_that_is_not_utf8_can_be_toggled_and_deleted_but_not_edited() {
         let crontab = b"0 1 * * * /backup\n0 2 * * * echo \xEF\xF0\xE8\xE2\xE5\xF2\n";
@@ -890,6 +903,7 @@ mod tests {
         );
     }
 
+    /// Новая задача начинается с новой строки, даже если crontab не кончается переводом строки.
     #[test]
     fn adding_to_a_crontab_without_a_final_newline_starts_a_new_line() {
         let updated = apply(
@@ -910,6 +924,7 @@ mod tests {
         assert_eq!(text(first), "0 2 * * * /new\n");
     }
 
+    /// Отключение и включение возвращают ту же строку.
     #[test]
     fn disabling_and_enabling_brings_back_the_same_line() {
         let crontab = b"0 1 * * * echo \"a   b\"\n";
@@ -925,6 +940,7 @@ mod tests {
         assert!(apply(b"# note\nMAILTO=x\n", &Change::Delete { id: &ids[0] }).is_err());
     }
 
+    /// Ответ скрипта установки crontab читается строго: неизвестное не считается успехом.
     #[test]
     fn the_install_script_status_is_read_strictly() {
         assert_eq!(interpret_install(0, "written\n", ""), Ok(Install::Written));
@@ -943,6 +959,7 @@ mod tests {
             .contains("not known"));
     }
 
+    /// Расписание принимается только из пяти верных полей.
     #[test]
     fn schedules_need_five_valid_fields() {
         assert!(validate_cron("0 1 * * *").is_ok());
@@ -958,6 +975,7 @@ mod live_tests {
     use super::*;
     use crate::remote_write::live_tests::sh;
 
+    /// На сервере: cron работает у пользователя с оболочкой входа tcsh.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_cron_works_for_a_user_whose_login_shell_is_tcsh() {
@@ -978,6 +996,7 @@ mod live_tests {
         sh(&mut client, "crontab -r");
     }
 
+    /// На сервере: crontab меняется, когда в домашний каталог нельзя писать.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_cron_works_when_the_home_directory_cannot_be_written() {
@@ -1012,6 +1031,7 @@ mod live_tests {
         sh(&mut client, "crontab -r");
     }
 
+    /// На сервере: действие с задачей меняет одну строку crontab и ничего больше.
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_cron_jobs_change_one_line_and_nothing_else() {

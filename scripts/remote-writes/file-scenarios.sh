@@ -357,4 +357,12 @@ ln -s $W/s33-elsewhere $d/dangling; stage $W/home33; fill mine
 out=$(sh $S $d/dangling $up absent size:5 inplace 644); rc=$?
 expect "a dangling link is not followed" "10 no" "$rc $([ -e $W/s33-elsewhere ] && echo yes || echo no)"
 
+echo "34. an upload that may replace creates a missing file by copying too"
+d=$W/s34; mkdir $d $W/home34; stage $W/home34; fill new
+out=$(sh $S $d/fresh $up any size:4 inplace 640); rc=$?
+expect "exit status and answer" "0 replaced" "$rc $out"
+expect "content" new "$(cat $d/fresh)"
+expect "mode" 640 "$(stat -c %a $d/fresh)"
+expect "no leftovers" 0 "$(leftovers $W/home34)"
+
 exit $failed
