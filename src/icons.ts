@@ -1,5 +1,5 @@
 const paths: Record<string, string> = {
-  logo: '<path d="M4 6.5 12 3l8 3.5v9L12 21l-8-5.5z"/><path d="m8 8 4 2 4-2M12 10v7"/>',
+  logo: '<path d="M18.75 5.5H8.25a3.25 3.25 0 0 0 0 6.5h7a3.25 3.25 0 0 1 0 6.5h-3.5" stroke-width="2.6"/><circle cx="5.4" cy="18.5" r="1.6" fill="currentColor" stroke="none"/>',
   dashboard: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   terminal: '<path d="m4 5 6 6-6 6M13 17h7"/>',
   processes: '<path d="M4 19V5m0 14h16M8 16v-5m4 5V7m4 9v-8"/>',
