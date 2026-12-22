@@ -1,6 +1,6 @@
 use crate::models::*;
 use crate::remote_write::{
-    remote_path, replace_file, write_failure, Expected, NewFileMode, SshRemote, Verify,
+    remote_path, replace_file, write_failure, Expected, Links, NewFileMode, SshRemote, Verify,
 };
 use crate::ssh::{
     bounded_output, command_error, detect_capabilities, ensure_not_cancelled, execute_privileged,
@@ -2831,6 +2831,13 @@ fn delete_remote(
     }
 }
 
+/// Загружает папку на сервер файл за файлом и возвращает, сколько байт и
+/// файлов передано.
+///
+/// Загрузка не атомарна: при отмене или ошибке уже переданные файлы остаются
+/// на сервере, поэтому вызывающий обязан перечитать папку. Подкаталоги
+/// создаются через `ensure_remote_directory`, который идёт по символическим
+/// ссылкам (см. `docs/AUDIT.md`, раздел 1.6).
 fn upload_directory(
     remote: &mut SshRemote<'_>,
     source: &Path,
@@ -2879,6 +2886,13 @@ fn upload_directory(
     Ok((completed_bytes, completed_files))
 }
 
+/// Загружает один файл через `remote_write::replace_file` и сообщает о ходе
+/// передачи событием `transfer-progress`.
+///
+/// Без `overwrite` существующий файл не заменяется. Поверх символической
+/// ссылки загрузка не пишет никогда: пользователь подтверждал замену пути, а
+/// не файла, на который ссылка ведёт. Отмена действует, пока идёт передача;
+/// после начала замены на сервере результат возвращается как есть.
 fn upload_file(
     remote: &mut SshRemote<'_>,
     source: &Path,
@@ -2925,6 +2939,7 @@ fn upload_file(
         destination,
         &expected,
         NewFileMode::Umask,
+        Links::Refuse,
         &mut |writer| {
             let mut sent = 0u64;
             let mut buffer = [0u8; 128 * 1024];
@@ -3009,6 +3024,10 @@ fn record_upload_conflict(
     }
 }
 
+/// Создаёт каталог на сервере или убеждается, что он уже есть.
+///
+/// Проверка идёт через `stat`, то есть по символической ссылке: ссылка на
+/// каталог считается каталогом (см. `docs/AUDIT.md`, раздел 1.6).
 fn ensure_remote_directory(sftp: &ssh2::Sftp, path: &Path) -> Result<(), String> {
     match sftp.mkdir(path, 0o755) {
         Ok(()) => Ok(()),

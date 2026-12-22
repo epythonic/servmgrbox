@@ -13,8 +13,8 @@
 
 use crate::models::{AuthorizedKey, KeyActionResult};
 use crate::remote_write::{
-    read_remote_bytes, replace_file, sha256_hex, write_failure, Expected, NewFileMode, Remote as _,
-    ReplaceOutcome, SshRemote, Verify,
+    read_remote_bytes, replace_file, sha256_hex, write_failure, Expected, Links, NewFileMode,
+    Remote as _, ReplaceOutcome, SshRemote, Verify,
 };
 use crate::ssh::with_client;
 use crate::storage::Store;
@@ -346,6 +346,7 @@ fn edit_authorized_keys(
         &path,
         &expected,
         NewFileMode::Private,
+        Links::Follow,
         &mut |writer| {
             writer
                 .write_all(&updated)

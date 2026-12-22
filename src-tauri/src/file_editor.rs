@@ -8,7 +8,7 @@
 
 use crate::models::{LineEnding, RemoteFileContent, RemoteWriteResult};
 use crate::remote_write::{
-    read_remote_bytes, remote_path, replace_file, sha256_hex, Expected, NewFileMode,
+    read_remote_bytes, remote_path, replace_file, sha256_hex, Expected, Links, NewFileMode,
     ReplaceOutcome, SshRemote, Verify,
 };
 use crate::ssh::{ensure_not_cancelled, with_client};
@@ -128,6 +128,7 @@ pub fn write_file(
             &path,
             &expected,
             NewFileMode::Private,
+            Links::Follow,
             &mut |writer| {
                 for chunk in bytes.chunks(128 * 1024) {
                     ensure_not_cancelled(cancellation.as_ref())?;

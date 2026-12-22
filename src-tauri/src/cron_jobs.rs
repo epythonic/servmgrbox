@@ -14,6 +14,8 @@ use crate::ssh::{sanitize_remote_message, with_client, RawOutput, SshClient, COM
 use crate::storage::Store;
 use ::cron::Schedule;
 use chrono::Utc;
+use std::io::Write;
+use std::path::PathBuf;
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -408,6 +410,62 @@ fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> 
     listing(&output)
 }
 
+/// Временный файл, в который загружается новый crontab.
+struct StagedCrontab {
+    /// Путь файла на сервере.
+    path: PathBuf,
+    /// Закрытый каталог в `/tmp`, если файл лежит в нём, а не в домашнем
+    /// каталоге. Его надо удалить вместе с файлом.
+    dir: Option<PathBuf>,
+    /// Открытый для записи файл.
+    writer: Box<dyn Write>,
+}
+
+/// Создаёт файл для нового crontab, доступный только владельцу.
+///
+/// Обычное место — домашний каталог. Если в него нельзя писать (служебный
+/// пользователь без дома или с домом только для чтения), файл кладётся в
+/// закрытый каталог внутри `/tmp`: прямо в `/tmp` скрипт создавал бы рядом
+/// рабочие файлы с предсказуемыми именами, и другой пользователь мог бы
+/// подставить на их место ссылки.
+fn stage_crontab(remote: &mut SshRemote<'_>) -> Result<StagedCrontab, String> {
+    let name = format!(".servmgrbox-crontab-{}.tmp", Uuid::new_v4());
+    let in_home = remote.home().and_then(|home| {
+        let path = home.join(&name);
+        remote.create_private(&path).map(|writer| (path, writer))
+    });
+    let home_error = match in_home {
+        Ok((path, writer)) => {
+            return Ok(StagedCrontab {
+                path,
+                dir: None,
+                writer,
+            });
+        }
+        Err(error) => error,
+    };
+    let dir = PathBuf::from(format!("/tmp/.servmgrbox-{}", Uuid::new_v4()));
+    if remote.create_private_dir(&dir).is_err() {
+        return Err(home_error);
+    }
+    if !remote.is_private_dir(&dir) {
+        remote.remove_dir(&dir);
+        return Err(home_error);
+    }
+    let path = dir.join(name);
+    match remote.create_private(&path) {
+        Ok(writer) => Ok(StagedCrontab {
+            path,
+            dir: Some(dir),
+            writer,
+        }),
+        Err(_) => {
+            remote.remove_dir(&dir);
+            Err(home_error)
+        }
+    }
+}
+
 /// Читает crontab, применяет к нему `edit` и ставит результат, если crontab
 /// не изменился на сервере за это время.
 ///
@@ -431,17 +489,21 @@ fn change_user_crontab(
     let verify = format!("sha256:{}", sha256_hex(&updated));
 
     let mut remote = SshRemote::new(client)?;
-    let staging = remote
-        .home()?
-        .join(format!(".servmgrbox-crontab-{}.tmp", Uuid::new_v4()));
-    let uploaded = remote.create_private(&staging).and_then(|mut writer| {
-        writer
-            .write_all(&updated)
-            .and_then(|()| writer.flush())
-            .map_err(|error| format!("Could not upload the new crontab: {error}"))
-    });
+    let StagedCrontab {
+        path: staging,
+        dir: staging_dir,
+        mut writer,
+    } = stage_crontab(&mut remote)?;
+    let uploaded = writer
+        .write_all(&updated)
+        .and_then(|()| writer.flush())
+        .map_err(|error| format!("Could not upload the new crontab: {error}"));
+    drop(writer);
     if let Err(error) = uploaded.and_then(|()| remote.check_cancelled()) {
         remote.remove(&staging);
+        if let Some(dir) = &staging_dir {
+            remote.remove_dir(dir);
+        }
         return Err(error);
     }
     let staging_argument = staging.to_string_lossy().to_string();
@@ -458,6 +520,10 @@ fn change_user_crontab(
         // Скрипт убирает за собой сам; повтор нужен, если он не запускался
         // или ему не хватило программ.
         remote.remove(&staging);
+    }
+    if let Some(dir) = &staging_dir {
+        // Непустой каталог не удалится: в нём осталась копия прежнего crontab.
+        remote.remove_dir(dir);
     }
     Ok(match installed? {
         Install::Written => CronWriteResult::Done,
@@ -909,6 +975,40 @@ mod live_tests {
         assert_eq!(crontab, b"0 1 * * * /backup\n");
         assert_eq!(user_jobs(&crontab).len(), 1);
         assert_eq!(sh(&mut client, "ls -A ~ | grep -c servmgrbox; true"), "0");
+        sh(&mut client, "crontab -r");
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_cron_works_when_the_home_directory_cannot_be_written() {
+        // Служебный пользователь с домом только для чтения: новый crontab
+        // идёт через закрытый каталог в /tmp.
+        let mut root = crate::remote_write::live_tests::connect();
+        root.exec_ok(
+            "deluser --remove-home cronro >/dev/null 2>&1; rm -rf /home/cronro; adduser -D cronro && echo 'cronro:cron-test-1' | chpasswd 2>/dev/null && chown root /home/cronro && chmod 755 /home/cronro",
+        )
+        .unwrap();
+        let mut client = SshClient::connect_for_tests("127.0.0.1:2221", "cronro", "cron-test-1")
+            .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
+        sh(&mut client, "crontab -r 2>/dev/null; true");
+
+        let line = job_line("0 1 * * *", "/backup", true);
+        let added = change_user_crontab(&mut client, &|current| {
+            apply(current, &Change::Add { line: &line })
+        });
+        assert_eq!(added.unwrap(), CronWriteResult::Done);
+        assert_eq!(
+            read_user_crontab(&mut client).unwrap().unwrap(),
+            b"0 1 * * * /backup\n"
+        );
+        assert_eq!(
+            sh(&mut root, "ls -A /tmp | grep -c '^.servmgrbox-'; true"),
+            "0"
+        );
+        assert_eq!(
+            sh(&mut root, "ls -A /home/cronro | grep -c servmgrbox; true"),
+            "0"
+        );
         sh(&mut client, "crontab -r");
     }
 

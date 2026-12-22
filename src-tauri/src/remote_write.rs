@@ -36,6 +36,17 @@ const UPLOAD_NAME: &str = "upload.servmgrbox";
 /// Имя копии прежнего содержимого, которую скрипт оставляет после сбоя.
 const BACKUP_NAME: &str = "backup.servmgrbox";
 
+/// Что делать, если по пути лежит символическая ссылка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Links {
+    /// Писать в файл, на который ссылка указывает; ссылка остаётся ссылкой.
+    /// Для редактора: файл открыт по ссылке осознанно.
+    Follow,
+    /// Отказать. Для загрузки: пользователь подтверждал замену пути, а не
+    /// файла, на который ведёт чужая ссылка.
+    Refuse,
+}
+
 /// Права файла, которого на сервере ещё не было.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NewFileMode {
@@ -104,6 +115,9 @@ pub(crate) trait Remote {
     /// Создаёт каталог, доступный только владельцу. Ошибка, если путь уже
     /// занят.
     fn create_private_dir(&mut self, path: &Path) -> Result<(), String>;
+    /// Получился ли каталог закрытым. На файловых системах, где права задаёт
+    /// монтирование (vfat, CIFS), каталог нельзя закрыть от других.
+    fn is_private_dir(&mut self, path: &Path) -> bool;
     /// Удаляет пустой каталог, если он есть.
     fn remove_dir(&mut self, path: &Path);
     /// Создаёт новый файл, доступный только владельцу. Ошибка, если файл
@@ -206,6 +220,7 @@ pub(crate) fn replace_file(
     target: &Path,
     expected: &Expected,
     new_file_mode: NewFileMode,
+    links: Links,
     fill: &mut dyn FnMut(&mut dyn Write) -> Result<Verify, String>,
 ) -> Result<ReplaceOutcome, String> {
     remote.check_cancelled()?;
@@ -218,27 +233,43 @@ pub(crate) fn replace_file(
         (Expected::Absent, true) => return Ok(ReplaceOutcome::Exists),
         _ => {}
     }
-    // Символическая ссылка раскрывается здесь, поэтому скрипт всегда
-    // получает настоящий файл и ссылка остаётся ссылкой.
-    let real = if exists {
+    // Символическая ссылка раскрывается здесь, поэтому скрипт получает
+    // настоящий файл и ссылка остаётся ссылкой. При `Links::Refuse` путь не
+    // раскрывается вовсе: скрипт сам увидит ссылку и откажет, и между
+    // проверкой и записью её уже не подменить.
+    let real = if exists && links == Links::Follow {
         remote.realpath(target)?
     } else {
         target.to_path_buf()
     };
 
     let beside = real.with_file_name(staging_dir_name());
-    let (dir, mode) = match remote.create_private_dir(&beside) {
+    let created_beside = remote.create_private_dir(&beside).and_then(|()| {
+        if remote.is_private_dir(&beside) {
+            Ok(())
+        } else {
+            // Файловая система не даёт закрыть каталог от других (vfat,
+            // CIFS): держать в нём загрузку нельзя.
+            remote.remove_dir(&beside);
+            Err(format!(
+                "A private upload directory cannot be made next to {}",
+                real.display()
+            ))
+        }
+    });
+    let (dir, mode) = match created_beside {
         Ok(()) => (beside, "auto"),
         Err(beside_error) => {
-            // Каталог недоступен для записи, но сам файл может быть доступен.
-            // Тогда загрузка кладётся в домашний каталог, а целевой файл
-            // переписывается на месте.
-            if !exists {
-                return Err(beside_error);
-            }
+            // Рядом с файлом загрузку положить нельзя: каталог недоступен для
+            // записи или его нельзя закрыть. Тогда она кладётся в домашний
+            // каталог, а целевой файл пишется на месте.
             let elsewhere = remote.home()?.join(staging_dir_name());
             match remote.create_private_dir(&elsewhere) {
-                Ok(()) => (elsewhere, "inplace"),
+                Ok(()) if remote.is_private_dir(&elsewhere) => (elsewhere, "inplace"),
+                Ok(()) => {
+                    remote.remove_dir(&elsewhere);
+                    return Err(beside_error);
+                }
                 Err(_) => return Err(beside_error),
             }
         }
@@ -489,6 +520,14 @@ impl Remote for SshRemote<'_> {
             .map_err(|error| format!("Could not write next to {}: {error}", path.display()))
     }
 
+    fn is_private_dir(&mut self, path: &Path) -> bool {
+        // Проверка по пути годится только для выбора способа записи: сам
+        // скрипт проверяет каталог ещё раз, уже находясь внутри него.
+        self.sftp.lstat(path).is_ok_and(|stat| {
+            stat.is_dir() && matches!(stat.perm.map(|perm| perm & 0o7777), Some(0o700 | 0o2700))
+        })
+    }
+
     fn remove_dir(&mut self, path: &Path) {
         let _ = self.sftp.rmdir(path);
     }
@@ -557,6 +596,8 @@ mod tests {
         cancel_after_upload: Rc<RefCell<bool>>,
         cancelled: Rc<RefCell<bool>>,
         unwritable_dirs: Vec<PathBuf>,
+        /// Каталоги на файловой системе, где права задаёт монтирование.
+        unprotectable_dirs: Vec<PathBuf>,
         upload_refused: bool,
         script: Option<Result<(i32, String, String), String>>,
     }
@@ -654,6 +695,12 @@ mod tests {
             self.dirs.push(path.to_path_buf());
             Ok(())
         }
+        fn is_private_dir(&mut self, path: &Path) -> bool {
+            !self
+                .unprotectable_dirs
+                .iter()
+                .any(|dir| path.parent() == Some(dir.as_path()))
+        }
         fn remove_dir(&mut self, path: &Path) {
             self.calls.push(format!("rmdir {}", path.display()));
             // Как на сервере: непустой каталог не удаляется.
@@ -712,6 +759,7 @@ mod tests {
             Path::new(target),
             &expected,
             NewFileMode::Umask,
+            Links::Follow,
             &mut |writer| {
                 writer
                     .write_all(b"new")
@@ -891,6 +939,7 @@ mod tests {
             Path::new("/etc/app.conf"),
             &Expected::Any,
             NewFileMode::Umask,
+            Links::Follow,
             &mut |_| Err("No space left on device".to_string()),
         );
         assert_eq!(result.unwrap_err(), "No space left on device");
@@ -963,6 +1012,57 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_does_not_resolve_a_link_so_the_script_can_refuse_it() {
+        // Редактор раскрывает ссылку и пишет в её цель...
+        let mut fake = Fake::with_file("/etc/link", b"old");
+        upload(&mut fake, "/etc/link", Expected::Any).unwrap();
+        assert!(fake.kinds().contains(&"realpath"));
+
+        // ...а загрузка отдаёт скрипту исходный путь: тот увидит ссылку сам,
+        // и между проверкой и записью её уже не подменить.
+        let mut fake = Fake::with_file("/etc/link", b"old");
+        replace_file(
+            &mut fake,
+            Path::new("/etc/link"),
+            &Expected::Any,
+            NewFileMode::Umask,
+            Links::Refuse,
+            &mut |writer| {
+                writer
+                    .write_all(b"new")
+                    .map_err(|error| error.to_string())?;
+                Ok(Verify::Size(3))
+            },
+        )
+        .unwrap();
+        assert!(!fake.kinds().contains(&"realpath"));
+        assert!(fake
+            .call("script")
+            .starts_with("script /etc/link /etc/.servmgrbox-"));
+    }
+
+    #[test]
+    fn a_filesystem_that_cannot_hide_a_directory_stages_in_home() {
+        // vfat или CIFS: права задаёт монтирование, каталог рядом с файлом
+        // виден всем. Загрузка уходит в домашний каталог.
+        let mut fake = Fake::with_file("/boot/config.txt", b"old");
+        fake.unprotectable_dirs.push(PathBuf::from("/boot"));
+        fake.script = Some(Ok((0, "inplace\n".to_string(), String::new())));
+        let outcome = upload(&mut fake, "/boot/config.txt", Expected::Any).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: true });
+        let script = fake.call("script");
+        assert!(script.starts_with("script /boot/config.txt /home/deploy/.servmgrbox-"));
+        assert!(script.ends_with(" any size:3 inplace 666"));
+        assert_eq!(fake.staging_files(), 0);
+
+        // Так же создаётся и новый файл.
+        let mut fake = Fake::default();
+        fake.unprotectable_dirs.push(PathBuf::from("/boot"));
+        upload(&mut fake, "/boot/new.txt", Expected::Absent).unwrap();
+        assert!(fake.call("script").ends_with(" absent size:3 inplace 666"));
+    }
+
+    #[test]
     fn a_new_file_follows_the_server_umask_or_stays_private() {
         let mut fake = Fake::default();
         fake.umask = 0o022;
@@ -980,6 +1080,7 @@ mod tests {
             Path::new("/srv/a.txt"),
             &Expected::Absent,
             NewFileMode::Private,
+            Links::Follow,
             &mut |writer| {
                 writer
                     .write_all(b"new")
@@ -1094,6 +1195,7 @@ pub(crate) mod live_tests {
             Path::new(path),
             &expected,
             NewFileMode::Umask,
+            Links::Follow,
             &mut |writer| {
                 writer.write_all(bytes).map_err(|error| error.to_string())?;
                 Ok(Verify::Sha256(sha256_hex(bytes)))
@@ -1129,6 +1231,7 @@ pub(crate) mod live_tests {
             Path::new(path),
             &expected,
             NewFileMode::Umask,
+            Links::Refuse,
             &mut |writer| {
                 let mut sent = 0u64;
                 for (index, chunk) in chunks.iter().enumerate() {
@@ -1383,6 +1486,7 @@ pub(crate) mod live_tests {
             Path::new(&format!("{dir}/again")),
             &Expected::Absent,
             NewFileMode::Private,
+            Links::Follow,
             &mut |writer| {
                 writer
                     .write_all(b"x\n")
@@ -1433,6 +1537,49 @@ pub(crate) mod live_tests {
             "root:app:644"
         );
         assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "page");
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_an_upload_over_a_symbolic_link_is_refused() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "uplink");
+        sh(
+            &mut client,
+            &format!(
+                "echo target >{dir}/real; ln -s real {dir}/link; ln -s /nowhere {dir}/dangling"
+            ),
+        );
+        // С согласием на замену: ни ссылка, ни её цель не меняются.
+        let outcome = upload(
+            &mut client,
+            &format!("{dir}/link"),
+            true,
+            &[b"mine\n"],
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(&outcome, ReplaceOutcome::Refused { message } if message.contains("symbolic link")),
+            "{outcome:?}"
+        );
+        assert_eq!(sh(&mut client, &format!("readlink {dir}/link")), "real");
+        assert_eq!(get(&mut client, &format!("{dir}/real")), b"target\n");
+        // Без согласия ссылка считается занятым именем, даже висячая.
+        for name in ["link", "dangling"] {
+            let outcome = upload(
+                &mut client,
+                &format!("{dir}/{name}"),
+                false,
+                &[b"mine\n"],
+                None,
+            );
+            assert_eq!(outcome.unwrap(), ReplaceOutcome::Exists, "{name}");
+        }
+        assert_eq!(
+            sh(&mut client, &format!("ls -A {dir} | sort | tr '\\n' ' '")),
+            "dangling link real"
+        );
     }
 
     #[test]

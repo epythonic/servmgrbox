@@ -9,6 +9,7 @@
  *   __fake.next[command] = (args) => result   разовый ответ на команду
  *   __fake.hold(command)                      задержать ответ на команду
  *   __fake.release(command)                   отпустить задержанный ответ
+ *   __fake.emit(event, payload)               послать интерфейсу событие Tauri
  */
 (() => {
   const now = new Date().toISOString();
@@ -22,6 +23,8 @@
     cron: [],
     next: {},
     held: {},
+    /** Обработчики событий Tauri, на которые подписался интерфейс. */
+    listeners: {},
   };
   window.__fake = fake;
   let shaCounter = 1;
@@ -37,11 +40,13 @@
     delete fake.held[command];
     held?.open();
   };
+  /** Посылает интерфейсу событие так, как это сделал бы Tauri (например, перетаскивание файла в окно). */
+  fake.emit = (event, payload) => fake.listeners[event]?.({ event, id: 1, payload });
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
 
   const handlers = {
-    get_state: () => ({ version: 1, sshKeys: [], sshConfigEntries: [], servers: [{ id: "s1", name: "Test", host: "localhost", username: "root", port: 2221, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now }] }),
+    get_state: () => ({ version: 1, sshKeys: [], sshConfigEntries: [], servers: [{ id: "s1", name: "Test", host: "localhost", username: "root", port: 2221, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now }, { id: "s2", name: "Other", host: "localhost", username: "root", port: 2222, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now }] }),
     get_credential_status: () => ({ configured: true, unlocked: true }),
     connect_server: ({ serverId }) => ({ serverId, connectedAt: now }),
     disconnect_server: () => null,
@@ -72,6 +77,7 @@
     get_cron_jobs: () => fake.cron.map((job) => ({ ...job })),
     save_cron_job: () => ({ status: "done" }),
     cron_action: () => ({ status: "done" }),
+    upload_path: ({ localPath }) => ({ transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
     get_firewall: () => ({ available: false, active: false, rules: [] }),
   };
 
@@ -82,6 +88,7 @@
     convertFileSrc: (path) => path,
     invoke: async (command, args) => {
       fake.calls.push({ command, args });
+      if (command === "plugin:event|listen") { fake.listeners[args.event] = window[`_${args.handler}`]; return args.handler; }
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;
       if (fake.next[command]) { const once = fake.next[command]; delete fake.next[command]; return once(args ?? {}); }

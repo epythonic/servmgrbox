@@ -342,4 +342,19 @@ out=$(sh $S $d/gone $up any size:4 auto 600); rc=$?
 expect "exit status" 0 $rc
 expect "mode" 600 "$(stat -c %a $d/gone)"
 
+echo "33. a new file is created by copying when the upload cannot sit next to it"
+d=$W/s33; mkdir $d $W/home33; stage $W/home33; fill new
+out=$(sh $S $d/fresh $up absent size:4 inplace 640); rc=$?
+expect "exit status" 0 $rc
+expect "content" new "$(cat $d/fresh)"
+expect "mode" 640 "$(stat -c %a $d/fresh)"
+expect "no leftovers" 0 "$(leftovers $W/home33)"
+stage $W/home33; fill mine
+out=$(sh $S $d/fresh $up absent size:5 inplace 644); rc=$?
+expect "an existing file is not replaced" "10 exists" "$rc $out"
+expect "its content is kept" new "$(cat $d/fresh)"
+ln -s $W/s33-elsewhere $d/dangling; stage $W/home33; fill mine
+out=$(sh $S $d/dangling $up absent size:5 inplace 644); rc=$?
+expect "a dangling link is not followed" "10 no" "$rc $([ -e $W/s33-elsewhere ] && echo yes || echo no)"
+
 exit $failed

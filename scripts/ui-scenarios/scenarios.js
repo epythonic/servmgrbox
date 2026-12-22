@@ -284,6 +284,101 @@
     check("cron: declining sends nothing", fake.argsOf("cron_action").length === before);
   }
 
+  const serverItem = (id) => `.server-item[data-server-id="${id}"]`;
+  /** Открывает другой сервер и ждёт, пока его экран загрузится. */
+  const switchTo = async (id) => {
+    await click(serverItem(id));
+    await until(() => $(`${serverItem(id)}.active`) && !$('[data-action="cancel-operation"]'), `server ${id} to open`);
+    await pause();
+  };
+  const drop = async (path) => { fake.emit("tauri://drag-drop", { paths: [path] }); await pause(); };
+  const uploads = () => fake.argsOf("upload_path");
+  const conflict = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/etc/app.conf"], count: 1 }; };
+  const notice = () => `${text(".error-state")}${text(".inline-error")}`;
+
+  /**
+   * Действие начато на одном сервере, а ответ пришёл, когда открыт другой:
+   * вопросы и перечитывание списков не должны попадать на чужой сервер, а
+   * исход должен называть сервер, к которому относится.
+   */
+  async function otherServerScenarios() {
+    // Загрузка: вопрос о замене относится к серверу, на который шла загрузка.
+    await switchTo("s1");
+    await showFiles();
+    let before = uploads().length;
+    fake.next.upload_path = conflict;
+    await drop("/local/app.conf");
+    await until(() => $("[data-app-dialog]"), "the replace dialog");
+    check("upload: an existing file asks before replacing", text("[data-app-dialog] h2").includes("Replace remote files?"));
+    await acceptDialog();
+    await until(() => uploads().length === before + 2, "the second upload");
+    const [first, second] = uploads().slice(-2);
+    check("upload: the retry goes to the same server and folder with overwrite", second.serverId === first.serverId && second.remotePath === first.remotePath && second.overwrite === true && first.overwrite === false, JSON.stringify(second));
+
+    before = uploads().length;
+    fake.hold("upload_path");
+    fake.next.upload_path = conflict;
+    await drop("/local/app.conf");
+    await switchTo("s2");
+    fake.release("upload_path");
+    await pause(200);
+    check("upload: the replace question is not asked on another server", !$("[data-app-dialog]"), text("[data-app-dialog] h2"));
+    check("upload: nothing is uploaded again after the server changed", uploads().length === before + 1, String(uploads().length - before));
+    check("upload: the outcome names the server it belongs to", notice().includes("On Test:") && notice().includes("nothing was uploaded"), notice());
+    if ($("[data-app-dialog]")) await declineDialog();
+
+    // Отмена загрузки: часть файлов могла быть записана, поэтому список перечитывается.
+    await switchTo("s1");
+    await showFiles();
+    const listed = fake.argsOf("list_remote_files").length;
+    fake.next.upload_path = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    await drop("/local/folder");
+    await until(() => text(".app-toast").includes("Upload cancelled"), "the cancellation notice");
+    check("upload: a cancelled upload says that uploaded files stay", text(".app-toast").includes("already uploaded stay on the server"), text(".app-toast"));
+    await until(() => fake.argsOf("list_remote_files").length > listed, "the folder to be read again");
+    check("upload: the folder is read again after a cancelled upload", true);
+
+    // Cron: исход действия на одном сервере не показывается как событие другого.
+    await click('[data-view="cron"]');
+    await until(() => $("[data-cron-action]"), "the cron list");
+    fake.hold("cron_action");
+    fake.next.cron_action = () => ({ status: "gone" });
+    await click('[data-cron-action="disable"]');
+    await switchTo("s2");
+    const cronReads = fake.argsOf("get_cron_jobs").length;
+    fake.release("cron_action");
+    await pause(200);
+    check("cron: the outcome on another server names the server", notice().includes("On Test:") && notice().includes("no longer in the crontab"), notice());
+    check("cron: the other server's view is not reloaded for it", fake.argsOf("get_cron_jobs").length === cronReads);
+
+    // Ключи: вопрос о последнем ключе не задаётся на другом сервере.
+    await switchTo("s1");
+    fake.keys = sampleKeys().slice(0, 1);
+    await showKeys();
+    const keyCalls = fake.argsOf("authorized_key_action").length;
+    await removeKey(fake.keys[0].id);
+    fake.hold("authorized_key_action");
+    await acceptDialog();
+    await switchTo("s2");
+    fake.release("authorized_key_action");
+    await pause(200);
+    check("keys: the last-key question is not asked on another server", !$("[data-app-dialog]"), text("[data-app-dialog] h2"));
+    check("keys: no confirmed removal is sent after the server changed", fake.argsOf("authorized_key_action").length === keyCalls + 1 && fake.keys.length === 1);
+    if ($("[data-app-dialog]")) await declineDialog();
+
+    await switchTo("s1");
+    fake.keys = sampleKeys();
+    await showKeys();
+    fake.hold("authorized_key_action");
+    fake.next.authorized_key_action = () => ({ status: "changed" });
+    await removeKey(fake.keys[0].id);
+    await acceptDialog();
+    await switchTo("s2");
+    fake.release("authorized_key_action");
+    await pause(200);
+    check("keys: 'key file changed' on another server names the server", notice().includes("On Test:") && notice().includes("key file changed on the server"), notice());
+  }
+
   /** Показывает итог в углу страницы. */
   function showPanel() {
     const panel = document.createElement("pre");
@@ -302,6 +397,7 @@
       await editorScenarios();
       await keyScenarios();
       await cronScenarios();
+      await otherServerScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

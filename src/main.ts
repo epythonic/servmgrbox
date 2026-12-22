@@ -2040,6 +2040,18 @@ async function duplicateServer(serverId: string): Promise<void> {
   } catch (error) { setError(error); }
 }
 
+/**
+ * Показывает исход действия, начатого на сервере, с которого пользователь уже
+ * ушёл. Окна и списки текущего сервера не трогаются, а в сообщении назван
+ * сервер, к которому оно относится: иначе итог чужого действия выглядел бы
+ * как событие на сервере, открытом сейчас.
+ */
+function reportForOtherServer(serverId: string, message: string): void {
+  const name = snapshot.servers.find((server) => server.id === serverId)?.name ?? "another server";
+  errorMessage = `On ${name}: ${message}`;
+  render();
+}
+
 /** Что показать, когда crontab или задача изменились на сервере и запись не состоялась. */
 function cronConflictMessage(result: CronWriteResult): string {
   return result.status === "gone"
@@ -2054,16 +2066,22 @@ function cronConflictMessage(result: CronWriteResult): string {
  */
 async function saveCronForm(form: HTMLFormElement): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
   const data = new FormData(form);
   cronDraft = { schedule: String(data.get("schedule") ?? ""), command: String(data.get("command") ?? ""), enabled: data.get("enabled") === "on" };
   cronFormError = "";
   try {
-    const result = await invokeCommand<CronWriteResult>("save_cron_job", { serverId: activeServerId, input: { id: editingCron?.id, ...cronDraft } });
+    const result = await invokeCommand<CronWriteResult>("save_cron_job", { serverId, input: { id: editingCron?.id, ...cronDraft } });
+    if (activeServerId !== serverId) {
+      if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
+      return;
+    }
     modal = null; editingCron = null; cronDraft = null;
     await loadActiveView();
     if (result.status !== "done") { errorMessage = cronConflictMessage(result); render(); }
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
     cronFormError = errorText(error);
     if (modal === "cron") render(); else setError(error);
   }
@@ -2072,14 +2090,21 @@ async function saveCronForm(form: HTMLFormElement): Promise<void> {
 /** Включает, отключает или удаляет задачу и показывает список таким, каков он на сервере. */
 async function runCronAction(id: string, action: string): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
   if (action === "delete" && !await confirm("Delete this cron job?", { title: "Delete cron job", kind: "warning" })) return;
+  if (activeServerId !== serverId) return;
   try {
-    const result = await invokeCommand<CronWriteResult>("cron_action", { serverId: activeServerId, id, action });
+    const result = await invokeCommand<CronWriteResult>("cron_action", { serverId, id, action });
+    if (activeServerId !== serverId) {
+      if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
+      return;
+    }
     await loadActiveView();
     if (result.status !== "done") { errorMessage = cronConflictMessage(result); render(); }
   } catch (error) {
     // Сначала показываем, что на сервере сейчас, затем причину отказа.
     if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
     await loadActiveView();
     setError(error);
   }
@@ -2732,14 +2757,31 @@ async function uploadLocalFolder(): Promise<void> {
   for (const path of selected) await transferUpload(path);
 }
 
+/**
+ * Загружает файл или папку в текущий каталог сервера. Сервер и каталог
+ * запоминаются до первого вызова: вопрос о замене и повторная загрузка
+ * относятся к ним, даже если пользователь за это время открыл другой сервер.
+ */
 async function transferUpload(localPath: string): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
+  const targetPath = remotePath;
+  const stillHere = (): boolean => activeServerId === serverId && remotePath === targetPath;
+  const refresh = async (): Promise<void> => { if (stillHere()) await loadFiles(); };
+  /** Отмена пришла от бэкенда; часть файлов папки могла быть уже записана, поэтому список перечитывается. */
+  const cancelled = async (): Promise<void> => {
+    transfer = null;
+    syncTransferToast();
+    showToast("Upload cancelled. Files that were already uploaded stay on the server.", "info");
+    await refresh().catch(() => undefined);
+  };
   transfer = { transferId: "pending", direction: "upload", path: localPath, completedBytes: 0, totalBytes: 0, completedFiles: 0, totalFiles: 0, done: false };
   syncTransferToast();
   try {
-    transfer = await invokeCommand<TransferProgress>("upload_path", { serverId: activeServerId, localPath, remotePath, overwrite: false });
-    await loadFiles();
+    transfer = await invokeCommand<TransferProgress>("upload_path", { serverId, localPath, remotePath: targetPath, overwrite: false });
+    await refresh();
   } catch (error) {
+    if (error instanceof OperationCancelledError) { await cancelled(); return; }
     const conflict = error !== null && typeof error === "object" && (error as { kind?: unknown }).kind === "uploadConflict"
       ? error as { paths?: unknown; count?: unknown }
       : null;
@@ -2748,20 +2790,26 @@ async function transferUpload(localPath: string): Promise<void> {
       const count = typeof conflict.count === "number" ? conflict.count : paths.length;
       const listed = paths.map((path) => `• ${path}`).join("\n");
       const remaining = count > paths.length ? `\n…and ${count - paths.length} more.` : "";
-      if (await confirm(`${count} remote ${count === 1 ? "file already exists" : "files already exist"}. Replace ${count === 1 ? "it" : "them"}?\n${listed}${remaining}`, { title: "Replace remote files?", kind: "warning" })) {
+      // Вопрос о замене задаётся только на том сервере и в той папке, куда шла загрузка.
+      const agreed = stillHere()
+        && await confirm(`${count} remote ${count === 1 ? "file already exists" : "files already exist"}. Replace ${count === 1 ? "it" : "them"}?\n${listed}${remaining}`, { title: "Replace remote files?", kind: "warning" })
+        && stillHere();
+      if (agreed) {
         try {
-          transfer = await invokeCommand<TransferProgress>("upload_path", { serverId: activeServerId, localPath, remotePath, overwrite: true });
-          await loadFiles();
+          transfer = await invokeCommand<TransferProgress>("upload_path", { serverId, localPath, remotePath: targetPath, overwrite: true });
+          await refresh();
         } catch (retryError) {
+          if (retryError instanceof OperationCancelledError) { await cancelled(); return; }
           transfer = { ...transfer, done: true, error: errorText(retryError) };
-          setError(retryError);
+          if (activeServerId === serverId) setError(retryError); else reportForOtherServer(serverId, errorText(retryError));
         }
       } else {
         transfer = null;
+        if (activeServerId !== serverId) reportForOtherServer(serverId, `${count} ${count === 1 ? "file already exists" : "files already exist"} in ${targetPath}, so nothing was uploaded.`);
       }
     } else {
       transfer = { ...transfer, done: true, error: errorText(error) };
-      setError(error);
+      if (activeServerId === serverId) setError(error); else reportForOtherServer(serverId, errorText(error));
     }
   }
   if (transfer?.done) {
@@ -3183,37 +3231,61 @@ async function submitFirewallForm(form: HTMLFormElement, submitter: HTMLButtonEl
   const data = new FormData(form); await runFirewallAction(submitter?.value || "allow", Number(data.get("port")), String(data.get("protocol") ?? "tcp"), String(data.get("source") ?? "").trim());
 }
 
+/** Текст о том, что `authorized_keys` изменился на сервере за время действия и ничего не записано. */
+const keyFileChangedMessage = "The key file changed on the server while it was being edited, so nothing was written. Refresh this view, check the keys and try again.";
+/** Текст о том, что удаляемого ключа в файле на сервере уже нет. */
+const keyGoneMessage = "That key is no longer in the key file on the server. Refresh this view to see the keys that are there now.";
+
+/** Добавляет открытый ключ, который вводит пользователь, в `authorized_keys` активного сервера. */
 async function addAuthorizedKey(): Promise<void> {
-  if (!activeServerId) return; const key = await requestTextInput({ title: "Add authorized key", label: "OpenSSH public key", defaultValue: "", multiline: true, placeholder: "ssh-ed25519 AAAA…" }); if (!key) return;
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const key = await requestTextInput({ title: "Add authorized key", label: "OpenSSH public key", defaultValue: "", multiline: true, placeholder: "ssh-ed25519 AAAA…" });
+  if (!key || activeServerId !== serverId) return;
   try {
-    const result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId: activeServerId, action: "add", key: key.trim() });
+    const result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "add", key: key.trim() });
+    if (activeServerId !== serverId) {
+      if (result.status === "changed") reportForOtherServer(serverId, keyFileChangedMessage);
+      return;
+    }
     await loadAdministrationTab();
     if (result.status === "alreadyPresent") showToast("That key is already authorized", "info");
-    else if (result.status === "changed") reportKeyFileChanged();
-  } catch (error) { setError(error); }
+    else if (result.status === "changed") { errorMessage = keyFileChangedMessage; render(); }
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) reportForOtherServer(serverId, errorText(error)); else setError(error);
+  }
 }
 
-/** Сообщает, что `authorized_keys` изменился на сервере за время действия и ничего не записано. */
-function reportKeyFileChanged(): void {
-  errorMessage = "The key file changed on the server while it was being edited, so nothing was written. Refresh this view, check the keys and try again.";
-  render();
-}
-
+/** Удаляет ключ после подтверждения; для последнего ключа на сервере спрашивает ещё раз. */
 async function removeAuthorizedKey(id: string): Promise<void> {
-  if (!activeServerId) return; const key = authorizedKeys.find((item) => item.id === id); if (!key || !await confirm(`Remove ${key.fingerprint}? Make sure another login method works first.`, { title: "Remove authorized key", kind: "warning" })) return;
+  if (!activeServerId) return;
   const serverId = activeServerId;
+  const key = authorizedKeys.find((item) => item.id === id);
+  if (!key || !await confirm(`Remove ${key.fingerprint}? Make sure another login method works first.`, { title: "Remove authorized key", kind: "warning" })) return;
+  if (activeServerId !== serverId) return;
   try {
     let result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id });
     if (result.status === "lastKey") {
+      // Вопрос о последнем ключе относится к серверу, на котором начато удаление: на другом экране его не задают.
+      if (activeServerId !== serverId) return;
       // О том, что ключ последний, говорит сервер, а не список на экране.
       const proceed = await confirm(`${key.fingerprint} is the last authorized key on this server. After removing it nobody can sign in with a key, and if password sign-in is off you will be locked out.`, { title: "Remove the last key?", kind: "warning", confirmLabel: "Remove the last key", cancelLabel: "Keep it" });
-      if (!proceed || activeServerId !== serverId) { await loadAdministrationTab(); return; }
+      if (activeServerId !== serverId) return;
+      if (!proceed) { await loadAdministrationTab(); return; }
       result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id, confirmLast: true });
     }
+    const message = result.status === "notFound" ? keyGoneMessage : result.status === "changed" ? keyFileChangedMessage : "";
+    if (activeServerId !== serverId) {
+      if (message) reportForOtherServer(serverId, message);
+      return;
+    }
     await loadAdministrationTab();
-    if (result.status === "notFound") { errorMessage = "That key is no longer in the key file on the server. Refresh this view to see the keys that are there now."; render(); }
-    else if (result.status === "changed") reportKeyFileChanged();
-  } catch (error) { setError(error); }
+    if (message) { errorMessage = message; render(); }
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) reportForOtherServer(serverId, errorText(error)); else setError(error);
+  }
 }
 
 async function runQuickAction(action: string): Promise<void> {

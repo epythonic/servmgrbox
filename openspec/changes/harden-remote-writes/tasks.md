@@ -76,6 +76,18 @@
 - [x] 9.7 Убрать двойной комментарий над `saveEditor`, добавить комментарии к новым тестам в `ssh.rs`. Проверка: `npm run check` проходит.
 - [x] 9.8 Повторить сквозную проверку из группы 8. Проверка: всё проходит, новых предупреждений clippy нет.
 
+## 10. Третье ревью
+
+- [x] 10.1 Отказ писать поверх ссылки выносит скрипт: `Links::Refuse` (решение 16). Проверка: тест `an_upload_does_not_resolve_a_link_so_the_script_can_refuse_it`, живой тест `live_an_upload_over_a_symbolic_link_is_refused`.
+- [x] 10.2 Каталог, который нельзя закрыть: запасной путь через домашний каталог и создание файла копированием (решение 17). Проверка: тест `a_filesystem_that_cannot_hide_a_directory_stages_in_home`, `file-scenarios.sh` 33. На настоящем vfat не проверялось.
+- [x] 10.3 Crontab без записи в домашний каталог (решение 18). Проверка: живой тест `live_cron_works_when_the_home_directory_cannot_be_written`.
+- [x] 10.4 Вопрос о замене и повторная загрузка относятся к серверу и папке, куда шла загрузка (решение 19). Проверка: сценарии интерфейса «upload: the replace question is not asked on another server», «nothing is uploaded again after the server changed»; на прежнем коде они падают.
+- [x] 10.5 Исход действий с cron и ключами не показывается как событие другого сервера (решение 19). Проверка: сценарии интерфейса «cron: the outcome on another server names the server», «keys: the last-key question is not asked on another server», «keys: 'key file changed' on another server names the server».
+- [x] 10.6 Отменённая загрузка сообщает, что переданные файлы остались, и перечитывает папку. Проверка: сценарии интерфейса «upload: a cancelled upload says that uploaded files stay», «the folder is read again after a cancelled upload».
+- [x] 10.7 Комментарии к `upload_file`, `upload_directory`, `ensure_remote_directory` и к функциям скриптов. Проверка: `npm run check` проходит.
+- [x] 10.8 Записать в `docs/AUDIT.md` находки, существовавшие до ветки: запрос мастер-пароля или ключа хоста закрывает редактор; загрузка папки идёт по ссылкам на каталоги. Проверка: разделы 1.3 и 1.6 их называют.
+- [x] 10.9 Повторить сквозную проверку из группы 8. Проверка: всё проходит, новых предупреждений clippy нет.
+
 ## Находки ревью и чем они закрыты
 
 Все 14 находок подтвердились: 1, 2, 9, 10, 12, 13 — запуском прежнего скрипта в контейнерах и на тестовом сервере, 11 — прогоном сценариев интерфейса на прежнем коде, остальные — тестами, которые описывают исправленное поведение.
