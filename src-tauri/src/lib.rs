@@ -66,6 +66,10 @@ pub(crate) enum AppError {
         paths: Vec<String>,
         count: usize,
     },
+    /// Операция отменена до того, как что-либо изменила на сервере.
+    Cancelled {
+        message: String,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -96,6 +100,11 @@ struct UploadConflictPayload {
 
 impl From<String> for AppError {
     fn from(value: String) -> Self {
+        // Сравнение целиком: текст с сервера, в котором эти слова встречаются
+        // внутри другого сообщения, отменой не считается.
+        if value == ssh::OPERATION_CANCELLED {
+            return AppError::Cancelled { message: value };
+        }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
                 return AppError::HostKeyMismatch {
@@ -1533,4 +1542,30 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running servmgrbox application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Отменой считается только сообщение, целиком равное служебному тексту
+    /// отмены. Текст, где те же слова пришли с сервера внутри другой ошибки,
+    /// остаётся обычной ошибкой и будет показан пользователю.
+    #[test]
+    fn only_the_exact_cancellation_message_becomes_the_cancelled_kind() {
+        assert!(matches!(
+            AppError::from(ssh::OPERATION_CANCELLED.to_string()),
+            AppError::Cancelled { .. }
+        ));
+        for text in [
+            "The server said: Operation cancelled",
+            "Operation cancelled by quota daemon",
+            "operation cancelled",
+        ] {
+            assert!(
+                matches!(AppError::from(text.to_string()), AppError::Message { .. }),
+                "{text}"
+            );
+        }
+    }
 }

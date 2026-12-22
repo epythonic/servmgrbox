@@ -86,7 +86,7 @@ rm -rf $d
 echo "9. sha256sum is not installed"
 d=$W/s9; mkdir $d; echo old >$d/f; stage $d; fill new
 mkdir /nosha
-for tool in sh stat mv cp cat chmod chown rm rmdir ls id; do ln -s "$(command -v $tool)" /nosha/$tool; done
+for tool in sh stat mv cp cat chmod chown rm rmdir ls id ln; do ln -s "$(command -v $tool)" /nosha/$tool; done
 err=$(PATH=/nosha sh $S $d/f $up any size:4 auto 2>&1 >/dev/null); rc=$?
 expect "exit status" 11 $rc
 expect "names the program" "The server has no sha256sum command" "$err"
@@ -213,7 +213,7 @@ fi
 echo "21. without getfacl the file is still replaced whole"
 d=$W/s21; mkdir $d; echo old >$d/f; stage $d; fill new
 mkdir /nofacl
-for tool in sh sha256sum stat mv cp cat chmod chown rm rmdir ls id; do ln -s "$(command -v $tool)" /nofacl/$tool; done
+for tool in sh sha256sum stat mv cp cat chmod chown rm rmdir ls id ln; do ln -s "$(command -v $tool)" /nofacl/$tool; done
 out=$(PATH=/nofacl sh $S $d/f $up any size:4 auto); rc=$?
 expect "exit status" 0 $rc
 expect "atomic replace" replaced "$out"
@@ -275,5 +275,71 @@ expect "exit status" 14 $rc
 expect "old content back" "$old" "$(sum $d/f)"
 expect "backup path reported" "$up/backup.servmgrbox" "$out"
 expect "backup holds the old content" "$old" "$(sum "$up/backup.servmgrbox" 2>/dev/null)"
+
+echo "26. a new file is created with the permissions it was given"
+d=$W/s26; mkdir $d; stage $d; fill new
+out=$(sh $S $d/fresh $up absent size:4 auto 640); rc=$?
+expect "exit status" 0 $rc
+expect "says created" replaced "$out"
+expect "content" new "$(cat $d/fresh)"
+expect "mode" 640 "$(stat -c %a $d/fresh)"
+expect "one name only" 1 "$(stat -c %h $d/fresh)"
+expect "no leftovers" 0 "$(leftovers $d)"
+
+echo "27. creating never replaces a file that is already there"
+d=$W/s27; mkdir $d; echo theirs >$d/taken; stage $d; fill mine
+out=$(sh $S $d/taken $up absent size:5 auto 644); rc=$?
+expect "exit status" 10 $rc
+expect "says exists" exists "$out"
+expect "their content kept" theirs "$(cat $d/taken)"
+expect "no leftovers" 0 "$(leftovers $d)"
+
+echo "28. a file that appears at the last moment is not replaced either"
+d=$W/s28; mkdir $d; stage $d; fill mine
+race_before ln 1 "echo theirs >$d/late"
+out=$(PATH=$RACE_BIN:$PATH sh $S $d/late $up absent size:5 auto 644); rc=$?
+expect "the file appeared" yes "$(race_fired && echo yes || echo no)"
+expect "exit status" 10 $rc
+expect "says exists" exists "$out"
+expect "their content kept" theirs "$(cat $d/late)"
+race_reset
+
+echo "29. a dangling link where the new file should go is not followed"
+d=$W/s29; mkdir $d; ln -s $W/s29-elsewhere $d/name; stage $d; fill mine
+out=$(sh $S $d/name $up absent size:5 auto 644); rc=$?
+expect "exit status" 10 $rc
+expect "nothing created through the link" no "$([ -e $W/s29-elsewhere ] && echo yes || echo no)"
+
+echo "30. root creates a file in another user's directory; the owner swaps the upload for a link"
+d=$W/s30; mkdir $d; chown owner1 $d
+echo rootsecret >$W/victim30; chmod 600 $W/victim30
+stage $d; fill new
+as owner1 "mv $up $d/aside && mkdir -m 700 $up && ln -s $W/victim30 $up/upload.servmgrbox"
+sh $S $d/fresh $up absent size:4 auto 644 >/dev/null 2>&1; rc=$?
+expect "exit status" 12 $rc
+expect "victim mode" "root:600" "$(stat -c '%U:%a' $W/victim30)"
+expect "nothing created" no "$([ -e $d/fresh ] && echo yes || echo no)"
+stage $d; fill new
+race_before chmod 1 "su owner1 -s /bin/sh -c 'mv $up $d/aside2 && mkdir -m 700 $up && ln -s $W/victim30 $up/upload.servmgrbox'"
+out=$(PATH=$RACE_BIN:$PATH sh $S $d/fresh $up absent size:4 auto 644 2>/dev/null); rc=$?
+expect "the swap happened" yes "$(race_fired && echo yes || echo no)"
+expect "victim mode after the late swap" "root:600" "$(stat -c '%U:%a' $W/victim30)"
+expect "the file was created with its own permissions" "root:644" "$(stat -c '%U:%a' $d/fresh 2>/dev/null)"
+race_reset
+
+echo "31. a new file in a setgid directory gets the directory's group"
+d=$W/s31; mkdir $d; chown owner1:shared $d; chmod 2775 $d
+stage $d deploy1; fill new deploy1
+expect "the upload directory inherited setgid" 2700 "$(stat -c %a $up)"
+out=$(as deploy1 "sh $S $d/page $up absent size:4 auto 640"); rc=$?
+expect "exit status" 0 $rc
+expect "owner, group, mode" "deploy1:shared:640" "$(stat -c '%U:%G:%a' $d/page)"
+expect "no leftovers" 0 "$(leftovers $d)"
+
+echo "32. a file that vanished is created again with the given permissions"
+d=$W/s32; mkdir $d; stage $d; fill new
+out=$(sh $S $d/gone $up any size:4 auto 600); rc=$?
+expect "exit status" 0 $rc
+expect "mode" 600 "$(stat -c %a $d/gone)"
 
 exit $failed

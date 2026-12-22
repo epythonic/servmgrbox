@@ -36,7 +36,14 @@ stage() {
   stage_count=$((stage_count + 1))
   up="$1/.servmgrbox-$stage_count"
   upload="$up/upload.servmgrbox"
-  if [ -n "$2" ]; then as "$2" "mkdir -m 700 '$up'"; else mkdir -m 700 "$up"; fi
+  # Приложение создаёт каталог одним вызовом mkdir с правами 700. У оболочки
+  # такого вызова нет, поэтому лишние права снимаются следом через `go-rwx`: такой вызов,
+  # в отличие от числового, не трогает унаследованный бит setgid.
+  if [ -n "$2" ]; then
+    as "$2" "mkdir '$up' && chmod go-rwx '$up'"
+  else
+    mkdir "$up" && chmod go-rwx "$up"
+  fi
 }
 # fill TEXT [USER]: записать строку в загрузку
 fill() {

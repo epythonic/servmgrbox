@@ -2904,6 +2904,15 @@ fn upload_file(
     if destination.file_name().is_none_or(|name| name.is_empty()) {
         return Err("Choose a remote file destination".to_string());
     }
+    // Загрузка не идёт по символической ссылке. Диалог замены показывает
+    // только путь ссылки, а записано было бы в файл, на который она указывает:
+    // так чужая ссылка в каталоге направила бы загрузку от root куда угодно.
+    if remote.is_link(destination)? {
+        return Err(format!(
+            "{} is a symbolic link, and uploading over it would write into the file it points to. Upload to that file itself, or delete the link first.",
+            destination.display()
+        ));
+    }
     // Без `overwrite` существующий файл не заменяется никогда, даже если он
     // появился уже после проверки конфликтов.
     let expected = if overwrite {

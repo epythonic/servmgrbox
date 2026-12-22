@@ -1,18 +1,21 @@
 # Заменяет файл на сервере новым содержимым, которое уже загружено.
 #
-#   sh -s -- TARGET DIR EXPECT VERIFY MODE
+#   sh -s -- TARGET DIR EXPECT VERIFY MODE NEWMODE
 #
 #   TARGET  заменяемый файл: настоящий путь, не символическая ссылка
 #   DIR     закрытый каталог (права 700, владелец — подключённый пользователь),
 #           в котором лежит загрузка под именем upload.servmgrbox
-#   EXPECT  sha256, который TARGET должен иметь сейчас, или "any" без проверки
+#   EXPECT  sha256, который TARGET должен иметь сейчас; "any" без проверки;
+#           "absent", если TARGET быть не должно и его нужно создать
 #   VERIFY  "sha256:<hex>" или "size:<bytes>": какой должна быть загрузка
 #   MODE    "auto" или "inplace", когда DIR лежит не в каталоге TARGET
+#   NEWMODE права для файла, которого раньше не было, например 644
 #
 # Код возврата. При успехе в stdout ещё печатается "replaced" или "inplace";
 # код 0 без этого слова значит, что скрипт не выполнялся.
 #   0   записано
-#   10  TARGET не тот, что указан в EXPECT; в stdout его sha256 или "missing"
+#   10  TARGET не тот, что указан в EXPECT; в stdout его sha256, "missing"
+#       или "exists" (при EXPECT "absent" файл уже есть)
 #   11  нет нужной программы; ничего не изменено
 #   12  загрузка не дошла целиком или DIR не тот; ничего не изменено
 #   13  не удалось сделать копию; ничего не изменено
@@ -40,6 +43,7 @@ main() {
   expect=$3
   verify=$4
   mode=$5
+  newmode=$6
   upload=./upload.servmgrbox
   backup=./backup.servmgrbox
   backup_path="$dir/backup.servmgrbox"
@@ -63,7 +67,7 @@ main() {
     exit "$1"
   }
 
-  for tool in sha256sum stat mv cp cat chmod chown rm rmdir ls id; do
+  for tool in sha256sum stat mv cp cat chmod chown rm rmdir ls id ln; do
     command -v "$tool" >/dev/null 2>&1 || {
       echo "The server has no $tool command" >&2
       leave 11
@@ -71,11 +75,16 @@ main() {
   done
 
   me=$(id -u)
-  [ "$(stat -c '%u:%a' . 2>/dev/null)" = "$me:700" ] || {
-    # Каталог не наш: его подменили. Ничего в нём не трогаем.
-    echo "The upload directory is not private" >&2
-    exit 12
-  }
+  # Каталог внутри каталога с битом setgid наследует этот бит и группу; так
+  # и новый файл получит группу каталога, как при обычном создании.
+  case "$(stat -c '%u:%a' . 2>/dev/null)" in
+    "$me:700" | "$me:2700") ;;
+    *)
+      # Каталог не наш: его подменили. Ничего в нём не трогаем.
+      echo "The upload directory is not private" >&2
+      exit 12
+      ;;
+  esac
 
   sum_of() {
     sum_line=$(sha256sum <"$1") || return 1
@@ -117,12 +126,53 @@ main() {
     *) leave 12 ;;
   esac
 
+  # Права нового файла выставляются здесь, по относительному имени внутри
+  # закрытого каталога: по пути их мог бы перенаправить владелец каталога.
+  new_rights() {
+    case "$newmode" in
+      [0-7][0-7][0-7]) chmod "$newmode" "$upload" 2>/dev/null || leave 16 ;;
+      *)
+        echo "No permissions were given for the new file" >&2
+        leave 16
+        ;;
+    esac
+  }
+
+  if [ "$expect" = absent ]; then
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      echo exists
+      leave 10
+    fi
+    [ "$mode" = auto ] || leave 16
+    new_rights
+    # Жёсткая ссылка не заменяет существующий файл: если он появился за это
+    # время, ln откажет. -T не даёт положить файл внутрь каталога или пойти
+    # по ссылке, оказавшейся на месте цели.
+    if ln -T "$upload" "$target" 2>/dev/null; then
+      echo replaced
+      leave 0
+    fi
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      echo exists
+      leave 10
+    fi
+    # Файловая система без жёстких ссылок: остаётся переименование. Оно
+    # заменило бы файл, появившийся в это мгновение, но другого способа нет.
+    mv -fT "$upload" "$target" 2>/dev/null || {
+      echo "The file could not be created" >&2
+      leave 16
+    }
+    echo replaced
+    leave 0
+  fi
+
   if [ -L "$target" ]; then
     echo "The target is a symbolic link" >&2
     leave 16
   fi
   if [ ! -e "$target" ]; then
     if [ "$expect" = any ] && [ "$mode" = auto ]; then
+      new_rights
       mv -fT "$upload" "$target" 2>/dev/null || leave 16
       echo replaced
       leave 0

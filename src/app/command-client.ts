@@ -69,9 +69,6 @@ const committingCommands: ReadonlySet<string> = new Set([
   "cron_action",
 ]);
 
-/** Текст, которым бэкенд отвечает на отменённую операцию. */
-const backendCancelled = "operation cancelled";
-
 /** Structured error payloads produced by the backend's `AppError`. */
 interface StructuredError {
   kind?: string;
@@ -103,6 +100,14 @@ function operationServerId(args?: Record<string, unknown>): string | undefined {
   return request && typeof request === "object" && typeof (request as { serverId?: unknown }).serverId === "string"
     ? (request as { serverId: string }).serverId
     : undefined;
+}
+
+/**
+ * Бэкенд сам сообщил об отмене, то есть на сервере ничего не изменилось.
+ * Признак — тип ошибки, а не её текст: в текст попадает вывод сервера.
+ */
+function isBackendCancellation(error: unknown): boolean {
+  return asStructured(error)?.kind === "cancelled";
 }
 
 function isCredentialError(error: unknown): boolean {
@@ -230,7 +235,7 @@ export function createCommandClient(options: CommandClientOptions) {
       if (error instanceof OperationCancelledError) throw error;
       if (committing) {
         // Бэкенд сам сообщил об отмене: значит, на сервере ничего не изменилось.
-        if (errorText(error).toLowerCase().includes(backendCancelled)) throw new OperationCancelledError();
+        if (isBackendCancellation(error)) throw new OperationCancelledError();
         // Любая другая ошибка записи показывается, даже если операцию уже сменила другая.
         if (superseded()) throw error;
       } else if (superseded()) throw new OperationCancelledError();

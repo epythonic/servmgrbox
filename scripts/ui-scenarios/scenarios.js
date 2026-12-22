@@ -94,6 +94,11 @@
     setFile("theirs\n", "sha-ext2");
     await submit(editorForm);
     await click('[data-action="editor-reload"]');
+    check("editor: reload asks before discarding what was typed", text("[data-app-dialog] h2").includes("Discard your changes?"), text("[data-app-dialog] h2"));
+    await declineDialog();
+    check("editor: declining keeps the typed text", editorText() === "mine\n" && count(".editor-conflict") === 1, JSON.stringify(editorText()));
+    await click('[data-action="editor-reload"]');
+    await acceptDialog();
     check("editor: reload shows the server version and clears the conflict", editorText() === "theirs\n" && count(".editor-conflict") === 0, JSON.stringify(editorText()));
 
     await fill(editorArea, "again\n");
@@ -130,6 +135,7 @@
     fake.next.write_remote_file = () => ({ status: "damaged", backup: copy });
     await submit(editorForm);
     check("editor: the button shows that saving is under way", text(`${editorForm} button[type="submit"]`).includes("Saving"), text(`${editorForm} button[type="submit"]`));
+    check("editor: the text cannot be changed while it is being saved", $(editorArea)?.readOnly === true);
     await pressEscape();
     check("editor: Escape during the save does not close the editor", Boolean($(editorArea)));
     $('[data-action="close-editor"]')?.click();
@@ -164,10 +170,16 @@
     // Бэкенд сам ответил «отменено»: ничего не записано, редактор остаётся как был.
     await openEditor();
     await fill(editorArea, "cancelled early\n");
-    fake.next.write_remote_file = () => { throw { kind: "message", message: "Operation cancelled" }; };
+    fake.next.write_remote_file = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
     await submit(editorForm);
     check("editor: a save cancelled before the swap keeps the editor and the text", editorText() === "cancelled early\n" && count(`${editorForm} .inline-error`) === 0);
     check("editor: the file is untouched by the cancelled save", fake.files["/etc/app.conf"].content === "next edit\n");
+    check("editor: the text can be edited again after the save", $(editorArea)?.readOnly === false);
+
+    // Ошибка записи, в тексте которой сервер написал «operation cancelled», отменой не считается.
+    fake.next.write_remote_file = () => { throw { kind: "message", message: "/etc/app.conf was not written: the server said: operation cancelled by quota daemon" }; };
+    await submit(editorForm);
+    check("editor: a failure whose text mentions cancellation is still shown", text(`${editorForm} .inline-error`).includes("quota daemon"), text(`${editorForm} .inline-error`));
 
     // Файл сохранён, но папку перечитать не удалось: это не ошибка сохранения.
     fake.next.list_remote_files = () => { throw { kind: "message", message: "connection reset" }; };

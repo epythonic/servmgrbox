@@ -1326,7 +1326,7 @@ function renderEditorConflict(): string {
 }
 
 function renderEditorModal(): string {
-  return renderModalShell("Edit remote file", escapeHtml(editorPath), `<form class="modal-body editor-modal-body" data-form="editor">${renderEditorConflict()}${editorNotice ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(editorNotice)}</span></div>` : ""}<textarea name="content" data-field="editor-content" spellcheck="false">\n${escapeHtml(editorContent)}</textarea><div class="editor-footer"><span class="editor-status">${editorDirty ? "Unsaved changes" : "Saved"} · ${formatBytes(new Blob([editorContent]).size)}</span><div class="modal-actions-right"><button type="button" class="button button-quiet" data-action="close-editor" ${editorSaving ? "disabled" : ""}>Cancel</button><button type="submit" class="button button-primary" ${editorDirty && !editorSaving ? "" : "disabled"}>${icon("check")} ${editorSaving ? "Saving…" : "Save remotely"}</button></div></div></form>`, "modal-editor");
+  return renderModalShell("Edit remote file", escapeHtml(editorPath), `<form class="modal-body editor-modal-body" data-form="editor">${renderEditorConflict()}${editorNotice ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(editorNotice)}</span></div>` : ""}<textarea name="content" data-field="editor-content" spellcheck="false" ${editorSaving ? "readonly" : ""}>\n${escapeHtml(editorContent)}</textarea><div class="editor-footer"><span class="editor-status">${editorDirty ? "Unsaved changes" : "Saved"} · ${formatBytes(new Blob([editorContent]).size)}</span><div class="modal-actions-right"><button type="button" class="button button-quiet" data-action="close-editor" ${editorSaving ? "disabled" : ""}>Cancel</button><button type="submit" class="button button-primary" ${editorDirty && !editorSaving ? "" : "disabled"}>${icon("check")} ${editorSaving ? "Saving…" : "Save remotely"}</button></div></div></form>`, "modal-editor");
 }
 
 function renderFolderModal(): string {
@@ -1686,7 +1686,11 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "reject-host-key": finishHostKeyPrompt(false); break;
     case "trust-host-key": finishHostKeyPrompt(true); break;
     case "close-editor": closeModal(); break;
-    case "editor-reload": await openEditor(editorPath); break;
+    case "editor-reload":
+      // Перечитывание заменяет набранный текст версией с сервера, поэтому сначала вопрос.
+      if (editorDirty && !await confirm("Reloading replaces what you typed with the version on the server.", { title: "Discard your changes?", kind: "warning", confirmLabel: "Reload and discard", cancelLabel: "Keep editing" })) break;
+      await openEditor(editorPath);
+      break;
     case "editor-overwrite": await overwriteEditorConflict(); break;
     case "cancel-operation": cancelCurrentOperation(); break;
     case "cancel-transfer": cancelTransfer(); break;
@@ -2599,7 +2603,6 @@ async function overwriteEditorConflict(): Promise<void> {
   await saveEditor(typed, editorConflict.current);
 }
 
-/** Отправляет текст редактора на сервер и показывает исход; окно закрывается только после подтверждённой записи. */
 /**
  * Сохраняет текст редактора. Пока идёт запись, редактор нельзя закрыть, а
  * результат показывается всегда: в редакторе, а если его на экране уже нет

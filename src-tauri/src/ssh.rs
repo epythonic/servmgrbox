@@ -1941,6 +1941,8 @@ pub fn execute_privileged_with_input(
 mod tests {
     use super::*;
 
+    /// Отмена скрывает результат операции, пока та не начала замену на
+    /// сервере; после этого вызывающий получает настоящий исход.
     #[test]
     fn a_cancelled_operation_reports_cancellation_unless_it_started_the_swap() {
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -1962,6 +1964,7 @@ mod tests {
         assert_eq!(settle(Ok("saved"), false, None), Ok("saved"));
     }
 
+    /// `umask` печатает восьмеричное число; всё остальное отвергается.
     #[test]
     fn umask_output_is_read_as_octal() {
         assert_eq!(parse_umask("0022\n"), Some(0o022));
