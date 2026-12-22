@@ -3,17 +3,12 @@ use zeroize::Zeroize as _;
 
 pub const APP_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum AuthMethod {
+    #[default]
     Password,
     PrivateKey,
-}
-
-impl Default for AuthMethod {
-    fn default() -> Self {
-        Self::Password
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +186,10 @@ pub struct NetworkInterface {
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
+)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "карточек на обзоре единицы, и они сразу уходят в JSON: упаковка крупного варианта ничего не даст"
 )]
 pub enum DashboardCard {
     Profile {

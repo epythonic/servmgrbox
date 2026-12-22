@@ -1035,8 +1035,10 @@ mod tests {
         assert_eq!(fake.kinds(), ["exists"]);
 
         // Файл появляется между проверкой и созданием: скрипт отказывает.
-        let mut fake = Fake::default();
-        fake.script = Some(Ok((10, "exists\n".to_string(), String::new())));
+        let mut fake = Fake {
+            script: Some(Ok((10, "exists\n".to_string(), String::new()))),
+            ..Fake::default()
+        };
         let outcome = upload(&mut fake, "/srv/race.txt", Expected::Absent).unwrap();
         assert_eq!(outcome, ReplaceOutcome::Exists);
         assert_eq!(fake.staging_files(), 0);
@@ -1119,13 +1121,17 @@ mod tests {
     /// Права нового файла: по umask сервера для загрузки и только владельцу для редактора.
     #[test]
     fn a_new_file_follows_the_server_umask_or_stays_private() {
-        let mut fake = Fake::default();
-        fake.umask = 0o022;
+        let mut fake = Fake {
+            umask: 0o022,
+            ..Fake::default()
+        };
         upload(&mut fake, "/srv/a.txt", Expected::Absent).unwrap();
         assert!(fake.call("script").ends_with(" 644"));
 
-        let mut fake = Fake::default();
-        fake.umask = 0o077;
+        let mut fake = Fake {
+            umask: 0o077,
+            ..Fake::default()
+        };
         upload(&mut fake, "/srv/a.txt", Expected::Absent).unwrap();
         assert!(fake.call("script").ends_with(" 600"));
 

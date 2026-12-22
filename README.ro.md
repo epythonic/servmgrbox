@@ -162,7 +162,7 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 
 ```bash
 npm run check                                            # interfața și verificarea Rust
-cargo clippy --manifest-path src-tauri/Cargo.toml        # linter Rust
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # linter Rust, ca în CI
 cargo test --manifest-path src-tauri/Cargo.toml          # teste unitare Rust
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe serverele SSH de test
 ./scripts/test-remote-writes.sh                          # scripturile de scriere pe server, în Docker
@@ -216,7 +216,7 @@ servmgrbox/
 - [x] Auditul codului original
 - [x] Curățenie, logo și README proprii
 - [x] Nume și identificator proprii
-- [ ] Actualizarea dependențelor cu vulnerabilități cunoscute
+- [x] Actualizarea dependențelor cu vulnerabilități cunoscute
 - [ ] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
 - [ ] SOCKS5 pe macOS: acum nu funcționează
 - [ ] Teste automate și CI

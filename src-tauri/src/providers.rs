@@ -2838,6 +2838,10 @@ fn delete_remote(
 /// на сервере, поэтому вызывающий обязан перечитать папку. Подкаталоги
 /// создаются через `ensure_remote_directory`, который идёт по символическим
 /// ссылкам (см. `docs/AUDIT.md`, раздел 1.6).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
+)]
 fn upload_directory(
     remote: &mut SshRemote<'_>,
     source: &Path,
@@ -2893,6 +2897,10 @@ fn upload_directory(
 /// ссылки загрузка не пишет никогда: пользователь подтверждал замену пути, а
 /// не файла, на который ссылка ведёт. Отмена действует, пока идёт передача;
 /// после начала замены на сервере результат возвращается как есть.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
+)]
 fn upload_file(
     remote: &mut SshRemote<'_>,
     source: &Path,
@@ -3076,6 +3084,10 @@ fn remote_totals(
     Ok(total)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
+)]
 fn download_directory(
     sftp: &ssh2::Sftp,
     source: &Path,
@@ -3130,6 +3142,10 @@ fn download_directory(
     Ok((completed_bytes, completed_files))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
+)]
 fn download_file(
     sftp: &ssh2::Sftp,
     source: &Path,
@@ -3188,6 +3204,10 @@ fn download_file(
     Ok((completed_bytes, completed_files))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
+)]
 fn progress(
     transfer_id: &str,
     direction: &str,

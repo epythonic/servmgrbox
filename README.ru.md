@@ -162,7 +162,7 @@ npm run tauri dev
 
 ```bash
 npm run check                                            # фронтенд и проверка Rust
-cargo clippy --manifest-path src-tauri/Cargo.toml        # линтер Rust
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # линтер Rust, как в CI
 cargo test --manifest-path src-tauri/Cargo.toml          # модульные тесты Rust
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # тесты на тестовых SSH-серверах
 ./scripts/test-remote-writes.sh                          # скрипты записи на сервер, в Docker
@@ -216,7 +216,7 @@ servmgrbox/
 - [x] Аудит исходного кода
 - [x] Очистка от лишнего, свой логотип и README
 - [x] Своё название и идентификатор приложения
-- [ ] Обновление зависимостей с известными уязвимостями
+- [x] Обновление зависимостей с известными уязвимостями
 - [ ] Исправление ошибок, ведущих к потере доступа или данных
 - [ ] SOCKS5 на macOS: сейчас не работает
 - [ ] Автотесты и проверка в CI

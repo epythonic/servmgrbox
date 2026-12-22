@@ -83,7 +83,7 @@ pub fn start(
         .exec(&command)
         .map_err(|error| format!("Could not start live logs: {error}"))?;
     if let Some(password) = sudo_password.as_ref() {
-        let input = sudo_password_input(&password, &[]);
+        let input = sudo_password_input(password, &[]);
         channel
             .write_all(input.as_slice())
             .map_err(|error| format!("Could not send the sudo password for live logs: {error}"))?;

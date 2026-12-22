@@ -77,6 +77,10 @@ pub fn compose_projects(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "параметры Compose придут одной структурой при выносе раздела в свой модуль (docs/AUDIT.md, шаг 2, пункт 9)"
+)]
 pub fn compose_action(
     store: &Store,
     server_id: &str,

@@ -162,7 +162,7 @@ In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `r
 
 ```bash
 npm run check                                            # frontend and Rust check
-cargo clippy --manifest-path src-tauri/Cargo.toml        # Rust linter
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # Rust linter, as in CI
 cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
 ./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
@@ -216,7 +216,7 @@ servmgrbox/
 - [x] Audit of the original code
 - [x] Cleanup, a logo and a README of its own
 - [x] Its own name and identifier
-- [ ] Update the dependencies with known vulnerabilities
+- [x] Update the dependencies with known vulnerabilities
 - [ ] Fix the bugs that can cost access or data
 - [ ] SOCKS5 on macOS: does not work now
 - [ ] Automated tests and CI

@@ -355,7 +355,12 @@ fn decrypt_file(
     Ok((salt, document))
 }
 
-fn parse_file(bytes: &[u8]) -> Result<([u8; SALT_LENGTH], [u8; NONCE_LENGTH], &[u8]), String> {
+/// Части файла хранилища: соль, nonce и зашифрованное содержимое.
+type VaultParts<'a> = ([u8; SALT_LENGTH], [u8; NONCE_LENGTH], &'a [u8]);
+
+/// Разбирает файл хранилища на части, не расшифровывая его. Ошибка, если
+/// файл короче заголовка или начинается не с отметки формата.
+fn parse_file(bytes: &[u8]) -> Result<VaultParts<'_>, String> {
     let header_length = FILE_MAGIC.len() + 1 + SALT_LENGTH + NONCE_LENGTH;
     if bytes.len() <= header_length || &bytes[..FILE_MAGIC.len()] != FILE_MAGIC {
         return Err("The encrypted credential vault has an unsupported format.".to_string());

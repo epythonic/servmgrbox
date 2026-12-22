@@ -134,7 +134,9 @@ impl From<String> for AppError {
                 };
             }
         }
-        const MARKERS: [(&str, fn(String) -> AppError); 3] = [
+        /// Строит типизированную ошибку из текста после служебной отметки.
+        type FromMarker = fn(String) -> AppError;
+        const MARKERS: [(&str, FromMarker); 3] = [
             ("MASTER_PASSWORD_SETUP_REQUIRED:", |message| {
                 AppError::MasterPasswordSetupRequired { message }
             }),
@@ -247,9 +249,9 @@ fn save_server(
     // всех профилей, идущих через него. Правка одних метаданных не должна
     // мешать посторонней работе.
     let changed = credentials_changed
-        || !previous
+        || previous
             .as_ref()
-            .is_some_and(|old| ssh::profile_key(old) == ssh::profile_key(&saved));
+            .is_none_or(|old| ssh::profile_key(old) != ssh::profile_key(&saved));
     let invalidated_server_ids = if changed {
         let affected = affected_server_ids(&state.store, &saved.id)?;
         close_server_activity(&state, &affected)?;
@@ -499,6 +501,10 @@ fn get_compose_projects(
     )?)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "параметры Compose придут одной структурой при выносе раздела в свой модуль (docs/AUDIT.md, шаг 2, пункт 9)"
+)]
 #[tauri::command(async)]
 fn compose_action(
     state: State<'_, AppState>,

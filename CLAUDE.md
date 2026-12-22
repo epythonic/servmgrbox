@@ -110,7 +110,7 @@ The app runs commands on other people's servers, often as root. A mistake here c
 
 ```bash
 npm run check                                       # tsc, interface build, cargo check
-cargo clippy --manifest-path src-tauri/Cargo.toml   # linter, no new warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # linter, no warnings, as in CI
 cargo test --manifest-path src-tauri/Cargo.toml     # unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against the SSH test servers
 ./scripts/test-remote-writes.sh                     # server write scripts, needs Docker

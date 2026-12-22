@@ -557,3 +557,80 @@ fn row_to_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerProfile> {
         last_connected_at: row.get(12)?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Хранилище во временной папке, которая удаляется вместе с ним.
+    struct TempStore {
+        dir: std::path::PathBuf,
+        store: Store,
+    }
+
+    impl TempStore {
+        /// Создаёт пустую базу в новой папке внутри временного каталога системы.
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("servmgrbox-test-{}", Uuid::new_v4()));
+            let store = Store::open(&dir.join("servmgrbox.db"), &dir.join("vault.bin")).unwrap();
+            Self { dir, store }
+        }
+
+        /// Открывает ту же базу ещё раз, как после перезапуска приложения.
+        fn reopen(&self) -> Store {
+            Store::open(&self.dir.join("servmgrbox.db"), &self.dir.join("vault.bin")).unwrap()
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Черновик сервера без секретов: для него не нужно открытое хранилище паролей.
+    fn draft(name: &str) -> ServerDraft {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "host": "192.0.2.10",
+            "username": "root",
+            "port": 22,
+            "authMethod": "privateKey",
+            "keyPath": "/keys/id_ed25519",
+            "tags": ["#Prod", " web "],
+            "notes": "первый сервер",
+            "favorite": true,
+        }))
+        .unwrap()
+    }
+
+    /// Сервер сохраняется, читается после повторного открытия базы и удаляется.
+    #[test]
+    fn a_server_survives_reopening_the_database() {
+        let temp = TempStore::new();
+        let saved = temp.store.save_server(&draft("alpha")).unwrap();
+        assert_eq!(saved.tags, ["prod", "web"]);
+
+        let reopened = temp.reopen();
+        let listed = reopened.list_servers().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+        assert_eq!(listed[0].notes, "первый сервер");
+        assert_eq!(listed[0].auth_method, AuthMethod::PrivateKey);
+        assert!(listed[0].favorite);
+
+        reopened.delete_server(&saved.id).unwrap();
+        assert!(reopened.list_servers().unwrap().is_empty());
+        assert!(reopened.get_server(&saved.id).is_err());
+    }
+
+    /// Порт вне диапазона отклоняется, и в базу ничего не попадает.
+    #[test]
+    fn a_port_out_of_range_is_refused() {
+        let temp = TempStore::new();
+        let mut bad = draft("beta");
+        bad.port = 70_000;
+        assert!(temp.store.save_server(&bad).is_err());
+        assert!(temp.store.list_servers().unwrap().is_empty());
+    }
+}
