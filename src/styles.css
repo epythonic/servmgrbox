@@ -465,3 +465,6 @@ h1 { margin-bottom: 0; font: 600 35px/1.05 Georgia, "Times New Roman", serif; le
 .editor-modal-body .inline-error { margin: 0 0 10px; align-items: flex-start; line-height: 1.5; }
 .editor-conflict { flex-wrap: wrap; }
 .editor-conflict .button { padding: 4px 10px; border: 1px solid currentColor; border-radius: 7px; white-space: nowrap; }
+
+/* Текст диалога может состоять из нескольких абзацев: переводы строк сохраняются. */
+.app-dialog-message p { white-space: pre-line; }

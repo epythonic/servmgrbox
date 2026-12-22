@@ -284,6 +284,124 @@
     check("cron: declining sends nothing", fake.argsOf("cron_action").length === before);
   }
 
+  const firewallForm = 'form[data-form="firewall"]';
+  const showFirewall = async () => { await click('[data-view="administration"]'); await click('[data-administration-tab="firewall"]'); };
+  const firewallCalls = () => fake.argsOf("firewall_action");
+  const dialogTitle = () => text("[data-app-dialog] h2");
+  const dialogText = () => text("[data-app-dialog] .app-dialog-message");
+  const firewallHeading = () => text(".panel-head h2");
+  /** Заполняет форму правила и отправляет её кнопкой Allow или Deny. */
+  const submitRule = async (effect, port, source = "") => {
+    await fill(`${firewallForm} [name="port"]`, String(port));
+    await fill(`${firewallForm} [name="source"]`, source);
+    $(firewallForm).requestSubmit($(`${firewallForm} button[value="${effect}"]`));
+    await pause();
+  };
+
+  /** Раздел Firewall: план перед включением, исходы включения, запрет на порт SSH, выключение. */
+  async function firewallScenarios() {
+    fake.firewall = { provider: "ufw", enabled: false, rules: [], sshPort: 2222 };
+    await switchTo("s1");
+    await showFirewall();
+    check("firewall: a disabled firewall offers Enable", firewallHeading().includes("Firewall disabled") && count('[data-firewall-action="enable"]') === 1, firewallHeading());
+
+    // Включение показывает план и ничего не делает без согласия.
+    let before = firewallCalls().length;
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    check("firewall: enabling asks first", dialogTitle().includes("Enable the firewall?"), dialogTitle());
+    check("firewall: the plan names the port of the connection and the rule to add", dialogText().includes("Port 2222 is the port this SSH connection arrived on") && dialogText().includes("ufw allow 2222/tcp"), dialogText());
+    check("firewall: the plan explains the rollback", dialogText().includes("turned off again") && dialogText().includes("within 90 seconds"), dialogText());
+    await declineDialog();
+    check("firewall: declining changes nothing", firewallCalls().length === before && fake.firewall.enabled === false);
+
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    await acceptDialog();
+    await until(() => firewallHeading().includes("Firewall enabled"), "the enabled state");
+    check("firewall: enabling sends the port the plan showed", firewallCalls().at(-1).action === "enable" && firewallCalls().at(-1).expectedSshPort === 2222, JSON.stringify(firewallCalls().at(-1)));
+    check("firewall: success is announced only after access was confirmed", text(".app-toast").includes("SSH access confirmed"), text(".app-toast"));
+
+    // Выключение объясняет последствие правдиво.
+    await click('[data-firewall-action="disable"]');
+    check("firewall: disabling explains that ports become open, not that SSH is lost", dialogText().includes("opens every port") && dialogText().includes("SSH access is not affected"), dialogText());
+    await acceptDialog();
+    await until(() => firewallHeading().includes("Firewall disabled"), "the disabled state");
+
+    // Порт взят из профиля: план говорит, что это предположение.
+    fake.next.firewall_enable_plan = () => ({ provider: "ufw", sshPort: 22, sshPortSource: "profile", ruleExists: true, ruleToAdd: null, rollbackSeconds: 90 });
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    check("firewall: a port taken from the profile is called an assumption", dialogText().includes("this is an assumption"), dialogText());
+    check("firewall: an existing rule is left as it is", dialogText().includes("already is a rule that allows port 22") && !dialogText().includes("ufw allow"), dialogText());
+
+    // Включение откатилось: причина показана, экран показывает сервер.
+    await until(() => !$(".app-toast"), "the earlier notice to go away", 5000);
+    fake.next.firewall_action = () => ({ status: "rolledBack", reason: "connection timed out" });
+    await acceptDialog();
+    await until(() => notice().includes("turned off again"), "the rollback notice");
+    check("firewall: a rollback is reported with its reason", notice().includes("connection timed out") && firewallHeading().includes("Firewall disabled"), notice());
+    check("firewall: a rollback is not announced as success", !text(".app-toast").includes("SSH access confirmed"));
+
+    // Исход неизвестен: сказано, когда сервер выключит файрвол сам.
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    fake.next.firewall_action = () => ({ status: "unverified", reason: "connection lost", rollbackSeconds: 90 });
+    await acceptDialog();
+    await until(() => notice().includes("could not be confirmed"), "the unverified notice");
+    check("firewall: an unconfirmed result says when the server undoes it", notice().includes("within 90 seconds") && notice().includes("connection lost"), notice());
+
+    // Отказ сервера показан как ошибка.
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    fake.next.firewall_action = () => { throw { kind: "message", message: "The firewall was not enabled. ERROR: problem running ufw-init" }; };
+    await acceptDialog();
+    await until(() => notice().includes("ufw-init"), "the error");
+    check("firewall: a failure to enable is shown", notice().includes("was not enabled"), notice());
+
+    // Запрет на порт SSH: сервер требует отдельного подтверждения.
+    before = firewallCalls().length;
+    await submitRule("deny", 2222);
+    check("firewall: a deny rule asks first", dialogTitle().includes("Add a deny rule?"), dialogTitle());
+    await acceptDialog();
+    await until(() => dialogTitle().includes("Block the SSH port?"), "the SSH port question");
+    check("firewall: blocking the SSH port asks again and names the port", dialogText().includes("Port 2222 is the port of your current SSH connection"), dialogText());
+    await declineDialog();
+    check("firewall: declining sends no confirmed rule", firewallCalls().length === before + 1 && !firewallCalls().at(-1).confirmSshPort && fake.firewall.rules.length === 0, JSON.stringify(firewallCalls().at(-1)));
+
+    await submitRule("deny", 2222);
+    await acceptDialog();
+    await until(() => dialogTitle().includes("Block the SSH port?"), "the SSH port question");
+    await acceptDialog();
+    await until(() => fake.firewall.rules.length === 1, "the deny rule");
+    check("firewall: the confirmed rule is sent with the confirmation", firewallCalls().at(-1).confirmSshPort === true && firewallCalls().at(-1).port === 2222);
+
+    // Запрет на другой порт и разрешение: без второго вопроса.
+    await submitRule("deny", 8080, "203.0.113.0/24");
+    check("firewall: the deny question names the port and the source", dialogText().includes("port 8080 from 203.0.113.0/24"), dialogText());
+    await acceptDialog();
+    await until(() => fake.firewall.rules.length === 2, "the second rule");
+    check("firewall: another port needs one confirmation", !$("[data-app-dialog]") && firewallCalls().at(-1).source === "203.0.113.0/24");
+    before = firewallCalls().length;
+    await submitRule("allow", 443);
+    await until(() => firewallCalls().length === before + 1, "the allow rule");
+    check("firewall: an allow rule is sent without questions", !$("[data-app-dialog]") && firewallCalls().at(-1).action === "allow");
+
+    // Исход включения, пришедший на другом сервере, называет сервер.
+    fake.firewall.enabled = false;
+    await showFirewall();
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    fake.hold("firewall_action");
+    fake.next.firewall_action = () => ({ status: "rolledBack", reason: "no route" });
+    await acceptDialog();
+    await switchTo("s2");
+    fake.release("firewall_action");
+    await pause(200);
+    check("firewall: an outcome on another server names the server", notice().includes("On Test:") && notice().includes("turned off again"), notice());
+    await switchTo("s1");
+  }
+
   const serverItem = (id) => `.server-item[data-server-id="${id}"]`;
   /** Открывает другой сервер и ждёт, пока его экран загрузится. */
   const switchTo = async (id) => {
@@ -411,6 +529,7 @@
       await keyScenarios();
       await cronScenarios();
       await otherServerScenarios();
+      await firewallScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

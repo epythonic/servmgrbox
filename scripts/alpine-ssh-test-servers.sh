@@ -12,7 +12,8 @@
 #
 # -----------------------------------------------------------------------------
 # USAGE
-#   ./scripts/alpine-ssh-test-servers.sh up       # start all 3 servers (+ verify)
+#   ./scripts/alpine-ssh-test-servers.sh up       # start all 3 servers (+ verify) and the firewall server
+#   ./scripts/alpine-ssh-test-servers.sh up-firewall   # (re)create only the firewall server
 #   ./scripts/alpine-ssh-test-servers.sh down     # stop and remove all 3
 #   ./scripts/alpine-ssh-test-servers.sh stop     # stop only (keeps containers)
 #   ./scripts/alpine-ssh-test-servers.sh start    # start previously stopped ones
@@ -28,6 +29,10 @@
 #   User:      root
 #   Password:  servmgrbox123
 #   Also:      cshuser (login shell tcsh), same password
+#
+#   A fourth server, sbx-alpine-fw on port 2224, has UFW installed and the
+#   NET_ADMIN capability: the live firewall tests enable and disable UFW on
+#   it. It is separate so that a firewall test cannot cut off the others.
 #
 #   Connect manually:
 #     ssh -p 2221 root@localhost
@@ -109,12 +114,39 @@ up_one() {
   echo "  [ok] $(name "$i")  →  localhost:${PORTS[$((i-1))]}"
 }
 
+# The firewall server: the same setup plus ufw, with the capability that
+# lets a container change its own packet filter.
+FIREWALL_NAME="sbx-alpine-fw"
+FIREWALL_PORT=2224
+
+# Besides ufw the firewall server gets sudo and two users, so that the tests
+# can run the firewall script the way a real server does: fwadmin uses sudo
+# without a password, fwpass with one. `use_pty` is on because that is the
+# setting under which sudo hangs up background processes when it exits.
+firewall_setup_cmd() {
+  cat <<EOF
+apk add --no-cache ufw sudo &&
+adduser -D fwadmin && echo 'fwadmin:${PASSWORD}' | chpasswd &&
+adduser -D fwpass && echo 'fwpass:${PASSWORD}' | chpasswd &&
+printf 'Defaults use_pty\\nfwadmin ALL=(ALL) NOPASSWD: ALL\\nfwpass ALL=(ALL) ALL\\n' > /etc/sudoers.d/servmgrbox-test &&
+chmod 440 /etc/sudoers.d/servmgrbox-test
+EOF
+}
+
+up_firewall() {
+  docker rm -f "$FIREWALL_NAME" >/dev/null 2>&1 || true
+  docker run -d --name "$FIREWALL_NAME" --cap-add NET_ADMIN -p "${FIREWALL_PORT}:22" \
+    alpine:latest /bin/sh -c "$(firewall_setup_cmd) && $(setup_cmd)" >/dev/null
+  echo "  [ok] $FIREWALL_NAME  →  localhost:${FIREWALL_PORT}  (UFW, NET_ADMIN)"
+}
+
 cmd_up() {
   command -v docker >/dev/null || { echo "ERROR: docker not found" >&2; exit 1; }
   docker info >/dev/null 2>&1 || { echo "ERROR: docker daemon not running" >&2; exit 1; }
 
   echo "Creating 3 Alpine SSH servers..."
   for i in 1 2 3; do up_one "$i"; done
+  up_firewall
 
   echo "Waiting for sshd to come up..."
   sleep 8
@@ -129,13 +161,13 @@ cmd_up() {
 }
 
 cmd_down() {
-  docker rm -f sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 2>/dev/null \
-    && echo "Removed sbx-alpine-1/2/3" \
+  docker rm -f sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" 2>/dev/null \
+    && echo "Removed sbx-alpine-1/2/3 and $FIREWALL_NAME" \
     || echo "Nothing to remove."
 }
 
-cmd_stop() { docker stop sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 2>/dev/null || echo "Nothing to stop."; }
-cmd_start() { docker start sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 2>/dev/null || echo "Nothing to start."; }
+cmd_stop() { docker stop sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" 2>/dev/null || echo "Nothing to stop."; }
+cmd_start() { docker start sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" 2>/dev/null || echo "Nothing to start."; }
 
 cmd_status() {
   docker ps -a --filter "name=sbx-alpine" \
@@ -171,6 +203,7 @@ cmd_logs() {
 cmd="${1:-help}"
 case "$cmd" in
   up)     cmd_up ;;
+  up-firewall) up_firewall ;;
   down)   cmd_down ;;
   stop)   cmd_stop ;;
   start)  cmd_start ;;

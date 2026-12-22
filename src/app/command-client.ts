@@ -45,6 +45,7 @@ export const remoteOperationLabels: Record<string, string> = {
   get_compose_projects: "Loading Compose projects…",
   compose_action: "Running the Compose operation…",
   get_firewall: "Reading firewall rules…",
+  firewall_enable_plan: "Checking the firewall and the SSH port…",
   firewall_action: "Updating the firewall…",
   get_authorized_keys: "Reading authorized SSH keys…",
   authorized_key_action: "Updating authorized SSH keys…",
@@ -67,6 +68,7 @@ const committingCommands: ReadonlySet<string> = new Set([
   "authorized_key_action",
   "save_cron_job",
   "cron_action",
+  "firewall_action",
 ]);
 
 /** Structured error payloads produced by the backend's `AppError`. */

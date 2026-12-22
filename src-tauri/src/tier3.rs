@@ -1,9 +1,8 @@
 use crate::models::*;
 use crate::providers::{docker_since_shell_argument, resolve_container_shell_privileged};
 use crate::ssh::{
-    bounded_output, command_error, execute_privileged, execute_privileged_bounded,
-    execute_privileged_long, is_permission_error, quote_shell, with_client, LONG_COMMAND_TIMEOUT,
-    MAX_LOG_OUTPUT_BYTES,
+    bounded_output, command_error, execute_privileged_bounded, execute_privileged_long,
+    is_permission_error, quote_shell, with_client, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
 use serde_json::Value;
@@ -207,110 +206,6 @@ fn ensure_compose_service_running(
     } else {
         Ok(())
     }
-}
-
-pub fn firewall(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<FirewallSnapshot, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        let provider = client.exec_ok("if command -v ufw >/dev/null 2>&1; then echo ufw; elif command -v firewall-cmd >/dev/null 2>&1; then echo firewalld; fi")?.trim().to_string();
-        if provider.is_empty() {
-            return Ok(FirewallSnapshot {
-                provider: None,
-                enabled: false,
-                rules: vec![],
-            });
-        }
-        let text = if provider == "ufw" {
-            execute_privileged(client, profile, store, "LC_ALL=C ufw status numbered")?
-        } else {
-            client
-                .exec("firewall-cmd --state 2>/dev/null; firewall-cmd --list-all 2>/dev/null")?
-                .stdout
-        };
-        let enabled = if provider == "ufw" {
-            text.lines()
-                .next()
-                .is_some_and(|line| line.trim().eq_ignore_ascii_case("Status: active"))
-        } else {
-            text.lines()
-                .next()
-                .is_some_and(|line| line.trim() == "running")
-        };
-        Ok(FirewallSnapshot {
-            provider: Some(provider),
-            enabled,
-            rules: text
-                .lines()
-                .skip(1)
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect(),
-        })
-    })
-}
-
-pub fn firewall_action(
-    store: &Store,
-    server_id: &str,
-    action: &str,
-    port: Option<u32>,
-    protocol: Option<&str>,
-    source: Option<&str>,
-    operation_id: Option<&str>,
-) -> Result<(), String> {
-    if !["enable", "disable", "allow", "deny"].contains(&action) {
-        return Err("Unsupported firewall action".to_string());
-    }
-    if matches!(action, "allow" | "deny") && !matches!(port, Some(1..=65535)) {
-        return Err("Port must be between 1 and 65535".to_string());
-    }
-    let protocol = protocol.unwrap_or("tcp");
-    if !["tcp", "udp"].contains(&protocol) {
-        return Err("Protocol must be TCP or UDP".to_string());
-    }
-    if let Some(source) = source {
-        if !source
-            .chars()
-            .all(|ch| ch.is_ascii_hexdigit() || ".:/".contains(ch))
-        {
-            return Err("Source must be an IP address or CIDR".to_string());
-        }
-    }
-    with_client(store, server_id, operation_id, |client, profile| {
-        let provider = client.exec_ok("if command -v ufw >/dev/null 2>&1; then echo ufw; elif command -v firewall-cmd >/dev/null 2>&1; then echo firewalld; fi")?.trim().to_string();
-        let command = match (provider.as_str(), action) {
-            ("ufw", "enable") => "ufw --force enable".to_string(),
-            ("ufw", "disable") => "ufw disable".to_string(),
-            ("ufw", effect) => source
-                .map(|source| {
-                    format!(
-                        "ufw {effect} from {source} to any port {} proto {protocol}",
-                        port.unwrap()
-                    )
-                })
-                .unwrap_or_else(|| format!("ufw {effect} {}/{protocol}", port.unwrap())),
-            ("firewalld", "enable") => "systemctl enable --now firewalld".to_string(),
-            ("firewalld", "disable") => "systemctl disable --now firewalld".to_string(),
-            ("firewalld", effect) => {
-                let verb = if effect == "allow" { "add" } else { "remove" };
-                if let Some(source) = source {
-                    if effect == "allow" {
-                        format!("firewall-cmd --permanent --add-rich-rule='rule source address={source} port port={} protocol={protocol} accept' && firewall-cmd --reload", port.unwrap())
-                    } else {
-                        format!("firewall-cmd --permanent --add-rich-rule='rule source address={source} port port={} protocol={protocol} drop' && firewall-cmd --reload", port.unwrap())
-                    }
-                } else {
-                    format!("firewall-cmd --permanent --{verb}-port={}/{protocol} && firewall-cmd --reload", port.unwrap())
-                }
-            }
-            _ => return Err("Neither UFW nor firewalld is installed".to_string()),
-        };
-        execute_privileged(client, profile, store, &command).map(|_| ())
-    })
 }
 
 pub fn security(

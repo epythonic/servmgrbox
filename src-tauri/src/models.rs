@@ -629,6 +629,57 @@ pub struct FirewallSnapshot {
     pub rules: Vec<String>,
 }
 
+/// Откуда взят порт SSH, который должен остаться открытым.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SshPortSource {
+    /// Порт, на который сервер принял текущее соединение.
+    Connection,
+    /// Порт из профиля: сервер свой порт не сообщил, это предположение.
+    Profile,
+}
+
+/// Что будет сделано при включении файрвола. Показывается пользователю до
+/// подтверждения; на сервере план ничего не меняет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallEnablePlan {
+    /// `ufw` или `firewalld`.
+    pub provider: String,
+    pub ssh_port: u16,
+    pub ssh_port_source: SshPortSource,
+    /// Для порта SSH уже есть разрешающее правило; оно не меняется.
+    pub rule_exists: bool,
+    /// Команда, которая добавит правило для порта SSH перед включением.
+    pub rule_to_add: Option<String>,
+    /// Через сколько секунд сервер сам выключит файрвол, если доступ по SSH
+    /// не подтвердится.
+    pub rollback_seconds: u32,
+}
+
+/// Результат действия с файрволом.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum FirewallActionResult {
+    /// Действие выполнено; при включении доступ по SSH подтверждён.
+    Done,
+    /// Запрет касается порта текущего SSH-соединения. Ничего не изменено,
+    /// нужно отдельное подтверждение.
+    SshPortAtRisk { port: u16 },
+    /// Файрвол был включён и снова выключен: новое SSH-соединение не прошло.
+    RolledBack { reason: String },
+    /// Файрвол включён, но подтвердить доступ и откатить включение не
+    /// удалось. Сервер выключит его сам не позже чем через `rollback_seconds`.
+    Unverified {
+        reason: String,
+        rollback_seconds: u32,
+    },
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizedKey {

@@ -166,6 +166,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings  
 cargo test --manifest-path src-tauri/Cargo.toml          # модульные тесты Rust
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # тесты на тестовых SSH-серверах
 ./scripts/test-remote-writes.sh                          # скрипты записи на сервер, в Docker
+./scripts/test-firewall.sh                               # скрипт включения файрвола с UFW, в Docker
 ```
 
 Автотесты пока покрывают только часть кода. `test-remote-writes.sh` запускает скрипты, которые заменяют файлы на сервере, в одноразовых контейнерах Alpine и Debian; первый запуск скачивает образы. Тестам с `--ignored live` нужны тестовые серверы: `./scripts/alpine-ssh-test-servers.sh up`.
@@ -195,7 +196,8 @@ servmgrbox/
 │   │   ├── cron_jobs.rs      # задачи cron
 │   │   ├── authorized_keys.rs # SSH-ключи
 │   │   ├── providers.rs      # обзор, процессы, службы, файлы, Docker, пакеты, пользователи, логи
-│   │   ├── tier3.rs          # Compose, файрвол, обновления, быстрые действия
+│   │   ├── firewall.rs       # файрвол: включение с откатом, правила
+│   │   ├── tier3.rs          # Compose, обновления, быстрые действия
 │   │   ├── disk.rs           # анализ места на дисках
 │   │   ├── terminal.rs       # терминалы
 │   │   ├── log_stream.rs     # живые логи

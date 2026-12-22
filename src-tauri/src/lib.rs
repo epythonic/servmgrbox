@@ -3,6 +3,7 @@ mod credentials;
 mod cron_jobs;
 mod disk;
 mod file_editor;
+mod firewall;
 mod log_stream;
 mod models;
 mod providers;
@@ -530,19 +531,42 @@ fn compose_action(
     )?)
 }
 
+/// Состояние файрвола сервера для раздела Firewall.
 #[tauri::command(async)]
 fn get_firewall(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<FirewallSnapshot, AppError> {
-    Ok(tier3::firewall(
+    Ok(firewall::snapshot(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// План включения файрвола: порт SSH и правило, которое будет добавлено.
+/// На сервере ничего не меняет.
+#[tauri::command(async)]
+fn firewall_enable_plan(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<FirewallEnablePlan, AppError> {
+    Ok(firewall::enable_plan(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Включает или выключает файрвол либо ставит правило для порта.
+/// `expected_ssh_port` — порт из плана, показанного пользователю;
+/// `confirm_ssh_port` — отдельное согласие на запрет порта SSH.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "аргументы команды Tauri приходят из интерфейса по одному и сразу собираются в firewall::Request"
+)]
 #[tauri::command(async)]
 fn firewall_action(
     state: State<'_, AppState>,
@@ -551,20 +575,26 @@ fn firewall_action(
     port: Option<u32>,
     protocol: Option<String>,
     source: Option<String>,
+    expected_ssh_port: Option<u32>,
+    confirm_ssh_port: Option<bool>,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(tier3::firewall_action(
-        &state.store,
-        &server_id,
+) -> Result<FirewallActionResult, AppError> {
+    let request = firewall::Request::parse(
         &action,
         port,
         protocol.as_deref(),
         source.as_deref(),
+        expected_ssh_port,
+        confirm_ssh_port.unwrap_or(false),
+    )?;
+    Ok(firewall::action(
+        &state.store,
+        &server_id,
+        &request,
         operation_id.as_deref(),
     )?)
 }
 
-/// Список ключей из `~/.ssh/authorized_keys` подключённого пользователя.
 #[tauri::command(async)]
 fn get_authorized_keys(
     state: State<'_, AppState>,
@@ -1509,6 +1539,7 @@ pub fn run() {
             get_compose_projects,
             compose_action,
             get_firewall,
+            firewall_enable_plan,
             firewall_action,
             get_authorized_keys,
             authorized_key_action,

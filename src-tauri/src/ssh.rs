@@ -143,13 +143,19 @@ impl SshClient {
         user: &str,
         password: &str,
     ) -> Result<Self, String> {
-        let stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
+        // Сроки нужны тестам, которые проверяют закрытый файрволом порт:
+        // без них попытка соединения висела бы до срока операционной системы.
+        let address: std::net::SocketAddr = address.parse().map_err(|_| "bad address")?;
+        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
+            .map_err(|error| error.to_string())?;
         let mut session = Session::new().map_err(|error| error.to_string())?;
         session.set_tcp_stream(stream);
+        session.set_timeout(8_000);
         session.handshake().map_err(|error| error.to_string())?;
         session
             .userauth_password(user, password)
             .map_err(|error| error.to_string())?;
+        session.set_timeout(0);
         Ok(Self {
             session,
             cancellation: None,
@@ -1616,12 +1622,23 @@ pub(crate) fn validate_sudo_password(client: &mut SshClient, password: &str) -> 
 /// читает оболочка и передаёт только на проверку sudo; команда получает
 /// нетронутые данные после перевода строки. У обоих процессов sudo одна
 /// родительская оболочка: этого требует привязка отметки времени sudo без TTY.
+///
+/// Прежний билет sudo сбрасывается отдельной командой `sudo -k`, а не ключом
+/// `-k` у проверки: с ключом sudo пароль проверяет, но билет не сохраняет, и
+/// следующая `sudo -n` отвечает «a password is required» (проверено на sudo
+/// 1.9.16 и 1.9.17).
+///
+/// После команды стоит `exit $?`: последнюю команду скрипта `ash` и `dash`
+/// запускают без отдельного процесса, и у `sudo -n` оказался бы другой
+/// родитель, чем у проверки пароля.
 fn sudo_password_command(command: &str) -> String {
     let script = format!(
         "IFS= read -r servmgrbox_sudo_password || exit 1\n\
-         if printf '%s\\n' \"$servmgrbox_sudo_password\" | sudo -S -k -p '' -v; then\n\
+         sudo -k\n\
+         if printf '%s\\n' \"$servmgrbox_sudo_password\" | sudo -S -p '' -v; then\n\
            unset servmgrbox_sudo_password\n\
            {command}\n\
+           exit $?\n\
          else\n\
            unset servmgrbox_sudo_password\n\
            exit 1\n\
@@ -1935,6 +1952,64 @@ pub fn execute_privileged_with_input(
     } else {
         Err(command_error(&output))
     }
+}
+
+/// Выполняет POSIX-скрипт от root до конца, не обращая внимания на отмену:
+/// так запускают шаг, который нельзя бросать на середине. Скрипт передаётся
+/// через stdin, пароль sudo идёт перед ним первой строкой.
+///
+/// Код выхода скрипта не считается ошибкой и возвращается вызывающему: по
+/// нему скрипт сообщает исход. Ошибка — только отказ sudo и сбой связи.
+pub(crate) fn run_root_script(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+    arguments: &[&str],
+    idle_timeout: Duration,
+) -> Result<ExecOutput, String> {
+    /// Запускает команду без возможности отмены и переводит вывод в текст.
+    fn run(
+        client: &mut SshClient,
+        command: &str,
+        input: Option<&[u8]>,
+        idle_timeout: Duration,
+    ) -> Result<ExecOutput, String> {
+        let output = client.exec_raw(command, input, None, idle_timeout, false)?;
+        Ok(ExecOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.exit_code,
+        })
+    }
+
+    let shell = posix_script_command("env LC_ALL=C sh -s", arguments);
+    if run(client, "id -u", None, COMMAND_TIMEOUT)?.stdout.trim() == "0" {
+        return run(client, &shell, Some(script.as_bytes()), idle_timeout);
+    }
+    let elevated = format!("sudo -n {shell}");
+    if run(client, "sudo -n true", None, COMMAND_TIMEOUT)?.exit_code == 0 {
+        return run(client, &elevated, Some(script.as_bytes()), idle_timeout);
+    }
+    let stored = store.get_secret(&profile.id, "sudo-password")?;
+    let Some(password) = stored.filter(|value| !value.is_empty()) else {
+        return Err(
+            "This action needs sudo. Add a sudo password to the server connection first."
+                .to_string(),
+        );
+    };
+    let password = Zeroizing::new(password);
+    let input = sudo_password_input(&password, script.as_bytes());
+    let output = run(
+        client,
+        &sudo_password_command(&elevated),
+        Some(input.as_slice()),
+        idle_timeout,
+    )?;
+    if sudo_password_was_rejected(&output) {
+        return Err(sudo_password_rejected_error());
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

@@ -378,6 +378,27 @@ export interface AccountSnapshot {
 export interface ComposeProject { name: string; path: string; services: string[]; running: number; topology: string[]; environment: string[]; }
 export interface ContainerExec { command: string; shell: string; }
 export interface FirewallSnapshot { provider?: string; enabled: boolean; rules: string[]; }
+/** Что будет сделано при включении файрвола; показывается до подтверждения. */
+export interface FirewallEnablePlan {
+  provider: string;
+  sshPort: number;
+  /** `connection`: порт, на который сервер принял соединение; `profile`: порт из профиля, предположение. */
+  sshPortSource: "connection" | "profile";
+  ruleExists: boolean;
+  /** Команда, которая добавит правило для порта SSH перед включением. */
+  ruleToAdd?: string | null;
+  /** Через сколько секунд сервер сам выключит файрвол, если доступ не подтвердится. */
+  rollbackSeconds: number;
+}
+/** Результат действия с файрволом. */
+export type FirewallActionResult =
+  | { status: "done" }
+  /** Запрет касается порта текущего SSH-соединения; ничего не изменено. */
+  | { status: "sshPortAtRisk"; port: number }
+  /** Файрвол включён и выключен снова: новое SSH-соединение не прошло. */
+  | { status: "rolledBack"; reason: string }
+  /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
+  | { status: "unverified"; reason: string; rollbackSeconds: number };
 export interface AuthorizedKey { id: string; kind: string; fingerprint: string; comment: string; key: string; }
 export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
 export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }

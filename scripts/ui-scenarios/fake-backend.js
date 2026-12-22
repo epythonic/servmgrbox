@@ -21,6 +21,8 @@
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
     keys: [],
     cron: [],
+    /** Файрвол «сервера» и порт, на который пришло SSH-соединение. */
+    firewall: { provider: "ufw", enabled: false, rules: [], sshPort: 22 },
     next: {},
     held: {},
     /** Обработчики событий Tauri, на которые подписался интерфейс. */
@@ -78,7 +80,15 @@
     save_cron_job: () => ({ status: "done" }),
     cron_action: () => ({ status: "done" }),
     upload_path: ({ localPath }) => ({ transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
-    get_firewall: () => ({ available: false, active: false, rules: [] }),
+    get_firewall: () => ({ provider: fake.firewall.provider, enabled: fake.firewall.enabled, rules: [...fake.firewall.rules] }),
+    firewall_enable_plan: () => ({ provider: fake.firewall.provider, sshPort: fake.firewall.sshPort, sshPortSource: "connection", ruleExists: false, ruleToAdd: `ufw allow ${fake.firewall.sshPort}/tcp`, rollbackSeconds: 90 }),
+    firewall_action: ({ action, port, protocol, confirmSshPort }) => {
+      if (action === "enable") { fake.firewall.enabled = true; return { status: "done" }; }
+      if (action === "disable") { fake.firewall.enabled = false; return { status: "done" }; }
+      if (action === "deny" && protocol === "tcp" && port === fake.firewall.sshPort && !confirmSshPort) return { status: "sshPortAtRisk", port };
+      fake.firewall.rules.push(`${port}/${protocol} ${action.toUpperCase()}`);
+      return { status: "done" };
+    },
   };
 
   window.__TAURI_INTERNALS__ = {

@@ -49,6 +49,8 @@ import type {
   TerminalTab,
   TransferProgress,
   ComposeProject,
+  FirewallActionResult,
+  FirewallEnablePlan,
   FirewallSnapshot,
   AuthorizedKey,
   SecuritySnapshot,
@@ -997,7 +999,7 @@ function renderAdministration(): string {
 }
 
 function renderServerTool(tab: ServerToolTab = administrationTab): string {
-  if (tab === "firewall") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(firewallSnapshot?.provider ?? "Firewall")}</div><h2>${firewallSnapshot?.provider ? (firewallSnapshot.enabled ? "Firewall enabled" : "Firewall disabled") : "No supported firewall detected"}</h2><p>UFW and firewalld rules. Confirm SSH access before changing port 22.</p></div>${firewallSnapshot?.provider ? `<button class="button ${firewallSnapshot.enabled ? "button-danger" : "button-primary"}" data-firewall-action="${firewallSnapshot.enabled ? "disable" : "enable"}">${firewallSnapshot.enabled ? "Disable" : "Enable"}</button>` : ""}</div><div class="lockout-warning">${icon("shield")} Firewall changes can lock you out. Keep the current SSH port allowed and an existing session open while testing.</div><form class="inline-tier3-form" data-form="firewall"><input name="port" type="number" min="1" max="65535" required placeholder="Port"/><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select><input name="source" placeholder="Source IP/CIDR (optional)"/><button class="button button-primary" name="effect" value="allow">Allow</button><button class="button button-danger" name="effect" value="deny">Deny</button></form><pre class="tier3-output">${escapeHtml(firewallSnapshot?.rules.join("\n") || "No rules returned.")}</pre></section>`;
+  if (tab === "firewall") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(firewallSnapshot?.provider ?? "Firewall")}</div><h2>${firewallSnapshot?.provider ? (firewallSnapshot.enabled ? "Firewall enabled" : "Firewall disabled") : "No supported firewall detected"}</h2><p>UFW and firewalld rules. Enabling keeps the port of your SSH connection open and is undone if access is lost.</p></div>${firewallSnapshot?.provider ? `<button class="button ${firewallSnapshot.enabled ? "button-danger" : "button-primary"}" data-firewall-action="${firewallSnapshot.enabled ? "disable" : "enable"}">${firewallSnapshot.enabled ? "Disable" : "Enable"}</button>` : ""}</div><div class="lockout-warning">${icon("shield")} Firewall changes can lock you out. Keep the current SSH port allowed and an existing session open while testing.</div><form class="inline-tier3-form" data-form="firewall"><input name="port" type="number" min="1" max="65535" required placeholder="Port"/><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select><input name="source" placeholder="Source IP/CIDR (optional)"/><button class="button button-primary" name="effect" value="allow">Allow</button><button class="button button-danger" name="effect" value="deny">Deny</button></form><pre class="tier3-output">${escapeHtml(firewallSnapshot?.rules.join("\n") || "No rules returned.")}</pre></section>`;
   if (tab === "keys") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">~/.ssh/authorized_keys</div><h2>${authorizedKeys.length} authorized keys</h2><p>Fingerprints are calculated remotely with ssh-keygen.</p></div><button class="button button-primary" data-action="add-authorized-key">${icon("plus")} Add public key</button></div><div class="table-scroll"><table><thead><tr><th>Type</th><th>Fingerprint</th><th>Comment</th><th></th></tr></thead><tbody>${authorizedKeys.length ? authorizedKeys.map((key) => `<tr><td><span class="tag-chip">${escapeHtml(key.kind)}</span></td><td class="mono">${escapeHtml(key.fingerprint)}</td><td>${escapeHtml(key.comment || "—")}</td><td><button class="row-action danger" data-key-remove="${escapeHtml(key.id)}" title="Remove key">${icon("trash")}</button></td></tr>`).join("") : `<tr><td colspan="4"><div class="empty-table">No authorized keys found.</div></td></tr>`}</tbody></table></div></section>`;
   if (tab === "security") return `<div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div>`;
   if (tab === "actions") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
@@ -3230,10 +3232,75 @@ async function submitComposeScaleForm(form: HTMLFormElement): Promise<void> {
   } catch (error) { setError(error); }
 }
 
+/** Текст подтверждения перед включением файрвола: что будет сделано с портом SSH и как устроен откат. */
+function firewallEnableText(plan: FirewallEnablePlan): string {
+  const port = plan.sshPortSource === "connection"
+    ? `Port ${plan.sshPort} is the port this SSH connection arrived on.`
+    : `Port ${plan.sshPort} is taken from the connection settings: the server did not report its own port, so this is an assumption.`;
+  const rule = plan.ruleToAdd
+    ? `Before the firewall is enabled, a rule is added so that SSH stays reachable: ${plan.ruleToAdd}`
+    : `There already is a rule that allows port ${plan.sshPort}; it is left as it is.`;
+  const name = plan.provider === "ufw" ? "UFW" : plan.provider;
+  return `${name} will be enabled on this server. ${port}\n\n${rule}\n\nThen servmgrbox opens a new SSH connection to check access. If that fails, the firewall is turned off again. The server does this by itself within ${plan.rollbackSeconds} seconds even if the connection is lost.`;
+}
+
+/** Что показать после действия с файрволом, если оно закончилось не простым успехом. */
+function firewallOutcomeMessage(result: FirewallActionResult): string {
+  switch (result.status) {
+    case "rolledBack":
+      return `The firewall was enabled and then turned off again, because a new SSH connection could not be made (${result.reason}). Allow your address on the SSH port and try again.`;
+    case "unverified":
+      return `The firewall may be enabled, but access could not be confirmed (${result.reason}). The server turns it off by itself within ${result.rollbackSeconds} seconds. Wait, then refresh this view.`;
+    default:
+      return "";
+  }
+}
+
+/**
+ * Включает или выключает файрвол либо ставит правило. Включение показывает
+ * план и идёт с откатом; запрет на порт текущего SSH-соединения сервер
+ * выполняет только после отдельного подтверждения. Сервер запоминается до
+ * первого вызова: вопросы и исход относятся к нему.
+ */
 async function runFirewallAction(action: string, port?: number, protocol?: string, source?: string): Promise<void> {
   if (!activeServerId) return;
-  if (["disable", "deny"].includes(action) && !await confirm("This firewall change may block SSH access. Continue only if the current SSH port remains allowed.", { title: "Possible SSH lockout", kind: "warning" })) return;
-  try { await invokeCommand("firewall_action", { serverId: activeServerId, action, port, protocol, source: source || undefined }); await loadAdministrationTab(); } catch (error) { setError(error); }
+  const serverId = activeServerId;
+  const here = (): boolean => activeServerId === serverId;
+  const args: Record<string, unknown> = { serverId, action, port, protocol, source: source || undefined };
+  try {
+    if (action === "enable") {
+      const plan = await invokeCommand<FirewallEnablePlan>("firewall_enable_plan", { serverId });
+      if (!here()) return;
+      if (!await confirm(firewallEnableText(plan), { title: "Enable the firewall?", kind: "warning", confirmLabel: "Enable" }) || !here()) return;
+      args.expectedSshPort = plan.sshPort;
+    } else if (action === "disable") {
+      if (!await confirm("Disabling the firewall opens every port of this server to the network. SSH access is not affected.", { title: "Disable the firewall?", kind: "warning", confirmLabel: "Disable" }) || !here()) return;
+    } else if (action === "deny") {
+      if (!await confirm(`Block incoming ${(protocol ?? "tcp").toUpperCase()} connections to port ${port}${source ? ` from ${source}` : ""}?`, { title: "Add a deny rule?", kind: "warning", confirmLabel: "Block" }) || !here()) return;
+    }
+    let result = await invokeCommand<FirewallActionResult>("firewall_action", args);
+    if (result.status === "sshPortAtRisk") {
+      // О том, что порт относится к SSH-соединению, говорит сервер, а не форма.
+      if (!here()) return;
+      const proceed = await confirm(`Port ${result.port} is the port of your current SSH connection. With this rule the server refuses new SSH connections, and you can be locked out. This rule is not rolled back automatically.`, { title: "Block the SSH port?", kind: "warning", confirmLabel: `Block port ${result.port}`, cancelLabel: "Keep it open" });
+      if (!proceed || !here()) return;
+      result = await invokeCommand<FirewallActionResult>("firewall_action", { ...args, confirmSshPort: true });
+    }
+    const message = firewallOutcomeMessage(result);
+    if (!here()) {
+      if (message) reportForOtherServer(serverId, message);
+      return;
+    }
+    await loadAdministrationTab();
+    if (message) { errorMessage = message; render(); }
+    else if (action === "enable") showToast("Firewall enabled, SSH access confirmed");
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (!here()) { reportForOtherServer(serverId, errorText(error)); return; }
+    // Сначала показываем, что на сервере сейчас, затем причину отказа.
+    await loadAdministrationTab();
+    setError(error);
+  }
 }
 
 async function submitFirewallForm(form: HTMLFormElement, submitter: HTMLButtonElement | null): Promise<void> {
