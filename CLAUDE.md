@@ -1,0 +1,131 @@
+# servmgrbox
+
+A Tauri 2 desktop app for managing Linux servers over SSH without an agent. The backend is Rust (`src-tauri/`), the interface is TypeScript (`src/`). Based on Serverbox 1.0.7.
+
+Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it lists the known bugs and the work plan. The architecture overview is in [README.ru.md](README.ru.md).
+
+## Language
+
+- Chat replies, comments, docstrings and documentation are written in Russian.
+- Everything in code is in English: names of modules, types, functions, variables and files, localization keys, error and log texts meant for developers.
+- Commit messages are in English, in the imperative mood, as in the history (`Add ...`, `Remove ...`).
+- Interface texts are never written directly in code: only through localization keys, in Russian and English at once.
+- OpenSpec artifacts are in Russian; structural headings and the SHALL/MUST keywords stay in English.
+- The README exists in three languages (`README.md`, `README.ru.md`, `README.ro.md`): a change to one means a change to all.
+
+## Comments and docstrings
+
+A docstring in Russian is required:
+
+- for every module: `//!` at the top of a Rust file, a `/** ... */` block at the top of a TypeScript file, a comment at the top of `<script setup>` in a Vue component, a header in a shell script;
+- for every type: `struct`, `enum`, `trait`, `class`, `interface`, `type`;
+- for every function and method, private ones included, and for every Tauri command;
+- for fields and variants whose purpose is not obvious from the name.
+
+What to write:
+
+- Purpose: why it exists and when it is called. Do not restate the name and the signature.
+- What is not obvious: side effects on the server, whether root is needed, what is returned on error, what the caller must guarantee.
+- A comment inside a function body explains the reason for a decision, not the action.
+- Format: `///` and `//!` in Rust, JSDoc (`/** */`) in TypeScript and Vue.
+
+Translate old English comments into Russian in the files you change. Do not touch files in a separate commit just to translate them.
+
+## Modern code, no legacy
+
+- Use the latest stable versions of the language and of dependencies. Before adding a dependency, check its current version instead of relying on memory.
+- Rust: the target is edition 2024 (`Cargo.toml` currently says 2021; the migration is a separate task). Write new code so that it builds in both: `let ... else`, `if let` chains, `async fn` in traits, `std::sync::LazyLock` instead of `lazy_static` and `once_cell`.
+- TypeScript: `strict`, no `any` and no `as` to get around type checking; `satisfies`, discriminated unions, `unknown` at the boundaries.
+- Vue: Vue 3 only, Composition API and `<script setup lang="ts">`. Options API, mixins and a global event bus are forbidden.
+- CSS: variables, nesting, `@layer`, container queries. No preprocessors and no `!important`.
+- Do not leave commented-out code, compatibility layers, deprecated wrappers, or a `TODO` without a reference to an audit item or an OpenSpec change. When you replace something, delete the old version.
+- Do not copy the techniques from `src/main.ts`: building markup from strings, `innerHTML`, global state variables. That is legacy on its way out.
+- Replacing a major dependency or changing the approach (for example, `ssh2` to `russh`) is discussed with the user first.
+
+## Structure
+
+The interface and the backend are not mixed: the interface does not access the network or files, it only calls Tauri commands and listens to events. Business logic, SSH, secrets and the parsing of command output live in Rust.
+
+### Backend, `src-tauri/src/`
+
+Current state:
+
+| File | Contents |
+| --- | --- |
+| `lib.rs` | Tauri commands, `AppError`, the window, `~/.ssh/config` import |
+| `ssh.rs` | connections, host keys, command execution, sudo, `quote_shell` |
+| `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
+| `file_editor.rs`, `cron_jobs.rs`, `authorized_keys.rs` | sections already moved into their own modules; use them as the example |
+| `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker, firewall and the rest |
+| `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
+| `credentials.rs`, `storage.rs`, `models.rs` | secrets, SQLite, models |
+
+Rules:
+
+- `providers.rs` (3000+ lines) and `tier3.rs` do not grow. A new section is a new module named after what it does (`firewall.rs`, `packages.rs`); when you change an old section substantially, move it into its own module.
+- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`.
+- Layers: command → section module → `ssh.rs` / `remote_write.rs`. Section modules do not depend on each other or on Tauri.
+- Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
+- Scripts that run on the server live as separate files in `scripts/` and are included with `include_str!`, not assembled in Rust strings.
+
+### Interface, `src/`
+
+The interface is being moved to Vue 3 one screen at a time. New code is written only in the new structure:
+
+```text
+src/
+├── app/            # shell: entry point, root component, navigation, server tabs
+├── features/       # one folder per section: overview/, files/, docker/, firewall/ ...
+│   └── <feature>/  #   components, composables and types of that section
+├── shared/
+│   ├── api/        # typed wrappers around Tauri commands and events
+│   ├── ui/         # shared components that know nothing about sections
+│   ├── lib/        # formatting and other pure functions
+│   └── i18n/       # ru and en dictionaries
+└── styles/         # theme variables and base styles
+```
+
+- `invoke` and `listen` are called only from `shared/api/`. Components do not import them.
+- A section does not import from another section; shared code moves up into `shared/`.
+- One component is one file and one job. Past 300 lines, split it.
+- State belongs to a server and a section, not to a module as a whole: data from one server must never be shown under the name of another (audit item 2.5).
+- `src/main.ts` and `src/types.ts` are old code. Only minimal bug fixes are allowed there; new screens are not added to them.
+- Backend response types in TypeScript must match the models in `models.rs`. Change one, change the other in the same commit.
+
+## Security and working with servers
+
+The app runs commands on other people's servers, often as root. A mistake here costs access to a server or the data on it.
+
+- Any value that ends up in a shell command goes through `quote_shell` from `ssh.rs`. Building a command by concatenating raw strings is forbidden.
+- Files on a server are replaced only through `remote_write.rs`: upload to a temporary file, then check and swap in a single script. The "delete, then rename" scheme is forbidden.
+- An action that can cut off access or erase data (firewall, `authorized_keys`, users, `sshd_config`, cron, deletion) requires confirmation and a check of preconditions before it runs.
+- Do not ignore the exit code and stderr. Report success only after checking the result.
+- Server scripts are written in POSIX `sh` and must work on BusyBox (Alpine) and GNU coreutils (Debian).
+- The sudo password is passed only through stdin. Keep secrets in `Zeroizing`; do not write them to logs, errors or events.
+- Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that.
+- Backend errors are returned as `AppError`, not as a string. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.
+
+## Verification
+
+```bash
+npm run check                                       # tsc, interface build, cargo check
+cargo clippy --manifest-path src-tauri/Cargo.toml   # linter, no new warnings
+cargo test --manifest-path src-tauri/Cargo.toml     # unit tests
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against the SSH test servers
+./scripts/test-remote-writes.sh                     # server write scripts, needs Docker
+npm run tauri dev                                   # run the app
+```
+
+- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh` or `remote_write.rs`, run `test-remote-writes.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
+- The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
+- A new server script gets scenarios in `scripts/remote-writes/`.
+- If something was not checked on a real server or in the app window, say so plainly.
+
+## Workflow
+
+- Notable changes go through OpenSpec (`openspec/changes/`): the proposal and tasks first, then the code.
+- The order of work is in section 6 of `docs/AUDIT.md`: urgent backend fixes → the Vue shell → the operations model (item 1.4) → screens one at a time, with the terminal and logs last.
+- When you fix an audit item, mark it in `docs/AUDIT.md`. When you change the structure, the stack or the commands, update that section in all three READMEs.
+- The app version is set in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`; change it in all three at once.
+- Commit and push only when the user asks.
+- `dist/`, `node_modules/`, `src-tauri/target/` and `src-tauri/gen/` are build output; do not edit or commit them.
