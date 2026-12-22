@@ -54,6 +54,24 @@ export const remoteOperationLabels: Record<string, string> = {
   start_tunnel: "Starting the SSH tunnel…",
 };
 
+/**
+ * Команды, которые меняют что-то на сервере необратимо. Их результат всегда
+ * возвращается вызывающему, даже если пользователь нажал отмену или начал
+ * другую операцию: после начала замены бэкенд доводит её до конца, и
+ * интерфейс обязан показать, чем она закончилась. «Отменено» для них
+ * означает только одно: бэкенд сам ответил, что ничего не записал.
+ */
+const committingCommands: ReadonlySet<string> = new Set([
+  "write_remote_file",
+  "upload_path",
+  "authorized_key_action",
+  "save_cron_job",
+  "cron_action",
+]);
+
+/** Текст, которым бэкенд отвечает на отменённую операцию. */
+const backendCancelled = "operation cancelled";
+
 /** Structured error payloads produced by the backend's `AppError`. */
 interface StructuredError {
   kind?: string;
@@ -201,13 +219,21 @@ export function createCommandClient(options: CommandClientOptions) {
     const operation: ActiveOperation = { id: crypto.randomUUID(), label, serverId: operationServerId(args), cancelled: false };
     options.setActiveOperation(operation);
     options.render();
+    const committing = committingCommands.has(command);
+    const superseded = (): boolean => operation.cancelled || options.getActiveOperation()?.id !== operation.id;
     try {
       const result = await invoke<T>(command, { ...(args ?? {}), operationId: operation.id });
-      if (operation.cancelled || options.getActiveOperation()?.id !== operation.id) throw new OperationCancelledError();
+      if (!committing && superseded()) throw new OperationCancelledError();
       if (operation.serverId) options.onRemoteOperationSuccess(operation.serverId);
       return result;
     } catch (error) {
-      if (operation.cancelled || options.getActiveOperation()?.id !== operation.id) throw new OperationCancelledError();
+      if (error instanceof OperationCancelledError) throw error;
+      if (committing) {
+        // Бэкенд сам сообщил об отмене: значит, на сервере ничего не изменилось.
+        if (errorText(error).toLowerCase().includes(backendCancelled)) throw new OperationCancelledError();
+        // Любая другая ошибка записи показывается, даже если операцию уже сменила другая.
+        if (superseded()) throw error;
+      } else if (superseded()) throw new OperationCancelledError();
       return recoverAndRetry<T>(command, args, error, retryWithMasterPassword, retryWithHostKey, () => {
         if (options.getActiveOperation()?.id === operation.id) {
           options.setActiveOperation(null);

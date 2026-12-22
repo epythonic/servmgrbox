@@ -128,7 +128,10 @@ expect "no leftovers" 0 "$(leftovers)"
 echo "10. a required program is missing"
 upload 10 'x
 '
-PATH=/nonexistent /bin/sh $S "$W/.servmgrbox-10.tmp" absent sha256:0 >/dev/null 2>&1; rc=$?
+mkdir /nosha
+for tool in sh crontab cat rm; do ln -s "$(command -v $tool)" /nosha/$tool; done
+PATH=/nosha sh $S "$W/.servmgrbox-10.tmp" absent sha256:0 >/dev/null 2>&1; rc=$?
+expect "no leftovers" 0 "$(leftovers)"
 expect "exit status" 11 $rc
 rm -f "$W/.servmgrbox-10.tmp"
 

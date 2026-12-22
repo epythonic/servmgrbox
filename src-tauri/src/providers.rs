@@ -1,5 +1,7 @@
 use crate::models::*;
-use crate::remote_write::{remote_path, replace_file, write_failure, Expected, SshRemote, Verify};
+use crate::remote_write::{
+    remote_path, replace_file, write_failure, Expected, NewFileMode, SshRemote, Verify,
+};
 use crate::ssh::{
     bounded_output, command_error, detect_capabilities, ensure_not_cancelled, execute_privileged,
     execute_privileged_bounded, execute_privileged_long, execute_privileged_posix_script_bounded,
@@ -2909,41 +2911,47 @@ fn upload_file(
     } else {
         Expected::Absent
     };
-    let outcome = replace_file(remote, destination, &expected, 0o644, &mut |writer| {
-        let mut sent = 0u64;
-        let mut buffer = [0u8; 128 * 1024];
-        loop {
-            ensure_not_cancelled(cancellation)?;
-            let read = input
-                .read(&mut buffer)
-                .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-            if read == 0 {
-                break;
+    let outcome = replace_file(
+        remote,
+        destination,
+        &expected,
+        NewFileMode::Umask,
+        &mut |writer| {
+            let mut sent = 0u64;
+            let mut buffer = [0u8; 128 * 1024];
+            loop {
+                ensure_not_cancelled(cancellation)?;
+                let read = input
+                    .read(&mut buffer)
+                    .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
+                if read == 0 {
+                    break;
+                }
+                writer.write_all(&buffer[..read]).map_err(|error| {
+                    format!("Could not upload {}: {error}", destination.display())
+                })?;
+                sent += read as u64;
+                completed_bytes += read as u64;
+                emit_progress(
+                    app,
+                    &progress(
+                        transfer_id,
+                        "upload",
+                        &source.to_string_lossy(),
+                        completed_bytes,
+                        total_bytes,
+                        completed_files,
+                        total_files,
+                        false,
+                        None,
+                    ),
+                );
             }
-            writer
-                .write_all(&buffer[..read])
-                .map_err(|error| format!("Could not upload {}: {error}", destination.display()))?;
-            sent += read as u64;
-            completed_bytes += read as u64;
-            emit_progress(
-                app,
-                &progress(
-                    transfer_id,
-                    "upload",
-                    &source.to_string_lossy(),
-                    completed_bytes,
-                    total_bytes,
-                    completed_files,
-                    total_files,
-                    false,
-                    None,
-                ),
-            );
-        }
-        // Размера достаточно, чтобы заметить оборванную загрузку, и серверу
-        // не приходится заново читать большой файл.
-        Ok(Verify::Size(sent))
-    })?;
+            // Размера достаточно, чтобы заметить оборванную загрузку, и серверу
+            // не приходится заново читать большой файл.
+            Ok(Verify::Size(sent))
+        },
+    )?;
     if let Some(error) = write_failure(destination, &outcome) {
         return Err(error);
     }

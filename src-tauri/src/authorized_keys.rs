@@ -2,27 +2,44 @@
 //! и удаление.
 //!
 //! Файл `~/.ssh/authorized_keys` решает, кто может войти на сервер, поэтому
-//! он правится в памяти на уровне байтов и заменяется целиком через
-//! `remote_write`: при любом сбое файл остаётся прежним. Удаление последнего
-//! ключа требует отдельного согласия, и «последний» определяется по файлу на
-//! сервере, а не по списку на экране.
+//! он читается по SFTP, разбирается и правится в памяти на уровне байтов и
+//! заменяется целиком через `remote_write`: при любом сбое файл остаётся
+//! прежним. Удаление последнего ключа требует отдельного согласия, и
+//! «последний» определяется по файлу на сервере, а не по списку на экране.
+//!
+//! Список, подсчёт оставшихся ключей и удаление опираются на один разбор
+//! строки (`parse_key_line`), поэтому «ключ» везде значит одно и то же.
+//! Программы на сервере для этого не нужны: отпечаток считается здесь.
 
 use crate::models::{AuthorizedKey, KeyActionResult};
 use crate::remote_write::{
-    read_remote_bytes, replace_file, sha256_hex, write_failure, Expected, Remote as _,
+    read_remote_bytes, replace_file, sha256_hex, write_failure, Expected, NewFileMode, Remote as _,
     ReplaceOutcome, SshRemote, Verify,
 };
 use crate::ssh::with_client;
 use crate::storage::Store;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    Engine as _,
+};
+use sha2::{Digest, Sha256};
 use std::sync::{atomic::AtomicBool, Arc};
 
 /// Предел размера файла ключей. Тысячи ключей укладываются в него с запасом.
 const AUTHORIZED_KEYS_LIMIT: usize = 1024 * 1024;
-/// Читает ключи и печатает строки вида «отпечаток, табуляция, строка файла».
-/// Отпечаток считает `ssh-keygen` на сервере; без него список не строится.
-const LIST_COMMAND: &str = r#"if ! command -v ssh-keygen >/dev/null 2>&1; then echo 'SSH key inspection requires ssh-keygen, which is not installed on this server' >&2; exit 69; fi; test ! -f ~/.ssh/authorized_keys || while IFS= read -r line || [ -n "$line" ]; do case "$line" in ''|'#'*) continue;; esac; fingerprint=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}'); [ -n "$fingerprint" ] && printf '%s\t%s\n' "$fingerprint" "$line"; done < ~/.ssh/authorized_keys"#;
+/// Сколько ключей показывается в списке.
+const LISTED_KEYS_LIMIT: usize = 1_000;
+/// Предел длины строки добавляемого ключа.
+const KEY_LINE_LIMIT: usize = 20_000;
+
+/// Что нужно сделать с файлом ключей.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction<'a> {
+    /// Добавить строку с открытым ключом.
+    Add { key: &'a str },
+    /// Удалить строку с этим идентификатором (см. `line_id`).
+    Remove { id: &'a str },
+}
 
 /// Что сделала бы правка `authorized_keys`. Вычисляется по байтам файла, без
 /// обращения к серверу и без изменения других строк.
@@ -38,6 +55,17 @@ enum KeyEdit {
     LastKey,
 }
 
+/// Ключ, найденный в строке файла.
+#[derive(Debug, PartialEq, Eq)]
+struct KeyLine {
+    /// Тип ключа, например `ssh-ed25519`.
+    kind: String,
+    /// Отпечаток в том виде, в каком его печатает `ssh-keygen -l`.
+    fingerprint: String,
+    /// Комментарий после ключа; байты не в UTF-8 заменены при показе.
+    comment: String,
+}
+
 /// Строки файла вместе с их переводами строки.
 fn key_lines(file: &[u8]) -> impl Iterator<Item = &[u8]> {
     file.split_inclusive(|byte| *byte == b'\n')
@@ -49,10 +77,101 @@ fn line_text(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// Содержит ли строка ключ, а не пустоту или комментарий.
-fn is_key_line(line: &[u8]) -> bool {
+/// Идентификатор строки: SHA-256 её байтов без перевода строки. По нему
+/// интерфейс называет ключ при удалении, поэтому пробелы по краям и байты
+/// не в UTF-8 ничему не мешают.
+fn line_id(line: &[u8]) -> String {
+    sha256_hex(line_text(line))
+}
+
+/// Делит строку на поля по пробелам и табуляции. Внутри двойных кавычек
+/// разделители поле не разрывают: так записываются параметры вроде
+/// `command="a b"`.
+fn fields(text: &[u8]) -> Vec<&[u8]> {
+    let mut fields = Vec::new();
+    let mut start = None;
+    let mut quoted = false;
+    for (index, byte) in text.iter().enumerate() {
+        let escaped = index > 0 && text[index - 1] == b'\\';
+        if *byte == b'"' && !escaped {
+            quoted = !quoted;
+        }
+        if matches!(byte, b' ' | b'\t') && !quoted {
+            if let Some(from) = start.take() {
+                fields.push(&text[from..index]);
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(from) = start {
+        fields.push(&text[from..]);
+    }
+    fields
+}
+
+/// Имя типа, записанное в начале данных ключа: четыре байта длины и строка.
+fn embedded_type(blob: &[u8]) -> Option<&[u8]> {
+    let length = u32::from_be_bytes(blob.get(..4)?.try_into().ok()?) as usize;
+    blob.get(4..4usize.checked_add(length)?)
+}
+
+/// Находит в строке ключ. Строка считается ключом, только если в ней есть
+/// поле с типом ключа, а за ним данные в base64, внутри которых записан тот
+/// же тип. Комментарии, пустые строки и любой другой текст ключом не
+/// считаются. Перед типом могут стоять параметры.
+fn parse_key_line(line: &[u8]) -> Option<KeyLine> {
     let text = line_text(line).trim_ascii();
-    !text.is_empty() && !text.starts_with(b"#")
+    if text.is_empty() || text.starts_with(b"#") {
+        return None;
+    }
+    let fields = fields(text);
+    for (index, field) in fields.iter().enumerate() {
+        let looks_like_a_type = [&b"ssh-"[..], b"ecdsa-", b"sk-"]
+            .iter()
+            .any(|prefix| field.starts_with(prefix));
+        if !looks_like_a_type {
+            continue;
+        }
+        let Some(blob) = fields
+            .get(index + 1)
+            .and_then(|data| STANDARD.decode(data).ok())
+        else {
+            continue;
+        };
+        if embedded_type(&blob) != Some(field) {
+            continue;
+        }
+        let comment = fields[index + 2..]
+            .iter()
+            .map(|part| String::from_utf8_lossy(part))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(KeyLine {
+            kind: String::from_utf8_lossy(field).to_string(),
+            fingerprint: format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&blob))),
+            comment,
+        });
+    }
+    None
+}
+
+/// Список ключей из содержимого файла. Строки, которые не являются ключами,
+/// пропускаются и остальным не мешают.
+fn list_keys(file: &[u8]) -> Vec<AuthorizedKey> {
+    key_lines(file)
+        .filter_map(|line| {
+            let parsed = parse_key_line(line)?;
+            Some(AuthorizedKey {
+                id: line_id(line),
+                kind: parsed.kind,
+                fingerprint: parsed.fingerprint,
+                comment: parsed.comment,
+                key: String::from_utf8_lossy(line_text(line)).to_string(),
+            })
+        })
+        .take(LISTED_KEYS_LIMIT)
+        .collect()
 }
 
 /// Добавляет ключ отдельной строкой в конец файла.
@@ -71,18 +190,19 @@ fn add_key(file: &[u8], key: &str) -> KeyEdit {
     KeyEdit::Write(updated)
 }
 
-/// Удаляет строку, в точности равную ключу. Без `allow_last` отказывается
-/// убирать последний оставшийся ключ.
-fn remove_key(file: &[u8], key: &str, allow_last: bool) -> KeyEdit {
+/// Удаляет строки с этим идентификатором. Без `allow_last` отказывается
+/// убирать последний оставшийся ключ; оставшиеся ключи считаются тем же
+/// разбором, что и в списке.
+fn remove_key(file: &[u8], id: &str, allow_last: bool) -> KeyEdit {
     let mut updated = Vec::with_capacity(file.len());
     let mut removed = false;
     let mut keys_left = 0;
     for line in key_lines(file) {
-        if line_text(line) == key.as_bytes() {
+        if line_id(line) == id {
             removed = true;
             continue;
         }
-        if is_key_line(line) {
+        if parse_key_line(line).is_some() {
             keys_left += 1;
         }
         updated.extend_from_slice(line);
@@ -96,45 +216,57 @@ fn remove_key(file: &[u8], key: &str, allow_last: bool) -> KeyEdit {
     }
 }
 
-/// Разбирает вывод `LIST_COMMAND` в список ключей. Строки, в которых не
-/// найден тип ключа или сам ключ, пропускаются.
-fn parse_key_list(text: &str) -> Vec<AuthorizedKey> {
-    let mut keys = Vec::new();
-    for record in text.lines().take(1_000) {
-        let Some((fingerprint, line)) = record.split_once('\t') else {
-            continue;
-        };
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        // Перед типом ключа могут стоять параметры вроде `from="..."`.
-        let key_index = fields.iter().position(|value| {
-            value.starts_with("ssh-") || value.starts_with("ecdsa-") || value.starts_with("sk-")
-        });
-        let Some(index) = key_index else { continue };
-        if fields.len() <= index + 1 {
-            continue;
+/// Проверяет действие до обращения к серверу. Возвращает текст ошибки для
+/// пользователя.
+fn validate(action: &KeyAction<'_>) -> Result<(), String> {
+    match action {
+        KeyAction::Add { key } => {
+            if key.is_empty() || key.contains(['\n', '\r', '\0']) || key.len() > KEY_LINE_LIMIT {
+                return Err("Enter a single-line OpenSSH public key".to_string());
+            }
+            if parse_key_line(key.as_bytes()).is_none() {
+                return Err("Enter a valid OpenSSH public key".to_string());
+            }
         }
-        let mut hasher = DefaultHasher::new();
-        line.hash(&mut hasher);
-        keys.push(AuthorizedKey {
-            id: format!("{:016x}", hasher.finish()),
-            kind: fields[index].to_string(),
-            fingerprint: fingerprint.to_string(),
-            comment: fields.get(index + 2..).unwrap_or_default().join(" "),
-            key: line.to_string(),
-        });
+        KeyAction::Remove { id } => {
+            if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("Refresh the key list and try again".to_string());
+            }
+        }
     }
-    keys
+    Ok(())
+}
+
+/// Путь к каталогу `~/.ssh` и к файлу ключей в нём.
+fn key_file(
+    remote: &mut SshRemote<'_>,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let ssh_directory = remote.home()?.join(".ssh");
+    let path = ssh_directory.join("authorized_keys");
+    Ok((ssh_directory, path))
 }
 
 /// Список ключей из `~/.ssh/authorized_keys` подключённого пользователя.
-/// Требует `ssh-keygen` на сервере.
+/// Если файла нет, список пуст.
 pub fn authorized_keys(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
 ) -> Result<Vec<AuthorizedKey>, String> {
     with_client(store, server_id, operation_id, |client, _| {
-        Ok(parse_key_list(&client.exec_ok(LIST_COMMAND)?))
+        let cancellation = client.cancellation_token();
+        let mut remote = SshRemote::new(client)?;
+        let (_, path) = key_file(&mut remote)?;
+        if !remote.exists(&path)? {
+            return Ok(Vec::new());
+        }
+        let file = read_remote_bytes(
+            remote.sftp(),
+            &path,
+            AUTHORIZED_KEYS_LIMIT,
+            cancellation.as_ref(),
+        )?;
+        Ok(list_keys(&file))
     })
 }
 
@@ -147,32 +279,19 @@ pub fn authorized_keys(
 pub fn authorized_key_action(
     store: &Store,
     server_id: &str,
-    action: &str,
-    key: &str,
+    action: KeyAction<'_>,
     confirm_last: bool,
     operation_id: Option<&str>,
 ) -> Result<KeyActionResult, String> {
-    let key = key.trim();
-    if !["add", "remove"].contains(&action)
-        || key.is_empty()
-        || key.contains(['\n', '\r', '\0'])
-        || key.len() > 20_000
-    {
-        return Err("Invalid SSH key action".to_string());
-    }
-    if action == "add" && !(key.contains("ssh-") || key.contains("ecdsa-") || key.contains("sk-")) {
-        return Err("Enter a valid OpenSSH public key".to_string());
-    }
+    let action = match action {
+        KeyAction::Add { key } => KeyAction::Add { key: key.trim() },
+        remove => remove,
+    };
+    validate(&action)?;
     with_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
-        edit_authorized_keys(
-            &mut remote,
-            cancellation.as_ref(),
-            action,
-            key,
-            confirm_last,
-        )
+        edit_authorized_keys(&mut remote, cancellation.as_ref(), &action, confirm_last)
     })
 }
 
@@ -182,12 +301,10 @@ pub fn authorized_key_action(
 fn edit_authorized_keys(
     remote: &mut SshRemote<'_>,
     cancellation: Option<&Arc<AtomicBool>>,
-    action: &str,
-    key: &str,
+    action: &KeyAction<'_>,
     confirm_last: bool,
 ) -> Result<KeyActionResult, String> {
-    let ssh_directory = remote.home()?.join(".ssh");
-    let path = ssh_directory.join("authorized_keys");
+    let (ssh_directory, path) = key_file(remote)?;
     let existing = if remote.exists(&path)? {
         Some(read_remote_bytes(
             remote.sftp(),
@@ -198,9 +315,10 @@ fn edit_authorized_keys(
     } else {
         None
     };
+    let file = existing.as_deref().unwrap_or_default();
     let edit = match action {
-        "add" => add_key(existing.as_deref().unwrap_or_default(), key),
-        _ => remove_key(existing.as_deref().unwrap_or_default(), key, confirm_last),
+        KeyAction::Add { key } => add_key(file, key),
+        KeyAction::Remove { id } => remove_key(file, id, confirm_last),
     };
     let updated = match edit {
         KeyEdit::Write(updated) => updated,
@@ -223,12 +341,18 @@ fn edit_authorized_keys(
         }
     };
     let sum = sha256_hex(&updated);
-    let outcome = replace_file(remote, &path, &expected, 0o600, &mut |writer| {
-        writer
-            .write_all(&updated)
-            .map_err(|error| format!("Could not upload the key file: {error}"))?;
-        Ok(Verify::Sha256(sum.clone()))
-    })?;
+    let outcome = replace_file(
+        remote,
+        &path,
+        &expected,
+        NewFileMode::Private,
+        &mut |writer| {
+            writer
+                .write_all(&updated)
+                .map_err(|error| format!("Could not upload the key file: {error}"))?;
+            Ok(Verify::Sha256(sum.clone()))
+        },
+    )?;
     match outcome {
         ReplaceOutcome::Written { .. } => Ok(KeyActionResult::Done),
         // Кто-то другой изменил файл между чтением и подменой.
@@ -241,9 +365,14 @@ fn edit_authorized_keys(
 mod tests {
     use super::*;
 
-    const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFirst alice@laptop";
-    const RSA: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABSecond bob@desk";
-    const NEW: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIThird carol@phone";
+    // Настоящие ключи, созданные `ssh-keygen`; отпечатки взяты из `ssh-keygen -lf`.
+    pub(super) const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILEIqt8+aS6DEPGXviwxgn7zpnL/FcV9WGXOmsnbMwJp alice@laptop";
+    pub(super) const ED_PRINT: &str = "SHA256:2jKFA86Fz1F5jlx8QiNjFggaS2/xuhd6oyQTkGxLStw";
+    pub(super) const RSA: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDGTIH/hnVqtXWuRbojEUqTMUwkPWQF4PvsnhE3qmPOc2o+Xe6Q4XSlt+2TPTsK4Tl+eh5QYtgnvQZ3COXUbyYR5uVqe3uAgEahFSdOjf5i+cefMQKa7usWp3y0QHZKEev6WPXnhBDq8L/jOGZJPtn+cUU95fm1hCuHHSfXYo2mnQ== bob@desk";
+    pub(super) const RSA_PRINT: &str = "SHA256:kVzpGY4I+gldlORng6hbpcnrv1VF6FQb29xnFVzAZT8";
+    pub(super) const EC: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFwcyZdTZ8OtSgiq8nNPQIAfh2CxQIj29mYBcPHlt90VlHte1rGibrjfDDTgQb9zC8A+VNLa0dGMwTE0rL7yjVA= dan@host";
+    pub(super) const EC_PRINT: &str = "SHA256:PITzQmELtjpMVHksX6ZzR2Je+Ex5NKeQcUMWNJWomg0";
+    pub(super) const NEW: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJuhzRNfih2YHLj28h7+8HwGHsq1SQaI/OB43+RlMUQ7 carol@phone";
 
     /// Содержимое файла после правки; падает, если правка ничего не пишет.
     fn written(edit: KeyEdit) -> String {
@@ -251,6 +380,89 @@ mod tests {
             KeyEdit::Write(bytes) => String::from_utf8(bytes).unwrap(),
             other => panic!("expected a write, got {other:?}"),
         }
+    }
+
+    /// Идентификатор строки с таким текстом.
+    fn id(line: &str) -> String {
+        line_id(line.as_bytes())
+    }
+
+    /// Строка с ключом типа, для которого нет настоящего образца: данные
+    /// собраны вручную, внутри записан тот же тип.
+    fn synthetic(kind: &str) -> String {
+        let mut blob = (kind.len() as u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(kind.as_bytes());
+        blob.extend_from_slice(&[7; 40]);
+        format!("{kind} {} token", STANDARD.encode(blob))
+    }
+
+    #[test]
+    fn fingerprints_match_ssh_keygen() {
+        for (line, print, kind, comment) in [
+            (ED, ED_PRINT, "ssh-ed25519", "alice@laptop"),
+            (RSA, RSA_PRINT, "ssh-rsa", "bob@desk"),
+            (EC, EC_PRINT, "ecdsa-sha2-nistp256", "dan@host"),
+        ] {
+            let parsed = parse_key_line(line.as_bytes()).unwrap();
+            assert_eq!(parsed.fingerprint, print);
+            assert_eq!(parsed.kind, kind);
+            assert_eq!(parsed.comment, comment);
+        }
+    }
+
+    #[test]
+    fn options_before_the_key_are_skipped_even_with_spaces_in_quotes() {
+        for options in [
+            "from=\"10.0.0.1\"",
+            "command=\"/usr/bin/backup  --all\",no-pty",
+            "command=\"echo \\\"ssh-rsa x\\\" y\"",
+            "no-pty\tno-agent-forwarding",
+        ] {
+            let parsed = parse_key_line(format!("{options} {RSA}").as_bytes()).unwrap();
+            assert_eq!(parsed.kind, "ssh-rsa", "{options}");
+            assert_eq!(parsed.fingerprint, RSA_PRINT, "{options}");
+            assert_eq!(parsed.comment, "bob@desk", "{options}");
+        }
+        let hardware = synthetic("sk-ssh-ed25519@openssh.com");
+        assert_eq!(
+            parse_key_line(hardware.as_bytes()).unwrap().kind,
+            "sk-ssh-ed25519@openssh.com"
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_key_is_not_a_key() {
+        for line in [
+            "",
+            "   ",
+            "# ssh-ed25519 AAAA comment",
+            "not a key line",
+            "not-a-key ssh-rsa",
+            "ssh-rsa",
+            "ssh-rsa not-base64!",
+            // Данные настоящие, но тип в строке другой.
+            &ED.replace("ssh-ed25519", "ssh-rsa"),
+            // Обрывок перенесённой строки.
+            "Xe6Q4XSlt+2TPTsK4Tl+eh5QYtgnvQZ3COXUbyYR5uVqe3uAgEahFSdOjf5i== bob@desk",
+        ] {
+            assert_eq!(parse_key_line(line.as_bytes()), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn junk_lines_do_not_hide_the_keys() {
+        let file = format!("{ED}\nfrom=\"10.0.0.1\" {RSA}\nrandom text\n{EC}\n   \n");
+        let keys = list_keys(file.as_bytes());
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0].fingerprint, ED_PRINT);
+        assert_eq!(keys[1].kind, "ssh-rsa");
+        assert_eq!(keys[1].comment, "bob@desk");
+        assert_eq!(keys[1].key, format!("from=\"10.0.0.1\" {RSA}"));
+        assert_eq!(keys[2].fingerprint, EC_PRINT);
+        assert_ne!(keys[0].id, keys[1].id);
+        // Последняя строка без перевода строки тоже ключ.
+        assert_eq!(list_keys(format!("{ED}\n{RSA}").as_bytes()).len(), 2);
+        assert!(list_keys(b"").is_empty());
     }
 
     #[test]
@@ -281,12 +493,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_real_key_can_be_added() {
+        assert!(validate(&KeyAction::Add { key: ED }).is_ok());
+        assert!(validate(&KeyAction::Add {
+            key: &format!("from=\"10.0.0.1\" {RSA}")
+        })
+        .is_ok());
+        for key in ["", "not-a-key ssh-rsa", "ssh-rsa AAAA", "ssh-ed25519"] {
+            assert!(validate(&KeyAction::Add { key }).is_err(), "{key:?}");
+        }
+        assert!(validate(&KeyAction::Add {
+            key: &format!("{ED}\n{RSA}")
+        })
+        .is_err());
+        assert!(validate(&KeyAction::Remove { id: &id(ED) }).is_ok());
+        assert!(validate(&KeyAction::Remove { id: ED }).is_err());
+    }
+
+    #[test]
     fn other_lines_are_kept_byte_for_byte() {
         let options = format!("from=\"10.0.0.0/8\",command=\"/usr/bin/backup  --all\" {RSA}");
         let file = format!("# team keys\n\n{options}\n   # indented comment\n{ED}\nк\n");
         let after_add = written(add_key(file.as_bytes(), NEW));
         assert_eq!(after_add, format!("{file}{NEW}\n"));
-        let after_remove = written(remove_key(file.as_bytes(), ED, false));
+        let after_remove = written(remove_key(file.as_bytes(), &id(ED), false));
         assert_eq!(
             after_remove,
             format!("# team keys\n\n{options}\n   # indented comment\nк\n")
@@ -295,7 +525,7 @@ mod tests {
         // Байты не в UTF-8 в комментарии переживают обе правки.
         let mut raw = b"# \xEA\xEB\xFE\xF7\n".to_vec();
         raw.extend_from_slice(format!("{ED}\n{RSA}\n").as_bytes());
-        let KeyEdit::Write(removed) = remove_key(&raw, ED, false) else {
+        let KeyEdit::Write(removed) = remove_key(&raw, &id(ED), false) else {
             panic!("expected a write")
         };
         assert!(removed.starts_with(b"# \xEA\xEB\xFE\xF7\n"));
@@ -310,43 +540,84 @@ mod tests {
         let with_options = format!("no-pty {ED}");
         let file = format!("{ED}\n{with_options}\n{RSA}\n");
         assert_eq!(
-            written(remove_key(file.as_bytes(), ED, false)),
+            written(remove_key(file.as_bytes(), &id(ED), false)),
             format!("{with_options}\n{RSA}\n")
         );
         assert_eq!(
-            written(remove_key(file.as_bytes(), &with_options, false)),
+            written(remove_key(file.as_bytes(), &id(&with_options), false)),
             format!("{ED}\n{RSA}\n")
         );
         // Последнюю строку без перевода строки тоже можно удалить.
         let file = format!("{ED}\n{RSA}");
         assert_eq!(
-            written(remove_key(file.as_bytes(), RSA, false)),
+            written(remove_key(file.as_bytes(), &id(RSA), false)),
             format!("{ED}\n")
         );
     }
 
     #[test]
+    fn a_listed_key_can_be_removed_whatever_its_spaces_and_encoding() {
+        // Пробел в конце строки и комментарий в CP1251: текстом такую строку
+        // из интерфейса не назвать, идентификатором — можно.
+        let mut file = format!("{ED} \n").into_bytes();
+        let mut cyrillic = RSA.replace("bob@desk", "").into_bytes();
+        cyrillic.extend_from_slice(b"\xEA\xEB\xFE\xF7");
+        file.extend_from_slice(&cyrillic);
+        file.extend_from_slice(b"\n");
+        file.extend_from_slice(format!("\t{EC}\r\n").as_bytes());
+
+        let keys = list_keys(&file);
+        assert_eq!(keys.len(), 3);
+        for key in &keys {
+            let KeyEdit::Write(updated) = remove_key(&file, &key.id, false) else {
+                panic!("{} was not removed", key.fingerprint);
+            };
+            let left = list_keys(&updated);
+            assert_eq!(left.len(), 2, "{}", key.fingerprint);
+            assert!(left.iter().all(|other| other.id != key.id));
+        }
+        // Остальные строки не меняются ни на байт.
+        let KeyEdit::Write(updated) = remove_key(&file, &keys[0].id, false) else {
+            panic!("expected a write")
+        };
+        assert_eq!(updated, file[format!("{ED} \n").len()..]);
+    }
+
+    #[test]
     fn a_key_that_is_gone_is_reported_and_nothing_is_written() {
         assert_eq!(
-            remove_key(format!("{ED}\n").as_bytes(), RSA, false),
+            remove_key(format!("{ED}\n").as_bytes(), &id(RSA), false),
             KeyEdit::NotFound
         );
-        assert_eq!(remove_key(b"", RSA, true), KeyEdit::NotFound);
+        assert_eq!(remove_key(b"", &id(RSA), true), KeyEdit::NotFound);
     }
 
     #[test]
     fn the_last_key_needs_its_own_confirmation() {
         let file = format!("# only one\n\n{ED}\n");
-        assert_eq!(remove_key(file.as_bytes(), ED, false), KeyEdit::LastKey);
         assert_eq!(
-            written(remove_key(file.as_bytes(), ED, true)),
+            remove_key(file.as_bytes(), &id(ED), false),
+            KeyEdit::LastKey
+        );
+        assert_eq!(
+            written(remove_key(file.as_bytes(), &id(ED), true)),
             "# only one\n\n"
         );
         // На сервере два ключа: удаление одного из них обычное.
         let file = format!("{ED}\n{RSA}\n");
         assert_eq!(
-            written(remove_key(file.as_bytes(), ED, false)),
+            written(remove_key(file.as_bytes(), &id(ED), false)),
             format!("{RSA}\n")
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_key_does_not_count_as_one_more_key() {
+        // Рядом с единственным ключом лежит обрывок строки и случайный текст.
+        let file = format!("{ED}\nXe6Q4XSlt+2TPTsK4Tl== bob@desk\nrandom text\n");
+        assert_eq!(
+            remove_key(file.as_bytes(), &id(ED), false),
+            KeyEdit::LastKey
         );
     }
 
@@ -355,33 +626,15 @@ mod tests {
         // На экране ещё два ключа, но RSA уже удалён на сервере.
         let on_server = format!("{ED}\n");
         assert_eq!(
-            remove_key(on_server.as_bytes(), ED, false),
+            remove_key(on_server.as_bytes(), &id(ED), false),
             KeyEdit::LastKey
         );
         // Один и тот же ключ дважды остаётся одним ключом.
         let duplicated = format!("{ED}\n{ED}\n");
         assert_eq!(
-            remove_key(duplicated.as_bytes(), ED, false),
+            remove_key(duplicated.as_bytes(), &id(ED), false),
             KeyEdit::LastKey
         );
-    }
-
-    #[test]
-    fn the_key_list_reads_options_type_and_comment() {
-        let text = format!(
-            "SHA256:one\t{ED}\nSHA256:two\tfrom=\"10.0.0.1\" {RSA}\nno tab here\nSHA256:three\tnot a key line\n"
-        );
-        let keys = parse_key_list(&text);
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0].kind, "ssh-ed25519");
-        assert_eq!(keys[0].fingerprint, "SHA256:one");
-        assert_eq!(keys[0].comment, "alice@laptop");
-        assert_eq!(keys[0].key, ED);
-        assert_eq!(keys[1].kind, "ssh-rsa");
-        assert_eq!(keys[1].comment, "bob@desk");
-        // В действие удаления уходит вся строка вместе с параметрами.
-        assert_eq!(keys[1].key, format!("from=\"10.0.0.1\" {RSA}"));
-        assert_ne!(keys[0].id, keys[1].id);
     }
 }
 
@@ -389,11 +642,9 @@ mod tests {
 /// `remote_write::live_tests`.
 #[cfg(test)]
 mod live_tests {
+    use super::tests::{EC, EC_PRINT, ED, ED_PRINT, RSA, RSA_PRINT};
     use super::*;
     use crate::ssh::SshClient;
-
-    const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFirst alice@laptop";
-    const RSA: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABSecond bob@desk";
 
     /// Два теста, одновременно создающие пользователей на одном сервере,
     /// могут получить один uid, поэтому они идут по очереди.
@@ -416,8 +667,93 @@ mod live_tests {
 
     /// Выполняет действие над ключом от имени подключённого пользователя.
     fn act(client: &mut SshClient, action: &str, key: &str, confirm_last: bool) -> KeyActionResult {
+        let id = line_id(key.as_bytes());
+        let action = match action {
+            "add" => KeyAction::Add { key },
+            _ => KeyAction::Remove { id: &id },
+        };
+        validate(&action).unwrap();
         let mut remote = SshRemote::new(client).unwrap();
-        edit_authorized_keys(&mut remote, None, action, key, confirm_last).unwrap()
+        edit_authorized_keys(&mut remote, None, &action, confirm_last).unwrap()
+    }
+
+    /// Читает список ключей так же, как это делает команда приложения.
+    fn listed(client: &mut SshClient) -> Vec<AuthorizedKey> {
+        let mut remote = SshRemote::new(client).unwrap();
+        let (_, path) = key_file(&mut remote).unwrap();
+        if !remote.exists(&path).unwrap() {
+            return Vec::new();
+        }
+        let file = read_remote_bytes(remote.sftp(), &path, AUTHORIZED_KEYS_LIMIT, None).unwrap();
+        list_keys(&file)
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_key_list_matches_ssh_keygen_and_survives_junk() {
+        let _turn = ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut user, mut root) = fresh_user("keys3");
+        assert!(listed(&mut user).is_empty());
+
+        // Ключ с пробелом в конце строки, ключ с параметрами, комментарий в
+        // CP1251 и мусор последней строкой без перевода строки.
+        root.exec_ok(&format!(
+            "mkdir -m 700 /home/keys3/.ssh && printf '%s \\n%s\\n%s \\352\\353\\n   \\nrandom text' '{ED}' 'from=\"10.0.0.1\" {RSA}' '{EC}' >/home/keys3/.ssh/authorized_keys && chown -R keys3 /home/keys3/.ssh && chmod 600 /home/keys3/.ssh/authorized_keys"
+        ))
+        .unwrap();
+        let keys = listed(&mut user);
+        assert_eq!(
+            keys.iter()
+                .map(|key| key.fingerprint.as_str())
+                .collect::<Vec<_>>(),
+            [ED_PRINT, RSA_PRINT, EC_PRINT]
+        );
+
+        // Те же отпечатки печатает ssh-keygen на сервере, если он там есть.
+        root.exec_ok("command -v ssh-keygen >/dev/null || apk add --no-cache openssh-keygen >/dev/null 2>&1; true")
+            .unwrap();
+        let printed = root
+            .exec_ok("head -n 3 /home/keys3/.ssh/authorized_keys | ssh-keygen -lf - | awk '{print $2}' | tr '\\n' ' '")
+            .unwrap();
+        assert_eq!(printed.trim(), format!("{ED_PRINT} {RSA_PRINT} {EC_PRINT}"));
+
+        // Ключ с пробелом в конце и ключ с комментарием не в UTF-8 удаляются.
+        let before = root
+            .exec_ok("cat /home/keys3/.ssh/authorized_keys | wc -c")
+            .unwrap();
+        for index in [0, 2] {
+            let mut remote = SshRemote::new(&mut user).unwrap();
+            let result = edit_authorized_keys(
+                &mut remote,
+                None,
+                &KeyAction::Remove {
+                    id: &keys[index].id,
+                },
+                false,
+            )
+            .unwrap();
+            assert_eq!(result, KeyActionResult::Done, "key {index}");
+        }
+        let left = listed(&mut user);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].fingerprint, RSA_PRINT);
+        assert_ne!(
+            root.exec_ok("cat /home/keys3/.ssh/authorized_keys | wc -c")
+                .unwrap(),
+            before
+        );
+        // Рядом остался посторонний текст, но ключ один: нужно согласие.
+        let mut remote = SshRemote::new(&mut user).unwrap();
+        let result = edit_authorized_keys(
+            &mut remote,
+            None,
+            &KeyAction::Remove { id: &left[0].id },
+            false,
+        )
+        .unwrap();
+        assert_eq!(result, KeyActionResult::LastKey);
     }
 
     #[test]

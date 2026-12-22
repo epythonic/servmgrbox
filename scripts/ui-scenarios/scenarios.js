@@ -1,0 +1,303 @@
+/**
+ * Сценарии интерфейса: нажимают кнопки настоящего интерфейса и сверяют, что
+ * показано на экране. Бэкенд подставной (fake-backend.js), поэтому здесь
+ * проверяются диалоги, сообщения и аргументы команд, а не работа с сервером.
+ *
+ * Итог: панель в углу страницы и window.__uiScenarios
+ *   { done: boolean, failed: number, results: string[], unmocked: string[] }
+ */
+(() => {
+  const fake = window.__fake;
+  const results = [];
+  const report = { done: false, failed: 0, results, unmocked: [] };
+  window.__uiScenarios = report;
+
+  const $ = (selector) => document.querySelector(selector);
+  const count = (selector) => document.querySelectorAll(selector).length;
+  const text = (selector) => $(selector)?.textContent ?? "";
+  const pause = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** Записывает результат одной проверки. */
+  const check = (name, ok, detail = "") => {
+    results.push(`${ok ? "ok  " : "FAIL"} ${name}${ok || !detail ? "" : ` :: ${detail}`}`);
+  };
+
+  /** Ждёт, пока условие станет истинным; иначе сценарий останавливается с объяснением. */
+  const until = async (condition, what, timeout = 3000) => {
+    const started = Date.now();
+    for (;;) {
+      const value = condition();
+      if (value) return value;
+      if (Date.now() - started > timeout) throw new Error(`timed out waiting for ${what}`);
+      await pause(20);
+    }
+  };
+
+  const click = async (selector) => {
+    const element = await until(() => $(selector), selector);
+    element.click();
+    await pause();
+  };
+  const fill = async (selector, value) => {
+    const element = await until(() => $(selector), selector);
+    element.value = value;
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    await pause(20);
+  };
+  const submit = async (selector) => {
+    const form = await until(() => $(selector), selector);
+    form.requestSubmit();
+    await pause();
+  };
+  const pressEscape = async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await pause();
+  };
+  const acceptDialog = () => click('[data-action="accept-app-dialog"]');
+  const declineDialog = () => click('[data-app-dialog] .modal-actions [data-action="cancel-app-dialog"]');
+
+  const editorForm = 'form[data-form="editor"]';
+  const editorArea = `${editorForm} textarea`;
+  const editorText = () => $(editorArea)?.value;
+  const openEditor = async () => { await click("[data-file-edit]"); await until(() => $(editorArea), "the editor"); };
+  const showFiles = () => click('[data-view="files"]');
+  /** Закрывает редактор, соглашаясь бросить несохранённый текст, если спросят. */
+  const closeEditor = async () => {
+    if (!$(editorArea)) return;
+    await click('[data-action="close-editor"]');
+    if ($("[data-app-dialog]")) await acceptDialog();
+  };
+  const setFile = (content, sha, lineEnding = "lf") => { fake.files["/etc/app.conf"] = { content, sha, lineEnding }; };
+  const lastWrite = () => fake.argsOf("write_remote_file").at(-1);
+
+  async function editorScenarios() {
+    setFile("\nport=80\n", "sha-a", "crlf");
+    await showFiles();
+    await openEditor();
+    check("editor: empty first line is kept in the textarea", editorText() === "\nport=80\n", JSON.stringify(editorText()));
+
+    await fill(editorArea, "\nport=8080\n");
+    setFile("port=81\n", "sha-ext");
+    await submit(editorForm);
+    check("editor: conflict banner appears", text(".editor-conflict").includes("changed on the server"), text(".editor-conflict"));
+    check("editor: typed text stays after the conflict", editorText() === "\nport=8080\n", JSON.stringify(editorText()));
+    check("editor: server file untouched by the refused save", fake.files["/etc/app.conf"].content === "port=81\n");
+    check("editor: save sent the line ending it was opened with", lastWrite().lineEnding === "crlf");
+    check("editor: both choices offered", count('[data-action="editor-reload"]') === 1 && count('[data-action="editor-overwrite"]') === 1);
+
+    await click('[data-action="editor-overwrite"]');
+    check("editor: overwrite sends the conflict's sha", lastWrite().expectedSha256 === "sha-ext");
+    check("editor: overwrite saved my text and closed the editor", fake.files["/etc/app.conf"].content === "\nport=8080\n" && !$(editorArea));
+
+    await openEditor();
+    await fill(editorArea, "mine\n");
+    setFile("theirs\n", "sha-ext2");
+    await submit(editorForm);
+    await click('[data-action="editor-reload"]');
+    check("editor: reload shows the server version and clears the conflict", editorText() === "theirs\n" && count(".editor-conflict") === 0, JSON.stringify(editorText()));
+
+    await fill(editorArea, "again\n");
+    delete fake.files["/etc/app.conf"];
+    await submit(editorForm);
+    check("editor: deleted file -> 'Create it again', no reload", text(".editor-conflict").includes("deleted on the server") && count('[data-action="editor-reload"]') === 0 && text('[data-action="editor-overwrite"]').includes("Create it again"), text(".editor-conflict"));
+    await click('[data-action="editor-overwrite"]');
+    check("editor: create again sends 'must not exist'", lastWrite().expectedSha256 === null);
+    check("editor: file recreated", fake.files["/etc/app.conf"]?.content === "again\n");
+
+    const copy = "/etc/.servmgrbox-1/backup.servmgrbox";
+    const outcomes = [
+      [{ status: "refused", message: "disk full" }, "Not saved: disk full"],
+      [{ status: "restored", backup: copy }, copy],
+      [{ status: "damaged", backup: copy }, `survives only in ${copy}`],
+      [{ status: "unknown", message: `closed. If the file was being rewritten in place, a copy of its previous content may be at ${copy}` }, `may be at ${copy}`],
+    ];
+    for (const [outcome, expected] of outcomes) {
+      await showFiles();
+      await openEditor();
+      await fill(editorArea, `typed for ${outcome.status}\n`);
+      fake.next.write_remote_file = () => outcome;
+      await submit(editorForm);
+      const notice = text(`${editorForm} .inline-error`);
+      check(`editor: '${outcome.status}' is reported and the text stays`, notice.includes(expected) && editorText() === `typed for ${outcome.status}\n`, notice);
+      await closeEditor();
+    }
+
+    // Пока идёт сохранение, редактор не закрывается, и результат виден.
+    await showFiles();
+    await openEditor();
+    await fill(editorArea, "slow save\n");
+    fake.hold("write_remote_file");
+    fake.next.write_remote_file = () => ({ status: "damaged", backup: copy });
+    await submit(editorForm);
+    check("editor: the button shows that saving is under way", text(`${editorForm} button[type="submit"]`).includes("Saving"), text(`${editorForm} button[type="submit"]`));
+    await pressEscape();
+    check("editor: Escape during the save does not close the editor", Boolean($(editorArea)));
+    $('[data-action="close-editor"]')?.click();
+    await pause();
+    check("editor: Cancel during the save does not close the editor", Boolean($(editorArea)));
+    fake.release("write_remote_file");
+    await until(() => text(`${editorForm} .inline-error`), "the result of the slow save");
+    check("editor: the result of the save is shown with the path to the copy", text(`${editorForm} .inline-error`).includes(copy) && editorText() === "slow save\n", text(`${editorForm} .inline-error`));
+    await closeEditor();
+
+    // Отмена, когда замена на сервере уже идёт: результат всё равно показан.
+    setFile("before\n", "sha-c1");
+    await showFiles();
+    await openEditor();
+    await fill(editorArea, "cancelled late\n");
+    fake.hold("write_remote_file");
+    await submit(editorForm);
+    const cancelButton = $('[data-action="cancel-operation"]');
+    check("editor: the operation offers Cancel while saving", Boolean(cancelButton));
+    cancelButton?.click();
+    await pause();
+    check("editor: Cancel asked the backend to stop", fake.argsOf("cancel_operation").length > 0);
+    fake.release("write_remote_file");
+    await until(() => !$(editorArea), "the editor to close after the late cancel");
+    check("editor: a save that finished after Cancel is treated as saved", fake.files["/etc/app.conf"].content === "cancelled late\n");
+    await openEditor();
+    await fill(editorArea, "next edit\n");
+    await submit(editorForm);
+    await until(() => !$(editorArea), "the next save");
+    check("editor: the save after that does not report a foreign change", fake.files["/etc/app.conf"].content === "next edit\n" && count(".error-state") === 0, text(".error-state"));
+
+    // Бэкенд сам ответил «отменено»: ничего не записано, редактор остаётся как был.
+    await openEditor();
+    await fill(editorArea, "cancelled early\n");
+    fake.next.write_remote_file = () => { throw { kind: "message", message: "Operation cancelled" }; };
+    await submit(editorForm);
+    check("editor: a save cancelled before the swap keeps the editor and the text", editorText() === "cancelled early\n" && count(`${editorForm} .inline-error`) === 0);
+    check("editor: the file is untouched by the cancelled save", fake.files["/etc/app.conf"].content === "next edit\n");
+
+    // Файл сохранён, но папку перечитать не удалось: это не ошибка сохранения.
+    fake.next.list_remote_files = () => { throw { kind: "message", message: "connection reset" }; };
+    await submit(editorForm);
+    await until(() => !$(editorArea), "the editor to close");
+    await until(() => text(".error-state"), "the refresh error");
+    check("editor: a failed folder refresh is reported as such, not as a failed save", text(".error-state").includes("was saved, but the folder could not be refreshed") && fake.files["/etc/app.conf"].content === "cancelled early\n", text(".error-state"));
+    await click('[data-action="retry"]');
+  }
+
+  const sampleKeys = () => [
+    { id: "a".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:AAAA", comment: "alice", key: "ssh-ed25519 AAAA alice " },
+    { id: "b".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:BBBB", comment: "bob", key: "ssh-ed25519 BBBB bob" },
+  ];
+  const showKeys = async () => { await click('[data-view="administration"]'); await click('[data-administration-tab="keys"]'); };
+  const removeKey = (id) => click(`[data-key-remove="${id}"]`);
+  const lastKeyCall = () => fake.argsOf("authorized_key_action").at(-1);
+
+  async function keyScenarios() {
+    fake.keys = sampleKeys();
+    const [first, second] = fake.keys.map((key) => key.id);
+    await showKeys();
+    check("keys: two keys listed", count("[data-key-remove]") === 2);
+
+    await removeKey(first);
+    check("keys: first confirmation shown", text("[data-app-dialog] h2").includes("Remove authorized key"));
+    await acceptDialog();
+    check("keys: removed after one confirmation", !$("[data-app-dialog]") && count("[data-key-remove]") === 1);
+    check("keys: the key is named by the id of its line, not by its text", lastKeyCall().id === first && lastKeyCall().key === undefined, JSON.stringify(lastKeyCall()));
+
+    await removeKey(second);
+    await acceptDialog();
+    check("keys: second confirmation for the last key", text("[data-app-dialog] h2").includes("Remove the last key?"), text("[data-app-dialog] h2"));
+    await declineDialog();
+    check("keys: declining keeps the key and sends no confirmed removal", fake.keys.length === 1 && count("[data-key-remove]") === 1 && !fake.argsOf("authorized_key_action").some((args) => args.confirmLast));
+
+    await removeKey(second);
+    await acceptDialog();
+    await acceptDialog();
+    check("keys: last key removed after two confirmations", fake.keys.length === 0 && lastKeyCall().confirmLast === true);
+
+    fake.keys = sampleKeys();
+    await click('[data-administration-tab="keys"]');
+    fake.keys = fake.keys.filter((key) => key.id !== first);
+    await removeKey(first);
+    await acceptDialog();
+    check("keys: 'no longer in the key file' is reported", text(".error-state").includes("no longer in the key file"), text(".error-state"));
+    check("keys: list refreshed to what the server has", count("[data-key-remove]") === 1);
+
+    fake.next.authorized_key_action = () => ({ status: "changed" });
+    await removeKey(second);
+    await acceptDialog();
+    check("keys: 'key file changed' is reported", text(".error-state").includes("key file changed on the server"), text(".error-state"));
+
+    await click('[data-action="add-authorized-key"]');
+    await fill('form[data-form="input-prompt"] textarea, form[data-form="input-prompt"] input', fake.keys[0].key);
+    await submit('form[data-form="input-prompt"]');
+    check("keys: duplicate key is reported, not added", text(".app-toast").includes("already authorized") && fake.keys.length === 1, text(".app-toast"));
+    check("keys: adding sends the text of the key", lastKeyCall().action === "add" && typeof lastKeyCall().key === "string");
+  }
+
+  const cronForm = 'form[data-form="cron"]';
+  const cronField = (name) => $(`${cronForm} [name="${name}"]`)?.value;
+
+  async function cronScenarios() {
+    fake.cron = [{ id: "user:c1", source: "crontab", user: "root", schedule: "0 2 * * *", command: "/usr/bin/backup", enabled: true, humanSchedule: "At 02:00", editable: true }];
+    await click('[data-view="cron"]');
+    check("cron: job listed", count("[data-cron-edit]") === 1);
+
+    fake.next.cron_action = () => ({ status: "gone" });
+    fake.cron = [{ ...fake.cron[0], id: "user:c2", schedule: "0 3 * * *", humanSchedule: "At 03:00" }];
+    await click('[data-cron-action="disable"]');
+    check("cron: stale job -> reason shown", text(".error-state").includes("no longer in the crontab"), text(".error-state"));
+    check("cron: list reloaded to the server's version", count('[data-cron-edit="user:c2"]') === 1 && count('[data-cron-edit="user:c1"]') === 0);
+
+    // Ошибка ввода: форма остаётся открытой с тем, что набрано.
+    await click('[data-cron-edit="user:c2"]');
+    await fill(`${cronForm} [name="schedule"]`, "0 3 * * 0");
+    await fill(`${cronForm} [name="command"]`, "/usr/local/bin/long-command --with many --flags");
+    fake.next.save_cron_job = () => { throw { kind: "message", message: "Use 7 for Sunday in the day-of-week field" }; };
+    await submit(cronForm);
+    check("cron: a rejected schedule keeps the form open", Boolean($(cronForm)));
+    check("cron: the typed schedule and command are still there", cronField("schedule") === "0 3 * * 0" && cronField("command") === "/usr/local/bin/long-command --with many --flags", `${cronField("schedule")} | ${cronField("command")}`);
+    check("cron: the reason is shown inside the form", text(`${cronForm} .inline-error`).includes("Use 7 for Sunday"), text(`${cronForm} .inline-error`));
+
+    // Crontab изменился на сервере: форма закрывается, список перечитан.
+    fake.next.save_cron_job = () => ({ status: "changed" });
+    await submit(cronForm);
+    await until(() => !$(cronForm), "the cron form to close");
+    check("cron: 'crontab changed' closes the form and shows the reason", text(".error-state").includes("crontab changed on the server"), text(".error-state"));
+    check("cron: the form sent what was typed", fake.argsOf("save_cron_job").at(-1).input.schedule === "0 3 * * 0");
+
+    // Новая форма не наследует текст и ошибку прежней.
+    await click('[data-action="new-cron"]');
+    check("cron: a new form starts clean", cronField("command") === "" && count(`${cronForm} .inline-error`) === 0, cronField("command"));
+    await click(`${cronForm} [data-action="close-modal"]`);
+
+    const before = fake.argsOf("cron_action").length;
+    await click('[data-cron-action="delete"]');
+    check("cron: delete asks for confirmation", text("[data-app-dialog] h2").includes("Delete cron job"));
+    await declineDialog();
+    check("cron: declining sends nothing", fake.argsOf("cron_action").length === before);
+  }
+
+  /** Показывает итог в углу страницы. */
+  function showPanel() {
+    const panel = document.createElement("pre");
+    panel.id = "ui-scenarios";
+    panel.style.cssText = "position:fixed;right:8px;bottom:8px;z-index:99999;max-height:60vh;max-width:46vw;overflow:auto;margin:0;padding:10px 12px;font:12px/1.45 ui-monospace,monospace;background:#0B1F1A;color:#d7f5e6;border:1px solid #1FB57A;border-radius:6px;white-space:pre-wrap";
+    const failures = results.filter((line) => !line.startsWith("ok"));
+    panel.textContent = [`UI scenarios: ${results.length - failures.length} passed, ${failures.length} failed`, ...failures, ...(report.unmocked.length ? [`unmocked commands: ${report.unmocked.join(", ")}`] : [])].join("\n");
+    document.body.append(panel);
+  }
+
+  async function run() {
+    try {
+      const server = await until(() => $(".server-item[data-server-id]"), "the server list", 10000);
+      server.click();
+      await until(() => $('[data-view="files"]:not([disabled])'), "the connection", 10000);
+      await editorScenarios();
+      await keyScenarios();
+      await cronScenarios();
+    } catch (error) {
+      results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
+    }
+    report.unmocked = [...new Set(fake.unmocked)];
+    report.failed = results.filter((line) => !line.startsWith("ok")).length + report.unmocked.length;
+    report.done = true;
+    showPanel();
+  }
+
+  window.addEventListener("load", () => { void run(); });
+})();

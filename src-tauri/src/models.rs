@@ -767,6 +767,19 @@ pub enum RemoteWriteResult {
     },
 }
 
+/// Результат изменения crontab пользователя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum CronWriteResult {
+    /// Новый crontab установлен.
+    Done,
+    /// Crontab изменился на сервере за время правки. Ничего не записано.
+    Changed,
+    /// Задачи в том виде, в каком её видел пользователь, больше нет. Ничего
+    /// не записано.
+    Gone,
+}
+
 /// Результат добавления или удаления SSH-ключа в `authorized_keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]

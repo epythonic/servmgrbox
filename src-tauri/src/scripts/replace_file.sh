@@ -1,54 +1,91 @@
 # Заменяет файл на сервере новым содержимым, которое уже загружено.
 #
-#   sh -s -- TARGET TEMP EXPECT VERIFY MODE
+#   sh -s -- TARGET DIR EXPECT VERIFY MODE
 #
 #   TARGET  заменяемый файл: настоящий путь, не символическая ссылка
-#   TEMP    загруженное новое содержимое, доступное только владельцу
+#   DIR     закрытый каталог (права 700, владелец — подключённый пользователь),
+#           в котором лежит загрузка под именем upload.servmgrbox
 #   EXPECT  sha256, который TARGET должен иметь сейчас, или "any" без проверки
-#   VERIFY  "sha256:<hex>" или "size:<bytes>": каким должен быть TEMP
-#   MODE    "auto" или "inplace", когда TEMP лежит не в каталоге TARGET
+#   VERIFY  "sha256:<hex>" или "size:<bytes>": какой должна быть загрузка
+#   MODE    "auto" или "inplace", когда DIR лежит не в каталоге TARGET
 #
 # Код возврата. При успехе в stdout ещё печатается "replaced" или "inplace";
 # код 0 без этого слова значит, что скрипт не выполнялся.
 #   0   записано
 #   10  TARGET не тот, что указан в EXPECT; в stdout его sha256 или "missing"
 #   11  нет нужной программы; ничего не изменено
-#   12  TEMP загружен не полностью; ничего не изменено
+#   12  загрузка не дошла целиком или DIR не тот; ничего не изменено
 #   13  не удалось сделать копию; ничего не изменено
 #   14  запись не удалась, TARGET восстановлен; копия оставлена, путь в stdout
 #   15  запись не удалась, восстановление тоже; путь к копии в stdout
 #   16  в этот TARGET писать нельзя; ничего не изменено
+#
+# Защита от подмены. Каталогом TARGET может управлять другой пользователь
+# сервера, а скрипт часто выполняется от root. Поэтому:
+#   - загрузка и копия лежат в DIR, куда посторонний попасть не может; скрипт
+#     делает cd в DIR, проверяет, что это его закрытый каталог, и дальше
+#     обращается к ним только по относительным именам;
+#   - TARGET открывается один раз в дескриптор 3, и все чтения и запись в тот
+#     же файл идут через /proc/$$/fd/3, то есть в тот же inode, что бы ни
+#     оказалось по пути TARGET позже;
+#   - подмена делается через mv -T: rename заменяет запись каталога и не идёт
+#     по ссылке.
 #
 # Тело скрипта — одна функция, вызванная в последней строке: обрезанный при
 # передаче скрипт даёт синтаксическую ошибку и ничего не делает.
 
 main() {
   target=$1
-  temp=$2
+  dir=$2
   expect=$3
   verify=$4
   mode=$5
-  backup="$temp.bak"
+  upload=./upload.servmgrbox
+  backup=./backup.servmgrbox
+  backup_path="$dir/backup.servmgrbox"
 
-  for tool in sha256sum stat mv cp cat chmod chown rm ls; do
+  cd "$dir" 2>/dev/null || {
+    echo "The upload directory is missing" >&2
+    exit 12
+  }
+
+  # Убирает загрузку и закрытый каталог и завершает скрипт.
+  leave() {
+    rm -f "$upload" 2>/dev/null
+    cd / 2>/dev/null
+    rmdir "$dir" 2>/dev/null
+    exit "$1"
+  }
+
+  # Завершает скрипт, оставляя копию прежнего содержимого в каталоге.
+  leave_with_backup() {
+    rm -f "$upload" 2>/dev/null
+    exit "$1"
+  }
+
+  for tool in sha256sum stat mv cp cat chmod chown rm rmdir ls id; do
     command -v "$tool" >/dev/null 2>&1 || {
       echo "The server has no $tool command" >&2
-      exit 11
+      leave 11
     }
   done
+
+  me=$(id -u)
+  [ "$(stat -c '%u:%a' . 2>/dev/null)" = "$me:700" ] || {
+    # Каталог не наш: его подменили. Ничего в нём не трогаем.
+    echo "The upload directory is not private" >&2
+    exit 12
+  }
 
   sum_of() {
     sum_line=$(sha256sum <"$1") || return 1
     printf '%s' "${sum_line%% *}"
   }
 
-  stop() {
-    rm -f "$temp"
-    exit "$1"
-  }
-
+  # Есть ли у файла ACL сверх обычных прав. Без getfacl и без знака "+" в
+  # выводе ls узнать это нечем, тогда считается, что ACL нет.
   has_acl() {
-    case "$(ls -ld "$1" 2>/dev/null)" in
+    case "$(ls -ldL "$1" 2>/dev/null)" in
       ??????????+*) return 0 ;;
     esac
     if command -v getfacl >/dev/null 2>&1; then
@@ -57,126 +94,213 @@ main() {
     return 1
   }
 
-  [ -f "$temp" ] && [ ! -L "$temp" ] || {
+  [ -f "$upload" ] && [ ! -L "$upload" ] || {
     echo "The uploaded copy is missing" >&2
-    exit 12
+    leave 12
   }
 
+  temp_sum=
   case "$verify" in
     sha256:*)
-      temp_sum=$(sum_of "$temp") || stop 12
+      temp_sum=$(sum_of "$upload") || leave 12
       [ "$temp_sum" = "${verify#sha256:}" ] || {
         echo "The uploaded copy is incomplete" >&2
-        stop 12
+        leave 12
       }
       ;;
     size:*)
-      [ "$(stat -c %s "$temp" 2>/dev/null)" = "${verify#size:}" ] || {
+      [ "$(stat -c %s "$upload" 2>/dev/null)" = "${verify#size:}" ] || {
         echo "The uploaded copy is incomplete" >&2
-        stop 12
+        leave 12
       }
       ;;
-    *) stop 12 ;;
+    *) leave 12 ;;
   esac
 
   if [ -L "$target" ]; then
     echo "The target is a symbolic link" >&2
-    stop 16
+    leave 16
   fi
   if [ ! -e "$target" ]; then
     if [ "$expect" = any ] && [ "$mode" = auto ]; then
-      mv -f "$temp" "$target" || stop 16
+      mv -fT "$upload" "$target" 2>/dev/null || leave 16
       echo replaced
-      exit 0
+      leave 0
     fi
     echo missing
-    stop 10
+    leave 10
   fi
-  [ -f "$target" ] || {
-    echo "The target is not a regular file" >&2
-    stop 16
+  [ -f "$target" ] && [ -r "$target" ] || {
+    echo "The target is not a regular file that the connected user can read" >&2
+    leave 16
   }
+
+  # Закрепляем TARGET за дескриптором. `command` нужен, чтобы неудачное
+  # открытие не завершило оболочку.
+  command exec 3<"$target" || {
+    echo "The target could not be opened" >&2
+    leave 16
+  }
+  pin=$target
+  pinned=no
+  # /proc может отсутствовать или не давать доступа к своим дескрипторам
+  # (например, если оболочка запущена из setuid-программы). Тогда файл не
+  # закреплён, и ниже действуют более строгие правила.
+  fd_id=$(stat -Lc '%d:%i' "/proc/$$/fd/3" 2>/dev/null) || fd_id=
+  if [ -n "$fd_id" ]; then
+    pin="/proc/$$/fd/3"
+    pinned=yes
+    # Путь должен называть именно открытый файл, а не ссылку на него.
+    [ ! -L "$target" ] && [ -f "$pin" ] &&
+      [ "$(stat -c '%d:%i' "$target" 2>/dev/null)" = "$fd_id" ] || {
+      echo "The target changed while it was being opened" >&2
+      leave 16
+    }
+  fi
 
   target_sum=
   if [ "$expect" != any ]; then
-    target_sum=$(sum_of "$target") || stop 16
+    target_sum=$(sum_of "$pin") || leave 16
     [ "$target_sum" = "$expect" ] || {
       echo "$target_sum"
-      stop 10
+      leave 10
     }
+  fi
+
+  props=$(stat -Lc '%u:%g:%a' "$pin") || leave 16
+  owner=${props%%:*}
+  rights=${props##*:}
+
+  # Биты setuid и setgid: запись их сбрасывает.
+  special=no
+  case "$rights" in
+    [2-7]???) special=yes ;;
+  esac
+
+  # getcap не читает файл через /proc, поэтому здесь путь. Это проверка для
+  # пользователя, а не защита: подмена пути её не обходит во вред.
+  if command -v getcap >/dev/null 2>&1 && [ -n "$(getcap "$target" 2>/dev/null)" ]; then
+    echo "This file has file capabilities, and saving it would remove them" >&2
+    leave 16
   fi
 
   inplace=no
   [ "$mode" = auto ] || inplace=yes
 
   if [ "$inplace" = no ]; then
-    props=$(stat -c '%u:%g:%a' "$target") || stop 16
-    [ "$(stat -c %h "$target")" = 1 ] || inplace=yes
-    has_acl "$target" && inplace=yes
+    [ "$(stat -Lc %h "$pin")" = 1 ] || inplace=yes
+    has_acl "$pin" && inplace=yes
   fi
 
   if [ "$inplace" = no ]; then
-    chown "${props%:*}" "$temp" 2>/dev/null
-    chmod "${props##*:}" "$temp" 2>/dev/null
-    [ "$(stat -c '%u:%g:%a' "$temp" 2>/dev/null)" = "$props" ] || inplace=yes
+    # Загрузка могла унаследовать ACL по умолчанию от каталога: с ним файл
+    # стал бы доступен тем, у кого доступа не было.
+    if has_acl "$upload" && command -v setfacl >/dev/null 2>&1; then
+      setfacl -b "$upload" 2>/dev/null
+    fi
+    chown "${props%:*}" "$upload" 2>/dev/null
+    chmod "$rights" "$upload" 2>/dev/null
+    [ "$(stat -c '%u:%g:%a' "$upload" 2>/dev/null)" = "$props" ] || inplace=yes
+    has_acl "$upload" && inplace=yes
   fi
 
   if [ "$inplace" = no ]; then
-    label=$(stat -c %C "$target" 2>/dev/null) || label=
-    if [ -n "$label" ] && [ "$(stat -c %C "$temp" 2>/dev/null)" != "$label" ]; then
-      chcon --reference="$target" "$temp" 2>/dev/null
-      [ "$(stat -c %C "$temp" 2>/dev/null)" = "$label" ] || inplace=yes
+    label=$(stat -Lc %C "$pin" 2>/dev/null) || label=
+    if [ -n "$label" ] && [ "$(stat -c %C "$upload" 2>/dev/null)" != "$label" ]; then
+      chcon --reference="$pin" "$upload" 2>/dev/null
+      [ "$(stat -c %C "$upload" 2>/dev/null)" = "$label" ] || inplace=yes
     fi
   fi
 
   if [ "$inplace" = no ]; then
-    if mv -f "$temp" "$target" 2>/dev/null; then
+    if mv -fT "$upload" "$target" 2>/dev/null; then
       echo replaced
-      exit 0
+      leave 0
     fi
-    [ -f "$temp" ] || {
+    [ -f "$upload" ] || {
       echo "The uploaded copy disappeared while replacing the file" >&2
-      exit 16
+      leave 16
     }
   fi
 
   # Запись в тот же файл сохраняет владельца, права, ссылки, ACL и метку.
   # Она не атомарна, поэтому прежнее содержимое сначала копируется и сверяется.
-  [ -w "$target" ] || {
+  [ -w "$pin" ] || {
     echo "This file cannot be written by the connected user" >&2
-    stop 16
+    leave 16
   }
-  chmod 600 "$temp" 2>/dev/null
-  [ -n "$target_sum" ] || target_sum=$(sum_of "$target") || stop 16
-  [ -n "$temp_sum" ] || temp_sum=$(sum_of "$temp") || stop 12
+  if [ "$special" = yes ] && [ "$me" != 0 ] && [ "$me" != "$owner" ]; then
+    echo "Saving this file would remove its setuid or setgid bit, and only its owner can put it back" >&2
+    leave 16
+  fi
+  if [ "$pinned" = no ]; then
+    # Без /proc запись идёт по пути. Это безопасно, только если подменить
+    # файл в каталоге может лишь сам пользователь или root.
+    parent=${target%/*}
+    [ -n "$parent" ] || parent=/
+    parent_props=$(stat -c '%u:%A' "$parent" 2>/dev/null) || leave 16
+    case "${parent_props%%:*}" in
+      "$me" | 0) ;;
+      *)
+        echo "This file can only be rewritten in place, and without /proc that is not safe in a directory owned by another user" >&2
+        leave 16
+        ;;
+    esac
+    case "${parent_props#*:}" in
+      ?????w???? | ????????w?)
+        echo "This file can only be rewritten in place, and without /proc that is not safe in a directory other users can write to" >&2
+        leave 16
+        ;;
+    esac
+  fi
 
-  (umask 077 && cp "$target" "$backup") 2>/dev/null &&
+  chmod 600 "$upload" 2>/dev/null
+  [ -n "$target_sum" ] || target_sum=$(sum_of "$pin") || leave 16
+  [ -n "$temp_sum" ] || temp_sum=$(sum_of "$upload") || leave 12
+
+  (umask 077 && cp "$pin" "$backup") 2>/dev/null &&
     [ "$(sum_of "$backup")" = "$target_sum" ] || {
     rm -f "$backup"
     echo "Could not save a backup copy next to the upload" >&2
-    stop 13
+    leave 13
   }
 
-  cat "$temp" >"$target" 2>/dev/null
-  if [ "$(sum_of "$target")" = "$temp_sum" ]; then
-    rm -f "$backup" "$temp"
+  # Возвращает прежнее содержимое и права из копии и завершает скрипт.
+  put_back() {
+    trap '' HUP INT TERM
+    cat "$backup" >"$pin" 2>/dev/null
+    chmod "$rights" "$pin" 2>/dev/null
+    echo "$backup_path"
+    if [ "$(sum_of "$pin")" = "$target_sum" ]; then
+      leave_with_backup 14
+    fi
+    leave_with_backup 15
+  }
+
+  trap put_back HUP INT TERM
+  cat "$upload" >"$pin" 2>/dev/null
+  if [ "$(sum_of "$pin")" = "$temp_sum" ]; then
+    if [ "$(stat -Lc '%u:%g:%a' "$pin" 2>/dev/null)" != "$props" ]; then
+      chmod "$rights" "$pin" 2>/dev/null
+      if [ "$(stat -Lc '%u:%g:%a' "$pin" 2>/dev/null)" != "$props" ]; then
+        echo "The file's permissions could not be kept" >&2
+        put_back
+      fi
+    fi
+    trap - HUP INT TERM
+    rm -f "$backup"
     echo inplace
-    exit 0
+    leave 0
   fi
 
-  if [ "$(sum_of "$target")" = "$target_sum" ]; then
+  if [ "$(sum_of "$pin")" = "$target_sum" ]; then
+    trap - HUP INT TERM
     rm -f "$backup"
     echo "The file could not be written" >&2
-    stop 16
+    leave 16
   fi
 
-  cat "$backup" >"$target" 2>/dev/null
-  if [ "$(sum_of "$target")" = "$target_sum" ]; then
-    echo "$backup"
-    stop 14
-  fi
-  echo "$backup"
-  stop 15
+  put_back
 }
 
 main "$@"

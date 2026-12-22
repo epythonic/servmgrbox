@@ -112,6 +112,8 @@ flowchart LR
 
 Parola sudo este trimisă prin stdin și nu apare în lista de procese a serverului. Argumentele comenzilor sunt protejate prin ghilimele, iar dimensiunea răspunsului este limitată.
 
+Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: ambele vin cu GNU coreutils și cu BusyBox. Shell-ul de autentificare al utilizatorului poate fi oricare, inclusiv csh. Cheile și cron nu au nevoie de programe suplimentare.
+
 ## Decizii
 
 | Decizie | De ce | Compromis |
@@ -162,10 +164,13 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 npm run check                                            # interfața și verificarea Rust
 cargo clippy --manifest-path src-tauri/Cargo.toml        # linter Rust
 cargo test --manifest-path src-tauri/Cargo.toml          # teste unitare Rust
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe serverele SSH de test
 ./scripts/test-remote-writes.sh                          # scripturile de scriere pe server, în Docker
 ```
 
-Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Restul verificați-l pe serverele de test.
+Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`.
+
+Dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. Restul verificați-l pe serverele de test.
 
 Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. Serverbox, aplicația originală, își ține datele în alt dosar, așa că cele două nu se influențează.
 
@@ -199,7 +204,7 @@ servmgrbox/
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # modele de date
 │   └── icons/                # pictogramele aplicației
-├── scripts/                  # servere SSH de test și verificarea scripturilor de scriere în Docker
+├── scripts/                  # servere SSH de test, verificarea scripturilor de scriere în Docker, scenarii de interfață
 └── docs/
     ├── AUDIT.md              # erorile găsite și planul de lucru (în rusă)
     ├── brand/                # logouri, simbol, imagini pentru linkuri

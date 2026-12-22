@@ -87,6 +87,12 @@ pub struct SshClient {
     cancellation: Option<Arc<AtomicBool>>,
     capabilities: Option<ServerCapabilities>,
     container_runtime: Option<String>,
+    /// Маска прав пользователя на сервере; запрашивается один раз за
+    /// соединение.
+    umask: Option<u32>,
+    /// Текущая операция начала замену, которую нельзя отменить. Пока флаг
+    /// стоит, `with_client` возвращает её настоящий результат.
+    committed: bool,
 }
 
 impl SshClient {
@@ -123,6 +129,8 @@ impl SshClient {
             cancellation: None,
             capabilities: None,
             container_runtime: None,
+            umask: None,
+            committed: false,
         })
     }
 
@@ -147,6 +155,8 @@ impl SshClient {
             cancellation: None,
             capabilities: None,
             container_runtime: None,
+            umask: None,
+            committed: false,
         })
     }
 
@@ -393,6 +403,29 @@ impl SshClient {
             exit_code,
             truncated,
         })
+    }
+
+    /// Маска прав (umask) подключённого пользователя. Команда `umask` есть и
+    /// в `sh`, и в `csh`; обе печатают восьмеричное число.
+    pub(crate) fn umask(&mut self) -> Result<u32, String> {
+        if let Some(umask) = self.umask {
+            return Ok(umask);
+        }
+        let printed = self.exec_ok("umask")?;
+        let umask = parse_umask(&printed)
+            .ok_or_else(|| "The server did not report its umask".to_string())?;
+        self.umask = Some(umask);
+        Ok(umask)
+    }
+
+    /// Отмечает, что операция начала замену, которую нельзя отменить.
+    pub(crate) fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+
+    /// Снимает отметку о начатой замене и сообщает, стояла ли она.
+    fn take_committed(&mut self) -> bool {
+        std::mem::take(&mut self.committed)
     }
 
     pub fn exec_ok(&mut self, command: &str) -> Result<String, String> {
@@ -1182,12 +1215,17 @@ where
                 .as_ref()
                 .map(|handle| handle.cancelled.clone()),
         );
+        client_guard.take_committed();
         let result = operation(&mut client_guard, &profile);
         client_guard.clear_cancellation();
-        let result = result.and_then(|value| {
-            ensure_not_cancelled(operation_handle.as_ref().map(|handle| &handle.cancelled))?;
-            Ok(value)
-        });
+        // Если операция начала замену на сервере, отмена уже ничего не
+        // отменит: вызывающий должен узнать, чем замена закончилась.
+        let committed = client_guard.take_committed();
+        let result = settle(
+            result,
+            committed,
+            operation_handle.as_ref().map(|handle| &handle.cancelled),
+        );
         let connection_usable = result.is_ok()
             || matches!(&result, Err(error) if error == OPERATION_CANCELLED)
             || client_guard.connection_is_usable();
@@ -1320,6 +1358,33 @@ fn prune_pending_cancellations(states: &mut HashMap<String, OperationState>) {
     {
         states.remove(&id);
     }
+}
+
+/// Решает, что вернуть вызывающему после операции. Отменённая операция
+/// отвечает «отменено», даже если успела завершиться: её результат никому не
+/// нужен. Исключение — операция, начавшая замену на сервере (`committed`):
+/// замену уже не отменить, и вызывающий обязан узнать, чем она закончилась.
+fn settle<T>(
+    result: Result<T, String>,
+    committed: bool,
+    cancellation: Option<&Arc<AtomicBool>>,
+) -> Result<T, String> {
+    let value = result?;
+    if !committed {
+        ensure_not_cancelled(cancellation)?;
+    }
+    Ok(value)
+}
+
+/// Разбирает вывод команды `umask`: восьмеричное число вроде `0022` или `22`.
+fn parse_umask(printed: &str) -> Option<u32> {
+    let digits = printed.trim();
+    if digits.is_empty() || digits.len() > 4 {
+        return None;
+    }
+    u32::from_str_radix(digits, 8)
+        .ok()
+        .filter(|umask| *umask <= 0o777)
 }
 
 pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Result<(), String> {
@@ -1875,6 +1940,38 @@ pub fn execute_privileged_with_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_operation_reports_cancellation_unless_it_started_the_swap() {
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(false));
+
+        // Отмена до начала замены: результат отбрасывается.
+        assert_eq!(
+            settle(Ok("saved"), false, Some(&cancelled)),
+            Err(OPERATION_CANCELLED.to_string())
+        );
+        // Замена началась: вызывающий получает настоящий исход.
+        assert_eq!(settle(Ok("saved"), true, Some(&cancelled)), Ok("saved"));
+        assert_eq!(
+            settle::<&str>(Err("disk full".to_string()), true, Some(&cancelled)),
+            Err("disk full".to_string())
+        );
+        // Без отмены пометка ничего не меняет.
+        assert_eq!(settle(Ok("saved"), false, Some(&running)), Ok("saved"));
+        assert_eq!(settle(Ok("saved"), false, None), Ok("saved"));
+    }
+
+    #[test]
+    fn umask_output_is_read_as_octal() {
+        assert_eq!(parse_umask("0022\n"), Some(0o022));
+        assert_eq!(parse_umask("22\n"), Some(0o022));
+        assert_eq!(parse_umask("077"), Some(0o077));
+        assert_eq!(parse_umask("0"), Some(0));
+        for junk in ["", "u=rwx,g=rx,o=rx", "0888", "12345", "-1"] {
+            assert_eq!(parse_umask(junk), None, "{junk:?}");
+        }
+    }
 
     #[test]
     fn output_keeps_bytes_that_are_not_utf8() {

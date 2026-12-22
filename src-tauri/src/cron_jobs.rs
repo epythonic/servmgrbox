@@ -8,7 +8,7 @@
 //! Запись идёт через `scripts/replace_crontab.sh`: скрипт ставит новый
 //! crontab, только если текущий остался таким, каким был прочитан.
 
-use crate::models::{CronJob, CronJobInput};
+use crate::models::{CronJob, CronJobInput, CronWriteResult};
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
 use crate::ssh::{sanitize_remote_message, with_client, RawOutput, SshClient, COMMAND_TIMEOUT};
 use crate::storage::Store;
@@ -29,9 +29,6 @@ const LEGACY_DISABLED: &[u8] = b"# SERVERBOX_DISABLED ";
 /// Метки с идентификатором, которые прежние версии дописывали к задаче. Они
 /// распознаются и скрываются из команды, но больше не записываются.
 const ID_MARKS: [&[u8]; 2] = [b" # servmgrbox:", b" # serverbox:"];
-/// Сообщение о том, что строки задачи в прежнем виде больше нет.
-const GONE: &str = "That cron job is no longer in the crontab in the form shown here. Refresh the list and try again.";
-
 /// Задача из crontab пользователя в том виде, в каком её показывает приложение.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UserJob {
@@ -74,8 +71,17 @@ enum Install {
     Changed,
 }
 
+/// Почему изменение нельзя применить к crontab.
+#[derive(Debug, PartialEq, Eq)]
+enum EditError {
+    /// Строки задачи в том виде, в каком её видел пользователь, больше нет.
+    Gone,
+    /// Изменение отклонено; текст объясняет пользователю причину.
+    Refused(String),
+}
+
 /// Превращает текущий crontab в новый или объясняет, почему это невозможно.
-type CrontabEdit<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, String> + 'a;
+type CrontabEdit<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, EditError> + 'a;
 
 /// Разбирает ответ сервера на `crontab -l`.
 ///
@@ -248,7 +254,7 @@ fn job_line(schedule: &str, command: &str, enabled: bool) -> String {
 
 /// Применяет одно изменение и возвращает новый crontab. Все остальные строки
 /// копируются байт в байт. Ошибка, если строки задачи в прежнем виде нет.
-fn apply(crontab: &[u8], change: &Change<'_>) -> Result<Vec<u8>, String> {
+fn apply(crontab: &[u8], change: &Change<'_>) -> Result<Vec<u8>, EditError> {
     let mut updated = Vec::with_capacity(crontab.len() + 128);
     let id = match change {
         Change::Add { line } => {
@@ -278,7 +284,7 @@ fn apply(crontab: &[u8], change: &Change<'_>) -> Result<Vec<u8>, String> {
             Change::Delete { .. } => {}
             Change::Replace { line: new, .. } => {
                 if std::str::from_utf8(text).is_err() {
-                    return Err("This job contains bytes that are not UTF-8 text, so editing it here would damage it. It can still be enabled, disabled or deleted; edit it in the terminal with crontab -e.".to_string());
+                    return Err(EditError::Refused("This job contains bytes that are not UTF-8 text, so editing it here would damage it. It can still be enabled, disabled or deleted; edit it in the terminal with crontab -e.".to_string()));
                 }
                 updated.extend_from_slice(new.as_bytes());
                 updated.push(b'\n');
@@ -300,7 +306,7 @@ fn apply(crontab: &[u8], change: &Change<'_>) -> Result<Vec<u8>, String> {
     if found {
         Ok(updated)
     } else {
-        Err(GONE.to_string())
+        Err(EditError::Gone)
     }
 }
 
@@ -339,6 +345,13 @@ fn interpret_install(status: i32, stdout: &str, stderr: &str) -> Result<Install,
         }
         _ => Err(with("The connection dropped or the server gave no clear answer while the crontab was being installed, so it is not known whether it changed. Refresh the list to check.")),
     }
+}
+
+/// Мог ли скрипт с таким кодом выхода оставить на сервере файлы, которые
+/// нельзя удалять: копию прежнего crontab (15) или работу, исход которой
+/// неизвестен.
+fn leaves_a_copy(status: i32) -> bool {
+    !matches!(status, 0 | 2 | 10 | 11 | 12 | 14 | 16)
 }
 
 /// Проверяет расписание из пяти полей. Воскресенье как `0` пока отклоняется:
@@ -384,7 +397,9 @@ fn human_cron(value: &str) -> String {
 /// сообщил, что его нет. Любой другой сбой чтения — ошибка.
 fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> {
     let output = client.exec_raw(
-        "LC_ALL=C crontab -l",
+        // `env`, а не присваивание переменной: строку должна понять и
+        // оболочка входа csh.
+        "env LC_ALL=C crontab -l",
         None,
         Some(CRONTAB_LIMIT_BYTES),
         COMMAND_TIMEOUT,
@@ -399,9 +414,16 @@ fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> 
 /// Новый crontab загружается во временный файл в домашнем каталоге, доступный
 /// только владельцу. При отмене до запуска скрипта файл удаляется; сам скрипт
 /// выполняется до конца.
-fn change_user_crontab(client: &mut SshClient, edit: &CrontabEdit<'_>) -> Result<(), String> {
+fn change_user_crontab(
+    client: &mut SshClient,
+    edit: &CrontabEdit<'_>,
+) -> Result<CronWriteResult, String> {
     let current = read_user_crontab(client)?;
-    let updated = edit(current.as_deref().unwrap_or_default())?;
+    let updated = match edit(current.as_deref().unwrap_or_default()) {
+        Ok(updated) => updated,
+        Err(EditError::Gone) => return Ok(CronWriteResult::Gone),
+        Err(EditError::Refused(message)) => return Err(message),
+    };
     let expect = match &current {
         Some(bytes) => sha256_hex(bytes),
         None => "absent".to_string(),
@@ -423,15 +445,24 @@ fn change_user_crontab(client: &mut SshClient, edit: &CrontabEdit<'_>) -> Result
         return Err(error);
     }
     let staging_argument = staging.to_string_lossy().to_string();
+    // С этого места установка идёт до конца: вызывающий должен получить её
+    // настоящий результат, даже если пользователь нажал отмену.
+    remote.begin_commit();
     let (status, stdout, stderr) = remote
         .run_script(INSTALL_SCRIPT, &[&staging_argument, &expect, &verify])
         .map_err(|error| {
             format!("The connection dropped while the crontab was being installed, so it is not known whether it changed. Refresh the list to check. ({error})")
         })?;
-    match interpret_install(status, &stdout, &stderr)? {
-        Install::Written => Ok(()),
-        Install::Changed => Err("The crontab changed on the server while it was being edited, so nothing was written. Refresh the list and try again.".to_string()),
+    let installed = interpret_install(status, &stdout, &stderr);
+    if !leaves_a_copy(status) {
+        // Скрипт убирает за собой сам; повтор нужен, если он не запускался
+        // или ему не хватило программ.
+        remote.remove(&staging);
     }
+    Ok(match installed? {
+        Install::Written => CronWriteResult::Done,
+        Install::Changed => CronWriteResult::Changed,
+    })
 }
 
 /// Список задач: crontab пользователя (можно править) и системные файлы
@@ -504,7 +535,7 @@ pub fn save_cron_job(
     server_id: &str,
     input: &CronJobInput,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<CronWriteResult, String> {
     validate_cron(&input.schedule)?;
     if input.command.trim().is_empty()
         || input.command.contains('\n')
@@ -539,7 +570,7 @@ pub fn cron_action(
     id: &str,
     action: &str,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<CronWriteResult, String> {
     if !id.starts_with("user:") || !matches!(action, "delete" | "enable" | "disable") {
         return Err("Unsupported cron action".to_string());
     }
@@ -699,9 +730,7 @@ mod tests {
                 line: "0 3 * * * /x",
             },
         ] {
-            assert!(apply(now, &change)
-                .unwrap_err()
-                .contains("no longer in the crontab"));
+            assert_eq!(apply(now, &change).unwrap_err(), EditError::Gone);
         }
         assert!(apply(b"", &Change::Delete { id: &id }).is_err());
     }
@@ -775,6 +804,9 @@ mod tests {
             },
         )
         .unwrap_err();
+        let EditError::Refused(error) = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
         assert!(error.contains("not UTF-8"), "{error}");
         let disabled = apply(crontab, &Change::Disable { id: &id }).unwrap();
         assert_eq!(
@@ -862,6 +894,26 @@ mod live_tests {
 
     #[test]
     #[ignore = "needs the SSH test servers"]
+    fn live_cron_works_for_a_user_whose_login_shell_is_tcsh() {
+        let mut client = crate::remote_write::live_tests::connect_as_csh_user();
+        assert!(sh(&mut client, "echo $shell").ends_with("tcsh"));
+        sh(&mut client, "crontab -r >& /dev/null; true");
+        assert_eq!(read_user_crontab(&mut client).unwrap(), None);
+
+        let line = job_line("0 1 * * *", "/backup", true);
+        let added = change_user_crontab(&mut client, &|current| {
+            apply(current, &Change::Add { line: &line })
+        });
+        assert_eq!(added.unwrap(), CronWriteResult::Done);
+        let crontab = read_user_crontab(&mut client).unwrap().unwrap();
+        assert_eq!(crontab, b"0 1 * * * /backup\n");
+        assert_eq!(user_jobs(&crontab).len(), 1);
+        assert_eq!(sh(&mut client, "ls -A ~ | grep -c servmgrbox; true"), "0");
+        sh(&mut client, "crontab -r");
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
     fn live_cron_jobs_change_one_line_and_nothing_else() {
         // Отдельный сервер, чтобы crontab root не пересекался с другими тестами.
         let mut client = SshClient::connect_for_tests("127.0.0.1:2223", "root", "servmgrbox123")
@@ -907,7 +959,7 @@ mod live_tests {
         let stale = change_user_crontab(&mut client, &|current| {
             apply(current, &Change::Delete { id: &jobs[0].id })
         });
-        assert!(stale.unwrap_err().contains("no longer in the crontab"));
+        assert_eq!(stale.unwrap(), CronWriteResult::Gone);
         assert_eq!(read_user_crontab(&mut client).unwrap().unwrap(), after);
 
         // Отключение и удаление второй задачи.

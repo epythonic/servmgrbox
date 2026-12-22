@@ -10,6 +10,7 @@ Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it li
 - Everything in code is in English: names of modules, types, functions, variables and files, localization keys, error and log texts meant for developers.
 - Commit messages are in English, in the imperative mood, as in the history (`Add ...`, `Remove ...`).
 - Interface texts are never written directly in code: only through localization keys, in Russian and English at once.
+  Exception: `src/main.ts` keeps its texts in code, in English, until its screen moves to Vue. Do not localize the old interface.
 - OpenSpec artifacts are in Russian; structural headings and the SHALL/MUST keywords stay in English.
 - The README exists in three languages (`README.md`, `README.ru.md`, `README.ro.md`): a change to one means a change to all.
 
@@ -113,12 +114,14 @@ cargo clippy --manifest-path src-tauri/Cargo.toml   # linter, no new warnings
 cargo test --manifest-path src-tauri/Cargo.toml     # unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against the SSH test servers
 ./scripts/test-remote-writes.sh                     # server write scripts, needs Docker
+npm run dev                                         # then open /scripts/ui-scenarios/ for the interface scenarios
 npm run tauri dev                                   # run the app
 ```
 
 - Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh` or `remote_write.rs`, run `test-remote-writes.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
 - The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
 - A new server script gets scenarios in `scripts/remote-writes/`.
+- A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`.
 - If something was not checked on a real server or in the app window, say so plainly.
 
 ## Workflow

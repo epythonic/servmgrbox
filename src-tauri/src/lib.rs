@@ -332,7 +332,7 @@ fn save_cron_job(
     server_id: String,
     input: CronJobInput,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
+) -> Result<CronWriteResult, AppError> {
     Ok(cron_jobs::save_cron_job(
         &state.store,
         &server_id,
@@ -349,7 +349,7 @@ fn cron_action(
     id: String,
     action: String,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
+) -> Result<CronWriteResult, AppError> {
     Ok(cron_jobs::cron_action(
         &state.store,
         &server_id,
@@ -563,23 +563,30 @@ fn get_authorized_keys(
     )?)
 }
 
-/// Добавляет или удаляет ключ в `authorized_keys`. Удаление последнего ключа
-/// возвращает `LastKey` и ничего не пишет, пока вызов не повторён с
-/// `confirm_last`: интерфейс обязан спросить пользователя отдельно.
+/// Добавляет или удаляет ключ в `authorized_keys`. Для `add` передаётся
+/// текст ключа в `key`, для `remove` — идентификатор строки в `id`, как он
+/// пришёл в списке ключей. Удаление последнего ключа возвращает `LastKey` и
+/// ничего не пишет, пока вызов не повторён с `confirm_last`: интерфейс обязан
+/// спросить пользователя отдельно.
 #[tauri::command(async)]
 fn authorized_key_action(
     state: State<'_, AppState>,
     server_id: String,
     action: String,
-    key: String,
+    key: Option<String>,
+    id: Option<String>,
     confirm_last: Option<bool>,
     operation_id: Option<String>,
 ) -> Result<KeyActionResult, AppError> {
+    let action = match (action.as_str(), key.as_deref(), id.as_deref()) {
+        ("add", Some(key), _) => authorized_keys::KeyAction::Add { key },
+        ("remove", _, Some(id)) => authorized_keys::KeyAction::Remove { id },
+        _ => return Err("Invalid SSH key action".to_string().into()),
+    };
     Ok(authorized_keys::authorized_key_action(
         &state.store,
         &server_id,
-        &action,
-        &key,
+        action,
         confirm_last.unwrap_or(false),
         operation_id.as_deref(),
     )?)

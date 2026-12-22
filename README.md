@@ -112,6 +112,8 @@ flowchart LR
 
 The sudo password goes over stdin, so it never shows in the server's process list. Command arguments are quoted, and the size of a reply is limited.
 
+Saving files needs `sha256sum` and `stat` on the server: both come with GNU coreutils and with BusyBox. The user's login shell can be anything, csh included. Keys and cron need no extra programs.
+
 ## Decisions
 
 | Decision | Why | Trade-off |
@@ -162,10 +164,13 @@ In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `r
 npm run check                                            # frontend and Rust check
 cargo clippy --manifest-path src-tauri/Cargo.toml        # Rust linter
 cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
 ./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
 ```
 
-Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. Try everything else on the test servers.
+Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`.
+
+The interface's dialogs and messages are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. Try everything else on the test servers.
 
 Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
@@ -199,7 +204,7 @@ servmgrbox/
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # data models
 │   └── icons/                # app icons
-├── scripts/                  # SSH test servers and write-script checks in Docker
+├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios
 └── docs/
     ├── AUDIT.md              # known bugs and the work plan (in Russian)
     ├── brand/                # logos, mark, social preview images

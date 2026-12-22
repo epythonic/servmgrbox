@@ -404,6 +404,12 @@ export type RemoteWriteResult =
   | { status: "damaged"; backup: string }
   | { status: "unknown"; message: string };
 
+/** Результат изменения crontab пользователя. */
+export interface CronWriteResult {
+  /** `changed`: crontab изменился на сервере; `gone`: задачи в прежнем виде больше нет. В обоих случаях ничего не записано. */
+  status: "done" | "changed" | "gone";
+}
+
 /** Результат добавления или удаления SSH-ключа в `authorized_keys`. */
 export interface KeyActionResult {
   status: "done" | "alreadyPresent" | "notFound" | "lastKey" | "changed";

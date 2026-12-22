@@ -33,6 +33,7 @@ main() {
   for tool in crontab sha256sum cat rm; do
     command -v "$tool" >/dev/null 2>&1 || {
       echo "The server has no $tool command" >&2
+      rm -f "$temp" 2>/dev/null
       exit 11
     }
   done

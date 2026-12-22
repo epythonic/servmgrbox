@@ -27,6 +27,7 @@
 #   Ports:     2221, 2222, 2223   (never port 22)
 #   User:      root
 #   Password:  servmgrbox123
+#   Also:      cshuser (login shell tcsh), same password
 #
 #   Connect manually:
 #     ssh -p 2221 root@localhost
@@ -83,10 +84,16 @@ name() { echo "sbx-alpine-$1"; }
 
 # The container entrypoint: install sshd, set root password, enable password
 # auth + root login, generate host keys, run sshd in the foreground.
+# Also adds `cshuser`, whose login shell is tcsh: the app must work for users
+# whose shell does not speak POSIX sh.
+# busybox-suid lets users other than root run `crontab`, as they can on a real
+# server.
 setup_cmd() {
   cat <<EOF
-apk add --no-cache openssh-server &&
+apk add --no-cache openssh-server tcsh busybox-suid &&
 echo 'root:${PASSWORD}' | chpasswd &&
+adduser -D -s /bin/tcsh cshuser &&
+echo 'cshuser:${PASSWORD}' | chpasswd &&
 sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config &&
 sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config &&
 ssh-keygen -A &&

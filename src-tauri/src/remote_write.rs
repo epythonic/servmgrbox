@@ -1,10 +1,15 @@
 //! Замена файла на сервере без риска его потерять.
 //!
-//! Новое содержимое сначала загружается во временный файл, доступный только
+//! Новое содержимое сначала загружается в закрытый каталог, доступный только
 //! владельцу. Затем один скрипт на сервере (`scripts/replace_file.sh`)
 //! проверяет, что целевой файл остался таким, каким его видел вызывающий, и
 //! подменяет его. Между проверкой и подменой нет обмена по сети, поэтому
 //! обрыв связи не оставляет файл записанным наполовину.
+//!
+//! Каталог, а не файл рядом с целевым, нужен для защиты от подмены: каталогом
+//! цели может управлять другой пользователь сервера, а запись часто идёт от
+//! root. В закрытый каталог посторонний попасть не может, и скрипт работает
+//! с загрузкой только изнутри него.
 //!
 //! Это общий слой: разделы приложения (редактор, загрузка, SSH-ключи, cron)
 //! пишут на сервер только через него.
@@ -26,6 +31,21 @@ const REPLACE_SCRIPT: &str = include_str!("scripts/replace_file.sh");
 const SCRIPT_OUTPUT_LIMIT: usize = 64 * 1024;
 /// Код SFTP «нет такого файла».
 const SFTP_NO_SUCH_FILE: i32 = 2;
+/// Имя загрузки внутри закрытого каталога. Его же ждёт `replace_file.sh`.
+const UPLOAD_NAME: &str = "upload.servmgrbox";
+/// Имя копии прежнего содержимого, которую скрипт оставляет после сбоя.
+const BACKUP_NAME: &str = "backup.servmgrbox";
+
+/// Права файла, которого на сервере ещё не было.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewFileMode {
+    /// `0666` за вычетом umask подключённого пользователя, как при обычном
+    /// создании файла на сервере.
+    Umask,
+    /// Только владельцу (`0600`): для секретов и для файлов, прежние права
+    /// которых неизвестны.
+    Private,
+}
 
 /// Каким должен быть целевой файл непосредственно перед заменой.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,15 +101,24 @@ pub(crate) trait Remote {
     fn realpath(&mut self, path: &Path) -> Result<PathBuf, String>;
     /// Домашний каталог подключённого пользователя.
     fn home(&mut self) -> Result<PathBuf, String>;
+    /// Создаёт каталог с правами `700`. Ошибка, если путь уже занят.
+    fn create_private_dir(&mut self, path: &Path) -> Result<(), String>;
+    /// Удаляет пустой каталог, если он есть.
+    fn remove_dir(&mut self, path: &Path);
     /// Создаёт новый файл, доступный только владельцу. Ошибка, если файл
     /// уже существует: чужой файл с таким именем не будет перезаписан.
     fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String>;
     /// Удаляет файл, если он есть. Используется для уборки временных файлов.
     fn remove(&mut self, path: &Path);
+    /// Маска прав (umask) подключённого пользователя на сервере.
+    fn umask(&mut self) -> Result<u32, String>;
     /// Выставляет права доступа.
     fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), String>;
     /// Переименовывает без замены: ошибка, если `to` существует.
     fn rename_new(&mut self, from: &Path, to: &Path) -> Result<(), String>;
+    /// Отмечает, что дальше начинается замена, которую нельзя отменить: с этого
+    /// места вызывающий обязан получить настоящий результат, а не «отменено».
+    fn begin_commit(&mut self);
     /// Выполняет скрипт замены до конца, не обращая внимания на отмену.
     /// Возвращает код выхода, stdout и stderr.
     fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String>;
@@ -151,30 +180,33 @@ pub(crate) fn read_remote_bytes(
     Ok(bytes)
 }
 
-/// Имя временного файла рядом с целевым. Случайная часть не даёт двум
+/// Имя закрытого каталога для загрузки. Случайная часть не даёт двум
 /// одновременным записям столкнуться.
-fn staging_name(target: &Path) -> String {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    format!(".{name}.servmgrbox-{}.tmp", Uuid::new_v4())
+fn staging_dir_name() -> String {
+    format!(".servmgrbox-{}", Uuid::new_v4())
+}
+
+/// Удаляет загрузку и её закрытый каталог. Копию прежнего содержимого не
+/// трогает: если она есть, каталог останется, и её путь показан пользователю.
+fn discard_staging(remote: &mut dyn Remote, dir: &Path) {
+    remote.remove(&dir.join(UPLOAD_NAME));
+    remote.remove_dir(dir);
 }
 
 /// Загружает новое содержимое через `fill` и ставит его на место `target`.
 ///
 /// `fill` пишет содержимое и сообщает, по чему сервер его сверит. Если она
-/// вернула ошибку или операция отменена, временный файл удаляется, а целевой
+/// вернула ошибку или операция отменена, загрузка удаляется, а целевой файл
 /// остаётся нетронутым. После начала подмены она выполняется до конца и
 /// отмене не подлежит.
 ///
-/// Существующий файл сохраняет свои права. `create_mode` — права файла,
+/// Существующий файл сохраняет свои права. `new_file_mode` — права файла,
 /// которого раньше не было.
 pub(crate) fn replace_file(
     remote: &mut dyn Remote,
     target: &Path,
     expected: &Expected,
-    create_mode: u32,
+    new_file_mode: NewFileMode,
     fill: &mut dyn FnMut(&mut dyn Write) -> Result<Verify, String>,
 ) -> Result<ReplaceOutcome, String> {
     remote.check_cancelled()?;
@@ -195,21 +227,29 @@ pub(crate) fn replace_file(
         target.to_path_buf()
     };
 
-    let beside = real.with_file_name(staging_name(&real));
-    let (staging, mut writer, mode) = match remote.create_private(&beside) {
-        Ok(writer) => (beside, writer, "auto"),
+    let beside = real.with_file_name(staging_dir_name());
+    let (dir, mode) = match remote.create_private_dir(&beside) {
+        Ok(()) => (beside, "auto"),
         Err(beside_error) => {
             // Каталог недоступен для записи, но сам файл может быть доступен.
-            // Тогда временный файл кладётся в домашний каталог, а целевой
+            // Тогда загрузка кладётся в домашний каталог, а целевой файл
             // переписывается на месте.
             if !exists {
                 return Err(beside_error);
             }
-            let elsewhere = remote.home()?.join(staging_name(&real));
-            match remote.create_private(&elsewhere) {
-                Ok(writer) => (elsewhere, writer, "inplace"),
+            let elsewhere = remote.home()?.join(staging_dir_name());
+            match remote.create_private_dir(&elsewhere) {
+                Ok(()) => (elsewhere, "inplace"),
                 Err(_) => return Err(beside_error),
             }
+        }
+    };
+    let staging = dir.join(UPLOAD_NAME);
+    let mut writer = match remote.create_private(&staging) {
+        Ok(writer) => writer,
+        Err(error) => {
+            remote.remove_dir(&dir);
+            return Err(error);
         }
     };
 
@@ -223,7 +263,7 @@ pub(crate) fn replace_file(
     let verify = match filled.and_then(|verify| remote.check_cancelled().map(|()| verify)) {
         Ok(verify) => verify,
         Err(error) => {
-            remote.remove(&staging);
+            discard_staging(remote, &dir);
             return Err(error);
         }
     };
@@ -231,13 +271,15 @@ pub(crate) fn replace_file(
     if !exists {
         // Для создания файла скрипт не нужен: переименование, которое
         // отказывается заменять, не уничтожит файл, появившийся за это время.
-        let created = remote
-            .set_mode(&staging, create_mode)
-            .and_then(|()| remote.rename_new(&staging, &real));
-        return match created {
+        let created = match new_file_mode {
+            NewFileMode::Private => Ok(0o600),
+            NewFileMode::Umask => remote.umask().map(|umask| 0o666 & !umask),
+        }
+        .and_then(|rights| remote.set_mode(&staging, rights))
+        .and_then(|()| remote.rename_new(&staging, &real));
+        let outcome = match created {
             Ok(()) => Ok(ReplaceOutcome::Written { in_place: false }),
             Err(error) => {
-                remote.remove(&staging);
                 if remote.exists(&real).unwrap_or(false) {
                     Ok(ReplaceOutcome::Exists)
                 } else {
@@ -245,6 +287,8 @@ pub(crate) fn replace_file(
                 }
             }
         };
+        discard_staging(remote, &dir);
+        return outcome;
     }
 
     let expect_argument = match expected {
@@ -256,17 +300,38 @@ pub(crate) fn replace_file(
         Verify::Size(size) => format!("size:{size}"),
     };
     let target_argument = real.to_string_lossy().to_string();
-    let staging_argument = staging.to_string_lossy().to_string();
+    let dir_argument = dir.to_string_lossy().to_string();
+    remote.begin_commit();
     let result = remote.run_replace(&[
         &target_argument,
-        &staging_argument,
+        &dir_argument,
         &expect_argument,
         &verify_argument,
         mode,
     ]);
-    Ok(match result {
+    let outcome = match result {
         Ok((status, stdout, stderr)) => interpret(status, &stdout, &stderr),
         Err(error) => ReplaceOutcome::Unknown { message: error },
+    };
+    Ok(match outcome {
+        // Скрипт убирает за собой сам. Повтор отсюда нужен на случай, когда
+        // он не запускался или ему не хватило программ.
+        ReplaceOutcome::Refused { .. }
+        | ReplaceOutcome::Changed { .. }
+        | ReplaceOutcome::Exists
+        | ReplaceOutcome::Written { .. } => {
+            discard_staging(remote, &dir);
+            outcome
+        }
+        ReplaceOutcome::Unknown { message } => ReplaceOutcome::Unknown {
+            // Что успел сделать скрипт, неизвестно. Если он писал в тот же
+            // файл, прежнее содержимое лежит в копии.
+            message: format!(
+                "{message}. If the file was being rewritten in place, a copy of its previous content may be at {}",
+                dir.join(BACKUP_NAME).display()
+            ),
+        },
+        kept @ (ReplaceOutcome::Restored { .. } | ReplaceOutcome::Damaged { .. }) => kept,
     })
 }
 
@@ -371,7 +436,7 @@ impl<'a> SshRemote<'a> {
         script: &str,
         arguments: &[&str],
     ) -> Result<(i32, String, String), String> {
-        let command = posix_script_command("LC_ALL=C sh -s", arguments);
+        let command = posix_script_command("env LC_ALL=C sh -s", arguments);
         let output = self.client.exec_raw(
             &command,
             Some(script.as_bytes()),
@@ -410,6 +475,28 @@ impl Remote for SshRemote<'_> {
         self.sftp
             .realpath(Path::new("."))
             .map_err(|error| format!("Could not find the home directory: {error}"))
+    }
+
+    fn create_private_dir(&mut self, path: &Path) -> Result<(), String> {
+        self.sftp
+            .mkdir(path, 0o700)
+            .map_err(|error| format!("Could not write next to {}: {error}", path.display()))?;
+        // mkdir учитывает umask сервера; скрипт же требует ровно `700`.
+        self.set_mode(path, 0o700).inspect_err(|_| {
+            let _ = self.sftp.rmdir(path);
+        })
+    }
+
+    fn remove_dir(&mut self, path: &Path) {
+        let _ = self.sftp.rmdir(path);
+    }
+
+    fn umask(&mut self) -> Result<u32, String> {
+        self.client.umask()
+    }
+
+    fn begin_commit(&mut self) {
+        self.client.mark_committed();
     }
 
     fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String> {
@@ -469,9 +556,12 @@ mod tests {
     struct Fake {
         calls: Vec<String>,
         files: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>>,
+        dirs: Vec<PathBuf>,
+        umask: u32,
         cancel_after_upload: Rc<RefCell<bool>>,
         cancelled: Rc<RefCell<bool>>,
         unwritable_dirs: Vec<PathBuf>,
+        upload_refused: bool,
         script: Option<Result<(i32, String, String), String>>,
     }
 
@@ -505,13 +595,22 @@ mod tests {
             fake
         }
 
-        /// Сколько временных файлов осталось на сервере.
+        /// Сколько временных файлов и каталогов осталось на сервере.
         fn staging_files(&self) -> usize {
             self.files
                 .borrow()
                 .keys()
                 .filter(|path| path.to_string_lossy().contains("servmgrbox"))
                 .count()
+                + self.dirs.len()
+        }
+
+        /// Первый вызов с таким названием, целиком.
+        fn call(&self, kind: &str) -> &str {
+            self.calls
+                .iter()
+                .find(|call| call.split(' ').next() == Some(kind))
+                .unwrap_or_else(|| panic!("no {kind} call in {:?}", self.calls))
         }
 
         /// Названия вызовов без аргументов, для проверки порядка.
@@ -547,14 +646,41 @@ mod tests {
             self.calls.push("home".to_string());
             Ok(PathBuf::from("/home/deploy"))
         }
-        fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String> {
-            self.calls.push(format!("create {}", path.display()));
+        fn create_private_dir(&mut self, path: &Path) -> Result<(), String> {
+            self.calls.push(format!("mkdir {}", path.display()));
             if self
                 .unwritable_dirs
                 .iter()
                 .any(|dir| path.parent() == Some(dir.as_path()))
             {
                 return Err("Permission denied".to_string());
+            }
+            self.dirs.push(path.to_path_buf());
+            Ok(())
+        }
+        fn remove_dir(&mut self, path: &Path) {
+            self.calls.push(format!("rmdir {}", path.display()));
+            // Как на сервере: непустой каталог не удаляется.
+            if !self
+                .files
+                .borrow()
+                .keys()
+                .any(|file| file.starts_with(path))
+            {
+                self.dirs.retain(|dir| dir != path);
+            }
+        }
+        fn umask(&mut self) -> Result<u32, String> {
+            self.calls.push("umask".to_string());
+            Ok(self.umask)
+        }
+        fn begin_commit(&mut self) {
+            self.calls.push("commit".to_string());
+        }
+        fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String> {
+            self.calls.push(format!("create {}", path.display()));
+            if self.upload_refused {
+                return Err("No space left on device".to_string());
             }
             self.files
                 .borrow_mut()
@@ -595,15 +721,21 @@ mod tests {
     fn upload(fake: &mut Fake, target: &str, expected: Expected) -> Result<ReplaceOutcome, String> {
         let cancel = fake.cancel_after_upload.clone();
         let cancelled = fake.cancelled.clone();
-        replace_file(fake, Path::new(target), &expected, 0o644, &mut |writer| {
-            writer
-                .write_all(b"new")
-                .map_err(|error| error.to_string())?;
-            if *cancel.borrow() {
-                *cancelled.borrow_mut() = true;
-            }
-            Ok(Verify::Size(3))
-        })
+        replace_file(
+            fake,
+            Path::new(target),
+            &expected,
+            NewFileMode::Umask,
+            &mut |writer| {
+                writer
+                    .write_all(b"new")
+                    .map_err(|error| error.to_string())?;
+                if *cancel.borrow() {
+                    *cancelled.borrow_mut() = true;
+                }
+                Ok(Verify::Size(3))
+            },
+        )
     }
 
     #[test]
@@ -704,7 +836,14 @@ mod tests {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
         fake.script = Some(Err("Could not read remote output: closed".to_string()));
         let outcome = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap();
-        assert!(matches!(outcome, ReplaceOutcome::Unknown { .. }));
+        let ReplaceOutcome::Unknown { message } = outcome else {
+            panic!("expected an unknown outcome, got {outcome:?}");
+        };
+        // Сообщение называет, где может лежать копия прежнего содержимого,
+        // и загрузка не убирается: скрипт мог ещё работать.
+        assert!(message.contains("/etc/.servmgrbox-"));
+        assert!(message.ends_with("/backup.servmgrbox"));
+        assert!(!fake.kinds().contains(&"rmdir"));
     }
 
     #[test]
@@ -717,18 +856,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
-        assert_eq!(fake.kinds(), ["exists", "realpath", "create", "script"]);
-        let script = fake.calls.last().unwrap();
-        assert!(script.starts_with("script /etc/app.conf /etc/.app.conf.servmgrbox-"));
-        assert!(script.ends_with(&format!(".tmp {SUM} size:3 auto")));
+        assert_eq!(
+            fake.kinds(),
+            ["exists", "realpath", "mkdir", "create", "commit", "script", "remove", "rmdir"]
+        );
+        let script = fake.call("script");
+        assert!(script.starts_with("script /etc/app.conf /etc/.servmgrbox-"));
+        assert!(script.ends_with(&format!(" {SUM} size:3 auto")));
+        assert!(fake.call("create").ends_with("/upload.servmgrbox"));
+        assert_eq!(fake.staging_files(), 0);
     }
 
     #[test]
     fn a_symlink_is_resolved_before_staging() {
         let mut fake = Fake::with_file("/etc/link", b"old");
         upload(&mut fake, "/etc/link", Expected::Any).unwrap();
-        assert!(fake.calls[2].starts_with("create /srv/real/.conf.servmgrbox-"));
-        assert!(fake.calls[3].starts_with("script /srv/real/conf /srv/real/.conf.servmgrbox-"));
+        assert!(fake
+            .call("mkdir")
+            .starts_with("mkdir /srv/real/.servmgrbox-"));
+        assert!(fake
+            .call("script")
+            .starts_with("script /srv/real/conf /srv/real/.servmgrbox-"));
     }
 
     #[test]
@@ -737,7 +885,10 @@ mod tests {
         *fake.cancel_after_upload.borrow_mut() = true;
         let error = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap_err();
         assert_eq!(error, "Operation cancelled");
-        assert_eq!(fake.kinds(), ["exists", "realpath", "create", "remove"]);
+        assert_eq!(
+            fake.kinds(),
+            ["exists", "realpath", "mkdir", "create", "remove", "rmdir"]
+        );
         assert_eq!(fake.staging_files(), 0);
         assert_eq!(fake.files.borrow()[Path::new("/etc/app.conf")], b"old");
     }
@@ -749,11 +900,14 @@ mod tests {
             &mut fake,
             Path::new("/etc/app.conf"),
             &Expected::Any,
-            0o644,
+            NewFileMode::Umask,
             &mut |_| Err("No space left on device".to_string()),
         );
         assert_eq!(result.unwrap_err(), "No space left on device");
-        assert_eq!(fake.kinds(), ["exists", "realpath", "create", "remove"]);
+        assert_eq!(
+            fake.kinds(),
+            ["exists", "realpath", "mkdir", "create", "remove", "rmdir"]
+        );
         assert_eq!(fake.staging_files(), 0);
     }
 
@@ -770,9 +924,13 @@ mod tests {
         let mut fake = Fake::default();
         let outcome = upload(&mut fake, "/srv/new.txt", Expected::Absent).unwrap();
         assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
-        assert_eq!(fake.kinds(), ["exists", "create", "mode", "rename"]);
-        assert!(fake.calls[2].starts_with("mode 644 /srv/.new.txt.servmgrbox-"));
+        assert_eq!(
+            fake.kinds(),
+            ["exists", "mkdir", "create", "umask", "mode", "rename", "remove", "rmdir"]
+        );
+        assert!(fake.call("mode").starts_with("mode 666 /srv/.servmgrbox-"));
         assert_eq!(fake.files.borrow()[Path::new("/srv/new.txt")], b"new");
+        assert_eq!(fake.staging_files(), 0);
     }
 
     #[test]
@@ -789,7 +947,7 @@ mod tests {
             &mut fake,
             Path::new("/srv/race.txt"),
             &Expected::Absent,
-            0o644,
+            NewFileMode::Umask,
             &mut |writer| {
                 writer
                     .write_all(b"new")
@@ -815,11 +973,84 @@ mod tests {
         assert_eq!(outcome, ReplaceOutcome::Written { in_place: true });
         assert_eq!(
             fake.kinds(),
-            ["exists", "realpath", "create", "home", "create", "script"]
+            [
+                "exists", "realpath", "mkdir", "home", "mkdir", "create", "commit", "script",
+                "remove", "rmdir"
+            ]
         );
-        let script = fake.calls.last().unwrap();
-        assert!(script.starts_with("script /etc/app.conf /home/deploy/.app.conf.servmgrbox-"));
+        let script = fake.call("script");
+        assert!(script.starts_with("script /etc/app.conf /home/deploy/.servmgrbox-"));
         assert!(script.ends_with(" any size:3 inplace"));
+        assert_eq!(fake.staging_files(), 0);
+    }
+
+    #[test]
+    fn a_new_file_follows_the_server_umask_or_stays_private() {
+        let mut fake = Fake::default();
+        fake.umask = 0o022;
+        upload(&mut fake, "/srv/a.txt", Expected::Absent).unwrap();
+        assert!(fake.call("mode").starts_with("mode 644 "));
+
+        let mut fake = Fake::default();
+        fake.umask = 0o077;
+        upload(&mut fake, "/srv/a.txt", Expected::Absent).unwrap();
+        assert!(fake.call("mode").starts_with("mode 600 "));
+
+        let mut fake = Fake::default();
+        replace_file(
+            &mut fake,
+            Path::new("/srv/a.txt"),
+            &Expected::Absent,
+            NewFileMode::Private,
+            &mut |writer| {
+                writer
+                    .write_all(b"new")
+                    .map_err(|error| error.to_string())?;
+                Ok(Verify::Size(3))
+            },
+        )
+        .unwrap();
+        assert!(fake.call("mode").starts_with("mode 600 "));
+        assert!(!fake.kinds().contains(&"umask"));
+    }
+
+    #[test]
+    fn a_refusal_leaves_no_staging_behind() {
+        // Код 11: на сервере нет нужной программы. Код 2 без вывода: оболочка
+        // не выполнила скрипт. В обоих случаях скрипт мог не убрать за собой.
+        for refusal in [(11, "The server has no sha256sum command\n"), (2, "")] {
+            let mut fake = Fake::with_file("/etc/app.conf", b"old");
+            fake.script = Some(Ok((refusal.0, String::new(), refusal.1.to_string())));
+            let outcome = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap();
+            assert!(
+                matches!(outcome, ReplaceOutcome::Refused { .. }),
+                "{refusal:?}"
+            );
+            assert_eq!(fake.staging_files(), 0, "{refusal:?}");
+        }
+    }
+
+    #[test]
+    fn an_upload_that_cannot_start_removes_its_directory() {
+        let mut fake = Fake::with_file("/etc/app.conf", b"old");
+        fake.upload_refused = true;
+        let error = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap_err();
+        assert_eq!(error, "No space left on device");
+        assert_eq!(fake.staging_files(), 0);
+    }
+
+    #[test]
+    fn a_backup_left_by_the_script_is_not_removed() {
+        for status in [14, 15] {
+            let mut fake = Fake::with_file("/etc/app.conf", b"old");
+            fake.script = Some(Ok((
+                status,
+                "/etc/.servmgrbox-1/backup.servmgrbox\n".to_string(),
+                String::new(),
+            )));
+            upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap();
+            assert!(!fake.kinds().contains(&"rmdir"), "status {status}");
+        }
     }
 
     #[test]
@@ -882,7 +1113,7 @@ pub(crate) mod live_tests {
             &mut remote,
             Path::new(path),
             &expected,
-            0o644,
+            NewFileMode::Umask,
             &mut |writer| {
                 writer.write_all(bytes).map_err(|error| error.to_string())?;
                 Ok(Verify::Sha256(sha256_hex(bytes)))
@@ -917,7 +1148,7 @@ pub(crate) mod live_tests {
             &mut remote,
             Path::new(path),
             &expected,
-            0o644,
+            NewFileMode::Umask,
             &mut |writer| {
                 let mut sent = 0u64;
                 for (index, chunk) in chunks.iter().enumerate() {
@@ -1134,6 +1365,98 @@ pub(crate) mod live_tests {
             sh(&mut client, &format!("ls -A {dir} | tr '\\n' ' '")),
             "a.txt b.txt c.txt"
         );
+    }
+
+    /// Подключается к первому тестовому серверу под пользователем, чья
+    /// оболочка входа — `tcsh`, с umask `077` в его `.cshrc`.
+    pub(crate) fn connect_as_csh_user() -> SshClient {
+        let mut root = connect();
+        root.exec_ok(
+            "echo 'umask 077' >/home/cshuser/.cshrc && chown cshuser /home/cshuser/.cshrc",
+        )
+        .expect(
+            "the test servers need the cshuser account: ./scripts/alpine-ssh-test-servers.sh up",
+        );
+        SshClient::connect_for_tests("127.0.0.1:2221", "cshuser", "servmgrbox123")
+            .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up")
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_new_file_follows_the_umask_of_the_server() {
+        // У root на тестовом сервере umask 022.
+        let mut client = connect();
+        let dir = workspace(&mut client, "umask");
+        assert_eq!(client.umask().unwrap(), 0o022);
+        put(
+            &mut client,
+            &format!("{dir}/open"),
+            Expected::Absent,
+            b"x\n",
+        );
+        assert_eq!(sh(&mut client, &format!("stat -c %a {dir}/open")), "644");
+
+        // Файл, прежние права которого неизвестны, закрыт для остальных.
+        let mut remote = SshRemote::new(&mut client).unwrap();
+        let outcome = replace_file(
+            &mut remote,
+            Path::new(&format!("{dir}/again")),
+            &Expected::Absent,
+            NewFileMode::Private,
+            &mut |writer| {
+                writer
+                    .write_all(b"x\n")
+                    .map_err(|error| error.to_string())?;
+                Ok(Verify::Size(2))
+            },
+        )
+        .unwrap();
+        drop(remote);
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
+        assert_eq!(sh(&mut client, &format!("stat -c %a {dir}/again")), "600");
+        assert_eq!(
+            sh(&mut client, &format!("ls -A {dir} | sort | tr '\\n' ' '")),
+            "again open"
+        );
+
+        // У пользователя с umask 077 новый файл никому больше не виден.
+        let mut strict = connect_as_csh_user();
+        assert_eq!(strict.umask().unwrap(), 0o077);
+        sh(&mut strict, "rm -f ~/umask-probe");
+        put(
+            &mut strict,
+            "/home/cshuser/umask-probe",
+            Expected::Absent,
+            b"secret\n",
+        );
+        assert_eq!(
+            sh(&mut client, "stat -c %U:%a /home/cshuser/umask-probe"),
+            "cshuser:600"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_saving_works_for_a_user_whose_login_shell_is_tcsh() {
+        let mut root = connect();
+        let mut client = connect_as_csh_user();
+        assert!(sh(&mut client, "echo $shell").ends_with("tcsh"));
+        sh(&mut client, "rm -rf ~/csh-save; mkdir ~/csh-save");
+        sh(
+            &mut client,
+            "echo old > ~/csh-save/conf; chmod 640 ~/csh-save/conf",
+        );
+        let path = "/home/cshuser/csh-save/conf";
+        let opened = sha256_hex(&get(&mut client, path));
+
+        let outcome = put(&mut client, path, Expected::Sha256(opened), b"new\n");
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
+        assert_eq!(get(&mut client, path), b"new\n");
+        assert_eq!(
+            sh(&mut root, &format!("stat -c %U:%a {path}")),
+            "cshuser:640"
+        );
+        assert_eq!(sh(&mut root, "ls -A /home/cshuser/csh-save"), "conf");
     }
 
     #[test]

@@ -8,8 +8,8 @@
 
 use crate::models::{LineEnding, RemoteFileContent, RemoteWriteResult};
 use crate::remote_write::{
-    read_remote_bytes, remote_path, replace_file, sha256_hex, Expected, ReplaceOutcome, SshRemote,
-    Verify,
+    read_remote_bytes, remote_path, replace_file, sha256_hex, Expected, NewFileMode,
+    ReplaceOutcome, SshRemote, Verify,
 };
 use crate::ssh::{ensure_not_cancelled, with_client};
 use crate::storage::Store;
@@ -123,15 +123,21 @@ pub fn write_file(
     with_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
-        let outcome = replace_file(&mut remote, &path, &expected, 0o644, &mut |writer| {
-            for chunk in bytes.chunks(128 * 1024) {
-                ensure_not_cancelled(cancellation.as_ref())?;
-                writer
-                    .write_all(chunk)
-                    .map_err(|error| format!("Could not upload {}: {error}", path.display()))?;
-            }
-            Ok(Verify::Sha256(sum.clone()))
-        })?;
+        let outcome = replace_file(
+            &mut remote,
+            &path,
+            &expected,
+            NewFileMode::Private,
+            &mut |writer| {
+                for chunk in bytes.chunks(128 * 1024) {
+                    ensure_not_cancelled(cancellation.as_ref())?;
+                    writer
+                        .write_all(chunk)
+                        .map_err(|error| format!("Could not upload {}: {error}", path.display()))?;
+                }
+                Ok(Verify::Sha256(sum.clone()))
+            },
+        )?;
         Ok(match outcome {
             ReplaceOutcome::Written { in_place } => RemoteWriteResult::Saved {
                 sha256: sum.clone(),
