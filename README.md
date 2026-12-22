@@ -1,44 +1,218 @@
-# servmgrbox
+<div align="center">
 
-Десктопное приложение для управления Linux-серверами по SSH. На сами серверы ничего устанавливать не нужно.
+<img src="docs/readme/banner.en.svg" alt="servmgrbox: Linux servers over SSH, in one desktop app" width="100%">
 
-Основано на Serverbox 1.0.7 (лицензия MIT). Внутри приложение пока называется Serverbox: название, иконки и идентификатор ещё не менялись.
+**English** · [Română](README.ro.md) · [Русский](README.ru.md)
 
-> Проект в доработке. До исправления ошибок из раздела 1 [отчёта аудита](docs/AUDIT.md) не используйте его на боевых серверах.
+<br/>
 
-## Возможности
+**A desktop control panel for Linux servers over SSH.**
 
-- Подключение по паролю или ключу, в том числе через промежуточный сервер (bastion)
-- Терминал с вкладками, файлы по SFTP, SSH-туннели
-- Процессы, службы, логи, порты, диски
-- Docker, Podman и Docker Compose
-- Cron, пакеты APT, пользователи и группы, SSH-ключи, UFW и firewalld
-- Пароли хранятся локально в зашифрованном файле под мастер-паролем
+Terminal, files, services, containers, logs and tunnels in one window.<br/>
+Nothing to install on the servers: SSH is enough.
 
-## Запуск из исходников
+<br/>
 
-Нужны Node.js, Rust 1.88 или новее и [системные зависимости Tauri 2](https://v2.tauri.app/start/prerequisites/).
+![Status](https://img.shields.io/badge/status-in%20development-1FB57A?style=flat-square)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0B1F1A?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-FFC83D?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
+![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-7-646CFF?style=flat-square&logo=vite&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
-```sh
+[Features](#features) · [How it works](#how-it-works) · [Decisions](#decisions) · [Tech stack](#tech-stack) · [Quick start](#quick-start) · [Development](#development) · [Project structure](#project-structure) · [Roadmap](#roadmap) · [License](#license)
+
+</div>
+
+---
+
+> [!WARNING]
+> The project is in development and has known bugs that can cost you access to a server or data on it. Section 1 of the [audit report](docs/AUDIT.md) (in Russian) describes them. Until they are fixed, do not connect production servers.
+
+## Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Connections</h3>
+      Sign in with a password or a key, go through a chain of bastion hosts, import hosts from <code>~/.ssh/config</code>. A new or changed host key is shown before the connection goes on.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Terminal</h3>
+      Several tabs per server, with resizing, copy and paste, keepalive and reconnect.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3>Files and disks</h3>
+      Browse and edit files over SFTP, upload and download folders, change permissions and owners. A separate view shows what takes up space: large files and directories, inodes, Docker, <code>/var/log</code>.
+    </td>
+    <td valign="top">
+      <h3>Containers</h3>
+      Docker and Podman: containers, images, volumes, networks, logs and a shell inside a container. Docker Compose projects are found automatically and managed as a whole or by service.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3>Server state</h3>
+      CPU, memory, disks, network and load on one screen. Processes, systemd services, open ports and connections.
+    </td>
+    <td valign="top">
+      <h3>Logs</h3>
+      The systemd journal, containers, Compose and files in one viewer, with live follow, search and a severity filter.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3>Administration</h3>
+      Cron, APT packages, users and groups, SSH keys, UFW and firewalld, pending updates, saved commands.
+    </td>
+    <td valign="top">
+      <h3>Tunnels and secrets</h3>
+      Local and remote SSH tunnels and a SOCKS5 proxy. Passwords stay on your computer, in an encrypted file behind a master password.
+    </td>
+  </tr>
+</table>
+
+The app detects what each server has and explains what is missing. It is meant for Debian and Ubuntu, Fedora and RHEL, openSUSE, Arch and Alpine; package management works with APT only.
+
+## How it works
+
+### Architecture
+
+```mermaid
+flowchart LR
+    U([App window<br/>TypeScript, xterm.js]) -->|Tauri commands| B[Rust backend]
+    B -->|events: terminal, logs, transfers| U
+    B --> D[(SQLite<br/>profiles, tunnels, commands)]
+    B --> V[(Secrets file<br/>Argon2id, AES-256-GCM)]
+    B --> K[(~/.ssh/known_hosts)]
+    B -->|SSH and SFTP| S([Linux server])
+    B -->|SSH| J[Bastion host] -->|SSH| S
+```
+
+The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own.
+
+### Connection and privileges
+
+```mermaid
+flowchart LR
+    C([Connect]) --> H{Host key<br/>in known_hosts?}
+    H -->|matches| A[Sign in with a password<br/>or a key]
+    H -->|new or different| Q[Show the fingerprint<br/>and ask]
+    Q -->|accepted| A
+    A --> P[Detect what<br/>the server has]
+    P --> R{Root needed?}
+    R -->|no| X([Run the command])
+    R -->|yes| Z[root, passwordless sudo<br/>or the saved sudo password]
+    Z --> X
+```
+
+The sudo password goes over stdin, so it never shows in the server's process list. Command arguments are quoted, and the size of a reply is limited.
+
+## Decisions
+
+| Decision | Why | Trade-off |
+| --- | --- | --- |
+| No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
+| Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
+| TypeScript interface without a framework | Few dependencies, a simple build | Every change redraws the whole screen, and `main.ts` has grown: it is due to be split |
+| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
+| `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
+| Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
+
+## Tech stack
+
+| Layer | Technologies |
+| --- | --- |
+| Application | Tauri 2 |
+| Backend | Rust 1.88+, `ssh2` (libssh2) |
+| Interface | TypeScript 5.9, Vite 7, xterm.js, plain CSS |
+| Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
+| Checks | `tsc`, `cargo check`, Alpine test servers in Docker |
+
+## Quick start
+
+You need Node.js, Rust 1.88 or newer and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/).
+
+```bash
+git clone git@github.com:epythonic/servmgrbox.git
+cd servmgrbox
 npm install
-npm run tauri dev     # запуск для разработки
-npm run check         # сборка фронтенда и проверка Rust
-npm run tauri build   # установщик для текущей системы
+npm run tauri dev
 ```
 
-Три тестовых SSH-сервера в Docker:
+The first run builds every Rust dependency and takes a few minutes.
 
-```sh
+To try things out, there are three disposable Alpine servers in Docker:
+
+```bash
 ./scripts/alpine-ssh-test-servers.sh up
-./scripts/alpine-ssh-test-servers.sh down
 ```
 
-## Устройство
+In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `serverbox123`. The same command with `down` removes the servers.
 
-- `src/`: интерфейс на TypeScript
-- `src-tauri/`: бэкенд на Rust (SSH, хранилище паролей, терминалы, туннели, команды для серверов)
-- `docs/AUDIT.md`: найденные ошибки и план работ
+`npm run tauri build` makes an installer for the current system.
 
-## Лицензия
+## Development
 
-[MIT](LICENSE). Авторы исходного проекта указаны в файле лицензии.
+```bash
+npm run check                                            # frontend and Rust check
+cargo clippy --manifest-path src-tauri/Cargo.toml        # Rust linter
+```
+
+There are no automated tests yet, so try changes on the test servers.
+
+Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/com.serverbox.desktop`. Inside, the app is still called Serverbox and shares that folder with the original.
+
+Logos are in `docs/brand/`, the app icons in `src-tauri/icons/`, and the logo shown inside the window is `src/app-icon.svg`.
+
+## Project structure
+
+```text
+servmgrbox/
+├── src/                      # interface
+│   ├── main.ts               # views, state, action handling
+│   ├── app/                  # command calls, formatting, tabs, selects
+│   ├── types.ts              # types of the backend's replies
+│   └── styles.css            # styles, light and dark themes
+├── src-tauri/
+│   ├── src/
+│   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
+│   │   ├── ssh.rs            # connections, host keys, running commands, sudo
+│   │   ├── providers.rs      # overview, processes, services, files, Docker, cron, packages, users, logs
+│   │   ├── tier3.rs          # Compose, firewall, SSH keys, updates, quick actions
+│   │   ├── disk.rs           # disk usage
+│   │   ├── terminal.rs       # terminals
+│   │   ├── log_stream.rs     # live logs
+│   │   ├── tunnels.rs        # tunnels and SOCKS5
+│   │   ├── credentials.rs    # encrypted secrets
+│   │   ├── storage.rs        # SQLite
+│   │   └── models.rs         # data models
+│   └── icons/                # app icons
+├── scripts/                  # SSH test servers in Docker
+└── docs/
+    ├── AUDIT.md              # known bugs and the work plan (in Russian)
+    ├── brand/                # logos, mark, social preview images
+    └── readme/               # README banners in three languages
+```
+
+## Roadmap
+
+- [x] Audit of the original code
+- [x] Cleanup, a logo and a README of its own
+- [ ] Update the dependencies with known vulnerabilities
+- [ ] Fix the bugs that can cost access or data
+- [ ] SOCKS5 on macOS: does not work now
+- [ ] Automated tests and CI
+- [ ] Its own name and identifier inside the app
+- [ ] Split `main.ts` and `providers.rs` into modules
+- [ ] Its own installer builds
+
+Details and the order of work are in the [audit report](docs/AUDIT.md).
+
+## License
+
+[MIT](LICENSE). Based on Serverbox 1.0.7; the license file names the authors of the original code.
