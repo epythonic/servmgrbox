@@ -460,3 +460,8 @@ h1 { margin-bottom: 0; font: 600 35px/1.05 Georgia, "Times New Roman", serif; le
 .varlog-list { margin-top: 4px; padding: 0 23px 18px; }
 
 @media (max-width: 600px) { .disk-stat-cards { grid-template-columns: 1fr; } }
+
+/* Редактор: конфликты и сбои сохранения остаются внутри окна, над текстом. */
+.editor-modal-body .inline-error { margin: 0 0 10px; align-items: flex-start; line-height: 1.5; }
+.editor-conflict { flex-wrap: wrap; }
+.editor-conflict .button { padding: 4px 10px; border: 1px solid currentColor; border-radius: 7px; white-space: nowrap; }

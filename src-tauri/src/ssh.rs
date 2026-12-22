@@ -4,8 +4,8 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use ssh2::{
-    Channel, CheckResult, ErrorCode, KeyboardInteractivePrompt, KnownHostFileKind, Prompt,
-    Session, Sftp,
+    Channel, CheckResult, ErrorCode, KeyboardInteractivePrompt, KnownHostFileKind, Prompt, Session,
+    Sftp,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -23,11 +23,11 @@ use zeroize::Zeroizing;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
-/// Idle timeout for legitimately long operations such as Compose rebuilds,
-/// image pulls, and package upgrades. Cancellation still applies.
+/// Таймаут простоя для действительно долгих операций: пересборки Compose,
+/// загрузки образов, обновления пакетов. Отмена действует и здесь.
 pub(crate) const LONG_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-/// Output cap applied when a caller does not pass an explicit limit so no
-/// command can grow its buffers without bound.
+/// Предел вывода, когда вызывающий не задал свой: ни одна команда не может
+/// наращивать буферы без ограничения.
 pub(crate) const DEFAULT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_LOG_OUTPUT_BYTES: usize = 1024 * 1024;
 pub(crate) const KEEPALIVE_INTERVAL_SECONDS: u32 = 15;
@@ -73,6 +73,15 @@ pub struct ExecOutput {
     pub exit_code: i32,
 }
 
+/// Вывод команды в том виде, в каком его прислал сервер. `truncated`
+/// выставлен, если любой из потоков упёрся в предел и байты отброшены.
+pub(crate) struct RawOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+    pub truncated: bool,
+}
+
 pub struct SshClient {
     session: Session,
     cancellation: Option<Arc<AtomicBool>>,
@@ -109,6 +118,30 @@ impl SshClient {
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
         ensure_not_cancelled(cancellation)?;
         visited.pop();
+        Ok(Self {
+            session,
+            cancellation: None,
+            capabilities: None,
+            container_runtime: None,
+        })
+    }
+
+    /// Подключается напрямую к одноразовому тестовому серверу, без хранилища
+    /// профилей и `known_hosts`. Только для тестов, которые идут против
+    /// `scripts/alpine-ssh-test-servers.sh`.
+    #[cfg(test)]
+    pub(crate) fn connect_for_tests(
+        address: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<Self, String> {
+        let stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
+        let mut session = Session::new().map_err(|error| error.to_string())?;
+        session.set_tcp_stream(stream);
+        session.handshake().map_err(|error| error.to_string())?;
+        session
+            .userauth_password(user, password)
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             session,
             cancellation: None,
@@ -160,8 +193,8 @@ impl SshClient {
         self.exec_with_input(command, None)
     }
 
-    /// Like `exec`, but tolerant of long silent stretches (builds, pulls,
-    /// package operations). Cancellation still interrupts it immediately.
+    /// Как `exec`, но терпит долгие паузы в выводе (сборки, загрузки, работа
+    /// с пакетами). Отмена по-прежнему прерывает команду сразу.
     pub(crate) fn exec_long(&mut self, command: &str) -> Result<ExecOutput, String> {
         self.exec_with_input_limited_timeout(command, None, None, LONG_COMMAND_TIMEOUT)
     }
@@ -243,10 +276,31 @@ impl SshClient {
         output_limit: Option<usize>,
         idle_timeout: Duration,
     ) -> Result<ExecOutput, String> {
-        self.check_cancelled()?;
-        // The output bound is mandatory: callers that do not pass an explicit
-        // limit still get the default cap so a misbehaving host cannot grow
-        // these buffers without end.
+        let raw = self.exec_raw(command, input, output_limit, idle_timeout, true)?;
+        Ok(ExecOutput {
+            stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&raw.stderr).to_string(),
+            exit_code: raw.exit_code,
+        })
+    }
+
+    /// Выполняет команду и возвращает её вывод байт в байт. При выключенном
+    /// `cancellable` отмена операции команду не прерывает: так запускают шаг,
+    /// который нельзя останавливать на середине.
+    pub(crate) fn exec_raw(
+        &mut self,
+        command: &str,
+        input: Option<&[u8]>,
+        output_limit: Option<usize>,
+        idle_timeout: Duration,
+        cancellable: bool,
+    ) -> Result<RawOutput, String> {
+        if cancellable {
+            self.check_cancelled()?;
+        }
+        // Предел вывода обязателен: без явного значения действует предел по
+        // умолчанию, чтобы неисправный сервер не мог бесконечно наращивать
+        // эти буферы.
         let output_limit = Some(output_limit.unwrap_or(DEFAULT_OUTPUT_LIMIT));
         let mut channel = self
             .session
@@ -256,7 +310,9 @@ impl SshClient {
             .exec(command)
             .map_err(|error| format!("Could not execute remote command: {error}"))?;
         if let Some(input) = input {
-            self.check_cancelled()?;
+            if cancellable {
+                self.check_cancelled()?;
+            }
             channel
                 .write_all(input)
                 .map_err(|error| format!("Could not send command input: {error}"))?;
@@ -264,9 +320,12 @@ impl SshClient {
                 .send_eof()
                 .map_err(|error| format!("Could not finish command input: {error}"))?;
         }
-        self.check_cancelled()?;
+        if cancellable {
+            self.check_cancelled()?;
+        }
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let mut truncated = false;
         let mut stderr_channel = channel.stderr();
         let mut stdout_buffer = [0u8; 32 * 1024];
         let mut stderr_buffer = [0u8; 32 * 1024];
@@ -274,7 +333,9 @@ impl SshClient {
         let mut last_progress = Instant::now();
         let read_result = (|| -> Result<(), String> {
             loop {
-                self.check_cancelled()?;
+                if cancellable {
+                    self.check_cancelled()?;
+                }
                 if last_progress.elapsed() > idle_timeout {
                     return Err(format!(
                         "Remote command timed out after {} seconds without output",
@@ -284,7 +345,8 @@ impl SshClient {
                 let mut made_progress = false;
                 match channel.read(&mut stdout_buffer) {
                     Ok(size) if size > 0 => {
-                        append_output(&mut stdout, &stdout_buffer[..size], output_limit);
+                        truncated |=
+                            append_output(&mut stdout, &stdout_buffer[..size], output_limit);
                         made_progress = true;
                     }
                     Ok(_) => {}
@@ -293,7 +355,8 @@ impl SshClient {
                 }
                 match stderr_channel.read(&mut stderr_buffer) {
                     Ok(size) if size > 0 => {
-                        append_output(&mut stderr, &stderr_buffer[..size], output_limit);
+                        truncated |=
+                            append_output(&mut stderr, &stderr_buffer[..size], output_limit);
                         made_progress = true;
                     }
                     Ok(_) => {}
@@ -317,15 +380,18 @@ impl SshClient {
         let blocking_result = self.set_blocking();
         read_result?;
         blocking_result?;
-        self.check_cancelled()?;
+        if cancellable {
+            self.check_cancelled()?;
+        }
         channel
             .wait_close()
             .map_err(|error| format!("Could not close remote command: {error}"))?;
         let exit_code = channel.exit_status().unwrap_or(-1);
-        Ok(ExecOutput {
-            stdout: String::from_utf8_lossy(&stdout).to_string(),
-            stderr: String::from_utf8_lossy(&stderr).to_string(),
+        Ok(RawOutput {
+            stdout,
+            stderr,
             exit_code,
+            truncated,
         })
     }
 
@@ -366,9 +432,9 @@ impl SshClient {
     }
 
     pub fn set_nonblocking(&mut self) -> Result<(), String> {
-        // Keep the TCP stream itself blocking. Toggling a cloned stream can
-        // leave libssh2's transport nonblocking after a command completes,
-        // which prevents a later SFTP subsystem from initializing reliably.
+        // Сам поток TCP остаётся блокирующим. Переключение режима у копии
+        // потока может оставить транспорт libssh2 неблокирующим после команды,
+        // и тогда подсистема SFTP позже не запускается надёжно.
         self.session.set_blocking(false);
         Ok(())
     }
@@ -385,13 +451,16 @@ impl SshClient {
     }
 }
 
-fn append_output(buffer: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) {
+/// Дописывает часть вывода до предела и сообщает, были ли отброшены байты.
+fn append_output(buffer: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) -> bool {
     let Some(limit) = limit else {
         buffer.extend_from_slice(chunk);
-        return;
+        return false;
     };
     let remaining = limit.saturating_sub(buffer.len());
-    buffer.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    let kept = chunk.len().min(remaining);
+    buffer.extend_from_slice(&chunk[..kept]);
+    kept < chunk.len()
 }
 
 fn open_session(
@@ -405,8 +474,8 @@ fn open_session(
         let jump_profile = store
             .get_server(jump_host_id)
             .map_err(|_| format!("The bastion selected for {} no longer exists", profile.name))?;
-        // Bastion hops are always verified against known_hosts; only the
-        // first-contact flow skips verification, and only for its own target.
+        // Промежуточные узлы всегда сверяются с known_hosts; проверку
+        // пропускает только первое знакомство и только для своей цели.
         let jump_client = SshClient::connect_profile(&jump_profile, cancellation, store, visited)
             .map_err(|error| {
             format!("Could not connect through {}: {error}", jump_profile.name)
@@ -629,8 +698,10 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
             let methods = session.auth_methods(&profile.username).unwrap_or("");
             let supports_password =
                 methods.is_empty() || methods.split(',').any(|m| m.trim() == "password");
-            let supports_kbdint =
-                methods.is_empty() || methods.split(',').any(|m| m.trim() == "keyboard-interactive");
+            let supports_kbdint = methods.is_empty()
+                || methods
+                    .split(',')
+                    .any(|m| m.trim() == "keyboard-interactive");
 
             if !supports_password && !supports_kbdint {
                 return Err(format!(
@@ -756,9 +827,9 @@ fn verify_host_key(session: &Session, profile: &ServerProfile) -> Result<(), Str
             profile.host
         )),
         CheckResult::NotFound => {
-            // First contact never silently trusts a key. Surface the
-            // fingerprint so the frontend can ask the user to review it
-            // before anything is written to ~/.ssh/known_hosts.
+            // При первом знакомстве ключ молча не принимается. Отпечаток
+            // отдаётся интерфейсу, чтобы пользователь проверил его до любой
+            // записи в ~/.ssh/known_hosts.
             Err(format!(
                 "HOST_KEY_UNKNOWN:{}",
                 json!({
@@ -772,10 +843,10 @@ fn verify_host_key(session: &Session, profile: &ServerProfile) -> Result<(), Str
     }
 }
 
-/// Records a user-accepted host key by appending one line to
-/// ~/.ssh/known_hosts. Appending (instead of rewriting the whole file through
-/// libssh2) means a concurrent ssh-keygen or OpenSSH modification to the file
-/// cannot be lost.
+/// Записывает принятый пользователем ключ хоста, дописывая одну строку в
+/// ~/.ssh/known_hosts. Дописывание (вместо перезаписи всего файла через
+/// libssh2) не теряет правку, которую одновременно делает ssh-keygen или
+/// OpenSSH.
 fn append_known_host_line(profile: &ServerProfile, key: &[u8]) -> Result<(), String> {
     let Some(home) = dirs::home_dir() else {
         return Err("Could not locate your home directory for SSH host verification".to_string());
@@ -804,8 +875,8 @@ fn append_known_host_line(profile: &ServerProfile, key: &[u8]) -> Result<(), Str
         .map_err(|error| format!("Could not save ~/.ssh/known_hosts: {error}"))
 }
 
-/// Extracts the algorithm name (for example `ssh-ed25519`) from a raw SSH key
-/// blob. The wire format begins with a length-prefixed algorithm string.
+/// Достаёт название алгоритма (например, `ssh-ed25519`) из сырых байтов
+/// ключа SSH. Формат начинается со строки алгоритма с префиксом длины.
 fn host_key_algorithm(key: &[u8]) -> Option<String> {
     if key.len() < 4 {
         return None;
@@ -819,9 +890,9 @@ fn host_key_algorithm(key: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Records the host key the user explicitly accepted from the first-contact
-/// prompt. Walks the bastion chain to find which hop presents the expected
-/// key, re-verifies the presented fingerprint, then appends it to known_hosts.
+/// Записывает ключ хоста, который пользователь явно принял при первом
+/// знакомстве. Проходит цепочку промежуточных узлов, находит узел с
+/// ожидаемым ключом, заново сверяет отпечаток и дописывает ключ в known_hosts.
 pub fn accept_host_key(
     store: &Store,
     server_id: &str,
@@ -845,8 +916,8 @@ pub fn accept_host_key(
         if candidate.host != expected_host || candidate.port != expected_port {
             continue;
         }
-        // Establish the transport again without authenticating to the target.
-        // Bastion hops are still authenticated and verified by `open_session`.
+        // Транспорт устанавливается заново, без аутентификации на цели.
+        // Промежуточные узлы `open_session` по-прежнему аутентифицирует и сверяет.
         let mut visited = vec![candidate.id.clone()];
         let session = open_session(&candidate, None, store, &mut visited)?;
         let Some((key, _)) = session.host_key() else {
@@ -1339,9 +1410,9 @@ fn invalidate_cached(
     }
 }
 
-/// Control markers that must never appear inside remote-derived error text.
-/// A compromised host could otherwise forge them onto stderr of any failing
-/// command and inject into credential or host-key security flows.
+/// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
+/// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
+/// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
 const CONTROL_MARKERS: [&str; 5] = [
     "HOST_KEY_MISMATCH:",
     "HOST_KEY_UNKNOWN:",
@@ -1350,7 +1421,7 @@ const CONTROL_MARKERS: [&str; 5] = [
     "MASTER_PASSWORD_INVALID:",
 ];
 
-fn sanitize_remote_message(message: &str) -> String {
+pub(crate) fn sanitize_remote_message(message: &str) -> String {
     let mut sanitized = message.to_string();
     for marker in CONTROL_MARKERS {
         sanitized = sanitized.replace(marker, "");
@@ -1440,10 +1511,10 @@ pub(crate) fn execute_privileged_posix_script_bounded(
                 .to_string()
         },
     )?);
-    // One remote shell owns both sudo invocations, so sudo's non-TTY
-    // parent-process timestamp remains valid. The shell reads the password
-    // line before validation, keeping a rejected password from consuming any
-    // of the script payload that follows it on stdin.
+    // Оба вызова sudo принадлежат одной оболочке на сервере, поэтому отметка
+    // времени sudo, привязанная без TTY к родительскому процессу, остаётся
+    // действительной. Оболочка читает строку с паролем до проверки, и
+    // отвергнутый пароль не съедает данные скрипта, идущие следом в stdin.
     let command = sudo_password_command(&posix_script_command(
         "sudo -n env LC_ALL=C sh -s",
         arguments,
@@ -1476,10 +1547,10 @@ pub(crate) fn validate_sudo_password(client: &mut SshClient, password: &str) -> 
     }
 }
 
-/// Wraps a command that also consumes stdin. The first input line is read by
-/// the shell and piped only to sudo validation; the command receives the
-/// untouched payload after the newline. Both sudo processes share the same
-/// parent shell, which is required by stock non-TTY sudo timestamp scoping.
+/// Оборачивает команду, которая сама читает stdin. Первую строку ввода
+/// читает оболочка и передаёт только на проверку sudo; команда получает
+/// нетронутые данные после перевода строки. У обоих процессов sudo одна
+/// родительская оболочка: этого требует привязка отметки времени sudo без TTY.
 fn sudo_password_command(command: &str) -> String {
     let script = format!(
         "IFS= read -r servmgrbox_sudo_password || exit 1\n\
@@ -1514,7 +1585,7 @@ fn sudo_password_rejected_error() -> String {
         .to_string()
 }
 
-fn posix_script_command(command: &str, arguments: &[&str]) -> String {
+pub(crate) fn posix_script_command(command: &str, arguments: &[&str]) -> String {
     let arguments = arguments
         .iter()
         .map(|argument| quote_shell(argument))
@@ -1656,8 +1727,8 @@ pub fn execute_privileged(
     execute_privileged_with_limit(client, profile, store, command, None, COMMAND_TIMEOUT)
 }
 
-/// Like `execute_privileged`, but tolerant of long silent stretches (builds,
-/// pulls, package upgrades). Cancellation still interrupts it immediately.
+/// Как `execute_privileged`, но терпит долгие паузы в выводе (сборки,
+/// загрузки, обновления пакетов). Отмена по-прежнему прерывает сразу.
 pub(crate) fn execute_privileged_long(
     client: &mut SshClient,
     profile: &ServerProfile,
@@ -1798,5 +1869,35 @@ pub fn execute_privileged_with_input(
         Ok(output.stdout)
     } else {
         Err(command_error(&output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_keeps_bytes_that_are_not_utf8() {
+        let mut buffer = Vec::new();
+        let chunk = [b'#', 0xEF, 0xF0, 0xE8, 0xE2, b'\r', b'\n'];
+        assert!(!append_output(&mut buffer, &chunk, Some(1024)));
+        assert_eq!(buffer, chunk);
+    }
+
+    #[test]
+    fn output_over_the_limit_is_reported() {
+        let mut buffer = Vec::new();
+        assert!(!append_output(&mut buffer, b"abcd", Some(6)));
+        assert!(append_output(&mut buffer, b"efgh", Some(6)));
+        assert_eq!(buffer, b"abcdef");
+        assert!(append_output(&mut buffer, b"i", Some(6)));
+        assert!(!append_output(&mut buffer, b"", Some(6)));
+    }
+
+    #[test]
+    fn output_without_a_limit_is_never_truncated() {
+        let mut buffer = Vec::new();
+        assert!(!append_output(&mut buffer, &[0u8; 4096], None));
+        assert_eq!(buffer.len(), 4096);
     }
 }

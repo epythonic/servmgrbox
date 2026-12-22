@@ -30,7 +30,11 @@ import type {
   PackageInfo,
   PackagePage,
   ProcessInfo,
+  KeyActionResult,
+  LineEnding,
   RemoteFile,
+  RemoteFileContent,
+  RemoteWriteResult,
   ServerCapabilities,
   ServerConnection,
   ServerProfile,
@@ -151,6 +155,11 @@ let remoteFileSearch = "";
 let editorPath = "";
 let editorContent = "";
 let editorDirty = false;
+let editorSha: string | null = null;
+let editorLineEnding: LineEnding = "lf";
+/** Заполнено, когда сохранение обнаружило, что файл на сервере изменён (`current`) или удалён (`null`). */
+let editorConflict: { current: string | null } | null = null;
+let editorNotice = "";
 let transfer: TransferProgress | null = null;
 let transferDismissTimer: number | undefined;
 let refreshTimer: number | undefined;
@@ -1111,9 +1120,9 @@ function renderAppDialog(): string {
   return `<div class="backdrop app-dialog-backdrop" data-app-dialog><div class="modal modal-small app-dialog" role="alertdialog" aria-modal="true"><div class="modal-head"><div><div class="eyebrow">servmgrbox</div><h2>${escapeHtml(prompt.title)}</h2></div><button class="close-button" data-action="cancel-app-dialog" aria-label="Close dialog">${icon("close")}</button></div><div class="modal-body form-stack"><div class="app-dialog-message ${prompt.kind}">${icon(iconName)}<p>${escapeHtml(prompt.message)}</p></div><div class="modal-actions"><span></span><div class="modal-actions-right">${prompt.cancelLabel ? `<button class="button button-quiet" data-action="cancel-app-dialog">${escapeHtml(prompt.cancelLabel)}</button>` : ""}<button class="button ${prompt.kind === "warning" ? "button-danger" : "button-primary"}" data-action="accept-app-dialog">${escapeHtml(prompt.confirmLabel)}</button></div></div></div></div></div>`;
 }
 
-function confirm(messageText: string, options: { title?: string; kind?: string } = {}): Promise<boolean> {
+function confirm(messageText: string, options: { title?: string; kind?: string; confirmLabel?: string; cancelLabel?: string } = {}): Promise<boolean> {
   if (finishAppDialogWaiter) return Promise.resolve(false);
-  appDialogPrompt = { title: options.title ?? "Confirm action", message: messageText, kind: options.kind === "warning" ? "warning" : "info", confirmLabel: "Continue", cancelLabel: "Cancel" };
+  appDialogPrompt = { title: options.title ?? "Confirm action", message: messageText, kind: options.kind === "warning" ? "warning" : "info", confirmLabel: options.confirmLabel ?? "Continue", cancelLabel: options.cancelLabel ?? "Cancel" };
   const waiter = new Promise<boolean>((resolve) => { finishAppDialogWaiter = resolve; });
   root.insertAdjacentHTML("beforeend", renderAppDialog());
   window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
@@ -1294,8 +1303,19 @@ function renderServiceModal(): string {
   return renderModalShell(escapeHtml(serviceDetails.name), "Unit properties and its latest journal entries.", `<div class="modal-body service-details"><div class="service-properties">${serviceDetails.properties.map(([key, value]) => `<div><span>${escapeHtml(key)}</span><strong>${escapeHtml(value)}</strong></div>`).join("")}</div>${serviceDetails.unitFile ? `<div class="unit-file"><span>Unit file</span><code>${escapeHtml(serviceDetails.unitFile)}</code></div>` : ""}<div class="detail-log-label">Recent journal</div><pre class="log-output detail-log">${escapeHtml(serviceDetails.journal || "No recent journal entries.")}</pre><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button><div class="modal-actions-right"><button class="button button-quiet" data-service-action="enable" data-service="${escapeHtml(serviceDetails.name)}">Enable</button><button class="button button-primary" data-service-action="restart" data-service="${escapeHtml(serviceDetails.name)}">${icon("restart")} Restart</button></div></div></div>`, "modal-service");
 }
 
+/** Блок над текстом редактора: предупреждение о том, что файл на сервере изменён или удалён, с выбором действия. */
+function renderEditorConflict(): string {
+  if (!editorConflict) return "";
+  const deleted = editorConflict.current === null;
+  const text = deleted
+    ? "This file was deleted on the server after you opened it. Nothing was saved."
+    : "This file changed on the server after you opened it. Nothing was saved, and your text is still here.";
+  const reload = deleted ? "" : `<button type="button" class="button button-quiet small-button" data-action="editor-reload">Reload from server</button>`;
+  return `<div class="inline-error editor-conflict" role="alert">${icon("shield")}<span>${text}</span><div class="modal-actions-right">${reload}<button type="button" class="button button-danger small-button" data-action="editor-overwrite">${deleted ? "Create it again" : "Overwrite with my version"}</button></div></div>`;
+}
+
 function renderEditorModal(): string {
-  return renderModalShell("Edit remote file", escapeHtml(editorPath), `<form class="modal-body editor-modal-body" data-form="editor"><textarea name="content" data-field="editor-content" spellcheck="false">${escapeHtml(editorContent)}</textarea><div class="editor-footer"><span class="editor-status">${editorDirty ? "Unsaved changes" : "Saved"} · ${formatBytes(new Blob([editorContent]).size)}</span><div class="modal-actions-right"><button type="button" class="button button-quiet" data-action="close-editor">Cancel</button><button type="submit" class="button button-primary" ${editorDirty ? "" : "disabled"}>${icon("check")} Save remotely</button></div></div></form>`, "modal-editor");
+  return renderModalShell("Edit remote file", escapeHtml(editorPath), `<form class="modal-body editor-modal-body" data-form="editor">${renderEditorConflict()}${editorNotice ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(editorNotice)}</span></div>` : ""}<textarea name="content" data-field="editor-content" spellcheck="false">\n${escapeHtml(editorContent)}</textarea><div class="editor-footer"><span class="editor-status">${editorDirty ? "Unsaved changes" : "Saved"} · ${formatBytes(new Blob([editorContent]).size)}</span><div class="modal-actions-right"><button type="button" class="button button-quiet" data-action="close-editor">Cancel</button><button type="submit" class="button button-primary" ${editorDirty ? "" : "disabled"}>${icon("check")} Save remotely</button></div></div></form>`, "modal-editor");
 }
 
 function renderFolderModal(): string {
@@ -1654,6 +1674,8 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "reject-host-key": finishHostKeyPrompt(false); break;
     case "trust-host-key": finishHostKeyPrompt(true); break;
     case "close-editor": closeModal(); break;
+    case "editor-reload": await openEditor(editorPath); break;
+    case "editor-overwrite": await overwriteEditorConflict(); break;
     case "cancel-operation": cancelCurrentOperation(); break;
     case "cancel-transfer": cancelTransfer(); break;
     case "disconnect": await disconnectActiveServer(); break;
@@ -2008,13 +2030,24 @@ async function saveCronForm(form: HTMLFormElement): Promise<void> {
   try {
     await invokeCommand("save_cron_job", { serverId: activeServerId, input: { id: editingCron?.id, schedule: String(data.get("schedule") ?? ""), command: String(data.get("command") ?? ""), enabled: data.get("enabled") === "on" } });
     modal = null; editingCron = null; await loadActiveView();
-  } catch (error) { setError(error); }
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    // Форма закрывается, чтобы причина была видна, а список перечитывается: crontab мог стать не тем, с чем открывали форму.
+    modal = null; editingCron = null; await loadActiveView();
+    setError(error);
+  }
 }
 
 async function runCronAction(id: string, action: string): Promise<void> {
   if (!activeServerId) return;
   if (action === "delete" && !await confirm("Delete this cron job?", { title: "Delete cron job", kind: "warning" })) return;
-  try { await invokeCommand("cron_action", { serverId: activeServerId, id, action }); await loadActiveView(); } catch (error) { setError(error); }
+  try { await invokeCommand("cron_action", { serverId: activeServerId, id, action }); await loadActiveView(); }
+  catch (error) {
+    // Задача могла измениться или исчезнуть на сервере: сначала показываем, что там сейчас, затем причину отказа.
+    if (error instanceof OperationCancelledError) return;
+    await loadActiveView();
+    setError(error);
+  }
 }
 
 async function openPackageDetails(name: string): Promise<void> {
@@ -2517,19 +2550,50 @@ async function openEditor(path: string): Promise<void> {
   const version = navigationVersion;
   render();
   try {
-    const content = await invokeCommand<string>("read_remote_file", { serverId, path });
+    const file = await invokeCommand<RemoteFileContent>("read_remote_file", { serverId, path });
     if (activeServerId !== serverId || activeView !== "files" || navigationVersion !== version) return;
-    editorPath = path; editorContent = content; editorDirty = false; modal = "editor"; render();
+    editorPath = path; editorContent = file.content; editorSha = file.sha256; editorLineEnding = file.lineEnding;
+    editorDirty = false; editorConflict = null; editorNotice = ""; modal = "editor"; render();
   } catch (error) { setError(error); }
 }
 
 async function saveEditorForm(form: HTMLFormElement): Promise<void> {
+  await saveEditor(String(new FormData(form).get("content") ?? editorContent), editorSha);
+}
+
+/** Сохраняет поверх версии, о которой сервер сообщил при конфликте, а не той, что открывали сначала. */
+async function overwriteEditorConflict(): Promise<void> {
+  if (!editorConflict) return;
+  const typed = root.querySelector<HTMLTextAreaElement>('form[data-form="editor"] textarea')?.value ?? editorContent;
+  await saveEditor(typed, editorConflict.current);
+}
+
+/** Отправляет текст редактора на сервер и показывает исход; окно закрывается только после подтверждённой записи. */
+async function saveEditor(content: string, expectedSha256: string | null): Promise<void> {
   if (!activeServerId) return;
-  const content = String(new FormData(form).get("content") ?? editorContent);
+  // Набранный текст сначала сохраняется в состоянии: при любом исходе, кроме «сохранено», редактор остаётся открытым с ним.
+  editorContent = content; editorNotice = "";
   try {
-    await invokeCommand("write_remote_file", { serverId: activeServerId, path: editorPath, content });
-    editorContent = content; editorDirty = false; modal = null; await loadFiles();
-  } catch (error) { setError(error); }
+    const result = await invokeCommand<RemoteWriteResult>("write_remote_file", { serverId: activeServerId, path: editorPath, content, lineEnding: editorLineEnding, expectedSha256 });
+    switch (result.status) {
+      case "saved":
+        editorSha = result.sha256; editorDirty = false; editorConflict = null; modal = null; await loadFiles(); return;
+      case "changed":
+        editorConflict = { current: result.current }; break;
+      case "refused":
+        editorNotice = `Not saved: ${result.message}`; break;
+      case "restored":
+        editorNotice = `Saving failed part-way and the previous content was put back. A copy of it was left on the server at ${result.backup}`; break;
+      case "damaged":
+        editorNotice = `Saving failed part-way and the previous content could not be put back. It survives only in ${result.backup} on the server: copy it back before doing anything else.`; break;
+      case "unknown":
+        editorNotice = `The connection dropped while the file was being replaced, so it is not known whether it was saved. Check ${editorPath} on the server. (${result.message})`; break;
+    }
+    render();
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    editorNotice = errorText(error); render();
+  }
 }
 
 async function createFolder(form: HTMLFormElement): Promise<void> {
@@ -3053,12 +3117,35 @@ async function submitFirewallForm(form: HTMLFormElement, submitter: HTMLButtonEl
 
 async function addAuthorizedKey(): Promise<void> {
   if (!activeServerId) return; const key = await requestTextInput({ title: "Add authorized key", label: "OpenSSH public key", defaultValue: "", multiline: true, placeholder: "ssh-ed25519 AAAA…" }); if (!key) return;
-  try { await invokeCommand("authorized_key_action", { serverId: activeServerId, action: "add", key: key.trim() }); await loadAdministrationTab(); } catch (error) { setError(error); }
+  try {
+    const result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId: activeServerId, action: "add", key: key.trim() });
+    await loadAdministrationTab();
+    if (result.status === "alreadyPresent") showToast("That key is already authorized", "info");
+    else if (result.status === "changed") reportKeyFileChanged();
+  } catch (error) { setError(error); }
+}
+
+/** Сообщает, что `authorized_keys` изменился на сервере за время действия и ничего не записано. */
+function reportKeyFileChanged(): void {
+  errorMessage = "The key file changed on the server while it was being edited, so nothing was written. Refresh this view, check the keys and try again.";
+  render();
 }
 
 async function removeAuthorizedKey(id: string): Promise<void> {
   if (!activeServerId) return; const key = authorizedKeys.find((item) => item.id === id); if (!key || !await confirm(`Remove ${key.fingerprint}? Make sure another login method works first.`, { title: "Remove authorized key", kind: "warning" })) return;
-  try { await invokeCommand("authorized_key_action", { serverId: activeServerId, action: "remove", key: key.key }); await loadAdministrationTab(); } catch (error) { setError(error); }
+  const serverId = activeServerId;
+  try {
+    let result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", key: key.key });
+    if (result.status === "lastKey") {
+      // О том, что ключ последний, говорит сервер, а не список на экране.
+      const proceed = await confirm(`${key.fingerprint} is the last authorized key on this server. After removing it nobody can sign in with a key, and if password sign-in is off you will be locked out.`, { title: "Remove the last key?", kind: "warning", confirmLabel: "Remove the last key", cancelLabel: "Keep it" });
+      if (!proceed || activeServerId !== serverId) { await loadAdministrationTab(); return; }
+      result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", key: key.key, confirmLast: true });
+    }
+    await loadAdministrationTab();
+    if (result.status === "notFound") { errorMessage = "That key is no longer in the key file on the server. Refresh this view to see the keys that are there now."; render(); }
+    else if (result.status === "changed") reportKeyFileChanged();
+  } catch (error) { setError(error); }
 }
 
 async function runQuickAction(action: string): Promise<void> {

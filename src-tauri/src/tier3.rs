@@ -7,8 +7,6 @@ use crate::ssh::{
 };
 use crate::storage::Store;
 use serde_json::Value;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 const SECURITY_SCRIPT: &str = r#"
@@ -66,9 +64,9 @@ pub fn compose_projects(
     operation_id: Option<&str>,
 ) -> Result<Vec<ComposeProject>, String> {
     with_client(store, server_id, operation_id, |client, _| {
-        // The script keeps its own 120s global deadline and per-project
-        // guards, so its idle timeout must comfortably exceed that deadline;
-        // otherwise a silent stretch aborts the scan before it can finish.
+        // У скрипта свой общий срок в 120 секунд и ограничения на каждый
+        // проект, поэтому таймаут простоя должен быть заметно больше: иначе
+        // пауза в выводе оборвёт обход раньше, чем он закончится.
         let output = client.exec_posix_script_bounded_with_timeout(
             COMPOSE_SCAN_SCRIPT,
             &[],
@@ -159,7 +157,7 @@ pub fn compose_action(
         let output = if action == "logs" {
             client.exec_bounded(&runner, MAX_LOG_OUTPUT_BYTES)?
         } else {
-            // Rebuilds, pulls, and up/down can stay silent for minutes.
+            // Пересборка, загрузка образов и up/down могут молчать минутами.
             client.exec_long(&runner)?
         };
         if output.exit_code == 0 {
@@ -311,71 +309,14 @@ pub fn firewall_action(
     })
 }
 
-pub fn authorized_keys(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<AuthorizedKey>, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        let text = client.exec_ok(r#"if ! command -v ssh-keygen >/dev/null 2>&1; then echo 'SSH key inspection requires ssh-keygen, which is not installed on this server' >&2; exit 69; fi; test ! -f ~/.ssh/authorized_keys || while IFS= read -r line; do case "$line" in ''|'#'*) continue;; esac; fingerprint=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}'); [ -n "$fingerprint" ] && printf '%s\t%s\n' "$fingerprint" "$line"; done < ~/.ssh/authorized_keys"#)?;
-        let mut keys = Vec::new();
-        for record in text.lines().take(1_000) {
-            let Some((fingerprint, line)) = record.split_once('\t') else {
-                continue;
-            };
-            let fields = line.split_whitespace().collect::<Vec<_>>();
-            let key_index = fields.iter().position(|value| {
-                value.starts_with("ssh-") || value.starts_with("ecdsa-") || value.starts_with("sk-")
-            });
-            let Some(index) = key_index else { continue };
-            if fields.len() <= index + 1 {
-                continue;
-            }
-            let mut hasher = DefaultHasher::new();
-            line.hash(&mut hasher);
-            keys.push(AuthorizedKey {
-                id: format!("{:016x}", hasher.finish()),
-                kind: fields[index].to_string(),
-                fingerprint: fingerprint.to_string(),
-                comment: fields.get(index + 2..).unwrap_or_default().join(" "),
-                key: line.to_string(),
-            });
-        }
-        Ok(keys)
-    })
-}
-
-pub fn authorized_key_action(
-    store: &Store,
-    server_id: &str,
-    action: &str,
-    key: &str,
-    operation_id: Option<&str>,
-) -> Result<(), String> {
-    if !["add", "remove"].contains(&action) || key.contains('\n') || key.len() > 20_000 {
-        return Err("Invalid SSH key action".to_string());
-    }
-    if action == "add" && !(key.contains("ssh-") || key.contains("ecdsa-") || key.contains("sk-")) {
-        return Err("Enter a valid OpenSSH public key".to_string());
-    }
-    with_client(store, server_id, operation_id, |client, _| {
-        let command = if action == "add" {
-            format!("umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; grep -Fqx -- {} ~/.ssh/authorized_keys || printf '%s\\n' {} >> ~/.ssh/authorized_keys", quote_shell(key), quote_shell(key))
-        } else {
-            format!("test ! -f ~/.ssh/authorized_keys || {{ tmp=$(mktemp); grep -Fvx -- {} ~/.ssh/authorized_keys > \"$tmp\" || true; cat \"$tmp\" > ~/.ssh/authorized_keys; rm -f \"$tmp\"; }}", quote_shell(key))
-        };
-        client.exec_ok(&command).map(|_| ())
-    })
-}
-
 pub fn security(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
 ) -> Result<SecuritySnapshot, String> {
     with_client(store, server_id, operation_id, |client, _| {
-        // Update checks (`dnf check-update`, `apt list --upgradable`) can run
-        // long without output; give them the extended idle timeout.
+        // Проверка обновлений (`dnf check-update`, `apt list --upgradable`)
+        // может долго ничего не выводить, поэтому таймаут простоя увеличен.
         let output = client.exec_bounded_with_timeout(
             SECURITY_SCRIPT,
             MAX_LOG_OUTPUT_BYTES,
@@ -470,16 +411,16 @@ const COMPOSE_SERVICES_MARKER: &str = "__SERVMGRBOX_COMPOSE_SERVICES__";
 const COMPOSE_CONFIG_MARKER: &str = "__SERVMGRBOX_COMPOSE_CONFIG__";
 const COMPOSE_RUNNING_MARKER: &str = "__SERVMGRBOX_COMPOSE_RUNNING__";
 const COMPOSE_SCAN_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
-/// Idle timeout for the Compose scan. The script's own global deadline is
-/// 120 seconds, so this must be longer to let the deadline (not the SSH idle
-/// timer) end a stalled scan gracefully.
+/// Таймаут простоя для обхода проектов Compose. Общий срок самого скрипта —
+/// 120 секунд, и это значение должно быть больше, чтобы зависший обход
+/// завершал срок скрипта, а не таймер простоя SSH.
 const COMPOSE_SCAN_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 
-// One self-contained POSIX shell script gathers every Compose project's
-// services, resolved config, and running state in a single SSH round trip.
-// Each section is framed by unique markers so Rust can split the output;
-// per-command `timeout` and a global deadline keep one bad project from
-// wedging the scan.
+// Один самодостаточный скрипт POSIX sh за одно обращение по SSH собирает
+// у каждого проекта Compose службы, итоговую конфигурацию и запущенные
+// контейнеры. Разделы обрамлены уникальными маркерами, по которым Rust делит
+// вывод; `timeout` на каждую команду и общий срок не дают одному сломанному
+// проекту остановить весь обход.
 const COMPOSE_SCAN_SCRIPT: &str = r#"runner=''; mode='none'
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then runner='docker compose'; mode='services'; elif command -v docker-compose >/dev/null 2>&1; then runner='docker-compose'; mode='services'; elif command -v podman-compose >/dev/null 2>&1; then runner='podman-compose'; mode='states'; fi
 printf '__SERVMGRBOX_COMPOSE_MODE__\t%s\n' "$mode"
@@ -529,7 +470,7 @@ fn parse_compose_scan(text: &str) -> Vec<ComposeProject> {
     if !services_mode && !states_mode {
         return Vec::new();
     }
-    // Each record is (path, [services, config, running]).
+    // Каждая запись: (путь, [службы, конфигурация, запущенные]).
     let mut records: Vec<(String, [String; 3])> = Vec::new();
     let mut section: Option<ComposeScanSection> = None;
     for line in lines {

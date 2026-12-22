@@ -1,0 +1,1182 @@
+//! Замена файла на сервере без риска его потерять.
+//!
+//! Новое содержимое сначала загружается во временный файл, доступный только
+//! владельцу. Затем один скрипт на сервере (`scripts/replace_file.sh`)
+//! проверяет, что целевой файл остался таким, каким его видел вызывающий, и
+//! подменяет его. Между проверкой и подменой нет обмена по сети, поэтому
+//! обрыв связи не оставляет файл записанным наполовину.
+//!
+//! Это общий слой: разделы приложения (редактор, загрузка, SSH-ключи, cron)
+//! пишут на сервер только через него.
+
+use crate::ssh::{
+    ensure_not_cancelled, posix_script_command, sanitize_remote_message, SshClient,
+    LONG_COMMAND_TIMEOUT,
+};
+use sha2::{Digest, Sha256};
+use ssh2::{ErrorCode, FileStat, OpenFlags, OpenType, RenameFlags, Sftp};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::AtomicBool, Arc};
+use uuid::Uuid;
+
+/// Скрипт замены файла. Тот же файл запускают сценарии в `scripts/remote-writes/`.
+const REPLACE_SCRIPT: &str = include_str!("scripts/replace_file.sh");
+/// Предел вывода скрипта: он печатает одно слово или один путь.
+const SCRIPT_OUTPUT_LIMIT: usize = 64 * 1024;
+/// Код SFTP «нет такого файла».
+const SFTP_NO_SUCH_FILE: i32 = 2;
+
+/// Каким должен быть целевой файл непосредственно перед заменой.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Expected {
+    /// Заменить то, что есть, или создать файл.
+    Any,
+    /// Файл должен по-прежнему иметь эту сумму SHA-256.
+    Sha256(String),
+    /// Файла быть не должно; существующий файл никогда не перезаписывается.
+    Absent,
+}
+
+/// По чему сервер поймёт, что временный файл дошёл целиком.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verify {
+    /// Точная сверка содержимого. Для небольших файлов.
+    Sha256(String),
+    /// Сверка по размеру: серверу не приходится перечитывать большой файл.
+    Size(u64),
+}
+
+/// Чем закончилась попытка записи.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplaceOutcome {
+    /// Новое содержимое на месте. `in_place` означает, что файл переписан,
+    /// а не подменён, чтобы сохранить владельца, ссылки или ACL.
+    Written { in_place: bool },
+    /// Файл не тот, что указан в `Expected::Sha256`. `current` — его сумма
+    /// сейчас, `None` — файла больше нет. Ничего не изменено.
+    Changed { current: Option<String> },
+    /// Указано `Expected::Absent`, но файл существует. Ничего не изменено.
+    Exists,
+    /// Запись отклонена или не удалась до того, как файл был затронут.
+    Refused { message: String },
+    /// Запись оборвалась посередине, прежнее содержимое возвращено. Копия
+    /// оставлена на сервере по пути `backup`.
+    Restored { backup: String },
+    /// Запись оборвалась посередине, прежнее содержимое вернуть не удалось.
+    /// Оно осталось только в копии по пути `backup`.
+    Damaged { backup: String },
+    /// Связь пропала во время замены, результат неизвестен.
+    Unknown { message: String },
+}
+
+/// Операции на сервере, нужные для замены файла. Приложение реализует их
+/// через SSH и SFTP, тесты — в памяти.
+pub(crate) trait Remote {
+    /// Ошибка, если пользователь отменил операцию.
+    fn check_cancelled(&self) -> Result<(), String>;
+    /// Существует ли путь; символическая ссылка считается существующей.
+    fn exists(&mut self, path: &Path) -> Result<bool, String>;
+    /// Настоящий путь файла после раскрытия символических ссылок.
+    fn realpath(&mut self, path: &Path) -> Result<PathBuf, String>;
+    /// Домашний каталог подключённого пользователя.
+    fn home(&mut self) -> Result<PathBuf, String>;
+    /// Создаёт новый файл, доступный только владельцу. Ошибка, если файл
+    /// уже существует: чужой файл с таким именем не будет перезаписан.
+    fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String>;
+    /// Удаляет файл, если он есть. Используется для уборки временных файлов.
+    fn remove(&mut self, path: &Path);
+    /// Выставляет права доступа.
+    fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), String>;
+    /// Переименовывает без замены: ошибка, если `to` существует.
+    fn rename_new(&mut self, from: &Path, to: &Path) -> Result<(), String>;
+    /// Выполняет скрипт замены до конца, не обращая внимания на отмену.
+    /// Возвращает код выхода, stdout и stderr.
+    fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String>;
+}
+
+/// Сумма SHA-256 в виде строчной шестнадцатеричной строки, как её печатает
+/// `sha256sum` на сервере.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Приводит путь, пришедший из интерфейса, к пути на сервере. Пустая строка
+/// означает текущий каталог.
+///
+/// Пробелы по краям обрезаются: это известная ошибка (пункт 1.7 аудита),
+/// исправление запланировано отдельно.
+pub(crate) fn remote_path(value: &str) -> PathBuf {
+    let value = value.trim();
+    if value.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(value)
+    }
+}
+
+/// Читает файл с сервера целиком. Файл больше `limit` байт отклоняется, а не
+/// обрезается: обрезанное содержимое нельзя ни править, ни сверять.
+pub(crate) fn read_remote_bytes(
+    sftp: &Sftp,
+    path: &Path,
+    limit: usize,
+    cancellation: Option<&Arc<AtomicBool>>,
+) -> Result<Vec<u8>, String> {
+    let mut file = sftp
+        .open(path)
+        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        ensure_not_cancelled(cancellation)?;
+        let size = file
+            .read(&mut buffer)
+            .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+        if size == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..size]);
+        if bytes.len() > limit {
+            return Err(format!(
+                "{} is larger than {} MB",
+                path.display(),
+                limit / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(bytes)
+}
+
+/// Имя временного файла рядом с целевым. Случайная часть не даёт двум
+/// одновременным записям столкнуться.
+fn staging_name(target: &Path) -> String {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    format!(".{name}.servmgrbox-{}.tmp", Uuid::new_v4())
+}
+
+/// Загружает новое содержимое через `fill` и ставит его на место `target`.
+///
+/// `fill` пишет содержимое и сообщает, по чему сервер его сверит. Если она
+/// вернула ошибку или операция отменена, временный файл удаляется, а целевой
+/// остаётся нетронутым. После начала подмены она выполняется до конца и
+/// отмене не подлежит.
+///
+/// Существующий файл сохраняет свои права. `create_mode` — права файла,
+/// которого раньше не было.
+pub(crate) fn replace_file(
+    remote: &mut dyn Remote,
+    target: &Path,
+    expected: &Expected,
+    create_mode: u32,
+    fill: &mut dyn FnMut(&mut dyn Write) -> Result<Verify, String>,
+) -> Result<ReplaceOutcome, String> {
+    remote.check_cancelled()?;
+    if target.file_name().is_none() {
+        return Err("Choose a file to write".to_string());
+    }
+    let exists = remote.exists(target)?;
+    match (expected, exists) {
+        (Expected::Sha256(_), false) => return Ok(ReplaceOutcome::Changed { current: None }),
+        (Expected::Absent, true) => return Ok(ReplaceOutcome::Exists),
+        _ => {}
+    }
+    // Символическая ссылка раскрывается здесь, поэтому скрипт всегда
+    // получает настоящий файл и ссылка остаётся ссылкой.
+    let real = if exists {
+        remote.realpath(target)?
+    } else {
+        target.to_path_buf()
+    };
+
+    let beside = real.with_file_name(staging_name(&real));
+    let (staging, mut writer, mode) = match remote.create_private(&beside) {
+        Ok(writer) => (beside, writer, "auto"),
+        Err(beside_error) => {
+            // Каталог недоступен для записи, но сам файл может быть доступен.
+            // Тогда временный файл кладётся в домашний каталог, а целевой
+            // переписывается на месте.
+            if !exists {
+                return Err(beside_error);
+            }
+            let elsewhere = remote.home()?.join(staging_name(&real));
+            match remote.create_private(&elsewhere) {
+                Ok(writer) => (elsewhere, writer, "inplace"),
+                Err(_) => return Err(beside_error),
+            }
+        }
+    };
+
+    let filled = fill(writer.as_mut()).and_then(|verify| {
+        writer
+            .flush()
+            .map_err(|error| format!("Could not finish the upload: {error}"))?;
+        Ok(verify)
+    });
+    drop(writer);
+    let verify = match filled.and_then(|verify| remote.check_cancelled().map(|()| verify)) {
+        Ok(verify) => verify,
+        Err(error) => {
+            remote.remove(&staging);
+            return Err(error);
+        }
+    };
+
+    if !exists {
+        // Для создания файла скрипт не нужен: переименование, которое
+        // отказывается заменять, не уничтожит файл, появившийся за это время.
+        let created = remote
+            .set_mode(&staging, create_mode)
+            .and_then(|()| remote.rename_new(&staging, &real));
+        return match created {
+            Ok(()) => Ok(ReplaceOutcome::Written { in_place: false }),
+            Err(error) => {
+                remote.remove(&staging);
+                if remote.exists(&real).unwrap_or(false) {
+                    Ok(ReplaceOutcome::Exists)
+                } else {
+                    Err(error)
+                }
+            }
+        };
+    }
+
+    let expect_argument = match expected {
+        Expected::Sha256(sum) => sum.clone(),
+        _ => "any".to_string(),
+    };
+    let verify_argument = match &verify {
+        Verify::Sha256(sum) => format!("sha256:{sum}"),
+        Verify::Size(size) => format!("size:{size}"),
+    };
+    let target_argument = real.to_string_lossy().to_string();
+    let staging_argument = staging.to_string_lossy().to_string();
+    let result = remote.run_replace(&[
+        &target_argument,
+        &staging_argument,
+        &expect_argument,
+        &verify_argument,
+        mode,
+    ]);
+    Ok(match result {
+        Ok((status, stdout, stderr)) => interpret(status, &stdout, &stderr),
+        Err(error) => ReplaceOutcome::Unknown { message: error },
+    })
+}
+
+/// Переводит код выхода скрипта в исход записи. Текст сервера только
+/// показывается пользователю и никогда не решает, что произошло.
+pub(crate) fn interpret(status: i32, stdout: &str, stderr: &str) -> ReplaceOutcome {
+    let stdout = stdout.trim();
+    let said = |fallback: &str| {
+        let message = sanitize_remote_message(stderr.trim());
+        if message.is_empty() {
+            fallback.to_string()
+        } else {
+            message
+        }
+    };
+    match (status, stdout) {
+        (0, "replaced") => ReplaceOutcome::Written { in_place: false },
+        (0, "inplace") => ReplaceOutcome::Written { in_place: true },
+        (10, "missing") => ReplaceOutcome::Changed { current: None },
+        (10, sum) if sum.len() == 64 && sum.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            ReplaceOutcome::Changed {
+                current: Some(sum.to_ascii_lowercase()),
+            }
+        }
+        (11, _) => ReplaceOutcome::Refused {
+            message: said("The server is missing a program needed to write files safely"),
+        },
+        (12, _) => ReplaceOutcome::Refused {
+            message: said("The upload did not arrive whole"),
+        },
+        (13, _) => ReplaceOutcome::Refused {
+            message: said("Could not save a backup copy before writing"),
+        },
+        (14, backup) if !backup.is_empty() => ReplaceOutcome::Restored {
+            backup: sanitize_remote_message(backup),
+        },
+        (15, backup) if !backup.is_empty() => ReplaceOutcome::Damaged {
+            backup: sanitize_remote_message(backup),
+        },
+        (16, _) => ReplaceOutcome::Refused {
+            message: said("The file could not be written"),
+        },
+        // Оболочка отвергла скрипт, не выполнив из него ничего.
+        (2, "") => ReplaceOutcome::Refused {
+            message: "The server could not run the write script".to_string(),
+        },
+        _ => ReplaceOutcome::Unknown {
+            message: said("The server did not report whether the file was written"),
+        },
+    }
+}
+
+/// Текст ошибки для записи, которая не удалась, для вызывающих, которые
+/// сообщают обычные ошибки. `None`, если содержимое записано.
+pub(crate) fn write_failure(path: &Path, outcome: &ReplaceOutcome) -> Option<String> {
+    let path = path.display();
+    Some(match outcome {
+        ReplaceOutcome::Written { .. } => return None,
+        ReplaceOutcome::Changed { current: Some(_) } => {
+            format!("{path} changed on the server, so it was not replaced")
+        }
+        ReplaceOutcome::Changed { current: None } => {
+            format!("{path} was deleted on the server, so it was not written")
+        }
+        ReplaceOutcome::Exists => format!("{path} already exists on the server"),
+        ReplaceOutcome::Refused { message } => format!("{path} was not written: {message}"),
+        ReplaceOutcome::Restored { backup } => format!(
+            "Writing {path} failed part-way and its previous content was put back. A copy of it was left at {backup}"
+        ),
+        ReplaceOutcome::Damaged { backup } => format!(
+            "Writing {path} failed part-way and its previous content could not be put back. It survives only in {backup}"
+        ),
+        ReplaceOutcome::Unknown { message } => format!(
+            "The connection dropped while {path} was being replaced, so it is not known whether it was written. Check it on the server. ({message})"
+        ),
+    })
+}
+
+/// Реализация `Remote` поверх живого SSH-соединения.
+pub(crate) struct SshRemote<'a> {
+    client: &'a mut SshClient,
+    sftp: Sftp,
+}
+
+impl<'a> SshRemote<'a> {
+    /// Открывает подсистему SFTP на уже установленном соединении.
+    pub(crate) fn new(client: &'a mut SshClient) -> Result<Self, String> {
+        let sftp = client.sftp()?;
+        Ok(Self { client, sftp })
+    }
+
+    /// Канал SFTP этого соединения, для чтения файлов и работы с каталогами.
+    pub(crate) fn sftp(&self) -> &Sftp {
+        &self.sftp
+    }
+
+    /// Выполняет POSIX-скрипт на сервере до конца, не обращая внимания на
+    /// отмену: скрипт, остановленный посередине, оставил бы работу
+    /// незавершённой. Возвращает код выхода, stdout и stderr.
+    pub(crate) fn run_script(
+        &mut self,
+        script: &str,
+        arguments: &[&str],
+    ) -> Result<(i32, String, String), String> {
+        let command = posix_script_command("LC_ALL=C sh -s", arguments);
+        let output = self.client.exec_raw(
+            &command,
+            Some(script.as_bytes()),
+            Some(SCRIPT_OUTPUT_LIMIT),
+            LONG_COMMAND_TIMEOUT,
+            false,
+        )?;
+        Ok((
+            output.exit_code,
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ))
+    }
+}
+
+impl Remote for SshRemote<'_> {
+    fn check_cancelled(&self) -> Result<(), String> {
+        self.client.check_cancelled()
+    }
+
+    fn exists(&mut self, path: &Path) -> Result<bool, String> {
+        match self.sftp.lstat(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => Ok(false),
+            Err(error) => Err(format!("Could not look up {}: {error}", path.display())),
+        }
+    }
+
+    fn realpath(&mut self, path: &Path) -> Result<PathBuf, String> {
+        self.sftp
+            .realpath(path)
+            .map_err(|error| format!("Could not resolve {}: {error}", path.display()))
+    }
+
+    fn home(&mut self) -> Result<PathBuf, String> {
+        self.sftp
+            .realpath(Path::new("."))
+            .map_err(|error| format!("Could not find the home directory: {error}"))
+    }
+
+    fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String> {
+        self.sftp
+            .open_mode(
+                path,
+                OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
+                0o600,
+                OpenType::File,
+            )
+            .map(|file| Box::new(file) as Box<dyn Write>)
+            .map_err(|error| format!("Could not write next to {}: {error}", path.display()))
+    }
+
+    fn remove(&mut self, path: &Path) {
+        let _ = self.sftp.unlink(path);
+    }
+
+    fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), String> {
+        self.sftp
+            .setstat(
+                path,
+                FileStat {
+                    size: None,
+                    uid: None,
+                    gid: None,
+                    perm: Some(mode),
+                    atime: None,
+                    mtime: None,
+                },
+            )
+            .map_err(|error| format!("Could not set permissions on {}: {error}", path.display()))
+    }
+
+    fn rename_new(&mut self, from: &Path, to: &Path) -> Result<(), String> {
+        self.sftp
+            .rename(from, to, Some(RenameFlags::NATIVE))
+            .map_err(|error| format!("Could not create {}: {error}", to.display()))
+    }
+
+    fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String> {
+        self.run_script(REPLACE_SCRIPT, arguments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    const SUM: &str = "9f86d081884c7d659a2feae0c3f8cf5a1b9eb0d4a6f1c0e2b7c3d5e6f7a8b9c0";
+
+    /// Сервер в памяти, который записывает каждый вызов по порядку.
+    #[derive(Default)]
+    struct Fake {
+        calls: Vec<String>,
+        files: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>>,
+        cancel_after_upload: Rc<RefCell<bool>>,
+        cancelled: Rc<RefCell<bool>>,
+        unwritable_dirs: Vec<PathBuf>,
+        script: Option<Result<(i32, String, String), String>>,
+    }
+
+    /// Файл подставного сервера: пишет в общую таблицу файлов.
+    struct FakeFile {
+        path: PathBuf,
+        files: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>>,
+    }
+
+    impl Write for FakeFile {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.files
+                .borrow_mut()
+                .entry(self.path.clone())
+                .or_default()
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Fake {
+        /// Сервер с одним существующим файлом.
+        fn with_file(path: &str, content: &[u8]) -> Self {
+            let fake = Fake::default();
+            fake.files
+                .borrow_mut()
+                .insert(PathBuf::from(path), content.to_vec());
+            fake
+        }
+
+        /// Сколько временных файлов осталось на сервере.
+        fn staging_files(&self) -> usize {
+            self.files
+                .borrow()
+                .keys()
+                .filter(|path| path.to_string_lossy().contains("servmgrbox"))
+                .count()
+        }
+
+        /// Названия вызовов без аргументов, для проверки порядка.
+        fn kinds(&self) -> Vec<&str> {
+            self.calls
+                .iter()
+                .map(|call| call.split(' ').next().unwrap_or_default())
+                .collect()
+        }
+    }
+
+    impl Remote for Fake {
+        fn check_cancelled(&self) -> Result<(), String> {
+            if *self.cancelled.borrow() {
+                Err("Operation cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        fn exists(&mut self, path: &Path) -> Result<bool, String> {
+            self.calls.push(format!("exists {}", path.display()));
+            Ok(self.files.borrow().contains_key(path))
+        }
+        fn realpath(&mut self, path: &Path) -> Result<PathBuf, String> {
+            self.calls.push(format!("realpath {}", path.display()));
+            Ok(if path == Path::new("/etc/link") {
+                PathBuf::from("/srv/real/conf")
+            } else {
+                path.to_path_buf()
+            })
+        }
+        fn home(&mut self) -> Result<PathBuf, String> {
+            self.calls.push("home".to_string());
+            Ok(PathBuf::from("/home/deploy"))
+        }
+        fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String> {
+            self.calls.push(format!("create {}", path.display()));
+            if self
+                .unwritable_dirs
+                .iter()
+                .any(|dir| path.parent() == Some(dir.as_path()))
+            {
+                return Err("Permission denied".to_string());
+            }
+            self.files
+                .borrow_mut()
+                .insert(path.to_path_buf(), Vec::new());
+            Ok(Box::new(FakeFile {
+                path: path.to_path_buf(),
+                files: self.files.clone(),
+            }))
+        }
+        fn remove(&mut self, path: &Path) {
+            self.calls.push(format!("remove {}", path.display()));
+            self.files.borrow_mut().remove(path);
+        }
+        fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), String> {
+            self.calls.push(format!("mode {mode:o} {}", path.display()));
+            Ok(())
+        }
+        fn rename_new(&mut self, from: &Path, to: &Path) -> Result<(), String> {
+            self.calls.push(format!("rename {}", to.display()));
+            let mut files = self.files.borrow_mut();
+            if files.contains_key(to) {
+                return Err("failure".to_string());
+            }
+            let content = files.remove(from).unwrap_or_default();
+            files.insert(to.to_path_buf(), content);
+            Ok(())
+        }
+        fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String> {
+            self.calls.push(format!("script {}", arguments.join(" ")));
+            self.script
+                .clone()
+                .unwrap_or_else(|| Ok((0, "replaced\n".to_string(), String::new())))
+        }
+    }
+
+    /// Загружает три байта «new», при необходимости отменяя операцию после
+    /// загрузки.
+    fn upload(fake: &mut Fake, target: &str, expected: Expected) -> Result<ReplaceOutcome, String> {
+        let cancel = fake.cancel_after_upload.clone();
+        let cancelled = fake.cancelled.clone();
+        replace_file(fake, Path::new(target), &expected, 0o644, &mut |writer| {
+            writer
+                .write_all(b"new")
+                .map_err(|error| error.to_string())?;
+            if *cancel.borrow() {
+                *cancelled.borrow_mut() = true;
+            }
+            Ok(Verify::Size(3))
+        })
+    }
+
+    #[test]
+    fn every_exit_status_has_its_outcome() {
+        assert_eq!(
+            interpret(0, "replaced\n", ""),
+            ReplaceOutcome::Written { in_place: false }
+        );
+        assert_eq!(
+            interpret(0, "inplace\n", ""),
+            ReplaceOutcome::Written { in_place: true }
+        );
+        assert_eq!(
+            interpret(10, "missing\n", ""),
+            ReplaceOutcome::Changed { current: None }
+        );
+        assert_eq!(
+            interpret(10, &format!("{SUM}\n"), ""),
+            ReplaceOutcome::Changed {
+                current: Some(SUM.to_string())
+            }
+        );
+        for status in [11, 12, 13, 16] {
+            assert_eq!(
+                interpret(status, "", "why\n"),
+                ReplaceOutcome::Refused {
+                    message: "why".to_string()
+                },
+                "status {status}"
+            );
+        }
+        assert_eq!(
+            interpret(14, "/srv/.f.bak\n", ""),
+            ReplaceOutcome::Restored {
+                backup: "/srv/.f.bak".to_string()
+            }
+        );
+        assert_eq!(
+            interpret(15, "/srv/.f.bak\n", ""),
+            ReplaceOutcome::Damaged {
+                backup: "/srv/.f.bak".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn success_needs_the_word_the_script_prints() {
+        // Скрипт, обрезанный после тела функции, выходит с кодом 0 и ничего
+        // не печатает.
+        assert!(matches!(
+            interpret(0, "", ""),
+            ReplaceOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            interpret(0, "ok", ""),
+            ReplaceOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn unexpected_statuses_are_unknown_not_success() {
+        for status in [1, 137, 143, 255, -1] {
+            assert!(
+                matches!(
+                    interpret(status, "replaced", ""),
+                    ReplaceOutcome::Unknown { .. }
+                ),
+                "status {status}"
+            );
+        }
+        assert!(matches!(
+            interpret(10, "not a checksum", ""),
+            ReplaceOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            interpret(14, "", ""),
+            ReplaceOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            interpret(2, "", "syntax error"),
+            ReplaceOutcome::Refused { .. }
+        ));
+    }
+
+    #[test]
+    fn server_text_cannot_forge_a_control_marker() {
+        let outcome = interpret(16, "", "HOST_KEY_MISMATCH:{}");
+        assert_eq!(
+            outcome,
+            ReplaceOutcome::Refused {
+                message: "{}".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_during_the_swap_is_unknown() {
+        let mut fake = Fake::with_file("/etc/app.conf", b"old");
+        fake.script = Some(Err("Could not read remote output: closed".to_string()));
+        let outcome = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap();
+        assert!(matches!(outcome, ReplaceOutcome::Unknown { .. }));
+    }
+
+    #[test]
+    fn replace_uploads_then_runs_the_script_once() {
+        let mut fake = Fake::with_file("/etc/app.conf", b"old");
+        let outcome = upload(
+            &mut fake,
+            "/etc/app.conf",
+            Expected::Sha256(SUM.to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
+        assert_eq!(fake.kinds(), ["exists", "realpath", "create", "script"]);
+        let script = fake.calls.last().unwrap();
+        assert!(script.starts_with("script /etc/app.conf /etc/.app.conf.servmgrbox-"));
+        assert!(script.ends_with(&format!(".tmp {SUM} size:3 auto")));
+    }
+
+    #[test]
+    fn a_symlink_is_resolved_before_staging() {
+        let mut fake = Fake::with_file("/etc/link", b"old");
+        upload(&mut fake, "/etc/link", Expected::Any).unwrap();
+        assert!(fake.calls[2].starts_with("create /srv/real/.conf.servmgrbox-"));
+        assert!(fake.calls[3].starts_with("script /srv/real/conf /srv/real/.conf.servmgrbox-"));
+    }
+
+    #[test]
+    fn cancelling_during_the_upload_removes_staging_and_skips_the_script() {
+        let mut fake = Fake::with_file("/etc/app.conf", b"old");
+        *fake.cancel_after_upload.borrow_mut() = true;
+        let error = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap_err();
+        assert_eq!(error, "Operation cancelled");
+        assert_eq!(fake.kinds(), ["exists", "realpath", "create", "remove"]);
+        assert_eq!(fake.staging_files(), 0);
+        assert_eq!(fake.files.borrow()[Path::new("/etc/app.conf")], b"old");
+    }
+
+    #[test]
+    fn a_failed_upload_removes_staging() {
+        let mut fake = Fake::with_file("/etc/app.conf", b"old");
+        let result = replace_file(
+            &mut fake,
+            Path::new("/etc/app.conf"),
+            &Expected::Any,
+            0o644,
+            &mut |_| Err("No space left on device".to_string()),
+        );
+        assert_eq!(result.unwrap_err(), "No space left on device");
+        assert_eq!(fake.kinds(), ["exists", "realpath", "create", "remove"]);
+        assert_eq!(fake.staging_files(), 0);
+    }
+
+    #[test]
+    fn a_missing_file_is_reported_as_changed_without_uploading() {
+        let mut fake = Fake::default();
+        let outcome = upload(&mut fake, "/etc/gone", Expected::Sha256(SUM.to_string())).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Changed { current: None });
+        assert_eq!(fake.kinds(), ["exists"]);
+    }
+
+    #[test]
+    fn a_new_file_is_created_by_a_rename_that_cannot_replace() {
+        let mut fake = Fake::default();
+        let outcome = upload(&mut fake, "/srv/new.txt", Expected::Absent).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
+        assert_eq!(fake.kinds(), ["exists", "create", "mode", "rename"]);
+        assert!(fake.calls[2].starts_with("mode 644 /srv/.new.txt.servmgrbox-"));
+        assert_eq!(fake.files.borrow()[Path::new("/srv/new.txt")], b"new");
+    }
+
+    #[test]
+    fn creating_never_replaces_an_existing_file() {
+        let mut fake = Fake::with_file("/srv/taken.txt", b"theirs");
+        let outcome = upload(&mut fake, "/srv/taken.txt", Expected::Absent).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Exists);
+        assert_eq!(fake.kinds(), ["exists"]);
+
+        // Файл появляется между проверкой и переименованием.
+        let mut fake = Fake::default();
+        let files = fake.files.clone();
+        let outcome = replace_file(
+            &mut fake,
+            Path::new("/srv/race.txt"),
+            &Expected::Absent,
+            0o644,
+            &mut |writer| {
+                writer
+                    .write_all(b"new")
+                    .map_err(|error| error.to_string())?;
+                files
+                    .borrow_mut()
+                    .insert(PathBuf::from("/srv/race.txt"), b"theirs".to_vec());
+                Ok(Verify::Size(3))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Exists);
+        assert_eq!(fake.files.borrow()[Path::new("/srv/race.txt")], b"theirs");
+        assert_eq!(fake.staging_files(), 0);
+    }
+
+    #[test]
+    fn an_unwritable_directory_stages_in_home_and_writes_in_place() {
+        let mut fake = Fake::with_file("/etc/app.conf", b"old");
+        fake.unwritable_dirs.push(PathBuf::from("/etc"));
+        fake.script = Some(Ok((0, "inplace\n".to_string(), String::new())));
+        let outcome = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: true });
+        assert_eq!(
+            fake.kinds(),
+            ["exists", "realpath", "create", "home", "create", "script"]
+        );
+        let script = fake.calls.last().unwrap();
+        assert!(script.starts_with("script /etc/app.conf /home/deploy/.app.conf.servmgrbox-"));
+        assert!(script.ends_with(" any size:3 inplace"));
+    }
+
+    #[test]
+    fn checksums_are_lowercase_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn an_empty_path_means_the_current_directory() {
+        assert_eq!(remote_path(""), PathBuf::from("."));
+        assert_eq!(remote_path("/etc/hosts"), PathBuf::from("/etc/hosts"));
+    }
+}
+
+/// Сквозные тесты на настоящем sshd. Им нужны одноразовые серверы:
+///
+/// ```text
+/// ./scripts/alpine-ssh-test-servers.sh up
+/// cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live
+/// ```
+#[cfg(test)]
+pub(crate) mod live_tests {
+    use super::*;
+
+    /// Подключается к первому тестовому серверу под root.
+    pub(crate) fn connect() -> SshClient {
+        SshClient::connect_for_tests("127.0.0.1:2221", "root", "servmgrbox123")
+            .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up")
+    }
+
+    /// Чистый каталог на сервере и пользователь `app`, отличный от root.
+    pub(crate) fn workspace(client: &mut SshClient, name: &str) -> String {
+        let dir = format!("/tmp/servmgrbox-live-{name}");
+        client
+            .exec_ok(&format!(
+                "rm -rf {dir}; mkdir -p {dir}; id app >/dev/null 2>&1 || adduser -D app"
+            ))
+            .unwrap();
+        dir
+    }
+
+    /// Выполняет команду на сервере и возвращает её вывод без хвостовых
+    /// переводов строки.
+    pub(crate) fn sh(client: &mut SshClient, command: &str) -> String {
+        client.exec_ok(command).unwrap().trim_end().to_string()
+    }
+
+    /// Записывает файл со сверкой по контрольной сумме, как редактор.
+    pub(crate) fn put(
+        client: &mut SshClient,
+        path: &str,
+        expected: Expected,
+        bytes: &[u8],
+    ) -> ReplaceOutcome {
+        let mut remote = SshRemote::new(client).unwrap();
+        replace_file(
+            &mut remote,
+            Path::new(path),
+            &expected,
+            0o644,
+            &mut |writer| {
+                writer.write_all(bytes).map_err(|error| error.to_string())?;
+                Ok(Verify::Sha256(sha256_hex(bytes)))
+            },
+        )
+        .unwrap()
+    }
+
+    /// Читает файл с сервера целиком.
+    pub(crate) fn get(client: &mut SshClient, path: &str) -> Vec<u8> {
+        let sftp = client.sftp().unwrap();
+        read_remote_bytes(&sftp, Path::new(path), 8 * 1024 * 1024, None).unwrap()
+    }
+
+    /// Записывает файл так, как это делает загрузка: по частям, со сверкой
+    /// по размеру и без суммы прежнего содержимого. `cancel_after` отменяет
+    /// операцию перед частью с этим номером.
+    fn upload(
+        client: &mut SshClient,
+        path: &str,
+        overwrite: bool,
+        chunks: &[&[u8]],
+        cancel_after: Option<usize>,
+    ) -> Result<ReplaceOutcome, String> {
+        let expected = if overwrite {
+            Expected::Any
+        } else {
+            Expected::Absent
+        };
+        let mut remote = SshRemote::new(client).unwrap();
+        replace_file(
+            &mut remote,
+            Path::new(path),
+            &expected,
+            0o644,
+            &mut |writer| {
+                let mut sent = 0u64;
+                for (index, chunk) in chunks.iter().enumerate() {
+                    if cancel_after == Some(index) {
+                        return Err("Operation cancelled".to_string());
+                    }
+                    writer.write_all(chunk).map_err(|error| error.to_string())?;
+                    sent += chunk.len() as u64;
+                }
+                Ok(Verify::Size(sent))
+            },
+        )
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_save_keeps_owner_mode_and_leaves_nothing_behind() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "owner");
+        sh(
+            &mut client,
+            &format!("echo old >{dir}/conf; chown app:app {dir}/conf; chmod 640 {dir}/conf"),
+        );
+        let opened = sha256_hex(&get(&mut client, &format!("{dir}/conf")));
+        let outcome = put(
+            &mut client,
+            &format!("{dir}/conf"),
+            Expected::Sha256(opened),
+            b"new\n",
+        );
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
+        assert_eq!(get(&mut client, &format!("{dir}/conf")), b"new\n");
+        assert_eq!(
+            sh(&mut client, &format!("stat -c %U:%G:%a {dir}/conf")),
+            "app:app:640"
+        );
+        assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "conf");
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_file_changed_on_the_server_is_not_overwritten() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "conflict");
+        sh(&mut client, &format!("echo opened >{dir}/f"));
+        let opened = sha256_hex(&get(&mut client, &format!("{dir}/f")));
+        sh(&mut client, &format!("echo theirs >{dir}/f"));
+        let theirs = sha256_hex(b"theirs\n");
+
+        let outcome = put(
+            &mut client,
+            &format!("{dir}/f"),
+            Expected::Sha256(opened),
+            b"mine\n",
+        );
+        assert_eq!(
+            outcome,
+            ReplaceOutcome::Changed {
+                current: Some(theirs.clone())
+            }
+        );
+        assert_eq!(get(&mut client, &format!("{dir}/f")), b"theirs\n");
+        assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "f");
+
+        // «Перезаписать» отправляет сумму из предупреждения. Если файл
+        // изменился ещё раз, предупреждение повторяется...
+        sh(&mut client, &format!("echo theirs again >{dir}/f"));
+        let outcome = put(
+            &mut client,
+            &format!("{dir}/f"),
+            Expected::Sha256(theirs),
+            b"mine\n",
+        );
+        let ReplaceOutcome::Changed {
+            current: Some(latest),
+        } = outcome
+        else {
+            panic!("expected a second conflict, got {outcome:?}");
+        };
+        // ...и запись проходит только поверх той версии, о которой
+        // пользователь был предупреждён.
+        let outcome = put(
+            &mut client,
+            &format!("{dir}/f"),
+            Expected::Sha256(latest),
+            b"mine\n",
+        );
+        assert_eq!(outcome, ReplaceOutcome::Written { in_place: false });
+        assert_eq!(get(&mut client, &format!("{dir}/f")), b"mine\n");
+
+        sh(&mut client, &format!("rm {dir}/f"));
+        let outcome = put(
+            &mut client,
+            &format!("{dir}/f"),
+            Expected::Sha256(sha256_hex(b"mine\n")),
+            b"x",
+        );
+        assert_eq!(outcome, ReplaceOutcome::Changed { current: None });
+        assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "");
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_links_stay_links() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "links");
+        sh(&mut client, &format!("mkdir {dir}/real; echo old >{dir}/real/conf; ln -s real/conf {dir}/link; echo old >{dir}/a; ln {dir}/a {dir}/b"));
+
+        assert_eq!(
+            put(
+                &mut client,
+                &format!("{dir}/link"),
+                Expected::Any,
+                b"via link\n"
+            ),
+            ReplaceOutcome::Written { in_place: false }
+        );
+        assert_eq!(
+            sh(&mut client, &format!("readlink {dir}/link")),
+            "real/conf"
+        );
+        assert_eq!(get(&mut client, &format!("{dir}/real/conf")), b"via link\n");
+
+        assert_eq!(
+            put(
+                &mut client,
+                &format!("{dir}/a"),
+                Expected::Any,
+                b"both names\n"
+            ),
+            ReplaceOutcome::Written { in_place: true }
+        );
+        assert_eq!(get(&mut client, &format!("{dir}/b")), b"both names\n");
+        assert_eq!(sh(&mut client, &format!("stat -c %h {dir}/a")), "2");
+        assert_eq!(
+            sh(
+                &mut client,
+                &format!("ls -A {dir} | grep -c servmgrbox || true")
+            ),
+            "0"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_upload_over_a_file_keeps_its_owner_and_mode() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "upload");
+        sh(&mut client, &format!("echo old >{dir}/index.html; chown app:app {dir}/index.html; chmod 664 {dir}/index.html"));
+        let outcome = upload(
+            &mut client,
+            &format!("{dir}/index.html"),
+            true,
+            &[b"<h1>", b"new</h1>\n"],
+            None,
+        );
+        assert_eq!(outcome, Ok(ReplaceOutcome::Written { in_place: false }));
+        assert_eq!(
+            get(&mut client, &format!("{dir}/index.html")),
+            b"<h1>new</h1>\n"
+        );
+        assert_eq!(
+            sh(&mut client, &format!("stat -c %U:%G:%a {dir}/index.html")),
+            "app:app:664"
+        );
+
+        // Без согласия на замену существующий файл не трогается.
+        let outcome = upload(
+            &mut client,
+            &format!("{dir}/index.html"),
+            false,
+            &[b"x"],
+            None,
+        );
+        assert_eq!(outcome, Ok(ReplaceOutcome::Exists));
+        assert_eq!(
+            get(&mut client, &format!("{dir}/index.html")),
+            b"<h1>new</h1>\n"
+        );
+        assert_eq!(sh(&mut client, &format!("ls -A {dir}")), "index.html");
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_cancelled_folder_upload_leaves_existing_files_and_no_staging() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "cancel");
+        sh(
+            &mut client,
+            &format!("echo one >{dir}/a.txt; echo two >{dir}/b.txt; echo three >{dir}/c.txt"),
+        );
+        // Три файла заменяются по очереди, как при загрузке папки;
+        // пользователь отменяет посреди второго.
+        assert!(upload(
+            &mut client,
+            &format!("{dir}/a.txt"),
+            true,
+            &[b"ONE\n"],
+            None
+        )
+        .is_ok());
+        let cancelled = upload(
+            &mut client,
+            &format!("{dir}/b.txt"),
+            true,
+            &[b"TW", b"O\n"],
+            Some(1),
+        );
+        assert_eq!(cancelled, Err("Operation cancelled".to_string()));
+        assert_eq!(get(&mut client, &format!("{dir}/a.txt")), b"ONE\n");
+        assert_eq!(get(&mut client, &format!("{dir}/b.txt")), b"two\n");
+        assert_eq!(get(&mut client, &format!("{dir}/c.txt")), b"three\n");
+        assert_eq!(
+            sh(&mut client, &format!("ls -A {dir} | tr '\\n' ' '")),
+            "a.txt b.txt c.txt"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_creating_never_replaces_and_staging_is_private() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "create");
+        assert_eq!(
+            put(
+                &mut client,
+                &format!("{dir}/new"),
+                Expected::Absent,
+                b"first\n"
+            ),
+            ReplaceOutcome::Written { in_place: false }
+        );
+        assert_eq!(sh(&mut client, &format!("stat -c %a {dir}/new")), "644");
+        assert_eq!(
+            put(
+                &mut client,
+                &format!("{dir}/new"),
+                Expected::Absent,
+                b"second\n"
+            ),
+            ReplaceOutcome::Exists
+        );
+        assert_eq!(get(&mut client, &format!("{dir}/new")), b"first\n");
+
+        // Пока идёт загрузка, временный файл доступен только владельцу.
+        let mut remote = SshRemote::new(&mut client).unwrap();
+        let staging = PathBuf::from(format!("{dir}/.probe.servmgrbox-test.tmp"));
+        drop(remote.create_private(&staging).unwrap());
+        assert!(
+            remote.create_private(&staging).is_err(),
+            "must not reuse a staging file"
+        );
+        drop(remote);
+        assert_eq!(
+            sh(
+                &mut client,
+                &format!("stat -c %a {dir}/.probe.servmgrbox-test.tmp")
+            ),
+            "600"
+        );
+    }
+}

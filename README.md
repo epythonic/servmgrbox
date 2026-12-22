@@ -118,7 +118,7 @@ The sudo password goes over stdin, so it never shows in the server's process lis
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| TypeScript interface without a framework | Few dependencies, a simple build | Every change redraws the whole screen, and `main.ts` has grown: it is due to be split |
+| TypeScript interface without a framework | Few dependencies, a simple build | Every change redraws the whole screen, and `main.ts` has grown. The interface will move to Vue 3, one screen at a time |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -131,7 +131,7 @@ The sudo password goes over stdin, so it never shows in the server's process lis
 | Backend | Rust 1.88+, `ssh2` (libssh2) |
 | Interface | TypeScript 5.9, Vite 7, xterm.js, plain CSS |
 | Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
-| Checks | `tsc`, `cargo check`, Alpine test servers in Docker |
+| Checks | `tsc`, `cargo check`, `cargo test`, Alpine and Debian containers in Docker |
 
 ## Quick start
 
@@ -161,9 +161,11 @@ In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `r
 ```bash
 npm run check                                            # frontend and Rust check
 cargo clippy --manifest-path src-tauri/Cargo.toml        # Rust linter
+cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
+./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
 ```
 
-There are hardly any automated tests yet: `cargo test --manifest-path src-tauri/Cargo.toml` covers only the cron marks. Try everything else on the test servers.
+Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. Try everything else on the test servers.
 
 Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
@@ -182,8 +184,13 @@ servmgrbox/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
 │   │   ├── ssh.rs            # connections, host keys, running commands, sudo
-│   │   ├── providers.rs      # overview, processes, services, files, Docker, cron, packages, users, logs
-│   │   ├── tier3.rs          # Compose, firewall, SSH keys, updates, quick actions
+│   │   ├── remote_write.rs   # safe replacement of files on a server
+│   │   ├── scripts/          # POSIX sh scripts that run on the server
+│   │   ├── file_editor.rs    # file editor: reading and saving text files
+│   │   ├── cron_jobs.rs      # cron jobs
+│   │   ├── authorized_keys.rs # SSH keys
+│   │   ├── providers.rs      # overview, processes, services, files, Docker, packages, users, logs
+│   │   ├── tier3.rs          # Compose, firewall, updates, quick actions
 │   │   ├── disk.rs           # disk usage
 │   │   ├── terminal.rs       # terminals
 │   │   ├── log_stream.rs     # live logs
@@ -192,7 +199,7 @@ servmgrbox/
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # data models
 │   └── icons/                # app icons
-├── scripts/                  # SSH test servers in Docker
+├── scripts/                  # SSH test servers and write-script checks in Docker
 └── docs/
     ├── AUDIT.md              # known bugs and the work plan (in Russian)
     ├── brand/                # logos, mark, social preview images
@@ -208,7 +215,8 @@ servmgrbox/
 - [ ] Fix the bugs that can cost access or data
 - [ ] SOCKS5 on macOS: does not work now
 - [ ] Automated tests and CI
-- [ ] Split `main.ts` and `providers.rs` into modules
+- [ ] Split `providers.rs` into modules
+- [ ] Move the interface to Vue 3, one screen at a time
 - [ ] Its own installer builds
 
 Details and the order of work are in the [audit report](docs/AUDIT.md).

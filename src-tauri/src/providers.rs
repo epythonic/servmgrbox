@@ -1,4 +1,5 @@
 use crate::models::*;
+use crate::remote_write::{remote_path, replace_file, write_failure, Expected, SshRemote, Verify};
 use crate::ssh::{
     bounded_output, command_error, detect_capabilities, ensure_not_cancelled, execute_privileged,
     execute_privileged_bounded, execute_privileged_long, execute_privileged_posix_script_bounded,
@@ -7,14 +8,12 @@ use crate::ssh::{
 };
 use crate::storage::Store;
 use chrono::Utc;
-use cron::Schedule;
 use serde_json::Value;
 use ssh2::{ErrorCode, FileStat, RenameFlags};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -405,124 +404,6 @@ pub fn signal_process(
     })
 }
 
-pub fn cron_jobs(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<CronJob>, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        let user_text = client.exec("crontab -l 2>/dev/null || true")?.stdout;
-        let mut jobs = parse_user_crontab(&user_text, &profile.username);
-        let system = client.exec(
-            "for f in /etc/crontab /etc/cron.d/*; do [ -r \"$f\" ] || continue; awk -v f=\"$f\" 'NF { print f \"\\t\" $0 }' \"$f\"; done",
-        )?.stdout;
-        for (index, line) in system.lines().enumerate() {
-            let Some((source, cron_line)) = line.split_once('\t') else {
-                continue;
-            };
-            let trimmed = cron_line.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('#')
-                || trimmed.contains('=') && !trimmed.contains(' ')
-            {
-                continue;
-            }
-            let fields = trimmed.split_whitespace().collect::<Vec<_>>();
-            if fields.len() < 7 {
-                continue;
-            }
-            let schedule = fields[..5].join(" ");
-            jobs.push(CronJob {
-                id: format!("system:{source}:{index}"),
-                source: source.to_string(),
-                user: fields[5].to_string(),
-                command: fields[6..].join(" "),
-                enabled: true,
-                human_schedule: human_cron(&schedule),
-                next_run: next_cron_run(&schedule),
-                schedule,
-                editable: false,
-            });
-        }
-        Ok(jobs)
-    })
-}
-
-pub fn save_cron_job(
-    store: &Store,
-    server_id: &str,
-    input: &CronJobInput,
-    operation_id: Option<&str>,
-) -> Result<(), String> {
-    validate_cron(&input.schedule)?;
-    if input.command.trim().is_empty()
-        || input.command.contains('\n')
-        || input.command.contains('\r')
-    {
-        return Err("Enter a single-line cron command".to_string());
-    }
-    with_client(store, server_id, operation_id, |client, _| {
-        let existing = client.exec("crontab -l 2>/dev/null || true")?.stdout;
-        let id = input
-            .id
-            .as_deref()
-            .filter(|id| id.starts_with("user:"))
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("user:{}", Uuid::new_v4()));
-        let replacement = cron_job_line(&id, &input.schedule, &input.command, input.enabled);
-        let updated = replace_cron_line(&existing, input.id.as_deref(), Some(&replacement))?;
-        let output = client.exec_with_input("crontab -", Some(updated.as_bytes()))?;
-        if output.exit_code == 0 {
-            Ok(())
-        } else {
-            Err(command_error(&output))
-        }
-    })
-}
-
-pub fn cron_action(
-    store: &Store,
-    server_id: &str,
-    id: &str,
-    action: &str,
-    operation_id: Option<&str>,
-) -> Result<(), String> {
-    if !id.starts_with("user:") || !matches!(action, "delete" | "enable" | "disable") {
-        return Err("Unsupported cron action".to_string());
-    }
-    with_client(store, server_id, operation_id, |client, _| {
-        let existing = client.exec("crontab -l 2>/dev/null || true")?.stdout;
-        let mut found = false;
-        let mut result = Vec::new();
-        for (index, line) in existing.lines().enumerate() {
-            if cron_line_id(line, index) == id {
-                found = true;
-                if action == "delete" {
-                    continue;
-                }
-                let raw = strip_cron_disabled(line).unwrap_or(line.trim());
-                result.push(if action == "disable" {
-                    format!("{CRON_DISABLED}{raw}")
-                } else {
-                    raw.to_string()
-                });
-            } else {
-                result.push(line.to_string());
-            }
-        }
-        if !found {
-            return Err("That cron job no longer exists".to_string());
-        }
-        let text = format!("{}\n", result.join("\n"));
-        let output = client.exec_with_input("crontab -", Some(text.as_bytes()))?;
-        if output.exit_code == 0 {
-            Ok(())
-        } else {
-            Err(command_error(&output))
-        }
-    })
-}
-
 pub fn packages(
     store: &Store,
     server_id: &str,
@@ -659,7 +540,7 @@ pub fn package_action(
         _ => return Err("Unsupported package action".to_string()),
     };
     with_client(store, server_id, operation_id, |client, profile| {
-        // apt-get update/upgrade can stay silent for minutes at a time.
+        // apt-get update/upgrade может молчать по нескольку минут.
         execute_privileged_long(client, profile, store, &command)
     })
 }
@@ -917,139 +798,6 @@ fn validate_package_name(value: &str) -> Result<(), String> {
         return Err("Invalid package name".to_string());
     }
     Ok(())
-}
-
-fn parse_user_crontab(text: &str, user: &str) -> Vec<CronJob> {
-    text.lines()
-        .enumerate()
-        .filter_map(|(index, original)| {
-            let trimmed = original.trim();
-            let (enabled, line) = match strip_cron_disabled(trimmed) {
-                Some(line) => (false, line),
-                None => (true, trimmed),
-            };
-            if line.is_empty() || line.starts_with('#') || line.contains('=') && !line.contains(' ')
-            {
-                return None;
-            }
-            let fields = line.split_whitespace().collect::<Vec<_>>();
-            if fields.len() < 6 {
-                return None;
-            }
-            let schedule = fields[..5].join(" ");
-            let command = fields[5..].join(" ");
-            let command = split_cron_id(&command)
-                .map_or(command.as_str(), |(command, _)| command)
-                .trim()
-                .to_string();
-            Some(CronJob {
-                id: cron_line_id(original, index),
-                source: "User crontab".to_string(),
-                user: user.to_string(),
-                human_schedule: human_cron(&schedule),
-                next_run: next_cron_run(&schedule),
-                schedule,
-                command,
-                enabled,
-                editable: true,
-            })
-        })
-        .collect()
-}
-
-const CRON_ID: &str = " # servmgrbox:";
-const CRON_DISABLED: &str = "# SERVMGRBOX_DISABLED ";
-/// Marks left in crontabs by Serverbox, the project this one is based on. They
-/// are still understood, and replaced when a job is edited.
-const LEGACY_CRON_ID: &str = " # serverbox:";
-const LEGACY_CRON_DISABLED: &str = "# SERVERBOX_DISABLED ";
-
-fn strip_cron_disabled(line: &str) -> Option<&str> {
-    let line = line.trim();
-    line.strip_prefix(CRON_DISABLED)
-        .or_else(|| line.strip_prefix(LEGACY_CRON_DISABLED))
-}
-
-fn split_cron_id(line: &str) -> Option<(&str, &str)> {
-    line.rsplit_once(CRON_ID)
-        .or_else(|| line.rsplit_once(LEGACY_CRON_ID))
-}
-
-fn cron_line_id(line: &str, index: usize) -> String {
-    split_cron_id(line)
-        .map(|(_, id)| id.trim().to_string())
-        .filter(|id| id.starts_with("user:"))
-        .unwrap_or_else(|| format!("user:line:{index}"))
-}
-
-fn cron_job_line(id: &str, schedule: &str, command: &str, enabled: bool) -> String {
-    let line = format!("{} {}{CRON_ID}{}", schedule.trim(), command.trim(), id);
-    if enabled {
-        line
-    } else {
-        format!("{CRON_DISABLED}{line}")
-    }
-}
-
-fn replace_cron_line(
-    existing: &str,
-    id: Option<&str>,
-    replacement: Option<&str>,
-) -> Result<String, String> {
-    let mut found = id.is_none();
-    let mut lines = Vec::new();
-    for (index, line) in existing.lines().enumerate() {
-        if id.is_some_and(|id| cron_line_id(line, index) == id) {
-            found = true;
-            if let Some(replacement) = replacement {
-                lines.push(replacement.to_string());
-            }
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-    if !found {
-        return Err("That cron job no longer exists".to_string());
-    }
-    if id.is_none() {
-        if let Some(replacement) = replacement {
-            lines.push(replacement.to_string());
-        }
-    }
-    Ok(format!("{}\n", lines.join("\n")))
-}
-
-fn validate_cron(value: &str) -> Result<(), String> {
-    let fields = value.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 {
-        return Err("Cron schedules need exactly five fields".to_string());
-    }
-    Schedule::from_str(&format!("0 {value}"))
-        .map(|_| ())
-        .map_err(|_| "That cron expression is not valid".to_string())
-}
-
-fn next_cron_run(value: &str) -> Option<String> {
-    Schedule::from_str(&format!("0 {value}"))
-        .ok()?
-        .upcoming(Utc)
-        .next()
-        .map(|time| time.to_rfc3339())
-}
-
-fn human_cron(value: &str) -> String {
-    match value.trim() {
-        "* * * * *" => "Every minute",
-        "0 * * * *" => "Every hour",
-        "0 0 * * *" => "Every day at midnight",
-        "0 0 * * 0" => "Every Sunday at midnight",
-        "0 0 1 * *" => "On the first day of every month",
-        other if other.starts_with("*/") && other.ends_with(" * * * *") => {
-            "At a regular minute interval"
-        }
-        _ => "Custom schedule",
-    }
-    .to_string()
 }
 
 pub fn services(
@@ -1375,7 +1123,7 @@ pub fn docker_pull(
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = docker_runtime(client)?;
         let command = format!("{runtime} pull {}", quote_shell(image));
-        // Image pulls can stay silent for minutes on slow links.
+        // На медленном канале загрузка образа может молчать минутами.
         let output = client.exec_long(&command)?;
         if output.exit_code == 0 {
             Ok(output.stdout)
@@ -2521,7 +2269,7 @@ pub fn list_files(
             client.check_cancelled()?;
             let (filename, stat) = match directory.readdir() {
                 Ok(entry) => entry,
-                // libssh2 reports end-of-directory as LIBSSH2_ERROR_FILE.
+                // libssh2 сообщает о конце каталога кодом LIBSSH2_ERROR_FILE.
                 Err(error) if error.code() == ErrorCode::Session(-16) => break,
                 Err(error) => return Err(format!("Could not list {}: {error}", path.display())),
             };
@@ -2595,122 +2343,6 @@ pub fn log_files(
         }
         files.sort();
         Ok(files)
-    })
-}
-
-pub fn read_file(
-    store: &Store,
-    server_id: &str,
-    path: &str,
-    operation_id: Option<&str>,
-) -> Result<String, String> {
-    let path = remote_path(path);
-    with_client(store, server_id, operation_id, |client, _| {
-        client.check_cancelled()?;
-        let sftp = client.sftp()?;
-        let mut file = sftp
-            .open(&path)
-            .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 128 * 1024];
-        loop {
-            client.check_cancelled()?;
-            let size = file
-                .read(&mut buffer)
-                .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-            if size == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buffer[..size]);
-            if bytes.len() > 5 * 1024 * 1024 {
-                return Err("This editor is limited to files smaller than 5 MB".to_string());
-            }
-        }
-        if bytes.contains(&0) {
-            return Err("That file looks binary and cannot be previewed in the editor".to_string());
-        }
-        Ok(String::from_utf8_lossy(&bytes).to_string())
-    })
-}
-
-pub fn write_file(
-    store: &Store,
-    server_id: &str,
-    path: &str,
-    content: &str,
-    operation_id: Option<&str>,
-) -> Result<(), String> {
-    if content.len() > 5 * 1024 * 1024 {
-        return Err("This editor is limited to files smaller than 5 MB".to_string());
-    }
-    let path = remote_path(path);
-    with_client(store, server_id, operation_id, |client, _| {
-        client.check_cancelled()?;
-        let sftp = client.sftp()?;
-        let original_permissions = sftp
-            .stat(&path)
-            .ok()
-            .and_then(|stat| stat.perm)
-            .map(|permissions| permissions & 0o7777);
-        let name = path
-            .file_name()
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| "Choose a file to save".to_string())?;
-        let temporary_path = path.with_file_name(format!(
-            ".{}.servmgrbox-{}.tmp",
-            name.to_string_lossy(),
-            Uuid::new_v4()
-        ));
-        let write_result = (|| -> Result<(), String> {
-            let mut file = sftp.create(&temporary_path).map_err(|error| {
-                format!("Could not write {}: {error}", temporary_path.display())
-            })?;
-            for chunk in content.as_bytes().chunks(128 * 1024) {
-                client.check_cancelled()?;
-                file.write_all(chunk).map_err(|error| {
-                    format!("Could not write {}: {error}", temporary_path.display())
-                })?;
-            }
-            file.flush().map_err(|error| {
-                format!(
-                    "Could not finish writing {}: {error}",
-                    temporary_path.display()
-                )
-            })?;
-            if let Some(permissions) = original_permissions {
-                sftp.setstat(
-                    &temporary_path,
-                    FileStat {
-                        size: None,
-                        uid: None,
-                        gid: None,
-                        perm: Some(permissions),
-                        atime: None,
-                        mtime: None,
-                    },
-                )
-                .map_err(|error| {
-                    format!(
-                        "Could not preserve permissions for {}: {error}",
-                        path.display()
-                    )
-                })?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _ = sftp.unlink(&temporary_path);
-            return Err(error);
-        }
-        if let Err(error) = client.check_cancelled() {
-            let _ = sftp.unlink(&temporary_path);
-            return Err(error);
-        }
-        if let Err(error) = rename_staging(&sftp, &temporary_path, &path, true) {
-            let _ = sftp.unlink(&temporary_path);
-            return Err(format!("Could not save {}: {error}", path.display()));
-        }
-        Ok(())
     })
 }
 
@@ -2840,7 +2472,7 @@ pub fn upload_path(
     emit_progress(&app, &initial);
     let result = with_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
-        let sftp = client.sftp()?;
+        let mut remote = SshRemote::new(client)?;
         ensure_not_cancelled(cancellation.as_ref())?;
         let remote_root = remote_path(remote_path_value);
         let remote_destination = if metadata.is_dir() {
@@ -2854,7 +2486,7 @@ pub fn upload_path(
         };
         if !overwrite {
             let (paths, count) = upload_conflicts(
-                &sftp,
+                remote.sftp(),
                 &source,
                 &remote_destination,
                 metadata.is_dir(),
@@ -2867,7 +2499,7 @@ pub fn upload_path(
         }
         if metadata.is_dir() {
             upload_directory(
-                &sftp,
+                &mut remote,
                 &source,
                 &remote_destination,
                 &app,
@@ -2879,7 +2511,7 @@ pub fn upload_path(
             )
         } else {
             upload_file(
-                &sftp,
+                &mut remote,
                 &source,
                 &remote_destination,
                 &app,
@@ -3111,15 +2743,6 @@ fn cleanup_created_directories(created: &[PathBuf]) {
     }
 }
 
-fn remote_path(value: &str) -> PathBuf {
-    let value = value.trim();
-    if value.is_empty() {
-        PathBuf::from(".")
-    } else {
-        PathBuf::from(value)
-    }
-}
-
 fn resolve_local_path(value: &str) -> PathBuf {
     let value = value.trim();
     if value == "~" {
@@ -3207,7 +2830,7 @@ fn delete_remote(
 }
 
 fn upload_directory(
-    sftp: &ssh2::Sftp,
+    remote: &mut SshRemote<'_>,
     source: &Path,
     remote_root: &Path,
     app: &AppHandle,
@@ -3218,7 +2841,7 @@ fn upload_directory(
     cancellation: Option<&Arc<AtomicBool>>,
 ) -> Result<(u64, u64), String> {
     ensure_not_cancelled(cancellation)?;
-    ensure_remote_directory(sftp, remote_root)?;
+    ensure_remote_directory(remote.sftp(), remote_root)?;
     let mut completed_bytes = 0;
     let mut completed_files = 0;
     for entry in WalkDir::new(source).into_iter().filter_map(Result::ok) {
@@ -3232,11 +2855,11 @@ fn upload_directory(
         }
         let destination = remote_root.join(relative);
         if entry.file_type().is_dir() {
-            ensure_remote_directory(sftp, &destination)?;
+            ensure_remote_directory(remote.sftp(), &destination)?;
             continue;
         }
         let (bytes, files) = upload_file(
-            sftp,
+            remote,
             entry.path(),
             &destination,
             app,
@@ -3255,7 +2878,7 @@ fn upload_directory(
 }
 
 fn upload_file(
-    sftp: &ssh2::Sftp,
+    remote: &mut SshRemote<'_>,
     source: &Path,
     destination: &Path,
     app: &AppHandle,
@@ -3272,30 +2895,22 @@ fn upload_file(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
     {
-        ensure_remote_directory(sftp, parent)?;
+        ensure_remote_directory(remote.sftp(), parent)?;
     }
     let mut input = File::open(source)
         .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-    let name = destination
-        .file_name()
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| "Choose a remote file destination".to_string())?;
-    let temporary_path = destination.with_file_name(format!(
-        ".{}.servmgrbox-upload-{}.part",
-        name.to_string_lossy(),
-        Uuid::new_v4()
-    ));
-    let original_permissions = overwrite
-        .then(|| sftp.stat(destination).ok().and_then(|stat| stat.perm))
-        .flatten()
-        .map(|permissions| permissions & 0o7777);
-    let write_result = (|| -> Result<(), String> {
-        let mut output = sftp.create(&temporary_path).map_err(|error| {
-            format!(
-                "Could not create upload staging file {}: {error}",
-                temporary_path.display()
-            )
-        })?;
+    if destination.file_name().is_none_or(|name| name.is_empty()) {
+        return Err("Choose a remote file destination".to_string());
+    }
+    // Без `overwrite` существующий файл не заменяется никогда, даже если он
+    // появился уже после проверки конфликтов.
+    let expected = if overwrite {
+        Expected::Any
+    } else {
+        Expected::Absent
+    };
+    let outcome = replace_file(remote, destination, &expected, 0o644, &mut |writer| {
+        let mut sent = 0u64;
         let mut buffer = [0u8; 128 * 1024];
         loop {
             ensure_not_cancelled(cancellation)?;
@@ -3305,9 +2920,10 @@ fn upload_file(
             if read == 0 {
                 break;
             }
-            output.write_all(&buffer[..read]).map_err(|error| {
-                format!("Could not write {}: {error}", temporary_path.display())
-            })?;
+            writer
+                .write_all(&buffer[..read])
+                .map_err(|error| format!("Could not upload {}: {error}", destination.display()))?;
+            sent += read as u64;
             completed_bytes += read as u64;
             emit_progress(
                 app,
@@ -3324,48 +2940,12 @@ fn upload_file(
                 ),
             );
         }
-        output.flush().map_err(|error| {
-            format!(
-                "Could not finish writing {}: {error}",
-                temporary_path.display()
-            )
-        })?;
-        drop(output);
-        if let Some(permissions) = original_permissions {
-            sftp.setstat(
-                &temporary_path,
-                FileStat {
-                    size: None,
-                    uid: None,
-                    gid: None,
-                    perm: Some(permissions),
-                    atime: None,
-                    mtime: None,
-                },
-            )
-            .map_err(|error| {
-                format!(
-                    "Could not preserve permissions for {}: {error}",
-                    destination.display()
-                )
-            })?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = sftp.unlink(&temporary_path);
+        // Размера достаточно, чтобы заметить оборванную загрузку, и серверу
+        // не приходится заново читать большой файл.
+        Ok(Verify::Size(sent))
+    })?;
+    if let Some(error) = write_failure(destination, &outcome) {
         return Err(error);
-    }
-    if let Err(error) = ensure_not_cancelled(cancellation) {
-        let _ = sftp.unlink(&temporary_path);
-        return Err(error);
-    }
-    if let Err(error) = rename_staging(sftp, &temporary_path, destination, overwrite) {
-        let _ = sftp.unlink(&temporary_path);
-        return Err(format!(
-            "Could not finish uploading {}: {error}",
-            destination.display()
-        ));
     }
     completed_files += 1;
     Ok((completed_bytes, completed_files))
@@ -3409,54 +2989,6 @@ fn record_upload_conflict(
         if paths.len() < 5 {
             paths.push(destination.to_string_lossy().to_string());
         }
-    }
-}
-
-fn rename_staging(
-    sftp: &ssh2::Sftp,
-    temporary_path: &Path,
-    destination: &Path,
-    overwrite: bool,
-) -> Result<(), ssh2::Error> {
-    // Many SFTP servers do not implement the posix-rename@openssh.com extension
-    // behind ATOMIC/NATIVE, and some do not implement OVERWRITE either. They
-    // answer those renames with a generic SSH_FX_FAILURE (SFTP error 4), which
-    // previously surfaced as "Could not finish uploading ...: [SFTP(4)] failure"
-    // even though the staging upload itself succeeded. Fall back from the
-    // preferred atomic rename down to the portable unlink + rename sequence.
-    if overwrite {
-        if sftp
-            .rename(
-                temporary_path,
-                destination,
-                Some(RenameFlags::ATOMIC | RenameFlags::NATIVE | RenameFlags::OVERWRITE),
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        if sftp
-            .rename(temporary_path, destination, Some(RenameFlags::OVERWRITE))
-            .is_ok()
-        {
-            return Ok(());
-        }
-        // Last resort for servers without any overwrite-aware rename: remove
-        // the destination first, then rename without overwrite flags.
-        let _ = sftp.unlink(destination);
-        sftp.rename(temporary_path, destination, None)
-    } else {
-        if sftp
-            .rename(
-                temporary_path,
-                destination,
-                Some(RenameFlags::ATOMIC | RenameFlags::NATIVE),
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
-        sftp.rename(temporary_path, destination, None)
     }
 }
 
@@ -3646,36 +3178,4 @@ fn progress(
 
 fn emit_progress(app: &AppHandle, payload: &TransferProgress) {
     let _ = app.emit("transfer-progress", payload);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_cron_marks_of_both_apps() {
-        for (id_mark, disabled_mark) in [
-            (CRON_ID, CRON_DISABLED),
-            (LEGACY_CRON_ID, LEGACY_CRON_DISABLED),
-        ] {
-            let line = format!("0 1 * * * /backup{id_mark}user:42");
-            let jobs = parse_user_crontab(&format!("{line}\n{disabled_mark}{line}\n"), "root");
-            assert_eq!(jobs.len(), 2);
-            for (job, enabled) in jobs.iter().zip([true, false]) {
-                assert_eq!(job.id, "user:42");
-                assert_eq!(job.command, "/backup");
-                assert_eq!(job.enabled, enabled);
-            }
-        }
-    }
-
-    #[test]
-    fn editing_a_job_replaces_the_old_mark() {
-        let existing = "0 1 * * * /backup # serverbox:user:42\n";
-        let line = cron_job_line("user:42", "0 2 * * *", "/backup", false);
-        assert_eq!(
-            replace_cron_line(existing, Some("user:42"), Some(&line)).unwrap(),
-            "# SERVMGRBOX_DISABLED 0 2 * * * /backup # servmgrbox:user:42\n"
-        );
-    }
 }

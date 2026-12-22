@@ -50,8 +50,8 @@ pub struct ServerDraft {
     pub name: String,
     pub host: String,
     pub username: String,
-    // Keep this wide enough for validation to return a useful error rather than
-    // failing while deserializing an out-of-range port.
+    // Тип шире диапазона портов, чтобы проверка вернула понятную ошибку,
+    // а не сбой десериализации для порта вне диапазона.
     pub port: u32,
     #[serde(default)]
     pub auth_method: AuthMethod,
@@ -217,9 +217,9 @@ pub enum DashboardCard {
     },
 }
 
-/// One bounded snapshot for the Disk workspace: mount overview (including
-/// inode pressure), the largest files and directories found in common
-/// high-consumption roots, and Docker disk usage when a usable runtime exists.
+/// Ограниченный по объёму снимок для раздела «Диск»: точки монтирования
+/// (вместе с занятостью inode), самые большие файлы и каталоги в обычно
+/// разрастающихся местах и место, занятое Docker, если он доступен.
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskExplorerSnapshot {
@@ -238,8 +238,8 @@ pub struct DiskMount {
     pub available_bytes: u64,
     pub total_bytes: u64,
     pub percent: f64,
-    /// Inode figures are populated only when `df -i` succeeded per device;
-    /// many network and virtual filesystems do not report them.
+    /// Данные об inode заполняются, только если `df -i` сработал для устройства:
+    /// многие сетевые и виртуальные файловые системы их не сообщают.
     pub inode_used: Option<u64>,
     pub inode_total: Option<u64>,
     pub inode_percent: Option<f64>,
@@ -250,7 +250,7 @@ pub struct DiskMount {
 pub struct LargestFile {
     pub path: String,
     pub size_bytes: u64,
-    /// Unix epoch seconds; absent on fallback paths without GNU find or stat.
+    /// Секунды эпохи Unix; отсутствует на запасном пути без GNU find или stat.
     pub modified_at: Option<i64>,
 }
 
@@ -259,7 +259,7 @@ pub struct LargestFile {
 pub struct LargestDirectory {
     pub path: String,
     pub size_bytes: u64,
-    /// Number of path components below root (`/var/log` is depth 1).
+    /// Число компонентов пути ниже корня (у `/var/log` глубина 1).
     pub depth: u32,
 }
 
@@ -270,7 +270,7 @@ pub struct DockerDiskUsage {
     pub containers_bytes: u64,
     pub volumes_bytes: u64,
     pub build_cache_bytes: u64,
-    /// Sizes reported under any other type so the total stays consistent.
+    /// Размеры всех прочих типов, чтобы сумма сходилась.
     pub other_bytes: u64,
     pub total_bytes: u64,
     pub reclaimable_bytes: u64,
@@ -714,4 +714,69 @@ pub struct CommandResult {
     pub stderr: String,
     pub exit_code: i32,
     pub error: Option<String>,
+}
+
+/// Как заканчиваются строки в файле, открытом в редакторе. Сам редактор
+/// всегда видит LF; это значение говорит, что записать обратно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+/// Файл с сервера, открытый для правки. `sha256` обозначает прочитанную
+/// версию и возвращается при сохранении.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileContent {
+    pub content: String,
+    pub sha256: String,
+    pub line_ending: LineEnding,
+}
+
+/// Что произошло с файлом, который приложение пыталось записать. Передаётся
+/// данными, а не строкой ошибки, чтобы текст с сервера не мог это изобразить.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteWriteResult {
+    Saved {
+        sha256: String,
+        in_place: bool,
+    },
+    /// Файл изменился на сервере; `current` — его нынешняя сумма или `None`,
+    /// если файл удалён. Ничего не записано.
+    Changed {
+        current: Option<String>,
+    },
+    Refused {
+        message: String,
+    },
+    Restored {
+        backup: String,
+    },
+    Damaged {
+        backup: String,
+    },
+    Unknown {
+        message: String,
+    },
+}
+
+/// Результат добавления или удаления SSH-ключа в `authorized_keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum KeyActionResult {
+    Done,
+    AlreadyPresent,
+    NotFound,
+    /// После удаления не осталось бы ни одного ключа. Ничего не записано;
+    /// вызов повторяют с `confirm_last`, когда пользователь согласился.
+    LastKey,
+    /// Файл изменился на сервере за время правки. Ничего не записано.
+    Changed,
 }

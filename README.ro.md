@@ -118,7 +118,7 @@ Parola sudo este trimisă prin stdin și nu apare în lista de procese a serveru
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfață în TypeScript, fără framework | Puține dependențe, compilare simplă | Fiecare schimbare redesenează tot ecranul, iar `main.ts` a crescut mult: urmează să fie împărțit |
+| Interfață în TypeScript, fără framework | Puține dependențe, compilare simplă | Fiecare schimbare redesenează tot ecranul, iar `main.ts` a crescut mult. Interfața va fi mutată pe Vue 3, ecran cu ecran |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -131,7 +131,7 @@ Parola sudo este trimisă prin stdin și nu apare în lista de procese a serveru
 | Backend | Rust 1.88+, `ssh2` (libssh2) |
 | Interfață | TypeScript 5.9, Vite 7, xterm.js, CSS simplu |
 | Stocare | SQLite (`rusqlite`), fișierul cu secrete: Argon2id și AES-256-GCM |
-| Verificare | `tsc`, `cargo check`, servere de test Alpine în Docker |
+| Verificare | `tsc`, `cargo check`, `cargo test`, containere Alpine și Debian în Docker |
 
 ## Pornire rapidă
 
@@ -161,9 +161,11 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 ```bash
 npm run check                                            # interfața și verificarea Rust
 cargo clippy --manifest-path src-tauri/Cargo.toml        # linter Rust
+cargo test --manifest-path src-tauri/Cargo.toml          # teste unitare Rust
+./scripts/test-remote-writes.sh                          # scripturile de scriere pe server, în Docker
 ```
 
-Deocamdată aproape că nu există teste automate: `cargo test --manifest-path src-tauri/Cargo.toml` verifică doar marcajele cron. Restul verificați-l pe serverele de test.
+Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Restul verificați-l pe serverele de test.
 
 Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. Serverbox, aplicația originală, își ține datele în alt dosar, așa că cele două nu se influențează.
 
@@ -182,8 +184,13 @@ servmgrbox/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră, import din ~/.ssh/config
 │   │   ├── ssh.rs            # conexiuni, cheile serverelor, executarea comenzilor, sudo
-│   │   ├── providers.rs      # sumar, procese, servicii, fișiere, Docker, cron, pachete, utilizatori, loguri
-│   │   ├── tier3.rs          # Compose, firewall, chei SSH, actualizări, acțiuni rapide
+│   │   ├── remote_write.rs   # înlocuirea sigură a fișierelor pe server
+│   │   ├── scripts/          # scripturi POSIX sh care rulează pe server
+│   │   ├── file_editor.rs    # editorul de fișiere: citirea și salvarea textului
+│   │   ├── cron_jobs.rs      # sarcini cron
+│   │   ├── authorized_keys.rs # chei SSH
+│   │   ├── providers.rs      # sumar, procese, servicii, fișiere, Docker, pachete, utilizatori, loguri
+│   │   ├── tier3.rs          # Compose, firewall, actualizări, acțiuni rapide
 │   │   ├── disk.rs           # analiza spațiului pe disc
 │   │   ├── terminal.rs       # terminale
 │   │   ├── log_stream.rs     # loguri în timp real
@@ -192,7 +199,7 @@ servmgrbox/
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # modele de date
 │   └── icons/                # pictogramele aplicației
-├── scripts/                  # servere SSH de test în Docker
+├── scripts/                  # servere SSH de test și verificarea scripturilor de scriere în Docker
 └── docs/
     ├── AUDIT.md              # erorile găsite și planul de lucru (în rusă)
     ├── brand/                # logouri, simbol, imagini pentru linkuri
@@ -208,7 +215,8 @@ servmgrbox/
 - [ ] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
 - [ ] SOCKS5 pe macOS: acum nu funcționează
 - [ ] Teste automate și CI
-- [ ] Împărțirea `main.ts` și `providers.rs` în module
+- [ ] Împărțirea `providers.rs` în module
+- [ ] Mutarea interfeței pe Vue 3, ecran cu ecran
 - [ ] Programe de instalare proprii
 
 Detaliile și ordinea lucrărilor sunt în [raportul de audit](docs/AUDIT.md).

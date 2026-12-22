@@ -1,0 +1,933 @@
+//! Раздел «Cron»: список задач и изменение crontab подключённого пользователя.
+//!
+//! Crontab правится на уровне байтов: в нём могут быть комментарии в любой
+//! кодировке, и строка, которую приложение не трогает, должна вернуться
+//! неизменной. Задача определяется содержимым своей строки, поэтому действие
+//! не может попасть в другую строку, чем та, что видел пользователь.
+//!
+//! Запись идёт через `scripts/replace_crontab.sh`: скрипт ставит новый
+//! crontab, только если текущий остался таким, каким был прочитан.
+
+use crate::models::{CronJob, CronJobInput};
+use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
+use crate::ssh::{sanitize_remote_message, with_client, RawOutput, SshClient, COMMAND_TIMEOUT};
+use crate::storage::Store;
+use ::cron::Schedule;
+use chrono::Utc;
+use std::str::FromStr;
+use uuid::Uuid;
+
+/// Скрипт установки crontab. Тот же файл запускают сценарии в
+/// `scripts/remote-writes/`.
+const INSTALL_SCRIPT: &str = include_str!("scripts/replace_crontab.sh");
+/// Предел размера crontab. Обрезанный crontab править нельзя.
+const CRONTAB_LIMIT_BYTES: usize = 1024 * 1024;
+/// Ставится перед задачей, чтобы отключить её, не удаляя из файла.
+const DISABLED: &[u8] = b"# SERVMGRBOX_DISABLED ";
+/// Та же отметка в написании Serverbox, проекта-предка.
+const LEGACY_DISABLED: &[u8] = b"# SERVERBOX_DISABLED ";
+/// Метки с идентификатором, которые прежние версии дописывали к задаче. Они
+/// распознаются и скрываются из команды, но больше не записываются.
+const ID_MARKS: [&[u8]; 2] = [b" # servmgrbox:", b" # serverbox:"];
+/// Сообщение о том, что строки задачи в прежнем виде больше нет.
+const GONE: &str = "That cron job is no longer in the crontab in the form shown here. Refresh the list and try again.";
+
+/// Задача из crontab пользователя в том виде, в каком её показывает приложение.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserJob {
+    /// Идентификатор строки: её контрольная сумма и номер среди одинаковых.
+    id: String,
+    schedule: String,
+    /// Команда как записана, со всеми внутренними пробелами. Байты не в
+    /// UTF-8 показываются символами замены.
+    command: String,
+    enabled: bool,
+}
+
+/// Одно изменение crontab.
+enum Change<'a> {
+    /// Дописать новую строку задачи.
+    Add {
+        line: &'a str,
+    },
+    /// Заменить задачу с этим идентификатором новой строкой.
+    Replace {
+        id: &'a str,
+        line: &'a str,
+    },
+    Delete {
+        id: &'a str,
+    },
+    Enable {
+        id: &'a str,
+    },
+    Disable {
+        id: &'a str,
+    },
+}
+
+/// Удалось ли поставить новый crontab.
+#[derive(Debug, PartialEq, Eq)]
+enum Install {
+    Written,
+    /// Crontab не тот, что был прочитан мгновение назад; ничего не записано.
+    Changed,
+}
+
+/// Превращает текущий crontab в новый или объясняет, почему это невозможно.
+type CrontabEdit<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, String> + 'a;
+
+/// Разбирает ответ сервера на `crontab -l`.
+///
+/// `Ok(None)` означает, что crontab у пользователя нет, и только если сервер
+/// сказал именно это. Любой другой сбой — ошибка: принять его за «пусто»
+/// значило бы стереть все задачи следующей записью.
+fn listing(output: &RawOutput) -> Result<Option<Vec<u8>>, String> {
+    if output.truncated {
+        return Err("The crontab is too large to edit safely from the app".to_string());
+    }
+    if output.exit_code == 0 {
+        return Ok(Some(output.stdout.clone()));
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.trim();
+    if output.stdout.is_empty() && says_no_crontab(said) {
+        return Ok(None);
+    }
+    let said = sanitize_remote_message(said);
+    Err(if said.is_empty() {
+        format!(
+            "Could not read the crontab: the server answered with exit status {} and no message. Nothing was changed.",
+            output.exit_code
+        )
+    } else {
+        format!("Could not read the crontab, so nothing was changed. The server said: {said}")
+    })
+}
+
+/// Узнаёт ответы, означающие «у пользователя ещё нет crontab».
+///
+/// Vixie cron и cronie печатают `no crontab for USER`, BusyBox печатает
+/// `crontab: can't open 'USER': No such file or directory`. По коду выхода
+/// это не отличить: BusyBox возвращает 1 и при сломанном каталоге заданий.
+fn says_no_crontab(message: &str) -> bool {
+    if message.contains('\n') {
+        return false;
+    }
+    let message = message.strip_prefix("crontab: ").unwrap_or(message);
+    message.starts_with("no crontab for ")
+        || (message.starts_with("can't open '")
+            && message.ends_with("': No such file or directory"))
+}
+
+/// Строки crontab вместе с их переводами строки.
+fn lines(crontab: &[u8]) -> impl Iterator<Item = &[u8]> {
+    crontab.split_inclusive(|byte| *byte == b'\n')
+}
+
+/// Строка без завершающего перевода строки.
+fn without_newline(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\n").unwrap_or(line)
+}
+
+/// Снимает отметку отключённой задачи. `None`, если отметки нет.
+fn strip_disabled(line: &[u8]) -> Option<&[u8]> {
+    let line = line.trim_ascii_start();
+    line.strip_prefix(DISABLED)
+        .or_else(|| line.strip_prefix(LEGACY_DISABLED))
+}
+
+/// Делит строку задачи на пять полей расписания и остаток. Остаток
+/// возвращается точно как записан. `None` для комментариев, переменных и
+/// строк, которые не являются задачей из пяти полей.
+fn split_job(line: &[u8]) -> Option<(String, &[u8])> {
+    let mut rest = line.trim_ascii_start();
+    if rest.is_empty() || rest[0] == b'#' {
+        return None;
+    }
+    // `NAME=value` задаёт переменную, это не задача.
+    if rest.contains(&b'=') && !rest.iter().any(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let end = rest.iter().position(u8::is_ascii_whitespace)?;
+        fields.push(std::str::from_utf8(&rest[..end]).ok()?);
+        rest = rest[end..].trim_ascii_start();
+    }
+    let command = rest.trim_ascii_end();
+    if command.is_empty() {
+        return None;
+    }
+    Some((fields.join(" "), command))
+}
+
+/// Убирает из конца команды метку, оставленную прежней версией. Обычный
+/// комментарий пользователя меткой не считается.
+fn without_id_mark(command: &[u8]) -> &[u8] {
+    for mark in ID_MARKS {
+        if let Some(position) = command
+            .windows(mark.len())
+            .rposition(|window| window == mark)
+        {
+            let id = &command[position + mark.len()..];
+            if id.starts_with(b"user:") && !id.iter().any(u8::is_ascii_whitespace) {
+                return command[..position].trim_ascii_end();
+            }
+        }
+    }
+    command
+}
+
+/// Разобранная строка задачи.
+struct Parsed<'a> {
+    schedule: String,
+    command: &'a [u8],
+    enabled: bool,
+}
+
+/// Разбирает строку crontab как задачу. `None`, если это не задача.
+fn parse(line: &[u8]) -> Option<Parsed<'_>> {
+    let line = without_newline(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let (enabled, body) = match strip_disabled(line) {
+        Some(body) => (false, body),
+        None => (true, line),
+    };
+    let (schedule, command) = split_job(body)?;
+    Some(Parsed {
+        schedule,
+        command: without_id_mark(command),
+        enabled,
+    })
+}
+
+/// Идентификаторы всех строк по порядку: контрольная сумма строки и её номер
+/// среди одинаковых. Строка, изменённая на сервере, получает новый
+/// идентификатор, и действие, нацеленное на прежний, ничего не находит.
+fn line_ids(crontab: &[u8]) -> Vec<String> {
+    let mut seen = std::collections::HashMap::new();
+    lines(crontab)
+        .map(|line| {
+            let sum = sha256_hex(without_newline(line));
+            let occurrence = seen.entry(sum.clone()).or_insert(0usize);
+            let id = format!("user:{sum}:{occurrence}");
+            *occurrence += 1;
+            id
+        })
+        .collect()
+}
+
+/// Задачи пользователя в порядке их следования в crontab.
+fn user_jobs(crontab: &[u8]) -> Vec<UserJob> {
+    lines(crontab)
+        .zip(line_ids(crontab))
+        .filter_map(|(line, id)| {
+            let parsed = parse(line)?;
+            Some(UserJob {
+                id,
+                schedule: parsed.schedule,
+                command: String::from_utf8_lossy(parsed.command).to_string(),
+                enabled: parsed.enabled,
+            })
+        })
+        .collect()
+}
+
+/// Собирает строку задачи. У команды обрезаются только края; всё внутри неё
+/// записывается так, как введено.
+fn job_line(schedule: &str, command: &str, enabled: bool) -> String {
+    let schedule = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = format!("{schedule} {}", command.trim());
+    if enabled {
+        line
+    } else {
+        format!("{}{line}", String::from_utf8_lossy(DISABLED))
+    }
+}
+
+/// Применяет одно изменение и возвращает новый crontab. Все остальные строки
+/// копируются байт в байт. Ошибка, если строки задачи в прежнем виде нет.
+fn apply(crontab: &[u8], change: &Change<'_>) -> Result<Vec<u8>, String> {
+    let mut updated = Vec::with_capacity(crontab.len() + 128);
+    let id = match change {
+        Change::Add { line } => {
+            updated.extend_from_slice(crontab);
+            // Последняя строка без перевода строки иначе склеилась бы с новой.
+            if !updated.is_empty() && !updated.ends_with(b"\n") {
+                updated.push(b'\n');
+            }
+            updated.extend_from_slice(line.as_bytes());
+            updated.push(b'\n');
+            return Ok(updated);
+        }
+        Change::Replace { id, .. }
+        | Change::Delete { id }
+        | Change::Enable { id }
+        | Change::Disable { id } => *id,
+    };
+    let mut found = false;
+    for (line, line_id) in lines(crontab).zip(line_ids(crontab)) {
+        if line_id != id || parse(line).is_none() {
+            updated.extend_from_slice(line);
+            continue;
+        }
+        found = true;
+        let text = without_newline(line);
+        match change {
+            Change::Delete { .. } => {}
+            Change::Replace { line: new, .. } => {
+                if std::str::from_utf8(text).is_err() {
+                    return Err("This job contains bytes that are not UTF-8 text, so editing it here would damage it. It can still be enabled, disabled or deleted; edit it in the terminal with crontab -e.".to_string());
+                }
+                updated.extend_from_slice(new.as_bytes());
+                updated.push(b'\n');
+            }
+            Change::Disable { .. } => {
+                if strip_disabled(text).is_none() {
+                    updated.extend_from_slice(DISABLED);
+                }
+                updated.extend_from_slice(text);
+                updated.push(b'\n');
+            }
+            Change::Enable { .. } => {
+                updated.extend_from_slice(strip_disabled(text).unwrap_or(text));
+                updated.push(b'\n');
+            }
+            Change::Add { .. } => unreachable!("handled before the loop"),
+        }
+    }
+    if found {
+        Ok(updated)
+    } else {
+        Err(GONE.to_string())
+    }
+}
+
+/// Читает код выхода `scripts/replace_crontab.sh`. Успехом считается только
+/// код 0 вместе со словом, которое печатает скрипт.
+fn interpret_install(status: i32, stdout: &str, stderr: &str) -> Result<Install, String> {
+    let said = sanitize_remote_message(stderr.trim());
+    let with = |text: &str| {
+        if said.is_empty() {
+            text.to_string()
+        } else {
+            format!("{text} The server said: {said}")
+        }
+    };
+    match (status, stdout.trim()) {
+        (0, "written") => Ok(Install::Written),
+        (10, _) => Ok(Install::Changed),
+        (11, _) => Err(with(
+            "The server is missing a program needed to change the crontab safely.",
+        )),
+        (12, _) => Err(with(
+            "The new crontab did not arrive whole, so nothing was changed.",
+        )),
+        (16, _) => Err(with(
+            "The server did not accept the new crontab, so nothing was changed.",
+        )),
+        (14, _) => Err(with(
+            "Installing the new crontab failed and the previous one was put back.",
+        )),
+        (15, backup) => Err(with(&format!(
+            "Installing the new crontab failed and the previous one could not be put back. A copy of it is on the server at {}.",
+            sanitize_remote_message(backup)
+        ))),
+        (2, "") => {
+            Err("The server could not run the crontab script, so nothing was changed.".to_string())
+        }
+        _ => Err(with("The connection dropped or the server gave no clear answer while the crontab was being installed, so it is not known whether it changed. Refresh the list to check.")),
+    }
+}
+
+/// Проверяет расписание из пяти полей. Воскресенье как `0` пока отклоняется:
+/// это известная ошибка (пункт 1.5 аудита).
+fn validate_cron(value: &str) -> Result<(), String> {
+    let fields = value.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 5 {
+        return Err("Cron schedules need exactly five fields".to_string());
+    }
+    Schedule::from_str(&format!("0 {value}"))
+        .map(|_| ())
+        .map_err(|_| "That cron expression is not valid".to_string())
+}
+
+/// Время следующего запуска в формате RFC 3339. `None`, если расписание
+/// разобрать не удалось. Только для показа: на сервере расписание исполняет
+/// сам cron.
+fn next_cron_run(value: &str) -> Option<String> {
+    Schedule::from_str(&format!("0 {value}"))
+        .ok()?
+        .upcoming(Utc)
+        .next()
+        .map(|time| time.to_rfc3339())
+}
+
+/// Словесное описание распространённых расписаний.
+fn human_cron(value: &str) -> String {
+    match value.trim() {
+        "* * * * *" => "Every minute",
+        "0 * * * *" => "Every hour",
+        "0 0 * * *" => "Every day at midnight",
+        "0 0 * * 0" => "Every Sunday at midnight",
+        "0 0 1 * *" => "On the first day of every month",
+        other if other.starts_with("*/") && other.ends_with(" * * * *") => {
+            "At a regular minute interval"
+        }
+        _ => "Custom schedule",
+    }
+    .to_string()
+}
+
+/// Crontab подключённого пользователя байт в байт, или `None`, если сервер
+/// сообщил, что его нет. Любой другой сбой чтения — ошибка.
+fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> {
+    let output = client.exec_raw(
+        "LC_ALL=C crontab -l",
+        None,
+        Some(CRONTAB_LIMIT_BYTES),
+        COMMAND_TIMEOUT,
+        true,
+    )?;
+    listing(&output)
+}
+
+/// Читает crontab, применяет к нему `edit` и ставит результат, если crontab
+/// не изменился на сервере за это время.
+///
+/// Новый crontab загружается во временный файл в домашнем каталоге, доступный
+/// только владельцу. При отмене до запуска скрипта файл удаляется; сам скрипт
+/// выполняется до конца.
+fn change_user_crontab(client: &mut SshClient, edit: &CrontabEdit<'_>) -> Result<(), String> {
+    let current = read_user_crontab(client)?;
+    let updated = edit(current.as_deref().unwrap_or_default())?;
+    let expect = match &current {
+        Some(bytes) => sha256_hex(bytes),
+        None => "absent".to_string(),
+    };
+    let verify = format!("sha256:{}", sha256_hex(&updated));
+
+    let mut remote = SshRemote::new(client)?;
+    let staging = remote
+        .home()?
+        .join(format!(".servmgrbox-crontab-{}.tmp", Uuid::new_v4()));
+    let uploaded = remote.create_private(&staging).and_then(|mut writer| {
+        writer
+            .write_all(&updated)
+            .and_then(|()| writer.flush())
+            .map_err(|error| format!("Could not upload the new crontab: {error}"))
+    });
+    if let Err(error) = uploaded.and_then(|()| remote.check_cancelled()) {
+        remote.remove(&staging);
+        return Err(error);
+    }
+    let staging_argument = staging.to_string_lossy().to_string();
+    let (status, stdout, stderr) = remote
+        .run_script(INSTALL_SCRIPT, &[&staging_argument, &expect, &verify])
+        .map_err(|error| {
+            format!("The connection dropped while the crontab was being installed, so it is not known whether it changed. Refresh the list to check. ({error})")
+        })?;
+    match interpret_install(status, &stdout, &stderr)? {
+        Install::Written => Ok(()),
+        Install::Changed => Err("The crontab changed on the server while it was being edited, so nothing was written. Refresh the list and try again.".to_string()),
+    }
+}
+
+/// Список задач: crontab пользователя (можно править) и системные файлы
+/// `/etc/crontab` и `/etc/cron.d/*` (только чтение).
+pub fn cron_jobs(
+    store: &Store,
+    server_id: &str,
+    operation_id: Option<&str>,
+) -> Result<Vec<CronJob>, String> {
+    with_client(store, server_id, operation_id, |client, profile| {
+        // Crontab, который не удалось прочитать, показывается здесь пустым.
+        // Любая попытка его изменить читает его заново и сообщает о сбое.
+        let user_crontab = read_user_crontab(client).ok().flatten().unwrap_or_default();
+        let mut jobs = user_jobs(&user_crontab)
+            .into_iter()
+            .map(|job| CronJob {
+                id: job.id,
+                source: "User crontab".to_string(),
+                user: profile.username.clone(),
+                human_schedule: human_cron(&job.schedule),
+                next_run: next_cron_run(&job.schedule),
+                schedule: job.schedule,
+                command: job.command,
+                enabled: job.enabled,
+                editable: true,
+            })
+            .collect::<Vec<_>>();
+        let system = client.exec(
+            "for f in /etc/crontab /etc/cron.d/*; do [ -r \"$f\" ] || continue; awk -v f=\"$f\" 'NF { print f \"\\t\" $0 }' \"$f\"; done",
+        )?.stdout;
+        for (index, line) in system.lines().enumerate() {
+            let Some((source, cron_line)) = line.split_once('\t') else {
+                continue;
+            };
+            let trimmed = cron_line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.contains('=') && !trimmed.contains(' ')
+            {
+                continue;
+            }
+            let fields = trimmed.split_whitespace().collect::<Vec<_>>();
+            if fields.len() < 7 {
+                continue;
+            }
+            let schedule = fields[..5].join(" ");
+            jobs.push(CronJob {
+                id: format!("system:{source}:{index}"),
+                source: source.to_string(),
+                user: fields[5].to_string(),
+                command: fields[6..].join(" "),
+                enabled: true,
+                human_schedule: human_cron(&schedule),
+                next_run: next_cron_run(&schedule),
+                schedule,
+                editable: false,
+            });
+        }
+        Ok(jobs)
+    })
+}
+
+/// Добавляет задачу (без `id`) или заменяет существующую (с `id` из списка).
+///
+/// Меняется только crontab подключённого пользователя. Остальные строки
+/// остаются прежними; если задачу или crontab изменили на сервере, ничего не
+/// записывается и возвращается ошибка с объяснением.
+pub fn save_cron_job(
+    store: &Store,
+    server_id: &str,
+    input: &CronJobInput,
+    operation_id: Option<&str>,
+) -> Result<(), String> {
+    validate_cron(&input.schedule)?;
+    if input.command.trim().is_empty()
+        || input.command.contains('\n')
+        || input.command.contains('\r')
+    {
+        return Err("Enter a single-line cron command".to_string());
+    }
+    if input
+        .id
+        .as_deref()
+        .is_some_and(|id| !id.starts_with("user:"))
+    {
+        return Err("System cron files are read-only here".to_string());
+    }
+    let line = job_line(&input.schedule, &input.command, input.enabled);
+    with_client(store, server_id, operation_id, |client, _| {
+        change_user_crontab(client, &|current| {
+            let change = match input.id.as_deref() {
+                Some(id) => Change::Replace { id, line: &line },
+                None => Change::Add { line: &line },
+            };
+            apply(current, &change)
+        })
+    })
+}
+
+/// Удаляет, включает или отключает задачу пользователя. Отключённая задача
+/// остаётся в crontab закомментированной строкой.
+pub fn cron_action(
+    store: &Store,
+    server_id: &str,
+    id: &str,
+    action: &str,
+    operation_id: Option<&str>,
+) -> Result<(), String> {
+    if !id.starts_with("user:") || !matches!(action, "delete" | "enable" | "disable") {
+        return Err("Unsupported cron action".to_string());
+    }
+    with_client(store, server_id, operation_id, |client, _| {
+        change_user_crontab(client, &|current| {
+            let change = match action {
+                "delete" => Change::Delete { id },
+                "enable" => Change::Enable { id },
+                _ => Change::Disable { id },
+            };
+            apply(current, &change)
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ответ сервера на `crontab -l`.
+    fn output(exit_code: i32, stdout: &[u8], stderr: &str) -> RawOutput {
+        RawOutput {
+            stdout: stdout.to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+            exit_code,
+            truncated: false,
+        }
+    }
+
+    /// Crontab как текст, для сравнения в проверках.
+    fn text(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Идентификатор задачи с такой командой.
+    fn id_of(crontab: &[u8], command: &str) -> String {
+        user_jobs(crontab)
+            .into_iter()
+            .find(|job| job.command == command)
+            .unwrap_or_else(|| panic!("no job runs {command}"))
+            .id
+    }
+
+    #[test]
+    fn a_readable_crontab_is_returned_as_is() {
+        let raw = b"MAILTO=ops\n# \xEA\xEE\xEC\xEC\xE5\xED\xF2\n0 1 * * * /backup\n";
+        assert_eq!(listing(&output(0, raw, "")).unwrap().unwrap(), raw);
+        assert_eq!(listing(&output(0, b"", "")).unwrap().unwrap(), b"");
+    }
+
+    #[test]
+    fn only_the_known_replies_mean_there_is_no_crontab() {
+        for reply in [
+            "no crontab for root\n",
+            "crontab: no crontab for deploy\n",
+            "crontab: can't open 'root': No such file or directory\n",
+        ] {
+            assert_eq!(listing(&output(1, b"", reply)).unwrap(), None, "{reply}");
+        }
+    }
+
+    #[test]
+    fn any_other_failure_to_read_is_an_error_not_an_empty_crontab() {
+        for (code, reply) in [
+            (1, "crontab: must be suid to work properly\n"),
+            (1, "crontab: can't change directory to '/var/spool/cron/crontabs': No such file or directory\n"),
+            (1, ""),
+            (127, "sh: crontab: not found\n"),
+            (1, "You (deploy) are not allowed to use this program (crontab)\n"),
+            (255, "no crontab for root\nand something else\n"),
+        ] {
+            let error = listing(&output(code, b"", reply)).unwrap_err();
+            assert!(error.contains("Could not read the crontab"), "{reply}: {error}");
+        }
+        // Вывод вместе со сбоем тоже не означает «crontab нет».
+        assert!(listing(&output(1, b"0 1 * * * /x\n", "no crontab for root\n")).is_err());
+    }
+
+    #[test]
+    fn a_crontab_cut_off_by_the_output_limit_is_refused() {
+        let mut cut = output(0, b"0 1 * * * /backup\n", "");
+        cut.truncated = true;
+        assert!(listing(&cut).unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn jobs_are_listed_with_their_command_exactly_as_written() {
+        let crontab = b"# nightly\nMAILTO=ops@example.com\n\n0 1 * * * echo \"a   b\"  |  tee /tmp/x\n*/5  *\t* * *   /usr/bin/flock -n /run/x.lock  /opt/job\n@reboot /skipped\n";
+        let jobs = user_jobs(crontab);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].schedule, "0 1 * * *");
+        assert_eq!(jobs[0].command, "echo \"a   b\"  |  tee /tmp/x");
+        assert_eq!(jobs[1].schedule, "*/5 * * * *");
+        assert_eq!(jobs[1].command, "/usr/bin/flock -n /run/x.lock  /opt/job");
+        assert!(jobs.iter().all(|job| job.enabled));
+    }
+
+    #[test]
+    fn marks_from_older_versions_are_read_and_hidden() {
+        for (id_mark, disabled) in [
+            (" # servmgrbox:", "# SERVMGRBOX_DISABLED "),
+            (" # serverbox:", "# SERVERBOX_DISABLED "),
+        ] {
+            let line = format!("0 1 * * * /backup{id_mark}user:42");
+            let jobs = user_jobs(format!("{line}\n{disabled}{line}\n").as_bytes());
+            assert_eq!(jobs.len(), 2);
+            for (job, enabled) in jobs.iter().zip([true, false]) {
+                assert_eq!(job.command, "/backup");
+                assert_eq!(job.enabled, enabled);
+            }
+        }
+        // Настоящий комментарий в конце команды меткой не считается.
+        let jobs = user_jobs(b"0 1 * * * /backup # servmgrbox: keep this note\n");
+        assert_eq!(jobs[0].command, "/backup # servmgrbox: keep this note");
+    }
+
+    #[test]
+    fn editing_a_job_drops_the_old_mark_and_keeps_inner_spaces() {
+        let crontab = b"0 1 * * * echo \"a   b\" # serverbox:user:42\n";
+        let id = id_of(crontab, "echo \"a   b\"");
+        let line = job_line("0  2 * * *", "  echo \"a   b\"  ", true);
+        let updated = apply(
+            crontab,
+            &Change::Replace {
+                id: &id,
+                line: &line,
+            },
+        )
+        .unwrap();
+        assert_eq!(text(updated), "0 2 * * * echo \"a   b\"\n");
+        assert_eq!(
+            job_line("0 2 * * *", "/backup", false),
+            "# SERVMGRBOX_DISABLED 0 2 * * * /backup"
+        );
+    }
+
+    #[test]
+    fn an_action_follows_its_job_when_lines_shift() {
+        let listed = b"0 1 * * * /first\n0 2 * * * /second\n";
+        let id = id_of(listed, "/second");
+        // После загрузки списка кто-то добавил строку в начало.
+        let now = b"MAILTO=ops\n0 1 * * * /first\n0 2 * * * /second\n";
+        let updated = apply(now, &Change::Delete { id: &id }).unwrap();
+        assert_eq!(text(updated), "MAILTO=ops\n0 1 * * * /first\n");
+    }
+
+    #[test]
+    fn a_job_changed_on_the_server_is_not_touched() {
+        let listed = b"0 1 * * * /backup --fast\n0 2 * * * /other\n";
+        let id = id_of(listed, "/backup --fast");
+        let now = b"0 1 * * * /backup --full\n0 2 * * * /other\n";
+        for change in [
+            Change::Delete { id: &id },
+            Change::Disable { id: &id },
+            Change::Replace {
+                id: &id,
+                line: "0 3 * * * /x",
+            },
+        ] {
+            assert!(apply(now, &change)
+                .unwrap_err()
+                .contains("no longer in the crontab"));
+        }
+        assert!(apply(b"", &Change::Delete { id: &id }).is_err());
+    }
+
+    #[test]
+    fn two_jobs_sharing_an_old_mark_are_separate_jobs() {
+        // Прежняя версия могла записать один идентификатор двум разным задачам.
+        let crontab = b"0 1 * * * /first # servmgrbox:user:line:0\n0 2 * * * /second # servmgrbox:user:line:0\n";
+        let jobs = user_jobs(crontab);
+        assert_ne!(jobs[0].id, jobs[1].id);
+        let updated = apply(crontab, &Change::Delete { id: &jobs[0].id }).unwrap();
+        assert_eq!(
+            text(updated),
+            "0 2 * * * /second # servmgrbox:user:line:0\n"
+        );
+    }
+
+    #[test]
+    fn identical_lines_are_told_apart_by_position() {
+        let crontab = b"0 1 * * * /same\n# note\n0 1 * * * /same\n";
+        let jobs = user_jobs(crontab);
+        assert_ne!(jobs[0].id, jobs[1].id);
+        let updated = apply(crontab, &Change::Disable { id: &jobs[1].id }).unwrap();
+        assert_eq!(
+            text(updated),
+            "0 1 * * * /same\n# note\n# SERVMGRBOX_DISABLED 0 1 * * * /same\n"
+        );
+    }
+
+    #[test]
+    fn other_lines_keep_bytes_that_are_not_utf8() {
+        // «# комментарий» в CP1251, затем задача, затем задача с CP1251 внутри.
+        let mut crontab =
+            b"# \xEA\xEE\xEC\xEC\xE5\xED\xF2\xE0\xF0\xE8\xE9\r\nPATH=/usr/bin\n".to_vec();
+        crontab.extend_from_slice(b"0 1 * * * /backup\n0 2 * * * echo \xEF\xF0\xE8\xE2\xE5\xF2\n");
+        let id = id_of(&crontab, "/backup");
+        let updated = apply(
+            &crontab,
+            &Change::Replace {
+                id: &id,
+                line: "0 5 * * * /backup",
+            },
+        )
+        .unwrap();
+        let expected = [
+            &b"# \xEA\xEE\xEC\xEC\xE5\xED\xF2\xE0\xF0\xE8\xE9\r\nPATH=/usr/bin\n"[..],
+            b"0 5 * * * /backup\n0 2 * * * echo \xEF\xF0\xE8\xE2\xE5\xF2\n",
+        ]
+        .concat();
+        assert_eq!(updated, expected);
+        let added = apply(
+            &crontab,
+            &Change::Add {
+                line: "0 6 * * * /new",
+            },
+        )
+        .unwrap();
+        assert!(added.starts_with(&crontab));
+        assert!(added.ends_with(b"\n0 6 * * * /new\n"));
+    }
+
+    #[test]
+    fn a_job_that_is_not_utf8_can_be_toggled_and_deleted_but_not_edited() {
+        let crontab = b"0 1 * * * /backup\n0 2 * * * echo \xEF\xF0\xE8\xE2\xE5\xF2\n";
+        let id = user_jobs(crontab)[1].id.clone();
+        let error = apply(
+            crontab,
+            &Change::Replace {
+                id: &id,
+                line: "0 3 * * * /x",
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("not UTF-8"), "{error}");
+        let disabled = apply(crontab, &Change::Disable { id: &id }).unwrap();
+        assert_eq!(
+            disabled,
+            b"0 1 * * * /backup\n# SERVMGRBOX_DISABLED 0 2 * * * echo \xEF\xF0\xE8\xE2\xE5\xF2\n"
+        );
+        let id = user_jobs(&disabled)[1].id.clone();
+        assert_eq!(
+            apply(&disabled, &Change::Enable { id: &id }).unwrap(),
+            crontab
+        );
+        assert_eq!(
+            apply(&disabled, &Change::Delete { id: &id }).unwrap(),
+            b"0 1 * * * /backup\n"
+        );
+    }
+
+    #[test]
+    fn adding_to_a_crontab_without_a_final_newline_starts_a_new_line() {
+        let updated = apply(
+            b"0 1 * * * /backup",
+            &Change::Add {
+                line: "0 2 * * * /new",
+            },
+        )
+        .unwrap();
+        assert_eq!(text(updated), "0 1 * * * /backup\n0 2 * * * /new\n");
+        let first = apply(
+            b"",
+            &Change::Add {
+                line: "0 2 * * * /new",
+            },
+        )
+        .unwrap();
+        assert_eq!(text(first), "0 2 * * * /new\n");
+    }
+
+    #[test]
+    fn disabling_and_enabling_brings_back_the_same_line() {
+        let crontab = b"0 1 * * * echo \"a   b\"\n";
+        let id = id_of(crontab, "echo \"a   b\"");
+        let disabled = apply(crontab, &Change::Disable { id: &id }).unwrap();
+        let jobs = user_jobs(&disabled);
+        assert!(!jobs[0].enabled);
+        assert_eq!(jobs[0].command, "echo \"a   b\"");
+        let enabled = apply(&disabled, &Change::Enable { id: &jobs[0].id }).unwrap();
+        assert_eq!(enabled, crontab);
+        // Комментарий и переменная никогда не совпадают с задачей.
+        let ids = line_ids(b"# note\nMAILTO=x\n");
+        assert!(apply(b"# note\nMAILTO=x\n", &Change::Delete { id: &ids[0] }).is_err());
+    }
+
+    #[test]
+    fn the_install_script_status_is_read_strictly() {
+        assert_eq!(interpret_install(0, "written\n", ""), Ok(Install::Written));
+        assert_eq!(interpret_install(10, "", ""), Ok(Install::Changed));
+        assert!(interpret_install(0, "", "")
+            .unwrap_err()
+            .contains("not known"));
+        assert!(interpret_install(16, "", "bad minute\n")
+            .unwrap_err()
+            .contains("bad minute"));
+        assert!(interpret_install(15, "/home/a/.x.cur\n", "")
+            .unwrap_err()
+            .contains("/home/a/.x.cur"));
+        assert!(interpret_install(137, "written", "")
+            .unwrap_err()
+            .contains("not known"));
+    }
+
+    #[test]
+    fn schedules_need_five_valid_fields() {
+        assert!(validate_cron("0 1 * * *").is_ok());
+        assert!(validate_cron("0 1 * *").is_err());
+        assert!(validate_cron("61 1 * * *").is_err());
+    }
+}
+
+/// Сквозные тесты на настоящем sshd; как их запускать, описано в
+/// `remote_write::live_tests`.
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::remote_write::live_tests::sh;
+
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_cron_jobs_change_one_line_and_nothing_else() {
+        // Отдельный сервер, чтобы crontab root не пересекался с другими тестами.
+        let mut client = SshClient::connect_for_tests("127.0.0.1:2223", "root", "servmgrbox123")
+            .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
+        sh(&mut client, "crontab -r 2>/dev/null; true");
+        assert_eq!(read_user_crontab(&mut client).unwrap(), None);
+
+        // Первая задача создаёт crontab.
+        let first = job_line("0 1 * * *", "echo \"a   b\"", true);
+        change_user_crontab(&mut client, &|current| {
+            apply(current, &Change::Add { line: &first })
+        })
+        .unwrap();
+        assert_eq!(sh(&mut client, "crontab -l"), "0 1 * * * echo \"a   b\"");
+
+        // Кто-то вручную добавляет комментарий в CP1251 и вторую задачу.
+        sh(&mut client, "{ printf '# \\352\\356\\354\\354\\n'; crontab -l; echo '30 2 * * * /other'; } | crontab -");
+        let before = read_user_crontab(&mut client).unwrap().unwrap();
+        assert!(before.starts_with(b"# \xEA\xEE\xEC\xEC\n"));
+
+        // Правка расписания первой задачи меняет только её строку.
+        let jobs = user_jobs(&before);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].command, "echo \"a   b\"");
+        let edited = job_line("15 3 * * *", &jobs[0].command, true);
+        change_user_crontab(&mut client, &|current| {
+            apply(
+                current,
+                &Change::Replace {
+                    id: &jobs[0].id,
+                    line: &edited,
+                },
+            )
+        })
+        .unwrap();
+        let after = read_user_crontab(&mut client).unwrap().unwrap();
+        assert_eq!(
+            after,
+            b"# \xEA\xEE\xEC\xEC\n15 3 * * * echo \"a   b\"\n30 2 * * * /other\n"
+        );
+
+        // Прежний идентификатор больше ничего не называет: действие останавливается.
+        let stale = change_user_crontab(&mut client, &|current| {
+            apply(current, &Change::Delete { id: &jobs[0].id })
+        });
+        assert!(stale.unwrap_err().contains("no longer in the crontab"));
+        assert_eq!(read_user_crontab(&mut client).unwrap().unwrap(), after);
+
+        // Отключение и удаление второй задачи.
+        let other = user_jobs(&after)[1].id.clone();
+        change_user_crontab(&mut client, &|current| {
+            apply(current, &Change::Disable { id: &other })
+        })
+        .unwrap();
+        let disabled = read_user_crontab(&mut client).unwrap().unwrap();
+        assert!(disabled.ends_with(b"# SERVMGRBOX_DISABLED 30 2 * * * /other\n"));
+        let other = user_jobs(&disabled)[1].id.clone();
+        change_user_crontab(&mut client, &|current| {
+            apply(current, &Change::Delete { id: &other })
+        })
+        .unwrap();
+        assert_eq!(
+            read_user_crontab(&mut client).unwrap().unwrap(),
+            b"# \xEA\xEE\xEC\xEC\n15 3 * * * echo \"a   b\"\n"
+        );
+        assert_eq!(sh(&mut client, "ls -A ~ | grep -c servmgrbox || true"), "0");
+        sh(&mut client, "crontab -r");
+    }
+}

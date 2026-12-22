@@ -1,8 +1,12 @@
+mod authorized_keys;
 mod credentials;
+mod cron_jobs;
 mod disk;
+mod file_editor;
 mod log_stream;
 mod models;
 mod providers;
+mod remote_write;
 mod ssh;
 mod storage;
 mod terminal;
@@ -22,10 +26,10 @@ use tauri::{
 use terminal::TerminalSessions;
 use zeroize::Zeroizing;
 
-/// Structured error payloads serialized over the Tauri IPC boundary. Control
-/// flow (credential prompts, host-key review) is expressed as a typed `kind`
-/// instead of prose prefixes the frontend has to scrape out of strings —
-/// remote output can never forge one of these variants.
+/// Ошибка, которая уходит в интерфейс через границу Tauri IPC. Управление
+/// потоком (запрос пароля, проверка ключа хоста) выражено типизированным
+/// полем `kind`, а не текстовыми префиксами, которые интерфейсу пришлось бы
+/// вылавливать из строк: вывод сервера не может подделать ни один вариант.
 #[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "kind",
@@ -230,8 +234,9 @@ fn save_server(
         .as_deref()
         .and_then(|id| state.store.get_server(id).ok());
     let saved = state.store.save_server(&draft)?;
-    // Connectivity changes invalidate this server and every profile routed
-    // through it. Metadata-only edits must not disturb unrelated activity.
+    // Изменение параметров подключения сбрасывает соединения этого сервера и
+    // всех профилей, идущих через него. Правка одних метаданных не должна
+    // мешать посторонней работе.
     let changed = credentials_changed
         || !previous
             .as_ref()
@@ -305,19 +310,22 @@ fn duplicate_server(
     Ok(state.store.duplicate_server(&server_id)?)
 }
 
+/// Список задач cron подключённого пользователя и системных задач.
 #[tauri::command(async)]
 fn get_cron_jobs(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<CronJob>, AppError> {
-    Ok(providers::cron_jobs(
+    Ok(cron_jobs::cron_jobs(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// Добавляет или изменяет задачу в личном crontab пользователя. Остальные
+/// строки crontab не меняются; при расхождении с сервером ничего не пишется.
 #[tauri::command(async)]
 fn save_cron_job(
     state: State<'_, AppState>,
@@ -325,7 +333,7 @@ fn save_cron_job(
     input: CronJobInput,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::save_cron_job(
+    Ok(cron_jobs::save_cron_job(
         &state.store,
         &server_id,
         &input,
@@ -333,6 +341,7 @@ fn save_cron_job(
     )?)
 }
 
+/// Включает, отключает или удаляет задачу в личном crontab пользователя.
 #[tauri::command(async)]
 fn cron_action(
     state: State<'_, AppState>,
@@ -341,7 +350,7 @@ fn cron_action(
     action: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::cron_action(
+    Ok(cron_jobs::cron_action(
         &state.store,
         &server_id,
         &id,
@@ -540,32 +549,38 @@ fn firewall_action(
     )?)
 }
 
+/// Список ключей из `~/.ssh/authorized_keys` подключённого пользователя.
 #[tauri::command(async)]
 fn get_authorized_keys(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<AuthorizedKey>, AppError> {
-    Ok(tier3::authorized_keys(
+    Ok(authorized_keys::authorized_keys(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// Добавляет или удаляет ключ в `authorized_keys`. Удаление последнего ключа
+/// возвращает `LastKey` и ничего не пишет, пока вызов не повторён с
+/// `confirm_last`: интерфейс обязан спросить пользователя отдельно.
 #[tauri::command(async)]
 fn authorized_key_action(
     state: State<'_, AppState>,
     server_id: String,
     action: String,
     key: String,
+    confirm_last: Option<bool>,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(tier3::authorized_key_action(
+) -> Result<KeyActionResult, AppError> {
+    Ok(authorized_keys::authorized_key_action(
         &state.store,
         &server_id,
         &action,
         &key,
+        confirm_last.unwrap_or(false),
         operation_id.as_deref(),
     )?)
 }
@@ -1023,14 +1038,16 @@ fn list_remote_files(
     )?)
 }
 
+/// Открывает текстовый файл сервера в редакторе: текст с LF, вид переводов
+/// строки и SHA-256 прочитанной версии для последующего сохранения.
 #[tauri::command(async)]
 fn read_remote_file(
     state: State<'_, AppState>,
     server_id: String,
     path: String,
     operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(providers::read_file(
+) -> Result<RemoteFileContent, AppError> {
+    Ok(file_editor::read_file(
         &state.store,
         &server_id,
         &path,
@@ -1038,19 +1055,26 @@ fn read_remote_file(
     )?)
 }
 
+/// Сохраняет файл из редактора. `expected_sha256` — версия, которую читал
+/// редактор (`None`, если файла не было): при расхождении возвращается
+/// `Changed`, и файл на сервере остаётся нетронутым.
 #[tauri::command(async)]
 fn write_remote_file(
     state: State<'_, AppState>,
     server_id: String,
     path: String,
     content: String,
+    line_ending: LineEnding,
+    expected_sha256: Option<String>,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(providers::write_file(
+) -> Result<RemoteWriteResult, AppError> {
+    Ok(file_editor::write_file(
         &state.store,
         &server_id,
         &path,
         &content,
+        line_ending,
+        expected_sha256.as_deref(),
         operation_id.as_deref(),
     )?)
 }
@@ -1123,8 +1147,8 @@ fn cancel_operation(operation_id: String) -> Result<(), AppError> {
 
 #[tauri::command(async)]
 fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<(), AppError> {
-    // Explicit disconnect also closes independent forwarding sessions for this profile.
-    // Tunnel definitions remain saved and can be started again later.
+    // Явное отключение закрывает и отдельные сеансы проброса портов этого
+    // профиля. Описания туннелей остаются сохранёнными, их можно запустить снова.
     for tunnel in state.store.list_tunnels(&server_id)? {
         tunnels::stop(&tunnel.id)?;
     }

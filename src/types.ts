@@ -384,3 +384,27 @@ export interface SavedCommand { id: string; serverId?: string; name: string; com
 export interface TunnelConfig { id: string; serverId: string; name: string; kind: "local" | "remote" | "socks"; bindHost: string; bindPort: number; targetHost: string; targetPort: number; }
 export interface TunnelStatus { id: string; running: boolean; error?: string; }
 export interface CommandResult { serverId: string; serverName: string; stdout: string; stderr: string; exitCode: number; error?: string; }
+
+/** Вид переводов строки в файле; редактор всегда работает с LF. */
+export type LineEnding = "lf" | "crlf";
+
+/** Файл с сервера, открытый в редакторе; `sha256` обозначает прочитанную версию. */
+export interface RemoteFileContent {
+  content: string;
+  sha256: string;
+  lineEnding: LineEnding;
+}
+
+/** Что произошло с файлом, который приложение пыталось записать. */
+export type RemoteWriteResult =
+  | { status: "saved"; sha256: string; inPlace: boolean }
+  | { status: "changed"; current: string | null }
+  | { status: "refused"; message: string }
+  | { status: "restored"; backup: string }
+  | { status: "damaged"; backup: string }
+  | { status: "unknown"; message: string };
+
+/** Результат добавления или удаления SSH-ключа в `authorized_keys`. */
+export interface KeyActionResult {
+  status: "done" | "alreadyPresent" | "notFound" | "lastKey" | "changed";
+}
