@@ -1,5 +1,5 @@
-# Сценарии скриптов, которые только читают: overview.sh, container_list.sh и
-# service_list.sh.
+# Сценарии скриптов, которые только читают: overview.sh, capabilities.sh,
+# container_list.sh и service_list.sh.
 # Запускаются в одноразовом контейнере от root через scripts/test-access.sh.
 O=/scripts/overview.sh
 L=/scripts/container_list.sh
@@ -17,13 +17,11 @@ value() { part "$1" | awk -F '\t' -v key="$2" '$1 == key { print $2; exit }'; }
 echo "1. the overview"
 sh -s <$O >/tmp/overview 2>/tmp/err
 expect "nothing in stderr" "" "$(cat /tmp/err)"
-expect "every section" "profile capabilities memory storage uptime network cpu" \
+expect "every section" "profile memory storage uptime network cpu" \
   "$(sed -n 's/^__SERVMGRBOX_OVERVIEW_V1__//p' /tmp/overview | paste -s -d ' ' -)"
 expect "hostname" "$(hostname)" "$(value profile hostname)"
-if [ -e /etc/alpine-release ]; then manager=apk; tools=BusyBox; else manager=apt-get; tools=GNU; fi
-expect "package manager" $manager "$(value capabilities packageManager)"
-expect "coreutils" $tools "$(value capabilities coreutils)"
-expect "root" true "$(value capabilities root)"
+expect "kernel" "$(uname -r)" "$(value profile kernel)"
+expect "no placeholder" 0 "$(part profile | grep -ci 'unknown')"
 expect "memory" 1 "$(part memory | grep -c '^MemTotal:')"
 expect "the root disk" 1 "$(part storage | awk '$6 == "/"' | wc -l | tr -d ' ')"
 expect "uptime is a number" 1 "$(part uptime | sed -n 1p | grep -Ec '^[0-9]+$')"
@@ -140,5 +138,33 @@ expect "and has a reason" "Failed to list units: Connection refused" "$(cat /tmp
 SYSTEMD_RUN_DIR=/tmp/not-booted
 expect "a server without systemd" 0 "$(units 0 100)"
 expect "has no services" "" "$(cat /tmp/out)"
+
+echo "5. what the server has"
+C=/scripts/capabilities.sh
+# has KEY: значение строки «ключ, табуляция, значение» в пробе
+has() { awk -F '\t' -v key="$1" '$1 == key { print $2; exit }' /tmp/has; }
+# probe: выполнить пробу через stdin, как приложение; печатает код
+probe() { sh -s <$C >/tmp/has 2>/tmp/err; echo $?; }
+expect "exit status" 0 "$(probe)"
+expect "nothing in stderr" "" "$(cat /tmp/err)"
+expect "every line has a key and a value" 0 "$(grep -v '^$' /tmp/has | grep -vc '	')"
+if [ -e /etc/alpine-release ]; then manager=apk; tools=BusyBox; system='Alpine Linux'; else manager=apt-get; tools=GNU; system='Debian'; fi
+expect "package manager" $manager "$(has packageManager)"
+expect "coreutils" $tools "$(has coreutils)"
+expect "root" true "$(has root)"
+expect "architecture" "$(uname -m)" "$(has architecture)"
+expect "the system is named" 1 "$(has distro | grep -c "^$system")"
+# Подставной systemctl из сценария 4 лежит в PATH, но systemd не запущен.
+expect "systemctl alone is not systemd" 0 "$(grep -c '^command	systemctl$' /tmp/has)"
+mkdir -p /run/systemd/system
+expect "exit status with systemd" 0 "$(probe)"
+expect "a running systemd is found" 1 "$(grep -c '^command	systemctl$' /tmp/has)"
+rmdir /run/systemd/system
+# Сервер без описания системы.
+mv /etc/os-release /etc/os-release.kept
+[ ! -e /usr/lib/os-release ] || mv /usr/lib/os-release /usr/lib/os-release.kept
+expect "exit status without os-release" 0 "$(probe)"
+expect "the kernel names the system" "$(uname -s)" "$(has distro)"
+expect "the rest is still read" $manager "$(has packageManager)"
 
 exit $failed

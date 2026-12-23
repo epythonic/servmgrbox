@@ -206,6 +206,7 @@ export const ru = {
     names: {
       connect_server: "Подключение",
       get_dashboard: "Чтение обзора",
+      get_overview: "Чтение обзора",
       get_processes: "Чтение списка процессов",
       signal_process: "Сигнал процессу",
       get_services: "Чтение списка служб",

@@ -89,6 +89,10 @@ pub(crate) enum AppError {
     Cancelled {
         message: String,
     },
+    /// Подключиться не удалось; шаг, на котором подключение прервалось,
+    /// назначен самим приложением. В `Box`, чтобы редкая и крупная причина
+    /// не увеличивала ответ каждой команды.
+    ConnectionFailed(Box<ssh::ConnectionFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -123,6 +127,9 @@ impl From<String> for AppError {
         // внутри другого сообщения, отменой не считается.
         if value == ssh::OPERATION_CANCELLED {
             return AppError::Cancelled { message: value };
+        }
+        if let Some(failure) = ssh::ConnectionFailure::parse(&value) {
+            return AppError::ConnectionFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -915,6 +922,20 @@ fn get_dashboard(
     operation_id: Option<String>,
 ) -> Result<Vec<DashboardCard>, AppError> {
     Ok(overview::dashboard(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Обзор сервера одним ответом для экрана «Обзор».
+#[tauri::command(async)]
+fn get_overview(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ServerOverview, AppError> {
+    Ok(overview::overview(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -1762,6 +1783,7 @@ pub fn run() {
             replace_host_key,
             accept_host_key,
             get_dashboard,
+            get_overview,
             get_disk_snapshot,
             get_disk_varlog,
             get_processes,
@@ -1847,6 +1869,32 @@ mod tests {
         ] {
             assert!(
                 matches!(AppError::from(text.to_string()), AppError::Message { .. }),
+                "{text}"
+            );
+        }
+    }
+
+    /// Сбой подключения доходит до интерфейса отдельным видом ошибки со своим
+    /// шагом; пометка не в начале текста и испорченная пометка — обычный текст.
+    #[test]
+    fn a_failed_connection_reaches_the_interface_with_its_step() {
+        let payload = serde_json::json!({
+            "step": "authentication", "server": "gate", "host": "10.0.0.1", "port": 22,
+            "detail": "HOST_KEY_UNKNOWN:{}", "target": "web", "message": "rejected",
+        });
+        let sent =
+            serde_json::to_value(AppError::from(format!("CONNECTION_FAILED:{payload}"))).unwrap();
+        assert_eq!(sent["kind"], "connectionFailed");
+        for (field, value) in payload.as_object().unwrap() {
+            assert_eq!(&sent[field], value, "{field}");
+        }
+        for text in [
+            format!("The server said: CONNECTION_FAILED:{payload}"),
+            "CONNECTION_FAILED:{\"step\":\"invented\"}".to_string(),
+            "CONNECTION_FAILED:".to_string(),
+        ] {
+            assert!(
+                matches!(AppError::from(text.clone()), AppError::Message { .. }),
                 "{text}"
             );
         }

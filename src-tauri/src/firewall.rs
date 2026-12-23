@@ -693,7 +693,8 @@ fn verify(host: &mut dyn Host, provider: Provider, dir: &str) -> FirewallActionR
                 );
                 break;
             }
-            Err(error) => reason = error,
+            // Причина уходит в отчёт текстом, без пометки сбоя подключения.
+            Err(error) => reason = crate::ssh::error_text(&error),
         }
     }
     match host.script(&["rollback", dir, provider.name()]) {

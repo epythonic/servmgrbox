@@ -111,7 +111,7 @@
     },
     get_credential_status: () => ({ configured: true, unlocked: !fake.locked }),
     unlock_credentials: () => { fake.locked = false; return { configured: true, unlocked: true }; },
-    connect_server: ({ serverId }) => ({ serverId, connectedAt: now }),
+    connect_server: ({ serverId }) => ({ serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) }),
     disconnect_server: () => null,
     cancel_operation: () => null,
     get_dashboard: ({ serverId }) => [profileCard(serverId)],

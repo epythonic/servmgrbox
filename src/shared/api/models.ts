@@ -54,19 +54,23 @@ export interface CredentialStatus {
   unlocked: boolean;
 }
 
+/**
+ * Что есть на сервере из того, от чего зависят разделы. Приходит при
+ * подключении; `null` значит, что сервер этого не назвал или этого на нём нет.
+ */
 export interface ServerCapabilities {
-  distro?: string;
-  packageManager?: string;
-  initSystem?: string;
+  distro: string | null;
+  packageManager: string | null;
+  initSystem: string | null;
   systemd: boolean;
   docker: boolean;
   podman: boolean;
   sudo: boolean;
-  networkTool?: string;
+  networkTool: string | null;
   journalctl: boolean;
   logread: boolean;
   cron: boolean;
-  architecture: string;
+  architecture: string | null;
   coreutilsVariant: string;
   root: boolean;
 }
@@ -81,9 +85,11 @@ export interface ConnectionSummary {
   connectedAt: string;
 }
 
+/** Ответ на подключение: соединение открыто, и известно, что есть на сервере. */
 export interface ServerConnection {
   serverId: string;
   connectedAt: string;
+  capabilities: ServerCapabilities;
 }
 
 export interface MemoryStats {
@@ -111,6 +117,57 @@ export interface DiskUsage {
 export interface NetworkInterface {
   name: string;
   addresses: string[];
+}
+
+/**
+ * Сетевой интерфейс в обзоре. Имени нет, когда сервер назвал только адреса.
+ */
+export interface OverviewInterface {
+  name: string | null;
+  addresses: string[];
+}
+
+/**
+ * Счётчики времени процессора с начала работы сервера. Разница между двумя
+ * чтениями даёт загрузку за этот промежуток.
+ */
+export interface CpuTicks {
+  /** Время не в простое. */
+  busy: number;
+  total: number;
+}
+
+/** Процессор в обзоре; `null` — сервер этого не сообщил. */
+export interface CpuOverview {
+  ticks: CpuTicks | null;
+  /** Загрузка за четверть секунды внутри одного чтения, в процентах. */
+  percent: number | null;
+  cores: number | null;
+  model: string | null;
+}
+
+/**
+ * Обзор сервера одним ответом. Чего сервер не сообщил, того в ответе нет:
+ * `null` или пустой список, а не ноль и не слово-заглушка.
+ */
+export interface ServerOverview {
+  serverId: string;
+  /** Когда приложение получило ответ, по своим часам (RFC 3339). */
+  collectedAt: string;
+  hostname: string | null;
+  os: string | null;
+  kernel: string | null;
+  architecture: string | null;
+  cpu: CpuOverview;
+  /** `null` — память прочитать не удалось. */
+  memory: MemoryStats | null;
+  /** `null` — сведений нет; нулевой объём — подкачка не настроена. */
+  swap: SwapStats | null;
+  disks: DiskUsage[];
+  uptimeSeconds: number | null;
+  /** Средняя нагрузка за 1, 5 и 15 минут. */
+  loadAverages: [number, number, number] | null;
+  interfaces: OverviewInterface[];
 }
 
 export interface DiskMount {

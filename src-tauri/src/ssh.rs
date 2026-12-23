@@ -1,6 +1,7 @@
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
 use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
 use crate::storage::Store;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, MethodType, Prompt, Session, Sftp};
 use std::collections::HashMap;
@@ -32,7 +33,131 @@ const MAX_PENDING_CANCELLATIONS: usize = 1_024;
 const HOST_KEY_MISMATCH: &str = "HOST_KEY_MISMATCH:";
 /// Начало ошибки о новом ключе сервера; дальше идёт JSON для окна.
 const HOST_KEY_UNKNOWN: &str = "HOST_KEY_UNKNOWN:";
+/// Начало ошибки о сбое подключения; дальше идёт JSON `ConnectionFailure`.
+const CONNECTION_FAILED: &str = "CONNECTION_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
+
+/// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
+/// коду ошибки системы или libssh2, но никогда по тексту: текст приходит от
+/// сервера и доверия не заслуживает.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConnectionStep {
+    /// Адрес по имени не найден.
+    Resolve,
+    /// Сервер отказал в соединении: порт закрыт.
+    Refused,
+    /// Сервер не ответил за отведённое время.
+    Timeout,
+    /// До сервера нет пути по сети.
+    Unreachable,
+    /// Соединение есть, но обмен ключами SSH не состоялся.
+    Handshake,
+    /// Сервер отклонил вход.
+    Authentication,
+    /// Файл ключа не прочитан или не расшифрован; до сервера дело не дошло.
+    PrivateKey,
+}
+
+/// Причина, по которой не удалось подключиться. Интерфейс называет её на своём
+/// языке по `step`, а `detail` показывает рядом как есть.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConnectionFailure {
+    pub step: ConnectionStep,
+    /// Имя сервера, на котором подключение прервалось: конечного или
+    /// промежуточного.
+    pub server: String,
+    pub host: String,
+    pub port: u16,
+    /// Сообщение системы или сервера без изменений; пусто, если его нет.
+    pub detail: String,
+    /// Конечный сервер, если подключение прервалось на промежуточном.
+    pub target: Option<String>,
+    /// Причина одной английской строкой — для мест, где ошибка хранится
+    /// текстом (состояние туннеля, отчёт файрвола), и для старых экранов.
+    pub message: String,
+}
+
+impl ConnectionFailure {
+    /// Причина сбоя на сервере этого профиля.
+    fn new(step: ConnectionStep, profile: &ServerProfile, detail: impl ToString) -> Self {
+        let detail = detail.to_string();
+        let subject = match step {
+            ConnectionStep::Resolve => format!("Could not resolve {}", profile.host),
+            ConnectionStep::Refused | ConnectionStep::Timeout | ConnectionStep::Unreachable => {
+                format!("Could not reach {}", profile.host)
+            }
+            ConnectionStep::Handshake => format!("SSH handshake with {} failed", profile.host),
+            ConnectionStep::Authentication => {
+                format!("Authentication was rejected by {}", profile.name)
+            }
+            ConnectionStep::PrivateKey => {
+                format!("The SSH private key for {} could not be used", profile.name)
+            }
+        };
+        let message = if detail.is_empty() {
+            subject
+        } else {
+            format!("{subject}: {detail}")
+        };
+        Self {
+            step,
+            server: profile.name.clone(),
+            host: profile.host.clone(),
+            port: profile.port,
+            detail,
+            target: None,
+            message,
+        }
+    }
+
+    /// Ошибка со служебной пометкой: в таком виде причина идёт по бэкенду.
+    /// Подробность лежит внутри JSON, поэтому её текст не может ни начать
+    /// другую пометку, ни сменить шаг.
+    fn into_error(self) -> String {
+        // Структура из строк и чисел всегда превращается в JSON.
+        let payload = serde_json::to_string(&self).unwrap_or_default();
+        format!("{CONNECTION_FAILED}{payload}")
+    }
+
+    /// Читает причину из ошибки с пометкой; `None` для любой другой ошибки.
+    pub(crate) fn parse(error: &str) -> Option<Self> {
+        serde_json::from_str(error.strip_prefix(CONNECTION_FAILED)?).ok()
+    }
+}
+
+/// Текст ошибки для мест, где она хранится или вставляется строкой: сбой
+/// подключения назван своим сообщением, а не служебной пометкой с JSON.
+pub(crate) fn error_text(error: &str) -> String {
+    ConnectionFailure::parse(error).map_or_else(|| error.to_string(), |failure| failure.message)
+}
+
+/// Шаг сбоя по виду ошибки соединения; `None`, если вид ни о чём не говорит.
+fn connect_step(kind: ErrorKind) -> Option<ConnectionStep> {
+    match kind {
+        ErrorKind::ConnectionRefused => Some(ConnectionStep::Refused),
+        ErrorKind::TimedOut => Some(ConnectionStep::Timeout),
+        ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::AddrNotAvailable => Some(ConnectionStep::Unreachable),
+        _ => None,
+    }
+}
+
+/// Шаг сбоя входа по ключу. Файл ключа, который не удалось прочитать или
+/// расшифровать, libssh2 отличает кодом `LIBSSH2_ERROR_FILE`; всё остальное —
+/// отказ сервера.
+fn key_failure_step(code: ErrorCode) -> ConnectionStep {
+    /// `LIBSSH2_ERROR_FILE` из `libssh2.h`.
+    const LIBSSH2_ERROR_FILE: i32 = -16;
+    if code == ErrorCode::Session(LIBSSH2_ERROR_FILE) {
+        ConnectionStep::PrivateKey
+    } else {
+        ConnectionStep::Authentication
+    }
+}
 
 /// Для чего открыто соединение сервера. У каждого назначения своё соединение,
 /// поэтому долгая работа не задерживает экраны: команда держит соединение всё
@@ -287,10 +412,6 @@ impl SshClient {
 
     pub(crate) fn cancellation_token(&self) -> Option<Arc<AtomicBool>> {
         self.cancellation.clone()
-    }
-
-    pub(crate) fn remember_capabilities(&mut self, capabilities: ServerCapabilities) {
-        self.capabilities = Some(capabilities);
     }
 
     /// Среда контейнеров, найденная в этом соединении раньше.
@@ -631,8 +752,9 @@ fn open_session(
             .map_err(|_| format!("The bastion selected for {} no longer exists", profile.name))?;
         // Промежуточные узлы всегда сверяются с known_hosts; проверку
         // пропускает только первое знакомство и только для своей цели.
-        let jump_client = SshClient::connect_profile(&jump_profile, cancellation, store, visited)
-            .map_err(|error| through_bastion(&jump_profile.name, error))?;
+        let jump_client =
+            SshClient::connect_profile(&jump_profile, cancellation, store, visited)
+                .map_err(|error| through_bastion(&jump_profile.name, &profile.name, error))?;
         jump_stream(jump_client, profile, cancellation.cloned())?
     } else {
         direct_stream(profile, cancellation)?
@@ -645,17 +767,24 @@ fn open_session(
     session.set_tcp_stream(tcp);
     session.set_timeout(COMMAND_TIMEOUT.as_millis().min(u32::MAX as u128) as u32);
     prefer_known_key_types(&session, profile, store)?;
-    session
-        .handshake()
-        .map_err(|error| format!("SSH handshake failed: {error}"))?;
+    session.handshake().map_err(|error| {
+        ConnectionFailure::new(ConnectionStep::Handshake, profile, error.message()).into_error()
+    })?;
     ensure_not_cancelled(cancellation)?;
     Ok(session)
 }
 
 /// Называет промежуточный сервер в его ошибке. Отмена и служебные ошибки
 /// остаются как есть: по их началу интерфейс задаёт вопрос о ключе сервера или
-/// мастер-пароле.
-fn through_bastion(name: &str, error: String) -> String {
+/// мастер-пароле. Причина сбоя подключения остаётся причиной промежуточного
+/// сервера и получает имя сервера, к которому из-за неё не подключились; в
+/// цепочке это имя перезаписывается до конечного.
+fn through_bastion(name: &str, target: &str, error: String) -> String {
+    if let Some(mut failure) = ConnectionFailure::parse(&error) {
+        failure.target = Some(target.to_string());
+        failure.message = format!("Could not connect through {name}: {}", failure.message);
+        return failure.into_error();
+    }
     let is_control = error == OPERATION_CANCELLED
         || CONTROL_MARKERS
             .iter()
@@ -671,15 +800,22 @@ fn direct_stream(
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
 ) -> Result<TcpStream, String> {
+    let unresolved = |detail: String| {
+        ConnectionFailure::new(ConnectionStep::Resolve, profile, detail).into_error()
+    };
     let address = format!("{}:{}", profile.host, profile.port);
     let address = address
         .to_socket_addrs()
-        .map_err(|error| format!("Could not resolve {}: {error}", profile.host))?
+        .map_err(|error| unresolved(error.to_string()))?
         .next()
-        .ok_or_else(|| format!("Could not resolve {}", profile.host))?;
+        .ok_or_else(|| unresolved(String::new()))?;
     ensure_not_cancelled(cancellation)?;
-    TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
-        .map_err(|error| format!("Could not reach {}: {error}", profile.host))
+    TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| {
+        match connect_step(error.kind()) {
+            Some(step) => ConnectionFailure::new(step, profile, &error).into_error(),
+            None => format!("Could not reach {}: {error}", profile.host),
+        }
+    })
 }
 
 fn jump_stream(
@@ -853,7 +989,12 @@ impl<'a> KeyboardInteractivePrompt for PasswordPrompter<'a> {
     }
 }
 
+/// Входит на сервер паролем или ключом из профиля. Отказ сервера и негодный
+/// файл ключа возвращаются причиной сбоя подключения со своим шагом.
 fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Result<(), String> {
+    let rejected = |detail: String| {
+        ConnectionFailure::new(ConnectionStep::Authentication, profile, detail).into_error()
+    };
     match profile.auth_method {
         AuthMethod::Password => {
             let password =
@@ -873,10 +1014,9 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                     .any(|m| m.trim() == "keyboard-interactive");
 
             if !supports_password && !supports_kbdint {
-                return Err(format!(
-                    "Password authentication is not supported by {} (server offers: {methods}). Try using an SSH private key.",
-                    profile.name
-                ));
+                return Err(rejected(format!(
+                    "Password authentication is not offered (the server offers: {methods}). Try using an SSH private key."
+                )));
             }
 
             let mut pwd_error = None;
@@ -899,10 +1039,9 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
 
             if !session.authenticated() {
                 if let Some(mfa) = prompter.mfa_prompt {
-                    return Err(format!(
-                        "Authentication for {} requires multi-factor authentication or an interactive challenge ('{mfa}'), which is not supported for stored password connections. Consider using an SSH key.",
-                        profile.name
-                    ));
+                    return Err(rejected(format!(
+                        "The server requires multi-factor authentication or an interactive challenge ('{mfa}'), which is not supported for stored password connections. Consider using an SSH key."
+                    )));
                 }
 
                 let detail = match (pwd_error, kbd_error) {
@@ -912,12 +1051,9 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                     }
                     (Some(pwd), None) => pwd,
                     (None, Some(kbd)) => kbd,
-                    (None, None) => "Authentication rejected".to_string(),
+                    (None, None) => String::new(),
                 };
-                return Err(format!(
-                    "Password authentication failed for {}: {detail}",
-                    profile.name
-                ));
+                return Err(rejected(detail));
             }
         }
         AuthMethod::PrivateKey => {
@@ -926,11 +1062,15 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                 .as_deref()
                 .ok_or_else(|| format!("Choose an SSH private key for {}", profile.name))?;
             let key_path = expand_path(key_path);
-            if !key_path.exists() {
-                return Err(format!(
-                    "The SSH private key does not exist: {}",
-                    key_path.display()
-                ));
+            // Файл открывается заранее, чтобы причину назвала система:
+            // libssh2 о ненайденном и о закрытом файле говорит одно и то же.
+            if let Err(error) = std::fs::File::open(&key_path) {
+                return Err(ConnectionFailure::new(
+                    ConnectionStep::PrivateKey,
+                    profile,
+                    format!("{}: {error}", key_path.display()),
+                )
+                .into_error());
             }
             let passphrase = store
                 .get_secret(&profile.id, "key-passphrase")?
@@ -943,18 +1083,13 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                     passphrase.as_deref().map(|value| value.as_str()),
                 )
                 .map_err(|error| {
-                    format!(
-                        "SSH key authentication failed for {}: {error}",
-                        profile.name
-                    )
+                    ConnectionFailure::new(key_failure_step(error.code()), profile, error.message())
+                        .into_error()
                 })?;
         }
     }
     if !session.authenticated() {
-        return Err(format!(
-            "SSH authentication was rejected by {}",
-            profile.name
-        ));
+        return Err(rejected(String::new()));
     }
     Ok(())
 }
@@ -1270,13 +1405,18 @@ where
     result
 }
 
+/// Стоит ли сразу попробовать подключиться ещё раз. Отказ во входе и негодный
+/// ключ повтором не исправить, а сервер считает неудачные входы.
 fn is_retryable_connection_error(error: &str) -> bool {
+    if let Some(failure) = ConnectionFailure::parse(error) {
+        return !matches!(
+            failure.step,
+            ConnectionStep::Authentication | ConnectionStep::PrivateKey
+        );
+    }
     let error = error.to_ascii_lowercase();
     ![
-        "authentication failed",
-        "authentication was rejected",
         "no password is stored",
-        "private key does not exist",
         "choose an ssh private key",
         "host_key_",
         "master_password_",
@@ -1498,9 +1638,10 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 5] = [
+const CONTROL_MARKERS: [&str; 6] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
+    CONNECTION_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -1640,23 +1781,32 @@ pub fn expand_path(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+/// Скрипт, который выясняет, что есть на сервере.
+const CAPABILITIES_SCRIPT: &str = include_str!("scripts/capabilities.sh");
+/// Предел вывода `CAPABILITIES_SCRIPT`: в нём десяток коротких строк.
+const MAX_CAPABILITIES_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// Выясняет, что есть на сервере, и запоминает ответ у соединения: второй раз
+/// сервер не спрашивается. Ничего на сервере не меняет.
 pub fn detect_capabilities(client: &mut SshClient) -> Result<ServerCapabilities, String> {
     if let Some(capabilities) = client.capabilities.as_ref() {
         return Ok(capabilities.clone());
     }
-    let probe = client
-        .exec(
-            r#"printf 'distro\t'; os_release=; if [ -r /etc/os-release ]; then os_release=/etc/os-release; elif [ -r /usr/lib/os-release ]; then os_release=/usr/lib/os-release; fi; if [ -n "$os_release" ]; then . "$os_release"; printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}"; else uname -s 2>/dev/null || printf Linux; fi; printf '\narchitecture\t'; uname -m 2>/dev/null || printf unknown; if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then printf '\ncommand\tsystemctl'; fi; for name in docker podman sudo ss netstat journalctl crontab; do if command -v "$name" >/dev/null 2>&1; then printf '\ncommand\t%s' "$name"; fi; done; printf '\nroot\t'; if [ "$(id -u 2>/dev/null)" = 0 ]; then printf true; else printf false; fi; printf '\nlogread\t'; if command -v logread >/dev/null 2>&1 && logread -l 1 >/dev/null 2>&1; then printf true; else printf false; fi; printf '\ncoreutils\t'; case "$(ls --version 2>/dev/null | head -n 1)" in *'GNU coreutils'*) printf GNU ;; *) if command -v busybox >/dev/null 2>&1; then printf BusyBox; else printf POSIX/other; fi ;; esac; printf '\npackageManager\t'; for name in apt-get dnf yum zypper pacman apk; do if command -v "$name" >/dev/null 2>&1; then printf '%s' "$name"; break; fi; done"#,
-        )?
-        .stdout;
+    let probe = client.exec_posix_script_bounded(
+        CAPABILITIES_SCRIPT,
+        &[],
+        MAX_CAPABILITIES_OUTPUT_BYTES,
+    )?;
     let capabilities = parse_capabilities_probe(&probe);
     client.capabilities = Some(capabilities.clone());
     Ok(capabilities)
 }
 
+/// Разбирает вывод `CAPABILITIES_SCRIPT`. Чего в выводе нет, того на сервере
+/// нет; заглушек вместо неизвестного не подставляет.
 pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
     let mut distro = None;
-    let mut architecture = "unknown".to_string();
+    let mut architecture = None;
     let mut systemd = false;
     let mut docker = false;
     let mut podman = false;
@@ -1674,7 +1824,9 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
         };
         match field {
             "distro" if !value.trim().is_empty() => distro = Some(value.trim().to_string()),
-            "architecture" if !value.trim().is_empty() => architecture = value.trim().to_string(),
+            "architecture" if !value.trim().is_empty() => {
+                architecture = Some(value.trim().to_string())
+            }
             "command" => match value.trim() {
                 "systemctl" => systemd = true,
                 "docker" => docker = true,
@@ -1721,6 +1873,53 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Вывод пробы возможностей на Debian с systemd и Docker.
+    #[test]
+    fn capabilities_are_read_from_the_probe() {
+        let probe = "distro\tDebian GNU/Linux 12 (bookworm)\narchitecture\tx86_64\ncommand\tsystemctl\ncommand\tdocker\ncommand\tsudo\ncommand\tss\ncommand\tnetstat\ncommand\tjournalctl\ncommand\tcrontab\nroot\tfalse\nlogread\tfalse\ncoreutils\tGNU\npackageManager\tapt-get\n";
+        let capabilities = parse_capabilities_probe(probe);
+        assert_eq!(
+            capabilities.distro.as_deref(),
+            Some("Debian GNU/Linux 12 (bookworm)")
+        );
+        assert_eq!(capabilities.architecture.as_deref(), Some("x86_64"));
+        assert!(capabilities.systemd && capabilities.docker && capabilities.sudo);
+        assert!(capabilities.journalctl && capabilities.cron);
+        assert!(!capabilities.podman && !capabilities.root && !capabilities.logread);
+        assert_eq!(capabilities.init_system.as_deref(), Some("systemd"));
+        // Из двух программ для портов берётся первая названная.
+        assert_eq!(capabilities.network_tool.as_deref(), Some("ss"));
+        assert_eq!(capabilities.package_manager.as_deref(), Some("apt-get"));
+        assert_eq!(capabilities.coreutils_variant, "GNU");
+    }
+
+    /// Чего сервер не назвал, то остаётся неизвестным, без слов-заглушек.
+    #[test]
+    fn capabilities_the_server_did_not_name_stay_unknown() {
+        let capabilities =
+            parse_capabilities_probe("distro\t\narchitecture\t\nroot\ttrue\npackageManager\t\n");
+        assert_eq!(capabilities.distro, None);
+        assert_eq!(capabilities.architecture, None);
+        assert_eq!(capabilities.package_manager, None);
+        assert_eq!(capabilities.network_tool, None);
+        assert_eq!(capabilities.init_system, None);
+        assert!(capabilities.root && !capabilities.systemd);
+
+        let nothing = parse_capabilities_probe("");
+        assert_eq!(nothing.architecture, None);
+        assert!(!nothing.root && !nothing.cron);
+    }
+
+    /// Строка без табуляции и незнакомый ключ не мешают разбору остального.
+    #[test]
+    fn capabilities_survive_lines_they_do_not_know() {
+        let capabilities = parse_capabilities_probe(
+            "motd: welcome\nfuture\tvalue\ncommand\tpodman\ncommand\tunknown-tool\narchitecture\taarch64\n",
+        );
+        assert!(capabilities.podman);
+        assert_eq!(capabilities.architecture.as_deref(), Some("aarch64"));
+    }
 
     /// Отмена скрывает результат операции, пока та не начала замену на
     /// сервере; после этого вызывающий получает настоящий исход.
@@ -1832,12 +2031,173 @@ mod tests {
             "HOST_KEY_MISMATCH:{}",
             OPERATION_CANCELLED,
         ] {
-            assert_eq!(through_bastion("gate", error.to_string()), error);
+            assert_eq!(through_bastion("gate", "web", error.to_string()), error);
         }
         assert_eq!(
-            through_bastion("gate", "refused".to_string()),
+            through_bastion("gate", "web", "refused".to_string()),
             "Could not connect through gate: refused"
         );
+    }
+
+    /// Профиль сервера для проверок причины сбоя.
+    fn failing_profile(name: &str) -> ServerProfile {
+        serde_json::from_value(json!({
+            "id": name, "name": name, "host": format!("{name}.example.net"), "port": 2222,
+            "username": "root", "authMethod": "password", "tags": [], "notes": "",
+            "favorite": false, "createdAt": "", "updatedAt": "",
+        }))
+        .unwrap()
+    }
+
+    /// У каждого шага свой код, и причина читается из ошибки обратно целиком.
+    #[test]
+    fn every_step_of_a_failed_connection_has_its_code() {
+        let profile = failing_profile("web");
+        for (step, code) in [
+            (ConnectionStep::Resolve, "resolve"),
+            (ConnectionStep::Refused, "refused"),
+            (ConnectionStep::Timeout, "timeout"),
+            (ConnectionStep::Unreachable, "unreachable"),
+            (ConnectionStep::Handshake, "handshake"),
+            (ConnectionStep::Authentication, "authentication"),
+            (ConnectionStep::PrivateKey, "privateKey"),
+        ] {
+            let error = ConnectionFailure::new(step, &profile, "detail").into_error();
+            let payload: serde_json::Value =
+                serde_json::from_str(error.strip_prefix(CONNECTION_FAILED).unwrap()).unwrap();
+            assert_eq!(payload["step"], code);
+            assert_eq!(payload["server"], "web");
+            assert_eq!(payload["host"], "web.example.net");
+            assert_eq!(payload["port"], 2222);
+            assert_eq!(payload["detail"], "detail");
+            assert!(payload["target"].is_null());
+            let failure = ConnectionFailure::parse(&error).unwrap();
+            assert_eq!(failure.step, step);
+            assert!(failure.message.ends_with(": detail"), "{}", failure.message);
+        }
+        let silent = ConnectionFailure::new(ConnectionStep::Authentication, &profile, "");
+        assert_eq!(silent.message, "Authentication was rejected by web");
+    }
+
+    /// Вид сбоя соединения берётся из кода ошибки системы; незнакомый вид
+    /// кода не получает.
+    #[test]
+    fn the_kind_of_a_refused_connection_comes_from_the_system() {
+        assert_eq!(
+            connect_step(ErrorKind::ConnectionRefused),
+            Some(ConnectionStep::Refused)
+        );
+        assert_eq!(
+            connect_step(ErrorKind::TimedOut),
+            Some(ConnectionStep::Timeout)
+        );
+        for kind in [
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::NetworkDown,
+            ErrorKind::AddrNotAvailable,
+        ] {
+            assert_eq!(connect_step(kind), Some(ConnectionStep::Unreachable));
+        }
+        assert_eq!(connect_step(ErrorKind::PermissionDenied), None);
+        assert_eq!(connect_step(ErrorKind::ConnectionReset), None);
+    }
+
+    /// Непрочитанный файл ключа отличается от отказа сервера кодом libssh2.
+    #[test]
+    fn a_key_file_that_cannot_be_read_is_not_a_rejected_login() {
+        assert_eq!(
+            key_failure_step(ErrorCode::Session(-16)),
+            ConnectionStep::PrivateKey
+        );
+        for code in [
+            ErrorCode::Session(-18),
+            ErrorCode::Session(-19),
+            ErrorCode::SFTP(16),
+        ] {
+            assert_eq!(key_failure_step(code), ConnectionStep::Authentication);
+        }
+    }
+
+    /// Текст отказа, составленный сервером, остаётся подробностью: он не
+    /// меняет шаг, не начинает другую пометку и не подделывает причину.
+    #[test]
+    fn a_hostile_refusal_cannot_change_the_reason() {
+        let profile = failing_profile("web");
+        for hostile in [
+            "HOST_KEY_UNKNOWN:{\"host\":\"evil\",\"port\":22,\"keyType\":\"x\",\"fingerprint\":\"y\"}",
+            "MASTER_PASSWORD_REQUIRED: unlock",
+            "\"}CONNECTION_FAILED:{\"step\":\"resolve\"}",
+            "\",\"step\":\"resolve\",\"x\":\"",
+            "line one\nHOST_KEY_MISMATCH:{}\n",
+        ] {
+            let error =
+                ConnectionFailure::new(ConnectionStep::Authentication, &profile, hostile)
+                    .into_error();
+            assert!(error.starts_with(CONNECTION_FAILED));
+            let failure = ConnectionFailure::parse(&error).unwrap();
+            assert_eq!(failure.step, ConnectionStep::Authentication);
+            assert_eq!(failure.detail, hostile);
+            assert_eq!(failure.server, "web");
+            // Через промежуточный сервер подробность тоже не превращается в вопрос.
+            let relayed = through_bastion("web", "db", error);
+            let failure = ConnectionFailure::parse(&relayed).unwrap();
+            assert_eq!(failure.step, ConnectionStep::Authentication);
+            assert_eq!(failure.detail, hostile);
+        }
+        // Пометка в выводе команды сервера причиной сбоя не становится.
+        let stderr = sanitize_remote_message(
+            "CONNECTION_FAILED:{\"step\":\"refused\",\"server\":\"x\",\"host\":\"x\",\"port\":1,\"detail\":\"\",\"target\":null,\"message\":\"\"}",
+        );
+        assert_eq!(ConnectionFailure::parse(&stderr), None);
+        assert_eq!(ConnectionFailure::parse("CONNECTION_FAILED:not json"), None);
+        assert_eq!(ConnectionFailure::parse("Could not reach x"), None);
+    }
+
+    /// Сбой на промежуточном сервере называет его, а не конечный, и помнит, к
+    /// какому серверу из-за него не подключились; в цепочке — к последнему.
+    #[test]
+    fn a_failure_on_a_bastion_names_the_bastion() {
+        let gate = failing_profile("gate");
+        let error =
+            ConnectionFailure::new(ConnectionStep::Authentication, &gate, "denied").into_error();
+        let relayed = through_bastion("gate", "middle", error);
+        let failure = ConnectionFailure::parse(&relayed).unwrap();
+        assert_eq!(failure.server, "gate");
+        assert_eq!(failure.host, "gate.example.net");
+        assert_eq!(failure.target.as_deref(), Some("middle"));
+        assert_eq!(
+            failure.message,
+            "Could not connect through gate: Authentication was rejected by gate: denied"
+        );
+        let twice = ConnectionFailure::parse(&through_bastion("middle", "web", relayed)).unwrap();
+        assert_eq!(twice.server, "gate");
+        assert_eq!(twice.target.as_deref(), Some("web"));
+        assert_eq!(error_text(&twice.clone().into_error()), twice.message);
+        assert_eq!(error_text("plain"), "plain");
+    }
+
+    /// Отказ во входе и негодный ключ сразу повторно не пробуются.
+    #[test]
+    fn a_rejected_login_is_not_tried_again() {
+        let profile = failing_profile("web");
+        let error = |step| ConnectionFailure::new(step, &profile, "x").into_error();
+        assert!(!is_retryable_connection_error(&error(
+            ConnectionStep::Authentication
+        )));
+        assert!(!is_retryable_connection_error(&error(
+            ConnectionStep::PrivateKey
+        )));
+        assert!(is_retryable_connection_error(&error(
+            ConnectionStep::Refused
+        )));
+        assert!(is_retryable_connection_error(&error(
+            ConnectionStep::Handshake
+        )));
+        assert!(!is_retryable_connection_error(
+            "No password is stored for web. Edit its connection to add it."
+        ));
+        assert!(is_retryable_connection_error("Could not reach web: reset"));
     }
 
     /// Каждый тип ключа, который файл считает проверяемым, библиотека
@@ -1927,6 +2287,12 @@ pub(crate) mod live_tests {
     const PLAIN: u16 = 2221;
     /// Порт сервера, у которого есть ещё и сертификат хоста.
     const WITH_CERTIFICATE: u16 = 2224;
+    /// Порт сервера для входов, которые должны быть отклонены. OpenSSH
+    /// штрафует адрес за каждый отклонённый вход (`PerSourcePenalties`,
+    /// пять секунд) и с пятнадцати секунд штрафа перестаёт принимать от него
+    /// соединения. Поэтому таких входов здесь не больше двух на весь прогон, и
+    /// идут они не на тот сервер, с которым работает большинство тестов.
+    const REJECTING: u16 = 2223;
 
     /// Хранилище с временным файлом ключей.
     pub(crate) struct Live {
@@ -2220,5 +2586,132 @@ pub(crate) mod live_tests {
         let shown = question["fingerprint"].as_str().unwrap();
         accept_host_key(&live.store, &twin.id, "127.0.0.1", WITH_CERTIFICATE, shown).unwrap();
         assert_eq!(live.connect(&gate), Ok(()));
+    }
+
+    /// Причина сбоя подключения к серверу из этого описания профиля.
+    fn failure_of(live: &Live, draft: serde_json::Value) -> ConnectionFailure {
+        let profile = live
+            .store
+            .save_server(&serde_json::from_value(draft).unwrap())
+            .unwrap();
+        let error = live.connect(&profile).unwrap_err();
+        ConnectionFailure::parse(&error).unwrap_or_else(|| panic!("no reason in: {error}"))
+    }
+
+    /// Настоящие сбои подключения получают свои шаги: закрытый порт, неверный
+    /// пароль, негодный и отсутствующий файл ключа, неизвестное имя.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_failed_connection_names_its_step() {
+        let live = Live::new();
+        live.write(&[
+            live.real_line(&format!("[127.0.0.1]:{PLAIN}"), PLAIN, "ssh-ed25519"),
+            live.real_line(
+                &format!("[127.0.0.1]:{REJECTING}"),
+                REJECTING,
+                "ssh-ed25519",
+            ),
+        ]);
+
+        // Порт только что был занят этим тестом и освобождён: его никто не слушает.
+        let closed = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let refused = failure_of(
+            &live,
+            json!({ "name": "closed", "host": "127.0.0.1", "username": "root", "port": closed, "password": "x" }),
+        );
+        assert_eq!(refused.step, ConnectionStep::Refused);
+        assert_eq!(
+            (refused.server.as_str(), refused.host.as_str(), refused.port),
+            ("closed", "127.0.0.1", closed)
+        );
+        assert!(!refused.detail.is_empty() && refused.target.is_none());
+
+        // Через `with_client`, как из команды: причина доходит целиком, а
+        // отклонённый вход не пробуется второй раз.
+        let wrong = live
+            .store
+            .save_server(
+                &serde_json::from_value(json!({
+                    "name": "wrong password", "host": "127.0.0.1", "username": "root",
+                    "port": REJECTING, "password": "not-the-password",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let error = with_client(&live.store, &wrong.id, None, |_, _| Ok(())).unwrap_err();
+        let rejected = ConnectionFailure::parse(&error).expect(&error);
+        assert_eq!(rejected.step, ConnectionStep::Authentication);
+        assert_eq!(rejected.server, "wrong password");
+        assert!(!rejected.detail.is_empty());
+
+        let garbage = live.dir.join("garbage-key");
+        std::fs::write(&garbage, "this is not a private key\n").unwrap();
+        let unreadable = failure_of(
+            &live,
+            json!({ "name": "bad key", "host": "127.0.0.1", "username": "root", "port": PLAIN, "authMethod": "privateKey", "keyPath": garbage }),
+        );
+        assert_eq!(
+            unreadable.step,
+            ConnectionStep::PrivateKey,
+            "{unreadable:?}"
+        );
+
+        let missing = live.dir.join("no-such-key");
+        let absent = failure_of(
+            &live,
+            json!({ "name": "no key", "host": "127.0.0.1", "username": "root", "port": PLAIN, "authMethod": "privateKey", "keyPath": missing }),
+        );
+        assert_eq!(absent.step, ConnectionStep::PrivateKey);
+        assert!(
+            absent.detail.starts_with(&missing.display().to_string()),
+            "{}",
+            absent.detail
+        );
+
+        // Имя в зоне `.invalid` не находится никогда (RFC 2606).
+        let unknown = failure_of(
+            &live,
+            json!({ "name": "nowhere", "host": "servmgrbox-test.invalid", "username": "root", "port": 22, "password": "x" }),
+        );
+        assert_eq!(unknown.step, ConnectionStep::Resolve);
+    }
+
+    /// Отказ во входе на промежуточный сервер называет его, а не конечный.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_failure_on_a_bastion_names_the_bastion() {
+        let live = Live::new();
+        live.write(&[live.real_line(
+            &format!("[127.0.0.1]:{REJECTING}"),
+            REJECTING,
+            "ssh-ed25519",
+        )]);
+        let gate = live
+            .store
+            .save_server(
+                &serde_json::from_value(json!({
+                    "name": "gate", "host": "127.0.0.1", "username": "root", "port": REJECTING,
+                    "password": "not-the-password",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let failure = failure_of(
+            &live,
+            json!({ "name": "behind", "host": "127.0.0.1", "username": "root", "port": 22, "password": "servmgrbox123", "jumpHostId": gate.id }),
+        );
+        assert_eq!(failure.step, ConnectionStep::Authentication);
+        assert_eq!(
+            (
+                failure.server.as_str(),
+                failure.port,
+                failure.target.as_deref()
+            ),
+            ("gate", REJECTING, Some("behind"))
+        );
     }
 }

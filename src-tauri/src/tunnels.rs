@@ -77,7 +77,8 @@ pub fn start(store: Store, tunnel: TunnelConfig) -> Result<TunnelStatus, String>
         };
         if let Err(message) = result {
             if let Ok(mut current) = error.lock() {
-                *current = Some(message);
+                // Состояние туннеля хранит причину текстом, без пометок.
+                *current = Some(crate::ssh::error_text(&message));
             }
         }
         running.store(false, Ordering::SeqCst);
