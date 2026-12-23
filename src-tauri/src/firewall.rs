@@ -13,11 +13,9 @@
 use crate::models::{
     FirewallActionResult, FirewallEnablePlan, FirewallSnapshot, ServerProfile, SshPortSource,
 };
-use crate::ssh::{
-    command_error, execute_privileged, quote_shell, run_root_script, with_client, ExecOutput,
-    SshClient,
-};
+use crate::ssh::{command_error, quote_shell, with_client, ExecOutput, SshClient};
 use crate::storage::Store;
+use crate::sudo::{execute_privileged, run_root_script};
 use std::net::IpAddr;
 use std::time::Duration;
 

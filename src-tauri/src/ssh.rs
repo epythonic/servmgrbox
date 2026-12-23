@@ -82,11 +82,21 @@ pub(crate) struct RawOutput {
     pub truncated: bool,
 }
 
+/// Среда контейнеров на сервере и права, с которыми она доступна.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContainerRuntime {
+    /// `docker` или `podman`.
+    pub program: String,
+    /// Пользователю соединения доступ закрыт, команды идут от root.
+    pub as_root: bool,
+}
+
 pub struct SshClient {
     session: Session,
     cancellation: Option<Arc<AtomicBool>>,
     capabilities: Option<ServerCapabilities>,
-    container_runtime: Option<String>,
+    /// Docker или Podman и права, с которыми он доступен.
+    container_runtime: Option<ContainerRuntime>,
     /// Маска прав пользователя на сервере; запрашивается один раз за
     /// соединение.
     umask: Option<u32>,
@@ -186,12 +196,15 @@ impl SshClient {
         self.capabilities = Some(capabilities);
     }
 
-    pub(crate) fn container_runtime(&self) -> Option<&str> {
-        self.container_runtime.as_deref()
+    /// Среда контейнеров, найденная в этом соединении раньше.
+    pub(crate) fn container_runtime(&self) -> Option<&ContainerRuntime> {
+        self.container_runtime.as_ref()
     }
 
-    pub(crate) fn remember_container_runtime(&mut self, runtime: String) {
-        self.container_runtime = Some(runtime);
+    /// Запоминает среду контейнеров на время соединения; `None` заставляет
+    /// следующее действие искать её заново.
+    pub(crate) fn remember_container_runtime(&mut self, runtime: Option<ContainerRuntime>) {
+        self.container_runtime = runtime;
     }
 
     fn connection_is_usable(&mut self) -> bool {
@@ -207,12 +220,6 @@ impl SshClient {
 
     pub fn exec(&mut self, command: &str) -> Result<ExecOutput, String> {
         self.exec_with_input(command, None)
-    }
-
-    /// Как `exec`, но терпит долгие паузы в выводе (сборки, загрузки, работа
-    /// с пакетами). Отмена по-прежнему прерывает команду сразу.
-    pub(crate) fn exec_long(&mut self, command: &str) -> Result<ExecOutput, String> {
-        self.exec_with_input_limited_timeout(command, None, None, LONG_COMMAND_TIMEOUT)
     }
 
     pub fn exec_with_input(
@@ -1544,11 +1551,15 @@ pub(crate) fn bounded_output(mut value: String) -> String {
     value
 }
 
+/// Похож ли вывод на отказ в правах. Годится для собственных проб приложения
+/// и для чтения, которое можно повторить: в выводе изменяющей команды эти
+/// слова могла напечатать чужая программа.
 pub(crate) fn is_permission_error(output: &ExecOutput) -> bool {
     let message = format!("{}\n{}", output.stderr, output.stdout).to_ascii_lowercase();
     is_permission_message(&message)
 }
 
+/// То же, что `is_permission_error`, для готового текста ошибки.
 pub(crate) fn is_permission_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
@@ -1561,122 +1572,6 @@ pub(crate) fn is_permission_message(message: &str) -> bool {
     ]
     .iter()
     .any(|pattern| message.contains(pattern))
-}
-
-pub(crate) fn execute_privileged_posix_script_bounded(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    script: &str,
-    arguments: &[&str],
-    max_output_bytes: usize,
-) -> Result<String, String> {
-    if client
-        .exec("id -u")
-        .map(|output| output.stdout.trim() == "0")
-        .unwrap_or(false)
-    {
-        return client.exec_posix_script_bounded(script, arguments, max_output_bytes);
-    }
-    if client.exec("sudo -n true")?.exit_code == 0 {
-        let command = posix_script_command("sudo -n env LC_ALL=C sh -s", arguments);
-        return execute_posix_script_bounded(
-            client,
-            &command,
-            script.as_bytes(),
-            max_output_bytes,
-            COMMAND_TIMEOUT,
-        );
-    }
-    let password = Zeroizing::new(store.get_secret(&profile.id, "sudo-password")?.ok_or_else(
-        || {
-            "This action needs sudo. Add a sudo password to the server connection first."
-                .to_string()
-        },
-    )?);
-    // Оба вызова sudo принадлежат одной оболочке на сервере, поэтому отметка
-    // времени sudo, привязанная без TTY к родительскому процессу, остаётся
-    // действительной. Оболочка читает строку с паролем до проверки, и
-    // отвергнутый пароль не съедает данные скрипта, идущие следом в stdin.
-    let command = sudo_password_command(&posix_script_command(
-        "sudo -n env LC_ALL=C sh -s",
-        arguments,
-    ));
-    let input = sudo_password_input(&password, script.as_bytes());
-    let output = client.exec_with_input_limited(
-        &command,
-        Some(input.as_slice()),
-        Some(max_output_bytes.saturating_add(1)),
-    )?;
-    if sudo_password_was_rejected(&output) {
-        return Err(sudo_password_rejected_error());
-    }
-    validate_script_output(output, max_output_bytes)
-}
-
-pub(crate) fn validate_sudo_password(client: &mut SshClient, password: &str) -> Result<(), String> {
-    let input = sudo_password_input(password, &[]);
-    let output = client.exec_with_input_limited(
-        "LC_ALL=C sudo -S -k -p '' -v",
-        Some(input.as_slice()),
-        Some(64 * 1024),
-    )?;
-    if output.exit_code == 0 {
-        Ok(())
-    } else if sudo_password_was_rejected(&output) {
-        Err(sudo_password_rejected_error())
-    } else {
-        Err(command_error(&output))
-    }
-}
-
-/// Оборачивает команду, которая сама читает stdin. Первую строку ввода
-/// читает оболочка и передаёт только на проверку sudo; команда получает
-/// нетронутые данные после перевода строки. У обоих процессов sudo одна
-/// родительская оболочка: этого требует привязка отметки времени sudo без TTY.
-///
-/// Прежний билет sudo сбрасывается отдельной командой `sudo -k`, а не ключом
-/// `-k` у проверки: с ключом sudo пароль проверяет, но билет не сохраняет, и
-/// следующая `sudo -n` отвечает «a password is required» (проверено на sudo
-/// 1.9.16 и 1.9.17).
-///
-/// После команды стоит `exit $?`: последнюю команду скрипта `ash` и `dash`
-/// запускают без отдельного процесса, и у `sudo -n` оказался бы другой
-/// родитель, чем у проверки пароля.
-fn sudo_password_command(command: &str) -> String {
-    let script = format!(
-        "IFS= read -r servmgrbox_sudo_password || exit 1\n\
-         sudo -k\n\
-         if printf '%s\\n' \"$servmgrbox_sudo_password\" | sudo -S -p '' -v; then\n\
-           unset servmgrbox_sudo_password\n\
-           {command}\n\
-           exit $?\n\
-         else\n\
-           unset servmgrbox_sudo_password\n\
-           exit 1\n\
-         fi"
-    );
-    format!("LC_ALL=C sh -c {}", quote_shell(&script))
-}
-
-pub(crate) fn sudo_password_input(password: &str, payload: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut input = Zeroizing::new(Vec::with_capacity(password.len() + 1 + payload.len()));
-    input.extend_from_slice(password.as_bytes());
-    input.push(b'\n');
-    input.extend_from_slice(payload);
-    input
-}
-
-pub(crate) fn sudo_password_was_rejected(output: &ExecOutput) -> bool {
-    let message = format!("{}\n{}", output.stderr, output.stdout).to_ascii_lowercase();
-    message.contains("sorry, try again")
-        || message.contains("no password was provided")
-        || message.contains("incorrect password")
-}
-
-fn sudo_password_rejected_error() -> String {
-    "The stored sudo password was rejected. Update it in the server connection settings."
-        .to_string()
 }
 
 pub(crate) fn posix_script_command(command: &str, arguments: &[&str]) -> String {
@@ -1708,7 +1603,11 @@ fn execute_posix_script_bounded(
     validate_script_output(output, max_output_bytes)
 }
 
-fn validate_script_output(output: ExecOutput, max_output_bytes: usize) -> Result<String, String> {
+/// Возвращает stdout скрипта. Ошибка — ненулевой код и вывод сверх предела.
+pub(crate) fn validate_script_output(
+    output: ExecOutput,
+    max_output_bytes: usize,
+) -> Result<String, String> {
     if output.stdout.len() > max_output_bytes || output.stderr.len() > max_output_bytes {
         return Err(format!(
             "Remote script output exceeded the {max_output_bytes} byte limit"
@@ -1810,224 +1709,6 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
         coreutils_variant,
         root,
     }
-}
-
-pub fn execute_privileged(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-) -> Result<String, String> {
-    execute_privileged_with_limit(client, profile, store, command, None, COMMAND_TIMEOUT)
-}
-
-/// Как `execute_privileged`, но терпит долгие паузы в выводе (сборки,
-/// загрузки, обновления пакетов). Отмена по-прежнему прерывает сразу.
-pub(crate) fn execute_privileged_long(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-) -> Result<String, String> {
-    execute_privileged_with_limit(client, profile, store, command, None, LONG_COMMAND_TIMEOUT)
-}
-
-pub(crate) fn execute_privileged_bounded(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-    max_output_bytes: usize,
-) -> Result<String, String> {
-    execute_privileged_with_limit(
-        client,
-        profile,
-        store,
-        command,
-        Some(max_output_bytes),
-        COMMAND_TIMEOUT,
-    )
-}
-
-fn execute_privileged_with_limit(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-    max_output_bytes: Option<usize>,
-    idle_timeout: Duration,
-) -> Result<String, String> {
-    if client
-        .exec("id -u")
-        .map(|output| output.stdout.trim() == "0")
-        .unwrap_or(false)
-    {
-        return execute_command(client, command, max_output_bytes, idle_timeout);
-    }
-    let direct = client.exec("sudo -n true")?;
-    if direct.exit_code == 0 {
-        return execute_command(
-            client,
-            &format!("sudo -n sh -c {}", quote_shell(command)),
-            max_output_bytes,
-            idle_timeout,
-        );
-    }
-    let stored = store.get_secret(&profile.id, "sudo-password")?;
-    let Some(password) = stored.filter(|value| !value.is_empty()) else {
-        return Err("This action needs sudo. Add a sudo password to the server connection, or use the terminal to authenticate interactively.".to_string());
-    };
-    let password = Zeroizing::new(password);
-    let input = sudo_password_input(&password, &[]);
-    let output = client.exec_with_input_limited_timeout(
-        &format!("LC_ALL=C sudo -S -k -p '' sh -c {}", quote_shell(command)),
-        Some(input.as_slice()),
-        max_output_bytes.map(|limit| limit.saturating_add(1)),
-        idle_timeout,
-    )?;
-    if sudo_password_was_rejected(&output) {
-        return Err(sudo_password_rejected_error());
-    }
-    command_output(output)
-}
-
-fn execute_command(
-    client: &mut SshClient,
-    command: &str,
-    max_output_bytes: Option<usize>,
-    idle_timeout: Duration,
-) -> Result<String, String> {
-    let output = match max_output_bytes {
-        Some(max_output_bytes) => client.exec_with_input_limited_timeout(
-            command,
-            None,
-            Some(max_output_bytes.saturating_add(1)),
-            idle_timeout,
-        )?,
-        None => client.exec_with_input_limited_timeout(command, None, None, idle_timeout)?,
-    };
-    command_output(output)
-}
-
-fn command_output(output: ExecOutput) -> Result<String, String> {
-    if output.exit_code == 0 {
-        Ok(output.stdout)
-    } else {
-        Err(command_error(&output))
-    }
-}
-
-pub fn execute_privileged_with_input(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-    input: &[u8],
-) -> Result<String, String> {
-    if client
-        .exec("id -u")
-        .map(|output| output.stdout.trim() == "0")
-        .unwrap_or(false)
-    {
-        let output = client.exec_with_input(command, Some(input))?;
-        return if output.exit_code == 0 {
-            Ok(output.stdout)
-        } else {
-            Err(command_error(&output))
-        };
-    }
-    if client.exec("sudo -n true")?.exit_code == 0 {
-        let output = client.exec_with_input(
-            &format!("sudo -n sh -c {}", quote_shell(command)),
-            Some(input),
-        )?;
-        return if output.exit_code == 0 {
-            Ok(output.stdout)
-        } else {
-            Err(command_error(&output))
-        };
-    }
-    let password = Zeroizing::new(store.get_secret(&profile.id, "sudo-password")?.ok_or_else(
-        || {
-            "This action needs sudo. Add a sudo password to the server connection first."
-                .to_string()
-        },
-    )?);
-    let sudo_command = sudo_password_command(&format!("sudo -n sh -c {}", quote_shell(command)));
-    let sudo_input = sudo_password_input(&password, input);
-    let output = client.exec_with_input(&sudo_command, Some(sudo_input.as_slice()))?;
-    if sudo_password_was_rejected(&output) {
-        return Err(sudo_password_rejected_error());
-    }
-    if output.exit_code == 0 {
-        Ok(output.stdout)
-    } else {
-        Err(command_error(&output))
-    }
-}
-
-/// Выполняет POSIX-скрипт от root до конца, не обращая внимания на отмену:
-/// так запускают шаг, который нельзя бросать на середине. Скрипт передаётся
-/// через stdin, пароль sudo идёт перед ним первой строкой.
-///
-/// Код выхода скрипта не считается ошибкой и возвращается вызывающему: по
-/// нему скрипт сообщает исход. Ошибка — только отказ sudo и сбой связи.
-pub(crate) fn run_root_script(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    script: &str,
-    arguments: &[&str],
-    idle_timeout: Duration,
-) -> Result<ExecOutput, String> {
-    /// Запускает команду без возможности отмены и переводит вывод в текст.
-    fn run(
-        client: &mut SshClient,
-        command: &str,
-        input: Option<&[u8]>,
-        idle_timeout: Duration,
-    ) -> Result<ExecOutput, String> {
-        let output = client.exec_raw(command, input, None, idle_timeout, false)?;
-        Ok(ExecOutput {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            exit_code: output.exit_code,
-        })
-    }
-
-    let shell = posix_script_command("env LC_ALL=C sh -s", arguments);
-    if run(client, "id -u", None, COMMAND_TIMEOUT)?.stdout.trim() == "0" {
-        return run(client, &shell, Some(script.as_bytes()), idle_timeout);
-    }
-    let elevated = format!("sudo -n {shell}");
-    if run(client, "sudo -n true", None, COMMAND_TIMEOUT)?.exit_code == 0 {
-        return run(client, &elevated, Some(script.as_bytes()), idle_timeout);
-    }
-    let stored = store.get_secret(&profile.id, "sudo-password")?;
-    let Some(password) = stored.filter(|value| !value.is_empty()) else {
-        return Err(
-            "This action needs sudo. Add a sudo password to the server connection first."
-                .to_string(),
-        );
-    };
-    let password = Zeroizing::new(password);
-    let input = sudo_password_input(&password, script.as_bytes());
-    // Пароль читает тот же sudo, который запускает скрипт: первую строку
-    // ввода он забирает себе, остальное достаётся оболочке. Билет sudo здесь
-    // не нужен, поэтому способ работает и при `timestamp_timeout=0`, когда
-    // проверка пароля отдельной командой ничего не даёт.
-    let output = run(
-        client,
-        &format!("env LC_ALL=C sudo -S -k -p '' {shell}"),
-        Some(input.as_slice()),
-        idle_timeout,
-    )?;
-    // Отказ sudo завершается кодом 1; по одному тексту судить нельзя, он
-    // может встретиться и в выводе самого скрипта.
-    if output.exit_code == 1 && sudo_password_was_rejected(&output) {
-        return Err(sudo_password_rejected_error());
-    }
-    Ok(output)
 }
 
 #[cfg(test)]

@@ -54,7 +54,9 @@ Current state:
 | File | Contents |
 | --- | --- |
 | `lib.rs` | Tauri commands, `AppError`, the window, `~/.ssh/config` import |
-| `ssh.rs` | connections, host keys, command execution, sudo, `quote_shell` |
+| `ssh.rs` | connections, host keys, command execution, `quote_shell` |
+| `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
+| `container_runtime.rs` | Docker or Podman and the rights they need |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
 | `accounts.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs` | sections already moved into their own modules; use them as the example |
 | `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker, Compose and the rest |
@@ -65,7 +67,7 @@ Rules:
 
 - `providers.rs` (2500+ lines) and `tier3.rs` do not grow. A new section is a new module named after what it does (`firewall.rs`, `packages.rs`); when you change an old section substantially, move it into its own module.
 - A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`.
-- Layers: command → section module → `ssh.rs` / `remote_write.rs`. Section modules do not depend on each other or on Tauri.
+- Layers: command → section module → `container_runtime.rs` → `sudo.rs` / `remote_write.rs` → `ssh.rs`. Section modules do not depend on each other or on Tauri.
 - Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
 - Scripts that run on the server live as separate files in `scripts/` and are included with `include_str!`, not assembled in Rust strings.
 
@@ -100,6 +102,7 @@ The app runs commands on other people's servers, often as root. A mistake here c
 - Any value that ends up in a shell command goes through `quote_shell` from `ssh.rs`. Building a command by concatenating raw strings is forbidden.
 - Files on a server are replaced only through `remote_write.rs`: upload to a temporary file, then check and swap in a single script. The "delete, then rename" scheme is forbidden.
 - An action that can cut off access or erase data (firewall, `authorized_keys`, users, `sshd_config`, cron, deletion) requires confirmation and a check of preconditions before it runs.
+- A command that changes something runs at most once. Find out beforehand, with a probe that changes nothing, whether it needs root (`sudo.rs`, `container_runtime.rs`); never repeat it as root because of its output. Only reads may be repeated.
 - Do not ignore the exit code and stderr. Report success only after checking the result.
 - Server scripts are written in POSIX `sh` and must work on BusyBox (Alpine) and GNU coreutils (Debian).
 - The sudo password is passed only through stdin. Keep secrets in `Zeroizing`; do not write them to logs, errors or events.
@@ -120,7 +123,7 @@ npm run dev                                         # then open /scripts/ui-scen
 npm run tauri dev                                   # run the app
 ```
 
-- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs`, `accounts.rs` or `firewall.rs`, run `test-remote-writes.sh`, `test-firewall.sh`, `test-accounts.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
+- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs`, `accounts.rs`, `firewall.rs` or `sudo.rs`, run `test-remote-writes.sh`, `test-firewall.sh`, `test-accounts.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
 - The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
 - A new server script gets scenarios in `scripts/remote-writes/`, `scripts/firewall/` or `scripts/accounts/`.
 - A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`.

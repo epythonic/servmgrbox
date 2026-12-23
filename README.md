@@ -110,7 +110,7 @@ flowchart LR
     Z --> X
 ```
 
-The sudo password goes over stdin, so it never shows in the server's process list. Command arguments are quoted, and the size of a reply is limited.
+The app finds out whether it needs root before it acts, so a command that changes something runs only once. The sudo password is first checked by a separate command; it goes over stdin, so it never shows in the server's process list. Command arguments are quoted, and the size of a reply is limited.
 
 Saving files needs `sha256sum` and `stat` on the server: both come with GNU coreutils and with BusyBox. The user's login shell can be anything, csh included. Keys and cron need no extra programs.
 
@@ -190,7 +190,9 @@ servmgrbox/
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
-│   │   ├── ssh.rs            # connections, host keys, running commands, sudo
+│   │   ├── ssh.rs            # connections, host keys, running commands
+│   │   ├── sudo.rs           # running commands as root, checking the sudo password
+│   │   ├── container_runtime.rs  # Docker or Podman and the rights they need
 │   │   ├── remote_write.rs   # safe replacement of files on a server
 │   │   ├── scripts/          # POSIX sh scripts that run on the server
 │   │   ├── file_editor.rs    # file editor: reading and saving text files

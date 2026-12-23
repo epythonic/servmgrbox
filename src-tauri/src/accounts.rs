@@ -14,10 +14,10 @@ use crate::models::{
     UserCreateInput,
 };
 use crate::ssh::{
-    command_error, ensure_not_cancelled, execute_privileged, execute_privileged_with_input,
-    quote_shell, run_root_script, with_client, ExecOutput, SshClient,
+    command_error, ensure_not_cancelled, quote_shell, with_client, ExecOutput, SshClient,
 };
 use crate::storage::Store;
+use crate::sudo::{execute_privileged, execute_privileged_with_input, run_root_script};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -835,60 +835,18 @@ mod tests {
 mod live_tests {
     use super::*;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
+    use crate::sudo::live_tests::{root_client, LiveAccount, ADDRESS, PASSWORD};
 
-    const ADDRESS: &str = "127.0.0.1:2224";
-    const PASSWORD: &str = "servmgrbox123";
-
-    /// Соединение под пользователем с sudo и его профиль в хранилище.
-    struct Live {
-        client: SshClient,
-        store: Store,
-        profile: ServerProfile,
-        dir: std::path::PathBuf,
-    }
-
-    impl Live {
-        /// Входит под `user`. Пароль sudo кладётся в хранилище секретов.
-        fn connect(user: &str) -> Self {
-            let client = SshClient::connect_for_tests(ADDRESS, user, PASSWORD)
-                .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
-            let dir =
-                std::env::temp_dir().join(format!("servmgrbox-test-{}", uuid::Uuid::new_v4()));
-            let store = Store::open(&dir.join("servmgrbox.db"), &dir.join("vault.bin")).unwrap();
-            store
-                .unlock_credentials("master-password-for-tests")
-                .unwrap();
-            let draft = serde_json::from_value(serde_json::json!({
-                "name": user, "host": "127.0.0.1", "username": user, "port": 2224,
-                "sudoPassword": PASSWORD,
-            }))
-            .unwrap();
-            let profile = store.save_server(&draft).unwrap();
-            Self {
-                client,
-                store,
-                profile,
-                dir,
-            }
-        }
-
-        /// Запускает скрипт так же, как приложение.
-        fn change(&mut self, script: &str, arguments: &[&str]) -> Ran {
-            change(
-                &mut self.client,
-                &self.profile,
-                &self.store,
-                script,
-                arguments,
-            )
-            .unwrap()
-        }
-    }
-
-    impl Drop for Live {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
+    /// Запускает скрипт так же, как приложение.
+    fn run(live: &mut LiveAccount, script: &str, arguments: &[&str]) -> Ran {
+        change(
+            &mut live.client,
+            &live.profile,
+            &live.store,
+            script,
+            arguments,
+        )
+        .unwrap()
     }
 
     /// Через sudo без пароля и с паролем: группы меняются со сверкой, запись
@@ -897,25 +855,24 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_accounts_are_changed_through_sudo() {
         let _turn = firewall_server_turn();
-        let mut root = SshClient::connect_for_tests(ADDRESS, "root", PASSWORD)
-            .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
+        let mut root = root_client();
         for user in ["fwadmin", "fwpass"] {
             let name = format!("acct-{user}");
             let home = format!("/home/{name}");
             sh(&mut root, &format!("deluser {name} 2>/dev/null; rm -rf {home}; adduser -D {name}; echo data > {home}/file"));
             let uid = sh(&mut root, &format!("id -u {name}"));
-            let mut live = Live::connect(user);
+            let mut live = LiveAccount::connect(user, PASSWORD);
             assert_eq!(active_user(&mut live.client).unwrap().name, user);
 
-            let ran = live.change(GROUPS_SCRIPT, &[&name, "", "wheel,audio"]);
+            let ran = run(&mut live, GROUPS_SCRIPT, &[&name, "", "wheel,audio"]);
             assert_eq!(groups_outcome(ran), Ok(AccountActionResult::Done));
             // Без отметки нажатая отмена скрыла бы исход начатого изменения.
             assert!(live.client.take_committed());
-            let ran = live.change(GROUPS_SCRIPT, &[&name, "audio", ""]);
+            let ran = run(&mut live, GROUPS_SCRIPT, &[&name, "audio", ""]);
             assert_eq!(groups_outcome(ran), Ok(AccountActionResult::Changed));
             assert!(sh(&mut root, &format!("id -Gn {name}")).contains("wheel"));
 
-            let plan = live.change(DELETE_SCRIPT, &["plan", &name]);
+            let plan = run(&mut live, DELETE_SCRIPT, &["plan", &name]);
             let Ran::Finished(plan) = plan else {
                 panic!("the plan was lost")
             };
@@ -926,7 +883,11 @@ mod live_tests {
             );
             assert_eq!((plan.system, plan.home_kept_because), (false, None));
 
-            let ran = live.change(DELETE_SCRIPT, &["delete", &name, &uid, &home, "no"]);
+            let ran = run(
+                &mut live,
+                DELETE_SCRIPT,
+                &["delete", &name, &uid, &home, "no"],
+            );
             assert_eq!(delete_outcome(ran, &home), Ok(AccountActionResult::Done));
             assert_eq!(sh(&mut root, &format!("cat {home}/file")), "data");
 
@@ -935,7 +896,11 @@ mod live_tests {
                 &format!("adduser -D -H {name}; chown -R {name} {home}"),
             );
             let uid = sh(&mut root, &format!("id -u {name}"));
-            let ran = live.change(DELETE_SCRIPT, &["delete", &name, &uid, &home, "yes"]);
+            let ran = run(
+                &mut live,
+                DELETE_SCRIPT,
+                &["delete", &name, &uid, &home, "yes"],
+            );
             assert_eq!(delete_outcome(ran, &home), Ok(AccountActionResult::Done));
             assert_eq!(
                 sh(
@@ -953,8 +918,7 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_the_active_user_is_known_after_their_group_is_deleted() {
         let _turn = firewall_server_turn();
-        let mut root = SshClient::connect_for_tests(ADDRESS, "root", PASSWORD)
-            .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
+        let mut root = root_client();
         sh(
             &mut root,
             "delgroup acct-gone 2>/dev/null; addgroup acct-gone; addgroup fwadmin acct-gone",
@@ -974,7 +938,7 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_a_killed_script_has_an_unknown_outcome() {
         let _turn = firewall_server_turn();
-        let mut live = Live::connect("fwadmin");
+        let mut live = LiveAccount::connect("fwadmin", PASSWORD);
         for script in ["kill -KILL $$", "kill -TERM $$"] {
             let error = live.client.exec(script).err().unwrap_or_default();
             assert!(error.contains("signal"), "{script}: {error:?}");

@@ -110,7 +110,7 @@ flowchart LR
     Z --> X
 ```
 
-Parola sudo este trimisă prin stdin și nu apare în lista de procese a serverului. Argumentele comenzilor sunt protejate prin ghilimele, iar dimensiunea răspunsului este limitată.
+Aplicația află dacă are nevoie de root înainte de a acționa, așa că o comandă care modifică ceva rulează o singură dată. Parola sudo este verificată mai întâi printr-o comandă separată; este trimisă prin stdin și nu apare în lista de procese a serverului. Argumentele comenzilor sunt protejate prin ghilimele, iar dimensiunea răspunsului este limitată.
 
 Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: ambele vin cu GNU coreutils și cu BusyBox. Shell-ul de autentificare al utilizatorului poate fi oricare, inclusiv csh. Cheile și cron nu au nevoie de programe suplimentare.
 
@@ -190,7 +190,9 @@ servmgrbox/
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră, import din ~/.ssh/config
-│   │   ├── ssh.rs            # conexiuni, cheile serverelor, executarea comenzilor, sudo
+│   │   ├── ssh.rs            # conexiuni, cheile serverelor, executarea comenzilor
+│   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
+│   │   ├── container_runtime.rs  # Docker sau Podman și drepturile necesare
 │   │   ├── remote_write.rs   # înlocuirea sigură a fișierelor pe server
 │   │   ├── scripts/          # scripturi POSIX sh care rulează pe server
 │   │   ├── file_editor.rs    # editorul de fișiere: citirea și salvarea textului

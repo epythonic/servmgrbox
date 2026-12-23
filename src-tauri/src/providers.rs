@@ -1,25 +1,23 @@
+use crate::container_runtime;
 use crate::models::*;
 use crate::remote_write::{is_directory, remote_path};
 use crate::ssh::{
-    bounded_output, command_error, detect_capabilities, ensure_not_cancelled, execute_privileged,
-    execute_privileged_bounded, execute_privileged_long, execute_privileged_posix_script_bounded,
-    is_permission_error, is_permission_message, parse_capabilities_probe, quote_shell, with_client,
-    MAX_LOG_OUTPUT_BYTES,
+    bounded_output, command_error, detect_capabilities, ensure_not_cancelled, is_permission_error,
+    parse_capabilities_probe, quote_shell, with_client, ContainerRuntime, COMMAND_TIMEOUT,
+    LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
+use crate::sudo::{execute_privileged, execute_privileged_bounded, execute_privileged_long};
 use chrono::Utc;
 use serde_json::Value;
 use ssh2::{ErrorCode, FileStat, RenameFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
-use std::time::Duration;
 
 const MAX_PAGE_SIZE: usize = 5_000;
 const MAX_OVERVIEW_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_DOCKER_PAGE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RUNTIME_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
-const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const OVERVIEW_SECTION_MARKER: &str = "__SERVMGRBOX_OVERVIEW_V1__";
 const DOCKER_ITEMS_MARKER: &str = "__SERVMGRBOX_DOCKER_ITEMS_V1__";
 const DOCKER_STATS_MARKER: &str = "__SERVMGRBOX_DOCKER_STATS_V1__";
@@ -373,6 +371,7 @@ pub fn processes(
     })
 }
 
+/// Завершает процесс: сигналом TERM или, с `force`, KILL.
 pub fn signal_process(
     store: &Store,
     server_id: &str,
@@ -384,18 +383,44 @@ pub fn signal_process(
         return Err("Refusing to signal PID 0".to_string());
     }
     with_client(store, server_id, operation_id, |client, profile| {
-        let signal = if force { "KILL" } else { "TERM" };
-        let command = format!("kill -{signal} {pid}");
-        let output = client.exec(&command)?;
-        if output.exit_code == 0 {
-            return Ok(());
-        }
-        if is_permission_error(&output) {
-            execute_privileged(client, profile, store, &command).map(|_| ())
-        } else {
-            Err(command_error(&output))
-        }
+        send_signal(client, profile, store, pid, force)
     })
+}
+
+/// Код `signal_command`: процесса уже нет.
+const SIGNAL_NO_PROCESS: i32 = 3;
+/// Код `signal_command`: процесс чужой, сигнал не отправлен.
+const SIGNAL_NEEDS_ROOT: i32 = 4;
+
+/// Команда, которая отправляет сигнал, только если у пользователя есть на это
+/// права. Их показывает `kill -0`, который ничего не меняет; текст ошибок не
+/// разбирается, потому что зависит от языка сервера.
+fn signal_command(pid: u32, signal: &str) -> String {
+    let script = format!(
+        "[ ! -d /proc/self ] || [ -d /proc/{pid} ] || exit {SIGNAL_NO_PROCESS}; kill -0 {pid} 2>/dev/null || exit {SIGNAL_NEEDS_ROOT}; kill -{signal} {pid}"
+    );
+    format!("sh -c {}", quote_shell(&script))
+}
+
+/// Отправляет сигнал процессу один раз: от пользователя соединения или, если
+/// процесс чужой, от root.
+fn send_signal(
+    client: &mut crate::ssh::SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    pid: u32,
+    force: bool,
+) -> Result<(), String> {
+    let signal = if force { "KILL" } else { "TERM" };
+    let output = client.exec(&signal_command(pid, signal))?;
+    match output.exit_code {
+        0 => Ok(()),
+        SIGNAL_NO_PROCESS => Err(format!("There is no process {pid} on the server anymore")),
+        SIGNAL_NEEDS_ROOT => {
+            execute_privileged(client, profile, store, &format!("kill -{signal} {pid}")).map(|_| ())
+        }
+        _ => Err(command_error(&output)),
+    }
 }
 
 pub fn packages(
@@ -697,12 +722,12 @@ pub fn docker_snapshot(
         return Err("Unknown Docker section".to_string());
     }
     with_client(store, server_id, operation_id, |client, profile| {
-        let runtime = docker_runtime(client)?;
+        let runtime = container_runtime::detect(client)?;
         let limit = page_limit(limit);
         let (items_output, stats_output) =
             docker_collection(client, profile, store, &runtime, section, offset, limit)?;
         let mut result = DockerPage {
-            runtime: runtime.clone(),
+            runtime: runtime.program.clone(),
             section: section.to_string(),
             containers: Vec::new(),
             images: Vec::new(),
@@ -785,22 +810,28 @@ pub fn docker_action(
         return Err("Choose a Docker resource first".to_string());
     }
     with_client(store, server_id, operation_id, |client, profile| {
-        let runtime = docker_runtime(client)?;
+        let runtime = container_runtime::detect(client)?;
+        let program = &runtime.program;
         let command = match action {
-            "volume-create" => format!("{runtime} volume create {}", quote_shell(target)),
-            "network-create" => format!("{runtime} network create {}", quote_shell(target)),
-            "volume-rm" => format!("{runtime} volume rm {}", quote_shell(target)),
-            "network-rm" => format!("{runtime} network rm {}", quote_shell(target)),
-            "rmi" => format!("{runtime} image rm {}", quote_shell(target)),
-            "rm" => format!("{runtime} rm {}", quote_shell(target)),
-            _ => format!("{runtime} {action} {}", quote_shell(target)),
+            "volume-create" => format!("{program} volume create {}", quote_shell(target)),
+            "network-create" => format!("{program} network create {}", quote_shell(target)),
+            "volume-rm" => format!("{program} volume rm {}", quote_shell(target)),
+            "network-rm" => format!("{program} network rm {}", quote_shell(target)),
+            "rmi" => format!("{program} image rm {}", quote_shell(target)),
+            "rm" => format!("{program} rm {}", quote_shell(target)),
+            _ => format!("{program} {action} {}", quote_shell(target)),
         };
-        let output = client.exec(&command)?;
+        let output = container_runtime::run(
+            client,
+            profile,
+            store,
+            &runtime,
+            &command,
+            None,
+            COMMAND_TIMEOUT,
+        )?;
         if output.exit_code == 0 {
-            return Ok(());
-        }
-        if is_permission_error(&output) {
-            execute_privileged(client, profile, store, &command).map(|_| ())
+            Ok(())
         } else {
             Err(command_error(&output))
         }
@@ -816,21 +847,11 @@ pub fn container_exec(
     if container.trim().is_empty() {
         return Err("Choose a container first".to_string());
     }
-    with_client(store, server_id, operation_id, |client, _| {
-        let runtime = docker_runtime(client)?;
-        let access = ensure_container_running(client, &runtime, container)?;
-        let shell = resolve_container_terminal_shell(client, &runtime, container, access)?;
-        let privilege = if access == ContainerRuntimeAccess::PasswordlessSudo {
-            "sudo -n "
-        } else {
-            ""
-        };
+    with_client(store, server_id, operation_id, |client, profile| {
+        let (command, shell) =
+            container_runtime::terminal_command(client, profile, store, container)?;
         Ok(ContainerExec {
-            command: format!(
-                "exec {privilege}{runtime} exec -it {} {}",
-                quote_shell(container),
-                quote_shell(shell)
-            ),
+            command,
             shell: shell.to_string(),
         })
     })
@@ -851,13 +872,14 @@ pub fn docker_inspect(
         _ => return Err("Unsupported Docker resource".to_string()),
     };
     with_client(store, server_id, operation_id, |client, profile| {
-        let runtime = docker_runtime(client)?;
+        let runtime = container_runtime::detect(client)?;
+        let program = &runtime.program;
         let command = if kind == "container" {
-            format!("{runtime} inspect {}", quote_shell(target))
+            format!("{program} inspect {}", quote_shell(target))
         } else {
-            format!("{runtime} {kind} inspect {}", quote_shell(target))
+            format!("{program} {kind} inspect {}", quote_shell(target))
         };
-        run_log_command(client, profile, store, &command)
+        run_container_log_command(client, profile, store, &runtime, &command)
     })
 }
 
@@ -871,14 +893,20 @@ pub fn docker_pull(
         return Err("Enter an image name".to_string());
     }
     with_client(store, server_id, operation_id, |client, profile| {
-        let runtime = docker_runtime(client)?;
-        let command = format!("{runtime} pull {}", quote_shell(image));
+        let runtime = container_runtime::detect(client)?;
+        let command = format!("{} pull {}", runtime.program, quote_shell(image));
         // На медленном канале загрузка образа может молчать минутами.
-        let output = client.exec_long(&command)?;
+        let output = container_runtime::run(
+            client,
+            profile,
+            store,
+            &runtime,
+            &command,
+            None,
+            LONG_COMMAND_TIMEOUT,
+        )?;
         if output.exit_code == 0 {
             Ok(output.stdout)
-        } else if is_permission_error(&output) {
-            execute_privileged_long(client, profile, store, &command)
         } else {
             Err(command_error(&output))
         }
@@ -895,91 +923,108 @@ pub fn docker_create(
         return Err("Enter a Docker image".to_string());
     }
     with_client(store, server_id, operation_id, |client, profile| {
-        let runtime = docker_runtime(client)?;
-        let mut command = format!("{runtime} run");
-        if input.detached {
-            command.push_str(" -d");
+        create_container(client, profile, store, input)
+    })
+}
+
+/// Создаёт и запускает контейнер одной командой `run`; она выполняется не
+/// больше одного раза.
+fn create_container(
+    client: &mut crate::ssh::SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    input: &DockerCreateInput,
+) -> Result<String, String> {
+    let runtime = container_runtime::detect(client)?;
+    let mut command = format!("{} run", runtime.program);
+    if input.detached {
+        command.push_str(" -d");
+    }
+    if input.remove_on_exit {
+        command.push_str(" --rm");
+    }
+    if let Some(name) = input
+        .name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        command.push_str(&format!(" --name {}", quote_shell(name)));
+    }
+    if let Some(policy) = input
+        .restart_policy
+        .as_deref()
+        .filter(|value| ["no", "always", "unless-stopped", "on-failure"].contains(value))
+    {
+        command.push_str(&format!(" --restart {}", quote_shell(policy)));
+    }
+    if let Some(memory) = input
+        .memory_limit
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        command.push_str(&format!(" --memory {}", quote_shell(memory)));
+    }
+    if let Some(cpu) = input
+        .cpu_limit
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        command.push_str(&format!(" --cpus {}", quote_shell(cpu)));
+    }
+    for port in &input.ports {
+        if !port.trim().is_empty() {
+            command.push_str(&format!(" -p {}", quote_shell(port)));
         }
-        if input.remove_on_exit {
-            command.push_str(" --rm");
+    }
+    for env in &input.environment {
+        if !env.trim().is_empty() {
+            command.push_str(&format!(" -e {}", quote_shell(env)));
         }
-        if let Some(name) = input
-            .name
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            command.push_str(&format!(" --name {}", quote_shell(name)));
+    }
+    for volume in &input.volumes {
+        if !volume.trim().is_empty() {
+            command.push_str(&format!(" -v {}", quote_shell(volume)));
         }
-        if let Some(policy) = input
-            .restart_policy
-            .as_deref()
-            .filter(|value| ["no", "always", "unless-stopped", "on-failure"].contains(value))
-        {
-            command.push_str(&format!(" --restart {}", quote_shell(policy)));
+    }
+    for network in &input.networks {
+        if !network.trim().is_empty() {
+            command.push_str(&format!(" --network {}", quote_shell(network)));
         }
-        if let Some(memory) = input
-            .memory_limit
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            command.push_str(&format!(" --memory {}", quote_shell(memory)));
-        }
-        if let Some(cpu) = input
-            .cpu_limit
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            command.push_str(&format!(" --cpus {}", quote_shell(cpu)));
-        }
-        for port in &input.ports {
-            if !port.trim().is_empty() {
-                command.push_str(&format!(" -p {}", quote_shell(port)));
-            }
-        }
-        for env in &input.environment {
-            if !env.trim().is_empty() {
-                command.push_str(&format!(" -e {}", quote_shell(env)));
-            }
-        }
-        for volume in &input.volumes {
-            if !volume.trim().is_empty() {
-                command.push_str(&format!(" -v {}", quote_shell(volume)));
-            }
-        }
-        for network in &input.networks {
-            if !network.trim().is_empty() {
-                command.push_str(&format!(" --network {}", quote_shell(network)));
-            }
-        }
-        command.push_str(&format!(" {}", quote_shell(&input.image)));
-        if let Some(command_text) = input
+    }
+    command.push_str(&format!(" {}", quote_shell(&input.image)));
+    if let Some(command_text) = input
+        .command
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        command.push_str(&format!(" sh -lc {}", quote_shell(command_text)));
+    }
+    let output = container_runtime::run(
+        client,
+        profile,
+        store,
+        &runtime,
+        &command,
+        None,
+        COMMAND_TIMEOUT,
+    )?;
+    if output.exit_code == 0 {
+        Ok(output.stdout.trim().to_string())
+    } else {
+        let error = command_error(&output);
+        if input
             .command
             .as_deref()
-            .filter(|value| !value.trim().is_empty())
+            .is_some_and(|value| !value.trim().is_empty())
+            && output.exit_code == 127
         {
-            command.push_str(&format!(" sh -lc {}", quote_shell(command_text)));
-        }
-        let output = client.exec(&command)?;
-        if output.exit_code == 0 {
-            Ok(output.stdout.trim().to_string())
-        } else if is_permission_error(&output) {
-            execute_privileged(client, profile, store, &command)
-        } else {
-            let error = command_error(&output);
-            if input
-                .command
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
-                && output.exit_code == 127
-            {
-                Err(format!(
+            Err(format!(
                     "The image could not run the requested command through sh (exit status 127). It may be a shell-less/distroless image. Runtime detail: {error}"
                 ))
-            } else {
-                Err(error)
-            }
+        } else {
+            Err(error)
         }
-    })
+    }
 }
 
 pub fn logs(
@@ -990,7 +1035,12 @@ pub fn logs(
 ) -> Result<String, String> {
     with_client(store, server_id, operation_id, |client, profile| {
         let command = log_command(client, profile, store, request, false)?;
-        run_log_command(client, profile, store, &command)
+        if reads_container(request) {
+            let runtime = container_runtime::detect(client)?;
+            run_container_log_command(client, profile, store, &runtime, &command)
+        } else {
+            run_log_command(client, profile, store, &command)
+        }
     })
 }
 
@@ -1010,9 +1060,9 @@ pub(crate) fn log_command(
         "container" | "docker" => {
             let container =
                 required_log_value(request.container.as_deref(), "Choose a container first")?;
-            let runtime = docker_runtime(client)?;
+            let runtime = container_runtime::detect(client)?;
             let mut command =
-                docker_logs_command(&runtime, container, lines, request.since.as_deref())?;
+                docker_logs_command(&runtime.program, container, lines, request.since.as_deref())?;
             if follow {
                 command = command.replacen(" logs ", " logs --follow ", 1);
                 if lines == 0 {
@@ -1058,12 +1108,13 @@ pub(crate) fn log_command(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                let runtime = docker_runtime(client)?;
-                let shell = resolve_container_shell_privileged(client, profile, store, |shell| {
-                    runtime_shell_probe(&runtime, container, shell)
-                })?;
+                let runtime = container_runtime::detect(client)?;
+                let shell = container_runtime::container_shell(
+                    client, profile, store, &runtime, container,
+                )?;
+                let program = &runtime.program;
                 Ok(format!(
-                    "{runtime} exec {} {} -c {}",
+                    "{program} exec {} {} -c {}",
                     quote_shell(container),
                     quote_shell(shell),
                     quote_shell(&tail)
@@ -1140,7 +1191,7 @@ pub(crate) fn log_access_command(
                 required_log_value(request.container.as_deref(), "Choose a container first")?;
             Ok(format!(
                 "{} inspect {} >/dev/null",
-                docker_runtime(client)?,
+                container_runtime::detect(client)?.program,
                 quote_shell(container)
             ))
         }
@@ -1163,12 +1214,13 @@ pub(crate) fn log_access_command(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                let runtime = docker_runtime(client)?;
-                let shell = resolve_container_shell_privileged(client, profile, store, |shell| {
-                    runtime_shell_probe(&runtime, container, shell)
-                })?;
+                let runtime = container_runtime::detect(client)?;
+                let shell = container_runtime::container_shell(
+                    client, profile, store, &runtime, container,
+                )?;
+                let program = &runtime.program;
                 Ok(format!(
-                    "{runtime} exec {} {} -c {}",
+                    "{program} exec {} {} -c {}",
                     quote_shell(container),
                     quote_shell(shell),
                     quote_shell(&format!(
@@ -1184,6 +1236,19 @@ pub(crate) fn log_access_command(
             }
         }
         _ => Err("Unsupported log source".to_string()),
+    }
+}
+
+/// Берётся ли журнал через Docker или Podman: сам журнал контейнера либо файл
+/// внутри него.
+fn reads_container(request: &LogsRequest) -> bool {
+    match resolved_log_source(request) {
+        "container" | "docker" => true,
+        "file" => request
+            .container
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        _ => false,
     }
 }
 
@@ -1559,171 +1624,6 @@ fn validate_unit_name(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn docker_runtime(client: &mut crate::ssh::SshClient) -> Result<String, String> {
-    if let Some(runtime) = client.container_runtime() {
-        return Ok(runtime.to_string());
-    }
-    let capabilities = detect_capabilities(client)?;
-    let mut permission_fallback = None;
-    let mut diagnostics = Vec::new();
-    for (runtime, available) in [
-        ("docker", capabilities.docker),
-        ("podman", capabilities.podman),
-    ] {
-        if !available {
-            continue;
-        }
-        let output = match client.exec_bounded_with_timeout(
-            &format!("{runtime} info >/dev/null"),
-            MAX_RUNTIME_PROBE_OUTPUT_BYTES,
-            RUNTIME_PROBE_TIMEOUT,
-        ) {
-            Ok(output) => output,
-            Err(error) => {
-                diagnostics.push(format!("{runtime}: {error}"));
-                continue;
-            }
-        };
-        if output.exit_code == 0 {
-            let runtime = runtime.to_string();
-            client.remember_container_runtime(runtime.clone());
-            return Ok(runtime);
-        }
-        if is_permission_error(&output) {
-            permission_fallback.get_or_insert_with(|| runtime.to_string());
-        } else {
-            diagnostics.push(format!("{runtime}: {}", command_error(&output)));
-        }
-    }
-    if let Some(runtime) = permission_fallback {
-        client.remember_container_runtime(runtime.clone());
-        return Ok(runtime);
-    }
-    if diagnostics.is_empty() {
-        Err("Docker or Podman is not installed on this server".to_string())
-    } else {
-        Err(format!(
-            "No usable container runtime is available. {}",
-            diagnostics.join("; ")
-        ))
-    }
-}
-
-pub(crate) fn resolve_container_shell_privileged<F>(
-    client: &mut crate::ssh::SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    mut probe_command: F,
-) -> Result<&'static str, String>
-where
-    F: FnMut(&str) -> String,
-{
-    for shell in ["/bin/sh", "/bin/bash", "/bin/ash", "/bin/zsh"] {
-        let command = probe_command(shell);
-        let output = client.exec(&command)?;
-        if output.exit_code == 0 {
-            return Ok(shell);
-        }
-        if is_permission_error(&output) {
-            match execute_privileged(client, profile, store, &command) {
-                Ok(_) => return Ok(shell),
-                Err(error) if error.contains("status 126") || error.contains("status 127") => {}
-                Err(error) => return Err(error),
-            }
-        } else if !matches!(output.exit_code, 126 | 127) {
-            return Err(command_error(&output));
-        }
-    }
-    Err(
-        "No supported command shell was found in this container. It may use a distroless image."
-            .to_string(),
-    )
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum ContainerRuntimeAccess {
-    Direct,
-    PasswordlessSudo,
-}
-
-fn ensure_container_running(
-    client: &mut crate::ssh::SshClient,
-    runtime: &str,
-    container: &str,
-) -> Result<ContainerRuntimeAccess, String> {
-    let command = format!(
-        "{runtime} inspect --format {} {}",
-        quote_shell("{{.State.Running}}"),
-        quote_shell(container)
-    );
-    let output = client.exec_bounded(&command, MAX_RUNTIME_PROBE_OUTPUT_BYTES)?;
-    let (running, access) = if output.exit_code == 0 {
-        (output.stdout, ContainerRuntimeAccess::Direct)
-    } else if is_permission_error(&output) {
-        if client.exec("sudo -n true")?.exit_code != 0 {
-            return Err(container_terminal_permission_error());
-        }
-        let privileged = client.exec_bounded(
-            &format!("sudo -n sh -c {}", quote_shell(&command)),
-            MAX_RUNTIME_PROBE_OUTPUT_BYTES,
-        )?;
-        if privileged.exit_code != 0 {
-            return Err(command_error(&privileged));
-        }
-        (privileged.stdout, ContainerRuntimeAccess::PasswordlessSudo)
-    } else {
-        return Err(command_error(&output));
-    };
-    if running.trim() == "true" {
-        Ok(access)
-    } else {
-        Err("Start the container before opening an exec shell.".to_string())
-    }
-}
-
-fn resolve_container_terminal_shell(
-    client: &mut crate::ssh::SshClient,
-    runtime: &str,
-    container: &str,
-    access: ContainerRuntimeAccess,
-) -> Result<&'static str, String> {
-    for shell in ["/bin/sh", "/bin/bash", "/bin/ash", "/bin/zsh"] {
-        let command = runtime_shell_probe(runtime, container, shell);
-        let command = if access == ContainerRuntimeAccess::PasswordlessSudo {
-            format!("sudo -n sh -c {}", quote_shell(&command))
-        } else {
-            command
-        };
-        let output = client.exec(&command)?;
-        if output.exit_code == 0 {
-            return Ok(shell);
-        }
-        if is_permission_error(&output) {
-            return Err(container_terminal_permission_error());
-        }
-        if !matches!(output.exit_code, 126 | 127) {
-            return Err(command_error(&output));
-        }
-    }
-    Err(
-        "No supported command shell was found in this container. It may use a distroless image."
-            .to_string(),
-    )
-}
-
-fn container_terminal_permission_error() -> String {
-    "Container Exec requires direct access to the Docker/Podman socket or passwordless sudo. Add the SSH user to the runtime's group, enable rootless Podman, or use the server terminal with sudo.".to_string()
-}
-
-fn runtime_shell_probe(runtime: &str, container: &str, shell: &str) -> String {
-    format!(
-        "{runtime} exec {} {} -c {}",
-        quote_shell(container),
-        quote_shell(shell),
-        quote_shell("exit")
-    )
-}
-
 fn journal_grep_pattern(value: &str) -> String {
     let mut pattern = String::with_capacity(value.len());
     for character in value.chars() {
@@ -1783,6 +1683,33 @@ fn docker_logs_command(
     Ok(command)
 }
 
+/// Читает журнал или описание через Docker или Podman с правами, которые
+/// нужны этой среде.
+fn run_container_log_command(
+    client: &mut crate::ssh::SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    command: &str,
+) -> Result<String, String> {
+    let output = container_runtime::run(
+        client,
+        profile,
+        store,
+        runtime,
+        command,
+        Some(MAX_LOG_OUTPUT_BYTES),
+        COMMAND_TIMEOUT,
+    )?;
+    if output.exit_code == 0 {
+        Ok(bounded_output(output.stdout))
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+/// Читает журнал сначала от пользователя соединения, при отказе — от root.
+/// Повтор допустим, потому что команда только читает.
 fn run_log_command(
     client: &mut crate::ssh::SshClient,
     profile: &ServerProfile,
@@ -1800,34 +1727,28 @@ fn run_log_command(
     }
 }
 
+/// Читает страницу ресурсов Docker или Podman одним скриптом: список и, для
+/// контейнеров, нагрузку.
 fn docker_collection(
     client: &mut crate::ssh::SshClient,
     profile: &ServerProfile,
     store: &Store,
-    runtime: &str,
+    runtime: &ContainerRuntime,
     section: &str,
     offset: usize,
     limit: usize,
 ) -> Result<(String, String), String> {
     let offset = offset.to_string();
     let limit = limit.to_string();
-    let arguments = [runtime, section, offset.as_str(), limit.as_str()];
-    let output = match client.exec_posix_script_bounded(
+    let output = container_runtime::run_script(
+        client,
+        profile,
+        store,
+        runtime,
         DOCKER_COLLECTION_SCRIPT,
-        &arguments,
+        &[&runtime.program, section, &offset, &limit],
         MAX_DOCKER_PAGE_OUTPUT_BYTES,
-    ) {
-        Ok(output) => output,
-        Err(error) if is_permission_message(&error) => execute_privileged_posix_script_bounded(
-            client,
-            profile,
-            store,
-            DOCKER_COLLECTION_SCRIPT,
-            &arguments,
-            MAX_DOCKER_PAGE_OUTPUT_BYTES,
-        )?,
-        Err(error) => return Err(error),
-    };
+    )?;
     let (items, stats) = parse_docker_collection(&output)?;
     Ok((items.to_string(), stats.to_string()))
 }
@@ -2300,7 +2221,9 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::remote_write::live_tests::{connect, sh, workspace};
+    use crate::container_runtime::live_tests::FakeDocker;
+    use crate::remote_write::live_tests::{connect, firewall_server_turn, sh, workspace};
+    use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
 
     /// Удаление каталога с пробелом на конце имени не трогает соседний каталог
     /// без пробела (пункт 1.7 аудита).
@@ -2348,5 +2271,73 @@ mod live_tests {
         drop(sftp);
         assert_eq!(sh(&mut client, &format!("ls -A '{dir}'")), "target");
         assert_eq!(sh(&mut client, &format!("cat '{dir}/target/a'")), "keep");
+    }
+
+    /// Контейнер создаётся один раз с нужными правами, даже если программа в
+    /// нём написала «Permission denied».
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_container_is_created_only_once() {
+        let _turn = firewall_server_turn();
+        let mut docker = FakeDocker::install();
+        let input: DockerCreateInput = serde_json::from_value(serde_json::json!({
+            "image": "app", "command": "write", "detached": false,
+            "ports": [], "environment": [], "volumes": [], "networks": [],
+        }))
+        .unwrap();
+        for (mode, user, runs_as) in [
+            ("open", "fwadmin", "fwadmin"),
+            ("closed", "fwadmin", "root"),
+            ("closed", "fwpass", "root"),
+        ] {
+            docker.mode(mode);
+            let mut live = LiveAccount::connect(user, PASSWORD);
+            let error =
+                create_container(&mut live.client, &live.profile, &live.store, &input).unwrap_err();
+            assert_eq!(error, "sh: /data: Permission denied", "{mode} {user}");
+            assert_eq!(
+                docker.calls(" run "),
+                [format!("{runs_as} run app sh -lc write")]
+            );
+        }
+
+        // Служба не отвечает: действие не запускается.
+        docker.mode("stopped");
+        let mut live = LiveAccount::connect("fwadmin", PASSWORD);
+        let error =
+            create_container(&mut live.client, &live.profile, &live.store, &input).unwrap_err();
+        assert!(error.contains("failed to connect"), "{error}");
+        assert!(docker.calls(" run ").is_empty());
+    }
+
+    /// Свой процесс завершается от пользователя, чужой — от root, а об
+    /// отсутствующем говорится прямо, даже без пароля sudo.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_signal_is_sent_with_the_needed_rights() {
+        let _turn = firewall_server_turn();
+        let mut root = root_client();
+        for user in ["fwadmin", "fwpass"] {
+            let mut live = LiveAccount::connect(user, PASSWORD);
+            let start = "sleep 300 >/dev/null 2>&1 & echo $!";
+            let own = sh(&mut live.client, start).parse::<u32>().unwrap();
+            let foreign = sh(&mut root, start).parse::<u32>().unwrap();
+            for pid in [own, foreign] {
+                send_signal(&mut live.client, &live.profile, &live.store, pid, true).unwrap();
+                let state =
+                    format!("grep -s '^State:' /proc/{pid}/status | grep -v Z || echo gone");
+                assert_eq!(sh(&mut root, &state), "gone", "{user}");
+            }
+        }
+        let mut live = LiveAccount::connect("fwpass", "not-the-password");
+        let error = send_signal(
+            &mut live.client,
+            &live.profile,
+            &live.store,
+            4_000_000,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("no process"), "{error}");
     }
 }

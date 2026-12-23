@@ -1,5 +1,6 @@
 mod accounts;
 mod authorized_keys;
+mod container_runtime;
 mod credentials;
 mod cron_jobs;
 mod disk;
@@ -12,6 +13,7 @@ mod providers;
 mod remote_write;
 mod ssh;
 mod storage;
+mod sudo;
 mod terminal;
 mod tier3;
 mod tunnels;
@@ -569,7 +571,7 @@ fn get_compose_projects(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "параметры Compose придут одной структурой при выносе раздела в свой модуль (docs/AUDIT.md, шаг 2, пункт 9)"
+    reason = "параметры приходят из интерфейса по одному; структурой они станут при переходе экрана на Vue (docs/AUDIT.md, шаг 5)"
 )]
 #[tauri::command(async)]
 fn compose_action(
@@ -586,13 +588,15 @@ fn compose_action(
     Ok(tier3::compose_action(
         &state.store,
         &server_id,
-        &path,
-        &action,
-        service.as_deref(),
-        command.as_deref(),
+        &tier3::ComposeRequest {
+            path: &path,
+            action: &action,
+            service: service.as_deref(),
+            command: command.as_deref(),
+            lines,
+            since: since.as_deref(),
+        },
         operation_id.as_deref(),
-        lines,
-        since.as_deref(),
     )?)
 }
 

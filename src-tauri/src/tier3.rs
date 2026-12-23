@@ -1,10 +1,12 @@
+use crate::container_runtime::find_shell;
 use crate::models::*;
-use crate::providers::{docker_since_shell_argument, resolve_container_shell_privileged};
+use crate::providers::docker_since_shell_argument;
 use crate::ssh::{
-    bounded_output, command_error, execute_privileged_bounded, execute_privileged_long,
-    is_permission_error, quote_shell, with_client, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
+    bounded_output, command_error, is_permission_error, quote_shell, with_client, ExecOutput,
+    SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
+use crate::sudo::{execute_privileged_long, run_as};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -76,135 +78,180 @@ pub fn compose_projects(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "параметры Compose придут одной структурой при выносе раздела в свой модуль (docs/AUDIT.md, шаг 2, пункт 9)"
-)]
+/// Действие над проектом Compose.
+pub struct ComposeRequest<'a> {
+    /// Файл проекта на сервере.
+    pub path: &'a str,
+    pub action: &'a str,
+    pub service: Option<&'a str>,
+    /// Команда для `exec` или `служба=число` для `scale`.
+    pub command: Option<&'a str>,
+    /// Сколько строк журнала показать.
+    pub lines: Option<u32>,
+    /// С какого времени показать журнал.
+    pub since: Option<&'a str>,
+}
+
+/// Выполняет действие Compose и возвращает его вывод.
 pub fn compose_action(
     store: &Store,
     server_id: &str,
-    path: &str,
-    action: &str,
-    service: Option<&str>,
-    command: Option<&str>,
+    request: &ComposeRequest<'_>,
     operation_id: Option<&str>,
-    lines: Option<u32>,
-    since: Option<&str>,
 ) -> Result<String, String> {
-    if path.trim().is_empty() || path.contains('\n') {
+    if request.path.trim().is_empty() || request.path.contains('\n') {
         return Err("Choose a valid Compose file".to_string());
     }
-    if ![
-        "up", "down", "restart", "pull", "rebuild", "logs", "exec", "scale",
-    ]
-    .contains(&action)
-    {
-        return Err("Unsupported Compose action".to_string());
-    }
-    if let Some(service) = service {
+    if let Some(service) = request.service {
         validate_simple_name(service, "service")?;
     }
     with_client(store, server_id, operation_id, |client, profile| {
-        let args = match action {
-            "up" => "up -d".to_string(),
-            "down" => "down".to_string(),
-            "restart" => format!("restart {}", service.map(quote_shell).unwrap_or_default()),
-            "pull" => "pull".to_string(),
-            "rebuild" => "up -d --build".to_string(),
-            "logs" => {
-                let mut args = format!("logs --tail {}", lines.unwrap_or(300).clamp(1, 5000));
-                if let Some(since) = docker_since_shell_argument(since)? {
-                    args.push_str(&format!(" --since {since}"));
-                }
-                args.push_str(&format!(
-                    " {}",
-                    service.map(quote_shell).unwrap_or_default()
-                ));
-                args
-            }
-            "exec" => {
-                let service = service.ok_or_else(|| "Choose a Compose service".to_string())?;
-                let command = command
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| "Enter a command".to_string())?;
-                ensure_compose_service_running(client, profile, store, path, service)?;
-                let shell = resolve_container_shell_privileged(client, profile, store, |shell| {
-                    compose_command(
-                        path,
-                        &format!(
-                            "exec -T {} {} -c {}",
-                            quote_shell(service),
-                            quote_shell(shell),
-                            quote_shell("exit")
-                        ),
-                    )
-                })?;
-                format!(
-                    "exec -T {} {} -c {}",
-                    quote_shell(service),
-                    quote_shell(shell),
-                    quote_shell(command)
-                )
-            }
-            "scale" => format!(
-                "up -d --scale {}",
-                quote_shell(
-                    command
-                        .filter(|value| value.contains('='))
-                        .ok_or_else(|| "Enter scale as service=count".to_string())?
-                )
-            ),
-            _ => unreachable!(),
-        };
-        let runner = compose_command(path, &args);
-        let output = if action == "logs" {
-            client.exec_bounded(&runner, MAX_LOG_OUTPUT_BYTES)?
+        if request.action == "logs" {
+            compose_logs(client, profile, store, request)
         } else {
-            // Пересборка, загрузка образов и up/down могут молчать минутами.
-            client.exec_long(&runner)?
-        };
-        if output.exit_code == 0 {
-            if action == "logs" {
-                Ok(bounded_output(output.stdout))
-            } else {
-                Ok(format!("{}{}", output.stdout, output.stderr))
-            }
-        } else if is_permission_error(&output) {
-            if action == "logs" {
-                execute_privileged_bounded(client, profile, store, &runner, MAX_LOG_OUTPUT_BYTES)
-                    .map(bounded_output)
-            } else {
-                execute_privileged_long(client, profile, store, &runner)
-            }
-        } else {
-            Err(command_error(&output))
+            change_compose(client, profile, store, request)
         }
     })
 }
 
-fn ensure_compose_service_running(
-    client: &mut crate::ssh::SshClient,
+/// Читает журнал проекта: сначала от пользователя соединения, при отказе — от
+/// root. Повтор допустим, потому что команда только читает.
+fn compose_logs(
+    client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-    path: &str,
-    service: &str,
-) -> Result<(), String> {
-    let probe = compose_command(path, &format!("ps -q {}", quote_shell(service)));
-    let output = client.exec_bounded(&probe, 64 * 1024)?;
-    let running = if output.exit_code == 0 {
-        output.stdout
-    } else if is_permission_error(&output) {
-        execute_privileged_bounded(client, profile, store, &probe, 64 * 1024)?
-    } else {
-        return Err(command_error(&output));
+    request: &ComposeRequest<'_>,
+) -> Result<String, String> {
+    let mut args = format!(
+        "logs --tail {}",
+        request.lines.unwrap_or(300).clamp(1, 5000)
+    );
+    if let Some(since) = docker_since_shell_argument(request.since)? {
+        args.push_str(&format!(" --since {since}"));
+    }
+    args.push_str(&format!(
+        " {}",
+        request.service.map(quote_shell).unwrap_or_default()
+    ));
+    let command = compose_command(request.path, &args);
+    let mut read = |as_root| {
+        run_as(
+            client,
+            profile,
+            store,
+            as_root,
+            &command,
+            Some(MAX_LOG_OUTPUT_BYTES),
+            COMMAND_TIMEOUT,
+        )
     };
-    if running.trim().is_empty() {
-        Err(format!(
-            "Start {service} before running a command.",
-            service = service
-        ))
+    let mut output = read(false)?;
+    if output.exit_code != 0 && is_permission_error(&output) {
+        output = read(true)?;
+    }
+    if output.exit_code == 0 {
+        Ok(bounded_output(output.stdout))
     } else {
-        Ok(())
+        Err(command_error(&output))
+    }
+}
+
+/// Выясняет, нужен ли root, чтобы работать с проектом: читает его файлы
+/// (`config`) и обращается к службе (`ps`), ничего не меняя.
+///
+/// Compose может работать через другую программу, чем раздел Docker, и сам
+/// читает `env_file` и включённые файлы, поэтому спрашивается именно он. Если
+/// проба не удалась не из-за прав, действие запускать нельзя.
+fn compose_needs_root(client: &mut SshClient, path: &str) -> Result<bool, String> {
+    let probe = format!(
+        "if [ ! -r {} ]; then echo 'Permission denied' >&2; exit 1; fi; {{ {}; }} && {}",
+        quote_shell(path),
+        compose_command(path, "config >/dev/null"),
+        compose_command(path, "ps >/dev/null")
+    );
+    let output = client.exec_bounded(&probe, 64 * 1024)?;
+    if output.exit_code == 0 {
+        Ok(false)
+    } else if is_permission_error(&output) {
+        Ok(true)
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+/// Выполняет изменяющее действие Compose. Права выясняются заранее, а само
+/// действие запускается не больше одного раза.
+fn change_compose(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    request: &ComposeRequest<'_>,
+) -> Result<String, String> {
+    let service = request.service.map(quote_shell);
+    let command = request.command.filter(|value| !value.trim().is_empty());
+    let simple = match request.action {
+        "up" => Some("up -d".to_string()),
+        "down" => Some("down".to_string()),
+        "restart" => Some(format!("restart {}", service.clone().unwrap_or_default())),
+        "pull" => Some("pull".to_string()),
+        "rebuild" => Some("up -d --build".to_string()),
+        "scale" => Some(format!(
+            "up -d --scale {}",
+            quote_shell(
+                command
+                    .filter(|value| value.contains('='))
+                    .ok_or_else(|| "Enter scale as service=count".to_string())?
+            )
+        )),
+        "exec" => None,
+        _ => return Err("Unsupported Compose action".to_string()),
+    };
+    let as_root = compose_needs_root(client, request.path)?;
+    let mut run = |args: &str, idle| -> Result<ExecOutput, String> {
+        run_as(
+            client,
+            profile,
+            store,
+            as_root,
+            &compose_command(request.path, args),
+            None,
+            idle,
+        )
+    };
+    let args = match simple {
+        Some(args) => args,
+        None => {
+            let service = service.ok_or_else(|| "Choose a Compose service".to_string())?;
+            let command = command.ok_or_else(|| "Enter a command".to_string())?;
+            let running = run(&format!("ps -q {service}"), COMMAND_TIMEOUT)?;
+            if running.exit_code != 0 {
+                return Err(command_error(&running));
+            }
+            if running.stdout.trim().is_empty() {
+                return Err(format!(
+                    "Start {} before running a command.",
+                    request.service.unwrap_or_default()
+                ));
+            }
+            let shell = find_shell(|shell| {
+                run(
+                    &format!("exec -T {service} {} -c exit", quote_shell(shell)),
+                    COMMAND_TIMEOUT,
+                )
+            })?;
+            format!(
+                "exec -T {service} {} -c {}",
+                quote_shell(shell),
+                quote_shell(command)
+            )
+        }
+    };
+    // Пересборка, загрузка образов и up/down могут молчать минутами.
+    let output = run(&args, LONG_COMMAND_TIMEOUT)?;
+    if output.exit_code == 0 {
+        Ok(format!("{}{}", output.stdout, output.stderr))
+    } else {
+        Err(command_error(&output))
     }
 }
 
@@ -487,4 +534,77 @@ fn compose_metadata(text: &str) -> (Vec<String>, Vec<String>) {
     environment.sort();
     environment.dedup();
     (topology, environment)
+}
+
+/// Сквозные тесты Compose на `sbx-alpine-fw` с подставным Docker; серверы и
+/// запуск описаны в `remote_write::live_tests`.
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::container_runtime::live_tests::FakeDocker;
+    use crate::remote_write::live_tests::{firewall_server_turn, sh};
+    use crate::sudo::live_tests::{LiveAccount, PASSWORD};
+
+    const FILE: &str = "/tmp/fake-docker/compose.yml";
+
+    /// Команда службе выполняется один раз и с нужными правами: их требует
+    /// закрытая служба или закрытый файл проекта.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_compose_action_runs_only_once() {
+        let _turn = firewall_server_turn();
+        let mut docker = FakeDocker::install();
+        let request = |action, command| ComposeRequest {
+            path: FILE,
+            action,
+            service: Some("web"),
+            command,
+            lines: None,
+            since: None,
+        };
+        for (mode, file_mode, user, runs_as) in [
+            ("open", "644", "fwpass", "fwpass"),
+            ("closed", "644", "fwadmin", "root"),
+            ("closed", "644", "fwpass", "root"),
+            ("open", "600", "fwpass", "root"),
+        ] {
+            docker.mode(mode);
+            sh(
+                &mut docker.root,
+                &format!("echo services: > {FILE}; chmod {file_mode} {FILE}"),
+            );
+            let mut live = LiveAccount::connect(user, PASSWORD);
+            for (action, command, call) in [
+                ("exec", Some("write"), "exec -T web /bin/sh -c write"),
+                ("up", None, "up -d"),
+            ] {
+                let error = change_compose(
+                    &mut live.client,
+                    &live.profile,
+                    &live.store,
+                    &request(action, command),
+                )
+                .unwrap_err();
+                assert_eq!(error, "sh: /data: Permission denied", "{mode} {user}");
+                assert_eq!(
+                    docker.calls(call),
+                    [format!("{runs_as} compose -f {FILE} {call}")]
+                );
+            }
+        }
+
+        // Служба не отвечает: действие не запускается.
+        docker.mode("stopped");
+        sh(&mut docker.root, &format!("chmod 644 {FILE}"));
+        let mut live = LiveAccount::connect("fwadmin", PASSWORD);
+        let error = change_compose(
+            &mut live.client,
+            &live.profile,
+            &live.store,
+            &request("up", None),
+        )
+        .unwrap_err();
+        assert!(error.contains("failed to connect"), "{error}");
+        assert!(docker.calls(" up ").is_empty());
+    }
 }
