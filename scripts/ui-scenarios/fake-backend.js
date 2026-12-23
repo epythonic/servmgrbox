@@ -123,9 +123,6 @@
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
 
-  /** Карточка обзора с возможностями сервера; остальные карточки сценариям не нужны. */
-  const profileCard = (serverId) => ({ kind: "profile", summary: { serverId, architecture: "x86_64", hostname: "test", os: "Debian 12", kernel: "6.1", capabilities: fake.capabilities, connectedAt: now } });
-
   const handlers = {
     get_startup_error: () => fake.startupError,
     set_quit_label: () => null,
@@ -147,7 +144,6 @@
     connect_server: ({ serverId }) => ({ serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) }),
     disconnect_server: () => null,
     cancel_operation: () => null,
-    get_dashboard: ({ serverId }) => [profileCard(serverId)],
     // Между двумя чтениями процессор занят на пятую часть времени.
     get_overview: ({ serverId }) => {
       const ticks = (fake.ticks[serverId] ??= { busy: 1000, total: 10000 });

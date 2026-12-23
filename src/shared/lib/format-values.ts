@@ -24,6 +24,11 @@ export function splitBytes(bytes: number): ByteAmount {
     value /= 1024;
     index += 1;
   }
+  // Показанное число округлено до целого: 1023,9 МБ читались бы как «1024 МБ».
+  if (Math.round(value) >= 1024 && index < byteUnits.length - 1) {
+    value = 1;
+    index += 1;
+  }
   const digits = index === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
   return { value, unit: byteUnits[index] ?? "B", digits };
 }

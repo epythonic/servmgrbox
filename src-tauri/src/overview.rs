@@ -102,61 +102,6 @@ fn named(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Обзор в прежнем виде, списком карточек, для старого экрана. Там, где старый
-/// экран ждёт значение, а сервер его не сообщил, стоят прежние заглушки.
-/// Удаляется вместе со старым экраном обзора (изменение `overview-screen`).
-pub fn dashboard(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<DashboardCard>, String> {
-    let capabilities = connect(store, server_id, operation_id)?.capabilities;
-    let overview = overview(store, server_id, operation_id)?;
-    let unknown = || "unknown".to_string();
-    Ok(vec![
-        DashboardCard::Profile {
-            summary: ConnectionSummary {
-                server_id: overview.server_id.clone(),
-                hostname: overview.hostname.unwrap_or_else(unknown),
-                os: overview.os.unwrap_or_else(|| "Linux".to_string()),
-                kernel: overview.kernel.unwrap_or_else(unknown),
-                architecture: overview.architecture.unwrap_or_else(unknown),
-                capabilities,
-                connected_at: overview.collected_at,
-            },
-        },
-        DashboardCard::Cpu {
-            cpu_percent: overview.cpu.percent.unwrap_or(0.0),
-            cpu_cores: overview.cpu.cores.unwrap_or(1),
-            cpu_model: overview
-                .cpu
-                .model
-                .unwrap_or_else(|| "Unknown CPU".to_string()),
-        },
-        DashboardCard::Memory {
-            memory: overview.memory.unwrap_or_default(),
-            swap: overview.swap.unwrap_or_default(),
-        },
-        DashboardCard::Storage {
-            disks: overview.disks,
-        },
-        DashboardCard::Uptime {
-            uptime_seconds: overview.uptime_seconds.unwrap_or(0),
-            load_averages: overview.load_averages.unwrap_or([0.0; 3]),
-        },
-        DashboardCard::Network {
-            interfaces: overview
-                .interfaces
-                .into_iter()
-                .map(|interface| NetworkInterface {
-                    name: interface.name.unwrap_or_else(|| "network".to_string()),
-                    addresses: interface.addresses,
-                })
-                .collect(),
-        },
-    ])
-}
-
 /// Делит вывод скрипта на разделы по маркерам.
 fn parse_overview_sections(output: &str) -> HashMap<String, String> {
     let mut sections = HashMap::new();
@@ -759,36 +704,5 @@ mod live_tests {
         assert!(overview.disks.iter().any(|disk| disk.mount == "/"));
         assert!(overview.uptime_seconds.is_some() && overview.load_averages.is_some());
         assert!(!overview.interfaces.is_empty());
-    }
-
-    /// Прежний вид обзора, карточками, пока жив старый экран.
-    #[test]
-    #[ignore = "needs the SSH test servers"]
-    fn live_the_old_overview_has_every_card() {
-        let _turn = firewall_server_turn();
-        let (live, id) = fw_server();
-        let cards = dashboard(&live.store, &id, None).unwrap();
-        let seen: Vec<&str> = cards
-            .iter()
-            .map(|card| match card {
-                DashboardCard::Profile { summary } => {
-                    assert_eq!(summary.server_id, id);
-                    assert_eq!(summary.capabilities.package_manager.as_deref(), Some("apk"));
-                    "profile"
-                }
-                DashboardCard::Cpu { .. } => "cpu",
-                DashboardCard::Memory { .. } => "memory",
-                DashboardCard::Storage { .. } => "storage",
-                DashboardCard::Uptime { .. } => "uptime",
-                DashboardCard::Network { interfaces } => {
-                    assert!(!interfaces.is_empty());
-                    "network"
-                }
-            })
-            .collect();
-        assert_eq!(
-            seen,
-            ["profile", "cpu", "memory", "storage", "uptime", "network"]
-        );
     }
 }

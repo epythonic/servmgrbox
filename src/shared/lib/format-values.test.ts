@@ -11,6 +11,9 @@ describe("format values", () => {
     expect(splitBytes(250 * 1024 ** 2)).toMatchObject({ unit: "MB", digits: 0 });
     expect(splitBytes(5000 * 1024 ** 4)).toMatchObject({ value: 5000, unit: "TB" });
     expect(splitBytes(-5)).toMatchObject({ value: 0, unit: "B" });
+    // Чуть меньше гигабайта после округления — это 1 ГБ, а не 1024 МБ.
+    expect(splitBytes(1024 ** 3 - 4096)).toMatchObject({ value: 1, unit: "GB" });
+    expect(splitBytes(1024 ** 3 - 1024 ** 2)).toMatchObject({ value: 1023, unit: "MB" });
   });
 
   it("splits seconds into days, hours and minutes", () => {

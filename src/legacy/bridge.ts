@@ -10,6 +10,8 @@ import { shallowRef } from "vue";
 import type { ServerProfile } from "../shared/api/models";
 import type { SectionId } from "../shared/sections";
 
+export { isLegacySection } from "./sections";
+
 /** Что старый код сообщает каркасу. Объект каждый раз новый. */
 export interface LegacyState {
   /** Список серверов загружен. До этого каркас не знает, что показывать. */

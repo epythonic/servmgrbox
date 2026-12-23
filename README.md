@@ -58,7 +58,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Server state</h3>
-      CPU, memory, disks, network and load on one screen. Processes, systemd services, open ports and connections.
+      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes, systemd services, open ports and connections.
     </td>
     <td valign="top">
       <h3>Logs</h3>
@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell is already in Vue 3 and in two languages, while the section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell and the overview are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -189,8 +189,8 @@ servmgrbox/
 ├── src/                      # interface
 │   ├── main.ts               # entry point
 │   ├── app/                  # shell: header, server tabs, section tree, palette, operation bar
-│   ├── features/             # sections in Vue: server list, settings
-│   ├── shared/               # backend commands and reply types, the queue of operations, shared components, functions, ru and en dictionaries
+│   ├── features/             # sections in Vue: overview, server list, settings
+│   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
 │   ├── styles/               # themes and base styles
 │   └── legacy/               # the old views and the bridge to them; they move to Vue one at a time
 ├── src-tauri/

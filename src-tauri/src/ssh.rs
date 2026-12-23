@@ -1647,10 +1647,24 @@ const CONTROL_MARKERS: [&str; 6] = [
     "MASTER_PASSWORD_INVALID:",
 ];
 
+/// Убирает из текста сервера служебные пометки. Пометка отрезается сразу, как
+/// только набралась в конце результата, поэтому пометка, вложенная в другую,
+/// не собирает ту заново. Проход один: повторять замену, пока есть что убирать,
+/// нельзя — мегабайты вложенных пометок от сервера заняли бы часы.
 pub(crate) fn sanitize_remote_message(message: &str) -> String {
-    let mut sanitized = message.to_string();
-    for marker in CONTROL_MARKERS {
-        sanitized = sanitized.replace(marker, "");
+    let mut sanitized = String::with_capacity(message.len());
+    for character in message.chars() {
+        sanitized.push(character);
+        // Все пометки кончаются двоеточием: остальные знаки проверять незачем.
+        if character != ':' {
+            continue;
+        }
+        if let Some(marker) = CONTROL_MARKERS
+            .iter()
+            .find(|marker| sanitized.ends_with(**marker))
+        {
+            sanitized.truncate(sanitized.len() - marker.len());
+        }
     }
     sanitized
 }
@@ -2151,6 +2165,41 @@ mod tests {
         );
         assert_eq!(ConnectionFailure::parse(&stderr), None);
         assert_eq!(ConnectionFailure::parse("CONNECTION_FAILED:not json"), None);
+    }
+
+    /// Пометка, вложенная в другую или собранная из кусков двух, после очистки
+    /// не появляется снова: иначе сервер подделал бы её в stderr команды.
+    #[test]
+    fn a_nested_marker_does_not_survive_the_cleaning() {
+        for marker in CONTROL_MARKERS {
+            let (head, tail) = marker.split_at(4);
+            for inner in CONTROL_MARKERS {
+                let nested = format!("{head}{inner}{tail}{{}}");
+                let twice = format!("{head}{head}{inner}{tail}{tail}{{}}");
+                for text in [nested, twice] {
+                    let cleaned = sanitize_remote_message(&text);
+                    for left in CONTROL_MARKERS {
+                        assert!(!cleaned.contains(left), "{text} became {cleaned}");
+                    }
+                }
+            }
+        }
+        assert_eq!(sanitize_remote_message("plain: text"), "plain: text");
+        assert!(CONTROL_MARKERS.iter().all(|marker| marker.ends_with(':')));
+        // Мегабайты вложенных пометок не занимают приложение надолго.
+        let deep = format!(
+            "{}{}",
+            "HOST_KEY_".repeat(300_000),
+            "UNKNOWN:".repeat(300_000)
+        );
+        let began = Instant::now();
+        assert_eq!(sanitize_remote_message(&deep), "");
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Обычная ошибка не принимается за сбой подключения.
+    #[test]
+    fn an_ordinary_error_is_not_a_failed_connection() {
         assert_eq!(ConnectionFailure::parse("Could not reach x"), None);
     }
 

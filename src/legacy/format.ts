@@ -40,12 +40,3 @@ export function meter(value: number, tone = "coral"): string {
   const normalized = Math.max(0, Math.min(100, value));
   return `<div class="meter"><span class="meter-fill meter-${tone}" style="width:${normalized}%"></span></div>`;
 }
-
-export function sparkline(value: number, tone = "coral"): string {
-  const seed = Math.round(value * 7) + 11;
-  const points = Array.from({ length: 12 }, (_, index) => {
-    const point = Math.max(8, Math.min(90, 42 + Math.sin(index * 1.14 + seed) * 18 + value * 0.22 + (index % 3) * 3));
-    return `${index * 10},${100 - point}`;
-  }).join(" ");
-  return `<svg class="sparkline spark-${tone}" viewBox="0 0 110 100" preserveAspectRatio="none"><polyline points="${points}"/></svg>`;
-}

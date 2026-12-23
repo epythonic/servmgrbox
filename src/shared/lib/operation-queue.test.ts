@@ -140,7 +140,7 @@ describe("reads", () => {
 
   it("cancels the read of a slot only while it is still the same read", () => {
     const { queue, cancelled } = setup();
-    void queue.run("get_dashboard", { serverId: "a" }, { slot: "screen" }).catch(() => undefined);
+    void queue.run("get_overview", { serverId: "a" }, { slot: "screen" }).catch(() => undefined);
     queue.cancelSlot("screen", "op-9");
     expect(cancelled).toEqual([]);
     queue.cancelSlot("screen", "op-1");

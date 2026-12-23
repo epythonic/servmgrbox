@@ -915,19 +915,6 @@ fn accept_host_key(
     )?)
 }
 
-#[tauri::command(async)]
-fn get_dashboard(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<Vec<DashboardCard>, AppError> {
-    Ok(overview::dashboard(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
-}
-
 /// Обзор сервера одним ответом для экрана «Обзор».
 #[tauri::command(async)]
 fn get_overview(
@@ -1782,7 +1769,6 @@ pub fn run() {
             connect_server,
             replace_host_key,
             accept_host_key,
-            get_dashboard,
             get_overview,
             get_disk_snapshot,
             get_disk_varlog,

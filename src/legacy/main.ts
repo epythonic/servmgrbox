@@ -14,9 +14,9 @@ import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft 
 import { sectionOf, viewOf } from "./sections";
 import { platform } from "../shared/api/window";
 import type { SectionId } from "../shared/sections";
-import { renderErrorView, renderInlineErrorView, renderUnsupportedView } from "./static-views";
-import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput, sparkline } from "./format";
-import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DashboardCardName, DashboardState, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
+import { renderErrorView, renderUnsupportedView } from "./static-views";
+import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput } from "./format";
+import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
 import type {
   AppStateSnapshot,
   AccountActionResult,
@@ -26,7 +26,6 @@ import type {
   ContainerExec,
   CronJob,
   CredentialStatus,
-  DashboardCard,
   DiskExplorerSnapshot,
   DockerPage,
   DockerSnapshot,
@@ -72,7 +71,9 @@ root.lang = "en";
 
 let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConfigEntries: [] };
 let activeServerId: string | null = null;
-let activeView: View = "dashboard";
+// До первого показа раздела значение ничего не значит: старый код показывает
+// только то, что назвал каркас.
+let activeView: View = "processes";
 let loading = true;
 let errorMessage = "";
 let modal: ModalKind = null;
@@ -108,8 +109,6 @@ let hostKeyWaiter: Promise<boolean> | null = null;
 let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
 let credentialSettingsError = "";
 let credentialSettingsNotice = "";
-let dashboard: DashboardState | null = null;
-const dashboardSnapshots = new Map<string, DashboardState>();
 let processes: ProcessInfo[] = [];
 let services: ServiceInfo[] = [];
 let serviceDetails: ServiceDetails | null = null;
@@ -193,7 +192,6 @@ const SERVICE_PAGE_SIZE = 100;
 const FILE_PAGE_SIZE = 100;
 const PORT_PAGE_SIZE = 150;
 const DOCKER_PAGE_SIZE = 60;
-const DASHBOARD_OVERVIEW_TIMEOUT_MS = 20_000;
 const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
 
 function renderLogLineOptions(selected: number): string {
@@ -474,7 +472,6 @@ function renderConnectedContent(): string {
   const server = activeServer();
   if (!server) return "";
   const titles: Record<View, [string, string]> = {
-    dashboard: ["Overview", "A clear read on how this machine is doing."],
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
     processes: ["Processes", "See what is using the machine right now."],
     services: ["Systemd services", "Keep systemd units healthy and moving."],
@@ -491,21 +488,16 @@ function renderConnectedContent(): string {
     tunnels: ["SSH tunnels", "Local, remote, and SOCKS5 forwarding managed by servmgrbox."],
   };
   const [title, subtitle] = subsectionTitle() ?? titles[activeView];
-  const snapshotNotice = activeView === "dashboard"
-    ? `<span class="overview-snapshot-note">${icon("info")} Snapshot metrics · not live</span>`
-    : "";
-  return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions">${snapshotNotice}<button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
+  return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions"><button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
 }
 
 function renderView(): string {
   if (viewTransitionIsCurrent()) return renderViewLoading();
-  if (errorMessage && activeView !== "dashboard") return `${renderError()}${renderViewBody()}`;
-  return `${errorMessage ? renderInlineError() : ""}${renderViewBody()}`;
+  return errorMessage ? `${renderError()}${renderViewBody()}` : renderViewBody();
 }
 
 function renderViewBody(): string {
   switch (activeView) {
-    case "dashboard": return renderDashboard();
     case "terminal": return renderTerminal();
     case "processes": return renderProcesses();
     case "services": return renderServices();
@@ -528,7 +520,7 @@ function renderViewLoading(): string {
   const firstConnection = !activeServerIsConnected();
   const title = activeOperation()?.label ?? (firstConnection ? "Establishing a secure connection…" : "Loading this view…");
   const detail = firstConnection
-    ? `Connecting to ${server?.host ?? "the server"} and reading its overview. SSH can take a moment on the first connection.`
+    ? `Connecting to ${server?.host ?? "the server"}. SSH can take a moment on the first connection.`
     : `Reading fresh information from ${server?.host ?? "the server"}. You can switch views or cancel at any time.`;
   return `<div class="view-loading" role="status" aria-live="polite" aria-busy="true"><div class="view-loading-card"><div class="view-loading-mark"><div class="spinner"></div>${icon("logo")}</div><div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(detail)}</p></div></div><div class="view-loading-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div></div>`;
 }
@@ -537,43 +529,9 @@ function renderError(): string {
   return renderErrorView(errorMessage);
 }
 
-function renderInlineError(): string {
-  return renderInlineErrorView(errorMessage);
-}
-
-function renderDashboard(): string {
-  if (!dashboard) return renderViewLoading();
-  const { profile, cpu, memory, storage, uptime, network } = dashboard;
-  const primaryDisk = storage?.disks[0];
-  const cap = profile?.capabilities;
-  return `<div class="dashboard-grid">
-    ${cpu ? `<div class="stat-card stat-card-large"><div class="stat-card-head"><span class="stat-icon coral">${icon("cpu")}</span><span>CPU load</span><span>SNAPSHOT</span></div><div class="stat-value">${cpu.cpuPercent.toFixed(1)}<small>%</small></div><div class="stat-meta">${cpu.cpuCores} cores · ${escapeHtml(cpu.cpuModel)}</div>${sparkline(cpu.cpuPercent, "coral")}</div>` : renderDashboardPlaceholder("div", "stat-card stat-card-large", "CPU load", "cpu")}
-    ${memory ? `<div class="stat-card stat-card-large"><div class="stat-card-head"><span class="stat-icon sage">${icon("memory")}</span><span>Memory</span><span>${memory.memory.percent.toFixed(0)}%</span></div><div class="stat-value">${formatBytes(memory.memory.usedBytes)}<small> used</small></div><div class="stat-meta">${formatBytes(memory.memory.freeBytes)} available of ${formatBytes(memory.memory.totalBytes)}</div>${meter(memory.memory.percent, "sage")}</div>` : renderDashboardPlaceholder("div", "stat-card stat-card-large", "Memory", "memory")}
-    ${storage ? `<div class="stat-card stat-card-large"><div class="stat-card-head"><span class="stat-icon amber">${icon("disk")}</span><span>System disk</span><span>${primaryDisk ? `${primaryDisk.percent.toFixed(0)}%` : "—"}</span></div><div class="stat-value">${primaryDisk ? formatBytes(primaryDisk.usedBytes) : "—"}<small> used</small></div><div class="stat-meta">${primaryDisk ? `${formatBytes(primaryDisk.availableBytes)} free on ${escapeHtml(primaryDisk.mount)}` : "No disk data"}</div>${meter(primaryDisk?.percent ?? 0, "amber")}</div>` : renderDashboardPlaceholder("div", "stat-card stat-card-large", "System disk", "storage")}
-    ${uptime ? `<div class="stat-card stat-card-large"><div class="stat-card-head"><span class="stat-icon blue">${icon("clock")}</span><span>Uptime</span><span>STEADY</span></div><div class="stat-value">${formatDuration(uptime.uptimeSeconds)}</div><div class="stat-meta">Load ${uptime.loadAverages.map((value) => value.toFixed(2)).join(" · ")}</div>${sparkline(uptime.loadAverages[0] * 20, "blue")}</div>` : renderDashboardPlaceholder("div", "stat-card stat-card-large", "Uptime", "uptime")}
-
-    ${profile ? `<section class="panel overview-panel"><div class="panel-head"><div><div class="panel-kicker">Machine profile</div><h2>${escapeHtml(profile.hostname)}</h2><p>${escapeHtml(profile.os)}</p></div><span class="status-badge status-good"><i></i>Reachable</span></div><div class="machine-details"><div><span>Kernel</span><strong>${escapeHtml(profile.kernel)}</strong></div><div><span>Architecture</span><strong>${escapeHtml(profile.architecture)}</strong></div><div><span>Last refresh</span><strong>${formatDate(profile.connectedAt)}</strong></div></div><div class="capability-row">${capabilityBadge("systemd", cap?.systemd ?? false)}${capabilityBadge("Containers", Boolean(cap?.docker || cap?.podman))}${capabilityBadge("sudo", Boolean(cap?.sudo || cap?.root))}${capabilityBadge("cron", cap?.cron ?? false)}${capabilityBadge(cap?.packageManager ?? "packages", Boolean(cap?.packageManager))}${capabilityBadge(cap?.networkTool ?? "network", Boolean(cap?.networkTool))}${capabilityBadge("journalctl", cap?.journalctl ?? false)}${capabilityBadge("logread", cap?.logread ?? false)}</div></section>` : renderDashboardPlaceholder("section", "panel overview-panel", "Machine profile", "profile")}
-    ${uptime ? `<section class="panel load-panel"><div class="panel-head compact"><div><div class="panel-kicker">Load averages</div><h2>How busy is it?</h2></div><span class="panel-note">1 · 5 · 15 min</span></div><div class="load-bars">${uptime.loadAverages.map((value, index) => `<div class="load-row"><span>${["01", "05", "15"][index]}</span>${meter(Math.min(100, value / Math.max(1, cpu?.cpuCores ?? 1) * 100), index === 0 ? "coral" : index === 1 ? "sage" : "blue")}<strong>${value.toFixed(2)}</strong></div>`).join("")}</div>${memory ? `<div class="swap-note"><span>${icon("memory")} Swap</span><strong>${formatBytes(memory.swap.usedBytes)} / ${formatBytes(memory.swap.totalBytes)}</strong>${meter(memory.swap.percent, "amber")}</div>` : `<div class="swap-note dashboard-inline-loading"><span>${icon("memory")} Swap</span><span>Waiting for memory…</span></div>`}</section>` : renderDashboardPlaceholder("section", "panel load-panel", "Load averages", "uptime")}
-    ${storage ? `<section class="panel disk-panel"><div class="panel-head compact"><div><div class="panel-kicker">Storage</div><h2>Mounted disks</h2></div><span class="panel-note">${storage.disks.length} mount${storage.disks.length === 1 ? "" : "s"}</span></div>${storage.disks.length ? `<div class="disk-list">${storage.disks.slice(0, 5).map((disk) => `<div class="disk-row"><div class="disk-row-name"><span>${icon("folder")}</span><strong>${escapeHtml(disk.mount)}</strong><small>${escapeHtml(disk.filesystem)}</small></div><div class="disk-row-meter">${meter(disk.percent, disk.percent > 85 ? "coral" : "amber")}<small>${formatBytes(disk.usedBytes)} of ${formatBytes(disk.totalBytes)}</small></div><strong class="disk-percent">${disk.percent.toFixed(0)}%</strong></div>`).join("")}</div>` : `<div class="empty-mini">Disk usage could not be read.</div>`}</section>` : renderDashboardPlaceholder("section", "panel disk-panel", "Mounted disks", "storage")}
-    ${network ? `<section class="panel network-panel"><div class="panel-head compact"><div><div class="panel-kicker">Network</div><h2>Interfaces</h2></div><button class="text-button" data-view="network">View ports ${icon("chevron")}</button></div>${network.interfaces.length ? `<div class="interface-list">${network.interfaces.slice(0, 5).map((item) => `<div class="interface-row"><span class="interface-dot"></span><strong>${escapeHtml(item.name)}</strong><span>${item.addresses.map(escapeHtml).join(" · ")}</span></div>`).join("")}</div>` : `<div class="empty-mini">No global network addresses reported.</div>`}</section>` : renderDashboardPlaceholder("section", "panel network-panel", "Network interfaces", "network")}
-  </div>`;
-}
-
-function renderDashboardPlaceholder(tag: "div" | "section", className: string, label: string, card: DashboardCardName): string {
-  const error = dashboard?.errors[card];
-  const state = error
-    ? `<div class="dashboard-card-error"><span>${icon("info")}</span><div><strong>${escapeHtml(label)} is unavailable</strong><small>${escapeHtml(error)}</small></div></div>`
-    : `<div class="dashboard-card-skeleton" role="status" aria-live="polite"><span class="dashboard-card-shimmer"></span><div><strong>${dashboard?.loading ? `Loading ${label}…` : `${label} unavailable`}</strong><small>${dashboard?.loading ? "Collecting the overview in one secure request." : "No data was reported by this server."}</small></div></div>`;
-  return `<${tag} class="${className} dashboard-card-loading">${state}</${tag}>`;
-}
-
 function renderCollectionFooter(hasMore: boolean, loaded: number, noun: string): string {
   if (!hasMore) return loaded ? `<div class="collection-footer"><span>All ${loaded} ${noun} loaded</span></div>` : "";
   return `<div class="collection-footer"><span>${loaded} ${noun} loaded</span><button class="button button-quiet small-button" data-action="load-more" ${activeOperation() ? "disabled" : ""}>${activeOperation() ? "Loading…" : `Load more ${noun}`}</button></div>`;
-}
-
-function capabilityBadge(label: string, enabled: boolean): string {
-  return `<span class="capability ${enabled ? "enabled" : "disabled"}"><i></i>${label}</span>`;
 }
 
 function renderTerminal(): string {
@@ -1437,7 +1395,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "refresh": composeProjectsServerId = null; await loadActiveView(false, true); break;
     case "load-more": await loadMoreActiveView(); break;
     case "retry": errorMessage = ""; await loadActiveView(false, true); break;
-    case "dismiss-error": errorMessage = ""; render(); break;
     case "new-terminal": await openNewTerminal(); break;
     case "reconnect-terminal": await reconnectTerminal(); break;
     case "clear-terminal": clearActiveTerminal(); break;
@@ -1611,7 +1568,6 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     await closeInteractiveSessions();
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
     forgetAllConnections();
-    dashboard = null;
     processes = [];
     services = [];
     docker = null;
@@ -1646,7 +1602,6 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     await invoke("reset_credentials", { masterPassword: password });
     forgetAllConnections();
     credentialStatus = { configured: false, unlocked: false };
-    dashboard = null;
     processes = [];
     services = [];
     docker = null;
@@ -1993,7 +1948,6 @@ async function deleteServer(serverId: string): Promise<void> {
  */
 function forgetConnection(serverId: string): void {
   closeSession(serverId);
-  dashboardSnapshots.delete(serverId);
   reportConnectionClosed(serverId);
 }
 
@@ -2001,13 +1955,11 @@ function forgetConnection(serverId: string): void {
 function forgetAllConnections(): void {
   closeAllSessions();
   for (const server of snapshot.servers) reportConnectionClosed(server.id);
-  dashboardSnapshots.clear();
 }
 
 /** Закрывает терминалы и подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
 async function disconnectServer(serverId: string): Promise<void> {
   if (activeServerId === serverId) deselectServer();
-  dashboardSnapshots.delete(serverId);
   // Сеанс закрывается сразу и один раз: пока закрываются терминалы, пользователь
   // может подключиться снова, и второе закрытие оборвало бы уже новый сеанс.
   const disconnected = disconnectSession(serverId).catch((error: unknown) => { setError(error); });
@@ -2041,7 +1993,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 
 /** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
 function clearServerData(): void {
-  dashboard = null;
   processes = [];
   services = [];
   docker = null;
@@ -2097,7 +2048,6 @@ function selectServer(serverId: string): void {
   if (activeServerId === serverId) return;
   leaveServer();
   activeServerId = serverId;
-  dashboard = dashboardSnapshots.get(serverId) ?? null;
   const saved = activeTerminalTabByServer.get(serverId);
   activeTerminalTabId = activeTerminalTabs().find((tab) => tab.id === saved)?.id ?? activeTerminalTabs().at(-1)?.id ?? null;
 }
@@ -2132,13 +2082,10 @@ async function setView(view: View): Promise<void> {
   activeView = view;
   errorMessage = "";
   clearRefreshTimer();
-  // Снимок с `loading` остался от чтения, брошенного ради другого раздела или
-  // сервера: его уже никто не дочитает.
-  const reuseDashboardSnapshot = view === "dashboard" && dashboard !== null && !dashboard.loading;
   const reuseContainerSnapshot = view === "docker" && (containerPlatformTab === "compose"
     ? composeProjectsServerId === activeServerId
     : dockerLoaded[dockerTab]);
-  viewTransition = view === "terminal" || reuseDashboardSnapshot || reuseContainerSnapshot ? null : { serverId: activeServerId, view, version: navigationVersion };
+  viewTransition = view === "terminal" || reuseContainerSnapshot ? null : { serverId: activeServerId, view, version: navigationVersion };
   render();
   if (view === "terminal") {
     if (!activeTerminalTabs().length) await openNewTerminal();
@@ -2147,7 +2094,7 @@ async function setView(view: View): Promise<void> {
     else void openSession(activeServerId).catch(() => undefined);
     return;
   }
-  await loadActiveView(!reuseDashboardSnapshot && !reuseContainerSnapshot);
+  await loadActiveView(!reuseContainerSnapshot);
 }
 
 async function loadActiveView(showTransition = false, forceRefresh = false): Promise<void> {
@@ -2163,11 +2110,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
     await openSession(serverId);
     if (!viewRequestIsCurrent(serverId, view, version)) return;
     switch (view) {
-      case "dashboard": {
-        if (!dashboard || dashboard.loading || forceRefresh) await loadDashboard(serverId, version, view);
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        break;
-      }
       case "processes": {
         const nextProcesses = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: Math.max(PROCESS_PAGE_SIZE, processes.length) });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
@@ -2275,70 +2217,6 @@ async function loadAdministrationTab(expectedServerId = activeServerId, expected
     else if (administrationTab === "security") securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
     if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) render();
   } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
-}
-
-const dashboardCardOrder: DashboardCardName[] = ["profile", "memory", "storage", "uptime", "network", "cpu"];
-
-/**
- * Читает обзор сервера, сеанс которого уже открыт. `view` — раздел, ради
- * которого это делается: если пользователь ушёл с него, ответ отбрасывается.
- */
-async function loadDashboard(serverId: string, version: number, view: View): Promise<void> {
-
-  const targetDashboard: DashboardState = { errors: {}, loading: true };
-  dashboard = targetDashboard;
-  dashboardSnapshots.set(serverId, targetDashboard);
-  if (viewTransition?.serverId === serverId && viewTransition.view === "dashboard" && viewTransition.version === version) {
-    viewTransition = null;
-  }
-  render();
-
-  try {
-    const cards = await invokeDashboard(serverId);
-    if (!viewRequestIsCurrent(serverId, view, version) || dashboard !== targetDashboard) return;
-    for (const card of cards) applyDashboardCard(card);
-  } catch (error) {
-    if (error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled")) throw error;
-    if (!viewRequestIsCurrent(serverId, view, version) || dashboard !== targetDashboard) return;
-    for (const cardName of dashboardCardOrder) targetDashboard.errors[cardName] = errorText(error);
-    if (view === "dashboard") throw error;
-  } finally {
-    if (viewRequestIsCurrent(serverId, view, version) && dashboard === targetDashboard) {
-      targetDashboard.loading = false;
-      render();
-    }
-  }
-}
-
-async function invokeDashboard(serverId: string): Promise<DashboardCard[]> {
-  let timedOut = false;
-  const request = invokeCommand<DashboardCard[]>("get_dashboard", { serverId });
-  const operationId = activeOperation()?.id;
-  const timeout = window.setTimeout(() => {
-    if (!operationId || activeOperation()?.id !== operationId) return;
-    timedOut = true;
-    cancelCurrentOperation(operationId);
-  }, DASHBOARD_OVERVIEW_TIMEOUT_MS);
-  try {
-    return await request;
-  } catch (error) {
-    if (timedOut) throw new Error("The server overview took too long to load.");
-    throw error;
-  } finally {
-    window.clearTimeout(timeout);
-  }
-}
-
-function applyDashboardCard(card: DashboardCard): void {
-  if (!dashboard) return;
-  switch (card.kind) {
-    case "profile": dashboard.profile = card.summary; break;
-    case "cpu": dashboard.cpu = card; break;
-    case "memory": dashboard.memory = card; break;
-    case "storage": dashboard.storage = card; break;
-    case "uptime": dashboard.uptime = card; break;
-    case "network": dashboard.network = card; break;
-  }
 }
 
 async function loadFiles(expectedServerId = activeServerId, expectedVersion = navigationVersion, append = false): Promise<void> {

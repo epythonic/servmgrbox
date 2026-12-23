@@ -1385,7 +1385,7 @@
     await bare.click('[data-shell="connect"]');
     await until(() => bare.count(`${tab("s1")} .status-dot.connected`) === 1, "the bare server to connect");
     await quiet(bare);
-    check("connection: the tree knows what the server lacks though the overview was never opened", bare.count('[data-section="services"][aria-disabled=true]') === 1 && bare.text('[data-section="services"]').includes("systemd") && bare.fake.argsOf("get_dashboard").length === 0 && bare.fake.argsOf("get_overview").length === 0, `${bare.text('[data-section="services"]')} | ${bare.fake.argsOf("get_dashboard").length} overviews`);
+    check("connection: the tree knows what the server lacks though the overview was never opened", bare.count('[data-section="services"][aria-disabled=true]') === 1 && bare.text('[data-section="services"]').includes("systemd") && bare.fake.argsOf("get_overview").length === 0, `${bare.text('[data-section="services"]')} | ${bare.fake.argsOf("get_overview").length} overviews`);
     bare.close();
 
     // События бэкенда не подключились: без них терминалы и журналы молчат.

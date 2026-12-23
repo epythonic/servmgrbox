@@ -128,18 +128,6 @@ pub struct ServerCapabilities {
     pub root: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionSummary {
-    pub server_id: String,
-    pub hostname: String,
-    pub os: String,
-    pub kernel: String,
-    pub architecture: String,
-    pub capabilities: ServerCapabilities,
-    pub connected_at: String,
-}
-
 /// Удачное подключение к серверу и то, что на нём есть.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,7 +138,7 @@ pub struct ServerConnection {
     pub capabilities: ServerCapabilities,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryStats {
     pub used_bytes: u64,
@@ -159,7 +147,7 @@ pub struct MemoryStats {
     pub percent: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwapStats {
     pub used_bytes: u64,
@@ -176,13 +164,6 @@ pub struct DiskUsage {
     pub available_bytes: u64,
     pub total_bytes: u64,
     pub percent: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkInterface {
-    pub name: String,
-    pub addresses: Vec<String>,
 }
 
 /// Сетевой интерфейс в обзоре. Имени нет, когда сервер назвал только адреса
@@ -239,41 +220,6 @@ pub struct ServerOverview {
     /// Средняя нагрузка за 1, 5 и 15 минут.
     pub load_averages: Option<[f64; 3]>,
     pub interfaces: Vec<OverviewInterface>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "карточек на обзоре единицы, и они сразу уходят в JSON: упаковка крупного варианта ничего не даст"
-)]
-pub enum DashboardCard {
-    Profile {
-        summary: ConnectionSummary,
-    },
-    Cpu {
-        cpu_percent: f64,
-        cpu_cores: u32,
-        cpu_model: String,
-    },
-    Memory {
-        memory: MemoryStats,
-        swap: SwapStats,
-    },
-    Storage {
-        disks: Vec<DiskUsage>,
-    },
-    Uptime {
-        uptime_seconds: u64,
-        load_averages: [f64; 3],
-    },
-    Network {
-        interfaces: Vec<NetworkInterface>,
-    },
 }
 
 /// Ограниченный по объёму снимок для раздела «Диск»: точки монтирования

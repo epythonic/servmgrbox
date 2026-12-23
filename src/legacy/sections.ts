@@ -1,4 +1,7 @@
-/** Соответствие разделов дерева старым экранам и их внутренним вкладкам. */
+/**
+ * Соответствие разделов дерева старым экранам и их внутренним вкладкам.
+ * Разделов, которые уже показывает каркас (`src/app/screens.ts`), здесь нет.
+ */
 import type { SectionId } from "../shared/sections";
 import type { AdministrationTab, ContainerPlatformTab, DockerSection, View } from "./types";
 
@@ -10,8 +13,10 @@ export interface LegacyLocation {
   administrationTab?: AdministrationTab;
 }
 
-const locations: Record<SectionId, LegacyLocation> = {
-  overview: { view: "dashboard" },
+/** Разделы, которые ещё показывает старый код. */
+type LegacySection = Exclude<SectionId, "overview">;
+
+const locations: Record<LegacySection, LegacyLocation> = {
   terminal: { view: "terminal" },
   processes: { view: "processes" },
   services: { view: "services" },
@@ -35,14 +40,20 @@ const locations: Record<SectionId, LegacyLocation> = {
   commands: { view: "commands" },
 };
 
-/** Старый экран для раздела. */
+/** Показывает ли раздел старый код. */
+export function isLegacySection(section: SectionId): section is LegacySection {
+  return Object.hasOwn(locations, section);
+}
+
+/** Старый экран для раздела. Просьба показать раздел каркаса — ошибка в каркасе. */
 export function viewOf(section: SectionId): LegacyLocation {
+  if (!isLegacySection(section)) throw new Error(`The old interface has no screen for ${section}`);
   return locations[section];
 }
 
 /** Раздел для старого экрана: нужен, когда переход сделал сам старый код. */
 export function sectionOf(current: Required<LegacyLocation>): SectionId {
-  for (const id of Object.keys(locations) as SectionId[]) {
+  for (const id of Object.keys(locations) as LegacySection[]) {
     const location = locations[id];
     if (location.view !== current.view) continue;
     if (location.administrationTab && location.administrationTab !== current.administrationTab) continue;
@@ -50,5 +61,5 @@ export function sectionOf(current: Required<LegacyLocation>): SectionId {
     if (location.dockerTab && location.dockerTab !== current.dockerTab) continue;
     return id;
   }
-  return "overview";
+  throw new Error(`No section shows the old screen ${current.view}`);
 }

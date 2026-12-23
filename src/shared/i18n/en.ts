@@ -301,7 +301,6 @@ export const en: Messages = {
     },
     names: {
       connect_server: "Connecting",
-      get_dashboard: "Reading the overview",
       get_overview: "Reading the overview",
       get_processes: "Reading the process list",
       signal_process: "Sending a signal to a process",

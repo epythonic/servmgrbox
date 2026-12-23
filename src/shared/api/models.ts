@@ -75,16 +75,6 @@ export interface ServerCapabilities {
   root: boolean;
 }
 
-export interface ConnectionSummary {
-  serverId: string;
-  hostname: string;
-  os: string;
-  kernel: string;
-  architecture: string;
-  capabilities: ServerCapabilities;
-  connectedAt: string;
-}
-
 /** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
 export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "authentication" | "privateKey";
 
@@ -131,11 +121,6 @@ export interface DiskUsage {
   availableBytes: number;
   totalBytes: number;
   percent: number;
-}
-
-export interface NetworkInterface {
-  name: string;
-  addresses: string[];
 }
 
 /**
@@ -229,38 +214,6 @@ export interface DiskExplorerSnapshot {
   largestDirs: LargestDirectory[];
   dockerUsage?: DockerDiskUsage;
 }
-
-export interface DashboardCpuCard {
-  cpuPercent: number;
-  cpuCores: number;
-  cpuModel: string;
-}
-
-export interface DashboardMemoryCard {
-  memory: MemoryStats;
-  swap: SwapStats;
-}
-
-export interface DashboardStorageCard {
-  disks: DiskUsage[];
-}
-
-export interface DashboardUptimeCard {
-  uptimeSeconds: number;
-  loadAverages: [number, number, number];
-}
-
-export interface DashboardNetworkCard {
-  interfaces: NetworkInterface[];
-}
-
-export type DashboardCard =
-  | { kind: "profile"; summary: ConnectionSummary }
-  | ({ kind: "cpu" } & DashboardCpuCard)
-  | ({ kind: "memory" } & DashboardMemoryCard)
-  | ({ kind: "storage" } & DashboardStorageCard)
-  | ({ kind: "uptime" } & DashboardUptimeCard)
-  | ({ kind: "network" } & DashboardNetworkCard);
 
 export interface ProcessInfo {
   pid: number;
