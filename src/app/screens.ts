@@ -1,0 +1,21 @@
+/**
+ * Экраны разделов, которые рисует каркас. Раздела здесь нет — значит, его
+ * пока показывает старый код. Перенесённый экран получает здесь строку, а его
+ * старый вариант удаляется из `src/legacy/`.
+ *
+ * Экран получает свойство `server` (сервер вкладки) и может послать событие
+ * `open` с именем раздела, который нужно открыть. Подключением он не
+ * занимается: к моменту показа сеанс сервера уже открыт.
+ */
+import type { Component } from "vue";
+import OverviewScreen from "@/features/overview/OverviewScreen.vue";
+import type { SectionId } from "@/shared/sections";
+
+const screens: Partial<Record<SectionId, Component>> = {
+  overview: OverviewScreen,
+};
+
+/** Экран каркаса для раздела; `null` — раздел показывает старый код. */
+export function screenOf(section: SectionId): Component | null {
+  return screens[section] ?? null;
+}

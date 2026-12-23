@@ -56,9 +56,34 @@ export function useOperationTexts() {
   return { nameOf, titleOf, serverName, cancel };
 }
 
+/**
+ * Сколько фоновое чтение остаётся вне строки операций. Обычное обновление
+ * экрана короче, а зависшее пользователь должен увидеть и суметь отменить.
+ */
+export const backgroundQuietMs = 3000;
+
+/** Показывает ли строка операций эту операцию в момент `now`. */
+export function showsInBar(operation: Operation, now: number): boolean {
+  return !operation.background || now - (operation.startedAt ?? operation.createdAt) >= backgroundQuietMs;
+}
+
+/** Что строка операций показывает в момент `now`: главная операция и счёт. */
+export function summarize(active: readonly Operation[], now: number): { main: Operation | null; running: number; queued: number } {
+  const shown = active.filter((operation) => showsInBar(operation, now));
+  const running = shown.filter((operation) => operation.state === "running");
+  return {
+    main: running.find((operation) => operation.kind !== "read") ?? running[0] ?? shown[0] ?? null,
+    running: running.length,
+    queued: shown.length - running.length,
+  };
+}
+
 /** Сводка для строки операций. */
 export interface OperationSummary {
-  /** Самое давнее идущее действие или передача, иначе чтение, иначе первая ожидающая. */
+  /**
+   * Самое давнее идущее действие или передача, иначе чтение, иначе первая
+   * ожидающая. Короткое фоновое чтение сюда не попадает и в счёт не входит.
+   */
   main: ComputedRef<Operation | null>;
   running: ComputedRef<number>;
   queued: ComputedRef<number>;
@@ -68,12 +93,13 @@ export interface OperationSummary {
 
 /** Считает, что показать в строке операций. */
 export function useOperationSummary(): OperationSummary {
-  const active = computed(() => operations.value.active);
-  const runningOnes = computed(() => active.value.filter((operation) => operation.state === "running"));
+  // Часы идут, только пока есть фоновое чтение: без него сводка от времени не зависит.
+  const now = useClock(() => operations.value.active.some((operation) => operation.background));
+  const summary = computed(() => summarize(operations.value.active, now.value));
   return {
-    main: computed(() => runningOnes.value.find((operation) => operation.kind !== "read") ?? runningOnes.value[0] ?? active.value[0] ?? null),
-    running: computed(() => runningOnes.value.length),
-    queued: computed(() => active.value.length - runningOnes.value.length),
+    main: computed(() => summary.value.main),
+    running: computed(() => summary.value.running),
+    queued: computed(() => summary.value.queued),
     attention: computed(() => operations.value.results.filter((result) => !result.seen).length),
   };
 }

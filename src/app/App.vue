@@ -24,6 +24,7 @@ import AppHeader from "./AppHeader.vue";
 import CommandPalette from "./CommandPalette.vue";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
+import { screenOf } from "./screens";
 import { shortcutFor } from "./shortcuts";
 import SideBar from "./SideBar.vue";
 import StartupErrorScreen from "./StartupErrorScreen.vue";
@@ -42,6 +43,8 @@ const crash = ref("");
 const overlay = ref<"palette" | "settings" | null>(null);
 
 const ready = computed(() => workspace.restored && legacy.value.ready);
+/** Экран каркаса для раздела выбранной вкладки; `null` — раздел показывает старый код. */
+const screen = computed(() => (workspace.active ? screenOf(workspace.active.section) : null));
 const blocked = computed(() => legacy.value.dialogOpen);
 
 // Вопрос старого кода мог появиться позже окна каркаса: ответ сервера пришёл,
@@ -136,7 +139,7 @@ onBeforeUnmount(() => {
     <div class="workspace">
       <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="blocked" />
       <main class="main">
-        <div v-if="startupError || crash || !ready || !workspace.showsLegacy" class="screen" :inert="blocked">
+        <div v-if="startupError || crash || !ready || workspace.shown !== 'legacy'" class="screen" :inert="blocked">
           <StartupErrorScreen v-if="startupError" :error="startupError" />
           <p v-else-if="crash" class="boot" role="alert">{{ crash }}</p>
           <template v-else-if="ready">
@@ -145,7 +148,10 @@ onBeforeUnmount(() => {
               <span>{{ legacy.error }}</span>
               <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" @click="useLegacy().dismissError()" />
             </p>
-            <ConnectCard v-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" />
+            <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
+            <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
+            <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</p>
+            <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" />
             <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" />
           </template>
           <div v-else-if="legacy.error" class="boot" role="alert">

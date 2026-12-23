@@ -99,6 +99,14 @@ describe("reads", () => {
     expect(await settled(free)).toBe("pending");
   });
 
+  it("carries the mark of a background read, which an action never gets", () => {
+    const { queue } = setup();
+    void queue.run("get_overview", { serverId: "a" }, { slot: "overview:a", background: true }).catch(() => undefined);
+    void queue.run("get_services", { serverId: "a" }, { slot: "screen" }).catch(() => undefined);
+    void queue.run("service_action", { serverId: "a" }, { background: true }).catch(() => undefined);
+    expect(queue.view().active.map((operation) => operation.background ?? false)).toEqual([true, false, false]);
+  });
+
   it("does not touch an action, and an action does not touch a read", async () => {
     const { queue, cancelled, calls } = setup();
     const action = queue.run("service_action", { serverId: "a" });

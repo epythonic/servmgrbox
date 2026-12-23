@@ -2142,6 +2142,9 @@ async function setView(view: View): Promise<void> {
   render();
   if (view === "terminal") {
     if (!activeTerminalTabs().length) await openNewTerminal();
+    // Терминалы сервера могли пережить его сеанс (сервер изменили): сеанс
+    // нужен каркасу и дереву разделов, и открывается он по этой же просьбе.
+    else void openSession(activeServerId).catch(() => undefined);
     return;
   }
   await loadActiveView(!reuseDashboardSnapshot && !reuseContainerSnapshot);

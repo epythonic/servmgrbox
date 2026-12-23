@@ -176,6 +176,11 @@ export interface Operation {
   startedAt?: number;
   /** Пользователь попросил отменить, ответа сервера ещё нет. */
   cancelling: boolean;
+  /**
+   * Экран сам обновляет показанное, пользователь этого чтения не просил.
+   * Очередь обращается с ним как с любым чтением; разница только в показе.
+   */
+  background?: boolean;
   /** Ход передачи; у остальных операций его нет. */
   amount?: TransferAmount;
 }
@@ -223,6 +228,12 @@ export interface RunOptions {
   slot?: string;
   /** Над чем операция; показывается в списке. */
   subject?: string;
+  /**
+   * Чтение, которым экран обновляет показанное по расписанию. Строка операций
+   * не показывает его, пока оно короткое: иначе она мигала бы при каждом
+   * обновлении. В списке операций оно видно всегда. Только для чтений.
+   */
+  background?: boolean;
   /**
    * Ошибки, которые вызывающий превратит в вопрос пользователю (например,
    * «такие файлы уже есть»). Неудачным итогом они не считаются.
@@ -415,6 +426,8 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
         state: "queued",
         createdAt: dependencies.now(),
         cancelling: false,
+        // Действие фоновым не бывает: о нём пользователь должен знать сразу.
+        ...(kind === "read" && options.background ? { background: true } : {}),
       };
       return new Promise<T>((resolve, reject) => {
         const entry: Entry = {

@@ -1,10 +1,10 @@
-/** Проверки вкладок: восстановление, подключение только по просьбе, блокировка вопросом. */
+/** Проверки вкладок: восстановление, подключение только по просьбе, блокировка вопросом, экраны каркаса и старые. */
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
-import { closeAllSessions, openSession } from "@/shared/api/sessions";
+import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import type { Operation } from "@/shared/lib/operation-queue";
 import { openConfirm } from "@/shared/ui/confirm";
 import { useWorkspace } from "./workspace";
@@ -20,6 +20,8 @@ const queue = vi.hoisted(() => ({
   cancelRead: vi.fn<(slot: string) => void>(),
 }));
 vi.mock("@/shared/api/operations", () => queue);
+// Как в приложении: «Обзор» показывает каркас, остальные разделы — старый код.
+vi.mock("./screens", () => ({ screenOf: (section: string) => (section === "overview" ? {} : null) }));
 
 /** Действие или передача сервера `b`. */
 function work(command: string, state: Operation["state"], subject?: string): Operation {
@@ -37,17 +39,27 @@ async function update(change: Partial<LegacyState>): Promise<void> {
   await nextTick();
 }
 
-/** Старый код: сразу показывает раздел сервера, который просят показать. */
+/** Ждёт, пока разойдутся обещания подключения и каркас их заметит. */
+async function settle(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
+}
+
+/** Старый код: показывает раздел и, как настоящий, открывает перед чтением сеанс сервера. */
 const commands = {
   show: vi.fn<LegacyCommands["show"]>((serverId, section) => {
     publish({ ...legacy.value, location: { serverId, section } });
+    void openSession(serverId).catch(() => undefined);
     return true;
   }),
   hide: vi.fn<LegacyCommands["hide"]>(() => {
     if (legacy.value.location) publish({ ...legacy.value, location: null });
     return true;
   }),
-  disconnect: vi.fn<LegacyCommands["disconnect"]>(() => Promise.resolve()),
+  disconnect: vi.fn<LegacyCommands["disconnect"]>((serverId) => {
+    closeSession(serverId);
+    return Promise.resolve();
+  }),
   addServer: vi.fn(),
   editServer: vi.fn(),
   duplicateServer: vi.fn(),
@@ -73,6 +85,10 @@ describe("workspace", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     queue.workOf.mockReturnValue([]);
+    // Разовые ответы прошлой проверки не должны достаться следующей.
+    queue.runOperation.mockReset();
+    queue.runOperation.mockImplementation((_command, args) => Promise.resolve({ serverId: args?.serverId, connectedAt: "now", capabilities: {} }));
+    closeAllSessions();
     backend.saveWorkspace.mockResolvedValue(undefined);
     setActivePinia(createPinia());
     connectLegacy(commands);
@@ -216,13 +232,15 @@ describe("workspace", () => {
 
   it("does not try again on its own when a connection failed behind the user's back", async () => {
     const workspace = await start(threeTabs);
+    let fail: (error: unknown) => void = () => undefined;
+    queue.runOperation.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
     workspace.connect("b");
     workspace.connect("c");
-    await nextTick();
+    await settle();
     // Подключение к серверу оставленной вкладки не удалось, пока показана другая.
-    queue.runOperation.mockRejectedValueOnce({ kind: "connectionFailed", step: "authentication" });
-    await expect(openSession("b")).rejects.toBeDefined();
-    await nextTick();
+    fail({ kind: "connectionFailed", step: "authentication" });
+    await settle();
+    expect(sessionOf("b")?.state).toBe("failed");
     vi.clearAllMocks();
     workspace.activate("b");
     expect(workspace.activeId).toBe("b");
@@ -235,7 +253,85 @@ describe("workspace", () => {
     workspace.connect("b");
     expect(commands.show).toHaveBeenCalledWith("b", "files");
     expect(workspace.showsLegacy).toBe(true);
-    closeAllSessions();
+  });
+
+  it("shows the screen of the shell for its section and the old screen for the rest", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("a");
+    // Раздел каркаса: старый код убирает свой экран, сеанс открывает каркас.
+    expect(commands.show).not.toHaveBeenCalled();
+    expect(workspace.shown).toBe("connecting");
+    await settle();
+    expect(workspace.shown).toBe("screen");
+    expect(sessionOf("a")?.state).toBe("connected");
+    // В старый раздел и обратно: сервер остаётся подключённым.
+    workspace.openSection("files");
+    expect(commands.show).toHaveBeenLastCalledWith("a", "files");
+    expect(workspace.shown).toBe("legacy");
+    const connects = queue.runOperation.mock.calls.length;
+    workspace.openSection("overview");
+    await nextTick();
+    expect(workspace.shown).toBe("screen");
+    expect(legacy.value.location).toBeNull();
+    expect(sessionOf("a")?.state).toBe("connected");
+    expect(queue.runOperation.mock.calls.length).toBe(connects);
+    // Старый код что-то сообщил, пока показан экран каркаса: вкладка не закрывается.
+    await update({ error: "late" });
+    expect(workspace.shown).toBe("screen");
+  });
+
+  it("opens the screen of the shell on a restored tab only after the user asks", async () => {
+    const workspace = await start({ tabs: [{ serverId: "a", section: "overview" }], activeServerId: "a" });
+    expect(workspace.shown).toBe("connect");
+    expect(queue.runOperation).not.toHaveBeenCalled();
+    workspace.connect("a");
+    await settle();
+    expect(workspace.shown).toBe("screen");
+    expect(commands.show).not.toHaveBeenCalled();
+  });
+
+  it("returns to the connect card when the session of a shell screen fails or is refused", async () => {
+    const workspace = await start({ tabs: [{ serverId: "a", section: "overview" }], activeServerId: "a" });
+    queue.runOperation.mockRejectedValueOnce({ kind: "connectionFailed", step: "timeout" });
+    workspace.connect("a");
+    await settle();
+    expect(workspace.shown).toBe("connect");
+    expect(sessionOf("a")?.state).toBe("failed");
+    // Пользователь отказался отвечать на вопрос о ключе: причины нет, но и подключения тоже.
+    const { OperationCancelledError } = await import("@/shared/lib/operation-queue");
+    queue.runOperation.mockRejectedValueOnce(new OperationCancelledError());
+    workspace.connect("a");
+    await settle();
+    expect(workspace.shown).toBe("connect");
+    expect(sessionOf("a")).toBeNull();
+    workspace.connect("a");
+    await settle();
+    expect(workspace.shown).toBe("screen");
+  });
+
+  it("does not leave the screen of the shell while a question is open", async () => {
+    const workspace = await start({ tabs: [{ serverId: "a", section: "overview" }, { serverId: "b", section: "files" }], activeServerId: "a" });
+    workspace.connect("a");
+    await settle();
+    await update({ dialogOpen: true });
+    vi.clearAllMocks();
+    workspace.openSection("files");
+    workspace.activate("b");
+    expect(workspace.active).toEqual({ serverId: "a", section: "overview" });
+    expect(workspace.shown).toBe("screen");
+    expect(commands.show).not.toHaveBeenCalled();
+    await update({ dialogOpen: false });
+    workspace.openSection("files");
+    expect(workspace.shown).toBe("legacy");
+  });
+
+  it("shows the connect card of a shell screen after a disconnect", async () => {
+    const workspace = await start({ tabs: [{ serverId: "a", section: "overview" }], activeServerId: "a" });
+    workspace.connect("a");
+    await settle();
+    await workspace.disconnect("a");
+    expect(workspace.shown).toBe("connect");
+    expect(sessionOf("a")).toBeNull();
   });
 
   it("does not reconnect to a server whose connection the old code closed", async () => {
@@ -299,7 +395,11 @@ describe("workspace", () => {
     reportServerSaved({ serverId: "b", created: false, connect: false });
     expect(workspace.tabs.length).toBe(1);
     reportServerSaved({ serverId: "b", created: false, connect: true });
-    expect(commands.show).toHaveBeenCalledWith("b", "overview");
+    await settle();
+    // Новая вкладка стоит на «Обзоре», а его показывает каркас.
+    expect(commands.show).not.toHaveBeenCalled();
+    expect(workspace.shown).toBe("screen");
+    expect(sessionOf("b")?.state).toBe("connected");
   });
 
   it("moves tabs and saves the result", async () => {

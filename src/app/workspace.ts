@@ -1,9 +1,10 @@
 /**
  * Вкладки серверов: какие открыты, какая выбрана и на каком разделе каждая.
  *
- * Каркас — хозяин вкладок, старый код только показывает раздел, который ему
- * назвали. Поэтому любой переход сначала согласуется с ним: пока открыт
- * вопрос, ни вкладка, ни раздел не меняются.
+ * Каркас — хозяин вкладок. Раздел показывает либо экран каркаса из реестра
+ * (`screens.ts`), либо старый код, которому раздел называют. Любой переход
+ * сначала согласуется со старым кодом: пока открыт вопрос, ни вкладка, ни
+ * раздел не меняются.
  */
 import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
@@ -11,13 +12,25 @@ import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/b
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
 import { dropQueuedOperations, workOf } from "@/shared/api/operations";
-import { sessionOf } from "@/shared/api/sessions";
+import { openSession, sessionOf } from "@/shared/api/sessions";
 import { i18n } from "@/shared/i18n";
 import { isRemoteCommand } from "@/shared/lib/operation-queue";
 import { confirmAction } from "@/shared/ui/confirm";
 import { createLatestSaver } from "@/shared/lib/latest-saver";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
 import { defaultSection, isSectionId, type SectionId } from "@/shared/sections";
+import { screenOf } from "./screens";
+
+/**
+ * Что показано в рабочей области:
+ *
+ * - `servers` — список серверов;
+ * - `connect` — карточка сервера с кнопкой «Подключиться»;
+ * - `connecting` — раздел покажет каркас, а сеанс сервера ещё открывается;
+ * - `screen` — экран каркаса;
+ * - `legacy` — старый экран.
+ */
+export type Shown = "servers" | "connect" | "connecting" | "screen" | "legacy";
 
 /** Вкладка сервера и раздел, на котором она стоит. */
 export interface ServerTab {
@@ -38,8 +51,15 @@ export const useWorkspace = defineStore("workspace", () => {
   const restored = ref(false);
 
   const active = computed(() => tabs.value.find((tab) => tab.serverId === activeId.value) ?? null);
-  /** Показан ли сейчас старый экран, а не экран каркаса. */
-  const showsLegacy = computed(() => activeId.value !== null && opened.value.has(activeId.value));
+  /** Что показано в рабочей области. */
+  const shown = computed<Shown>(() => {
+    if (!active.value) return "servers";
+    if (!opened.value.has(active.value.serverId)) return "connect";
+    if (!screenOf(active.value.section)) return "legacy";
+    return sessionOf(active.value.serverId)?.state === "connected" ? "screen" : "connecting";
+  });
+  /** Показан ли сейчас старый экран. */
+  const showsLegacy = computed(() => shown.value === "legacy");
   /** Сервер выбранной вкладки. */
   const activeServer = computed<ServerProfile | null>(() => legacy.value.servers.find((server) => server.id === activeId.value) ?? null);
 
@@ -62,8 +82,14 @@ export const useWorkspace = defineStore("workspace", () => {
     if (serverId !== activeId.value && legacy.value.error) useLegacy().dismissError();
     const tab = tabs.value.find((item) => item.serverId === serverId);
     const target = section ?? tab?.section ?? defaultSection;
-    const shown = serverId !== null && opened.value.has(serverId) ? useLegacy().show(serverId, target) : useLegacy().hide();
-    if (!shown) return false;
+    const connected = serverId !== null && opened.value.has(serverId);
+    // Раздел из реестра показывает каркас: старый код убирает свой экран.
+    const byLegacy = connected && !screenOf(target);
+    const agreed = byLegacy ? useLegacy().show(serverId, target) : useLegacy().hide();
+    if (!agreed) return false;
+    // Старый экран открывает сеанс сам, перед чтением. Экрану каркаса его
+    // открывает каркас; чем кончится подключение, видно по сеансу.
+    if (connected && !byLegacy) void openSession(serverId).catch(() => undefined);
     if (tab) tab.section = target;
     activeId.value = tab ? tab.serverId : null;
     return true;
@@ -182,8 +208,9 @@ export const useWorkspace = defineStore("workspace", () => {
     // Читается заново: закрытая вкладка могла показать соседнюю, и старый экран уже другой.
     const { location } = legacy.value;
     if (!location) {
-      // Старый код сам ушёл с сервера: подключение, которое там было, больше не годится.
-      if (activeId.value !== null) setOpened(activeId.value, false);
+      // Старый код сам ушёл с сервера: подключение, которое там было, больше
+      // не годится. У раздела каркаса старого экрана нет и быть не должно.
+      if (active.value && !screenOf(active.value.section)) setOpened(active.value.serverId, false);
       return;
     }
     if (location.serverId !== activeId.value || !showsLegacy.value) useLegacy().hide();
@@ -192,12 +219,16 @@ export const useWorkspace = defineStore("workspace", () => {
 
   const save = createLatestSaver(saveWorkspace, reportSaveFailure);
   watch(legacy, () => { if (restored.value) follow(); });
-  // Сбой подключения снимает отметку «открыт», даже если пользователь уже на
-  // другой вкладке: вернувшись, он увидит карточку с причиной, а новая попытка
-  // начнётся только по его просьбе.
+  // Открытый сервер — это сервер, сеанс которого открыт или открывается. Сбой
+  // подключения и отказ пользователя снимают отметку «открыт», даже если он
+  // уже на другой вкладке: вернувшись, он увидит карточку с причиной, а новая
+  // попытка начнётся только по его просьбе.
   watch(
-    () => [...opened.value].filter((serverId) => sessionOf(serverId)?.state === "failed"),
-    (failed) => { for (const serverId of failed) setOpened(serverId, false); },
+    () => [...opened.value].filter((serverId) => {
+      const session = sessionOf(serverId);
+      return !session || session.state === "failed";
+    }),
+    (closed) => { for (const serverId of closed) setOpened(serverId, false); },
   );
   watch(
     () => ({ tabs: tabs.value.map((tab) => ({ ...tab })), activeServerId: activeId.value }),
@@ -228,5 +259,5 @@ export const useWorkspace = defineStore("workspace", () => {
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, showsLegacy, restored, openTab, connect, activate, openSection, closeTab, disconnect, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, showsLegacy, restored, openTab, connect, activate, openSection, closeTab, disconnect, moveTab, restore };
 });

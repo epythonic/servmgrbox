@@ -800,6 +800,9 @@
       fake: frame.contentWindow.__fake,
       count: (selector) => page.querySelectorAll(selector).length,
       text: (selector) => page.querySelector(selector)?.textContent ?? "",
+      /** Тексты всех найденных элементов без пробелов по краям. */
+      texts: (selector) => [...page.querySelectorAll(selector)].map((element) => element.textContent.replace(/\s+/g, " ").trim()),
+      attr: (selector, name) => page.querySelector(selector)?.getAttribute(name) ?? null,
       click: async (selector) => { (await until(() => page.querySelector(selector), selector)).click(); await pause(); },
       close: () => frame.remove(),
     };
@@ -1323,7 +1326,7 @@
     await page.click('[data-shell="connect"]');
     await until(() => reason() !== "", "the reason of the failed connection");
     check("connection: a rejected login is named in Russian", reason() === "Сервер «Other» отклонил вход", reason());
-    check("connection: the message of the server is shown as it is and asks nothing", page.text('[data-shell="connect-failure-detail"]') === hostile && page.count('[data-shell="connect-failure"] b') === 0 && page.count(".stage dialog[open], .stage .backdrop") === 0, page.text('[data-shell="connect-failure-detail"]'));
+    check("connection: the message of the server is shown as it is and asks nothing", page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === hostile && page.count('[data-shell="connect-failure"] b') === 0 && page.count(".stage dialog[open], .stage .backdrop") === 0, page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]'));
     check("connection: a rejected login is tried once", page.fake.argsOf("connect_server").length === 1 && page.count(`${tab("s2")} .status-dot.connected`) === 0, String(page.fake.argsOf("connect_server").length));
     await page.click(tab("s1"));
     check("connection: the failure of one server is not shown on another", page.count('[data-shell="connect-failure"]') === 0 && page.count(".screen > .error") === 0, page.text(".screen"));
@@ -1331,7 +1334,7 @@
     check("connection: the reason stays with its server and nothing connects on its own", reason() === "Сервер «Other» отклонил вход" && page.fake.argsOf("connect_server").length === 1, `${reason()} | ${page.fake.argsOf("connect_server").length} attempts`);
     await page.click('[data-shell="settings"]');
     await page.click('dialog[open] input[name="language"][value="en"]');
-    check("connection: the reason follows the language, the message of the server does not", reason() === "“Other” rejected the login" && page.text('[data-shell="connect-failure-detail"]') === hostile, reason());
+    check("connection: the reason follows the language, the message of the server does not", reason() === "“Other” rejected the login" && page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === hostile, reason());
     await page.click('dialog[open] input[name="language"][value="ru"]');
     await page.click('[data-shell="close-settings"]');
     // Сервер не отвечает: названы адрес и порт. Сбой на промежуточном сервере называет его.
@@ -1344,17 +1347,8 @@
     await until(() => reason().includes("Test"), "the failure on the bastion");
     check("connection: a failure on a bastion names the bastion", reason() === "Сервер «Test» отклонил вход" && page.text('[data-shell="connect-failure"]').includes("К серверу «Other» приложение подключается через «Test»"), page.text('[data-shell="connect-failure"]'));
 
-    // Обзор, чтение которого бросили ради другого раздела, читается заново.
-    page.fake.hold("get_dashboard");
     await page.click('[data-shell="connect"]');
     await until(() => page.count(`${tab("s2")} .status-dot.connected`) === 1, "the second server to connect");
-    await page.click('[data-section="overview"]');
-    await until(() => page.fake.argsOf("get_dashboard").length === 1, "the overview to be asked");
-    await page.click('[data-section="files"]');
-    await page.click('[data-section="overview"]');
-    page.fake.release("get_dashboard");
-    await quiet(page);
-    check("connection: an overview abandoned halfway is read again", page.fake.argsOf("get_dashboard").length === 2 && !page.text(".dashboard-card-skeleton").includes("Loading"), `${page.fake.argsOf("get_dashboard").length} ${page.text(".dashboard-card-skeleton")}`);
 
     // «Сохранить и проверить» у подключённого сервера: прежнее подключение закрыто, новое открывается.
     const connects = page.fake.argsOf("connect_server").length;
@@ -1404,6 +1398,152 @@
     silent.close();
   }
 
+  /** Экран «Обзор»: что показано, графики из измерений, сбои, обновление по расписанию. */
+  async function overviewScenarios() {
+    const page = await openFrame("overview", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const value = (card) => page.text(`[data-overview="${card}"] [data-overview="value"]`).trim();
+    const reads = (id = "s1") => server.argsOf("get_overview").filter((args) => args.serverId === id).length;
+    /** Нажимает «Обновить» и ждёт ответа сервера. */
+    const refresh = async (id = "s1") => {
+      const before = reads(id);
+      await page.click('[data-overview="refresh"]');
+      await until(() => reads(id) > before && server.busy() === 0, "the overview to be read again");
+      await pause(60);
+    };
+    const failure = (message) => () => { throw { kind: "message", message }; };
+
+    // Первое чтение не удалось: причина, кнопка повтора, остальные разделы на месте.
+    server.next.get_overview = failure("Remote command timed out after 35 seconds without output");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-overview="failed"]') === 1, "the failed first reading");
+    check("overview: a failed first reading says why and offers to try again", page.text('[data-overview="failed"]').includes("Could not read the server") && page.text('[data-overview="failed"] [data-shell="failure-detail"]').includes("timed out after 35 seconds") && page.count('[data-overview="retry"]') === 1, page.text('[data-overview="failed"]'));
+    check("overview: the other sections stay open after a failed reading", page.count(`${tab("s1")} .status-dot.connected`) === 1 && page.count('[data-section="files"][aria-disabled=true]') === 0);
+    await page.click('[data-overview="retry"]');
+    await until(() => page.count('[data-overview="cpu"]') === 1, "the overview");
+
+    // Все сведения показаны, у величин есть единицы.
+    check("overview: the machine is described as the server reported it", page.text('[data-overview="hostname"]') === "host-s1" && page.text('[data-overview="os"]') === "Debian GNU/Linux 12 (bookworm)" && page.text('[data-overview="kernel"]') === "6.1.0-18-amd64" && page.text('[data-overview="architecture"]') === "x86_64" && page.text('[data-overview="cpuModel"]') === "AMD EPYC 7B13", page.texts('[data-overview="machine"] dd').join(" | "));
+    check("overview: every value has its unit", value("cpu") === "12%" && value("memory") === "38%" && value("disk") === "45%" && value("load-card") === "2.00" && page.text('[data-overview="memory"]').includes("3\u00a0GB of 8\u00a0GB used") && page.text('[data-overview="uptime"]') === "1 day 23 hours", `${value("cpu")} ${value("memory")} ${value("disk")} ${value("load-card")} ${page.text('[data-overview="uptime"]')}`);
+    check("overview: the system disk is the one mounted at the root, whatever comes first", page.text('[data-overview="disk"]').includes("18\u00a0GB of 40\u00a0GB") && page.texts("[data-overview-disk] .mount").join(" ") === "/ /data /boot", page.texts("[data-overview-disk] .mount").join(" "));
+    check("overview: a file system that is nearly full is marked in words", page.count('[data-overview-disk="/data"] [data-overview="disk-warning"]') === 1 && page.count('[data-overview="disk-warning"]') === 1, String(page.count('[data-overview="disk-warning"]')));
+    check("overview: the load is measured against the cores", page.attr('[data-overview-load="1"] [role="meter"]', "aria-valuenow") === "50" && page.attr('[data-overview-load="15"] [role="meter"]', "aria-valuenow") === "13", page.attr('[data-overview-load="1"] [role="meter"]', "aria-valuenow"));
+    check("overview: what the server has is listed", page.text('[data-overview-fact="packages"]').includes("apt-get") && page.text('[data-overview-fact="containers"]').includes("Docker") && page.count("[data-overview-fact].absent") === 0, page.texts("[data-overview-fact]").join(" | "));
+    check("overview: the interfaces are listed with their addresses", page.texts('[data-overview="network"] .name').join(" ") === "lo eth0" && page.texts('[data-overview="network"] code').join(" ") === "127.0.0.1/8 10.0.0.2/24 fe80::1/64", page.texts('[data-overview="network"] li').join(" | "));
+    check("overview: the time of the last reading is shown", /^Updated at \d/.test(page.text('[data-overview="updated"]')), page.text('[data-overview="updated"]'));
+
+    // Одно значение — число без графика; график появляется из следующих чтений.
+    check("overview: one reading shows a number without a chart", page.count('[data-overview="cpu"] svg') === 0 && page.count(".overview svg.spark-line") === 0);
+    await refresh();
+    check("overview: the processor load comes from the counters of two readings", value("cpu") === "20%", value("cpu"));
+    check("overview: two readings make a chart", page.count('[data-overview="cpu"] svg.spark-line') === 1 && page.count('[data-overview="memory"] svg.spark-line') === 1 && page.count('[data-overview="load-card"] svg.spark-line') === 1);
+    check("overview: reading by request is an ordinary operation, the rest stays quiet", server.argsOf("get_overview").length === reads() && page.text(".operation-bar").includes("No operations"), page.text(".operation-bar"));
+
+    // Обновление по расписанию не занимает строку операций, пока оно короткое.
+    server.hold("get_overview");
+    const scheduled = reads();
+    await until(() => reads() > scheduled, "the scheduled reading", 9000);
+    await pause(700);
+    check("overview: a scheduled reading does not take the operation bar", page.text(".operation-bar").includes("No operations") && page.count('[data-shell="cancel-operation"]') === 0, page.text(".operation-bar"));
+    await until(() => page.count('[data-shell="cancel-operation"]') === 1, "the slow reading to show up", 6000);
+    check("overview: a reading that drags on is shown and can be cancelled", page.text(".operation-bar").includes("Reading the overview"), page.text(".operation-bar"));
+    const slow = reads();
+    await pause(1200);
+    check("overview: the next reading does not start before the previous one ends", reads() === slow, `${reads() - slow} more readings`);
+    server.release("get_overview");
+    await until(() => server.busy() === 0, "the slow reading to end");
+    await pause(80);
+    check("overview: the bar is quiet again after the reading", page.text(".operation-bar").includes("No operations"), page.text(".operation-bar"));
+
+    // Сервер, который чего-то не сообщил: «нет данных», а не ноль.
+    server.overviewOf.s1 = { cpu: { percent: 12, cores: null, model: null }, memory: null, swap: { usedBytes: 0, totalBytes: 0, percent: 0 }, loadAverages: null, uptimeSeconds: null };
+    await refresh();
+    check("overview: a model the server did not name is no data, the load is still shown", page.text('[data-overview="cpuModel"]') === "no data" && value("cpu") === "20%" && page.text('[data-overview="cpu"]').includes("Number of cores: no data"), page.text('[data-overview="cpu"]'));
+    check("overview: memory that could not be read is no data, not zero", value("memory") === "no data" && !page.text('[data-overview="memory"]').includes("0\u00a0B of"), page.text('[data-overview="memory"]'));
+    check("overview: a server without swap says so", page.text('[data-overview="swap"]').trim() === "No swap", page.text('[data-overview="swap"]'));
+    check("overview: an unknown load has no scale and no number", value("load-card") === "no data" && page.count('[data-overview="load"] [role="meter"]') === 0 && page.text('[data-overview="uptime"]') === "no data", page.text('[data-overview="load"]'));
+    server.overviewOf.s1 = { swap: null };
+    await refresh();
+    check("overview: swap that was not reported is told from no swap", page.text('[data-overview="swap"]').trim() === "Swap: no data", page.text('[data-overview="swap"]'));
+    delete server.overviewOf.s1;
+    await refresh();
+
+    // Сбой очередного чтения: прежние сведения на месте, причина названа, на графике разрыв.
+    const shownAt = page.text('[data-overview="updated"]');
+    /** Сколько отдельных отрезков в линии графика памяти. */
+    const pieces = () => (page.attr('[data-overview="memory"] svg path', "d")?.match(/M/g) ?? []).length;
+    const piecesBefore = pieces();
+    server.next.get_overview = failure("Remote command timed out");
+    await refresh();
+    check("overview: a failed reading keeps what was shown and says it is out of date", page.count('[data-overview="stale"]') === 1 && page.text('[data-overview="stale"]').includes("out of date") && page.text('[data-overview="stale"] [data-shell="failure-detail"]') === "Remote command timed out" && value("memory") === "38%" && page.text('[data-overview="updated"]') === shownAt, page.text('[data-overview="stale"]'));
+    await refresh();
+    check("overview: the next good reading removes the notice", page.count('[data-overview="stale"]') === 0 && page.text('[data-overview="updated"]') !== "");
+    check("overview: the chart has a break where the reading failed", pieces() === piecesBefore + 1, `${piecesBefore} pieces before, now ${page.attr('[data-overview="memory"] svg path', "d")}`);
+
+    // Вопрос о ключе хоста над обзором: навигация закрыта, после ответа обзор на месте.
+    server.next.get_overview = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:OVER" }; };
+    await page.click('[data-overview="refresh"]');
+    await until(() => page.count('[data-action="reject-host-key"]') === 1, "the host key question over the overview");
+    await page.click('[data-section="files"]');
+    await page.click(tab("s2"));
+    check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count(".screen[inert]") === 1 && server.argsOf("list_remote_files").length === 0);
+    await page.click('[data-action="reject-host-key"]');
+    await pause(100);
+    check("overview: after the answer the overview is still there and reports no failure", page.count('[data-overview="cpu"]') === 1 && page.count('[data-overview="stale"]') === 0 && page.count(".screen[inert]") === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
+
+    // В старый раздел и обратно: подключение и история на месте, а пока обзора нет на экране, он не читается.
+    const connects = server.argsOf("connect_server").length;
+    await page.click('[data-overview="open-ports"]');
+    await until(() => page.count('[data-section="sockets"][aria-selected=true]') === 1 && server.argsOf("get_ports").length === 1, "the ports section");
+    check("overview: the link to the ports opens the section through the shell", page.count(".overview") === 0);
+    const away = reads();
+    await pause(5600);
+    check("overview: nothing is read while the overview is not on the screen", reads() === away, `${reads() - away} readings`);
+    await page.click('[data-section="overview"]');
+    await until(() => reads() > away && server.busy() === 0, "the overview to be read on return");
+    await pause(60);
+    check("overview: coming back keeps the connection and the history", server.argsOf("connect_server").length === connects && page.count('[data-overview="cpu"] svg.spark-line') === 1 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
+    check("overview: the time away is a break in the chart", (page.attr('[data-overview="cpu"] svg path', "d")?.match(/M/g) ?? []).length >= 2, page.attr('[data-overview="cpu"] svg path', "d"));
+
+    // Две вкладки: у каждой свой сервер, опоздавший ответ чужой экран не трогает.
+    await page.click(tab("s2"));
+    await page.click('[data-shell="connect"]');
+    await until(() => page.text('[data-overview="hostname"]') === "host-s2", "the overview of the second server");
+    check("overview: a new server starts without a chart", page.count(".overview svg.spark-line") === 0 && page.attr(".overview", "data-overview-server") === "s2");
+    await page.click(tab("s1"));
+    await until(() => page.text('[data-overview="hostname"]') === "host-s1", "the first overview again");
+    check("overview: each tab shows its own server and history", page.count('[data-overview="cpu"] svg.spark-line') === 1);
+    server.hold("get_overview");
+    const late = reads();
+    await page.click('[data-overview="refresh"]');
+    await until(() => reads() > late, "the reading to start");
+    server.overviewOf.s1 = { os: "LATE ANSWER" };
+    const before = reads("s2");
+    await page.click(tab("s2"));
+    server.release("get_overview");
+    await until(() => server.busy() === 0 && reads("s2") > before, "the late answer");
+    await pause(80);
+    check("overview: an answer that came late stays with its server", !page.text(".overview").includes("LATE ANSWER") && page.text('[data-overview="hostname"]') === "host-s2", page.text(".screen-header"));
+    delete server.overviewOf.s1;
+
+    // Язык меняется на открытом экране, история остаётся.
+    await page.click(tab("s1"));
+    await until(() => page.text('[data-overview="hostname"]') === "host-s1", "the first overview");
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="ru"]');
+    await page.click('[data-shell="close-settings"]');
+    check("overview: the language changes on the open screen and keeps the history", page.text(".screen-header h1") === "Обзор" && page.text('[data-overview="memory"]').includes("ГБ") && page.text('[data-overview="uptime"]') === "1 день 23 часа" && page.count('[data-overview="cpu"] svg.spark-line') === 1, page.text('[data-overview="memory"]'));
+
+    // Отключение стирает сведения: новый сеанс начинает с пустой истории.
+    await page.click(".server-button");
+    await page.click('[data-menu-item="disconnect"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the connect card after disconnecting");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-overview="cpu"]') === 1, "the overview after connecting again");
+    check("overview: a new session starts with an empty history", page.count(".overview svg.spark-line") === 0 && value("cpu") === "12\u00a0%", `${page.count(".overview svg.spark-line")} charts, ${value("cpu")}`);
+    page.close();
+  }
+
   /** Показывает итог в углу страницы. */
   function showPanel() {
     const panel = document.createElement("pre");
@@ -1429,6 +1569,7 @@
       await operationScenarios();
       await backgroundScenarios();
       await connectionScenarios();
+      await overviewScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

@@ -1,0 +1,54 @@
+/**
+ * Числа, объёмы, длительности и время на языке интерфейса. Числа и даты
+ * пишет `Intl`, слова берутся из словаря: длительность `Intl` в WebKit и
+ * Chromium пишет по-разному.
+ */
+import { useI18n } from "vue-i18n";
+import { leadingParts, splitBytes, splitDuration } from "../lib/format-values";
+
+/** Форматирование, которое следует за языком интерфейса. */
+export interface Formatters {
+  /** Число с заданным наибольшим числом знаков после запятой. */
+  number: (value: number, digits?: number) => string;
+  /** Число ровно с таким числом знаков после запятой: «2,00». */
+  fixed: (value: number, digits: number) => string;
+  /** Проценты из числа от 0 до 100: «45 %» или «45%». */
+  percent: (value: number) => string;
+  /** Объём в байтах с единицей: «1,5 ГБ» или «1.5 GB». */
+  bytes: (value: number) => string;
+  /** Длительность словами: «3 дня 4 часа». */
+  duration: (seconds: number) => string;
+  /** Время суток с секундами из `Date.now()`. */
+  time: (timestamp: number) => string;
+}
+
+/** Перевод по ключу словаря; третий аргумент выбирает форму числа. */
+type Translate = (key: string, named?: Record<string, unknown>, plural?: number) => string;
+
+/**
+ * Собирает форматирование из перевода и текущего языка. Язык спрашивается при
+ * каждом вызове, поэтому результат следует за сменой языка.
+ */
+export function createFormatters(t: Translate, locale: () => string): Formatters {
+  const number = (value: number, digits = 0): string => new Intl.NumberFormat(locale(), { maximumFractionDigits: digits }).format(value);
+  return {
+    number,
+    fixed: (value, digits) => new Intl.NumberFormat(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value),
+    percent: (value) => new Intl.NumberFormat(locale(), { style: "percent", maximumFractionDigits: 0 }).format(value / 100),
+    bytes(value) {
+      const amount = splitBytes(value);
+      return t("units.amount", { value: number(amount.value, amount.digits), unit: t(`units.${amount.unit}`) });
+    },
+    duration(seconds) {
+      const parts = leadingParts(splitDuration(seconds));
+      return parts.length ? parts.map(({ unit, count }) => t(`duration.${unit}`, { count: number(count) }, count)).join(" ") : t("duration.lessThanMinute");
+    },
+    time: (timestamp) => new Intl.DateTimeFormat(locale(), { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(timestamp),
+  };
+}
+
+/** Форматирование для компонента; оно меняется вместе с языком интерфейса. */
+export function useFormatters(): Formatters {
+  const { t, locale } = useI18n();
+  return createFormatters((key, named = {}, plural) => (plural === undefined ? t(key, named) : t(key, named, plural)), () => locale.value);
+}

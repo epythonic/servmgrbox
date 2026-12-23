@@ -9,18 +9,18 @@ import { useI18n } from "vue-i18n";
 import { legacy } from "@/legacy/bridge";
 import type { ServerProfile } from "@/shared/api/models";
 import { sessionOf } from "@/shared/api/sessions";
-import { describeFailure } from "@/shared/lib/connection-failure";
 import type { SectionId } from "@/shared/sections";
 import AppButton from "@/shared/ui/AppButton.vue";
+import FailureReason from "@/shared/ui/FailureReason.vue";
 
 const { server, section } = defineProps<{ server: ServerProfile; section: SectionId }>();
 const emit = defineEmits<{ connect: [] }>();
 const { t } = useI18n();
 const bastion = computed(() => legacy.value.servers.find((item) => item.id === server.jumpHostId)?.name);
-/** Причина последнего сбоя подключения к этому серверу. */
-const failure = computed(() => {
+/** Сеанс, подключение которого не удалось; причина лежит в нём. */
+const failed = computed(() => {
   const session = sessionOf(server.id);
-  return session?.state === "failed" ? describeFailure(session.failure) : null;
+  return session?.state === "failed" ? session : null;
 });
 </script>
 
@@ -30,17 +30,9 @@ const failure = computed(() => {
     <p class="address">{{ server.username }}@{{ server.host }}<template v-if="server.port !== 22">:{{ server.port }}</template></p>
     <h2>{{ t("connect.title") }}</h2>
     <!-- После сбоя слова «ещё не обращалось» были бы неправдой. -->
-    <p v-if="!failure">{{ t("connect.text", { host: server.host, section: t(`sections.${section}`) }) }}</p>
+    <p v-if="!failed">{{ t("connect.text", { host: server.host, section: t(`sections.${section}`) }) }}</p>
     <p v-if="bastion">{{ t("connect.via", { name: bastion }) }}</p>
-    <div v-if="failure" class="failure" role="alert" data-shell="connect-failure">
-      <strong>{{ failure.coded ? t(failure.key, failure.params) : t("connect.failure.other") }}</strong>
-      <span v-if="failure.coded && failure.target">{{ t("connect.failure.via", { target: failure.target, server: failure.params.server }) }}</span>
-      <template v-if="failure.detail">
-        <span class="caption">{{ t("connect.failure.detail") }}</span>
-        <!-- Текст сервера: показан как есть, без перевода и без разметки. -->
-        <code class="detail" data-shell="connect-failure-detail">{{ failure.detail }}</code>
-      </template>
-    </div>
+    <FailureReason v-if="failed" class="failure" :error="failed.failure" data-shell="connect-failure" />
     <AppButton variant="primary" icon="play" data-shell="connect" @click="emit('connect')">{{ t("connect.button") }}</AppButton>
   </section>
 </template>
@@ -81,32 +73,8 @@ const failure = computed(() => {
   }
 
   .failure {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
     width: 100%;
     margin-top: 6px;
-    padding: 10px 12px;
-    border: 1px solid var(--err);
-    border-radius: 8px;
-    background: var(--err-soft);
-    overflow-wrap: anywhere;
-
-    strong {
-      color: var(--err);
-      font-weight: 600;
-    }
-  }
-
-  .caption {
-    color: var(--muted);
-    font-size: 12px;
-  }
-
-  .detail {
-    font-family: var(--mono);
-    font-size: 12px;
-    white-space: pre-wrap;
   }
 
   .app-button {

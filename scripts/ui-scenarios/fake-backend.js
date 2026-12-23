@@ -46,6 +46,27 @@
     servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
     /** Возможности «сервера»: они приходят с подключением. */
     capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
+    /**
+     * Обзор «сервера». Сценарий меняет поля, чтобы показать сервер, который
+     * чего-то не сообщил; `overviewOf[serverId]` задаёт отличия одного сервера.
+     */
+    overview: {
+      os: "Debian GNU/Linux 12 (bookworm)", kernel: "6.1.0-18-amd64", architecture: "x86_64",
+      cpu: { percent: 12, cores: 4, model: "AMD EPYC 7B13" },
+      memory: { usedBytes: 3 * 1024 ** 3, freeBytes: 5 * 1024 ** 3, totalBytes: 8 * 1024 ** 3, percent: 37.5 },
+      swap: { usedBytes: 0, totalBytes: 2 * 1024 ** 3, percent: 0 },
+      disks: [
+        { mount: "/boot", filesystem: "/dev/sda1", usedBytes: 200 * 1024 ** 2, availableBytes: 300 * 1024 ** 2, totalBytes: 500 * 1024 ** 2, percent: 40 },
+        { mount: "/", filesystem: "/dev/sda2", usedBytes: 18 * 1024 ** 3, availableBytes: 22 * 1024 ** 3, totalBytes: 40 * 1024 ** 3, percent: 45 },
+        { mount: "/data", filesystem: "/dev/sdb1", usedBytes: 95 * 1024 ** 3, availableBytes: 5 * 1024 ** 3, totalBytes: 100 * 1024 ** 3, percent: 95 },
+      ],
+      uptimeSeconds: 169330,
+      loadAverages: [2, 1, 0.5],
+      interfaces: [{ name: "lo", addresses: ["127.0.0.1/8"] }, { name: "eth0", addresses: ["10.0.0.2/24", "fe80::1/64"] }],
+    },
+    overviewOf: {},
+    /** Счётчики процессора по серверам: растут с каждым чтением обзора. */
+    ticks: {},
     next: {},
     held: {},
     /** Обработчики событий Tauri, на которые подписался интерфейс. */
@@ -68,6 +89,8 @@
     noEvents: () => { fake.failListen = "log-stream-output"; },
     /** Сервер без systemd и контейнеров. */
     bare: () => { Object.assign(fake.capabilities, { systemd: false, docker: false, podman: false, packageManager: "apk" }); },
+    /** Две вкладки прошлого запуска стоят на обзоре. */
+    overview: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" }; },
     /** Тот же сервер, а вкладка прошлого запуска стоит не на обзоре. */
     bareFiles: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "files" }], activeServerId: "s1" }; },
   };
@@ -125,6 +148,14 @@
     disconnect_server: () => null,
     cancel_operation: () => null,
     get_dashboard: ({ serverId }) => [profileCard(serverId)],
+    // Между двумя чтениями процессор занят на пятую часть времени.
+    get_overview: ({ serverId }) => {
+      const ticks = (fake.ticks[serverId] ??= { busy: 1000, total: 10000 });
+      ticks.busy += 100;
+      ticks.total += 500;
+      const overview = structuredClone({ ...fake.overview, ...(fake.overviewOf[serverId] ?? {}) });
+      return { serverId, collectedAt: now, hostname: `host-${serverId}`, ...overview, cpu: overview.cpu && { ticks: { ...ticks }, ...overview.cpu } };
+    },
     list_remote_files: () => ({ hasMore: false, items: Object.keys(fake.files).map((path) => ({ name: path.split("/").pop(), path, kind: "file", sizeBytes: fake.files[path].content.length, hidden: false, permissions: "rw-r--r--" })) }),
     read_remote_file: ({ path }) => { const file = fake.files[path]; return { content: file.content, sha256: file.sha, lineEnding: file.lineEnding }; },
     write_remote_file: ({ path, content, expectedSha256 }) => {
