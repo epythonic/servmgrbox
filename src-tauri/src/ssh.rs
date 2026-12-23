@@ -402,6 +402,18 @@ impl SshClient {
         channel
             .wait_close()
             .map_err(|error| format!("Could not close remote command: {error}"))?;
+        // Для процесса, убитого сигналом, libssh2 отдаёт код 0: без этой
+        // проверки прерванная команда выглядела бы успешной.
+        if let Some(signal) = channel
+            .exit_signal()
+            .ok()
+            .and_then(|status| status.exit_signal)
+        {
+            return Err(format!(
+                "The remote command was stopped by signal {}",
+                sanitize_remote_message(&signal)
+            ));
+        }
         let exit_code = channel.exit_status().unwrap_or(-1);
         Ok(RawOutput {
             stdout,
@@ -430,7 +442,7 @@ impl SshClient {
     }
 
     /// Снимает отметку о начатой замене и сообщает, стояла ли она.
-    fn take_committed(&mut self) -> bool {
+    pub(crate) fn take_committed(&mut self) -> bool {
         std::mem::take(&mut self.committed)
     }
 

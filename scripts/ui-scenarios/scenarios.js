@@ -505,6 +505,18 @@
     await acceptDialog();
     await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
     check("accounts: erasing the home folder is a separate question", dialogText().includes('"/home/bob"'), dialogText());
+    await click('[data-app-dialog] .close-button');
+    check("accounts: closing the home folder question deletes nothing", deletions().length === 0 && !$("[data-app-dialog]"));
+    await click(act("delete-user", "bob"));
+    await until(() => $("[data-app-dialog]"), "the delete question");
+    await acceptDialog();
+    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
+    await pressEscape();
+    check("accounts: Escape on that question deletes nothing", deletions().length === 0 && !$("[data-app-dialog]"));
+    await click(act("delete-user", "bob"));
+    await until(() => $("[data-app-dialog]"), "the delete question");
+    await acceptDialog();
+    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
     await declineDialog();
     await until(() => deletions().length === 1, "the deletion");
     check("accounts: keeping the folder deletes only the account", deletions()[0].eraseHome === false && deletions()[0].plan.uid === 1001, JSON.stringify(deletions()[0]));
@@ -556,6 +568,23 @@
     fake.release("account_action");
     await until(() => notice().includes("On Test:"), "the outcome on another server");
     check("accounts: an outcome on another server names the server", notice().includes("outcome is not known"), notice());
+    await switchTo("s1");
+
+    // Сервер меняют, пока после действия перечитывается список.
+    await click('[data-view="accounts"]');
+    await until(() => $(act("delete-user", "eve")) || $('[data-account-tab="users"]'), "the accounts view");
+    await click('[data-account-tab="users"]');
+    await until(() => $(act("lock", "alice")), "the user list");
+    fake.next.account_action = () => ({ status: "unknown", reason: "connection reset" });
+    await click(act("lock", "alice"));
+    await until(() => $("[data-app-dialog]"), "the lock question");
+    fake.hold("get_accounts");
+    await acceptDialog();
+    await until(() => fake.argsOf("account_action").length === 2, "the lock");
+    await switchTo("s2");
+    fake.release("get_accounts");
+    await until(() => notice().includes("outcome is not known"), "the outcome after the switch");
+    check("accounts: an outcome that arrives during the refresh names its server", notice().includes("On Test:"), notice());
     await switchTo("s1");
   }
 

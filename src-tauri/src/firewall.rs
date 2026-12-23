@@ -795,7 +795,7 @@ pub fn action(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use std::collections::VecDeque;
 
@@ -1437,18 +1437,6 @@ pub(crate) mod tests {
 
     const LIVE_ADDRESS: &str = "127.0.0.1:2224";
 
-    /// Живые тесты меняют один и тот же файрвол, поэтому идут по очереди. В той
-    /// же очереди стоят тесты других разделов на этом сервере: файрвол временно
-    /// закрывает SSH.
-    static LIVE_FIREWALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Ждёт своей очереди на тестовый файрвол. Упавший тест очередь не ломает.
-    pub(crate) fn live_turn() -> std::sync::MutexGuard<'static, ()> {
-        LIVE_FIREWALL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     impl LiveHost {
         /// Подключается к серверу и готовит хранилище во временной папке.
         fn connect() -> Self {
@@ -1550,7 +1538,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_ufw_is_enabled_only_while_ssh_stays_reachable() {
-        let _turn = live_turn();
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
         let mut host = LiveHost::connect();
         let leftovers =
             "ls -d /run/servmgrbox-firewall-* /tmp/servmgrbox-firewall-* 2>/dev/null | wc -l";
@@ -1662,7 +1650,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_the_rollback_survives_sudo_and_fires_without_the_app() {
-        let _turn = live_turn();
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
         let mut root = LiveHost::connect();
         assert!(root
             .sh("cat /etc/sudoers.d/servmgrbox-test")

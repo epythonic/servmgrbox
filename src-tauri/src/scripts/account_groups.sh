@@ -2,7 +2,9 @@
 #
 #   NAME EXPECTED NEW    списки через запятую; пустая строка — ни одной группы
 #
-# Основная группа в списках не участвует. С usermod список меняется одним
+# Основная группа в списках не участвует: она и так есть, поэтому в NEW она
+# пропускается. Запись может быть сетевой (LDAP, SSSD), если её видно через
+# getent: в локальные группы такие пользователи добавляются. С usermod список меняется одним
 # вызовом, на BusyBox группы добавляются и убираются по одной: сначала
 # добавляются, чтобы сбой посередине не отнял нужную группу.
 #
@@ -11,6 +13,10 @@
 # (причина в stderr); 13 изменено частично (stdout: что стало, stderr: причина).
 # Скрипт рассчитан на root, POSIX sh, BusyBox и GNU coreutils.
 PATH=$PATH:/usr/sbin:/sbin
+# В имени группы бывают пробелы, поэтому списки делятся только по строкам.
+IFS='
+'
+set -f
 name=$1
 
 # refuse MESSAGE: отказаться, ничего не изменив
@@ -19,6 +25,12 @@ refuse() { printf '%s\n' "$1" >&2; exit 12; }
 # all_groups: все группы сервера
 all_groups() {
   if command -v getent >/dev/null 2>&1; then getent group; else cat /etc/group; fi
+}
+
+# account: строка учётной записи; пусто, если её нет
+account() {
+  if command -v getent >/dev/null 2>&1; then getent passwd "$name"; else cat /etc/passwd; fi |
+    NAME=$name awk -F: '$1 == ENVIRON["NAME"] { print; exit }'
 }
 
 # normal LIST: список через запятую в виде отсортированных строк без повторов
@@ -33,13 +45,14 @@ current() {
 # has LIST ITEM: есть ли строка ITEM в списке строк
 has() { printf '%s\n' "$1" | grep -Fxq -- "$2"; }
 
-gid=$(NAME=$name awk -F: '$1 == ENVIRON["NAME"] { print $4; exit }' /etc/passwd)
+gid=$(account | cut -d: -f4)
 if [ -z "$gid" ]; then
-  printf 'There is no local account named %s\n' "$name" >&2
+  printf 'There is no account named %s\n' "$name" >&2
   exit 11
 fi
 expected=$(normal "$2")
-wanted=$(normal "$3")
+primary=$(all_groups | GID=$gid awk -F: '$3 == ENVIRON["GID"] { print $1 }')
+wanted=$(normal "$3" | grep -Fxv -- "$primary")
 before=$(current)
 if [ "$before" != "$expected" ]; then
   echo "The groups changed on the server" >&2

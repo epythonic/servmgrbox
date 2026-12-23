@@ -97,7 +97,9 @@ let finishMasterPasswordWaiter: ((value: string | null) => void) | null = null;
 let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string; allowEmpty?: boolean; multiline?: boolean; choices?: string[] } | null = null;
 let finishTextInputWaiter: ((value: string | null) => void) | null = null;
 let appDialogPrompt: { title: string; message: string; kind: "info" | "warning"; confirmLabel: string; cancelLabel?: string } | null = null;
-let finishAppDialogWaiter: ((value: boolean) => void) | null = null;
+/** Ответ на вопрос: согласие, вторая кнопка или закрытие окна крестиком и клавишей Escape. */
+type AppDialogAnswer = "accept" | "decline" | "dismiss";
+let finishAppDialogWaiter: ((value: AppDialogAnswer) => void) | null = null;
 let appToast: { message: string; kind: "success" | "info" } | null = null;
 let appToastTimer: number | undefined;
 let hostKeyPrompt: { mismatch?: HostKeyMismatch; unknown?: HostKeyUnknown; error: string } | null = null;
@@ -1128,33 +1130,44 @@ function renderAppDialog(): string {
   const prompt = appDialogPrompt;
   if (!prompt) return "";
   const iconName = prompt.kind === "warning" ? "shield" : "info";
-  return `<div class="backdrop app-dialog-backdrop" data-app-dialog><div class="modal modal-small app-dialog" role="alertdialog" aria-modal="true"><div class="modal-head"><div><div class="eyebrow">servmgrbox</div><h2>${escapeHtml(prompt.title)}</h2></div><button class="close-button" data-action="cancel-app-dialog" aria-label="Close dialog">${icon("close")}</button></div><div class="modal-body form-stack"><div class="app-dialog-message ${prompt.kind}">${icon(iconName)}<p>${escapeHtml(prompt.message)}</p></div><div class="modal-actions"><span></span><div class="modal-actions-right">${prompt.cancelLabel ? `<button class="button button-quiet" data-action="cancel-app-dialog">${escapeHtml(prompt.cancelLabel)}</button>` : ""}<button class="button ${prompt.kind === "warning" ? "button-danger" : "button-primary"}" data-action="accept-app-dialog">${escapeHtml(prompt.confirmLabel)}</button></div></div></div></div></div>`;
+  return `<div class="backdrop app-dialog-backdrop" data-app-dialog><div class="modal modal-small app-dialog" role="alertdialog" aria-modal="true"><div class="modal-head"><div><div class="eyebrow">servmgrbox</div><h2>${escapeHtml(prompt.title)}</h2></div><button class="close-button" data-action="dismiss-app-dialog" aria-label="Close dialog">${icon("close")}</button></div><div class="modal-body form-stack"><div class="app-dialog-message ${prompt.kind}">${icon(iconName)}<p>${escapeHtml(prompt.message)}</p></div><div class="modal-actions"><span></span><div class="modal-actions-right">${prompt.cancelLabel ? `<button class="button button-quiet" data-action="cancel-app-dialog">${escapeHtml(prompt.cancelLabel)}</button>` : ""}<button class="button ${prompt.kind === "warning" ? "button-danger" : "button-primary"}" data-action="accept-app-dialog">${escapeHtml(prompt.confirmLabel)}</button></div></div></div></div></div>`;
 }
 
+/** Подписи и вид вопроса в окне приложения. */
+interface AppDialogOptions { title?: string; kind?: string; confirmLabel?: string; cancelLabel?: string }
+
 /**
- * Спрашивает подтверждение в окне приложения и возвращает ответ. Вопрос
- * относится к экрану, открытому в момент вызова: после ответа вызывающий
- * обязан проверить, что сервер не сменился.
+ * Задаёт вопрос в окне приложения. Закрытие окна отличается от второй кнопки:
+ * это важно там, где вторая кнопка тоже что-то делает. Вопрос относится к
+ * экрану, открытому в момент вызова: после ответа вызывающий обязан проверить,
+ * что сервер не сменился.
  */
-function confirm(messageText: string, options: { title?: string; kind?: string; confirmLabel?: string; cancelLabel?: string } = {}): Promise<boolean> {
-  if (finishAppDialogWaiter) return Promise.resolve(false);
+function ask(messageText: string, options: AppDialogOptions = {}): Promise<AppDialogAnswer> {
+  if (finishAppDialogWaiter) return Promise.resolve("dismiss");
   appDialogPrompt = { title: options.title ?? "Confirm action", message: messageText, kind: options.kind === "warning" ? "warning" : "info", confirmLabel: options.confirmLabel ?? "Continue", cancelLabel: options.cancelLabel ?? "Cancel" };
-  const waiter = new Promise<boolean>((resolve) => { finishAppDialogWaiter = resolve; });
+  const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
   root.insertAdjacentHTML("beforeend", renderAppDialog());
   window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
   return waiter;
 }
 
+/** Спрашивает согласие: всё, кроме согласия, — отказ. Правила те же, что у `ask`. */
+async function confirm(messageText: string, options: AppDialogOptions = {}): Promise<boolean> {
+  return await ask(messageText, options) === "accept";
+}
+
+/** Показывает сообщение в окне приложения и ждёт, пока его закроют. */
 async function message(messageText: string, options: { title?: string } = {}): Promise<void> {
   if (finishAppDialogWaiter) return;
   appDialogPrompt = { title: options.title ?? "servmgrbox", message: messageText, kind: "info", confirmLabel: "Close" };
-  const waiter = new Promise<boolean>((resolve) => { finishAppDialogWaiter = resolve; });
+  const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
   root.insertAdjacentHTML("beforeend", renderAppDialog());
   window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
   await waiter;
 }
 
-function finishAppDialog(value: boolean): void {
+/** Закрывает окно вопроса и передаёт ответ тому, кто спрашивал. */
+function finishAppDialog(value: AppDialogAnswer): void {
   const finish = finishAppDialogWaiter;
   finishAppDialogWaiter = null;
   appDialogPrompt = null;
@@ -1689,8 +1702,9 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "reset-credentials": credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "reset-credentials"; render(); break;
     case "connect": await setView("dashboard"); break;
     case "close-modal": closeModal(); break;
-    case "accept-app-dialog": finishAppDialog(true); break;
-    case "cancel-app-dialog": finishAppDialog(false); break;
+    case "accept-app-dialog": finishAppDialog("accept"); break;
+    case "cancel-app-dialog": finishAppDialog("decline"); break;
+    case "dismiss-app-dialog": finishAppDialog("dismiss"); break;
     case "dismiss-toast": dismissToast(); break;
     case "reject-host-key": finishHostKeyPrompt(false); break;
     case "trust-host-key": finishHostKeyPrompt(true); break;
@@ -2061,6 +2075,16 @@ function reportForOtherServer(serverId: string, message: string): void {
   render();
 }
 
+/**
+ * Показывает исход действия после перечитывания списка. Пока список читался,
+ * могли открыть другой сервер: тогда исход показывается с именем своего.
+ */
+function showOutcome(serverId: string, message: string): void {
+  if (activeServerId !== serverId) { reportForOtherServer(serverId, message); return; }
+  errorMessage = message;
+  render();
+}
+
 /** Что показать, когда crontab или задача изменились на сервере и запись не состоялась. */
 function cronConflictMessage(result: CronWriteResult): string {
   return result.status === "gone"
@@ -2088,7 +2112,7 @@ async function saveCronForm(form: HTMLFormElement): Promise<void> {
     // Закрывается только форма задачи: пользователь мог успеть открыть другое окно.
     if (modal === "cron") { modal = null; editingCron = null; cronDraft = null; }
     if (activeView === "cron") await loadActiveView(); else render();
-    if (result.status !== "done") { errorMessage = cronConflictMessage(result); render(); }
+    if (result.status !== "done") showOutcome(serverId, cronConflictMessage(result));
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
     if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
@@ -2110,13 +2134,13 @@ async function runCronAction(id: string, action: string): Promise<void> {
       return;
     }
     if (activeView === "cron") await loadActiveView();
-    if (result.status !== "done") { errorMessage = cronConflictMessage(result); render(); }
+    if (result.status !== "done") showOutcome(serverId, cronConflictMessage(result));
   } catch (error) {
     // Сначала показываем, что на сервере сейчас, затем причину отказа.
     if (error instanceof OperationCancelledError) return;
     if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
     if (activeView === "cron") await loadActiveView();
-    setError(error);
+    if (activeServerId === serverId) setError(error); else reportForOtherServer(serverId, errorText(error));
   }
 }
 
@@ -2151,7 +2175,7 @@ function accountOutcomeMessage(name: string, result: AccountActionResult): strin
     case "adminAccessAtRisk": return "";
     case "homeKept": return `The user ${name} was deleted, but the home folder ${result.path} stays on the server: ${result.reason}`;
     case "partlyChanged": return `Only some of the groups were changed. ${name} is now in: ${result.groups.join(", ") || "no supplementary groups"}. (${result.reason})`;
-    case "unknown": return `The connection dropped while ${name} was being changed, so the outcome is not known. Check it on the server. (${result.reason})`;
+    case "unknown": return `The server did not report how the change of ${name} ended, so the outcome is not known. Check it on the server. (${result.reason})`;
   }
 }
 
@@ -2176,8 +2200,8 @@ async function changeAccount(serverId: string, name: string, done: () => string,
       return;
     }
     if (accountsAreOpen(serverId)) await loadActiveView();
-    if (message) { errorMessage = message; render(); }
-    else if (result.status === "done") showToast(done());
+    if (message) showOutcome(serverId, message);
+    else if (result.status === "done" && activeServerId === serverId) showToast(done());
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
     if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
@@ -2188,7 +2212,7 @@ async function changeAccount(serverId: string, name: string, done: () => string,
 /**
  * Удаляет пользователя по плану с сервера. Согласие на удаление записи и на
  * стирание домашнего каталога — два разных вопроса; без второго каталог
- * остаётся.
+ * остаётся. Закрытие любого из вопросов отменяет удаление целиком.
  */
 async function deleteUser(serverId: string, name: string): Promise<void> {
   let kept = "";
@@ -2201,8 +2225,9 @@ async function deleteUser(serverId: string, name: string): Promise<void> {
     if (!await confirm(`Delete the user "${plan.name}" (UID ${plan.uid})?\n${home}`, { title: "Delete the user?", kind: "warning", confirmLabel: "Delete user" }) || !accountsAreOpen(serverId)) return null;
     let eraseHome = false;
     if (plan.homeKeptBecause === null) {
-      eraseHome = await confirm(`Also erase "${plan.home}" with everything in it? This cannot be undone.\nThe user will be deleted either way.`, { title: "Erase the home folder?", kind: "warning", confirmLabel: "Erase folder", cancelLabel: "Keep folder" });
-      if (!accountsAreOpen(serverId)) return null;
+      const answer = await ask(`Also erase "${plan.home}" with everything in it? This cannot be undone.\nWith either button the user is deleted. Close this window to cancel.`, { title: "Erase the home folder?", kind: "warning", confirmLabel: "Erase folder", cancelLabel: "Keep folder" });
+      if (answer === "dismiss" || !accountsAreOpen(serverId)) return null;
+      eraseHome = answer === "accept";
       if (!eraseHome) kept = plan.home;
     }
     return invokeCommand<AccountActionResult>("delete_account", { serverId, plan, eraseHome });
@@ -2217,7 +2242,7 @@ async function changeUserGroups(serverId: string, name: string): Promise<void> {
   const primary = user.groups.find((group) => !expected.includes(group));
   const value = await requestTextInput({ title: "Change supplementary groups", label: `Groups of ${name}, separated by commas${primary ? ` (the primary group ${primary} is not listed)` : ""}`, defaultValue: expected.join(","), allowEmpty: true, placeholder: "sudo,docker" });
   if (value === null || !accountsAreOpen(serverId)) return;
-  const groups = [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
+  const groups = [...new Set(value.split(",").map((item) => item.trim()).filter((group) => group && group !== primary))];
   const added = groups.filter((group) => !expected.includes(group));
   const removed = expected.filter((group) => !groups.includes(group));
   if (!added.length && !removed.length) { showToast("The groups are already like that", "info"); return; }
@@ -2257,6 +2282,7 @@ async function resetUserPasswordForm(form: HTMLFormElement): Promise<void> {
   try { await invokeCommand("reset_user_password", { serverId: activeServerId, name: passwordUser, password }); modal = null; passwordUser = ""; await loadActiveView(); } catch (error) { setError(error); }
 }
 
+/** Спрашивает имя и создаёт группу. */
 async function createGroup(): Promise<void> {
   if (!activeServerId) return;
   const serverId = activeServerId;
@@ -3410,7 +3436,7 @@ async function runFirewallAction(action: string, port?: number, protocol?: strin
       return;
     }
     if (onTab()) await loadAdministrationTab();
-    if (message) { errorMessage = message; render(); }
+    if (message) showOutcome(serverId, message);
     else if (result.status === "alreadyEnabled") showToast("The firewall is already enabled", "info");
     else if (action === "enable") showToast("Firewall enabled, SSH access confirmed");
   } catch (error) {
@@ -3418,7 +3444,7 @@ async function runFirewallAction(action: string, port?: number, protocol?: strin
     if (!here()) { reportForOtherServer(serverId, errorText(error)); return; }
     // Сначала показываем, что на сервере сейчас, затем причину отказа.
     if (onTab()) await loadAdministrationTab();
-    setError(error);
+    if (here()) setError(error); else reportForOtherServer(serverId, errorText(error));
   }
 }
 
@@ -3445,7 +3471,7 @@ async function addAuthorizedKey(): Promise<void> {
     }
     if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
     if (result.status === "alreadyPresent") showToast("That key is already authorized", "info");
-    else if (result.status === "changed") { errorMessage = keyFileChangedMessage; render(); }
+    else if (result.status === "changed") showOutcome(serverId, keyFileChangedMessage);
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
     if (activeServerId !== serverId) reportForOtherServer(serverId, errorText(error)); else setError(error);
@@ -3476,7 +3502,7 @@ async function removeAuthorizedKey(id: string): Promise<void> {
       return;
     }
     if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
-    if (message) { errorMessage = message; render(); }
+    if (message) showOutcome(serverId, message);
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
     if (activeServerId !== serverId) reportForOtherServer(serverId, errorText(error)); else setError(error);
@@ -3524,7 +3550,7 @@ function closeModal(): void {
   // Пока файл сохраняется, редактор остаётся на экране: иначе результат записи некому показать.
   if (modal === "editor" && editorSaving && !finishAppDialogWaiter) return;
   if (finishAppDialogWaiter) {
-    finishAppDialog(false);
+    finishAppDialog("dismiss");
     return;
   }
   if (modal === "master-password" && masterPasswordWaiter) {

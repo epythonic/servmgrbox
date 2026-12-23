@@ -1324,6 +1324,17 @@ mod tests {
 pub(crate) mod live_tests {
     use super::*;
 
+    /// Очередь к `sbx-alpine-fw`: тесты файрвола временно закрывают на нём SSH,
+    /// поэтому все живые тесты на этом сервере идут по одному.
+    static FIREWALL_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Ждёт своей очереди к серверу с файрволом. Упавший тест очередь не ломает.
+    pub(crate) fn firewall_server_turn() -> std::sync::MutexGuard<'static, ()> {
+        FIREWALL_SERVER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Подключается к первому тестовому серверу под root.
     pub(crate) fn connect() -> SshClient {
         SshClient::connect_for_tests("127.0.0.1:2221", "root", "servmgrbox123")

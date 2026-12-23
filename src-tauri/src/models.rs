@@ -565,6 +565,7 @@ pub struct PackagePage {
     pub pending_upgrades: usize,
 }
 
+/// Учётная запись Linux в списке раздела.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinuxUser {

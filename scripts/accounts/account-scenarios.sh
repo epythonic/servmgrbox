@@ -30,6 +30,8 @@ try() { sh $D delete "$1" "$(uid "$1")" "$2" "$3" 2>/tmp/err; echo $?; }
 there() { if [ -e "$1" ]; then echo there; else echo gone; fi; }
 # member NAME: дополнительные группы пользователя через запятую
 member() { awk -F: -v n="$1" '{ k = split($4, m, ","); for (i = 1; i <= k; i++) if (m[i] == n) print $1 }' /etc/group | sort | paste -s -d , -; }
+# others NAME: то же без основной группы: usermod может вписать в неё участника
+others() { awk -F: -v n="$1" -v g="$(awk -F: -v n="$1" '$1 == n { print $4 }' /etc/passwd)" '$3 != g { k = split($4, m, ","); for (i = 1; i <= k; i++) if (m[i] == n) print $1 }' /etc/group | sort | paste -s -d , -; }
 # newgroup NAME: создать группу, если её нет
 newgroup() { grep -q "^$1:" /etc/group || groupadd "$1" 2>/dev/null || addgroup "$1"; }
 
@@ -129,5 +131,29 @@ expect "and named" yes "$(grep -q nosuch /tmp/err && echo yes)"
 sh $G carol "docker,sudo" "staff2,docker"; expect "swapping one" "0 docker,staff2" "$? $(member carol)"
 sh $G carol "docker,staff2" ""; expect "clearing" "0 " "$? $(member carol)"
 sh $G ghost "" "sudo" 2>/dev/null; expect "no such account" 11 $?
+
+echo "12. the primary group and unusual names do not get in the way"
+sh $G carol "" "carol"; expect "only the primary group" "0" "$?"
+sh $G carol "$(others carol)" "carol,sudo"; expect "the primary group is skipped" "0 sudo" "$? $(others carol)"
+printf 'machines$:x:7001:carol\ndomain users:x:7002:carol\n' >> /etc/group
+[ ! -e /etc/gshadow ] || printf 'machines$:!::carol\ndomain users:!::carol\n' >> /etc/gshadow
+sh $G carol 'sudo,machines$,domain users' 'sudo,machines$,domain users,docker' 2>/tmp/err
+expect "unusual groups are kept" '0 docker,domain users,machines$,sudo' "$? $(others carol)"
+
+echo "13. a network user joins a local group"
+# Поддельные getent и usermod изображают запись, которой нет в /etc/passwd.
+mkdir /fake
+cat > /fake/getent <<'FAKE'
+#!/bin/sh
+if [ "$1" = group ]; then cat /etc/group; exit; fi
+{ cat /etc/passwd; echo "netuser:x:5000:100::/home/netuser:/bin/sh"; } | grep "^$2:"
+FAKE
+cat > /fake/usermod <<'FAKE'
+#!/bin/sh
+sed -i "s/^\(docker:.*\)\$/\1,$3/" /etc/group
+FAKE
+chmod +x /fake/getent /fake/usermod
+PATH=/fake:$PATH sh $G netuser "" "docker" 2>/tmp/err; expect "added" "0 docker" "$? $(member netuser)"
+PATH=/fake:$PATH sh $G ghost "" "docker" 2>/dev/null; expect "an unknown one is still refused" 11 $?
 
 exit $failed

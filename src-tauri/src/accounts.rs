@@ -218,7 +218,9 @@ fn parse_active_user(text: &str) -> Option<ActiveUser> {
 /// Узнаёт у сервера, кто открыл соединение: имени из профиля мало, потому что
 /// под одним UID может быть несколько имён.
 fn active_user(client: &mut SshClient) -> Result<ActiveUser, String> {
-    let output = client.exec_ok("id -un; id -u; id -Gn")?;
+    // `id -Gn` завершается с ошибкой, если группу сеанса уже удалили: сеанс
+    // помнит её GID, а имени больше нет. Остальные имена она всё равно печатает.
+    let output = client.exec_ok("id -un; id -u; id -Gn || true")?;
     parse_active_user(&output)
         .ok_or_else(|| "The server did not say which user this connection belongs to".to_string())
 }
@@ -226,8 +228,9 @@ fn active_user(client: &mut SshClient) -> Result<ActiveUser, String> {
 /// Запускает изменяющий скрипт от root.
 ///
 /// Сначала проверяется, что root вообще доступен: ошибка на этом шаге значит,
-/// что ничего не начато. После запуска скрипт не отменяется, а ошибка связи
-/// возвращается как `Ran::Lost`.
+/// что ничего не начато. После запуска скрипт не отменяется, его исход доходит
+/// до пользователя даже после нажатой отмены, а ошибка связи возвращается как
+/// `Ran::Lost`.
 fn change(
     client: &mut SshClient,
     profile: &ServerProfile,
@@ -240,6 +243,7 @@ fn change(
         return Err(command_error(&ready));
     }
     ensure_not_cancelled(client.cancellation_token().as_ref())?;
+    client.mark_committed();
     Ok(
         match run_root_script(client, profile, store, script, arguments, SCRIPT_TIMEOUT) {
             Ok(output) => Ran::Finished(output),
@@ -396,6 +400,16 @@ fn groups_outcome(ran: Ran) -> Result<AccountActionResult, String> {
     }
 }
 
+/// Проверяет имена добавляемых групп. Имена, которые уже есть у пользователя,
+/// приняты сервером и бывают необычными (`machines$`): отказ из-за них
+/// заставил бы выйти из такой группы.
+fn check_added_groups(expected: &[String], wanted: &[String]) -> Result<(), String> {
+    wanted
+        .iter()
+        .filter(|group| !expected.contains(group))
+        .try_for_each(|group| validate_account_name(group, "group name"))
+}
+
 /// Заменяет дополнительные группы пользователя списком `wanted`, если на
 /// сервере сейчас ровно `expected`.
 ///
@@ -412,9 +426,7 @@ pub fn set_groups(
     operation_id: Option<&str>,
 ) -> Result<AccountActionResult, String> {
     validate_account_name(name, "username")?;
-    for group in wanted {
-        validate_account_name(group, "group name")?;
-    }
+    check_added_groups(expected, wanted)?;
     with_client(store, server_id, operation_id, |client, profile| {
         let lost = admin_groups_lost(&active_user(client)?, name, expected, wanted);
         if !lost.is_empty() && !confirm_admin_loss {
@@ -795,6 +807,17 @@ mod tests {
         assert!(validate_account_name("www-data", "username").is_ok());
     }
 
+    /// Группа с необычным именем, в которой пользователь уже состоит, не мешает
+    /// менять остальные; добавить такую нельзя.
+    #[test]
+    fn only_added_group_names_are_checked() {
+        let current = list(&["machines$", "domain users"]);
+        let with = |name: &str| [current.clone(), list(&[name])].concat();
+        assert!(check_added_groups(&current, &with("audio")).is_ok());
+        assert!(check_added_groups(&current, &with("other$")).is_err());
+        assert!(check_added_groups(&current, &with("-r")).is_err());
+    }
+
     /// Ответ `id` разбирается построчно.
     #[test]
     fn the_active_user_is_parsed() {
@@ -811,7 +834,7 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::remote_write::live_tests::sh;
+    use crate::remote_write::live_tests::{firewall_server_turn, sh};
 
     const ADDRESS: &str = "127.0.0.1:2224";
     const PASSWORD: &str = "servmgrbox123";
@@ -873,7 +896,7 @@ mod live_tests {
     #[test]
     #[ignore = "needs the SSH test servers"]
     fn live_accounts_are_changed_through_sudo() {
-        let _turn = crate::firewall::tests::live_turn();
+        let _turn = firewall_server_turn();
         let mut root = SshClient::connect_for_tests(ADDRESS, "root", PASSWORD)
             .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
         for user in ["fwadmin", "fwpass"] {
@@ -886,6 +909,8 @@ mod live_tests {
 
             let ran = live.change(GROUPS_SCRIPT, &[&name, "", "wheel,audio"]);
             assert_eq!(groups_outcome(ran), Ok(AccountActionResult::Done));
+            // Без отметки нажатая отмена скрыла бы исход начатого изменения.
+            assert!(live.client.take_committed());
             let ran = live.change(GROUPS_SCRIPT, &[&name, "audio", ""]);
             assert_eq!(groups_outcome(ran), Ok(AccountActionResult::Changed));
             assert!(sh(&mut root, &format!("id -Gn {name}")).contains("wheel"));
@@ -919,6 +944,40 @@ mod live_tests {
                 ),
                 "gone"
             );
+        }
+    }
+
+    /// Сеанс помнит GID удалённой группы, и `id -Gn` завершается с ошибкой;
+    /// пользователь соединения всё равно определяется.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_active_user_is_known_after_their_group_is_deleted() {
+        let _turn = firewall_server_turn();
+        let mut root = SshClient::connect_for_tests(ADDRESS, "root", PASSWORD)
+            .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
+        sh(
+            &mut root,
+            "delgroup acct-gone 2>/dev/null; addgroup acct-gone; addgroup fwadmin acct-gone",
+        );
+        let mut client = SshClient::connect_for_tests(ADDRESS, "fwadmin", PASSWORD).unwrap();
+        assert!(active_user(&mut client)
+            .unwrap()
+            .groups
+            .contains(&"acct-gone".to_string()));
+        sh(&mut root, "delgroup acct-gone");
+        assert_ne!(client.exec("id -Gn").unwrap().exit_code, 0);
+        assert_eq!(active_user(&mut client).unwrap().name, "fwadmin");
+    }
+
+    /// Скрипт, убитый сигналом, не выглядит успешным: его исход неизвестен.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_killed_script_has_an_unknown_outcome() {
+        let _turn = firewall_server_turn();
+        let mut live = Live::connect("fwadmin");
+        for script in ["kill -KILL $$", "kill -TERM $$"] {
+            let error = live.client.exec(script).err().unwrap_or_default();
+            assert!(error.contains("signal"), "{script}: {error:?}");
         }
     }
 }

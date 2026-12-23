@@ -427,6 +427,7 @@ fn package_action(
     )?)
 }
 
+/// Читает пользователей и группы сервера.
 #[tauri::command(async)]
 fn get_accounts(
     state: State<'_, AppState>,
@@ -440,6 +441,7 @@ fn get_accounts(
     )?)
 }
 
+/// Создаёт пользователя и, если задан, ставит ему пароль.
 #[tauri::command(async)]
 fn create_user(
     state: State<'_, AppState>,
@@ -533,6 +535,7 @@ fn account_action(
     )?)
 }
 
+/// Ставит пользователю новый пароль.
 #[tauri::command(async)]
 fn reset_user_password(
     state: State<'_, AppState>,
