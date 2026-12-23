@@ -3,6 +3,7 @@
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { legacy, useLegacy } from "@/legacy/bridge";
+import { isConnected } from "@/shared/api/sessions";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
@@ -39,7 +40,7 @@ const groups = computed(() => groupServers(servers.value, query.value));
         <ul>
           <li v-for="server in group.servers" :key="server.id" :data-server="server.id">
             <button type="button" class="open" :data-server-open="server.id" @click="emit('open', server.id)">
-              <StatusDot :connected="legacy.connected.has(server.id)" />
+              <StatusDot :connected="isConnected(server.id)" />
               <span class="name">
                 <strong>{{ server.name }}</strong>
                 <AppIcon v-if="server.favorite" name="star" :size="14" />

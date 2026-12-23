@@ -98,6 +98,7 @@ src/
 
 - `invoke` and `listen` are called only from `shared/api/`. Components do not import them.
 - A command sent to a server runs as an operation: through `runOperation` from `shared/api/operations.ts`, never through a bare `invoke`. A new command gets its kind in the `operationKinds` table of `shared/lib/operation-queue.ts`: `read` (may be cancelled by a newer read of the same place), `action` (queued per server, never cancelled automatically) or `long` (queued, runs over the second connection). A command missing from the table is treated as an action. A new command also gets its name in the `operations.names` dictionaries.
+- A server's connection and what the server has (`ServerCapabilities`) come from `shared/api/sessions.ts`: `openSession` before the first read, `capabilitiesOf` and `isConnected` for display. A screen does not call `connect_server` itself and does not keep its own copy of either. The reason a connection failed stays in the session and is shown by the connect card (`shared/lib/connection-failure.ts`).
 - A section does not import from another section; shared code moves up into `shared/`.
 - One component is one file and one job. Past 300 lines, split it.
 - State belongs to a server and a section, not to a module as a whole: data from one server must never be shown under the name of another (audit item 2.5).

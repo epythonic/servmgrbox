@@ -11,6 +11,7 @@ import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/b
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
 import { dropQueuedOperations, workOf } from "@/shared/api/operations";
+import { sessionOf } from "@/shared/api/sessions";
 import { i18n } from "@/shared/i18n";
 import { isRemoteCommand } from "@/shared/lib/operation-queue";
 import { confirmAction } from "@/shared/ui/confirm";
@@ -191,6 +192,13 @@ export const useWorkspace = defineStore("workspace", () => {
 
   const save = createLatestSaver(saveWorkspace, reportSaveFailure);
   watch(legacy, () => { if (restored.value) follow(); });
+  // Сбой подключения снимает отметку «открыт», даже если пользователь уже на
+  // другой вкладке: вернувшись, он увидит карточку с причиной, а новая попытка
+  // начнётся только по его просьбе.
+  watch(
+    () => [...opened.value].filter((serverId) => sessionOf(serverId)?.state === "failed"),
+    (failed) => { for (const serverId of failed) setOpened(serverId, false); },
+  );
   watch(
     () => ({ tabs: tabs.value.map((tab) => ({ ...tab })), activeServerId: activeId.value }),
     (state, before) => { if (restored.value && JSON.stringify(state) !== JSON.stringify(before)) save(state); },

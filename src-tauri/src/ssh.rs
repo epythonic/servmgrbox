@@ -1024,7 +1024,7 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
 
             if supports_password {
                 if let Err(error) = session.userauth_password(&profile.username, &password) {
-                    pwd_error = Some(error.to_string());
+                    pwd_error = Some(error.message().to_string());
                 }
             }
 
@@ -1033,7 +1033,7 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                 if let Err(error) =
                     session.userauth_keyboard_interactive(&profile.username, &mut prompter)
                 {
-                    kbd_error = Some(error.to_string());
+                    kbd_error = Some(error.message().to_string());
                 }
             }
 

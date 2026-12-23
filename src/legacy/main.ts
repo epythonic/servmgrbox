@@ -7,6 +7,7 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { icon } from "./icons";
 import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
 import { failureServer, isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
+import { capabilitiesOf, closeAllSessions, closeSession, disconnectSession, isConnected, openSession, sessionOf } from "../shared/api/sessions";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
 import { connectLegacy, publish, reportConnectionClosed, reportServerSaved } from "./bridge";
 import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
@@ -41,7 +42,6 @@ import type {
   RemoteFileContent,
   RemoteWriteResult,
   ServerCapabilities,
-  ServerConnection,
   ServerProfile,
   ServerSaveResult,
   ServiceDetails,
@@ -72,7 +72,6 @@ root.lang = "en";
 
 let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConfigEntries: [] };
 let activeServerId: string | null = null;
-const connectedServerIds = new Set<string>();
 let activeView: View = "dashboard";
 let loading = true;
 let errorMessage = "";
@@ -109,7 +108,6 @@ let hostKeyWaiter: Promise<boolean> | null = null;
 let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
 let credentialSettingsError = "";
 let credentialSettingsNotice = "";
-let connection: ServerConnection | null = null;
 let dashboard: DashboardState | null = null;
 const dashboardSnapshots = new Map<string, DashboardState>();
 let processes: ProcessInfo[] = [];
@@ -207,10 +205,10 @@ function renderLogSinceOptions(selected: string): string {
 }
 
 const activeServer = (): ServerProfile | undefined => snapshot.servers.find((server) => server.id === activeServerId);
-const activeCapabilities = (): ServerCapabilities | null => dashboard?.profile?.capabilities ?? null;
+const activeCapabilities = (): ServerCapabilities | null => (activeServerId ? capabilitiesOf(activeServerId) : null);
 const hasInteractiveSession = (serverId = activeServerId): boolean => Boolean(serverId) && terminalTabs.some((tab) => tab.serverId === serverId && Boolean(tab.sessionId) && !tab.closed);
 const activeTerminalTabs = (): TerminalTab[] => terminalTabs.filter((tab) => tab.serverId === activeServerId);
-const activeServerIsConnected = (): boolean => Boolean(activeServerId && (connectedServerIds.has(activeServerId) || hasInteractiveSession(activeServerId)));
+const activeServerIsConnected = (): boolean => Boolean(activeServerId && (isConnected(activeServerId) || hasInteractiveSession(activeServerId)));
 
 function errorKind(error: unknown): string | null {
   const structured = error !== null && typeof error === "object" ? (error as { kind?: unknown }) : null;
@@ -313,16 +311,7 @@ async function unlockForCredentialError(error: unknown): Promise<void> {
   }
 }
 
-/** Номер подключения каждого сервера: растёт, когда подключение закрыто. */
-const connectionEpochs = new Map<string, number>();
-/** Отмечает, что подключение сервера закрыто: успех команд, начатых раньше, его не вернёт. */
-function endConnectionEpoch(serverId: string): void {
-  connectionEpochs.set(serverId, (connectionEpochs.get(serverId) ?? 0) + 1);
-}
-
 const { cancelCurrentOperation, invokeCommand, screenOperation } = createCommandClient({
-  onRemoteOperationSuccess: (serverId) => { connectedServerIds.add(serverId); },
-  connectionEpoch: (serverId) => connectionEpochs.get(serverId) ?? 0,
   // Команда могла успеть выполниться: показанный список уже не обязан быть верным.
   onInterrupted: (serverId) => { if (serverId === activeServerId) void loadActiveView(); },
   render: (serverId) => { if (!serverId || serverId === activeServerId) render(); },
@@ -441,16 +430,10 @@ function render(): void {
 
 /** Сообщает каркасу всё, что он показывает о старом коде. */
 function publishState(): void {
-  const connected = new Set(connectedServerIds);
-  for (const tab of terminalTabs) if (hasInteractiveSession(tab.serverId)) connected.add(tab.serverId);
-  const capabilities = new Map<string, ServerCapabilities>();
-  for (const [serverId, state] of dashboardSnapshots) if (state.profile) capabilities.set(serverId, state.profile.capabilities);
   publish({
     ready: !loading,
     error: activeServerId ? "" : errorMessage,
     servers: snapshot.servers,
-    connected,
-    capabilities,
     dialogOpen: Boolean(modal || appDialogPrompt),
     location: activeServerId ? { serverId: activeServerId, section: sectionOf({ view: activeView, dockerTab, containerPlatformTab, administrationTab }) } : null,
   });
@@ -1628,7 +1611,6 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     await closeInteractiveSessions();
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
     forgetAllConnections();
-    connection = null;
     dashboard = null;
     processes = [];
     services = [];
@@ -1664,7 +1646,6 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     await invoke("reset_credentials", { masterPassword: password });
     forgetAllConnections();
     credentialStatus = { configured: false, unlocked: false };
-    connection = null;
     dashboard = null;
     processes = [];
     services = [];
@@ -2011,27 +1992,27 @@ async function deleteServer(serverId: string): Promise<void> {
  * каркасу: без просьбы пользователя к серверу больше не подключаются.
  */
 function forgetConnection(serverId: string): void {
-  endConnectionEpoch(serverId);
-  connectedServerIds.delete(serverId);
+  closeSession(serverId);
   dashboardSnapshots.delete(serverId);
   reportConnectionClosed(serverId);
 }
 
 /** То же для всех серверов: сменили мастер-пароль или стёрли сохранённые пароли. */
 function forgetAllConnections(): void {
-  for (const server of snapshot.servers) { endConnectionEpoch(server.id); reportConnectionClosed(server.id); }
-  connectedServerIds.clear();
+  closeAllSessions();
+  for (const server of snapshot.servers) reportConnectionClosed(server.id);
   dashboardSnapshots.clear();
 }
 
 /** Закрывает терминалы и подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
 async function disconnectServer(serverId: string): Promise<void> {
   if (activeServerId === serverId) deselectServer();
-  endConnectionEpoch(serverId);
-  connectedServerIds.delete(serverId);
   dashboardSnapshots.delete(serverId);
+  // Сеанс закрывается сразу и один раз: пока закрываются терминалы, пользователь
+  // может подключиться снова, и второе закрытие оборвало бы уже новый сеанс.
+  const disconnected = disconnectSession(serverId).catch((error: unknown) => { setError(error); });
   await closeInteractiveSessions(serverId);
-  await invoke("disconnect_server", { serverId }).catch((error) => setError(error));
+  await disconnected;
   render();
 }
 
@@ -2060,7 +2041,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 
 /** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
 function clearServerData(): void {
-  connection = null;
   dashboard = null;
   processes = [];
   services = [];
@@ -2175,13 +2155,10 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
   if (showTransition) viewTransition = { serverId, view, version };
   errorMessage = ""; clearRefreshTimer(); render();
   try {
-    // Возможности сервера читаются вместе с обзором. Без них журналы и дерево
-    // разделов не знают, что есть на сервере, а вкладка могла открыться сразу
-    // не на обзоре.
-    if (view !== "dashboard" && !activeCapabilities()) {
-      await loadDashboard(serverId, version, view);
-      if (!viewRequestIsCurrent(serverId, view, version)) return;
-    }
+    // Сеанс подключается к серверу и узнаёт, что на нём есть: без этого
+    // журналы и дерево разделов не знают, что показывать.
+    await openSession(serverId);
+    if (!viewRequestIsCurrent(serverId, view, version)) return;
     switch (view) {
       case "dashboard": {
         if (!dashboard || dashboard.loading || forceRefresh) await loadDashboard(serverId, version, view);
@@ -2267,7 +2244,9 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
       }
     }
   } catch (error) {
-    if (!(error instanceof OperationCancelledError) && !errorText(error).toLowerCase().includes("operation cancelled") && viewRequestIsCurrent(serverId, view, version)) {
+    // Причину сбоя подключения здесь не повторяют: она лежит в сеансе, и её
+    // показывает карточка сервера.
+    if (!(error instanceof OperationCancelledError) && !errorText(error).toLowerCase().includes("operation cancelled") && viewRequestIsCurrent(serverId, view, version) && sessionOf(serverId)?.state !== "failed") {
       errorMessage = errorText(error);
     }
   } finally {
@@ -2298,18 +2277,10 @@ async function loadAdministrationTab(expectedServerId = activeServerId, expected
 const dashboardCardOrder: DashboardCardName[] = ["profile", "memory", "storage", "uptime", "network", "cpu"];
 
 /**
- * Подключается к серверу и читает обзор. `view` — раздел, ради которого это
- * делается: если пользователь ушёл с него, ответ отбрасывается. Ошибка чтения
- * обзора мешает только самому обзору.
+ * Читает обзор сервера, сеанс которого уже открыт. `view` — раздел, ради
+ * которого это делается: если пользователь ушёл с него, ответ отбрасывается.
  */
 async function loadDashboard(serverId: string, version: number, view: View): Promise<void> {
-  if (!connection) {
-    const connected = await invokeCommand<ServerConnection>("connect_server", { serverId });
-    if (!viewRequestIsCurrent(serverId, view, version)) return;
-    connection = connected;
-    connectedServerIds.add(serverId);
-  }
-  if (!viewRequestIsCurrent(serverId, view, version)) return;
 
   const targetDashboard: DashboardState = { errors: {}, loading: true };
   dashboard = targetDashboard;
@@ -3341,12 +3312,19 @@ async function openNewTerminal(command?: string, title?: string): Promise<void> 
   tab.sessionId = tab.id;
   terminalTabs.push(tab); activeTerminalTabId = tab.id; activeTerminalTabByServer.set(serverId, tab.id); activeView = "terminal"; render();
   try {
+    // Сначала сеанс, потом терминал: вход на сервер один, а не два сразу.
+    // OpenSSH 9.8 и новее штрафует адрес за каждый отклонённый вход, и два
+    // отказа на одну попытку вдвое приближали бы блокировку. Заодно дерево
+    // разделов узнаёт, что есть на сервере.
+    await openSession(serverId);
+    // Пока шло подключение, вкладку терминала могли закрыть.
+    if (!terminalTabs.includes(tab)) return;
     const started = await invokeCommand<TerminalStarted>("start_terminal", { request: { sessionId: tab.id, serverId, cols, rows, command } });
-    tab.sessionId = started.sessionId; tab.connecting = false; connectedServerIds.add(serverId); render();
+    tab.sessionId = started.sessionId; tab.connecting = false; render();
   } catch (error) {
     const cancelled = error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled");
     const others = terminalTabs.filter((item) => item.id !== tab.id);
-    const connected = connectedServerIds.has(serverId) || others.some((item) => item.serverId === serverId && !item.closed);
+    const connected = isConnected(serverId) || others.some((item) => item.serverId === serverId && !item.closed);
     if (!cancelled && connected) {
       tab.connecting = false; tab.closed = true; tab.buffer += `\r\n[Unable to open terminal: ${errorText(error)}]\r\n`; setError(error);
       return;
@@ -3360,7 +3338,8 @@ async function openNewTerminal(command?: string, title?: string): Promise<void> 
     // — забота того раздела.
     if (!connected && activeServerId === serverId && activeView === "terminal") {
       deselectServer();
-      if (!cancelled) errorMessage = errorText(error);
+      // Причина сбоя подключения лежит в сеансе, её показывает карточка сервера.
+      if (!cancelled && sessionOf(serverId)?.state !== "failed") errorMessage = errorText(error);
     }
     render();
   }

@@ -7,7 +7,7 @@
  * (docs/AUDIT.md, раздел 6, шаг 5).
  */
 import { shallowRef } from "vue";
-import type { ServerCapabilities, ServerProfile } from "../shared/api/models";
+import type { ServerProfile } from "../shared/api/models";
 import type { SectionId } from "../shared/sections";
 
 /** Что старый код сообщает каркасу. Объект каждый раз новый. */
@@ -17,8 +17,6 @@ export interface LegacyState {
   /** Ошибка, для которой на экране нет места: ни один старый экран не открыт. */
   error: string;
   servers: readonly ServerProfile[];
-  connected: ReadonlySet<string>;
-  capabilities: ReadonlyMap<string, ServerCapabilities>;
   /** Открыто окно, которое ждёт ответа: навигация заблокирована. */
   dialogOpen: boolean;
   /** Показанный старый экран; `null`, когда область содержимого пуста. */
@@ -65,8 +63,6 @@ export const legacy = shallowRef<LegacyState>({
   ready: false,
   error: "",
   servers: [],
-  connected: new Set(),
-  capabilities: new Map(),
   dialogOpen: false,
   location: null,
 });

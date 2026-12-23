@@ -6,8 +6,9 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useSettings } from "@/features/settings/store";
-import { legacy, useLegacy } from "@/legacy/bridge";
+import { useLegacy } from "@/legacy/bridge";
 import type { ServerProfile } from "@/shared/api/models";
+import { capabilitiesOf, isConnected } from "@/shared/api/sessions";
 import { groupOf, missingRequirement, navigation, sections, type SectionId } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import PopupMenu, { type MenuItem } from "@/shared/ui/PopupMenu.vue";
@@ -29,8 +30,8 @@ narrowWindow.addEventListener("change", onWidthChange);
 onBeforeUnmount(() => { narrowWindow.removeEventListener("change", onWidthChange); });
 
 const narrow = computed(() => settings.sidebarCollapsed || windowIsNarrow.value);
-const connected = computed(() => legacy.value.connected.has(server.id));
-const capabilities = computed(() => legacy.value.capabilities.get(server.id) ?? null);
+const connected = computed(() => isConnected(server.id));
+const capabilities = computed(() => capabilitiesOf(server.id));
 
 // Раздел могли открыть из палитры или изнутри экрана: его строка должна быть видна.
 watch(() => section, (id) => {

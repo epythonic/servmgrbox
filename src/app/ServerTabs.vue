@@ -6,6 +6,7 @@
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { legacy } from "@/legacy/bridge";
+import { isConnected } from "@/shared/api/sessions";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
 import { useWorkspace } from "./workspace";
@@ -20,7 +21,7 @@ const list = useTemplateRef("list");
 const tabs = computed(() =>
   workspace.tabs.flatMap(({ serverId }) => {
     const server = legacy.value.servers.find((item) => item.id === serverId);
-    return server ? [{ id: serverId, name: server.name, group: server.groupName ?? "", connected: legacy.value.connected.has(serverId) }] : [];
+    return server ? [{ id: serverId, name: server.name, group: server.groupName ?? "", connected: isConnected(serverId) }] : [];
   }),
 );
 

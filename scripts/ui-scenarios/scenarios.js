@@ -933,10 +933,10 @@
     await restored.click('[data-action="reject-host-key"]');
     await until(() => restored.count('[data-shell="connect"]') === 1, "the connect card after a refusal");
     check("start: refusing the host key returns to the connect card", restored.count(".status-dot.connected") === 0 && restored.fake.argsOf("accept_host_key").length === 0);
-    restored.fake.next.connect_server = () => { throw { kind: "message", message: "No route to host" }; };
+    restored.fake.next.connect_server = () => { throw { kind: "message", message: "No password is stored for Test." }; };
     await restored.click('[data-shell="connect"]');
-    await until(() => restored.text(".screen > .error").includes("No route to host"), "the connection error");
-    check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1);
+    await until(() => restored.text('[data-shell="connect-failure"]').includes("No password is stored"), "the connection error");
+    check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1 && restored.text('[data-shell="connect-failure"] strong') === "Подключиться не удалось" && restored.count(".screen > .error") === 0, restored.text('[data-shell="connect-failure"]'));
     await restored.click('[data-shell="connect"]');
     await until(() => restored.fake.argsOf("get_services").length === 1, "the restored section to load");
     check("start: connecting opens the restored section", restored.fake.argsOf("connect_server")[0]?.serverId === "s1");
@@ -1316,17 +1316,41 @@
     const page = await openFrame("restored", '[data-shell="connect"]');
     const quiet = async (frame) => { await until(() => frame.fake.busy() === 0, "the frame to finish"); await pause(150); };
 
-    page.fake.next.connect_server = failure("No route to host");
+    // Причина названа по коду на языке интерфейса, сообщение сервера — как есть.
+    const reason = () => page.text('[data-shell="connect-failure"] strong');
+    const hostile = 'HOST_KEY_UNKNOWN:{"host":"evil"} <b>Permission denied</b>';
+    page.fake.next.connect_server = () => { throw page.fake.connectionFailure("authentication", "s2", hostile); };
     await page.click('[data-shell="connect"]');
-    await until(() => page.text(".screen > .error").includes("No route to host"), "the connection error");
+    await until(() => reason() !== "", "the reason of the failed connection");
+    check("connection: a rejected login is named in Russian", reason() === "Сервер «Other» отклонил вход", reason());
+    check("connection: the message of the server is shown as it is and asks nothing", page.text('[data-shell="connect-failure-detail"]') === hostile && page.count('[data-shell="connect-failure"] b') === 0 && page.count(".stage dialog[open], .stage .backdrop") === 0, page.text('[data-shell="connect-failure-detail"]'));
+    check("connection: a rejected login is tried once", page.fake.argsOf("connect_server").length === 1 && page.count(`${tab("s2")} .status-dot.connected`) === 0, String(page.fake.argsOf("connect_server").length));
     await page.click(tab("s1"));
-    check("connection: the failure of one server is not shown on another", page.count(".screen > .error") === 0, page.text(".screen > .error"));
+    check("connection: the failure of one server is not shown on another", page.count('[data-shell="connect-failure"]') === 0 && page.count(".screen > .error") === 0, page.text(".screen"));
+    await page.click(tab("s2"));
+    check("connection: the reason stays with its server and nothing connects on its own", reason() === "Сервер «Other» отклонил вход" && page.fake.argsOf("connect_server").length === 1, `${reason()} | ${page.fake.argsOf("connect_server").length} attempts`);
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="en"]');
+    check("connection: the reason follows the language, the message of the server does not", reason() === "“Other” rejected the login" && page.text('[data-shell="connect-failure-detail"]') === hostile, reason());
+    await page.click('dialog[open] input[name="language"][value="ru"]');
+    await page.click('[data-shell="close-settings"]');
+    // Сервер не отвечает: названы адрес и порт. Сбой на промежуточном сервере называет его.
+    page.fake.next.connect_server = () => { throw page.fake.connectionFailure("timeout", "s2", "connection timed out"); };
+    await page.click('[data-shell="connect"]');
+    await until(() => reason().includes("не отвечает"), "the server that does not answer");
+    check("connection: a silent server is named with its address and port", reason() === "Сервер «Other» не отвечает по адресу localhost:2222", reason());
+    page.fake.next.connect_server = () => { throw page.fake.connectionFailure("authentication", "s1", "denied", "Other"); };
+    await page.click('[data-shell="connect"]');
+    await until(() => reason().includes("Test"), "the failure on the bastion");
+    check("connection: a failure on a bastion names the bastion", reason() === "Сервер «Test» отклонил вход" && page.text('[data-shell="connect-failure"]').includes("К серверу «Other» приложение подключается через «Test»"), page.text('[data-shell="connect-failure"]'));
 
     // Обзор, чтение которого бросили ради другого раздела, читается заново.
-    await page.click(tab("s2"));
     page.fake.hold("get_dashboard");
     await page.click('[data-shell="connect"]');
-    await until(() => page.fake.argsOf("get_dashboard").length === 1, "the capabilities to be asked");
+    await until(() => page.count(`${tab("s2")} .status-dot.connected`) === 1, "the second server to connect");
+    await page.click('[data-section="overview"]');
+    await until(() => page.fake.argsOf("get_dashboard").length === 1, "the overview to be asked");
+    await page.click('[data-section="files"]');
     await page.click('[data-section="overview"]');
     page.fake.release("get_dashboard");
     await quiet(page);
@@ -1342,17 +1366,33 @@
     check("connection: 'Save & test' connects to a server that was connected", page.count(`${tab("s2")}.active .status-dot.connected`) === 1 && page.count('[data-shell="connect"]') === 0 && page.fake.argsOf("connect_server").length === connects + 1, `${page.fake.argsOf("connect_server").length - connects} new connections, ${page.count('[data-shell="connect"]')} connect cards`);
     page.close();
 
-    // Терминал — первый раздел после запуска, и сервер не ответил.
+    // Терминал — первый раздел после запуска, и сервер отклонил вход. Вход
+    // один: терминал не пробует войти вторым соединением.
     const shell = await openFrame("terminal", '[data-shell="connect"]');
-    shell.fake.next.start_terminal = failure("No route to host");
+    shell.fake.next.connect_server = () => { throw shell.fake.connectionFailure("authentication", "s1", "denied"); };
     await shell.click('[data-shell="connect"]');
     await pause(300);
     await quiet(shell);
-    check("connection: a terminal that could not connect says why and offers to connect again", shell.text(".screen > .error").includes("No route to host") && shell.count('[data-shell="connect"]') === 1, `${shell.text(".screen > .error")} | ${shell.count('[data-shell="connect"]')} connect cards`);
+    check("connection: a terminal that could not connect says why and offers to connect again", shell.text('[data-shell="connect-failure"] strong').includes("Test") && shell.count('[data-shell="connect"]') === 1, `${shell.text('[data-shell="connect-failure"]')} | ${shell.count('[data-shell="connect"]')} connect cards`);
+    check("connection: a rejected login is not repeated by the terminal", shell.fake.argsOf("connect_server").length === 1 && shell.fake.argsOf("start_terminal").length === 0, `${shell.fake.argsOf("connect_server").length} logins, ${shell.fake.argsOf("start_terminal").length} terminals`);
     if (shell.count('[data-shell="connect"]')) await shell.click('[data-shell="connect"]');
     await pause(300);
-    check("connection: the next attempt opens the terminal", shell.fake.argsOf("start_terminal").length === 2 && shell.count(".xterm") === 1 && shell.count(".terminal-tab") === 1, `${shell.fake.argsOf("start_terminal").length} attempts, ${shell.count(".terminal-tab")} terminal tabs`);
+    check("connection: the next attempt opens the terminal", shell.fake.argsOf("start_terminal").length === 1 && shell.count(".xterm") === 1 && shell.count(".terminal-tab") === 1 && shell.count('[data-shell="connect-failure"]') === 0, `${shell.fake.argsOf("start_terminal").length} attempts, ${shell.count(".terminal-tab")} terminal tabs`);
+    check("connection: a server opened on the terminal is shown as connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1);
+    // Терминал не открылся у подключённого сервера: это уже не сбой подключения.
+    shell.fake.next.start_terminal = failure("PTY allocation failed");
+    await shell.click('[data-action="new-terminal"]');
+    await pause(300);
+    check("connection: a terminal that failed on a connected server keeps the server connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1 && shell.count('[data-shell="connect"]') === 0 && shell.text(".stage").includes("PTY allocation failed"), shell.text(".stage").slice(0, 200));
     shell.close();
+
+    // Первым открыт не обзор: дерево разделов узнаёт, чего на сервере нет, от подключения.
+    const bare = await openFrame("bareFiles", '[data-shell="connect"]');
+    await bare.click('[data-shell="connect"]');
+    await until(() => bare.count(`${tab("s1")} .status-dot.connected`) === 1, "the bare server to connect");
+    await quiet(bare);
+    check("connection: the tree knows what the server lacks though the overview was never opened", bare.count('[data-section="services"][aria-disabled=true]') === 1 && bare.text('[data-section="services"]').includes("systemd") && bare.fake.argsOf("get_dashboard").length === 0 && bare.fake.argsOf("get_overview").length === 0, `${bare.text('[data-section="services"]')} | ${bare.fake.argsOf("get_dashboard").length} overviews`);
+    bare.close();
 
     // События бэкенда не подключились: без них терминалы и журналы молчат.
     const silent = await openFrame("noEvents", ".boot");

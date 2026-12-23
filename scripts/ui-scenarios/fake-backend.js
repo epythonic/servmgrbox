@@ -44,7 +44,7 @@
     failListen: null,
     /** Сохранённые серверы. */
     servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
-    /** Возможности «сервера»: их читает обзор. */
+    /** Возможности «сервера»: они приходят с подключением. */
     capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     next: {},
     held: {},
@@ -68,6 +68,8 @@
     noEvents: () => { fake.failListen = "log-stream-output"; },
     /** Сервер без systemd и контейнеров. */
     bare: () => { Object.assign(fake.capabilities, { systemd: false, docker: false, podman: false, packageManager: "apk" }); },
+    /** Тот же сервер, а вкладка прошлого запуска стоит не на обзоре. */
+    bareFiles: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "files" }], activeServerId: "s1" }; },
   };
   seeds[new URLSearchParams(location.search).get("seed")]?.();
   let shaCounter = 1;
@@ -87,6 +89,14 @@
   fake.emit = (event, payload) => fake.listeners[event]?.({ event, id: 1, payload });
   /** Сколько команд выполняется. Ноль значит, что интерфейс дождался всех ответов, кроме задержанных сценарием. */
   fake.busy = () => fake.running;
+  /**
+   * Сбой подключения в том виде, в каком его отдаёт бэкенд: шаг назван кодом,
+   * сообщение сервера лежит рядом.
+   */
+  fake.connectionFailure = (step, serverId, detail, target = null) => {
+    const server = fake.servers.find((item) => item.id === serverId);
+    return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
+  };
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
 

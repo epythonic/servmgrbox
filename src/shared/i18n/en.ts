@@ -99,6 +99,18 @@ export const en: Messages = {
     text: "The app has not contacted {host} since it started. The {section} section will open.",
     via: "The connection goes through {name}.",
     button: "Connect",
+    failure: {
+      resolve: "The address of “{server}” was not found: {host}",
+      refused: "“{server}” refused the connection at {host}:{port}",
+      timeout: "“{server}” does not answer at {host}:{port}",
+      unreachable: "There is no network route to “{server}”: {host}:{port}",
+      handshake: "“{server}” answered at {host}:{port}, but the SSH connection was not established",
+      authentication: "“{server}” rejected the login",
+      privateKey: "The key file for “{server}” could not be used",
+      via: "The connection to “{target}” goes through “{server}”, and it stopped there.",
+      other: "Could not connect",
+      detail: "Message from the system or the server",
+    },
   },
   servers: {
     title: "Servers",

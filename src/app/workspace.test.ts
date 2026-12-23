@@ -4,6 +4,7 @@ import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
+import { closeAllSessions, openSession } from "@/shared/api/sessions";
 import type { Operation } from "@/shared/lib/operation-queue";
 import { openConfirm } from "@/shared/ui/confirm";
 import { useWorkspace } from "./workspace";
@@ -11,7 +12,13 @@ import { useWorkspace } from "./workspace";
 const backend = vi.hoisted(() => ({ getWorkspace: vi.fn(), saveWorkspace: vi.fn() }));
 vi.mock("@/shared/api/backend", () => backend);
 /** Операции серверов: тест сам говорит, какая работа не закончена. */
-const queue = vi.hoisted(() => ({ workOf: vi.fn<(serverId: string) => Operation[]>(() => []), dropQueuedOperations: vi.fn<(serverId: string) => void>() }));
+const queue = vi.hoisted(() => ({
+  workOf: vi.fn<(serverId: string) => Operation[]>(() => []),
+  dropQueuedOperations: vi.fn<(serverId: string) => void>(),
+  /** Подключение сеанса: тест сам говорит, чем оно кончится. */
+  runOperation: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
+  cancelRead: vi.fn<(slot: string) => void>(),
+}));
 vi.mock("@/shared/api/operations", () => queue);
 
 /** Действие или передача сервера `b`. */
@@ -30,20 +37,17 @@ async function update(change: Partial<LegacyState>): Promise<void> {
   await nextTick();
 }
 
-/** Старый код: сразу «подключается» к серверу, который просят показать. */
+/** Старый код: сразу показывает раздел сервера, который просят показать. */
 const commands = {
   show: vi.fn<LegacyCommands["show"]>((serverId, section) => {
-    publish({ ...legacy.value, connected: new Set([...legacy.value.connected, serverId]), location: { serverId, section } });
+    publish({ ...legacy.value, location: { serverId, section } });
     return true;
   }),
   hide: vi.fn<LegacyCommands["hide"]>(() => {
     if (legacy.value.location) publish({ ...legacy.value, location: null });
     return true;
   }),
-  disconnect: vi.fn<LegacyCommands["disconnect"]>((serverId) => {
-    publish({ ...legacy.value, connected: new Set([...legacy.value.connected].filter((id) => id !== serverId)) });
-    return Promise.resolve();
-  }),
+  disconnect: vi.fn<LegacyCommands["disconnect"]>(() => Promise.resolve()),
   addServer: vi.fn(),
   editServer: vi.fn(),
   duplicateServer: vi.fn(),
@@ -72,7 +76,7 @@ describe("workspace", () => {
     backend.saveWorkspace.mockResolvedValue(undefined);
     setActivePinia(createPinia());
     connectLegacy(commands);
-    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), connected: new Set(), capabilities: new Map(), dialogOpen: false, location: null });
+    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), dialogOpen: false, location: null });
   });
 
   // Мост общий на все проверки: прежнее хранилище не должно на него отвечать.
@@ -204,10 +208,34 @@ describe("workspace", () => {
     workspace.connect("b");
     await nextTick();
     vi.clearAllMocks();
-    await update({ connected: new Set(), location: null });
+    await update({ location: null });
     expect(workspace.showsLegacy).toBe(false);
     expect(workspace.activeId).toBe("b");
     expect(commands.show).not.toHaveBeenCalled();
+  });
+
+  it("does not try again on its own when a connection failed behind the user's back", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    workspace.connect("c");
+    await nextTick();
+    // Подключение к серверу оставленной вкладки не удалось, пока показана другая.
+    queue.runOperation.mockRejectedValueOnce({ kind: "connectionFailed", step: "authentication" });
+    await expect(openSession("b")).rejects.toBeDefined();
+    await nextTick();
+    vi.clearAllMocks();
+    workspace.activate("b");
+    expect(workspace.activeId).toBe("b");
+    expect(workspace.showsLegacy).toBe(false);
+    expect(commands.show).not.toHaveBeenCalled();
+    // Сервер соседней вкладки это не затронуло.
+    workspace.activate("c");
+    expect(workspace.showsLegacy).toBe(true);
+    // Новая попытка — только по просьбе.
+    workspace.connect("b");
+    expect(commands.show).toHaveBeenCalledWith("b", "files");
+    expect(workspace.showsLegacy).toBe(true);
+    closeAllSessions();
   });
 
   it("does not reconnect to a server whose connection the old code closed", async () => {
@@ -245,7 +273,7 @@ describe("workspace", () => {
     // Сохранение закрыло прежнее подключение, и тут же пользователь просит новое: оно ещё не готово.
     commands.show.mockImplementationOnce((serverId, section) => { publish({ ...legacy.value, location: { serverId, section } }); return true; });
     reportConnectionClosed("b");
-    publish({ ...legacy.value, connected: new Set(), location: null });
+    publish({ ...legacy.value, location: null });
     reportServerSaved({ serverId: "b", created: false, connect: true });
     await nextTick();
     expect(workspace.showsLegacy).toBe(true);
@@ -256,7 +284,7 @@ describe("workspace", () => {
     const workspace = await start(threeTabs);
     workspace.connect("c");
     workspace.connect("b");
-    await update({ servers: ["a", "c"].map(server), connected: new Set(["c"]), location: null });
+    await update({ servers: ["a", "c"].map(server), location: null });
     await nextTick();
     expect(workspace.activeId).toBe("c");
     expect(workspace.showsLegacy).toBe(true);

@@ -85,6 +85,25 @@ export interface ConnectionSummary {
   connectedAt: string;
 }
 
+/** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
+export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "authentication" | "privateKey";
+
+/** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
+export interface ConnectionFailure {
+  kind: "connectionFailed";
+  step: ConnectionStep;
+  /** Имя сервера, на котором подключение прервалось: конечного или промежуточного. */
+  server: string;
+  host: string;
+  port: number;
+  /** Сообщение системы или сервера без изменений; пусто, если его нет. */
+  detail: string;
+  /** Конечный сервер, если подключение прервалось на промежуточном. */
+  target: string | null;
+  /** Причина одной английской строкой: для старых экранов и журналов. */
+  message: string;
+}
+
 /** Ответ на подключение: соединение открыто, и известно, что есть на сервере. */
 export interface ServerConnection {
   serverId: string;

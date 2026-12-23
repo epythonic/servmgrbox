@@ -3,6 +3,7 @@
 import { computed, nextTick, ref, useId, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { legacy } from "@/legacy/bridge";
+import { capabilitiesOf } from "@/shared/api/sessions";
 import { groupOf } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
@@ -18,7 +19,7 @@ const list = useTemplateRef("list");
 
 const groups = computed(() => {
   const current = workspace.activeServer;
-  return searchPalette(query.value, { servers: legacy.value.servers, current, capabilities: current ? (legacy.value.capabilities.get(current.id) ?? null) : null });
+  return searchPalette(query.value, { servers: legacy.value.servers, current, capabilities: current ? capabilitiesOf(current.id) : null });
 });
 
 /** Можно ли выбрать строку. */
