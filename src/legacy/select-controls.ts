@@ -1,4 +1,4 @@
-import { icon } from "../icons";
+import { icon } from "./icons";
 
 export function closeCustomSelects(root: HTMLElement, except?: HTMLElement): void {
   root.querySelectorAll<HTMLElement>(".custom-select.open").forEach((picker) => {

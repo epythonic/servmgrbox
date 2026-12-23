@@ -8,12 +8,12 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import "@xterm/xterm/css/xterm.css";
 import { icon } from "./icons";
-import { createCommandClient, errorText, OperationCancelledError } from "./app/command-client";
-import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./app/select-controls";
-import { createWorkspaceTabDragController } from "./app/workspace-tab-drag";
-import { renderEmptyWorkspaceView, renderErrorView, renderInlineErrorView, renderLoadingView, renderTitlebarView, renderUnsupportedView, renderWelcomeView } from "./app/static-views";
-import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput, sparkline } from "./app/format";
-import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DashboardCardName, DashboardState, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View, WorkspaceTab } from "./app/types";
+import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
+import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
+import { createWorkspaceTabDragController } from "./workspace-tab-drag";
+import { renderEmptyWorkspaceView, renderErrorView, renderInlineErrorView, renderLoadingView, renderTitlebarView, renderUnsupportedView, renderWelcomeView } from "./static-views";
+import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput, sparkline } from "./format";
+import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DashboardCardName, DashboardState, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View, WorkspaceTab } from "./types";
 import type {
   AppStateSnapshot,
   AccountActionResult,
@@ -60,7 +60,7 @@ import type {
   TunnelConfig,
   TunnelStatus,
   CommandResult,
-} from "./types";
+} from "../shared/api/models";
 import "./styles.css";
 
 const root = document.querySelector<HTMLDivElement>("#app")!;
@@ -128,7 +128,7 @@ let shouldScrollToContainerLogs = false;
 let inspectText = "";
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
-let ports: import("./types").PortInfo[] = [];
+let ports: import("../shared/api/models").PortInfo[] = [];
 let cronJobs: CronJob[] = [];
 let editingCron: CronJob | null = null;
 let packagePage: PackagePage | null = null;
@@ -796,7 +796,7 @@ function renderDiskVarLog(): string {
   </section>`;
 }
 
-function diskMountKind(mount: import("./types").DiskMount): string {
+function diskMountKind(mount: import("../shared/api/models").DiskMount): string {
   const fs = mount.filesystem.toLowerCase();
   if (fs.startsWith("nfs") || fs.includes(":/") || fs.startsWith("cifs") || fs.startsWith("smb")) return "network mount";
   if (fs.startsWith("tmpfs") || fs.startsWith("devtmpfs") || fs.startsWith("overlay") || fs.startsWith("squashfs")) return "virtual";
@@ -2530,7 +2530,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         break;
       }
       case "network": {
-        const nextPorts = await invokeCommand<Page<import("./types").PortInfo>>("get_ports", { serverId, offset: 0, limit: Math.max(PORT_PAGE_SIZE, ports.length) });
+        const nextPorts = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: Math.max(PORT_PAGE_SIZE, ports.length) });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         ports = nextPorts.items; portsHaveMore = nextPorts.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation) void loadActiveView(); }, 8_000); break;
       }
@@ -2718,7 +2718,7 @@ async function loadMoreActiveView(): Promise<void> {
       case "files": await loadFiles(serverId, version, true); return;
       case "docker": await loadDockerSection(true, serverId, version); return;
       case "network": {
-        const next = await invokeCommand<Page<import("./types").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
+        const next = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         ports = next.items; portsHaveMore = next.hasMore; break;
       }

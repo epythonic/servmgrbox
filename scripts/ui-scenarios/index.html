@@ -5,7 +5,7 @@
     npm run dev
     открыть http://127.0.0.1:1420/scripts/ui-scenarios/
 
-  Страница загружает настоящий интерфейс из src/main.ts, но вместо бэкенда
+  Страница загружает настоящий интерфейс из src/legacy/main.ts, но вместо бэкенда
   Tauri подставляет fake-backend.js. Затем scenarios.js нажимает кнопки и
   сверяет, что показано на экране. Итог виден в панели справа внизу и лежит в
   window.__uiScenarios. Сервер и SSH здесь не участвуют: работу с сервером
@@ -20,7 +20,7 @@
   <body>
     <div id="app"></div>
     <script src="./fake-backend.js"></script>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="/src/legacy/main.ts"></script>
     <script src="./scenarios.js"></script>
   </body>
 </html>

@@ -6,7 +6,7 @@ import type {
   DashboardNetworkCard,
   DashboardStorageCard,
   DashboardUptimeCard,
-} from "../types";
+} from "../shared/api/models";
 
 /** Frontend-only navigation and presentation state. */
 export type View = "dashboard" | "terminal" | "processes" | "services" | "files" | "disk" | "docker" | "logs" | "network" | "cron" | "packages" | "accounts" | "administration" | "commands" | "tunnels";

@@ -1,4 +1,4 @@
-import { icon } from "../icons";
+import { icon } from "./icons";
 import { escapeHtml } from "./format";
 
 export interface TitlebarViewData {

@@ -10,7 +10,7 @@ Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it li
 - Everything in code is in English: names of modules, types, functions, variables and files, localization keys, error and log texts meant for developers.
 - Commit messages are in English, in the imperative mood, as in the history (`Add ...`, `Remove ...`).
 - Interface texts are never written directly in code: only through localization keys, in Russian and English at once.
-  Exception: `src/main.ts` keeps its texts in code, in English, until its screen moves to Vue. Do not localize the old interface.
+  Exception: `src/legacy/main.ts` keeps its texts in code, in English, until its screen moves to Vue. Do not localize the old interface.
 - OpenSpec artifacts are in Russian; structural headings and the SHALL/MUST keywords stay in English.
 - The README exists in three languages (`README.md`, `README.ru.md`, `README.ro.md`): a change to one means a change to all.
 
@@ -40,7 +40,7 @@ Translate old English comments into Russian in the files you change. Do not touc
 - Vue: Vue 3 only, Composition API and `<script setup lang="ts">`. Options API, mixins and a global event bus are forbidden.
 - CSS: variables, nesting, `@layer`, container queries. No preprocessors and no `!important`.
 - Do not leave commented-out code, compatibility layers, deprecated wrappers, or a `TODO` without a reference to an audit item or an OpenSpec change. When you replace something, delete the old version.
-- Do not copy the techniques from `src/main.ts`: building markup from strings, `innerHTML`, global state variables. That is legacy on its way out.
+- Do not copy the techniques from `src/legacy/`: building markup from strings, `innerHTML`, global state variables. That is legacy on its way out.
 - Replacing a major dependency or changing the approach (for example, `ssh2` to `russh`) is discussed with the user first.
 
 ## Structure
@@ -96,7 +96,7 @@ src/
 - A section does not import from another section; shared code moves up into `shared/`.
 - One component is one file and one job. Past 300 lines, split it.
 - State belongs to a server and a section, not to a module as a whole: data from one server must never be shown under the name of another (audit item 2.5).
-- `src/main.ts` and `src/types.ts` are old code. Only minimal bug fixes are allowed there; new screens are not added to them.
+- `src/legacy/` is old code. Only minimal bug fixes are allowed there; new screens are not added to them.
 - Backend response types in TypeScript must match the models in `models.rs`. Change one, change the other in the same commit.
 
 ## Security and working with servers

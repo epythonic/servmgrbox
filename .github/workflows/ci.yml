@@ -1,4 +1,4 @@
-# Проверка каждой отправки в репозиторий: сборка интерфейса, форматирование,
+# Проверка каждой отправки в репозиторий: линтер, тесты и сборка интерфейса, форматирование,
 # clippy без предупреждений, модульные тесты и сценарии серверных скриптов
 # (запись файлов, включение файрвола) в контейнерах. Живые тесты против SSH-серверов здесь не запускаются:
 # им нужны тестовые серверы из scripts/alpine-ssh-test-servers.sh.
@@ -47,7 +47,13 @@ jobs:
       - name: Install npm packages
         run: npm ci
 
-      # Сборка интерфейса идёт первой: Tauri при компиляции читает dist/.
+      - name: Lint the interface
+        run: npm run lint
+
+      - name: Run the interface unit tests
+        run: npm test
+
+      # Сборка интерфейса идёт до Rust: Tauri при компиляции читает dist/.
       - name: Type-check and build the interface
         run: npm run build
 
