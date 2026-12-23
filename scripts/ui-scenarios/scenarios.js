@@ -590,7 +590,9 @@
 
   /** Вопросы о ключе сервера: новый, изменившийся и отозванный. */
   async function hostKeyScenarios() {
+    /** Кнопка согласия, если вопрос о ключе открыт. */
     const asked = () => $('[data-action="trust-host-key"]');
+    /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
       fake.next.get_accounts = () => { throw error; };
       await click('[data-view="accounts"]');
@@ -608,14 +610,27 @@
     await click('[data-action="reject-host-key"]');
     check("host keys: refusing changes nothing", fake.argsOf("replace_host_key").length === 0);
 
+    // Сначала неизвестен ключ промежуточного сервера, затем ключ цели.
     await click('[data-view="files"]');
-    await open({ kind: "hostKeyUnknown", host: "gate", port: 22, keyType: "Ed25519", fingerprint: "SHA256:GATE" });
-    await until(asked, "the first contact question");
+    const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
+    await open(question("gate", "SHA256:GATE"));
+    await until(asked, "the bastion question");
+    fake.next.get_accounts = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
-    await until(() => fake.argsOf("accept_host_key").length === 1, "the accepted key");
-    const accepted = fake.argsOf("accept_host_key")[0];
-    check("host keys: the shown key is the one that is accepted", accepted.expectedHost === "gate" && accepted.expectedPort === 22 && accepted.expectedFingerprint === "SHA256:GATE", JSON.stringify(accepted));
+    await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
+    await click('[data-action="trust-host-key"]');
     await until(() => $("[data-user-action]"), "the user list");
+    const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
+    check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
+
+    // Согласие не помогло: тот же вопрос не задаётся бесконечно.
+    await click('[data-view="files"]');
+    await open(question("web", "SHA256:WEB"));
+    await until(asked, "the question");
+    fake.next.get_accounts = () => { throw question("web", "SHA256:WEB"); };
+    await click('[data-action="trust-host-key"]');
+    await until(() => notice().includes("still not trusted"), "the explanation");
+    check("host keys: the same question is not repeated", !asked());
   }
 
   const serverItem = (id) => `.server-item[data-server-id="${id}"]`;

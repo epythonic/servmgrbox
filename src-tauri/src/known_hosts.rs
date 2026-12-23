@@ -24,14 +24,14 @@ const DISPLAY_NAME: &str = "~/.ssh/known_hosts";
 /// Порт, для которого имя хоста записывается без порта.
 const DEFAULT_PORT: u16 = 22;
 /// Типы ключей, которые приложение может запросить у сервера. Записи других
-/// типов оно проверить не может, поэтому на ответ они не влияют.
-const KEY_TYPES: [&str; 6] = [
+/// типов (DSA, постквантовые) оно проверить не может, поэтому на ответ они не
+/// влияют.
+pub(crate) const KEY_TYPES: [&str; 5] = [
     "ssh-ed25519",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp384",
     "ecdsa-sha2-nistp521",
     "ssh-rsa",
-    "ssh-dss",
 ];
 
 /// Что файл говорит о ключе сервера.
@@ -69,8 +69,8 @@ enum NameMatch {
 /// Разобранная строка файла.
 struct Entry<'a> {
     marker: Marker,
-    /// Поле имён как в файле.
-    names: &'a str,
+    /// Поле имён как в файле, байт в байт.
+    names: &'a [u8],
     algorithm: &'a str,
     key: Vec<u8>,
 }
@@ -97,7 +97,7 @@ impl ServerNames {
             .strip_prefix('[')
             .and_then(|value| value.strip_suffix(']'))
             .unwrap_or(host)
-            .to_lowercase();
+            .to_ascii_lowercase();
         if port == DEFAULT_PORT {
             Self {
                 exact: host,
@@ -158,29 +158,30 @@ fn hashed_name_matches(field: &str, name: &str) -> Option<bool> {
 
 /// Сверяет поле имён с именем сервера (в нижнем регистре). Сработавшее
 /// исключение `!имя` отменяет всю строку.
-fn match_names(names: &str, name: &str) -> NameMatch {
-    if names.starts_with('|') {
-        return if hashed_name_matches(names, name) == Some(true) {
+fn match_names(names: &[u8], name: &str) -> NameMatch {
+    if names.starts_with(b"|") {
+        let hashed = std::str::from_utf8(names).ok();
+        return if hashed.and_then(|field| hashed_name_matches(field, name)) == Some(true) {
             NameMatch::Exact
         } else {
             NameMatch::No
         };
     }
     let mut result = NameMatch::No;
-    for item in names.split(',') {
-        let item = item.to_lowercase();
-        let (negated, pattern) = match item.strip_prefix('!') {
+    for item in names.split(|byte| *byte == b',') {
+        let item = item.to_ascii_lowercase();
+        let (negated, pattern) = match item.strip_prefix(b"!") {
             Some(pattern) => (true, pattern),
-            None => (false, item.as_str()),
+            None => (false, item.as_slice()),
         };
-        if !glob(pattern.as_bytes(), name.as_bytes()) {
+        if !glob(pattern, name.as_bytes()) {
             continue;
         }
         if negated {
             return NameMatch::No;
         }
         // Шаблон важнее: после удаления точного имени он продолжит действовать.
-        if pattern.contains(['*', '?']) {
+        if pattern.iter().any(|byte| b"*?".contains(byte)) {
             result = NameMatch::Pattern;
         } else if result == NameMatch::No {
             result = NameMatch::Exact;
@@ -190,20 +191,24 @@ fn match_names(names: &str, name: &str) -> NameMatch {
 }
 
 /// Разбирает строку. Комментарии, пустые и непонятные строки дают `None`.
+///
+/// Комментарий после ключа может быть в любой кодировке и не проверяется:
+/// иначе из-за него пропала бы, например, пометка об отзыве.
 fn parse_line(line: &[u8]) -> Option<Entry<'_>> {
-    let line = std::str::from_utf8(line).ok()?;
-    let mut fields = line.split_ascii_whitespace();
+    let mut fields = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
     let mut names = fields.next()?;
     let marker = match names {
-        "@revoked" => Marker::Revoked,
-        "@cert-authority" => Marker::CertAuthority,
-        _ if names.starts_with(['#', '@']) => return None,
+        b"@revoked" => Marker::Revoked,
+        b"@cert-authority" => Marker::CertAuthority,
+        [b'#' | b'@', ..] => return None,
         _ => Marker::None,
     };
     if marker != Marker::None {
         names = fields.next()?;
     }
-    let algorithm = fields.next()?;
+    let algorithm = std::str::from_utf8(fields.next()?).ok()?;
     let key = STANDARD.decode(fields.next()?).ok()?;
     (key_algorithm(&key) == Some(algorithm)).then_some(Entry {
         marker,
@@ -300,8 +305,11 @@ impl KnownHosts {
     }
 
     /// Порядок алгоритмов, в котором надо просить ключ у сервера: сначала
-    /// записанные типы. Иначе сервер с несколькими ключами предъявил бы
-    /// незнакомый. Сертификаты исключаются: проверять их приложение не умеет.
+    /// записанные типы, иначе сервер с несколькими ключами предъявил бы
+    /// незнакомый. Порядок строк в файле не важен: среди записанных типов
+    /// остаётся порядок `supported`, как в OpenSSH, поэтому и ответ для файла с
+    /// устаревшей записью будет тот же. Сертификаты исключаются: проверять их
+    /// приложение не умеет.
     pub(crate) fn preferred_algorithms<'a>(
         &self,
         host: &str,
@@ -309,28 +317,34 @@ impl KnownHosts {
         supported: &[&'a str],
     ) -> Vec<&'a str> {
         let names = ServerNames::new(host, port);
-        let recorded = std::iter::once(names.exact.as_str())
-            .chain(names.bare.as_deref())
-            .flat_map(|name| self.keys_for(name).map(|entry| entry.algorithm.to_string()))
-            .collect::<Vec<_>>();
-        // Тип ключа RSA один, а алгоритмов подписи у него несколько.
-        let position = |algorithm: &str| {
+        let is_recorded = |name: &str, algorithm: &str| {
+            // Тип ключа RSA один, а алгоритмов подписи у него несколько.
             let key_type = if algorithm.starts_with("rsa-sha2-") {
                 "ssh-rsa"
             } else {
                 algorithm
             };
-            recorded
-                .iter()
-                .position(|known| known == key_type)
-                .unwrap_or(recorded.len())
+            self.keys_for(name).any(|entry| entry.algorithm == key_type)
         };
         let mut algorithms = supported
             .iter()
             .copied()
             .filter(|algorithm| !algorithm.contains("-cert-"))
             .collect::<Vec<_>>();
-        algorithms.sort_by_key(|algorithm| position(algorithm));
+        // Запись самого порта важнее записи хоста.
+        algorithms.sort_by_cached_key(|algorithm| {
+            if is_recorded(&names.exact, algorithm) {
+                0
+            } else if names
+                .bare
+                .as_deref()
+                .is_some_and(|bare| is_recorded(bare, algorithm))
+            {
+                1
+            } else {
+                2
+            }
+        });
         algorithms
     }
 
@@ -446,12 +460,12 @@ fn changed_meanwhile(host: &str) -> String {
 
 /// Строка без одного имени. Пустой результат — в строке не осталось имён;
 /// исключения без имён тоже ничего не значат.
-fn without_name(line: &[u8], names: &str, name: &str) -> Vec<u8> {
+fn without_name(line: &[u8], names: &[u8], name: &str) -> Vec<u8> {
     let left = names
-        .split(',')
-        .filter(|item| item.to_lowercase() != name)
+        .split(|byte| *byte == b',')
+        .filter(|item| !item.eq_ignore_ascii_case(name.as_bytes()))
         .collect::<Vec<_>>();
-    if names.starts_with('|') || left.iter().all(|item| item.starts_with('!')) {
+    if names.starts_with(b"|") || left.iter().all(|item| item.starts_with(b"!")) {
         return Vec::new();
     }
     // Поле имён — первое в строке без пометки, его положение известно точно.
@@ -460,7 +474,7 @@ fn without_name(line: &[u8], names: &str, name: &str) -> Vec<u8> {
         .position(|byte| !byte.is_ascii_whitespace())
         .unwrap_or_default();
     let mut result = line[..start].to_vec();
-    result.extend_from_slice(left.join(",").as_bytes());
+    result.extend_from_slice(&left.join(&b','));
     result.extend_from_slice(&line[start + names.len()..]);
     result
 }
@@ -611,6 +625,7 @@ pub(crate) mod tests {
     #[test]
     fn lines_that_do_not_apply_are_skipped() {
         let hybrid = key("ssh-mldsa44-ed25519", 1);
+        let dsa = key("ssh-dss", 1);
         let noise = [
             "garbage".to_string(),
             "# comment".to_string(),
@@ -620,6 +635,7 @@ pub(crate) mod tests {
             format!("@future {}", line("web", &ed(1))),
             format!("@cert-authority {}", line("*", &ed(1))),
             line("web", &hybrid),
+            line("web", &dsa),
         ];
         assert_eq!(verdict(&noise, 22, &ed(1)), Verdict::Unknown);
         let mut lines = noise.to_vec();
@@ -628,6 +644,29 @@ pub(crate) mod tests {
         let broken = [b"\xff\xfe\n".to_vec(), line("web", &ed(1)).into_bytes()].concat();
         let known = KnownHosts { text: Some(broken) };
         assert_eq!(known.verdict("web", 22, &ed(1)), Verdict::Trusted);
+    }
+
+    /// Комментарий и соседнее имя в другой кодировке не прячут ни запись, ни
+    /// пометку об отзыве, а при замене остаются байт в байт.
+    #[test]
+    fn other_encodings_do_not_hide_a_line() {
+        let cp1251 = b" \xee\xf2\xee\xe7\xe2\xe0\xed\n";
+        let own = [line("web", &ed(1)).as_bytes(), cp1251].concat();
+        let revoked = [b"@revoked ".as_slice(), &own].concat();
+        let read = |text: Vec<u8>| KnownHosts { text: Some(text) };
+        assert_eq!(
+            read(own.clone()).verdict("web", 22, &ed(2)),
+            changed(&[&ed(1)])
+        );
+        let both = read([own, revoked].concat());
+        assert_eq!(both.verdict("web", 22, &ed(1)), Verdict::Revoked);
+
+        let rest = [line("", &ed(1)).as_bytes(), cp1251].concat();
+        let shared = read([b"\xee\xf2,web".as_slice(), &rest].concat());
+        let replaced = shared
+            .with_replaced_key(&ServerNames::new("web", 22), &ed(2))
+            .unwrap();
+        assert!(replaced.starts_with(&[b"\xee\xf2".as_slice(), &rest].concat()));
     }
 
     /// Шаблоны, исключения и регистр — как в OpenSSH.
@@ -649,7 +688,11 @@ pub(crate) mod tests {
             ("*a*b*", "xxaxxbxx", NameMatch::Pattern),
             ("*a*b", "ababa", NameMatch::No),
         ] {
-            assert_eq!(match_names(names, name), expected, "{names} / {name}");
+            assert_eq!(
+                match_names(names.as_bytes(), name),
+                expected,
+                "{names} / {name}"
+            );
         }
         assert_eq!(
             known(&line("web", &ed(1))).verdict("WEB", 22, &ed(1)),
@@ -667,10 +710,17 @@ pub(crate) mod tests {
     #[test]
     fn hashed_names_are_recognized() {
         let (plain, hashed) = HASHED;
-        assert_eq!(match_names(hashed, plain), NameMatch::Exact);
-        assert_eq!(match_names(hashed, "[127.0.0.1]:2232"), NameMatch::No);
+        assert_eq!(match_names(hashed.as_bytes(), plain), NameMatch::Exact);
+        assert_eq!(
+            match_names(hashed.as_bytes(), "[127.0.0.1]:2232"),
+            NameMatch::No
+        );
         for broken in ["|1|", "|1|a|b", "|2|x|y", "|1|AAAA"] {
-            assert_eq!(match_names(broken, plain), NameMatch::No, "{broken}");
+            assert_eq!(
+                match_names(broken.as_bytes(), plain),
+                NameMatch::No,
+                "{broken}"
+            );
         }
     }
 
@@ -699,6 +749,9 @@ pub(crate) mod tests {
         ];
         assert_eq!(order(std::slice::from_ref(&rsa), 22), rsa_first);
         assert_eq!(order(std::slice::from_ref(&rsa), 2222), rsa_first);
+        // Порядок строк не важен: устаревший RSA не заслоняет Ed25519.
+        let both = [rsa.clone(), line("web", &ed(1))];
+        assert_eq!(order(&both, 22)[..2], ["ssh-ed25519", "rsa-sha2-512"]);
         // Запись самого порта важнее записи хоста.
         let own = line("[web]:2222", &key("ecdsa-sha2-nistp256", 1));
         assert_eq!(order(&[rsa, own], 2222)[0], "ecdsa-sha2-nistp256");

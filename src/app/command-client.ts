@@ -156,14 +156,13 @@ type Recovery =
   | { type: "unknown"; unknown: HostKeyUnknown }
   | null;
 
-function recoveryFor(error: unknown, retryWithMasterPassword: boolean, retryWithHostKey: boolean): Recovery {
+/** Что нужно от пользователя, чтобы повторить команду; null, если повтор не поможет. */
+function recoveryFor(error: unknown, retryWithMasterPassword: boolean): Recovery {
   if (retryWithMasterPassword && isCredentialError(error)) return { type: "credentials" };
-  if (retryWithHostKey) {
-    const mismatch = hostKeyMismatch(error);
-    if (mismatch) return { type: "mismatch", mismatch };
-    const unknown = hostKeyUnknown(error);
-    if (unknown) return { type: "unknown", unknown };
-  }
+  const mismatch = hostKeyMismatch(error);
+  if (mismatch) return { type: "mismatch", mismatch };
+  const unknown = hostKeyUnknown(error);
+  if (unknown) return { type: "unknown", unknown };
   return null;
 }
 
@@ -192,39 +191,46 @@ export function createCommandClient(options: CommandClientOptions) {
     args: Record<string, unknown> | undefined,
     error: unknown,
     retryWithMasterPassword: boolean,
-    retryWithHostKey: boolean,
+    answeredHostKeys: ReadonlySet<string>,
     beforeRetry: () => void,
   ): Promise<T> => {
-    const recovery = recoveryFor(error, retryWithMasterPassword, retryWithHostKey);
+    const recovery = recoveryFor(error, retryWithMasterPassword);
     if (!recovery) throw error;
     beforeRetry();
     if (recovery.type === "credentials") {
       await options.unlockForCredentialError(error);
-      return invokeCommand<T>(command, args, false, retryWithHostKey);
+      return invokeCommand<T>(command, args, false, answeredHostKeys);
     }
     const serverId = operationServerId(args);
     if (!serverId) throw error;
+    // За промежуточным сервером стоит следующий, и у каждого свой ключ, поэтому
+    // вопросов может быть несколько. Повторный вопрос о том же ключе значит, что
+    // согласие не помогло: спрашивать снова нет смысла.
+    const { host, port } = recovery.type === "mismatch" ? recovery.mismatch : recovery.unknown;
+    const question = [recovery.type, host, port, recovery.type === "mismatch" ? recovery.mismatch.newFingerprint : recovery.unknown.fingerprint].join(" ");
+    if (answeredHostKeys.has(question)) throw new Error(`The host key of ${host}:${port} was saved, but it is still not trusted. Check ~/.ssh/known_hosts.`);
+    const answered = new Set([...answeredHostKeys, question]);
     if (recovery.type === "mismatch") {
       if (await options.requestHostKeyDecision(recovery.mismatch)) {
         await invoke("replace_host_key", { serverId, expectedHost: recovery.mismatch.host, expectedPort: recovery.mismatch.port, expectedFingerprint: recovery.mismatch.newFingerprint });
-        return invokeCommand<T>(command, args, retryWithMasterPassword, false);
+        return invokeCommand<T>(command, args, retryWithMasterPassword, answered);
       }
     } else {
       if (await options.requestHostKeyTrust(recovery.unknown)) {
         await invoke("accept_host_key", { serverId, expectedHost: recovery.unknown.host, expectedPort: recovery.unknown.port, expectedFingerprint: recovery.unknown.fingerprint });
-        return invokeCommand<T>(command, args, retryWithMasterPassword, false);
+        return invokeCommand<T>(command, args, retryWithMasterPassword, answered);
       }
     }
     throw new OperationCancelledError();
   };
 
-  const invokeCommand = async <T>(command: string, args?: Record<string, unknown>, retryWithMasterPassword = true, retryWithHostKey = true): Promise<T> => {
+  const invokeCommand = async <T>(command: string, args?: Record<string, unknown>, retryWithMasterPassword = true, answeredHostKeys: ReadonlySet<string> = new Set()): Promise<T> => {
     const label = remoteOperationLabels[command];
     if (!label) {
       try {
         return await invoke<T>(command, args);
       } catch (error) {
-        return recoverAndRetry<T>(command, args, error, retryWithMasterPassword, retryWithHostKey, () => undefined);
+        return recoverAndRetry<T>(command, args, error, retryWithMasterPassword, answeredHostKeys, () => undefined);
       }
     }
 
@@ -247,7 +253,7 @@ export function createCommandClient(options: CommandClientOptions) {
         // Любая другая ошибка записи показывается, даже если операцию уже сменила другая.
         if (superseded()) throw error;
       } else if (superseded()) throw new OperationCancelledError();
-      return recoverAndRetry<T>(command, args, error, retryWithMasterPassword, retryWithHostKey, () => {
+      return recoverAndRetry<T>(command, args, error, retryWithMasterPassword, answeredHostKeys, () => {
         if (options.getActiveOperation()?.id === operation.id) {
           options.setActiveOperation(null);
           options.render();

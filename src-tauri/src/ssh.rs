@@ -933,35 +933,41 @@ fn confirmed_host_key(
     expected_port: u16,
     expected_fingerprint: &str,
 ) -> Result<Vec<u8>, String> {
-    let mut current = store.get_server(server_id)?;
-    let mut seen = std::collections::HashSet::new();
-    let node = loop {
-        if !seen.insert(current.id.clone()) {
+    let mut chain = vec![store.get_server(server_id)?];
+    while let Some(next) = chain.last().and_then(|node| node.jump_host_id.clone()) {
+        if chain.iter().any(|node| node.id == next) {
             return Err("Bastion profiles contain a connection cycle".to_string());
         }
-        if current.host == expected_host && current.port == expected_port {
-            break current;
-        }
-        let Some(next) = current.jump_host_id.as_deref() else {
-            return Err("The SSH host-key prompt no longer matches this bastion chain".to_string());
-        };
-        current = store.get_server(next)?;
-    };
-    // На самом узле вход не выполняется, а промежуточные до него `open_session`
-    // проверяет как обычно.
-    let mut visited = vec![node.id.clone()];
-    let session = open_session(&node, None, store, &mut visited)?;
-    let Some((key, _)) = session.host_key() else {
-        return Err("The SSH server did not present a host key".to_string());
-    };
-    let presented = fingerprint(key);
-    if presented != expected_fingerprint {
-        return Err(format!(
-            "The SSH host key for {} changed again. Expected {expected_fingerprint}, but the server now presents {presented}. Connect again to review it.",
-            node.host
-        ));
+        chain.push(store.get_server(&next)?);
     }
-    Ok(key.to_vec())
+    let mut presented = None;
+    // Адреса могут повторяться: `127.0.0.1:22` бывает и у цели, и у
+    // промежуточного сервера. Соединение идёт с дальнего конца цепочки, и
+    // вопросы задаются в том же порядке.
+    for node in chain
+        .iter()
+        .rev()
+        .filter(|node| node.host == expected_host && node.port == expected_port)
+    {
+        // На самом узле вход не выполняется, а промежуточные до него
+        // `open_session` проверяет как обычно.
+        let mut visited = vec![node.id.clone()];
+        let session = open_session(node, None, store, &mut visited)?;
+        let Some((key, _)) = session.host_key() else {
+            return Err("The SSH server did not present a host key".to_string());
+        };
+        let shown = fingerprint(key);
+        if shown == expected_fingerprint {
+            return Ok(key.to_vec());
+        }
+        presented = Some(shown);
+    }
+    Err(match presented {
+        Some(presented) => format!(
+            "The SSH host key for {expected_host} changed again. Expected {expected_fingerprint}, but the server now presents {presented}. Connect again to review it."
+        ),
+        None => "The SSH host-key prompt no longer matches this bastion chain".to_string(),
+    })
 }
 
 /// Записывает ключ, который пользователь принял при первом знакомстве.
@@ -1607,6 +1613,24 @@ mod tests {
         );
     }
 
+    /// Каждый тип ключа, который файл считает проверяемым, библиотека
+    /// действительно умеет запросить.
+    #[test]
+    fn every_checked_key_type_can_be_requested() {
+        let supported = Session::new()
+            .unwrap()
+            .supported_algs(MethodType::HostKey)
+            .unwrap();
+        for key_type in crate::known_hosts::KEY_TYPES {
+            let algorithm = if key_type == "ssh-rsa" {
+                "rsa-sha2-512"
+            } else {
+                key_type
+            };
+            assert!(supported.contains(&algorithm), "{key_type}: {supported:?}");
+        }
+    }
+
     /// `umask` печатает восьмеричное число; всё остальное отвергается.
     #[test]
     fn umask_output_is_read_as_octal() {
@@ -1815,6 +1839,13 @@ mod live_tests {
         live.write(&[live.real_line(&own, WITH_CERTIFICATE, "ssh-ed25519")]);
         assert_eq!(live.connect(&gate), Ok(()));
 
+        // Устаревшая запись другого типа выше верной тревоги не вызывает.
+        live.write(&[
+            line(&own, &key("ssh-rsa", 1)),
+            live.real_line(&own, WITH_CERTIFICATE, "ssh-ed25519"),
+        ]);
+        assert_eq!(live.connect(&gate), Ok(()));
+
         // За промежуточным сервером стоит он же, на своём порту 22.
         std::fs::remove_file(&live.known_hosts).unwrap();
         let target = live.server(22, Some(&gate.id));
@@ -1825,5 +1856,14 @@ mod live_tests {
             accept_host_key(&live.store, &target.id, "127.0.0.1", port, shown).unwrap();
         }
         assert_eq!(live.connect(&target), Ok(()));
+
+        // У цели тот же адрес, что у промежуточного сервера. Вопрос о нём
+        // первый, и согласие относится к нему, а не к цели.
+        std::fs::remove_file(&live.known_hosts).unwrap();
+        let twin = live.server(WITH_CERTIFICATE, Some(&gate.id));
+        let question = asked(&live.connect(&twin).unwrap_err(), HOST_KEY_UNKNOWN);
+        let shown = question["fingerprint"].as_str().unwrap();
+        accept_host_key(&live.store, &twin.id, "127.0.0.1", WITH_CERTIFICATE, shown).unwrap();
+        assert_eq!(live.connect(&gate), Ok(()));
     }
 }
