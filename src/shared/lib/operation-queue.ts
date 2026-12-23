@@ -88,11 +88,11 @@ export function isRemoteCommand(command: string): command is RemoteCommand {
 /**
  * Действия, о которых бэкенд знает, началась ли замена на сервере. Его ответ
  * «отменено» на такую команду значит, что на сервере ничего не изменилось. У
- * остальных действий тот же ответ значит лишь, что команду прервали.
+ * остальных действий тот же ответ значит лишь, что команду прервали. Загрузки
+ * здесь нет намеренно: у прерванной загрузки папки часть файлов уже на сервере.
  */
 const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
   "write_remote_file",
-  "upload_path",
   "authorized_key_action",
   "save_cron_job",
   "cron_action",
@@ -123,11 +123,21 @@ export function serverOf(args?: CommandArguments): string | undefined {
   return typeof request.serverId === "string" ? request.serverId : undefined;
 }
 
-/** Операцию отменили или вытеснили до того, как её результат понадобился: показывать нечего. */
+/**
+ * Операцию отменили или вытеснили до того, как её результат понадобился.
+ * Показывать ошибку незачем: у действия итог уже записан в список.
+ */
 export class OperationCancelledError extends Error {
-  constructor() {
+  /**
+   * Чем закончилось действие; у чтения итога нет. Экрану это нужно, чтобы
+   * перечитать данные после `interrupted`: команда могла успеть выполниться.
+   */
+  readonly outcome?: Outcome;
+
+  constructor(outcome?: Outcome) {
     super("Operation cancelled");
     this.name = "OperationCancelledError";
+    this.outcome = outcome;
   }
 }
 
@@ -152,6 +162,8 @@ export interface Operation {
   serverId?: string;
   /** Над чем операция, если это не видно из команды: имя передаваемого файла. */
   subject?: string;
+  /** Ячейка чтения, если вызывающий её назвал. */
+  slot?: string;
   state: "queued" | "running";
   /** Когда пользователь её начал, `Date.now()`. */
   createdAt: number;
@@ -245,7 +257,6 @@ export const keptQuietResults = 20;
 /** Операция вместе с тем, что нужно для её запуска и ответа вызывающему. */
 interface Entry {
   operation: Operation;
-  slot?: string;
   expects?: (error: unknown) => boolean;
   /** Чтение вытеснено или отменено: его ответ никому не нужен. */
   dropped: boolean;
@@ -277,6 +288,11 @@ export interface OperationQueue {
   dismiss: (resultId: string) => void;
   /** Убирает все итоги. */
   dismissAll: () => void;
+  /**
+   * Эта ошибка уже записана в итоги как неудача действия. Экран, который
+   * сообщает об исходе сам, по ней узнаёт, что второе сообщение не нужно.
+   */
+  recorded: (error: unknown) => boolean;
   /** Пользователь открыл список: отметка о новых итогах больше не нужна. */
   markSeen: () => void;
   view: () => OperationsView;
@@ -287,6 +303,8 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
   /** Все операции в порядке начала: и идущие, и ожидающие. */
   let entries: Entry[] = [];
   let results: OperationResult[] = [];
+  /** Ошибки действий, попавшие в итоги. */
+  const recordedFailures = new WeakSet<object>();
 
   /** Дорожка операции: действия и долгая работа одного сервера идут по одному; чтения не ждут. */
   function laneOf({ kind, serverId }: Operation): string | null {
@@ -343,11 +361,15 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
     } else if (isBackendCancellation(answer.error) || answer.error instanceof OperationCancelledError) {
       // Вторая причина — пользователь отказался отвечать на вопрос о пароле или ключе: команда до сервера не дошла.
       const refused = answer.error instanceof OperationCancelledError;
-      recordOutcome(entry, refused || commitTracked.has(operation.command) ? "cancelled" : "interrupted");
+      const outcome = refused || commitTracked.has(operation.command) ? "cancelled" : "interrupted";
+      recordOutcome(entry, outcome);
       leave(entry);
-      entry.reject(new OperationCancelledError());
+      entry.reject(new OperationCancelledError(outcome));
     } else {
-      if (!entry.expects?.(answer.error)) recordOutcome(entry, "failed", dependencies.describe(answer.error));
+      if (!entry.expects?.(answer.error)) {
+        recordOutcome(entry, "failed", dependencies.describe(answer.error));
+        if (typeof answer.error === "object" && answer.error !== null) recordedFailures.add(answer.error);
+      }
       leave(entry);
       entry.reject(answer.error);
     }
@@ -365,7 +387,7 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
   function removeQueued(entry: Entry, keepResult: boolean): void {
     entries = entries.filter((item) => item !== entry);
     if (keepResult) recordOutcome(entry, "notStarted");
-    entry.reject(new OperationCancelledError());
+    entry.reject(new OperationCancelledError("notStarted"));
   }
 
   return {
@@ -377,6 +399,7 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
         kind,
         serverId: serverOf(args),
         subject: options.subject,
+        slot: kind === "read" ? options.slot : undefined,
         state: "queued",
         createdAt: dependencies.now(),
         cancelling: false,
@@ -384,7 +407,6 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
       return new Promise<T>((resolve, reject) => {
         const entry: Entry = {
           operation,
-          slot: kind === "read" ? options.slot : undefined,
           expects: options.expects,
           dropped: false,
           call: () => dependencies
@@ -393,7 +415,7 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
           reject,
         };
         const lane = laneOf(operation);
-        if (entry.slot !== undefined) for (const earlier of entries.filter((item) => item.slot === entry.slot)) dropRead(earlier);
+        if (operation.slot !== undefined) for (const earlier of entries.filter((item) => item.operation.slot === operation.slot)) dropRead(earlier);
         const busy = lane !== null && entries.some((item) => laneOf(item.operation) === lane);
         entries.push(entry);
         if (!busy) start(entry);
@@ -414,7 +436,7 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
     },
 
     cancelSlot(slot, operationId) {
-      const running = entries.filter((item) => item.slot === slot && (operationId === undefined || item.operation.id === operationId));
+      const running = entries.filter((item) => item.operation.slot === slot && (operationId === undefined || item.operation.id === operationId));
       if (!running.length) return;
       for (const entry of running) dropRead(entry);
       dependencies.changed();
@@ -454,6 +476,8 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
       results = results.map((item) => (item.seen ? item : { ...item, seen: true }));
       dependencies.changed();
     },
+
+    recorded: (error) => typeof error === "object" && error !== null && recordedFailures.has(error),
 
     view: () => ({ active: entries.map(({ operation }) => ({ ...operation })), results }),
   };

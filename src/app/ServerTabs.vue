@@ -35,6 +35,11 @@ async function focusTab(index: number): Promise<void> {
   elements().at(index)?.focus();
 }
 
+/** Закрывает вкладку и ставит фокус на ту, что заняла её место. Вкладка остаётся, если пользователь передумал. */
+async function closeAndFocus(id: string, index: number): Promise<void> {
+  if (await workspace.closeTab(id)) await focusTab(Math.min(index, tabs.value.length - 1));
+}
+
 /** Управление с клавиатуры. Стрелки только переводят фокус: выбор вкладки перечитывает раздел. */
 function onKeydown(event: KeyboardEvent, id: string, index: number): void {
   const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
@@ -43,10 +48,8 @@ function onKeydown(event: KeyboardEvent, id: string, index: number): void {
     if (event.altKey) workspace.moveTab(id, target);
     void focusTab(target);
   } else if (event.key === "Enter" || event.key === " ") workspace.activate(id);
-  else if (event.key === "Delete" || event.key === "Backspace") {
-    workspace.closeTab(id);
-    void focusTab(Math.min(index, tabs.value.length - 1));
-  } else return;
+  else if (event.key === "Delete" || event.key === "Backspace") void closeAndFocus(id, index);
+  else return;
   event.preventDefault();
 }
 
@@ -60,7 +63,7 @@ const drag = ref<{ id: string; startX: number; moved: boolean } | null>(null);
 function onPointerdown(event: PointerEvent, id: string): void {
   if (event.button === 1) {
     event.preventDefault();
-    workspace.closeTab(id);
+    void workspace.closeTab(id);
   }
   if (event.button === 0) drag.value = { id, startX: event.clientX, moved: false };
 }

@@ -6,6 +6,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { icon } from "./icons";
 import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
+import { isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
 import { connectLegacy, publish, reportConnectionClosed, reportServerSaved } from "./bridge";
 import { sectionOf, viewOf } from "./sections";
@@ -88,7 +89,8 @@ type AppDialogAnswer = "accept" | "decline" | "dismiss";
 let finishAppDialogWaiter: ((value: AppDialogAnswer) => void) | null = null;
 let appToast: { message: string; kind: "success" | "info" } | null = null;
 let appToastTimer: number | undefined;
-let hostKeyPrompt: { mismatch?: HostKeyMismatch; unknown?: HostKeyUnknown; error: string } | null = null;
+/** Вопрос о ключе сервера. `serverId` — сервер операции, которой нужен ответ: открыт может быть другой. */
+let hostKeyPrompt: { mismatch?: HostKeyMismatch; unknown?: HostKeyUnknown; error: string; serverId: string } | null = null;
 let hostKeyWaiter: Promise<boolean> | null = null;
 let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
 let credentialSettingsError = "";
@@ -159,8 +161,6 @@ let editorSaving = false;
 let cronFormError = "";
 /** Введённое в форму cron: переживает перерисовку, пока форма открыта. */
 let cronDraft: { schedule: string; command: string; enabled: boolean } | null = null;
-let transfer: TransferProgress | null = null;
-let transferDismissTimer: number | undefined;
 let refreshTimer: number | undefined;
 let terminalTabs: TerminalTab[] = [];
 let activeTerminalTabId: string | null = null;
@@ -184,8 +184,6 @@ const DOCKER_PAGE_SIZE = 60;
 const DASHBOARD_OVERVIEW_TIMEOUT_MS = 20_000;
 const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
 
-let activeOperation: ActiveOperation | null = null;
-
 function renderLogLineOptions(selected: number): string {
   return LOG_LINE_OPTIONS.map((value) => `<option value="${value}" ${selected === value ? "selected" : ""}>${value}</option>`).join("");
 }
@@ -205,9 +203,9 @@ function errorKind(error: unknown): string | null {
   return structured && typeof structured.kind === "string" ? structured.kind : null;
 }
 
-function requestHostKeyDecision(mismatch: HostKeyMismatch): Promise<boolean> {
+function requestHostKeyDecision(mismatch: HostKeyMismatch, serverId: string): Promise<boolean> {
   if (hostKeyWaiter) return hostKeyWaiter;
-  hostKeyPrompt = { mismatch, error: "" };
+  hostKeyPrompt = { mismatch, error: "", serverId };
   modal = "host-key";
   errorMessage = "";
   hostKeyWaiter = new Promise<boolean>((resolve) => { finishHostKeyWaiter = resolve; });
@@ -215,9 +213,9 @@ function requestHostKeyDecision(mismatch: HostKeyMismatch): Promise<boolean> {
   return hostKeyWaiter;
 }
 
-function requestHostKeyTrust(unknown: HostKeyUnknown): Promise<boolean> {
+function requestHostKeyTrust(unknown: HostKeyUnknown, serverId: string): Promise<boolean> {
   if (hostKeyWaiter) return hostKeyWaiter;
-  hostKeyPrompt = { unknown, error: "" };
+  hostKeyPrompt = { unknown, error: "", serverId };
   modal = "host-key";
   errorMessage = "";
   hostKeyWaiter = new Promise<boolean>((resolve) => { finishHostKeyWaiter = resolve; });
@@ -279,15 +277,16 @@ async function unlockForCredentialError(error: unknown): Promise<void> {
   }
 }
 
-const { cancelCurrentOperation, invokeCommand } = createCommandClient({
-  getActiveOperation: () => activeOperation,
-  setActiveOperation: (operation) => { activeOperation = operation; },
+const { cancelCurrentOperation, invokeCommand, screenOperation } = createCommandClient({
   onRemoteOperationSuccess: (serverId) => { connectedServerIds.add(serverId); },
-  render,
-  unlockForCredentialError,
-  requestHostKeyDecision,
-  requestHostKeyTrust,
+  // Команда могла успеть выполниться: показанный список уже не обязан быть верным.
+  onInterrupted: (serverId) => { if (serverId === activeServerId) void loadActiveView(); },
+  render: (serverId) => { if (!serverId || serverId === activeServerId) render(); },
 });
+setPrompts({ unlock: unlockForCredentialError, trustHostKey: requestHostKeyTrust, replaceHostKey: requestHostKeyDecision });
+
+/** Чем занят показанный экран: его чтение или действие его сервера. */
+const activeOperation = (): ActiveOperation | null => screenOperation(activeServerId);
 
 function setError(error: unknown): void {
   if (error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled")) return;
@@ -393,7 +392,6 @@ function publishState(): void {
     servers: snapshot.servers,
     connected,
     capabilities,
-    operation: activeOperation,
     dialogOpen: Boolean(modal || appDialogPrompt),
     location: activeServerId ? { serverId: activeServerId, section: sectionOf({ view: activeView, dockerTab, containerPlatformTab, administrationTab }) } : null,
   });
@@ -401,7 +399,7 @@ function publishState(): void {
 
 /** Окна и сообщения поверх содержимого. Они видны и тогда, когда экран каркаса закрыл старый. */
 function renderOverlays(): string {
-  return `${modal ? renderModal() : ""}${appDialogPrompt ? renderAppDialog() : ""}${transfer && !transfer.done ? renderTransferToast() : ""}${appToast ? renderAppToast() : ""}`;
+  return `${modal ? renderModal() : ""}${appDialogPrompt ? renderAppDialog() : ""}${appToast ? renderAppToast() : ""}`;
 }
 
 function normalizedGroupName(groupName?: string): string {
@@ -486,7 +484,7 @@ function renderViewBody(): string {
 function renderViewLoading(): string {
   const server = activeServer();
   const firstConnection = !activeServerIsConnected();
-  const title = activeOperation?.label ?? (firstConnection ? "Establishing a secure connection…" : "Loading this view…");
+  const title = activeOperation()?.label ?? (firstConnection ? "Establishing a secure connection…" : "Loading this view…");
   const detail = firstConnection
     ? `Connecting to ${server?.host ?? "the server"} and reading its overview. SSH can take a moment on the first connection.`
     : `Reading fresh information from ${server?.host ?? "the server"}. You can switch views or cancel at any time.`;
@@ -529,7 +527,7 @@ function renderDashboardPlaceholder(tag: "div" | "section", className: string, l
 
 function renderCollectionFooter(hasMore: boolean, loaded: number, noun: string): string {
   if (!hasMore) return loaded ? `<div class="collection-footer"><span>All ${loaded} ${noun} loaded</span></div>` : "";
-  return `<div class="collection-footer"><span>${loaded} ${noun} loaded</span><button class="button button-quiet small-button" data-action="load-more" ${activeOperation ? "disabled" : ""}>${activeOperation ? "Loading…" : `Load more ${noun}`}</button></div>`;
+  return `<div class="collection-footer"><span>${loaded} ${noun} loaded</span><button class="button button-quiet small-button" data-action="load-more" ${activeOperation() ? "disabled" : ""}>${activeOperation() ? "Loading…" : `Load more ${noun}`}</button></div>`;
 }
 
 function capabilityBadge(label: string, enabled: boolean): string {
@@ -799,7 +797,7 @@ function renderLogViewer(viewer: LogViewerState, scope: "workspace" | "container
   const lineCount = countLogLines(viewer.text);
   const statusLabel = viewer.status === "live" ? "Live" : viewer.status === "polling" ? "Live · polling" : viewer.status === "paused" ? "Paused" : viewer.status === "loading" ? "Catching up" : viewer.status === "stopped" ? "Stopped" : "Ready";
   const followLabel = viewer.following ? "Pause" : viewer.status === "paused" ? "Resume" : "Follow";
-  const controls = `<div class="logs-controls panel">${sourceControl}${sourceFields}<label class="field compact-field"><span>Since</span><select data-field="log-since" data-log-scope="${scope}" ${sinceDisabled ? "disabled" : ""}>${renderLogSinceOptions(viewer.since)}</select></label><label class="field compact-field log-lines-field"><span>Lines</span><select data-field="log-lines" data-log-scope="${scope}">${renderLogLineOptions(viewer.lines)}</select></label><button class="button button-primary logs-run" data-action="load-log-viewer" data-log-scope="${scope}" ${activeOperation ? "disabled" : ""}>${icon("refresh")} Load logs</button><label class="follow-toggle" title="${followLabel} live output"><input type="checkbox" data-field="log-follow" data-log-scope="${scope}" ${viewer.following ? "checked" : ""}/><span></span>${followLabel}</label><span class="log-live-state ${viewer.status}"><i></i>${statusLabel}</span></div>`;
+  const controls = `<div class="logs-controls panel">${sourceControl}${sourceFields}<label class="field compact-field"><span>Since</span><select data-field="log-since" data-log-scope="${scope}" ${sinceDisabled ? "disabled" : ""}>${renderLogSinceOptions(viewer.since)}</select></label><label class="field compact-field log-lines-field"><span>Lines</span><select data-field="log-lines" data-log-scope="${scope}">${renderLogLineOptions(viewer.lines)}</select></label><button class="button button-primary logs-run" data-action="load-log-viewer" data-log-scope="${scope}" ${activeOperation() ? "disabled" : ""}>${icon("refresh")} Load logs</button><label class="follow-toggle" title="${followLabel} live output"><input type="checkbox" data-field="log-follow" data-log-scope="${scope}" ${viewer.following ? "checked" : ""}/><span></span>${followLabel}</label><span class="log-live-state ${viewer.status}"><i></i>${statusLabel}</span></div>`;
   const panel = `<div class="panel log-panel ${embedded ? "container-log-panel" : ""}"><div class="log-head"><div><div class="panel-kicker">${escapeHtml(logKicker(viewer.target))}</div><h2>${escapeHtml(viewer.target.label)}</h2><small class="log-line-count" data-log-count="${scope}">${lineCount} ${lineCount === 1 ? "line" : "lines"}</small></div><div class="log-actions"><label class="log-search"><span>${icon("search")}</span><input data-field="log-query" data-log-scope="${scope}" value="${escapeHtml(viewer.query)}" placeholder="Search output…"/><select data-field="log-severity" data-log-scope="${scope}"><option value="all" ${viewer.severity === "all" ? "selected" : ""}>All levels</option><option value="error" ${viewer.severity === "error" ? "selected" : ""}>Errors</option><option value="warn" ${viewer.severity === "warn" ? "selected" : ""}>Warnings</option></select></label><button class="icon-button" data-action="copy-log-viewer" data-log-scope="${scope}" title="Copy logs">${icon("copy")}</button><button class="icon-button" data-action="clear-log-viewer" data-log-scope="${scope}" title="Clear logs">${icon("trash")}</button></div></div><pre class="log-output" data-log-output="${scope}">${escapeHtml(filteredLogs(viewer))}</pre></div>`;
   return `<section class="logs-workspace ${embedded ? "embedded-log-workspace" : ""}">${controls}${panel}</section>`;
 }
@@ -886,51 +884,6 @@ function renderCommandResults(): string {
 
 function renderUnsupported(title: string, copy: string): string {
   return renderUnsupportedView(title, copy);
-}
-
-function renderTransferToast(): string {
-  if (!transfer) return "";
-  const percent = transfer.totalBytes ? transfer.completedBytes / transfer.totalBytes * 100 : 0;
-  return `<div class="transfer-toast" data-transfer-direction="${transfer.direction}"><span class="transfer-icon" data-transfer-icon>${icon(transfer.direction === "upload" ? "upload" : "download")}</span><div><strong data-transfer-label>${transfer.direction === "upload" ? "Uploading" : "Downloading"}</strong><span data-transfer-path>${escapeHtml(transfer.path)}</span></div><div class="transfer-progress"><div>${meter(percent, "coral")}</div><small data-transfer-bytes>${formatBytes(transfer.completedBytes)} / ${formatBytes(transfer.totalBytes)}</small></div><button class="transfer-cancel" type="button" data-action="cancel-transfer">Cancel</button></div>`;
-}
-
-function syncTransferToast(): void {
-  const toast = root.querySelector<HTMLElement>(".transfer-toast");
-  const markup = transfer && !transfer.done ? renderTransferToast() : "";
-  if (toast) {
-    if (!transfer || transfer.done) {
-      toast.remove();
-      return;
-    }
-    if (toast.dataset.transferDirection !== transfer.direction) {
-      toast.dataset.transferDirection = transfer.direction;
-      const iconContainer = toast.querySelector<HTMLElement>("[data-transfer-icon]");
-      if (iconContainer) iconContainer.innerHTML = icon(transfer.direction === "upload" ? "upload" : "download");
-    }
-    const percent = transfer.totalBytes ? transfer.completedBytes / transfer.totalBytes * 100 : 0;
-    const label = toast.querySelector<HTMLElement>("[data-transfer-label]");
-    const path = toast.querySelector<HTMLElement>("[data-transfer-path]");
-    const meterFill = toast.querySelector<HTMLElement>(".meter-fill");
-    const bytes = toast.querySelector<HTMLElement>("[data-transfer-bytes]");
-    if (label) label.textContent = transfer.direction === "upload" ? "Uploading" : "Downloading";
-    if (path) path.textContent = transfer.path;
-    if (meterFill) meterFill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
-    if (bytes) bytes.textContent = `${formatBytes(transfer.completedBytes)} / ${formatBytes(transfer.totalBytes)}`;
-    return;
-  }
-  if (!markup) return;
-  const appNotification = root.querySelector<HTMLElement>(".app-toast");
-  if (appNotification) appNotification.insertAdjacentHTML("beforebegin", markup);
-  else root.insertAdjacentHTML("beforeend", markup);
-}
-
-function dismissTransferToast(transferId: string): void {
-  if (transferDismissTimer !== undefined) window.clearTimeout(transferDismissTimer);
-  transferDismissTimer = window.setTimeout(() => {
-    if (transfer?.transferId !== transferId || !transfer.done) return;
-    transfer = null;
-    syncTransferToast();
-  }, 1600);
 }
 
 function renderAppToast(): string {
@@ -1064,11 +1017,14 @@ function finishTextInput(value: string | null): void {
 function renderHostKeyModal(): string {
   const prompt = hostKeyPrompt;
   if (!prompt) return "";
+  // Вопрос мог понадобиться операции другого сервера, а не того, что открыт.
+  const profile = snapshot.servers.find((server) => server.id === prompt.serverId);
+  const neededBy = profile ? `Needed to reach <strong data-host-key-server>${escapeHtml(profile.name)}</strong>: ` : "";
   if (prompt.unknown) {
     const unknown = prompt.unknown;
     return renderModalShell(
       "First connection to this server",
-      `${escapeHtml(unknown.host)}:${unknown.port} is not yet saved in <code>~/.ssh/known_hosts</code>.`,
+      `${neededBy}${escapeHtml(unknown.host)}:${unknown.port} is not yet saved in <code>~/.ssh/known_hosts</code>.`,
       `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Review the server's fingerprint before trusting it.</strong><p>servmgrbox never trusts a first-contact host key silently. Verify this fingerprint through a trusted channel before it is added to your known hosts.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Key type</span><code>${escapeHtml(unknown.keyType)}</code></div><div><span>Fingerprint</span><code>${escapeHtml(unknown.fingerprint)}</code></div></div><p class="security-footnote">Trusting adds this key to <code>~/.ssh/known_hosts</code>; future changes will be flagged.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust key &amp; connect</button></div></div>`,
       "modal-security",
     );
@@ -1080,7 +1036,7 @@ function renderHostKeyModal(): string {
     : `<code>Unavailable</code>`;
   return renderModalShell(
     "SSH host identity changed",
-    `${escapeHtml(mismatch.host)}:${mismatch.port} presented a different ${escapeHtml(mismatch.keyType)} host key.`,
+    `${neededBy}${escapeHtml(mismatch.host)}:${mismatch.port} presented a different ${escapeHtml(mismatch.keyType)} host key.`,
     `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Verify this change before continuing.</strong><p>A changed host key can be expected after a server rebuild, but it can also indicate that another machine is intercepting the connection.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Previously trusted</span>${oldKeys}</div><div><span>Presented now</span><code>${escapeHtml(mismatch.newFingerprint)}</code></div></div><p class="security-footnote">Confirm the new fingerprint through a trusted channel before replacing the saved entry in <code>~/.ssh/known_hosts</code>.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust new key & connect</button></div></div>`,
     "modal-security",
   );
@@ -1412,7 +1368,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
       await openEditor(editorPath);
       break;
     case "editor-overwrite": await overwriteEditorConflict(); break;
-    case "cancel-transfer": cancelTransfer(); break;
     case "save-and-test": { const form = root.querySelector<HTMLFormElement>('form[data-form="server"]'); if (form) await saveServerForm(form, true); break; }
     case "refresh": composeProjectsServerId = null; await loadActiveView(false, true); break;
     case "load-more": await loadMoreActiveView(); break;
@@ -1705,15 +1660,14 @@ async function duplicateServer(serverId: string): Promise<void> {
 }
 
 /**
- * Показывает исход действия, начатого на сервере, с которого пользователь уже
- * ушёл. Окна и списки текущего сервера не трогаются, а в сообщении назван
- * сервер, к которому оно относится: иначе итог чужого действия выглядел бы
- * как событие на сервере, открытом сейчас.
+ * Сообщает исход действия, начатого на сервере, с которого пользователь уже
+ * ушёл. Экран открытого сервера не трогается: сообщение попадает в список
+ * операций каркаса вместе с именем своего сервера. Ошибку действия, которую
+ * очередь операций уже записала сама, повторять не нужно.
  */
-function reportForOtherServer(serverId: string, message: string): void {
-  const name = snapshot.servers.find((server) => server.id === serverId)?.name ?? "another server";
-  errorMessage = `On ${name}: ${message}`;
-  render();
+function reportForOtherServer(serverId: string, outcome: unknown): void {
+  if (outcome instanceof OperationCancelledError || isRecordedFailure(outcome)) return;
+  reportOutcome({ serverId, message: typeof outcome === "string" ? outcome : errorText(outcome), failed: true });
 }
 
 /**
@@ -1756,7 +1710,7 @@ async function saveCronForm(form: HTMLFormElement): Promise<void> {
     if (result.status !== "done") showOutcome(serverId, cronConflictMessage(result));
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
     cronFormError = errorText(error);
     if (modal === "cron") render(); else setError(error);
   }
@@ -1779,9 +1733,9 @@ async function runCronAction(id: string, action: string): Promise<void> {
   } catch (error) {
     // Сначала показываем, что на сервере сейчас, затем причину отказа.
     if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
     if (activeView === "cron") await loadActiveView();
-    if (activeServerId === serverId) setError(error); else reportForOtherServer(serverId, errorText(error));
+    if (activeServerId === serverId) setError(error); else reportForOtherServer(serverId, error);
   }
 }
 
@@ -1845,7 +1799,7 @@ async function changeAccount(serverId: string, name: string, done: () => string,
     else if (result.status === "done" && activeServerId === serverId) showToast(done());
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
     setError(error);
   }
 }
@@ -2153,7 +2107,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
       case "processes": {
         const nextProcesses = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: Math.max(PROCESS_PAGE_SIZE, processes.length) });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
-        processes = nextProcesses.items; processesHasMore = nextProcesses.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation) void loadActiveView(); }, 5_000); break;
+        processes = nextProcesses.items; processesHasMore = nextProcesses.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 5_000); break;
       }
       case "services": {
         const nextServices = await invokeCommand<Page<ServiceInfo>>("get_services", { serverId, offset: 0, limit: Math.max(SERVICE_PAGE_SIZE, services.length) });
@@ -2198,7 +2152,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
       case "network": {
         const nextPorts = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: Math.max(PORT_PAGE_SIZE, ports.length) });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
-        ports = nextPorts.items; portsHaveMore = nextPorts.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation) void loadActiveView(); }, 8_000); break;
+        ports = nextPorts.items; portsHaveMore = nextPorts.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 8_000); break;
       }
       case "cron": {
         const next = await invokeCommand<CronJob[]>("get_cron_jobs", { serverId });
@@ -2301,9 +2255,9 @@ async function loadDashboard(serverId: string, version: number, view: View): Pro
 async function invokeDashboard(serverId: string): Promise<DashboardCard[]> {
   let timedOut = false;
   const request = invokeCommand<DashboardCard[]>("get_dashboard", { serverId });
-  const operationId = activeOperation?.id;
+  const operationId = activeOperation()?.id;
   const timeout = window.setTimeout(() => {
-    if (!operationId || activeOperation?.id !== operationId) return;
+    if (!operationId || activeOperation()?.id !== operationId) return;
     timedOut = true;
     cancelCurrentOperation(operationId);
   }, DASHBOARD_OVERVIEW_TIMEOUT_MS);
@@ -2371,7 +2325,7 @@ async function loadDockerSection(expand: boolean, expectedServerId = activeServe
 }
 
 async function loadMoreActiveView(): Promise<void> {
-  if (!activeServerId || activeOperation) return;
+  if (!activeServerId || activeOperation()) return;
   const serverId = activeServerId;
   const view = activeView;
   const version = navigationVersion;
@@ -2572,10 +2526,15 @@ async function uploadLocalFolder(): Promise<void> {
   for (const path of selected) await transferUpload(path);
 }
 
+/** Имя файла или папки без пути: так передача называется в списке операций. */
+function baseName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
 /**
- * Загружает файл или папку в текущий каталог сервера. Сервер и каталог
- * запоминаются до первого вызова: вопрос о замене и повторная загрузка
- * относятся к ним, даже если пользователь за это время открыл другой сервер.
+ * Ставит загрузку файла или папки в очередь сервера. Несколько загрузок идут
+ * одна за другой; уход с экрана или с сервера их не останавливает, а ход и
+ * отмена каждой — в списке операций каркаса.
  */
 async function transferUpload(localPath: string): Promise<void> {
   if (!activeServerId) return;
@@ -2583,53 +2542,43 @@ async function transferUpload(localPath: string): Promise<void> {
   const targetPath = remotePath;
   const stillHere = (): boolean => activeServerId === serverId && remotePath === targetPath;
   const refresh = async (): Promise<void> => { if (stillHere()) await loadFiles(); };
-  /** Отмена пришла от бэкенда; часть файлов папки могла быть уже записана, поэтому список перечитывается. */
-  const cancelled = async (): Promise<void> => {
-    transfer = null;
-    syncTransferToast();
-    showToast("Upload cancelled. Files that were already uploaded stay on the server.", "info");
-    await refresh().catch(() => undefined);
+  const isConflict = (error: unknown): boolean => errorKind(error) === "uploadConflict";
+  /** Вопрос «заменить?» — не неудача: пока на него не ответили, итога у загрузки нет. */
+  const upload = (overwrite: boolean): Promise<TransferProgress> => invokeCommand<TransferProgress>(
+    "upload_path",
+    { serverId, localPath, remotePath: targetPath, overwrite },
+    { subject: baseName(localPath), expects: overwrite ? undefined : isConflict },
+  );
+  /** Итог прерванной или неудачной загрузки уже в списке операций; здесь только то, что нужно этому экрану. */
+  const failed = (error: unknown): void => {
+    if (error instanceof OperationCancelledError) {
+      // Часть файлов папки могла быть уже записана; список перечитает прослойка клиента.
+      if (error.outcome === "interrupted" && stillHere()) showToast("Upload cancelled. Files that were already uploaded stay on the server.", "info");
+    } else if (activeServerId === serverId) setError(error);
   };
-  transfer = { transferId: "pending", direction: "upload", path: localPath, completedBytes: 0, totalBytes: 0, completedFiles: 0, totalFiles: 0, done: false };
-  syncTransferToast();
   try {
-    transfer = await invokeCommand<TransferProgress>("upload_path", { serverId, localPath, remotePath: targetPath, overwrite: false });
+    await upload(false);
     await refresh();
   } catch (error) {
-    if (error instanceof OperationCancelledError) { await cancelled(); return; }
-    const conflict = error !== null && typeof error === "object" && (error as { kind?: unknown }).kind === "uploadConflict"
-      ? error as { paths?: unknown; count?: unknown }
-      : null;
-    if (conflict) {
-      const paths = Array.isArray(conflict.paths) ? conflict.paths.filter((path): path is string => typeof path === "string") : [];
-      const count = typeof conflict.count === "number" ? conflict.count : paths.length;
-      const listed = paths.map((path) => `• ${path}`).join("\n");
-      const remaining = count > paths.length ? `\n…and ${count - paths.length} more.` : "";
-      // Вопрос о замене задаётся только на том сервере и в той папке, куда шла загрузка.
-      const agreed = stillHere()
-        && await confirm(`${count} remote ${count === 1 ? "file already exists" : "files already exist"}. Replace ${count === 1 ? "it" : "them"}?\n${listed}${remaining}`, { title: "Replace remote files?", kind: "warning" })
-        && stillHere();
-      if (agreed) {
-        try {
-          transfer = await invokeCommand<TransferProgress>("upload_path", { serverId, localPath, remotePath: targetPath, overwrite: true });
-          await refresh();
-        } catch (retryError) {
-          if (retryError instanceof OperationCancelledError) { await cancelled(); return; }
-          transfer = { ...transfer, done: true, error: errorText(retryError) };
-          if (activeServerId === serverId) setError(retryError); else reportForOtherServer(serverId, errorText(retryError));
-        }
-      } else {
-        transfer = null;
-        if (activeServerId !== serverId) reportForOtherServer(serverId, `${count} ${count === 1 ? "file already exists" : "files already exist"} in ${targetPath}, so nothing was uploaded.`);
-      }
-    } else {
-      transfer = { ...transfer, done: true, error: errorText(error) };
-      if (activeServerId === serverId) setError(error); else reportForOtherServer(serverId, errorText(error));
+    if (!isConflict(error)) { failed(error); return; }
+    const conflict = error as { paths?: unknown; count?: unknown };
+    const paths = Array.isArray(conflict.paths) ? conflict.paths.filter((path): path is string => typeof path === "string") : [];
+    const count = typeof conflict.count === "number" ? conflict.count : paths.length;
+    const listed = paths.map((path) => `• ${path}`).join("\n");
+    const remaining = count > paths.length ? `\n…and ${count - paths.length} more.` : "";
+    // Вопрос о замене задаётся только на том сервере и в той папке, куда шла загрузка.
+    const here = stillHere();
+    const agreed = here
+      && await confirm(`${count} remote ${count === 1 ? "file already exists" : "files already exist"}. Replace ${count === 1 ? "it" : "them"}?\n${listed}${remaining}`, { title: "Replace remote files?", kind: "warning" })
+      && stillHere();
+    if (agreed) {
+      try {
+        await upload(true);
+        await refresh();
+      } catch (retryError) { failed(retryError); }
+    } else if (!here) {
+      reportForOtherServer(serverId, `${baseName(localPath)}: ${count} ${count === 1 ? "file already exists" : "files already exist"} in ${targetPath}, so nothing was uploaded.`);
     }
-  }
-  if (transfer?.done) {
-    syncTransferToast();
-    dismissTransferToast(transfer.transferId);
   }
 }
 
@@ -2656,16 +2605,10 @@ async function downloadRemote(path: string): Promise<void> {
     });
   }
   if (!localPath?.trim()) return;
+  const serverId = activeServerId;
   try {
-    transfer = await invokeCommand<TransferProgress>("download_path", { serverId: activeServerId, remotePath: path, localPath: localPath.trim() });
-    syncTransferToast();
-    dismissTransferToast(transfer.transferId);
-  } catch (error) { setError(error); }
-}
-
-function cancelTransfer(): void {
-  if (!transfer || transfer.done) return;
-  cancelCurrentOperation();
+    await invokeCommand<TransferProgress>("download_path", { serverId, remotePath: path, localPath: localPath.trim() }, { subject: file?.name ?? baseName(path) });
+  } catch (error) { if (activeServerId === serverId) setError(error); }
 }
 
 async function runProcessAction(pid: number, force: boolean): Promise<void> {
@@ -2873,7 +2816,7 @@ async function startLogFollowing(viewer: LogViewerState, scope: "workspace" | "c
     viewer.status = "polling";
     render();
     clearRefreshTimer();
-    refreshTimer = window.setInterval(() => { if (!activeOperation) void loadLogSnapshot(viewer, scope, false); }, 2_500);
+    refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadLogSnapshot(viewer, scope, false); }, 2_500);
     return;
   }
   const sessionId = crypto.randomUUID();
@@ -3113,10 +3056,10 @@ async function runFirewallAction(action: string, port?: number, protocol?: strin
     else if (action === "enable") showToast("Firewall enabled, SSH access confirmed");
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
-    if (!here()) { reportForOtherServer(serverId, errorText(error)); return; }
+    if (!here()) { reportForOtherServer(serverId, error); return; }
     // Сначала показываем, что на сервере сейчас, затем причину отказа.
     if (onTab()) await loadAdministrationTab();
-    if (here()) setError(error); else reportForOtherServer(serverId, errorText(error));
+    if (here()) setError(error); else reportForOtherServer(serverId, error);
   }
 }
 
@@ -3146,7 +3089,7 @@ async function addAuthorizedKey(): Promise<void> {
     else if (result.status === "changed") showOutcome(serverId, keyFileChangedMessage);
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) reportForOtherServer(serverId, errorText(error)); else setError(error);
+    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
   }
 }
 
@@ -3177,7 +3120,7 @@ async function removeAuthorizedKey(id: string): Promise<void> {
     if (message) showOutcome(serverId, message);
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) reportForOtherServer(serverId, errorText(error)); else setError(error);
+    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
   }
 }
 
@@ -3406,11 +3349,6 @@ async function installEventListeners(): Promise<void> {
       }
     }
   }));
-  terminalUnlisteners.push(await listen<TransferProgress>("transfer-progress", (event) => {
-    transfer = event.payload;
-    syncTransferToast();
-    if (event.payload.done) dismissTransferToast(event.payload.transferId);
-  }));
   terminalUnlisteners.push(await listen<{ paths?: string[] }>("tauri://drag-drop", (event) => {
     if (activeView !== "files" || !event.payload?.paths?.length) return;
     for (const path of event.payload.paths) void transferUpload(path);
@@ -3504,7 +3442,6 @@ connectLegacy({
   duplicateServer,
   deleteServer,
   openVault: () => { credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "security"; render(); },
-  cancelOperation: () => { cancelCurrentOperation(); },
   dismissError: () => { errorMessage = ""; render(); },
   reload: loadServers,
 });

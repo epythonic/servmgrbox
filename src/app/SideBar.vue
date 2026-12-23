@@ -50,8 +50,8 @@ const actions = computed<MenuItem<ServerAction>[]>(() => [
 /** Выполняет действие из меню сервера. */
 function run(action: ServerAction): void {
   if (action === "connect") workspace.connect(server.id);
-  else if (action === "disconnect") workspace.disconnect(server.id);
-  else if (action === "close") workspace.closeTab(server.id);
+  else if (action === "disconnect") void workspace.disconnect(server.id);
+  else if (action === "close") void workspace.closeTab(server.id);
   else useLegacy().editServer(server.id);
 }
 

@@ -10,6 +10,10 @@ import { computed, nextTick, ref, watch } from "vue";
 import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
+import { dropQueuedOperations, workOf } from "@/shared/api/operations";
+import { i18n } from "@/shared/i18n";
+import { isRemoteCommand } from "@/shared/lib/operation-queue";
+import { confirmAction } from "@/shared/ui/confirm";
 import { createLatestSaver } from "@/shared/lib/latest-saver";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
 import { defaultSection, isSectionId, type SectionId } from "@/shared/sections";
@@ -98,18 +102,60 @@ export const useWorkspace = defineStore("workspace", () => {
     if (!go(neighbour)) activeId.value = null;
   }
 
-  /** Закрывает вкладку вместе с подключением и терминалами сервера. */
-  function closeTab(serverId: string): void {
-    if (legacy.value.dialogOpen) return;
+  /**
+   * Спрашивает, можно ли расстаться с сервером, на котором есть действия или
+   * передачи. После согласия ожидающие операции отменяются как не начатые, а
+   * идущая доходит до конца на своём соединении: обрывать её нельзя.
+   * `false` — пользователь остался.
+   */
+  async function leaveWork(serverId: string, confirmLabel: string): Promise<boolean> {
+    const work = workOf(serverId);
+    if (!work.length) return true;
+    const { t } = i18n.global;
+    const names = (state: "running" | "queued"): string => work
+      .filter((operation) => operation.state === state)
+      .map(({ command, subject }) => {
+        const name = isRemoteCommand(command) ? t(`operations.names.${command}`) : command;
+        return subject ? `${name} · ${subject}` : name;
+      })
+      .join(", ");
+    const [running, queued] = [names("running"), names("queued")];
+    const agreed = await confirmAction({
+      title: t("operations.confirmLeave.title", { server: activeServerName(serverId) }),
+      text: [
+        ...(running ? [t("operations.confirmLeave.running", { names: running })] : []),
+        ...(queued ? [t("operations.confirmLeave.queued", { names: queued })] : []),
+        t("operations.confirmLeave.text"),
+      ],
+      confirmLabel,
+      cancelLabel: t("operations.confirmLeave.stay"),
+    });
+    if (agreed) dropQueuedOperations(serverId);
+    return agreed;
+  }
+
+  /** Имя сервера для вопроса. */
+  function activeServerName(serverId: string): string {
+    return legacy.value.servers.find((server) => server.id === serverId)?.name ?? serverId;
+  }
+
+  /** Закрывает вкладку вместе с подключением и терминалами сервера. `false` — вкладка осталась. */
+  async function closeTab(serverId: string): Promise<boolean> {
+    if (legacy.value.dialogOpen) return false;
+    if (!(await leaveWork(serverId, i18n.global.t("operations.confirmLeave.closeTab")))) return false;
+    // Пока пользователь отвечал, могло открыться окно старого кода.
+    if (legacy.value.dialogOpen) return false;
     const wasOpened = opened.value.has(serverId);
     removeTab(serverId);
     setOpened(serverId, false);
     if (wasOpened) void useLegacy().disconnect(serverId);
+    return true;
   }
 
   /** Отключает сервер, оставляя вкладку. */
-  function disconnect(serverId: string): void {
+  async function disconnect(serverId: string): Promise<void> {
     if (legacy.value.dialogOpen) return;
+    if (!(await leaveWork(serverId, i18n.global.t("operations.confirmLeave.disconnect"))) || legacy.value.dialogOpen) return;
     setOpened(serverId, false);
     void useLegacy().disconnect(serverId);
   }
@@ -164,7 +210,11 @@ export const useWorkspace = defineStore("workspace", () => {
     });
     // Подключение закрыто: сервер изменили, сменили мастер-пароль или убрали
     // промежуточный сервер. Снова подключаться без просьбы нельзя.
-    onConnectionClosed((serverId) => { setOpened(serverId, false); });
+    // Ожидающие операции этого сервера открыли бы подключение заново, поэтому они не начнутся.
+    onConnectionClosed((serverId) => {
+      setOpened(serverId, false);
+      dropQueuedOperations(serverId);
+    });
     // Прочитанное состояние не нужно тут же записывать обратно.
     await nextTick();
     restored.value = true;

@@ -13,13 +13,17 @@ import { useSettings } from "@/features/settings/store";
 import { legacy, mountLegacy, useLegacy } from "@/legacy/bridge";
 import { getStartupError } from "@/shared/api/backend";
 import type { StartupError } from "@/shared/api/models";
-import { platform } from "@/shared/api/window";
+import { operations, watchTransfers } from "@/shared/api/operations";
+import { onCloseRequested, platform } from "@/shared/api/window";
 import { errorText } from "@/shared/lib/error-text";
 import { saveFailure } from "@/shared/lib/save-failure";
 import AppButton from "@/shared/ui/AppButton.vue";
+import { confirmAction, dismissConfirm } from "@/shared/ui/confirm";
+import ConfirmDialog from "@/shared/ui/ConfirmDialog.vue";
 import AppHeader from "./AppHeader.vue";
 import CommandPalette from "./CommandPalette.vue";
 import OperationBar from "./OperationBar.vue";
+import { useOperationTexts } from "./operations";
 import { shortcutFor } from "./shortcuts";
 import SideBar from "./SideBar.vue";
 import StartupErrorScreen from "./StartupErrorScreen.vue";
@@ -28,6 +32,7 @@ import { useWorkspace } from "./workspace";
 const { t } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
+const { titleOf } = useOperationTexts();
 const stage = useTemplateRef("stage");
 
 const startupError = shallowRef<StartupError | null>(null);
@@ -42,7 +47,27 @@ const blocked = computed(() => legacy.value.dialogOpen);
 // Вопрос старого кода мог появиться позже окна каркаса: ответ сервера пришёл,
 // когда палитра уже открыта. Окно каркаса лежит в верхнем слое и заслонило бы
 // вопрос, а Escape, которым его закрывают, ответил бы на вопрос отказом.
-watch(blocked, (value) => { if (value) overlay.value = null; });
+watch(blocked, (value) => {
+  if (!value) return;
+  overlay.value = null;
+  dismissConfirm();
+});
+
+/**
+ * Можно ли закрыть окно. Действие, идущее на сервере, закрытие прервёт, и чем
+ * оно кончилось, уже никто не узнает, поэтому сначала вопрос. Чтения и то, что
+ * только ждёт очереди, закрытию не мешают.
+ */
+async function mayClose(): Promise<boolean> {
+  const running = operations.value.active.filter((operation) => operation.state === "running" && operation.kind !== "read");
+  if (!running.length) return true;
+  return confirmAction({
+    title: t("operations.confirmQuit.title"),
+    text: [t("operations.confirmQuit.text", { names: running.map(titleOf).join(", ") })],
+    confirmLabel: t("operations.confirmQuit.quit"),
+    cancelLabel: t("operations.confirmQuit.stay"),
+  });
+}
 
 /** Готовит приложение к работе. */
 async function start(): Promise<void> {
@@ -50,6 +75,8 @@ async function start(): Promise<void> {
     startupError.value = await getStartupError();
     if (startupError.value || !stage.value) return;
     await settings.load();
+    await watchTransfers();
+    await onCloseRequested(mayClose);
     await mountLegacy(stage.value);
     await workspace.restore();
   } catch (error) {
@@ -133,6 +160,7 @@ onBeforeUnmount(() => {
     <OperationBar v-if="ready" />
     <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" />
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="openVault" />
+    <ConfirmDialog />
   </div>
 </template>
 

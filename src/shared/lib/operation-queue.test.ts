@@ -168,6 +168,8 @@ describe("actions", () => {
     calls[1]?.answer("ok");
     await expect(second).resolves.toBe("ok");
     expect(outcomes()).toEqual(["service_action:done", "service_action:failed"]);
+    expect(queue.recorded(await first.catch((error: unknown) => error))).toBe(true);
+    expect(queue.recorded(new Error("unit not found"))).toBe(false);
     expect(queue.view().results[1]).toMatchObject({ message: "unit not found", serverId: "a", seen: false });
   });
 
@@ -200,6 +202,7 @@ describe("actions", () => {
     expect(calls[0]?.wanted()).toBe(false);
     calls[0]?.fail(backendCancelled);
     await expect(restart).rejects.toBeInstanceOf(OperationCancelledError);
+    await expect(restart).rejects.toMatchObject({ outcome: "interrupted" });
     expect(outcomes()).toEqual(["service_action:interrupted"]);
     expect(queue.view().results[0]?.seen).toBe(false);
   });

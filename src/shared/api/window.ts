@@ -24,9 +24,19 @@ export function toggleMaximizeWindow(): Promise<void> {
   return getCurrentWindow().toggleMaximize();
 }
 
-/** Закрывает окно, а с ним и приложение. */
+/** Закрывает окно, а с ним и приложение. Перед этим срабатывает `onCloseRequested`. */
 export function closeWindow(): Promise<void> {
   return getCurrentWindow().close();
+}
+
+/**
+ * Спрашивает разрешения перед закрытием окна: кнопкой своей шапки, системной
+ * кнопкой или клавишами. `mayClose` отвечает `false`, и окно остаётся.
+ */
+export async function onCloseRequested(mayClose: () => Promise<boolean>): Promise<void> {
+  await getCurrentWindow().onCloseRequested(async (event) => {
+    if (!(await mayClose())) event.preventDefault();
+  });
 }
 
 /** Меняет масштаб всего окна; `percent` — в процентах, 100 — обычный. */

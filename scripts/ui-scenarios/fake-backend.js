@@ -10,6 +10,8 @@
  *   __fake.hold(command)                      задержать ответ на команду
  *   __fake.release(command)                   отпустить задержанный ответ
  *   __fake.emit(event, payload)               послать интерфейсу событие Tauri
+ *   __fake.busy()                             сколько команд сейчас выполняется, не считая задержанных
+ *   __fake.locked = true                      «запереть» хранилище паролей
  */
 (() => {
   const now = new Date().toISOString();
@@ -30,8 +32,12 @@
     settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
     /** Ошибка, с которой «запустилось» приложение. */
     startupError: null,
-    /** Сколько ближайших подписок на события Tauri завершится ошибкой. */
-    failListen: 0,
+    /** Хранилище паролей заперто: команды к серверам отвечают просьбой о мастер-пароле. */
+    locked: false,
+    /** Команды, которые сейчас выполняются; задержанные сценарием не считаются. */
+    running: 0,
+    /** Событие Tauri, ближайшая подписка на которое завершится ошибкой. */
+    failListen: null,
     /** Сохранённые серверы. */
     servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
     /** Возможности «сервера»: их читает обзор. */
@@ -54,8 +60,8 @@
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
     /** Единственная вкладка прошлого запуска стоит на терминале. */
     terminal: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "terminal" }], activeServerId: "s1" }; },
-    /** Первая подписка на события бэкенда не удалась. */
-    noEvents: () => { fake.failListen = 1; },
+    /** Старым экранам не удалось подписаться на события бэкенда. */
+    noEvents: () => { fake.failListen = "log-stream-output"; },
     /** Сервер без systemd и контейнеров. */
     bare: () => { Object.assign(fake.capabilities, { systemd: false, docker: false, podman: false, packageManager: "apk" }); },
   };
@@ -75,6 +81,8 @@
   };
   /** Посылает интерфейсу событие так, как это сделал бы Tauri (например, перетаскивание файла в окно). */
   fake.emit = (event, payload) => fake.listeners[event]?.({ event, id: 1, payload });
+  /** Сколько команд выполняется. Ноль значит, что интерфейс дождался всех ответов, кроме задержанных сценарием. */
+  fake.busy = () => fake.running;
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
 
@@ -96,7 +104,8 @@
       else fake.servers.push(server);
       return { server: structuredClone(server), invalidatedServerIds: known ? [server.id] : [] };
     },
-    get_credential_status: () => ({ configured: true, unlocked: true }),
+    get_credential_status: () => ({ configured: true, unlocked: !fake.locked }),
+    unlock_credentials: () => { fake.locked = false; return { configured: true, unlocked: true }; },
     connect_server: ({ serverId }) => ({ serverId, connectedAt: now }),
     disconnect_server: () => null,
     cancel_operation: () => null,
@@ -164,13 +173,21 @@
     convertFileSrc: (path) => path,
     invoke: async (command, args) => {
       fake.calls.push({ command, args });
-      if (command === "plugin:event|listen" && fake.failListen > 0) { fake.failListen -= 1; throw "event.listen not allowed"; }
+      if (command === "plugin:event|listen" && fake.failListen === args.event) { fake.failListen = null; throw "event.listen not allowed"; }
       if (command === "plugin:event|listen") { fake.listeners[args.event] = window[`_${args.handler}`]; return args.handler; }
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;
-      if (fake.next[command]) { const once = fake.next[command]; delete fake.next[command]; return once(args ?? {}); }
-      if (!handlers[command]) { fake.unmocked.push(command); throw { kind: "message", message: `unmocked command ${command}` }; }
-      return handlers[command](args ?? {});
+      // Ответ приходит не в том же тике, что и вызов: так сценарий видит операцию в строке, как при настоящем бэкенде.
+      fake.running += 1;
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (fake.locked && args?.operationId) throw { kind: "masterPasswordRequired", message: "Unlock the credential vault" };
+        if (fake.next[command]) { const once = fake.next[command]; delete fake.next[command]; return once(args ?? {}); }
+        if (!handlers[command]) { fake.unmocked.push(command); throw { kind: "message", message: `unmocked command ${command}` }; }
+        return handlers[command](args ?? {});
+      } finally {
+        fake.running -= 1;
+      }
     },
   };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => undefined };

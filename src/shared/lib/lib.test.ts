@@ -1,6 +1,7 @@
 /** Проверки общих функций: поиск в любой раскладке, запись состояния, время операции. */
 import { describe, expect, it, vi } from "vitest";
 import { errorText } from "./error-text";
+import { formatBytes } from "./format-bytes";
 import { formatElapsed } from "./format-duration";
 import { matchesQuery, swapLayout } from "./keyboard-layout";
 import { createLatestSaver } from "./latest-saver";
@@ -66,5 +67,17 @@ describe("formatting", () => {
     expect(errorText(new Error("boom"))).toBe("boom");
     expect(errorText("plain")).toBe("plain");
     expect(errorText(undefined)).toBe("undefined");
+  });
+});
+
+describe("amount of data", () => {
+  it("is shown with at most three digits", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(10 * 1024 * 1024)).toBe("10 MB");
+    expect(formatBytes(123.4 * 1024 * 1024)).toBe("123 MB");
+    expect(formatBytes(3 * 1024 ** 4)).toBe("3 TB");
+    expect(formatBytes(5000 * 1024 ** 4)).toBe("5000 TB");
   });
 });

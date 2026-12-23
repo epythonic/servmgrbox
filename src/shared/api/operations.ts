@@ -85,6 +85,11 @@ export function reportOutcome(note: { serverId?: string; message: string; failed
   queue.report(note);
 }
 
+/** Эта ошибка уже записана в итоги как неудача действия: сообщать о ней второй раз не нужно. */
+export function isRecordedFailure(error: unknown): boolean {
+  return queue.recorded(error);
+}
+
 /** Убирает итог из списка. */
 export function dismissResult(resultId: string): void {
   queue.dismiss(resultId);

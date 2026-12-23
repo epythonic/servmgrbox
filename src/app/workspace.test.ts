@@ -4,10 +4,20 @@ import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
+import type { Operation } from "@/shared/lib/operation-queue";
+import { openConfirm } from "@/shared/ui/confirm";
 import { useWorkspace } from "./workspace";
 
 const backend = vi.hoisted(() => ({ getWorkspace: vi.fn(), saveWorkspace: vi.fn() }));
 vi.mock("@/shared/api/backend", () => backend);
+/** Операции серверов: тест сам говорит, какая работа не закончена. */
+const queue = vi.hoisted(() => ({ workOf: vi.fn<(serverId: string) => Operation[]>(() => []), dropQueuedOperations: vi.fn<(serverId: string) => void>() }));
+vi.mock("@/shared/api/operations", () => queue);
+
+/** Действие или передача сервера `b`. */
+function work(command: string, state: Operation["state"], subject?: string): Operation {
+  return { id: `${command}-${state}`, command, kind: "long", serverId: "b", subject, state, createdAt: 0, cancelling: false };
+}
 
 /** Сохранённый сервер; вкладкам важен только идентификатор. */
 function server(id: string): ServerProfile {
@@ -39,7 +49,6 @@ const commands = {
   duplicateServer: vi.fn(),
   deleteServer: vi.fn(),
   openVault: vi.fn(),
-  cancelOperation: vi.fn(),
   dismissError: vi.fn(),
   reload: vi.fn(),
 } satisfies LegacyCommands;
@@ -59,10 +68,11 @@ const threeTabs: WorkspaceState = { tabs: [{ serverId: "a", section: "overview" 
 describe("workspace", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    queue.workOf.mockReturnValue([]);
     backend.saveWorkspace.mockResolvedValue(undefined);
     setActivePinia(createPinia());
     connectLegacy(commands);
-    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), connected: new Set(), capabilities: new Map(), operation: null, dialogOpen: false, location: null });
+    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), connected: new Set(), capabilities: new Map(), dialogOpen: false, location: null });
   });
 
   // Мост общий на все проверки: прежнее хранилище не должно на него отвечать.
@@ -130,13 +140,63 @@ describe("workspace", () => {
   it("closes the connection together with the tab and shows the neighbour", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
-    workspace.closeTab("b");
+    await expect(workspace.closeTab("b")).resolves.toBe(true);
     expect(commands.disconnect).toHaveBeenCalledWith("b");
     expect(workspace.activeId).toBe("c");
-    workspace.closeTab("c");
-    workspace.closeTab("a");
+    await workspace.closeTab("c");
+    await workspace.closeTab("a");
     expect(workspace.activeId).toBeNull();
     expect(commands.disconnect).toHaveBeenCalledTimes(1);
+    expect(openConfirm.value).toBeNull();
+  });
+
+  it("asks before closing a tab whose server has unfinished work", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    queue.workOf.mockReturnValue([work("package_action", "running"), work("upload_path", "queued", "site.tar")]);
+
+    const staying = workspace.closeTab("b");
+    await nextTick();
+    expect(queue.workOf).toHaveBeenCalledWith("b");
+    expect(openConfirm.value?.title).toContain("b");
+    expect(openConfirm.value?.text.join(" ")).toContain("site.tar");
+    openConfirm.value?.answer(false);
+    await expect(staying).resolves.toBe(false);
+    expect(workspace.tabs.length).toBe(3);
+    expect(commands.disconnect).not.toHaveBeenCalled();
+    expect(queue.dropQueuedOperations).not.toHaveBeenCalled();
+
+    const leaving = workspace.closeTab("b");
+    await nextTick();
+    openConfirm.value?.answer(true);
+    await expect(leaving).resolves.toBe(true);
+    expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
+    expect(commands.disconnect).toHaveBeenCalledWith("b");
+    expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["a", "c"]);
+  });
+
+  it("asks before disconnecting from a server with unfinished work", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    queue.workOf.mockReturnValue([work("upload_path", "running", "site.tar")]);
+    const staying = workspace.disconnect("b");
+    await nextTick();
+    openConfirm.value?.answer(false);
+    await staying;
+    expect(workspace.showsLegacy).toBe(true);
+    const leaving = workspace.disconnect("b");
+    await nextTick();
+    openConfirm.value?.answer(true);
+    await leaving;
+    expect(workspace.showsLegacy).toBe(false);
+    expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
+    expect(commands.disconnect).toHaveBeenCalledWith("b");
+  });
+
+  it("drops the queue of a server whose connection the old code closed", async () => {
+    await start(threeTabs);
+    reportConnectionClosed("c");
+    expect(queue.dropQueuedOperations).toHaveBeenCalledWith("c");
   });
 
   it("does not reconnect on its own after the connection is gone", async () => {

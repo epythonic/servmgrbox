@@ -61,7 +61,28 @@
   const editorText = () => $(editorArea)?.value;
   const openEditor = async () => { await click("[data-file-edit]"); await until(() => $(editorArea), "the editor"); };
   const tab = (id) => `[data-tab="${id}"]`;
-  const idle = () => !$('[data-shell="cancel-operation"]');
+  /** Интерфейс дождался всех ответов. Задержанные сценарием команды не считаются: они и должны ждать. */
+  const idle = () => fake.busy() === 0;
+  /** Итоги в списке операций каркаса: по строке на итог, с именем сервера. */
+  const outcomes = () => [...document.querySelectorAll("[data-result]")].map((row) => row.textContent.replace(/\s+/g, " ").trim()).join("\n");
+  /** Открывает список операций, если он закрыт и есть что показать. */
+  const showOperations = async () => {
+    if ($('[data-shell="operation-list"]') || !$('[data-shell="operations"]')) return;
+    await click('[data-shell="operations"]');
+  };
+  /** Ждёт итога с таким текстом в списке операций и возвращает все итоги. */
+  const outcomeWith = async (part) => {
+    await until(() => { if (!$('[data-shell="operation-list"]')) $('[data-shell="operations"]')?.click(); return outcomes().includes(part); }, `the result "${part}" in the list of operations`);
+    return outcomes();
+  };
+  /** Убирает итоги и закрывает список: следующая проверка начинает с чистого. */
+  const clearOutcomes = async () => {
+    await showOperations();
+    $('[data-shell="clear-results"]')?.click();
+    await pause(30);
+    $('[data-shell="close-operations"]')?.click();
+    await pause(30);
+  };
   /** Открывает раздел в дереве каркаса. */
   const openSection = (id) => click(`[data-section="${id}"]`);
   /** Открывает сервер из списка и ждёт, пока он подключится. */
@@ -167,8 +188,10 @@
     const cancelButton = $('[data-shell="cancel-operation"]');
     check("editor: the operation offers Cancel while saving", Boolean(cancelButton));
     cancelButton?.click();
-    await pause();
-    check("editor: Cancel asked the backend to stop", fake.argsOf("cancel_operation").length > 0);
+    await until(() => $('[data-shell="confirm"]'), "the question before interrupting a running action");
+    check("editor: interrupting a save asks first", fake.argsOf("cancel_operation").every((args) => args.operationId !== lastWrite().operationId));
+    await click('[data-shell="confirm-yes"]');
+    check("editor: Cancel asked the backend to stop", fake.argsOf("cancel_operation").some((args) => args.operationId === lastWrite().operationId));
     fake.release("write_remote_file");
     await until(() => !$(editorArea), "the editor to close after the late cancel");
     check("editor: a save that finished after Cancel is treated as saved", fake.files["/etc/app.conf"].content === "cancelled late\n");
@@ -452,7 +475,9 @@
     await switchTo("s2");
     fake.release("firewall_action");
     await pause(200);
-    check("firewall: an outcome on another server names the server", notice().includes("On Test:") && notice().includes("turned off again"), notice());
+    const firewallOutcome = await outcomeWith("turned off again");
+    check("firewall: an outcome on another server names the server", firewallOutcome.includes("Test") && !notice().includes("turned off again"), firewallOutcome);
+    await clearOutcomes();
     await switchTo("s1");
   }
 
@@ -555,7 +580,7 @@
     await until(() => changes().length === 1, "the group change");
     check("accounts: the shown groups are sent for comparison", changes()[0].expected.join() === "docker,sudo" && changes()[0].groups.join() === "docker,sudo,audio", JSON.stringify(changes()[0]));
 
-    await until(() => $(act("groups", "alice")) && !$('[data-shell="cancel-operation"]'), "the refreshed list");
+    await until(() => $(act("groups", "alice")) && idle(), "the refreshed list");
     await click(act("groups", "alice"));
     await until(() => $(groupField), "the group form");
     await fill(groupField, "docker");
@@ -577,8 +602,9 @@
     await acceptDialog();
     await switchTo("s2");
     fake.release("account_action");
-    await until(() => notice().includes("On Test:"), "the outcome on another server");
-    check("accounts: an outcome on another server names the server", notice().includes("outcome is not known"), notice());
+    const groupOutcome = await outcomeWith("outcome is not known");
+    check("accounts: an outcome on another server names the server", groupOutcome.includes("Test") && !notice().includes("outcome is not known"), groupOutcome);
+    await clearOutcomes();
     await switchTo("s1");
 
     // Сервер меняют, пока после действия перечитывается список.
@@ -594,8 +620,9 @@
     await until(() => fake.argsOf("account_action").length === 2, "the lock");
     await switchTo("s2");
     fake.release("get_accounts");
-    await until(() => notice().includes("outcome is not known"), "the outcome after the switch");
-    check("accounts: an outcome that arrives during the refresh names its server", notice().includes("On Test:"), notice());
+    const lockOutcome = await outcomeWith("outcome is not known");
+    check("accounts: an outcome that arrives during the refresh names its server", lockOutcome.includes("Test") && !notice().includes("outcome is not known"), lockOutcome);
+    await clearOutcomes();
     await switchTo("s1");
   }
 
@@ -684,7 +711,9 @@
     await pause(200);
     check("upload: the replace question is not asked on another server", !$("[data-app-dialog]"), text("[data-app-dialog] h2"));
     check("upload: nothing is uploaded again after the server changed", uploads().length === before + 1, String(uploads().length - before));
-    check("upload: the outcome names the server it belongs to", notice().includes("On Test:") && notice().includes("nothing was uploaded"), notice());
+    const uploadOutcome = await outcomeWith("nothing was uploaded");
+    check("upload: the outcome names the server it belongs to", uploadOutcome.includes("Test") && uploadOutcome.includes("app.conf") && !notice().includes("nothing was uploaded"), uploadOutcome);
+    await clearOutcomes();
     if ($("[data-app-dialog]")) await declineDialog();
 
     // Отмена загрузки: часть файлов могла быть записана, поэтому список перечитывается.
@@ -721,7 +750,9 @@
     const cronReads = fake.argsOf("get_cron_jobs").length;
     fake.release("cron_action");
     await pause(200);
-    check("cron: the outcome on another server names the server", notice().includes("On Test:") && notice().includes("no longer in the crontab"), notice());
+    const cronOutcome = await outcomeWith("no longer in the crontab");
+    check("cron: the outcome on another server names the server", cronOutcome.includes("Test") && !notice().includes("no longer in the crontab"), cronOutcome);
+    await clearOutcomes();
     check("cron: the other server's view is not reloaded for it", fake.argsOf("get_cron_jobs").length === cronReads);
 
     // Ключи: вопрос о последнем ключе не задаётся на другом сервере.
@@ -749,7 +780,9 @@
     await switchTo("s2");
     fake.release("authorized_key_action");
     await pause(200);
-    check("keys: 'key file changed' on another server names the server", notice().includes("On Test:") && notice().includes("key file changed on the server"), notice());
+    const keyOutcome = await outcomeWith("key file changed on the server");
+    check("keys: 'key file changed' on another server names the server", keyOutcome.includes("Test") && !notice().includes("key file changed on the server"), keyOutcome);
+    await clearOutcomes();
   }
 
   /** Открывает интерфейс в отдельном кадре с заданным начальным состоянием. */
@@ -918,11 +951,194 @@
     bare.close();
   }
 
+  /** Операции: очередь, отмена, долгая работа и то, что остаётся в списке. */
+  async function operationScenarios() {
+    /** Строки списка операций в этом состоянии. */
+    const rows = (state) => [...document.querySelectorAll(`[data-operation][data-state="${state}"]`)];
+    const rowOf = (name) => [...document.querySelectorAll("[data-operation]")].find((row) => row.textContent.includes(name));
+    const listText = () => text('[data-shell="operation-list"]');
+    const cancelRequests = (operationId) => fake.argsOf("cancel_operation").filter((args) => args.operationId === operationId).length;
+    const cronJob = (id, hour) => ({ id: `user:${id}`, source: "crontab", user: "root", schedule: `0 ${hour} * * *`, command: `/usr/bin/${id}`, enabled: true, humanSchedule: `At 0${hour}:00`, editable: true });
+    const disableButtons = () => [...document.querySelectorAll('[data-cron-action="disable"]')];
+    const showCron = async () => { await openSection("cron"); await until(() => disableButtons().length === 2 && idle(), "the cron list"); };
+    fake.cron = [cronJob("backup", 2), cronJob("rotate", 3)];
+    await switchTo("s1");
+    await clearOutcomes();
+    await showFiles();
+
+    // Пять файлов: загружаются все, один за другим.
+    const before = uploads().length;
+    fake.hold("upload_path");
+    for (const name of ["a", "b", "c", "d", "e"]) await drop(`/local/${name}.bin`);
+    await showOperations();
+    check("operations: one upload runs and the rest wait their turn", uploads().length === before + 1 && rows("running").length === 1 && rows("queued").length === 4, `${uploads().length - before} sent, ${rows("queued").length} waiting`);
+    check("operations: the bar counts what runs and what waits", text('[data-shell="operation-summary"]') === "Running: 1, waiting: 4", text('[data-shell="operation-summary"]'));
+    check("operations: every transfer is named after its file and its server", ["a.bin", "c.bin", "e.bin", "Test"].every((part) => listText().includes(part)), listText());
+    const firstUpload = uploads().at(-1);
+    fake.emit("transfer-progress", { transferId: firstUpload.operationId, direction: "upload", path: "/local/a.bin", completedBytes: 512, totalBytes: 2048, completedFiles: 0, totalFiles: 1, done: false });
+    await pause(40);
+    check("operations: the progress of a transfer is shown on its own row", rowOf("a.bin").textContent.includes("512 B of 2 KB") && !rowOf("b.bin").textContent.includes("512 B") && text(".operation-bar .detail").includes("25%"), rowOf("a.bin").textContent);
+
+    rowOf("c.bin").querySelector('[data-shell="cancel-one"]').click();
+    await pause();
+    check("operations: a waiting upload is cancelled at once and never reaches the server", !$('[data-shell="confirm"]') && rows("queued").length === 3 && !rowOf("c.bin") && uploads().length === before + 1);
+
+    // Уход с сервера передачу не останавливает, а экраны того же сервера её не ждут.
+    await switchTo("s2");
+    check("operations: leaving the server does not cancel its transfers", rows("running").length === 1 && cancelRequests(firstUpload.operationId) === 0);
+    await switchTo("s1");
+    await showCron();
+    check("operations: a list is read while a transfer runs on the same server", rows("running").length === 1 && rows("queued").length === 3);
+
+    // Два действия подряд на одном сервере, и уход с экрана посреди первого.
+    const actions = fake.argsOf("cron_action").length;
+    fake.hold("cron_action");
+    disableButtons()[0].click();
+    await pause();
+    disableButtons()[1].click();
+    await pause();
+    check("operations: the second action waits for the first", fake.argsOf("cron_action").length === actions + 1 && rows("queued").some((row) => row.dataset.operation === "cron_action"), `${fake.argsOf("cron_action").length - actions} sent`);
+    const firstAction = fake.argsOf("cron_action").at(-1);
+    await showFiles();
+    await switchTo("s2");
+    check("operations: leaving the screen and the server cancels no action", cancelRequests(firstAction.operationId) === 0 && rows("running").some((row) => row.dataset.operation === "cron_action"));
+    fake.release("cron_action");
+    await until(() => fake.argsOf("cron_action").length === actions + 2, "the second action");
+    check("operations: the second action starts when the first is answered", true);
+
+    fake.release("upload_path");
+    await until(() => uploads().length === before + 4 && idle(), "the remaining uploads");
+    check("operations: the uploads go in the order they were dropped, without the cancelled one", uploads().slice(before).map((args) => args.localPath).join() === "/local/a.bin,/local/b.bin,/local/d.bin,/local/e.bin", uploads().slice(before).map((args) => args.localPath).join());
+    const finished = await outcomeWith("e.bin");
+    check("operations: what finished on another server is in the list with its server", finished.includes("Test") && finished.includes("Done"), finished);
+    check("operations: finished work needs no attention", text('[data-shell="operations"]').trim() === "List of operations", text('[data-shell="operations"]'));
+    await clearOutcomes();
+
+    // Неудача, пока список закрыт: отметка в строке и причина в списке.
+    await switchTo("s1");
+    await showCron();
+    fake.next.cron_action = () => { throw { kind: "message", message: "crontab: permission denied" }; };
+    disableButtons()[0].click();
+    await until(() => text('[data-shell="operations"]').includes("Need attention: 1"), "the mark of a failure nobody has seen");
+    check("operations: a failure is marked on the bar while the list is closed", !$('[data-shell="operation-list"]'));
+    await showOperations();
+    check("operations: the failure is in the list with its reason and its server", outcomes().includes("permission denied") && outcomes().includes("Test") && outcomes().includes("Failed"), outcomes());
+    await pause();
+    check("operations: the mark goes away once the list was opened", text('[data-shell="operations"]').trim() === "List of operations", text('[data-shell="operations"]'));
+    await click('[data-shell="close-operations"]');
+    await showOperations();
+    check("operations: a result stays after the list was closed and opened again", outcomes().includes("permission denied"));
+    await clearOutcomes();
+
+    // Отмена идущего действия спрашивает, и итог назван честно.
+    await showCron();
+    fake.hold("cron_action");
+    fake.next.cron_action = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    disableButtons()[0].click();
+    await pause();
+    const interruptedAction = fake.argsOf("cron_action").at(-1);
+    await click('[data-shell="cancel-operation"]');
+    await until(() => $('[data-shell="confirm"]'), "the question before interrupting an action");
+    check("operations: interrupting a running action warns about the state of the server", text('[data-shell="confirm"]').includes("intermediate state") && text('[data-shell="confirm"]').includes("Test"), text('[data-shell="confirm"]'));
+    await click('[data-shell="confirm-no"]');
+    check("operations: declining keeps the action running", cancelRequests(interruptedAction.operationId) === 0 && Boolean($('[data-shell="cancel-operation"]')));
+    await click('[data-shell="cancel-operation"]');
+    await click('[data-shell="confirm-yes"]');
+    check("operations: agreeing asks the backend to stop that action", cancelRequests(interruptedAction.operationId) === 1);
+    fake.release("cron_action");
+    const unwritten = await outcomeWith("Cancelled");
+    check("operations: a change the server never started is called cancelled", unwritten.includes("nothing changed on the server") && text('[data-shell="operations"]').trim() === "List of operations", unwritten);
+    await clearOutcomes();
+
+    // Действие, о котором сервер не говорит, началось ли оно: итог «прервано», и список перечитывается.
+    await showFiles();
+    await until(() => $("[data-file-delete]") && idle(), "the file list");
+    fake.hold("remote_file_action");
+    fake.next.remote_file_action = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    await click("[data-file-delete]");
+    await acceptDialog();
+    const listings = fake.argsOf("list_remote_files").length;
+    await click('[data-shell="cancel-operation"]');
+    await click('[data-shell="confirm-yes"]');
+    fake.release("remote_file_action");
+    const interrupted = await outcomeWith("Interrupted");
+    check("operations: an interrupted action says it may have run", interrupted.includes("may have run") && text('[data-shell="operations"]').trim() !== "", interrupted);
+    await until(() => fake.argsOf("list_remote_files").length > listings, "the folder to be read again");
+    check("operations: the screen reads its data again after an interruption", true);
+    await clearOutcomes();
+
+    // Двум операциям нужен мастер-пароль: вопрос один.
+    await showFiles();
+    const unlocks = fake.argsOf("unlock_credentials").length;
+    const lockedUploads = uploads().length;
+    fake.locked = true;
+    fake.emit("tauri://drag-drop", { paths: ["/local/locked.bin"] });
+    $('[data-section="cron"]').click();
+    await until(() => $('form[data-form="master-password"]'), "the master password question");
+    await pause(150);
+    check("operations: two operations ask for the master password once", count('form[data-form="master-password"]') === 1);
+    await fill('form[data-form="master-password"] input', "master-password");
+    await submit('form[data-form="master-password"]');
+    await until(() => !$('form[data-form="master-password"]') && idle() && disableButtons().length === 2, "both operations to go on");
+    check("operations: after one answer both operations go on", fake.argsOf("unlock_credentials").length === unlocks + 1 && uploads().length === lockedUploads + 2 && !$("[data-app-dialog]"), `${fake.argsOf("unlock_credentials").length - unlocks} unlocks, ${uploads().length - lockedUploads} upload calls`);
+    await clearOutcomes();
+
+    // Вопрос старого экрана закрывает список, но список можно открыть снова.
+    await showFiles();
+    fake.hold("upload_path");
+    await drop("/local/one.bin");
+    await drop("/local/two.bin");
+    await showOperations();
+    await click("[data-file-delete]");
+    await until(() => $("[data-app-dialog]"), "the delete question");
+    check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
+    await click('[data-shell="operations"]');
+    check("operations: the list can be opened and an operation cancelled while a question is open", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')));
+    await declineDialog();
+
+    // Закрытие вкладки при незавершённой работе.
+    await click(`${tab("s1")} .close`);
+    await until(() => $('[data-shell="confirm"]'), "the question before closing a busy tab");
+    check("operations: closing a busy tab names the server and its unfinished work", ["Test", "one.bin", "two.bin"].every((part) => text('[data-shell="confirm"]').includes(part)), text('[data-shell="confirm"]'));
+    await click('[data-shell="confirm-no"]');
+    check("operations: staying keeps the tab and the queue", Boolean($(tab("s1"))) && (await showOperations(), rows("queued").length === 1));
+    const runningUpload = uploads().at(-1);
+    const sentBeforeClose = uploads().length;
+    await click(`${tab("s1")} .close`);
+    await click('[data-shell="confirm-yes"]');
+    const dropped = await outcomeWith("Not started");
+    check("operations: after agreeing the tab is closed and what waited does not start", !$(tab("s1")) && dropped.includes("two.bin") && uploads().length === sentBeforeClose, dropped);
+    check("operations: what was running is not interrupted by closing the tab", cancelRequests(runningUpload.operationId) === 0 && Boolean(rowOf("one.bin")));
+    fake.release("upload_path");
+    const completed = await outcomeWith("one.bin");
+    check("operations: it finishes and its result is in the list", completed.split("\n").some((line) => line.includes("one.bin") && line.includes("Done")), completed);
+    await clearOutcomes();
+    await openServer("s1");
+
+    // Закрытие окна при идущем действии.
+    const destroyed = () => fake.calls.filter((call) => call.command === "plugin:window|destroy").length;
+    await showCron();
+    fake.hold("cron_action");
+    disableButtons()[0].click();
+    await pause();
+    fake.emit("tauri://close-requested", null);
+    await until(() => $('[data-shell="confirm"]'), "the question before closing the window");
+    check("operations: closing the window during an action warns that its outcome will stay unknown", text('[data-shell="confirm"]').includes("stay unknown") && destroyed() === 0, text('[data-shell="confirm"]'));
+    await click('[data-shell="confirm-no"]');
+    check("operations: declining keeps the window", destroyed() === 0);
+    fake.release("cron_action");
+    await until(() => idle() && !$('[data-shell="cancel-operation"]'), "the action to finish");
+    fake.emit("tauri://close-requested", null);
+    await pause(150);
+    check("operations: without running work the window closes without a question", !$('[data-shell="confirm"]') && destroyed() === 1, String(destroyed()));
+    await clearOutcomes();
+  }
+
   /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
   async function connectionScenarios() {
     const failure = (message) => () => { throw { kind: "message", message }; };
     const page = await openFrame("restored", '[data-shell="connect"]');
-    const quiet = async (frame) => { await until(() => frame.count('[data-shell="cancel-operation"]') === 0, "the frame to finish"); await pause(150); };
+    const quiet = async (frame) => { await until(() => frame.fake.busy() === 0, "the frame to finish"); await pause(150); };
 
     page.fake.next.connect_server = failure("No route to host");
     await page.click('[data-shell="connect"]');
@@ -994,6 +1210,7 @@
       await accountScenarios();
       await hostKeyScenarios();
       await shellScenarios();
+      await operationScenarios();
       await connectionScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);

@@ -174,6 +174,7 @@ export const en: Messages = {
       notStarted: "Not started: nothing was sent to the server",
       cancelled: "Cancelled: nothing changed on the server",
       interrupted: "Interrupted: the command may have run, check the state of the server",
+      transferInterrupted: "Interrupted: the files that were already transferred stay where they are",
     },
     confirmCancel: {
       title: "Interrupt the operation?",

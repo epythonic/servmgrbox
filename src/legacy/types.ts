@@ -1,4 +1,4 @@
-import type { RemoteCommand } from "./command-client";
+import type { RemoteCommand } from "../shared/lib/operation-queue";
 import type {
   ConnectionSummary,
   DashboardCard,
@@ -20,21 +20,7 @@ export type ModalKind = "server" | "service" | "editor" | "folder" | "docker" | 
 export type MasterPasswordPromptMode = "setup" | "unlock";
 export type DashboardCardName = DashboardCard["kind"];
 
-export interface HostKeyMismatch {
-  host: string;
-  port: number;
-  keyType: string;
-  oldFingerprints: string[];
-  newFingerprint: string;
-}
-
-/** First contact: the server is not yet in ~/.ssh/known_hosts. */
-export interface HostKeyUnknown {
-  host: string;
-  port: number;
-  keyType: string;
-  fingerprint: string;
-}
+export type { HostKeyMismatch, HostKeyUnknown } from "../shared/lib/question-gate";
 
 export interface DashboardState {
   profile?: ConnectionSummary;
@@ -71,12 +57,10 @@ export interface LogViewerState {
   streamId?: string;
 }
 
+/** Чем занят показанный экран: чтение или действие, от которого зависят его кнопки. */
 export interface ActiveOperation {
   id: string;
   command: RemoteCommand;
+  /** Подпись для экрана загрузки. */
   label: string;
-  /** Время начала, `Date.now()`. */
-  startedAt: number;
-  serverId?: string;
-  cancelled: boolean;
 }

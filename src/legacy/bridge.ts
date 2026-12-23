@@ -9,16 +9,6 @@
 import { shallowRef } from "vue";
 import type { ServerCapabilities, ServerProfile } from "../shared/api/models";
 import type { SectionId } from "../shared/sections";
-import type { RemoteCommand } from "./command-client";
-
-/** Операция, которая сейчас выполняется на сервере. */
-export interface LegacyOperation {
-  id: string;
-  command: RemoteCommand;
-  serverId?: string;
-  /** Время начала, `Date.now()`. */
-  startedAt: number;
-}
 
 /** Что старый код сообщает каркасу. Объект каждый раз новый. */
 export interface LegacyState {
@@ -29,7 +19,6 @@ export interface LegacyState {
   servers: readonly ServerProfile[];
   connected: ReadonlySet<string>;
   capabilities: ReadonlyMap<string, ServerCapabilities>;
-  operation: LegacyOperation | null;
   /** Открыто окно, которое ждёт ответа: навигация заблокирована. */
   dialogOpen: boolean;
   /** Показанный старый экран; `null`, когда область содержимого пуста. */
@@ -51,7 +40,6 @@ export interface LegacyCommands {
   deleteServer: (serverId: string) => Promise<void>;
   /** Окно сохранённых паролей. */
   openVault: () => void;
-  cancelOperation: () => void;
   dismissError: () => void;
   /** Перечитывает список серверов после ошибки. */
   reload: () => Promise<void>;
@@ -79,7 +67,6 @@ export const legacy = shallowRef<LegacyState>({
   servers: [],
   connected: new Set(),
   capabilities: new Map(),
-  operation: null,
   dialogOpen: false,
   location: null,
 });
