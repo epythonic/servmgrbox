@@ -18,8 +18,9 @@
 ![Лицензия](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-FFC83D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-7-646CFF?style=flat-square&logo=vite&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
 [Возможности](#возможности) · [Как устроено](#как-устроено) · [Решения](#решения) · [Стек](#стек) · [Быстрый старт](#быстрый-старт) · [Разработка](#разработка) · [Структура](#структура) · [Роадмап](#роадмап) · [Лицензия](#лицензия)
@@ -84,7 +85,7 @@
 
 ```mermaid
 flowchart LR
-    U([Окно приложения<br/>TypeScript, xterm.js]) -->|команды Tauri| B[Бэкенд на Rust]
+    U([Окно приложения<br/>Vue 3, TypeScript, xterm.js]) -->|команды Tauri| B[Бэкенд на Rust]
     B -->|события: терминал, логи, передача файлов| U
     B --> D[(SQLite<br/>профили, туннели, команды)]
     B --> V[(Файл секретов<br/>Argon2id, AES-256-GCM)]
@@ -120,7 +121,7 @@ flowchart LR
 | --- | --- | --- |
 | Без агента на сервере | Нечего ставить, обновлять и защищать: хватает доступа по SSH | Данные берутся из вывода команд, а он отличается между дистрибутивами |
 | Tauri 2 и Rust | Лёгкое приложение на системном webview; SSH и секреты остаются в Rust | Webview у macOS, Windows и Linux разные, интерфейс надо проверять на каждой |
-| Интерфейс на TypeScript без фреймворка | Мало зависимостей, простая сборка | Экран перерисовывается целиком, а `main.ts` разросся. Интерфейс будет переведён на Vue 3, по одному экрану |
+| Интерфейс переводится на Vue 3 по одному экрану | Приложение работает всё время переноса | Каркас уже на Vue 3 и на двух языках, а экраны разделов пока прежние: собраны из строк и только на английском |
 | Своё SSH-соединение через libssh2 | Одинаково работает на всех системах, не зависит от установленного `ssh` | Нет поддержки ssh-agent, `~/.ssh/config` читается частично |
 | Общий с OpenSSH `known_hosts` | Уже известным серверам не нужно доверять заново | Ошибка в записи затронет и обычный `ssh` |
 | Секреты в своём зашифрованном файле | Работает одинаково везде, файл бесполезен без мастер-пароля | Забытый мастер-пароль восстановить нельзя |
@@ -131,7 +132,7 @@ flowchart LR
 | --- | --- |
 | Приложение | Tauri 2 |
 | Бэкенд | Rust 1.88+, `ssh2` (libssh2) |
-| Интерфейс | TypeScript 5.9, Vite 7, xterm.js, обычный CSS |
+| Интерфейс | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, обычный CSS |
 | Хранение | SQLite (`rusqlite`), файл секретов: Argon2id и AES-256-GCM |
 | Проверка | `tsc`, `cargo check`, `cargo test`, контейнеры Alpine и Debian в Docker |
 
@@ -161,7 +162,7 @@ npm run tauri dev
 ## Разработка
 
 ```bash
-npm run check                                            # фронтенд и проверка Rust
+npm run check                                            # линтер, тесты и сборка интерфейса, проверка Rust
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # линтер Rust, как в CI
 cargo test --manifest-path src-tauri/Cargo.toml          # модульные тесты Rust
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # тесты на тестовых SSH-серверах
@@ -173,7 +174,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # тесты
 
 Автотесты пока покрывают только часть кода. `test-remote-writes.sh` запускает скрипты, которые заменяют файлы на сервере, в одноразовых контейнерах Alpine и Debian; первый запуск скачивает образы. Тестам с `--ignored live` нужны тестовые серверы: `./scripts/alpine-ssh-test-servers.sh up`.
 
-Диалоги и сообщения интерфейса проверяются в браузере с подставным бэкендом: запустите `npm run dev` и откройте <http://127.0.0.1:1420/scripts/ui-scenarios/>. Итог появится в углу страницы. Остальное проверяйте на тестовых серверах.
+Каркас, диалоги и сообщения интерфейса проверяются в браузере с подставным бэкендом: запустите `npm run dev` и откройте <http://127.0.0.1:1420/scripts/ui-scenarios/>. Итог появится в углу страницы. Функции без окна проверяет `npm test`, границы между слоями — `npm run lint`. Остальное проверяйте на тестовых серверах.
 
 Профили и секреты лежат в папке данных приложения, на macOS это `~/Library/Application Support/io.github.epythonic.servmgrbox`. Данные оригинального Serverbox лежат в другой папке, приложения друг другу не мешают.
 
@@ -184,10 +185,12 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # тесты
 ```text
 servmgrbox/
 ├── src/                      # интерфейс
-│   ├── main.ts               # экраны, состояние, обработка действий
-│   ├── app/                  # вызов команд, форматирование, вкладки, списки
-│   ├── types.ts              # типы ответов бэкенда
-│   └── styles.css            # оформление, светлая и тёмная темы
+│   ├── main.ts               # точка входа
+│   ├── app/                  # каркас: шапка, вкладки серверов, дерево разделов, палитра, строка операций
+│   ├── features/             # разделы на Vue: список серверов, настройки
+│   ├── shared/               # команды бэкенда и типы ответов, общие компоненты, функции, словари ru и en
+│   ├── styles/               # темы и базовые стили
+│   └── legacy/               # прежние экраны и мост к ним; переносятся на Vue по одному
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # команды Tauri, ошибки, окно, импорт ~/.ssh/config
@@ -220,6 +223,8 @@ servmgrbox/
 │   │   ├── log_stream.rs     # живые логи
 │   │   ├── tunnels.rs        # туннели и SOCKS5
 │   │   ├── credentials.rs    # зашифрованные секреты
+│   │   ├── migrations.rs     # обновление схемы базы по шагам
+│   │   ├── workspace.rs      # открытые вкладки и настройки вида
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # модели данных
 │   └── icons/                # иконки приложения

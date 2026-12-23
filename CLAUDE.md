@@ -64,7 +64,8 @@ Current state:
 | `paging.rs` | splitting long lists into pages |
 | `cron_schedule.rs` | cron schedules: validation and the next run |
 | `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
-| `credentials.rs`, `storage.rs`, `models.rs` | secrets, SQLite, models |
+| `credentials.rs`, `storage.rs`, `migrations.rs`, `models.rs` | secrets, SQLite, schema upgrades, models |
+| `workspace.rs` | open tabs and appearance settings |
 
 Rules:
 
@@ -81,7 +82,8 @@ The interface is being moved to Vue 3 one screen at a time. New code is written 
 
 ```text
 src/
-├── app/            # shell: entry point, root component, navigation, server tabs
+├── main.ts         # entry point
+├── app/            # shell: root component, navigation, server tabs, palette
 ├── features/       # one folder per section: overview/, files/, docker/, firewall/ ...
 │   └── <feature>/  #   components, composables and types of that section
 ├── shared/
@@ -89,7 +91,8 @@ src/
 │   ├── ui/         # shared components that know nothing about sections
 │   ├── lib/        # formatting and other pure functions
 │   └── i18n/       # ru and en dictionaries
-└── styles/         # theme variables and base styles
+├── styles/         # theme variables and base styles
+└── legacy/         # the old screens and the bridge to them
 ```
 
 - `invoke` and `listen` are called only from `shared/api/`. Components do not import them.
@@ -97,6 +100,9 @@ src/
 - One component is one file and one job. Past 300 lines, split it.
 - State belongs to a server and a section, not to a module as a whole: data from one server must never be shown under the name of another (audit item 2.5).
 - `src/legacy/` is old code. Only minimal bug fixes are allowed there; new screens are not added to them.
+- The shell and the old screens talk only through `src/legacy/bridge.ts`. A screen moved to Vue leaves `src/legacy/` together with its styles; the bridge goes with the last one.
+- A database schema change is a new step at the end of `STEPS` in `migrations.rs`. Never edit a step that has shipped.
+- `npm run lint` guards the borders above (`eslint-rules/layers.js`). Do not silence it; move the code instead.
 - Backend response types in TypeScript must match the models in `models.rs`. Change one, change the other in the same commit.
 
 ## Security and working with servers
@@ -117,7 +123,9 @@ The app runs commands on other people's servers, often as root. A mistake here c
 ## Verification
 
 ```bash
-npm run check                                       # tsc, interface build, cargo check
+npm run check                                       # interface lint, unit tests and build, cargo check
+npm run lint                                        # ESLint with the layer borders
+npm test                                            # interface unit tests (Vitest)
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # linter, no warnings, as in CI
 cargo test --manifest-path src-tauri/Cargo.toml     # unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against the SSH test servers
@@ -132,7 +140,8 @@ npm run tauri dev                                   # run the app
 - Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs`, `accounts.rs`, `firewall.rs` or `sudo.rs`, run `test-remote-writes.sh`, `test-firewall.sh`, `test-accounts.sh`, `test-access.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
 - The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
 - A new server script gets scenarios in `scripts/remote-writes/`, `scripts/firewall/`, `scripts/accounts/` or `scripts/access/`.
-- A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`.
+- A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`. Interface logic that needs no window (search, stores, dictionaries) gets a Vitest test next to the file.
+- The scenarios run in Chromium, the app runs in the system WebView. After a change to the shell, start the built app as well; a window hidden behind other windows is not painted by WebKit, so look at it in front.
 - If something was not checked on a real server or in the app window, say so plainly.
 
 ## Workflow

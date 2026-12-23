@@ -18,8 +18,9 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
 ![Licență](https://img.shields.io/badge/licen%C8%9B%C4%83-MIT-FFC83D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-7-646CFF?style=flat-square&logo=vite&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
 [Funcții](#funcții) · [Cum funcționează](#cum-funcționează) · [Decizii](#decizii) · [Tehnologii](#tehnologii) · [Pornire rapidă](#pornire-rapidă) · [Dezvoltare](#dezvoltare) · [Structura](#structura) · [Foaie de parcurs](#foaie-de-parcurs) · [Licență](#licență)
@@ -84,7 +85,7 @@ Aplicația detectează ce există pe server și explică ce lipsește. Este gân
 
 ```mermaid
 flowchart LR
-    U([Fereastra aplicației<br/>TypeScript, xterm.js]) -->|comenzi Tauri| B[Backend în Rust]
+    U([Fereastra aplicației<br/>Vue 3, TypeScript, xterm.js]) -->|comenzi Tauri| B[Backend în Rust]
     B -->|evenimente: terminal, loguri, transferuri| U
     B --> D[(SQLite<br/>profiluri, tuneluri, comenzi)]
     B --> V[(Fișierul cu secrete<br/>Argon2id, AES-256-GCM)]
@@ -120,7 +121,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfață în TypeScript, fără framework | Puține dependențe, compilare simplă | Fiecare schimbare redesenează tot ecranul, iar `main.ts` a crescut mult. Interfața va fi mutată pe Vue 3, ecran cu ecran |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa este deja în Vue 3 și în două limbi, dar ecranele secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -131,7 +132,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- |
 | Aplicație | Tauri 2 |
 | Backend | Rust 1.88+, `ssh2` (libssh2) |
-| Interfață | TypeScript 5.9, Vite 7, xterm.js, CSS simplu |
+| Interfață | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, CSS simplu |
 | Stocare | SQLite (`rusqlite`), fișierul cu secrete: Argon2id și AES-256-GCM |
 | Verificare | `tsc`, `cargo check`, `cargo test`, containere Alpine și Debian în Docker |
 
@@ -161,7 +162,7 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 ## Dezvoltare
 
 ```bash
-npm run check                                            # interfața și verificarea Rust
+npm run check                                            # linter, teste și build pentru interfață, verificarea Rust
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # linter Rust, ca în CI
 cargo test --manifest-path src-tauri/Cargo.toml          # teste unitare Rust
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe serverele SSH de test
@@ -173,7 +174,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe s
 
 Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`.
 
-Dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. Restul verificați-l pe serverele de test.
+Carcasa, dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. Funcțiile care nu au nevoie de fereastră sunt verificate de `npm test`, iar limitele dintre straturi de `npm run lint`. Restul verificați-l pe serverele de test.
 
 Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. Serverbox, aplicația originală, își ține datele în alt dosar, așa că cele două nu se influențează.
 
@@ -184,10 +185,12 @@ Logourile sunt în `docs/brand/`, pictogramele aplicației în `src-tauri/icons/
 ```text
 servmgrbox/
 ├── src/                      # interfața
-│   ├── main.ts               # ecrane, stare, tratarea acțiunilor
-│   ├── app/                  # apelarea comenzilor, formatare, file, liste
-│   ├── types.ts              # tipurile răspunsurilor backendului
-│   └── styles.css            # stiluri, teme deschisă și întunecată
+│   ├── main.ts               # punctul de intrare
+│   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, paleta, bara operațiilor
+│   ├── features/             # secțiuni în Vue: lista serverelor, setări
+│   ├── shared/               # comenzile backendului și tipurile răspunsurilor, componente comune, funcții, dicționare ru și en
+│   ├── styles/               # teme și stiluri de bază
+│   └── legacy/               # ecranele vechi și puntea către ele; trec la Vue pe rând
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră, import din ~/.ssh/config
@@ -220,6 +223,8 @@ servmgrbox/
 │   │   ├── log_stream.rs     # loguri în timp real
 │   │   ├── tunnels.rs        # tuneluri și SOCKS5
 │   │   ├── credentials.rs    # secrete criptate
+│   │   ├── migrations.rs     # actualizarea schemei bazei de date, pas cu pas
+│   │   ├── workspace.rs      # filele deschise și setările de aspect
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # modele de date
 │   └── icons/                # pictogramele aplicației

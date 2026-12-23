@@ -18,8 +18,9 @@ Nothing to install on the servers: SSH is enough.
 ![License](https://img.shields.io/badge/license-MIT-FFC83D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-7-646CFF?style=flat-square&logo=vite&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
 [Features](#features) · [How it works](#how-it-works) · [Decisions](#decisions) · [Tech stack](#tech-stack) · [Quick start](#quick-start) · [Development](#development) · [Project structure](#project-structure) · [Roadmap](#roadmap) · [License](#license)
@@ -84,7 +85,7 @@ The app detects what each server has and explains what is missing. It is meant f
 
 ```mermaid
 flowchart LR
-    U([App window<br/>TypeScript, xterm.js]) -->|Tauri commands| B[Rust backend]
+    U([App window<br/>Vue 3, TypeScript, xterm.js]) -->|Tauri commands| B[Rust backend]
     B -->|events: terminal, logs, transfers| U
     B --> D[(SQLite<br/>profiles, tunnels, commands)]
     B --> V[(Secrets file<br/>Argon2id, AES-256-GCM)]
@@ -120,7 +121,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| TypeScript interface without a framework | Few dependencies, a simple build | Every change redraws the whole screen, and `main.ts` has grown. The interface will move to Vue 3, one screen at a time |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell is already in Vue 3 and in two languages, while the section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -131,7 +132,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- |
 | Application | Tauri 2 |
 | Backend | Rust 1.88+, `ssh2` (libssh2) |
-| Interface | TypeScript 5.9, Vite 7, xterm.js, plain CSS |
+| Interface | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, plain CSS |
 | Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
 | Checks | `tsc`, `cargo check`, `cargo test`, Alpine and Debian containers in Docker |
 
@@ -161,7 +162,7 @@ In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `r
 ## Development
 
 ```bash
-npm run check                                            # frontend and Rust check
+npm run check                                            # interface lint, tests and build, Rust check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # Rust linter, as in CI
 cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
@@ -173,7 +174,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests agai
 
 Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`.
 
-The interface's dialogs and messages are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. Try everything else on the test servers.
+The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
 
 Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
@@ -184,10 +185,12 @@ Logos are in `docs/brand/`, the app icons in `src-tauri/icons/`, and the logo sh
 ```text
 servmgrbox/
 ├── src/                      # interface
-│   ├── main.ts               # views, state, action handling
-│   ├── app/                  # command calls, formatting, tabs, selects
-│   ├── types.ts              # types of the backend's replies
-│   └── styles.css            # styles, light and dark themes
+│   ├── main.ts               # entry point
+│   ├── app/                  # shell: header, server tabs, section tree, palette, operation bar
+│   ├── features/             # sections in Vue: server list, settings
+│   ├── shared/               # backend commands and reply types, shared components, functions, ru and en dictionaries
+│   ├── styles/               # themes and base styles
+│   └── legacy/               # the old views and the bridge to them; they move to Vue one at a time
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
@@ -220,6 +223,8 @@ servmgrbox/
 │   │   ├── log_stream.rs     # live logs
 │   │   ├── tunnels.rs        # tunnels and SOCKS5
 │   │   ├── credentials.rs    # encrypted secrets
+│   │   ├── migrations.rs     # database schema upgrades, step by step
+│   │   ├── workspace.rs      # open tabs and appearance settings
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # data models
 │   └── icons/                # app icons
