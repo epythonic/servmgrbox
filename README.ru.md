@@ -168,6 +168,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # тесты
 ./scripts/test-remote-writes.sh                          # скрипты записи на сервер, в Docker
 ./scripts/test-firewall.sh                               # скрипт включения файрвола с UFW, в Docker
 ./scripts/test-accounts.sh                               # скрипты пользователей и групп, в Docker
+./scripts/test-access.sh                                 # скрипты, которые заранее проверяют права, в Docker
 ```
 
 Автотесты пока покрывают только часть кода. `test-remote-writes.sh` запускает скрипты, которые заменяют файлы на сервере, в одноразовых контейнерах Alpine и Debian; первый запуск скачивает образы. Тестам с `--ignored live` нужны тестовые серверы: `./scripts/alpine-ssh-test-servers.sh up`.
@@ -202,6 +203,7 @@ servmgrbox/
 │   │   ├── providers.rs      # обзор, процессы, службы, файлы, Docker, пакеты, логи
 │   │   ├── firewall.rs       # файрвол: включение с откатом, правила
 │   │   ├── accounts.rs       # пользователи и группы
+│   │   ├── compose.rs        # проекты Docker Compose
 │   │   ├── tier3.rs          # Compose, обновления, быстрые действия
 │   │   ├── disk.rs           # анализ места на дисках
 │   │   ├── terminal.rs       # терминалы

@@ -168,6 +168,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests agai
 ./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
 ./scripts/test-firewall.sh                               # the firewall script with UFW, in Docker
 ./scripts/test-accounts.sh                               # the account and group scripts, in Docker
+./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
 ```
 
 Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`.
@@ -202,6 +203,7 @@ servmgrbox/
 │   │   ├── providers.rs      # overview, processes, services, files, Docker, packages, logs
 │   │   ├── firewall.rs       # firewall: enabling with a rollback, rules
 │   │   ├── accounts.rs       # users and groups
+│   │   ├── compose.rs        # Docker Compose projects
 │   │   ├── tier3.rs          # Compose, updates, quick actions
 │   │   ├── disk.rs           # disk usage
 │   │   ├── terminal.rs       # terminals

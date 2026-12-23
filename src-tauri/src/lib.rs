@@ -1,5 +1,6 @@
 mod accounts;
 mod authorized_keys;
+mod compose;
 mod container_runtime;
 mod credentials;
 mod cron_jobs;
@@ -562,7 +563,7 @@ fn get_compose_projects(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<ComposeProject>, AppError> {
-    Ok(tier3::compose_projects(
+    Ok(compose::compose_projects(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -585,10 +586,10 @@ fn compose_action(
     lines: Option<u32>,
     since: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(tier3::compose_action(
+    Ok(compose::compose_action(
         &state.store,
         &server_id,
-        &tier3::ComposeRequest {
+        &compose::ComposeRequest {
             path: &path,
             action: &action,
             service: service.as_deref(),

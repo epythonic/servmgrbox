@@ -58,8 +58,8 @@ Current state:
 | `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
 | `container_runtime.rs` | Docker or Podman and the rights they need |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
-| `accounts.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs` | sections already moved into their own modules; use them as the example |
-| `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker, Compose and the rest |
+| `accounts.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs`, `compose.rs` | sections already moved into their own modules; use them as the example |
+| `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker and the rest |
 | `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
 | `credentials.rs`, `storage.rs`, `models.rs` | secrets, SQLite, models |
 
@@ -119,13 +119,14 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against th
 ./scripts/test-remote-writes.sh                     # server write scripts, needs Docker
 ./scripts/test-firewall.sh                          # firewall script with UFW, needs Docker
 ./scripts/test-accounts.sh                          # account and group scripts, needs Docker
+./scripts/test-access.sh                            # scripts that check rights beforehand, needs Docker
 npm run dev                                         # then open /scripts/ui-scenarios/ for the interface scenarios
 npm run tauri dev                                   # run the app
 ```
 
-- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs`, `accounts.rs`, `firewall.rs` or `sudo.rs`, run `test-remote-writes.sh`, `test-firewall.sh`, `test-accounts.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
+- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs`, `accounts.rs`, `firewall.rs` or `sudo.rs`, run `test-remote-writes.sh`, `test-firewall.sh`, `test-accounts.sh`, `test-access.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
 - The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
-- A new server script gets scenarios in `scripts/remote-writes/`, `scripts/firewall/` or `scripts/accounts/`.
+- A new server script gets scenarios in `scripts/remote-writes/`, `scripts/firewall/`, `scripts/accounts/` or `scripts/access/`.
 - A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`.
 - If something was not checked on a real server or in the app window, say so plainly.
 

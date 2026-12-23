@@ -168,6 +168,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe s
 ./scripts/test-remote-writes.sh                          # scripturile de scriere pe server, în Docker
 ./scripts/test-firewall.sh                               # scriptul de firewall cu UFW, în Docker
 ./scripts/test-accounts.sh                               # scripturile pentru utilizatori și grupuri, în Docker
+./scripts/test-access.sh                                 # scripturile care verifică drepturile din timp, în Docker
 ```
 
 Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`.
@@ -202,6 +203,7 @@ servmgrbox/
 │   │   ├── providers.rs      # sumar, procese, servicii, fișiere, Docker, pachete, loguri
 │   │   ├── firewall.rs       # firewall: activare cu revenire automată, reguli
 │   │   ├── accounts.rs       # utilizatori și grupuri
+│   │   ├── compose.rs        # proiecte Docker Compose
 │   │   ├── tier3.rs          # Compose, actualizări, acțiuni rapide
 │   │   ├── disk.rs           # analiza spațiului pe disc
 │   │   ├── terminal.rs       # terminale

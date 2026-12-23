@@ -141,12 +141,15 @@ pub(crate) fn root_method(client: &mut SshClient) -> Result<RootMethod, String> 
 
 /// Объясняет, почему sudo не принял пароль. Вывод принадлежит только sudo и
 /// всегда на английском (`LC_ALL=C`), поэтому текст здесь можно разбирать.
+/// Последние две фразы — из sudo-rs, который стоит в новых версиях Ubuntu.
 fn password_refusal(output: &ExecOutput) -> String {
     let message = format!("{}\n{}", output.stderr, output.stdout).to_ascii_lowercase();
     if [
         "sorry, try again",
         "no password was provided",
         "incorrect password",
+        "authentication failed, try again",
+        "incorrect authentication attempt",
     ]
     .iter()
     .any(|text| message.contains(text))
@@ -161,7 +164,8 @@ fn password_refusal(output: &ExecOutput) -> String {
 /// Находит способ запускать команды от root и проверяет пароль, если он нужен.
 ///
 /// Пароль проверяет отдельная команда, во вводе которой больше ничего нет:
-/// неверный пароль тратит одну попытку, а не три, и sudo не принимает за
+/// неверный пароль тратит одну попытку, а не три (sudo-rs тратит три и на
+/// пустой ввод), и sudo не принимает за
 /// пароли строки скрипта. Билет sudo не нужен, поэтому способ работает и при
 /// `timestamp_timeout=0`.
 fn access(
@@ -421,10 +425,13 @@ mod tests {
         for text in [
             "Sorry, try again.\nsudo: no password was provided\nsudo: 1 incorrect password attempt",
             "sudo: 3 incorrect password attempts",
+            "sudo: Authentication failed, try again.\n\nsudo-rs: Maximum 3 incorrect authentication attempts",
         ] {
             assert!(password_refusal(&refused(text)).contains("was rejected"));
         }
         let denied = "Sorry, user bob may not run sudo on web.";
+        assert_eq!(password_refusal(&refused(denied)), denied);
+        let denied = "sudo-rs: I'm sorry bob. I'm afraid I can't do that";
         assert_eq!(password_refusal(&refused(denied)), denied);
     }
 
@@ -514,6 +521,7 @@ pub(crate) mod live_tests {
     }
 
     impl Drop for LiveAccount {
+        /// Удаляет временное хранилище секретов.
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }

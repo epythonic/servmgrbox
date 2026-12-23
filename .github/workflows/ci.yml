@@ -79,3 +79,5 @@ jobs:
       # SYS_ADMIN, чтобы смонтировать tmpfs внутри контейнера.
       - name: Run the account scenarios
         run: ./scripts/test-accounts.sh
+      - name: Run the access scenarios
+        run: ./scripts/test-access.sh

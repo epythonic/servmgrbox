@@ -3,8 +3,8 @@ use crate::models::*;
 use crate::remote_write::{is_directory, remote_path};
 use crate::ssh::{
     bounded_output, command_error, detect_capabilities, ensure_not_cancelled, is_permission_error,
-    parse_capabilities_probe, quote_shell, with_client, ContainerRuntime, COMMAND_TIMEOUT,
-    LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
+    parse_capabilities_probe, posix_script_command, quote_shell, with_client, ContainerRuntime,
+    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
 use crate::sudo::{execute_privileged, execute_privileged_bounded, execute_privileged_long};
@@ -387,20 +387,12 @@ pub fn signal_process(
     })
 }
 
-/// Код `signal_command`: процесса уже нет.
-const SIGNAL_NO_PROCESS: i32 = 3;
-/// Код `signal_command`: процесс чужой, сигнал не отправлен.
-const SIGNAL_NEEDS_ROOT: i32 = 4;
-
-/// Команда, которая отправляет сигнал, только если у пользователя есть на это
-/// права. Их показывает `kill -0`, который ничего не меняет; текст ошибок не
-/// разбирается, потому что зависит от языка сервера.
-fn signal_command(pid: u32, signal: &str) -> String {
-    let script = format!(
-        "[ ! -d /proc/self ] || [ -d /proc/{pid} ] || exit {SIGNAL_NO_PROCESS}; kill -0 {pid} 2>/dev/null || exit {SIGNAL_NEEDS_ROOT}; kill -{signal} {pid}"
-    );
-    format!("sh -c {}", quote_shell(&script))
-}
+/// Скрипт отправки сигнала; его проверяют и сценарии в `scripts/access/`.
+const SIGNAL_SCRIPT: &str = include_str!("scripts/signal_process.sh");
+/// Код `SIGNAL_SCRIPT`: процесса уже нет.
+const SIGNAL_NO_PROCESS: i32 = 43;
+/// Код `SIGNAL_SCRIPT`: процесс чужой, сигнал не отправлен.
+const SIGNAL_NEEDS_ROOT: i32 = 44;
 
 /// Отправляет сигнал процессу один раз: от пользователя соединения или, если
 /// процесс чужой, от root.
@@ -412,7 +404,10 @@ fn send_signal(
     force: bool,
 ) -> Result<(), String> {
     let signal = if force { "KILL" } else { "TERM" };
-    let output = client.exec(&signal_command(pid, signal))?;
+    let output = client.exec_with_input(
+        &posix_script_command("env LC_ALL=C sh -s", &[&pid.to_string(), signal]),
+        Some(SIGNAL_SCRIPT.as_bytes()),
+    )?;
     match output.exit_code {
         0 => Ok(()),
         SIGNAL_NO_PROCESS => Err(format!("There is no process {pid} on the server anymore")),
@@ -1095,7 +1090,7 @@ pub(crate) fn log_command(
                 validate_simple_log_name(service, "Compose service")?;
                 args.push_str(&format!(" {}", quote_shell(service)));
             }
-            Ok(crate::tier3::compose_command(path, &args))
+            Ok(crate::compose::compose_command(path, &args))
         }
         "file" => {
             let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
@@ -1202,7 +1197,7 @@ pub(crate) fn log_access_command(
             )?;
             Ok(format!(
                 "{} >/dev/null",
-                crate::tier3::compose_command(path, "ps")
+                crate::compose::compose_command(path, "ps")
             ))
         }
         "file" => {

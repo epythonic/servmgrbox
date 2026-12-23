@@ -19,7 +19,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Оболочки, которые ищутся в контейнере, по порядку.
 const SHELLS: [&str; 4] = ["/bin/sh", "/bin/bash", "/bin/ash", "/bin/zsh"];
 
-/// Ответ `docker info` или `podman info`.
+/// Ответ `docker ps` или `podman ps`.
 #[derive(Debug, PartialEq, Eq)]
 enum Probe {
     /// Пользователь соединения работает со средой сам.
@@ -61,7 +61,8 @@ pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String>
             continue;
         }
         let probe = match client.exec_bounded_with_timeout(
-            &format!("{program} info >/dev/null"),
+            // Не `info`: Docker 20.10 пишет в нём об отказе в stdout.
+            &format!("{program} ps -q >/dev/null"),
             MAX_PROBE_OUTPUT_BYTES,
             PROBE_TIMEOUT,
         ) {
@@ -336,6 +337,8 @@ daemon() {
   esac
 }
 denied() { echo 'sh: /data: Permission denied' >&2; exit 1; }
+# Docker 20.10 пишет об отказе info в stdout: по нему доступ не проверить.
+if [ "$1" = info ]; then daemon 2>&1; exit 0; fi
 if [ "$1" != compose ]; then
   daemon
   case "$*" in *' -c exit') exit 0 ;; inspect*) echo true ;; run*|exec*) denied ;; esac
@@ -391,6 +394,7 @@ case "$*" in *' -c exit') ;; ps*) echo id ;; *) denied ;; esac
     }
 
     impl Drop for FakeDocker {
+        /// Убирает программу и её журнал с сервера.
         fn drop(&mut self) {
             let _ = self.root.exec("rm -rf /usr/bin/docker /tmp/fake-docker");
         }
