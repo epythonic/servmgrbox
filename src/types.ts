@@ -393,6 +393,8 @@ export interface FirewallEnablePlan {
 /** Результат действия с файрволом. */
 export type FirewallActionResult =
   | { status: "done" }
+  /** Файрвол уже был включён: ничего не сделано, доступ не проверялся. */
+  | { status: "alreadyEnabled" }
   /** Запрет касается порта текущего SSH-соединения; ничего не изменено. */
   | { status: "sshPortAtRisk"; port: number }
   /** Файрвол включён и выключен снова: новое SSH-соединение не прошло. */

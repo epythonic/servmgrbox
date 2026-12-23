@@ -122,13 +122,15 @@ FIREWALL_PORT=2224
 # Besides ufw the firewall server gets sudo and two users, so that the tests
 # can run the firewall script the way a real server does: fwadmin uses sudo
 # without a password, fwpass with one. `use_pty` is on because that is the
-# setting under which sudo hangs up background processes when it exits.
+# setting under which sudo hangs up background processes when it exits, and
+# fwpass gets no sudo ticket at all (timestamp_timeout=0): the script must
+# not depend on one.
 firewall_setup_cmd() {
   cat <<EOF
 apk add --no-cache ufw sudo &&
 adduser -D fwadmin && echo 'fwadmin:${PASSWORD}' | chpasswd &&
 adduser -D fwpass && echo 'fwpass:${PASSWORD}' | chpasswd &&
-printf 'Defaults use_pty\\nfwadmin ALL=(ALL) NOPASSWD: ALL\\nfwpass ALL=(ALL) ALL\\n' > /etc/sudoers.d/servmgrbox-test &&
+printf 'Defaults use_pty\\nDefaults:fwpass timestamp_timeout=0\\nfwadmin ALL=(ALL) NOPASSWD: ALL\\nfwpass ALL=(ALL) ALL\\n' > /etc/sudoers.d/servmgrbox-test &&
 chmod 440 /etc/sudoers.d/servmgrbox-test
 EOF
 }

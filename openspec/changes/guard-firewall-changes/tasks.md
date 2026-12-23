@@ -36,6 +36,15 @@
 - [x] 6.1 Отметить пункты 1.1 и 2.7 в `docs/AUDIT.md`, записать, что не проверено на настоящем сервере. Обновить таблицу модулей в `CLAUDE.md` и трёх README.
 - [x] 6.2 Прогнать `npm run check`, clippy без предупреждений, `cargo test`, сценарии скриптов и интерфейса, `openspec validate --strict`. Проверка: всё проходит.
 
+## 7. Ревью
+
+- [x] 7.1 Команды правил и выключения выполняются без отмены (`Host::change`). Проверка: модульные тесты `denying_the_ssh_port_needs_its_own_confirmation`, `disabling_runs_the_command_of_the_installed_firewall`; живой тест идёт тем же путём.
+- [x] 7.2 Скрипт не оставляет файрвол включённым, если включение шло дольше срока отката. Проверка: `enable-scenarios.sh` 9.
+- [x] 7.3 Результат действия перечитывает только свой открытый раздел; то же для SSH-ключей и cron. Проверка: сценарии интерфейса «a result that arrives in another section…».
+- [x] 7.4 Скрипт от root с паролем sudo запускается одним `sudo -S`; отказ запуска (коды 1, 126, 127) — ошибка «ничего не изменено», а не «возможно, включён». Проверка: `a_script_that_did_not_start_is_an_error_not_an_unknown_outcome`; живой тест с `timestamp_timeout=0`.
+- [x] 7.5 Отдельный исход `alreadyEnabled`; состояние firewalld читается от root. Проверка: `a_firewall_that_is_already_on_needs_no_confirmation`, сценарий интерфейса «an already enabled firewall is not announced as confirmed».
+- [x] 7.6 Записать в `docs/AUDIT.md` старую ошибку: запрет порта может ничего не запрещать. Проверка: пункт 1.1 её называет.
+
 ## Что проверено и что нет
 
 - Скрипт включения: `scripts/test-firewall.sh`, 37 проверок на Alpine (BusyBox) и столько же на Debian, с настоящим UFW.

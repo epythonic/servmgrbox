@@ -146,6 +146,15 @@ case "$mode" in
     fi
     turn_on >/dev/null 2>"$dir/error" || fail "The firewall could not be enabled"
     is_active || fail "The firewall did not become active"
+    # Включение могло идти дольше срока. Тогда процесс отката уже забрал
+    # отметку и «выключил» файрвол, который ещё не был включён, а включился
+    # он после этого. Оставлять его включённым без отката нельзя.
+    if [ ! -f "$dir/armed" ]; then
+      turn_off >/dev/null 2>&1
+      rm -rf "$dir"
+      echo "Enabling the firewall took longer than the rollback deadline, so it was turned off again" >&2
+      exit 16
+    fi
     echo "armed $dir"
     exit 0
     ;;

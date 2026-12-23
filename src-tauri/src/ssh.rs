@@ -2000,13 +2000,19 @@ pub(crate) fn run_root_script(
     };
     let password = Zeroizing::new(password);
     let input = sudo_password_input(&password, script.as_bytes());
+    // Пароль читает тот же sudo, который запускает скрипт: первую строку
+    // ввода он забирает себе, остальное достаётся оболочке. Билет sudo здесь
+    // не нужен, поэтому способ работает и при `timestamp_timeout=0`, когда
+    // проверка пароля отдельной командой ничего не даёт.
     let output = run(
         client,
-        &sudo_password_command(&elevated),
+        &format!("env LC_ALL=C sudo -S -k -p '' {shell}"),
         Some(input.as_slice()),
         idle_timeout,
     )?;
-    if sudo_password_was_rejected(&output) {
+    // Отказ sudo завершается кодом 1; по одному тексту судить нельзя, он
+    // может встретиться и в выводе самого скрипта.
+    if output.exit_code == 1 && sudo_password_was_rejected(&output) {
         return Err(sudo_password_rejected_error());
     }
     Ok(output)

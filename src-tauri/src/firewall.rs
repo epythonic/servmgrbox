@@ -430,8 +430,13 @@ fn valid_rollback_dir(path: &str) -> bool {
 pub(crate) trait Host {
     /// Выполняет команду от имени подключённого пользователя.
     fn exec(&mut self, command: &str) -> Result<ExecOutput, String>;
-    /// Выполняет команду от root; ненулевой код выхода — ошибка.
+    /// Выполняет от root команду, которая только читает состояние;
+    /// ненулевой код выхода — ошибка. Отмена операции её прерывает.
     fn root(&mut self, command: &str) -> Result<String, String>;
+    /// Выполняет от root команду, которая меняет файрвол. Доводится до
+    /// конца: отмена операции её не прерывает, иначе интерфейс сообщил бы
+    /// «ничего не изменено» о команде, которая уже сработала.
+    fn change(&mut self, command: &str) -> Result<(), String>;
     /// Запускает скрипт включения от root по текущему соединению. Скрипт
     /// доводится до конца, отмена операции его не прерывает.
     fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
@@ -462,6 +467,24 @@ impl Host for SshHost<'_> {
 
     fn root(&mut self, command: &str) -> Result<String, String> {
         execute_privileged(self.client, self.profile, self.store, command)
+    }
+
+    fn change(&mut self, command: &str) -> Result<(), String> {
+        // Команда идёт как скрипт из одной строки: у запуска скриптов от
+        // root уже есть режим без отмены.
+        let output = run_root_script(
+            self.client,
+            self.profile,
+            self.store,
+            command,
+            &[],
+            SCRIPT_TIMEOUT,
+        )?;
+        if output.exit_code == 0 {
+            Ok(())
+        } else {
+            Err(command_error(&output))
+        }
     }
 
     fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
@@ -539,14 +562,16 @@ fn read_snapshot(host: &mut dyn Host) -> Result<FirewallSnapshot, String> {
             rules: vec![],
         });
     };
-    let (enabled, rules) = match provider {
-        Provider::Ufw => ufw_state(&host.root("LC_ALL=C ufw status numbered")?),
-        Provider::Firewalld => firewalld_state(
-            &host
-                .exec("firewall-cmd --state 2>/dev/null; firewall-cmd --list-all 2>/dev/null")?
-                .stdout,
-        ),
-    };
+    let (enabled, rules) =
+        match provider {
+            Provider::Ufw => ufw_state(&host.root("LC_ALL=C ufw status numbered")?),
+            // От имени обычного пользователя firewalld может не ответить вовсе, и
+            // работающий файрвол выглядел бы выключенным. `true` в конце нужен
+            // потому, что у остановленного firewalld код выхода ненулевой.
+            Provider::Firewalld => firewalld_state(&host.root(
+                "firewall-cmd --state 2>/dev/null; firewall-cmd --list-all 2>/dev/null; true",
+            )?),
+        };
     Ok(FirewallSnapshot {
         provider: Some(provider.name().to_string()),
         enabled,
@@ -613,7 +638,7 @@ fn enable(
     };
     let answer = output.stdout.trim();
     match output.exit_code {
-        0 if answer == "already" => Ok(FirewallActionResult::Done),
+        0 if answer == "already" => Ok(FirewallActionResult::AlreadyEnabled),
         0 => match answer
             .strip_prefix("armed ")
             .filter(|dir| valid_rollback_dir(dir))
@@ -627,6 +652,12 @@ fn enable(
         },
         12 | 16 => Err(format!(
             "The firewall was not enabled. {}",
+            output.stderr.trim()
+        )),
+        // Так завершаются sudo и оболочка, когда скрипт не запустился; сам
+        // скрипт этих кодов не возвращает.
+        1 | 126 | 127 => Err(format!(
+            "The firewall script could not be started, nothing was changed. {}",
             output.stderr.trim()
         )),
         status => Ok(FirewallActionResult::Unverified {
@@ -689,7 +720,7 @@ fn apply_rule(host: &mut dyn Host, rule: &Rule) -> Result<FirewallActionResult, 
         }
     }
     host.begin_commit();
-    host.root(&rule_command(provider, rule))?;
+    host.change(&rule_command(provider, rule))?;
     Ok(FirewallActionResult::Done)
 }
 
@@ -700,7 +731,7 @@ fn act(host: &mut dyn Host, request: &Request) -> Result<FirewallActionResult, S
         Request::Disable => {
             let provider = require_provider(host)?;
             host.begin_commit();
-            host.root(provider.disable_command())?;
+            host.change(provider.disable_command())?;
             Ok(FirewallActionResult::Done)
         }
         Request::Rule(rule) => apply_rule(host, rule),
@@ -831,6 +862,14 @@ mod tests {
                 return Err(error.to_string());
             }
             Ok(self.show_added.to_string())
+        }
+
+        fn change(&mut self, command: &str) -> Result<(), String> {
+            self.calls.push(format!("change {command}"));
+            match self.root_error {
+                Some(error) => Err(error.to_string()),
+                None => Ok(()),
+            }
         }
 
         fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
@@ -1179,7 +1218,10 @@ mod tests {
     fn a_firewall_that_is_already_on_needs_no_confirmation() {
         let mut host = Fake::ufw();
         host.scripts.push_back(Ok(output(0, "already\n", "")));
-        assert_eq!(enable(&mut host, None).unwrap(), FirewallActionResult::Done);
+        assert_eq!(
+            enable(&mut host, None).unwrap(),
+            FirewallActionResult::AlreadyEnabled
+        );
         assert!(host.calls_of("fresh").is_empty());
     }
 
@@ -1274,6 +1316,23 @@ mod tests {
         assert!(host.calls_of("fresh").is_empty());
     }
 
+    /// Скрипт не запустился (отказ sudo, нет оболочки): это ошибка «ничего
+    /// не изменено», а не «возможно, включён».
+    #[test]
+    fn a_script_that_did_not_start_is_an_error_not_an_unknown_outcome() {
+        for status in [1, 126, 127] {
+            let mut host = Fake::ufw();
+            host.scripts
+                .push_back(Ok(output(status, "", "sudo: a password is required")));
+            let error = enable(&mut host, None).unwrap_err();
+            assert!(
+                error.contains("nothing was changed") && error.contains("a password is required"),
+                "{error}"
+            );
+            assert!(host.calls_of("fresh").is_empty());
+        }
+    }
+
     /// Связь оборвалась во время включения, или ответ скрипта непонятен:
     /// успех не сообщается.
     #[test]
@@ -1283,7 +1342,7 @@ mod tests {
             Ok(output(0, "armed /etc\n", "")),
             Ok(output(0, "", "")),
             Ok(output(0, "enabled\n", "")),
-            Ok(output(1, "", "sh: not found")),
+            Ok(output(3, "", "unexpected")),
         ] {
             let mut host = Fake::ufw();
             host.scripts.push_back(answer);
@@ -1306,7 +1365,7 @@ mod tests {
             apply_rule(&mut host, &at_risk).unwrap(),
             FirewallActionResult::SshPortAtRisk { port: 2222 }
         );
-        assert!(host.calls_of("root").is_empty());
+        assert!(host.calls_of("change").is_empty());
         assert!(!host.committed);
 
         let confirmed = Rule {
@@ -1317,7 +1376,7 @@ mod tests {
             apply_rule(&mut host, &confirmed).unwrap(),
             FirewallActionResult::Done
         );
-        assert_eq!(host.calls_of("root"), ["root ufw deny 2222/tcp"]);
+        assert_eq!(host.calls_of("change"), ["change ufw deny 2222/tcp"]);
 
         for other in [
             rule(Effect::Deny, 22, Protocol::Tcp),
@@ -1355,15 +1414,15 @@ mod tests {
             act(&mut host, &Request::Disable).unwrap(),
             FirewallActionResult::Done
         );
-        assert_eq!(host.calls_of("root"), ["root ufw disable"]);
+        assert_eq!(host.calls_of("change"), ["change ufw disable"]);
         let mut host = Fake {
             provider: "firewalld",
             ..Fake::ufw()
         };
         act(&mut host, &Request::Disable).unwrap();
         assert_eq!(
-            host.calls_of("root"),
-            ["root systemctl disable --now firewalld"]
+            host.calls_of("change"),
+            ["change systemctl disable --now firewalld"]
         );
     }
 
@@ -1428,6 +1487,24 @@ mod tests {
 
         fn root(&mut self, command: &str) -> Result<String, String> {
             self.client.exec_ok(command)
+        }
+
+        fn change(&mut self, command: &str) -> Result<(), String> {
+            // Тем же путём, что и в приложении: команда идёт скриптом из
+            // одной строки.
+            let output = run_root_script(
+                &mut self.client,
+                &self.profile,
+                &self.store,
+                command,
+                &[],
+                SCRIPT_TIMEOUT,
+            )?;
+            if output.exit_code == 0 {
+                Ok(())
+            } else {
+                Err(command_error(&output))
+            }
         }
 
         fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {

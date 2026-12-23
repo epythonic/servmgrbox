@@ -112,4 +112,21 @@ case "$rc $out $(state)" in
   *) bad "the answer matches the state" "$rc $out $(state)" ;;
 esac
 
+echo "9. a firewall that comes up after the deadline is not left on without a rollback"
+reset
+cat >/stub/ufw <<'STUB'
+#!/bin/sh
+# Подставной ufw: включение идёт дольше срока отката, остальное без задержки.
+case "$*" in *"--force enable"*) sleep 3 ;; esac
+exec /usr/sbin/ufw "$@"
+STUB
+chmod +x /stub/ufw
+out=$(PATH=/stub:$PATH sh $S enable ufw 22 yes 1 2>/tmp/err); rc=$?
+expect "exit status" 16 $rc
+expect "nothing on stdout" "" "$out"
+expect "the reason is reported" yes "$(grep -q 'longer than the rollback deadline' /tmp/err && echo yes || cat /tmp/err)"
+sleep 2
+expect "firewall is off" inactive "$(state)"
+expect "no rollback directory is left" 0 "$(dirs)"
+
 exit $failed

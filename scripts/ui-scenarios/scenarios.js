@@ -387,6 +387,49 @@
     await until(() => firewallCalls().length === before + 1, "the allow rule");
     check("firewall: an allow rule is sent without questions", !$("[data-app-dialog]") && firewallCalls().at(-1).action === "allow");
 
+    // Файрвол уже включён: о подтверждённом доступе не говорится, его никто не проверял.
+    fake.firewall.enabled = false;
+    await showFirewall();
+    await until(() => !$(".app-toast"), "the earlier notice to go away", 5000);
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    fake.next.firewall_action = () => { fake.firewall.enabled = true; return { status: "alreadyEnabled" }; };
+    await acceptDialog();
+    await until(() => text(".app-toast").includes("already enabled"), "the already-enabled notice");
+    check("firewall: an already enabled firewall is not announced as confirmed", !text(".app-toast").includes("SSH access confirmed"), text(".app-toast"));
+
+    // Исход пришёл, когда открыт другой раздел того же сервера: он не перечитывает
+    // файрвол и не обрывает загрузку, начатую в новом разделе.
+    fake.firewall.enabled = false;
+    await showFirewall();
+    await click('[data-firewall-action="enable"]');
+    await until(() => $("[data-app-dialog]"), "the enable plan");
+    fake.hold("firewall_action");
+    await acceptDialog();
+    await showFiles();
+    await until(() => $("[data-file-edit]"), "the file list");
+    const firewallReads = fake.argsOf("get_firewall").length;
+    fake.hold("list_remote_files");
+    await click('[data-view="files"]');
+    fake.release("firewall_action");
+    await pause(200);
+    fake.release("list_remote_files");
+    await pause(200);
+    check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("get_firewall").length === firewallReads, String(fake.argsOf("get_firewall").length - firewallReads));
+    check("firewall: and does not break what was being loaded there", count("[data-file-edit]") >= 1 && !notice().includes("cancel"), notice());
+
+    // То же для cron: исход действия не перечитывает раздел, из которого ушли.
+    await click('[data-view="cron"]');
+    await until(() => $("[data-cron-action]"), "the cron list");
+    fake.hold("cron_action");
+    await click('[data-cron-action="disable"]');
+    await showFiles();
+    await until(() => $("[data-file-edit]"), "the file list");
+    const cronReads = fake.argsOf("get_cron_jobs").length;
+    fake.release("cron_action");
+    await pause(200);
+    check("cron: a result that arrives in another section does not reload cron", fake.argsOf("get_cron_jobs").length === cronReads && count("[data-file-edit]") >= 1);
+
     // Исход включения, пришедший на другом сервере, называет сервер.
     fake.firewall.enabled = false;
     await showFirewall();

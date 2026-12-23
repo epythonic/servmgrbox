@@ -2083,8 +2083,9 @@ async function saveCronForm(form: HTMLFormElement): Promise<void> {
       if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
       return;
     }
-    modal = null; editingCron = null; cronDraft = null;
-    await loadActiveView();
+    // Закрывается только форма задачи: пользователь мог успеть открыть другое окно.
+    if (modal === "cron") { modal = null; editingCron = null; cronDraft = null; }
+    if (activeView === "cron") await loadActiveView(); else render();
     if (result.status !== "done") { errorMessage = cronConflictMessage(result); render(); }
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
@@ -2106,13 +2107,13 @@ async function runCronAction(id: string, action: string): Promise<void> {
       if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
       return;
     }
-    await loadActiveView();
+    if (activeView === "cron") await loadActiveView();
     if (result.status !== "done") { errorMessage = cronConflictMessage(result); render(); }
   } catch (error) {
     // Сначала показываем, что на сервере сейчас, затем причину отказа.
     if (error instanceof OperationCancelledError) return;
     if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
-    await loadActiveView();
+    if (activeView === "cron") await loadActiveView();
     setError(error);
   }
 }
@@ -3232,6 +3233,16 @@ async function submitComposeScaleForm(form: HTMLFormElement): Promise<void> {
   } catch (error) { setError(error); }
 }
 
+/**
+ * Открыта ли сейчас эта вкладка раздела Administration на этом сервере.
+ * Только тогда её можно перечитывать и задавать в ней вопросы: результат
+ * записи приходит и после того, как пользователь ушёл в другой раздел, и
+ * перечитывание отменило бы загрузку, которую он начал там.
+ */
+function administrationTabIsOpen(serverId: string, tab: AdministrationTab): boolean {
+  return activeServerId === serverId && activeView === "administration" && administrationTab === tab;
+}
+
 /** Текст подтверждения перед включением файрвола: что будет сделано с портом SSH и как устроен откат. */
 function firewallEnableText(plan: FirewallEnablePlan): string {
   const port = plan.sshPortSource === "connection"
@@ -3266,6 +3277,7 @@ async function runFirewallAction(action: string, port?: number, protocol?: strin
   if (!activeServerId) return;
   const serverId = activeServerId;
   const here = (): boolean => activeServerId === serverId;
+  const onTab = (): boolean => administrationTabIsOpen(serverId, "firewall");
   const args: Record<string, unknown> = { serverId, action, port, protocol, source: source || undefined };
   try {
     if (action === "enable") {
@@ -3281,9 +3293,10 @@ async function runFirewallAction(action: string, port?: number, protocol?: strin
     let result = await invokeCommand<FirewallActionResult>("firewall_action", args);
     if (result.status === "sshPortAtRisk") {
       // О том, что порт относится к SSH-соединению, говорит сервер, а не форма.
-      if (!here()) return;
+      // Вопрос задаётся только в разделе, где правило ставили; ничего не изменено.
+      if (!onTab()) return;
       const proceed = await confirm(`Port ${result.port} is the port of your current SSH connection. With this rule the server refuses new SSH connections, and you can be locked out. This rule is not rolled back automatically.`, { title: "Block the SSH port?", kind: "warning", confirmLabel: `Block port ${result.port}`, cancelLabel: "Keep it open" });
-      if (!proceed || !here()) return;
+      if (!proceed || !onTab()) return;
       result = await invokeCommand<FirewallActionResult>("firewall_action", { ...args, confirmSshPort: true });
     }
     const message = firewallOutcomeMessage(result);
@@ -3291,14 +3304,15 @@ async function runFirewallAction(action: string, port?: number, protocol?: strin
       if (message) reportForOtherServer(serverId, message);
       return;
     }
-    await loadAdministrationTab();
+    if (onTab()) await loadAdministrationTab();
     if (message) { errorMessage = message; render(); }
+    else if (result.status === "alreadyEnabled") showToast("The firewall is already enabled", "info");
     else if (action === "enable") showToast("Firewall enabled, SSH access confirmed");
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
     if (!here()) { reportForOtherServer(serverId, errorText(error)); return; }
     // Сначала показываем, что на сервере сейчас, затем причину отказа.
-    await loadAdministrationTab();
+    if (onTab()) await loadAdministrationTab();
     setError(error);
   }
 }
@@ -3324,7 +3338,7 @@ async function addAuthorizedKey(): Promise<void> {
       if (result.status === "changed") reportForOtherServer(serverId, keyFileChangedMessage);
       return;
     }
-    await loadAdministrationTab();
+    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
     if (result.status === "alreadyPresent") showToast("That key is already authorized", "info");
     else if (result.status === "changed") { errorMessage = keyFileChangedMessage; render(); }
   } catch (error) {
@@ -3343,11 +3357,11 @@ async function removeAuthorizedKey(id: string): Promise<void> {
   try {
     let result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id });
     if (result.status === "lastKey") {
-      // Вопрос о последнем ключе относится к серверу, на котором начато удаление: на другом экране его не задают.
-      if (activeServerId !== serverId) return;
+      // Вопрос о последнем ключе относится к разделу, где начато удаление: на другом экране его не задают.
+      if (!administrationTabIsOpen(serverId, "keys")) return;
       // О том, что ключ последний, говорит сервер, а не список на экране.
       const proceed = await confirm(`${key.fingerprint} is the last authorized key on this server. After removing it nobody can sign in with a key, and if password sign-in is off you will be locked out.`, { title: "Remove the last key?", kind: "warning", confirmLabel: "Remove the last key", cancelLabel: "Keep it" });
-      if (activeServerId !== serverId) return;
+      if (!administrationTabIsOpen(serverId, "keys")) return;
       if (!proceed) { await loadAdministrationTab(); return; }
       result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id, confirmLast: true });
     }
@@ -3356,7 +3370,7 @@ async function removeAuthorizedKey(id: string): Promise<void> {
       if (message) reportForOtherServer(serverId, message);
       return;
     }
-    await loadAdministrationTab();
+    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
     if (message) { errorMessage = message; render(); }
   } catch (error) {
     if (error instanceof OperationCancelledError) return;
