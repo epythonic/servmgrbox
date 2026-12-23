@@ -1,7 +1,5 @@
 use crate::models::*;
-use crate::remote_write::{
-    remote_path, replace_file, write_failure, Expected, Links, NewFileMode, SshRemote, Verify,
-};
+use crate::remote_write::{is_directory, remote_path};
 use crate::ssh::{
     bounded_output, command_error, detect_capabilities, ensure_not_cancelled, execute_privileged,
     execute_privileged_bounded, execute_privileged_long, execute_privileged_posix_script_bounded,
@@ -13,14 +11,9 @@ use chrono::Utc;
 use serde_json::Value;
 use ssh2::{ErrorCode, FileStat, RenameFlags};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
-use uuid::Uuid;
-use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
 const MAX_PAGE_SIZE: usize = 5_000;
@@ -2257,7 +2250,7 @@ pub fn list_files(
     request: &RemotePathRequest,
     operation_id: Option<&str>,
 ) -> Result<Page<RemoteFile>, String> {
-    let path = remote_path(&request.path);
+    let path = remote_path(&request.path)?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let sftp = client.sftp()?;
@@ -2357,7 +2350,10 @@ pub fn file_action(
     mode: Option<String>,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
-    let path = remote_path(path);
+    let path = remote_path(path)?;
+    if action == "delete" {
+        refuse_deleting_root(&path)?;
+    }
     with_client(store, server_id, operation_id, |client, profile| {
         client.check_cancelled()?;
         let cancellation = client.cancellation_token();
@@ -2430,337 +2426,6 @@ pub fn file_action(
     })
 }
 
-pub fn upload_path(
-    store: &Store,
-    server_id: &str,
-    local_path: &str,
-    remote_path_value: &str,
-    overwrite: bool,
-    app: AppHandle,
-    operation_id: Option<&str>,
-) -> Result<TransferProgress, String> {
-    let source = resolve_local_path(local_path);
-    if !source.exists() {
-        return Err("The local upload source does not exist".to_string());
-    }
-    let metadata = fs::metadata(&source)
-        .map_err(|error| format!("Could not inspect upload source: {error}"))?;
-    let transfer_id = Uuid::new_v4().to_string();
-    let (total_bytes, total_files) = if metadata.is_dir() {
-        WalkDir::new(&source)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-            .fold((0, 0), |(bytes, files), entry| {
-                (
-                    bytes + entry.metadata().map(|meta| meta.len()).unwrap_or(0),
-                    files + 1,
-                )
-            })
-    } else {
-        (metadata.len(), 1)
-    };
-    let initial = progress(
-        &transfer_id,
-        "upload",
-        local_path,
-        0,
-        total_bytes,
-        0,
-        total_files,
-        false,
-        None,
-    );
-    emit_progress(&app, &initial);
-    let result = with_client(store, server_id, operation_id, |client, _| {
-        let cancellation = client.cancellation_token();
-        let mut remote = SshRemote::new(client)?;
-        ensure_not_cancelled(cancellation.as_ref())?;
-        let remote_root = remote_path(remote_path_value);
-        let remote_destination = if metadata.is_dir() {
-            remote_root
-        } else {
-            let name = source
-                .file_name()
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| "Choose a local file to upload".to_string())?;
-            remote_root.join(name)
-        };
-        if !overwrite {
-            let (paths, count) = upload_conflicts(
-                remote.sftp(),
-                &source,
-                &remote_destination,
-                metadata.is_dir(),
-                cancellation.as_ref(),
-            )?;
-            if count > 0 {
-                let payload = serde_json::json!({ "paths": paths, "count": count });
-                return Err(format!("UPLOAD_CONFLICT:{payload}"));
-            }
-        }
-        if metadata.is_dir() {
-            upload_directory(
-                &mut remote,
-                &source,
-                &remote_destination,
-                &app,
-                &transfer_id,
-                total_bytes,
-                total_files,
-                overwrite,
-                cancellation.as_ref(),
-            )
-        } else {
-            upload_file(
-                &mut remote,
-                &source,
-                &remote_destination,
-                &app,
-                &transfer_id,
-                total_bytes,
-                total_files,
-                0,
-                0,
-                overwrite,
-                cancellation.as_ref(),
-            )
-        }
-    });
-    match result {
-        Ok((completed_bytes, completed_files)) => {
-            let done = progress(
-                &transfer_id,
-                "upload",
-                local_path,
-                completed_bytes,
-                total_bytes,
-                completed_files,
-                total_files,
-                true,
-                None,
-            );
-            emit_progress(&app, &done);
-            Ok(done)
-        }
-        Err(error) => {
-            let failed = progress(
-                &transfer_id,
-                "upload",
-                local_path,
-                0,
-                total_bytes,
-                0,
-                total_files,
-                true,
-                Some(error.clone()),
-            );
-            emit_progress(&app, &failed);
-            Err(error)
-        }
-    }
-}
-
-pub fn download_path(
-    store: &Store,
-    server_id: &str,
-    remote_source: &str,
-    local_target: &str,
-    app: AppHandle,
-    operation_id: Option<&str>,
-) -> Result<TransferProgress, String> {
-    let remote_source = remote_path(remote_source);
-    let local_target = resolve_local_path(local_target);
-    let transfer_id = Uuid::new_v4().to_string();
-    let file_staging =
-        local_target.with_file_name(format!(".servmgrbox-download-{transfer_id}.part"));
-    let directory_staging = local_target.join(format!(".servmgrbox-download-{transfer_id}"));
-    let mut created_directories = Vec::new();
-    let mut file_staging_created = false;
-    let mut directory_staging_created = false;
-    let result = with_client(store, server_id, operation_id, |client, _| {
-        let cancellation = client.cancellation_token();
-        let sftp = client.sftp()?;
-        ensure_not_cancelled(cancellation.as_ref())?;
-        let stat = sftp
-            .stat(&remote_source)
-            .map_err(|error| format!("Could not inspect remote source: {error}"))?;
-        let is_dir = is_directory(stat.perm);
-        let (total_bytes, total_files) =
-            remote_totals(&sftp, &remote_source, is_dir, cancellation.as_ref())?;
-        let initial = progress(
-            &transfer_id,
-            "download",
-            &remote_source.to_string_lossy(),
-            0,
-            total_bytes,
-            0,
-            total_files,
-            false,
-            None,
-        );
-        emit_progress(&app, &initial);
-        let result = if is_dir {
-            let name = remote_source
-                .file_name()
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| std::ffi::OsStr::new("root"));
-            let destination = local_target.join(name);
-            if destination.exists() {
-                return Err(format!(
-                    "The download destination already exists: {}",
-                    destination.display()
-                ));
-            }
-            ensure_local_directory(&local_target, &mut created_directories)?;
-            fs::create_dir(&directory_staging)
-                .map_err(|error| format!("Could not create download staging directory: {error}"))?;
-            directory_staging_created = true;
-            let result = download_directory(
-                &sftp,
-                &remote_source,
-                &directory_staging,
-                &app,
-                &transfer_id,
-                total_bytes,
-                total_files,
-                0,
-                0,
-                cancellation.as_ref(),
-            )?;
-            fs::rename(&directory_staging, &destination)
-                .map_err(|error| format!("Could not finish download: {error}"))?;
-            result
-        } else {
-            if local_target.exists() {
-                return Err(format!(
-                    "The download destination already exists: {}",
-                    local_target.display()
-                ));
-            }
-            let parent = local_target
-                .parent()
-                .ok_or_else(|| "The download destination must have a parent folder".to_string())?;
-            ensure_local_directory(parent, &mut created_directories)?;
-            file_staging_created = true;
-            let result = download_file(
-                &sftp,
-                &remote_source,
-                &file_staging,
-                &app,
-                &transfer_id,
-                total_bytes,
-                total_files,
-                0,
-                0,
-                cancellation.as_ref(),
-            )?;
-            fs::rename(&file_staging, &local_target)
-                .map_err(|error| format!("Could not finish download: {error}"))?;
-            result
-        };
-        Ok((result.0, result.1, total_bytes, total_files))
-    });
-    match result {
-        Ok((completed_bytes, completed_files, total_bytes, total_files)) => {
-            let done = progress(
-                &transfer_id,
-                "download",
-                &remote_source.to_string_lossy(),
-                completed_bytes,
-                total_bytes,
-                completed_files,
-                total_files,
-                true,
-                None,
-            );
-            emit_progress(&app, &done);
-            Ok(done)
-        }
-        Err(error) => {
-            if file_staging_created {
-                let _ = fs::remove_file(&file_staging);
-            }
-            if directory_staging_created {
-                let _ = fs::remove_dir_all(&directory_staging);
-            }
-            cleanup_created_directories(&created_directories);
-            let failed = progress(
-                &transfer_id,
-                "download",
-                &remote_source.to_string_lossy(),
-                0,
-                0,
-                0,
-                0,
-                true,
-                Some(error.clone()),
-            );
-            emit_progress(&app, &failed);
-            Err(error)
-        }
-    }
-}
-
-fn ensure_local_directory(path: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
-    if path.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    let mut current = path;
-    loop {
-        match fs::metadata(current) {
-            Ok(metadata) if metadata.is_dir() => break,
-            Ok(_) => {
-                return Err(format!(
-                    "The download parent is not a folder: {}",
-                    current.display()
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                missing.push(current.to_path_buf());
-                current = current.parent().ok_or_else(|| {
-                    format!("Could not find a parent folder for {}", path.display())
-                })?;
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Could not inspect download directory {}: {error}",
-                    current.display()
-                ));
-            }
-        }
-    }
-    for directory in missing.iter().rev() {
-        fs::create_dir(directory)
-            .map_err(|error| format!("Could not create download directory: {error}"))?;
-        created.push(directory.clone());
-    }
-    Ok(())
-}
-
-fn cleanup_created_directories(created: &[PathBuf]) {
-    for directory in created.iter().rev() {
-        let _ = fs::remove_dir(directory);
-    }
-}
-
-fn resolve_local_path(value: &str) -> PathBuf {
-    let value = value.trim();
-    if value == "~" {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from(value))
-    } else if let Some(relative) = value
-        .strip_prefix("~/")
-        .or_else(|| value.strip_prefix("~\\"))
-    {
-        dirs::home_dir()
-            .map(|home| home.join(relative))
-            .unwrap_or_else(|| PathBuf::from(value))
-    } else {
-        PathBuf::from(value)
-    }
-}
-
 fn remote_file(path: PathBuf, stat: FileStat, hidden: bool) -> RemoteFile {
     let kind = match stat.perm.unwrap_or(0) & 0o170000 {
         0o040000 => "directory",
@@ -2783,11 +2448,6 @@ fn remote_file(path: PathBuf, stat: FileStat, hidden: bool) -> RemoteFile {
     }
 }
 
-fn is_directory(perm: Option<u32>) -> bool {
-    perm.map(|value| value & 0o170000 == 0o040000)
-        .unwrap_or(false)
-}
-
 fn permissions_string(value: u32) -> String {
     let chars = [
         (0o400, 'r'),
@@ -2806,6 +2466,25 @@ fn permissions_string(value: u32) -> String {
         .collect()
 }
 
+/// Отказывает в удалении пути, у которого нет ни одного именованного
+/// компонента, то есть корня `/`. Интерфейс такого не предлагает; проверка
+/// стоит в бэкенде, потому что удаление рекурсивное и необратимое.
+fn refuse_deleting_root(path: &Path) -> Result<(), String> {
+    let named = path
+        .components()
+        .any(|component| matches!(component, std::path::Component::Normal(_)));
+    if named {
+        Ok(())
+    } else {
+        Err("The root folder of the server cannot be deleted".to_string())
+    }
+}
+
+/// Удаляет файл или каталог со всем содержимым через SFTP.
+///
+/// Путь проверяется через `lstat`: символическая ссылка удаляется сама, а то,
+/// на что она ведёт, остаётся. Удаление не атомарно: отмена или ошибка
+/// оставляют каталог удалённым наполовину.
 fn delete_remote(
     sftp: &ssh2::Sftp,
     path: &Path,
@@ -2831,407 +2510,51 @@ fn delete_remote(
     }
 }
 
-/// Загружает папку на сервер файл за файлом и возвращает, сколько байт и
-/// файлов передано.
-///
-/// Загрузка не атомарна: при отмене или ошибке уже переданные файлы остаются
-/// на сервере, поэтому вызывающий обязан перечитать папку. Подкаталоги
-/// создаются через `ensure_remote_directory`, который идёт по символическим
-/// ссылкам (см. `docs/AUDIT.md`, раздел 1.6).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
-)]
-fn upload_directory(
-    remote: &mut SshRemote<'_>,
-    source: &Path,
-    remote_root: &Path,
-    app: &AppHandle,
-    transfer_id: &str,
-    total_bytes: u64,
-    total_files: u64,
-    overwrite: bool,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(u64, u64), String> {
-    ensure_not_cancelled(cancellation)?;
-    ensure_remote_directory(remote.sftp(), remote_root)?;
-    let mut completed_bytes = 0;
-    let mut completed_files = 0;
-    for entry in WalkDir::new(source).into_iter().filter_map(Result::ok) {
-        ensure_not_cancelled(cancellation)?;
-        let relative = entry
-            .path()
-            .strip_prefix(source)
-            .map_err(|error| error.to_string())?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        let destination = remote_root.join(relative);
-        if entry.file_type().is_dir() {
-            ensure_remote_directory(remote.sftp(), &destination)?;
-            continue;
-        }
-        let (bytes, files) = upload_file(
-            remote,
-            entry.path(),
-            &destination,
-            app,
-            transfer_id,
-            total_bytes,
-            total_files,
-            completed_bytes,
-            completed_files,
-            overwrite,
-            cancellation,
-        )?;
-        completed_bytes = bytes;
-        completed_files = files;
-    }
-    Ok((completed_bytes, completed_files))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Загружает один файл через `remote_write::replace_file` и сообщает о ходе
-/// передачи событием `transfer-progress`.
-///
-/// Без `overwrite` существующий файл не заменяется. Поверх символической
-/// ссылки загрузка не пишет никогда: пользователь подтверждал замену пути, а
-/// не файла, на который ссылка ведёт. Отмена действует, пока идёт передача;
-/// после начала замены на сервере результат возвращается как есть.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
-)]
-fn upload_file(
-    remote: &mut SshRemote<'_>,
-    source: &Path,
-    destination: &Path,
-    app: &AppHandle,
-    transfer_id: &str,
-    total_bytes: u64,
-    total_files: u64,
-    mut completed_bytes: u64,
-    mut completed_files: u64,
-    overwrite: bool,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(u64, u64), String> {
-    ensure_not_cancelled(cancellation)?;
-    if let Some(parent) = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        ensure_remote_directory(remote.sftp(), parent)?;
-    }
-    let mut input = File::open(source)
-        .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-    if destination.file_name().is_none_or(|name| name.is_empty()) {
-        return Err("Choose a remote file destination".to_string());
-    }
-    // Загрузка не идёт по символической ссылке. Диалог замены показывает
-    // только путь ссылки, а записано было бы в файл, на который она указывает:
-    // так чужая ссылка в каталоге направила бы загрузку от root куда угодно.
-    if remote.is_link(destination)? {
-        return Err(format!(
-            "{} is a symbolic link, and uploading over it would write into the file it points to. Upload to that file itself, or delete the link first.",
-            destination.display()
-        ));
-    }
-    // Без `overwrite` существующий файл не заменяется никогда, даже если он
-    // появился уже после проверки конфликтов.
-    let expected = if overwrite {
-        Expected::Any
-    } else {
-        Expected::Absent
-    };
-    let outcome = replace_file(
-        remote,
-        destination,
-        &expected,
-        NewFileMode::Umask,
-        Links::Refuse,
-        &mut |writer| {
-            let mut sent = 0u64;
-            let mut buffer = [0u8; 128 * 1024];
-            loop {
-                ensure_not_cancelled(cancellation)?;
-                let read = input
-                    .read(&mut buffer)
-                    .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-                if read == 0 {
-                    break;
-                }
-                writer.write_all(&buffer[..read]).map_err(|error| {
-                    format!("Could not upload {}: {error}", destination.display())
-                })?;
-                sent += read as u64;
-                completed_bytes += read as u64;
-                emit_progress(
-                    app,
-                    &progress(
-                        transfer_id,
-                        "upload",
-                        &source.to_string_lossy(),
-                        completed_bytes,
-                        total_bytes,
-                        completed_files,
-                        total_files,
-                        false,
-                        None,
-                    ),
-                );
-            }
-            // Размера достаточно, чтобы заметить оборванную загрузку, и серверу
-            // не приходится заново читать большой файл.
-            Ok(Verify::Size(sent))
-        },
-    )?;
-    if let Some(error) = write_failure(destination, &outcome) {
-        return Err(error);
-    }
-    completed_files += 1;
-    Ok((completed_bytes, completed_files))
-}
-
-fn upload_conflicts(
-    sftp: &ssh2::Sftp,
-    source: &Path,
-    destination: &Path,
-    source_is_directory: bool,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(Vec<String>, usize), String> {
-    let mut paths = Vec::new();
-    let mut count = 0;
-    if source_is_directory {
-        for entry in WalkDir::new(source).into_iter().filter_map(Result::ok) {
-            ensure_not_cancelled(cancellation)?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let relative = entry
-                .path()
-                .strip_prefix(source)
-                .map_err(|error| error.to_string())?;
-            record_upload_conflict(sftp, &destination.join(relative), &mut paths, &mut count);
-        }
-    } else {
-        record_upload_conflict(sftp, destination, &mut paths, &mut count);
-    }
-    Ok((paths, count))
-}
-
-fn record_upload_conflict(
-    sftp: &ssh2::Sftp,
-    destination: &Path,
-    paths: &mut Vec<String>,
-    count: &mut usize,
-) {
-    if sftp.stat(destination).is_ok() {
-        *count += 1;
-        if paths.len() < 5 {
-            paths.push(destination.to_string_lossy().to_string());
-        }
+    /// Корень удалить нельзя, как бы он ни был записан.
+    #[test]
+    fn the_root_folder_is_never_deleted() {
+        assert!(refuse_deleting_root(Path::new("/")).is_err());
+        assert!(refuse_deleting_root(Path::new("//")).is_err());
+        assert!(refuse_deleting_root(Path::new("/srv")).is_ok());
+        assert!(refuse_deleting_root(Path::new("/srv/data ")).is_ok());
     }
 }
 
-/// Создаёт каталог на сервере или убеждается, что он уже есть.
-///
-/// Проверка идёт через `stat`, то есть по символической ссылке: ссылка на
-/// каталог считается каталогом (см. `docs/AUDIT.md`, раздел 1.6).
-fn ensure_remote_directory(sftp: &ssh2::Sftp, path: &Path) -> Result<(), String> {
-    match sftp.mkdir(path, 0o755) {
-        Ok(()) => Ok(()),
-        Err(mkdir_error) => match sftp.stat(path) {
-            Ok(stat) if is_directory(stat.perm) => Ok(()),
-            Ok(_) => Err(format!(
-                "Could not create remote folder {}: a non-folder entry already exists",
-                path.display()
-            )),
-            Err(_) => Err(format!(
-                "Could not create remote folder {}: {mkdir_error}",
-                path.display()
-            )),
-        },
-    }
-}
+/// Сквозные тесты на настоящем sshd; серверы и запуск описаны в
+/// `remote_write::live_tests`.
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::remote_write::live_tests::{connect, sh, workspace};
 
-fn remote_totals(
-    sftp: &ssh2::Sftp,
-    path: &Path,
-    is_dir: bool,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(u64, u64), String> {
-    ensure_not_cancelled(cancellation)?;
-    if !is_dir {
-        return Ok((
-            sftp.stat(path)
-                .map_err(|error| error.to_string())?
-                .size
-                .unwrap_or(0),
-            1,
-        ));
-    }
-    let mut total = (0, 0);
-    for (child, stat) in sftp.readdir(path).map_err(|error| error.to_string())? {
-        ensure_not_cancelled(cancellation)?;
-        let child_totals = remote_totals(
-            sftp,
-            &path.join(child),
-            is_directory(stat.perm),
-            cancellation,
-        )?;
-        total.0 += child_totals.0;
-        total.1 += child_totals.1;
-    }
-    Ok(total)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
-)]
-fn download_directory(
-    sftp: &ssh2::Sftp,
-    source: &Path,
-    local_root: &Path,
-    app: &AppHandle,
-    transfer_id: &str,
-    total_bytes: u64,
-    total_files: u64,
-    mut completed_bytes: u64,
-    mut completed_files: u64,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(u64, u64), String> {
-    ensure_not_cancelled(cancellation)?;
-    for (child, stat) in sftp
-        .readdir(source)
-        .map_err(|error| format!("Could not read remote folder: {error}"))?
-    {
-        ensure_not_cancelled(cancellation)?;
-        let name = child.file_name().unwrap_or_default();
-        let local = local_root.join(name);
-        let remote = source.join(child);
-        if is_directory(stat.perm) {
-            fs::create_dir_all(&local)
-                .map_err(|error| format!("Could not create {}: {error}", local.display()))?;
-            (completed_bytes, completed_files) = download_directory(
-                sftp,
-                &remote,
-                &local,
-                app,
-                transfer_id,
-                total_bytes,
-                total_files,
-                completed_bytes,
-                completed_files,
-                cancellation,
-            )?;
-        } else {
-            (completed_bytes, completed_files) = download_file(
-                sftp,
-                &remote,
-                &local,
-                app,
-                transfer_id,
-                total_bytes,
-                total_files,
-                completed_bytes,
-                completed_files,
-                cancellation,
-            )?;
-        }
-    }
-    Ok((completed_bytes, completed_files))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
-)]
-fn download_file(
-    sftp: &ssh2::Sftp,
-    source: &Path,
-    destination: &Path,
-    app: &AppHandle,
-    transfer_id: &str,
-    total_bytes: u64,
-    total_files: u64,
-    mut completed_bytes: u64,
-    mut completed_files: u64,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(u64, u64), String> {
-    ensure_not_cancelled(cancellation)?;
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
-    }
-    let mut input = sftp
-        .open(source)
-        .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-    let mut output = File::options()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .map_err(|error| format!("Could not create {}: {error}", destination.display()))?;
-    let mut buffer = [0u8; 128 * 1024];
-    loop {
-        ensure_not_cancelled(cancellation)?;
-        let read = input
-            .read(&mut buffer)
-            .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-        if read == 0 {
-            break;
-        }
-        output
-            .write_all(&buffer[..read])
-            .map_err(|error| format!("Could not write {}: {error}", destination.display()))?;
-        completed_bytes += read as u64;
-        emit_progress(
-            app,
-            &progress(
-                transfer_id,
-                "download",
-                &source.to_string_lossy(),
-                completed_bytes,
-                total_bytes,
-                completed_files,
-                total_files,
-                false,
-                None,
+    /// Удаление каталога с пробелом на конце имени не трогает соседний каталог
+    /// без пробела (пункт 1.7 аудита).
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_deleting_a_name_with_a_trailing_space_spares_its_neighbour() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "delete-exact");
+        sh(
+            &mut client,
+            &format!("mkdir '{dir}/data' '{dir}/data ' && echo keep > '{dir}/data/a' && echo drop > '{dir}/data /a'"),
+        );
+        let path = remote_path(&format!("{dir}/data ")).unwrap();
+        refuse_deleting_root(&path).unwrap();
+        let sftp = client.sftp().unwrap();
+        delete_remote(&sftp, &path, None).unwrap();
+        drop(sftp);
+        assert_eq!(sh(&mut client, &format!("ls -A '{dir}' | wc -l")), "1");
+        assert_eq!(sh(&mut client, &format!("cat '{dir}/data/a'")), "keep");
+        assert_eq!(
+            sh(
+                &mut client,
+                &format!("test -e '{dir}/data ' && echo there || echo gone")
             ),
+            "gone"
         );
     }
-    ensure_not_cancelled(cancellation)?;
-    completed_files += 1;
-    Ok((completed_bytes, completed_files))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "передача файлов уйдёт в свой модуль с общей структурой состояния (docs/AUDIT.md, шаг 2, пункт 9)"
-)]
-fn progress(
-    transfer_id: &str,
-    direction: &str,
-    path: &str,
-    completed_bytes: u64,
-    total_bytes: u64,
-    completed_files: u64,
-    total_files: u64,
-    done: bool,
-    error: Option<String>,
-) -> TransferProgress {
-    TransferProgress {
-        transfer_id: transfer_id.to_string(),
-        direction: direction.to_string(),
-        path: path.to_string(),
-        completed_bytes,
-        total_bytes,
-        completed_files,
-        total_files,
-        done,
-        error,
-    }
-}
-
-fn emit_progress(app: &AppHandle, payload: &TransferProgress) {
-    let _ = app.emit("transfer-progress", payload);
 }

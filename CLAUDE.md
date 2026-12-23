@@ -56,14 +56,14 @@ Current state:
 | `lib.rs` | Tauri commands, `AppError`, the window, `~/.ssh/config` import |
 | `ssh.rs` | connections, host keys, command execution, sudo, `quote_shell` |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
-| `file_editor.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs` | sections already moved into their own modules; use them as the example |
+| `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs` | sections already moved into their own modules; use them as the example |
 | `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker, Compose and the rest |
 | `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
 | `credentials.rs`, `storage.rs`, `models.rs` | secrets, SQLite, models |
 
 Rules:
 
-- `providers.rs` (3000+ lines) and `tier3.rs` do not grow. A new section is a new module named after what it does (`firewall.rs`, `packages.rs`); when you change an old section substantially, move it into its own module.
+- `providers.rs` (2500+ lines) and `tier3.rs` do not grow. A new section is a new module named after what it does (`firewall.rs`, `packages.rs`); when you change an old section substantially, move it into its own module.
 - A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`.
 - Layers: command → section module → `ssh.rs` / `remote_write.rs`. Section modules do not depend on each other or on Tauri.
 - Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
@@ -119,7 +119,7 @@ npm run dev                                         # then open /scripts/ui-scen
 npm run tauri dev                                   # run the app
 ```
 
-- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs` or `firewall.rs`, run `test-remote-writes.sh`, `test-firewall.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
+- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs` or `firewall.rs`, run `test-remote-writes.sh`, `test-firewall.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
 - The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
 - A new server script gets scenarios in `scripts/remote-writes/` or `scripts/firewall/`.
 - A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`.

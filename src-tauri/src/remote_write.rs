@@ -31,7 +31,7 @@ const REPLACE_SCRIPT: &str = include_str!("scripts/replace_file.sh");
 /// Предел вывода скрипта: он печатает одно слово или один путь.
 const SCRIPT_OUTPUT_LIMIT: usize = 64 * 1024;
 /// Код SFTP «нет такого файла».
-const SFTP_NO_SUCH_FILE: i32 = 2;
+pub(crate) const SFTP_NO_SUCH_FILE: i32 = 2;
 /// Имя загрузки внутри закрытого каталога. Его же ждёт `replace_file.sh`.
 const UPLOAD_NAME: &str = "upload.servmgrbox";
 /// Имя копии прежнего содержимого, которую скрипт оставляет после сбоя.
@@ -147,18 +147,45 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Приводит путь, пришедший из интерфейса, к пути на сервере. Пустая строка
-/// означает текущий каталог.
+/// Проверяет путь, пришедший из интерфейса, и превращает его в путь на
+/// сервере. Вызывается до открытия соединения: отказ не стоит обращения к
+/// серверу.
 ///
-/// Пробелы по краям обрезаются: это известная ошибка (пункт 1.7 аудита),
-/// исправление запланировано отдельно.
-pub(crate) fn remote_path(value: &str) -> PathBuf {
-    let value = value.trim();
+/// Строка используется байт в байт. Пробел на краю имени — часть имени: после
+/// обрезки удаление каталога `data␠` попало бы в соседний `data` (пункт 1.7
+/// аудита). Пустой и относительный путь отклоняются: SFTP считал бы их от
+/// домашнего каталога, и удаление пустого пути стёрло бы его содержимое.
+/// Компоненты `.` и `..` отклоняются, чтобы путь называл ровно то, что видел
+/// пользователь; интерфейс переход вверх считает сам.
+pub(crate) fn remote_path(value: &str) -> Result<PathBuf, String> {
     if value.is_empty() {
-        PathBuf::from(".")
-    } else {
-        PathBuf::from(value)
+        return Err("The remote path is empty".to_string());
     }
+    if value.contains('\0') {
+        return Err("The remote path contains a NUL byte".to_string());
+    }
+    // Проверка по строке, а не через `Path::is_absolute`: в Windows путь
+    // `/var` абсолютным не считается.
+    if !value.starts_with('/') {
+        return Err(format!(
+            "The remote path must be absolute, starting with a slash: {value}"
+        ));
+    }
+    if value
+        .split('/')
+        .any(|component| component == "." || component == "..")
+    {
+        return Err(format!(
+            "The remote path must be written out in full, without . or .. parts: {value}"
+        ));
+    }
+    Ok(PathBuf::from(value))
+}
+
+/// Каталог ли это, судя по правам из ответа SFTP. Без прав в ответе считается,
+/// что не каталог.
+pub(crate) fn is_directory(perm: Option<u32>) -> bool {
+    perm.is_some_and(|value| value & 0o170000 == 0o040000)
 }
 
 /// Читает файл с сервера целиком. Файл больше `limit` байт отклоняется, а не
@@ -1235,11 +1262,55 @@ mod tests {
         );
     }
 
-    /// Пустой путь означает текущий каталог сервера.
+    /// Обычный абсолютный путь проходит без изменений.
     #[test]
-    fn an_empty_path_means_the_current_directory() {
-        assert_eq!(remote_path(""), PathBuf::from("."));
-        assert_eq!(remote_path("/etc/hosts"), PathBuf::from("/etc/hosts"));
+    fn an_absolute_path_is_kept_as_it_is() {
+        assert_eq!(remote_path("/etc/hosts"), Ok(PathBuf::from("/etc/hosts")));
+        assert_eq!(remote_path("/"), Ok(PathBuf::from("/")));
+    }
+
+    /// Пробелы на краях имени остаются: иначе действие попало бы в соседний файл.
+    #[test]
+    fn spaces_at_the_edges_of_a_path_are_kept() {
+        assert_eq!(remote_path("/srv/data "), Ok(PathBuf::from("/srv/data ")));
+        assert_eq!(remote_path("/srv/ data"), Ok(PathBuf::from("/srv/ data")));
+        assert!(remote_path(" /srv/data").is_err());
+    }
+
+    /// Пустой и относительный путь SFTP считал бы от домашнего каталога.
+    #[test]
+    fn an_empty_or_relative_path_is_refused() {
+        assert!(remote_path("").is_err());
+        assert!(remote_path("etc/hosts").is_err());
+        assert!(remote_path("~/notes").is_err());
+        assert!(remote_path(".").is_err());
+    }
+
+    /// Путь с `.` или `..` называет не то, что видел пользователь.
+    #[test]
+    fn a_path_with_dot_parts_is_refused() {
+        assert!(remote_path("/var/www/..").is_err());
+        assert!(remote_path("/var/../etc").is_err());
+        assert!(remote_path("/var/./www").is_err());
+        assert!(remote_path("/var/www/.").is_err());
+        // Имя, которое только начинается с точек, обычное.
+        assert_eq!(remote_path("/srv/..data"), Ok(PathBuf::from("/srv/..data")));
+        assert_eq!(remote_path("/srv/.env"), Ok(PathBuf::from("/srv/.env")));
+    }
+
+    /// Нулевой байт обрезал бы путь на стороне сервера.
+    #[test]
+    fn a_path_with_a_nul_byte_is_refused() {
+        assert!(remote_path("/srv/a\0b").is_err());
+    }
+
+    /// Каталог определяется по типу в правах; без прав это не каталог.
+    #[test]
+    fn a_directory_is_told_by_its_mode() {
+        assert!(is_directory(Some(0o040755)));
+        assert!(!is_directory(Some(0o100644)));
+        assert!(!is_directory(Some(0o120777)));
+        assert!(!is_directory(None));
     }
 }
 

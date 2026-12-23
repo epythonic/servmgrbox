@@ -2711,10 +2711,15 @@ async function createFolder(form: HTMLFormElement): Promise<void> {
   } catch (error) { setError(error); }
 }
 
+/**
+ * Удаляет файл или каталог после подтверждения. Имя в вопросе стоит в
+ * кавычках: пробел на краю имени иначе не виден, а `data ` и `data` — разные
+ * каталоги.
+ */
 async function deleteRemote(path: string): Promise<void> {
   if (!activeServerId) return;
   const file = remoteFiles.find((item) => item.path === path);
-  if (!await confirm(`Delete ${file?.name ?? path}? This cannot be undone remotely.`, { title: "Delete remote item", kind: "warning" })) return;
+  if (!await confirm(`Delete "${file?.name ?? path}"? This cannot be undone remotely.`, { title: "Delete remote item", kind: "warning" })) return;
   try { await invokeCommand("remote_file_action", { serverId: activeServerId, action: "delete", path }); await loadFiles(); } catch (error) { setError(error); }
 }
 

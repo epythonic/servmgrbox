@@ -193,6 +193,7 @@ servmgrbox/
 │   │   ├── remote_write.rs   # safe replacement of files on a server
 │   │   ├── scripts/          # POSIX sh scripts that run on the server
 │   │   ├── file_editor.rs    # file editor: reading and saving text files
+│   │   ├── file_transfer.rs  # uploading and downloading files and folders
 │   │   ├── cron_jobs.rs      # cron jobs
 │   │   ├── authorized_keys.rs # SSH keys
 │   │   ├── providers.rs      # overview, processes, services, files, Docker, packages, users, logs

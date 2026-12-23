@@ -79,6 +79,7 @@
     get_cron_jobs: () => fake.cron.map((job) => ({ ...job })),
     save_cron_job: () => ({ status: "done" }),
     cron_action: () => ({ status: "done" }),
+    remote_file_action: ({ action, path }) => { if (action === "delete") delete fake.files[path]; return null; },
     upload_path: ({ localPath }) => ({ transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
     get_firewall: () => ({ provider: fake.firewall.provider, enabled: fake.firewall.enabled, rules: [...fake.firewall.rules] }),
     firewall_enable_plan: () => ({ provider: fake.firewall.provider, sshPort: fake.firewall.sshPort, sshPortSource: "connection", ruleExists: false, ruleToAdd: `ufw allow ${fake.firewall.sshPort}/tcp`, rollbackSeconds: 90 }),

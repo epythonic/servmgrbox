@@ -193,6 +193,7 @@ servmgrbox/
 │   │   ├── remote_write.rs   # înlocuirea sigură a fișierelor pe server
 │   │   ├── scripts/          # scripturi POSIX sh care rulează pe server
 │   │   ├── file_editor.rs    # editorul de fișiere: citirea și salvarea textului
+│   │   ├── file_transfer.rs  # încărcarea și descărcarea fișierelor și dosarelor
 │   │   ├── cron_jobs.rs      # sarcini cron
 │   │   ├── authorized_keys.rs # chei SSH
 │   │   ├── providers.rs      # sumar, procese, servicii, fișiere, Docker, pachete, utilizatori, loguri

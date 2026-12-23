@@ -70,7 +70,7 @@ pub fn read_file(
     path: &str,
     operation_id: Option<&str>,
 ) -> Result<RemoteFileContent, String> {
-    let path = remote_path(path);
+    let path = remote_path(path)?;
     with_client(store, server_id, operation_id, |client, _| {
         client.check_cancelled()?;
         let cancellation = client.cancellation_token();
@@ -119,7 +119,7 @@ pub fn write_file(
         None => Expected::Absent,
     };
     let sum = sha256_hex(&bytes);
-    let path = remote_path(path);
+    let path = remote_path(path)?;
     with_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;

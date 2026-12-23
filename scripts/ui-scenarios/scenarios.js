@@ -445,6 +445,36 @@
     await switchTo("s1");
   }
 
+  /**
+   * Пути в файловом разделе: пробел на краю имени виден в вопросе и доходит
+   * до бэкенда, а папка при совпадении имён называет файл внутри своего
+   * подкаталога.
+   */
+  async function pathScenarios() {
+    await switchTo("s1");
+    await showFiles();
+    fake.files["/data "] = { content: "", sha: "0", lineEnding: "lf" };
+    fake.files["/data"] = { content: "", sha: "0", lineEnding: "lf" };
+    await click('[data-action="refresh"]');
+    await click('[data-file-delete="/data "]');
+    await until(() => $("[data-app-dialog]"), "the delete dialog");
+    check("files: the delete question shows the name in quotes, with its trailing space", dialogText().includes('Delete "data "?'), dialogText());
+    await acceptDialog();
+    await until(() => fake.argsOf("remote_file_action").length > 0, "the delete call");
+    const deleted = fake.argsOf("remote_file_action").at(-1);
+    check("files: the path is sent with its trailing space", deleted.action === "delete" && deleted.path === "/data ", JSON.stringify(deleted));
+    await until(() => !$('[data-file-delete="/data "]'), "the list to be read again");
+    check("files: the neighbour without the space is still listed", Boolean($('[data-file-delete="/data"]')));
+    delete fake.files["/data"];
+
+    fake.next.upload_path = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/site/index.html"], count: 1 }; };
+    await drop("/local/site");
+    await until(() => $("[data-app-dialog]"), "the replace dialog for a folder");
+    check("upload: a folder conflict names the file inside the folder's own subfolder", dialogText().includes("/site/index.html"), dialogText());
+    await declineDialog();
+    await click('[data-action="refresh"]');
+  }
+
   const serverItem = (id) => `.server-item[data-server-id="${id}"]`;
   /** Открывает другой сервер и ждёт, пока его экран загрузится. */
   const switchTo = async (id) => {
@@ -573,6 +603,7 @@
       await cronScenarios();
       await otherServerScenarios();
       await firewallScenarios();
+      await pathScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

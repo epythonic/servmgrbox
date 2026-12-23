@@ -3,6 +3,7 @@ mod credentials;
 mod cron_jobs;
 mod disk;
 mod file_editor;
+mod file_transfer;
 mod firewall;
 mod log_stream;
 mod models;
@@ -22,7 +23,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Runtime, State, WebviewWindow,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Runtime, State,
+    WebviewWindow,
 };
 use terminal::TerminalSessions;
 use zeroize::Zeroizing;
@@ -1152,6 +1154,15 @@ fn remote_file_action(
     )?)
 }
 
+/// Отправляет интерфейсу сообщение о ходе передачи файлов. Сбой отправки не
+/// прерывает передачу: итог вернёт сама команда.
+fn emit_transfer_progress(app: &AppHandle, progress: &TransferProgress) {
+    let _ = app.emit("transfer-progress", progress);
+}
+
+/// Загружает локальный файл или папку в каталог сервера; папка ложится в
+/// подкаталог со своим именем. Без `overwrite` совпадающие файлы дают ошибку
+/// `uploadConflict`, и на сервер ничего не пишется.
 #[tauri::command(async)]
 fn upload_path(
     app: AppHandle,
@@ -1162,17 +1173,19 @@ fn upload_path(
     overwrite: bool,
     operation_id: Option<String>,
 ) -> Result<TransferProgress, AppError> {
-    Ok(providers::upload_path(
+    Ok(file_transfer::upload_path(
         &state.store,
         &server_id,
         &local_path,
         &remote_path,
         overwrite,
-        app,
+        &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
     )?)
 }
 
+/// Скачивает файл или папку с сервера. Существующее локальное назначение не
+/// заменяется.
 #[tauri::command(async)]
 fn download_path(
     app: AppHandle,
@@ -1182,12 +1195,12 @@ fn download_path(
     local_path: String,
     operation_id: Option<String>,
 ) -> Result<TransferProgress, AppError> {
-    Ok(providers::download_path(
+    Ok(file_transfer::download_path(
         &state.store,
         &server_id,
         &remote_path,
         &local_path,
-        app,
+        &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
     )?)
 }
