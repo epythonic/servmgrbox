@@ -2052,16 +2052,17 @@ pub fn file_action(
                 let mode = mode
                     .as_deref()
                     .ok_or_else(|| "Enter a permission mode such as 644".to_string())?;
-                let mode = u32::from_str_radix(mode.trim().trim_start_matches('0'), 8)
-                    .map_err(|_| "Permission mode must be octal, such as 644 or 755".to_string())?;
-                let stat = sftp
-                    .stat(&path)
-                    .map_err(|error| format!("Could not read file permissions: {error}"))?;
+                // Только права: по прежнему размеру сервер обрезал бы файл, в
+                // который сейчас пишут.
                 sftp.setstat(
                     &path,
                     FileStat {
-                        perm: Some(mode),
-                        ..stat
+                        perm: Some(parse_mode(mode)?),
+                        size: None,
+                        uid: None,
+                        gid: None,
+                        atime: None,
+                        mtime: None,
                     },
                 )
                 .map_err(|error| format!("Could not change permissions: {error}"))
@@ -2095,6 +2096,17 @@ pub fn file_action(
         result?;
         ensure_not_cancelled(cancellation.as_ref())
     })
+}
+
+/// Читает права в восьмеричной записи: `644`, `0755`, `000`.
+fn parse_mode(text: &str) -> Result<u32, String> {
+    let text = text.trim();
+    // `from_str_radix` принимает и знак `+`.
+    let is_octal = text.bytes().all(|byte| matches!(byte, b'0'..=b'7'));
+    u32::from_str_radix(text, 8)
+        .ok()
+        .filter(|mode| is_octal && *mode <= 0o7777)
+        .ok_or_else(|| "Permission mode must be octal, such as 644 or 755".to_string())
 }
 
 fn remote_file(path: PathBuf, stat: FileStat, hidden: bool) -> RemoteFile {
@@ -2209,6 +2221,23 @@ mod tests {
         assert!(check_deletable(Path::new("/srv")).is_ok());
         assert!(check_deletable(Path::new("/srv/data ")).is_ok());
     }
+
+    /// Права читаются как восьмеричное число, включая полный запрет.
+    #[test]
+    fn permission_modes_are_octal() {
+        for (text, mode) in [
+            ("644", 0o644),
+            (" 0755 ", 0o755),
+            ("000", 0),
+            ("0", 0),
+            ("7777", 0o7777),
+        ] {
+            assert_eq!(parse_mode(text), Ok(mode), "{text}");
+        }
+        for text in ["", " ", "89", "abc", "10000", "-644", "+644", "6 4 4"] {
+            assert!(parse_mode(text).is_err(), "{text}");
+        }
+    }
 }
 
 /// Сквозные тесты на настоящем sshd; серверы и запуск описаны в
@@ -2218,6 +2247,8 @@ mod live_tests {
     use super::*;
     use crate::container_runtime::live_tests::FakeDocker;
     use crate::remote_write::live_tests::{connect, firewall_server_turn, sh, workspace};
+    use crate::ssh::live_tests::Live;
+    use crate::ssh::SshClient;
     use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
 
     /// Удаление каталога с пробелом на конце имени не трогает соседний каталог
@@ -2266,6 +2297,47 @@ mod live_tests {
         drop(sftp);
         assert_eq!(sh(&mut client, &format!("ls -A '{dir}'")), "target");
         assert_eq!(sh(&mut client, &format!("cat '{dir}/target/a'")), "keep");
+    }
+
+    /// Смена прав не трогает содержимое: файл, в который пишут, не теряет строк,
+    /// а права каталога меняются без ошибки.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_changing_permissions_touches_nothing_else() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "chmod");
+        let live = Live::new();
+        let server = live.trusted_server(2221);
+        let chmod = |name: &str, mode: &str| {
+            let path = format!("{dir}/{name}");
+            let mode = Some(mode.to_string());
+            file_action(&live.store, &server.id, "chmod", &path, None, mode, None)
+        };
+        let mode_of =
+            |client: &mut SshClient, name: &str| sh(client, &format!("stat -c %a '{dir}/{name}'"));
+        sh(
+            &mut client,
+            &format!("mkdir '{dir}/folder' && echo old > '{dir}/quiet' && touch -d '2020-01-01 00:00:00' '{dir}/quiet'"),
+        );
+        assert_eq!(chmod("folder", "700"), Ok(()));
+        assert_eq!(mode_of(&mut client, "folder"), "700");
+        assert!(chmod("quiet", "89").is_err());
+        assert_eq!(chmod("quiet", "000"), Ok(()));
+        assert_eq!(mode_of(&mut client, "quiet"), "0");
+        assert!(sh(&mut client, &format!("stat -c %y '{dir}/quiet'")).starts_with("2020-01-01"));
+
+        sh(
+            &mut client,
+            &format!("touch '{dir}/run'; (i=0; while [ -e '{dir}/run' ]; do i=$((i+1)); echo $i; done >> '{dir}/log') >/dev/null 2>&1 & sleep 0.3"),
+        );
+        for _ in 0..10 {
+            assert_eq!(chmod("log", "640"), Ok(()));
+        }
+        sh(&mut client, &format!("rm '{dir}/run'; sleep 0.3"));
+        let gaps = format!(
+            "awk '$1 != last + 1 {{ n++ }} {{ last = $1 }} END {{ print n + 0 }}' '{dir}/log'"
+        );
+        assert_eq!(sh(&mut client, &gaps), "0", "lines were lost");
     }
 
     /// Контейнер создаётся один раз с нужными правами, даже если программа в
