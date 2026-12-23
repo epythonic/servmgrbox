@@ -319,7 +319,6 @@ export interface LogStreamStarted {
 export interface TerminalTab {
   id: string;
   serverId: string;
-  workspaceTabId: string;
   sessionId?: string;
   title: string;
   command?: string;

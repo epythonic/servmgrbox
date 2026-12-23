@@ -8,7 +8,8 @@ export class OperationCancelledError extends Error {
   }
 }
 
-export const remoteOperationLabels: Record<string, string> = {
+/** Операции на сервере и их подписи на старых экранах. */
+export const remoteOperationLabels = {
   connect_server: "Connecting securely to your server…",
   get_dashboard: "Updating the overview…",
   get_processes: "Reading the process list…",
@@ -56,7 +57,15 @@ export const remoteOperationLabels: Record<string, string> = {
   run_quick_action: "Running the server action…",
   run_saved_command: "Running the saved command…",
   start_tunnel: "Starting the SSH tunnel…",
-};
+} as const;
+
+/** Команда, которая обращается к серверу и видна в строке операций. */
+export type RemoteCommand = keyof typeof remoteOperationLabels;
+
+/** Отличает такие команды от местных. */
+function isRemoteCommand(command: string): command is RemoteCommand {
+  return Object.hasOwn(remoteOperationLabels, command);
+}
 
 /**
  * Команды, которые меняют что-то на сервере необратимо. Их результат всегда
@@ -225,8 +234,7 @@ export function createCommandClient(options: CommandClientOptions) {
   };
 
   const invokeCommand = async <T>(command: string, args?: Record<string, unknown>, retryWithMasterPassword = true, answeredHostKeys: ReadonlySet<string> = new Set()): Promise<T> => {
-    const label = remoteOperationLabels[command];
-    if (!label) {
+    if (!isRemoteCommand(command)) {
       try {
         return await invoke<T>(command, args);
       } catch (error) {
@@ -235,7 +243,7 @@ export function createCommandClient(options: CommandClientOptions) {
     }
 
     cancelCurrentOperation();
-    const operation: ActiveOperation = { id: crypto.randomUUID(), label, serverId: operationServerId(args), cancelled: false };
+    const operation: ActiveOperation = { id: crypto.randomUUID(), command, label: remoteOperationLabels[command], startedAt: Date.now(), serverId: operationServerId(args), cancelled: false };
     options.setActiveOperation(operation);
     options.render();
     const committing = committingCommands.has(command);

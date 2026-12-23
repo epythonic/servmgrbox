@@ -1,19 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
-import "@xterm/xterm/css/xterm.css";
 import { icon } from "./icons";
 import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
-import { createWorkspaceTabDragController } from "./workspace-tab-drag";
-import { renderEmptyWorkspaceView, renderErrorView, renderInlineErrorView, renderLoadingView, renderTitlebarView, renderUnsupportedView, renderWelcomeView } from "./static-views";
+import { connectLegacy, publish, reportServerSaved } from "./bridge";
+import { sectionOf, viewOf } from "./sections";
+import { platform } from "../shared/api/window";
+import type { SectionId } from "../shared/sections";
+import { renderErrorView, renderInlineErrorView, renderUnsupportedView } from "./static-views";
 import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput, sparkline } from "./format";
-import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DashboardCardName, DashboardState, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View, WorkspaceTab } from "./types";
+import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DashboardCardName, DashboardState, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
 import type {
   AppStateSnapshot,
   AccountActionResult,
@@ -63,33 +63,19 @@ import type {
 } from "../shared/api/models";
 import "./styles.css";
 
-const root = document.querySelector<HTMLDivElement>("#app")!;
-const appWindow = getCurrentWindow();
-const appWebview = getCurrentWebview();
-const platform = /mac/i.test(navigator.platform || navigator.userAgent) ? "macos" : /win/i.test(navigator.platform || navigator.userAgent) ? "windows" : "linux";
-
-const INTERFACE_SCALE_LEVELS = [0.8, 1, 1.2, 1.4, 1.6, 1.8, 2] as const;
-const DEFAULT_INTERFACE_SCALE = 1;
-const storedInterfaceScale = Number(localStorage.getItem("servmgrbox-interface-scale"));
-let interfaceScale = INTERFACE_SCALE_LEVELS.includes(storedInterfaceScale as typeof INTERFACE_SCALE_LEVELS[number])
-  ? storedInterfaceScale
-  : DEFAULT_INTERFACE_SCALE;
+/** Узел старого кода. Каркас помещает его в свою область содержимого. */
+const root = document.createElement("div");
+root.id = "legacy";
+root.lang = "en";
 
 let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConfigEntries: [] };
 let activeServerId: string | null = null;
-let activeWorkspaceTabId: string | null = null;
-let openServerTabs: WorkspaceTab[] = [];
-const serverTabViews = new Map<string, View>();
 const connectedServerIds = new Set<string>();
-let sidebarCopyPlacement: { sourceId: string; copyId: string } | null = null;
 let activeView: View = "dashboard";
-let serverQuery = "";
-let darkMode = localStorage.getItem("servmgrbox-theme") === "dark";
 let loading = true;
 let errorMessage = "";
 let modal: ModalKind = null;
 let editingServer: ServerProfile | null = null;
-let renamingWorkspaceTabId: string | null = null;
 let credentialStatus: CredentialStatus = { configured: false, unlocked: false };
 let masterPasswordPrompt: { mode: MasterPasswordPromptMode; error: string } | null = null;
 let masterPasswordWaiter: Promise<string | null> | null = null;
@@ -178,7 +164,7 @@ let transferDismissTimer: number | undefined;
 let refreshTimer: number | undefined;
 let terminalTabs: TerminalTab[] = [];
 let activeTerminalTabId: string | null = null;
-const activeTerminalTabByWorkspace = new Map<string, string>();
+const activeTerminalTabByServer = new Map<string, string>();
 let terminal: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
 let serializeAddon: SerializeAddon | null = null;
@@ -189,7 +175,6 @@ let navigationVersion = 0;
 let viewTransition: { serverId: string; view: View; version: number } | null = null;
 let renderedLocation = "";
 const viewScrollPositions = new Map<string, number>();
-const sidebarScrollPositions = { servers: 0, navigation: 0 };
 
 const PROCESS_PAGE_SIZE = 100;
 const SERVICE_PAGE_SIZE = 100;
@@ -210,10 +195,9 @@ function renderLogSinceOptions(selected: string): string {
 }
 
 const activeServer = (): ServerProfile | undefined => snapshot.servers.find((server) => server.id === activeServerId);
-const activeWorkspaceTab = (): WorkspaceTab | undefined => openServerTabs.find((tab) => tab.id === activeWorkspaceTabId);
 const activeCapabilities = (): ServerCapabilities | null => dashboard?.profile?.capabilities ?? null;
 const hasInteractiveSession = (serverId = activeServerId): boolean => Boolean(serverId) && terminalTabs.some((tab) => tab.serverId === serverId && Boolean(tab.sessionId) && !tab.closed);
-const activeTerminalTabs = (): TerminalTab[] => terminalTabs.filter((tab) => tab.workspaceTabId === activeWorkspaceTabId);
+const activeTerminalTabs = (): TerminalTab[] => terminalTabs.filter((tab) => tab.serverId === activeServerId);
 const activeServerIsConnected = (): boolean => Boolean(activeServerId && (connectedServerIds.has(activeServerId) || hasInteractiveSession(activeServerId)));
 
 function errorKind(error: unknown): string | null {
@@ -376,20 +360,11 @@ function clearCommandResults(): void {
 function render(): void {
   captureMountedTerminal();
   const previousContent = root.querySelector<HTMLElement>(".content-area");
-  const previousServerList = root.querySelector<HTMLElement>(".server-list");
-  const previousNavigation = root.querySelector<HTMLElement>(".nav-section");
   if (previousContent && renderedLocation) viewScrollPositions.set(renderedLocation, previousContent.scrollTop);
-  if (previousServerList) sidebarScrollPositions.servers = previousServerList.scrollTop;
-  if (previousNavigation) sidebarScrollPositions.navigation = previousNavigation.scrollTop;
-  const nextLocation = activeWorkspaceTabId ? `${activeWorkspaceTabId}:${activeView}` : "welcome";
-  root.dataset.theme = darkMode ? "dark" : "light";
-  root.innerHTML = `${renderTitlebar()}${loading ? renderLoading() : renderShell()}`;
+  const nextLocation = activeServerId ? `${activeServerId}:${activeView}` : "";
+  root.innerHTML = `${activeServerId ? `<section class="content-area">${renderConnectedContent()}</section>` : ""}${renderOverlays()}`;
   const nextContent = root.querySelector<HTMLElement>(".content-area");
-  const nextServerList = root.querySelector<HTMLElement>(".server-list");
-  const nextNavigation = root.querySelector<HTMLElement>(".nav-section");
   if (nextContent) nextContent.scrollTop = viewScrollPositions.get(nextLocation) ?? 0;
-  if (nextServerList) nextServerList.scrollTop = sidebarScrollPositions.servers;
-  if (nextNavigation) nextNavigation.scrollTop = sidebarScrollPositions.navigation;
   if (shouldScrollToContainerLogs && nextContent) {
     window.setTimeout(() => {
       if (scrollContainerLogsIntoView()) shouldScrollToContainerLogs = false;
@@ -402,165 +377,62 @@ function render(): void {
   }
   enhanceSelects(root);
   renderedLocation = nextLocation;
-  if (activeView === "terminal" && !modal) window.setTimeout(() => mountTerminal(), 0);
+  if (activeServerId && activeView === "terminal" && !modal) window.setTimeout(() => mountTerminal(), 0);
+  publishState();
 }
 
-function renderTitlebar(): string {
-  return renderTitlebarView({ platform, server: activeServer() });
-}
-
-function renderLoading(): string {
-  return renderLoadingView();
-}
-
-function renderShell(): string {
-  return `<div class="app-shell">
-    ${renderServerRail()}
-    ${renderSidebar()}
-    <main class="main-area">
-      ${renderTabBar()}
-      <section class="content-area">${activeServerId ? renderConnectedContent() : snapshot.servers.length ? renderEmptyWorkspace() : renderWelcome()}</section>
-    </main>
-  </div>${renderOperationBanner()}${modal ? renderModal() : ""}${appDialogPrompt ? renderAppDialog() : ""}${transfer && !transfer.done ? renderTransferToast() : ""}${appToast ? renderAppToast() : ""}`;
-}
-
-function renderOperationBanner(): string {
-  if (!activeOperation) return "";
-  const server = activeOperation.serverId ? snapshot.servers.find((item) => item.id === activeOperation?.serverId) : activeServer();
-  return `<div class="operation-banner" role="status" aria-live="polite"><span class="operation-spinner"></span><div class="operation-copy"><strong>${escapeHtml(activeOperation.label)}</strong><span>${escapeHtml(server?.host ? `SSH can take a moment on ${server.host}. Your workspace is still available.` : "Your workspace is still available while this finishes.")}</span></div><button class="operation-cancel" data-action="cancel-operation">Cancel</button></div>`;
-}
-
-function filteredServers(): ServerProfile[] {
-  const query = serverQuery.trim().toLowerCase();
-  const servers = snapshot.servers.filter((server) => `${server.name} ${server.host} ${server.groupName ?? ""} ${server.tags.join(" ")} ${server.notes}`.toLowerCase().includes(query)).sort((left, right) => {
-    if (left.favorite !== right.favorite) return left.favorite ? -1 : 1;
-    const recent = (right.lastConnectedAt ?? "").localeCompare(left.lastConnectedAt ?? "");
-    return recent || left.name.localeCompare(right.name);
+/** Сообщает каркасу всё, что он показывает о старом коде. */
+function publishState(): void {
+  const connected = new Set(connectedServerIds);
+  for (const tab of terminalTabs) if (hasInteractiveSession(tab.serverId)) connected.add(tab.serverId);
+  const capabilities = new Map<string, ServerCapabilities>();
+  for (const [serverId, state] of dashboardSnapshots) if (state.profile) capabilities.set(serverId, state.profile.capabilities);
+  publish({
+    ready: !loading,
+    error: activeServerId ? "" : errorMessage,
+    servers: snapshot.servers,
+    connected,
+    capabilities,
+    operation: activeOperation,
+    dialogOpen: Boolean(modal || appDialogPrompt),
+    location: activeServerId ? { serverId: activeServerId, section: sectionOf({ view: activeView, dockerTab, containerPlatformTab, administrationTab }) } : null,
   });
-  if (sidebarCopyPlacement) {
-    const sourceIndex = servers.findIndex((server) => server.id === sidebarCopyPlacement?.sourceId);
-    const copyIndex = servers.findIndex((server) => server.id === sidebarCopyPlacement?.copyId);
-    if (sourceIndex >= 0 && copyIndex >= 0 && groupKey(servers[sourceIndex].groupName) === groupKey(servers[copyIndex].groupName)) {
-      const [copy] = servers.splice(copyIndex, 1);
-      servers.splice(copyIndex < sourceIndex ? sourceIndex : sourceIndex + 1, 0, copy);
-    }
-  }
-  return servers;
+}
+
+/** Окна и сообщения поверх содержимого. Они видны и тогда, когда экран каркаса закрыл старый. */
+function renderOverlays(): string {
+  return `${modal ? renderModal() : ""}${appDialogPrompt ? renderAppDialog() : ""}${transfer && !transfer.done ? renderTransferToast() : ""}${appToast ? renderAppToast() : ""}`;
 }
 
 function normalizedGroupName(groupName?: string): string {
   return groupName?.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/gu, "").trim().replace(/\s+/gu, " ") ?? "";
 }
 
-function groupKey(groupName?: string): string {
-  return (normalizedGroupName(groupName) || "Ungrouped").toLocaleLowerCase();
-}
-
-function renderServerGroups(servers: ServerProfile[]): string {
-  const grouped = new Map<string, { label: string; servers: ServerProfile[] }>();
-  for (const server of servers) {
-    const label = normalizedGroupName(server.groupName) || "Ungrouped";
-    const key = groupKey(label);
-    const group = grouped.get(key) ?? { label, servers: [] };
-    group.servers.push(server);
-    grouped.set(key, group);
+/** Заголовок подраздела, который выбран в дереве каркаса; `null` для обычного раздела. */
+function subsectionTitle(): [string, string] | null {
+  if (activeView === "administration") {
+    const titles: Record<AdministrationTab, [string, string]> = {
+      firewall: ["Firewall", "Which ports this server accepts connections on."],
+      keys: ["SSH keys", "Who can sign in to this account without a password."],
+      security: ["Security updates", "Pending updates and the security posture of the server."],
+      actions: ["Maintenance", "Common actions for the whole server."],
+    };
+    return titles[administrationTab];
   }
-  return [...grouped.values()].map(({ label, servers: items }) => `<div class="server-group"><div class="server-group-label"><span class="group-label-full">${escapeHtml(label)}</span><span class="group-label-short" aria-hidden="true">${escapeHtml(shortGroupLabel(label))}</span></div>${items.map(renderServerItem).join("")}</div>`).join("");
-}
-
-function shortGroupLabel(group: string): string {
-  return group.length <= 4 ? group : `${group.slice(0, 4)}...`;
-}
-
-function renderServerRail(): string {
-  const servers = filteredServers();
-  const query = serverQuery.trim().toLowerCase();
-  return `<aside class="server-rail" aria-label="Servers">
-    <div class="server-rail-flyout">
-      <div class="rail-brand"><span class="brand-mark">${icon("logo")}</span><span class="rail-brand-name">servmgrbox</span></div>
-      <div class="sidebar-section server-section">
-        <div class="section-label-row"><span class="section-label">Servers</span></div>
-        <label class="sidebar-search"><span>${icon("search")}</span><input data-field="server-search" value="${escapeHtml(serverQuery)}" placeholder="Search servers…" aria-label="Search servers and notes"/><kbd>⌘ K</kbd></label>
-        <div class="server-list">
-          ${servers.length ? renderServerGroups(servers) : `<div class="server-empty">${query ? "No matching servers" : "No servers saved yet"}</div>`}
-        </div>
-      </div>
-      <div class="server-rail-foot">
-        <button class="icon-button" data-action="add-server" aria-label="Add server" title="Add server">${icon("plus")}</button>
-        <span class="rail-foot-label">New server</span>
-      </div>
-    </div>
-  </aside>`;
-}
-
-function renderSidebar(): string {
-  const nav = [
-    ["dashboard", "Overview", "dashboard"],
-    ["terminal", "Terminal", "terminal"],
-    ["processes", "Processes", "processes"],
-    ["services", "Systemd services", "services"],
-    ["files", "Files", "files"],
-    ["disk", "Disk usage", "disk"],
-    ["docker", "Container platform", "docker"],
-    ["logs", "Logs", "logs"],
-    ["network", "Network sockets", "network"],
-    ["cron", "Cron jobs", "cron"],
-    ["packages", "Packages", "packages"],
-    ["accounts", "Users & groups", "users"],
-    ["commands", "Saved commands", "terminalSmall"],
-    ["tunnels", "SSH tunnels", "network"],
-    ["administration", "Administration", "settings"],
-  ] as const;
-  const unsupported = (view: View): boolean => {
-    const cap = activeCapabilities();
-    if (!cap) return false;
-    if (view === "docker") return !cap.docker && !cap.podman;
-    if (view === "services") return !cap.systemd;
-    if (view === "cron") return !cap.cron;
-    if (view === "packages") return cap.packageManager !== "apt-get";
-    if (view === "network") return !cap.networkTool;
-    return false;
+  if (activeView !== "docker") return null;
+  if (containerPlatformTab === "compose") return ["Compose projects", "Applications described by Compose files."];
+  const titles: Record<DockerSection, [string, string]> = {
+    containers: ["Containers", "What is running, and what has stopped."],
+    images: ["Images", "Images stored on this server."],
+    volumes: ["Volumes", "Data that outlives containers."],
+    networks: ["Container networks", "Networks the containers are attached to."],
   };
-  return `<aside class="sidebar">
-    <div class="sidebar-section nav-section"><div class="section-label">Workspace</div>${nav.map(([view, label, iconName]) => `<button class="nav-item ${activeView === view ? "active" : ""}" data-view="${view}" ${!activeServerIsConnected() || unsupported(view) ? "disabled" : ""}>${icon(iconName)}<span>${label}</span>${unsupported(view) ? `<small>off</small>` : ""}</button>`).join("")}</div>
-    <div class="sidebar-bottom">
-      <button class="utility-link" data-action="credential-settings">${icon("settings")} Settings</button>
-      <button class="icon-button sidebar-theme-toggle" data-action="theme" aria-label="${darkMode ? "Switch to light appearance" : "Switch to dark appearance"}" title="${darkMode ? "Switch to light appearance" : "Switch to dark appearance"}">${icon(darkMode ? "sun" : "moon")}</button>
-    </div>
-  </aside>`;
-}
-
-function renderServerItem(server: ServerProfile): string {
-  const initials = server.name.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase();
-  const connected = connectedServerIds.has(server.id) || hasInteractiveSession(server.id);
-  const tooltip = `${server.name}\n${server.host}`;
-  return `<div class="server-item ${server.id === activeServerId ? "active" : ""}" data-server-id="${escapeHtml(server.id)}" role="button" tabindex="0" aria-label="Open ${escapeHtml(server.name)} at ${escapeHtml(server.host)}" title="${escapeHtml(tooltip)}">
-    <span class="server-avatar">${escapeHtml(initials)}</span><span class="server-item-copy"><strong>${server.favorite ? `${icon("star")} ` : ""}${escapeHtml(server.name)}</strong><small>${escapeHtml(server.username)}@${escapeHtml(server.host)}</small></span><span class="server-item-actions"><button class="server-action" data-server-action="new-tab" data-server-id="${escapeHtml(server.id)}" aria-label="Open another ${escapeHtml(server.name)} workspace" title="Open another workspace">${icon("plus")}</button><button class="server-action" data-server-action="duplicate" data-server-id="${escapeHtml(server.id)}" aria-label="Duplicate ${escapeHtml(server.name)}" title="Duplicate server">${icon("copy")}</button><button class="server-action" data-server-action="edit" data-server-id="${escapeHtml(server.id)}" aria-label="Edit ${escapeHtml(server.name)}" title="Edit connection">${icon("edit")}</button><button class="server-action server-action-delete" data-server-action="delete" data-server-id="${escapeHtml(server.id)}" aria-label="Delete ${escapeHtml(server.name)}" title="Delete server">${icon("trash")}</button></span><span class="connection-dot ${connected ? "online" : ""}"></span>
-  </div>`;
-}
-
-function renderTabBar(): string {
-  const tabs = openServerTabs.map((tab) => ({ tab, server: snapshot.servers.find((server) => server.id === tab.serverId) })).filter((item): item is { tab: WorkspaceTab; server: ServerProfile } => Boolean(item.server));
-  const tabContent = tabs.length ? tabs.map(({ tab, server }) => {
-    const selected = tab.id === activeWorkspaceTabId;
-    const connected = connectedServerIds.has(server.id) || hasInteractiveSession(server.id);
-    const label = tab.label || server.name;
-    return `<button class="workspace-tab ${selected ? "active" : ""}" data-workspace-tab="${escapeHtml(tab.id)}" role="tab" aria-selected="${selected}"><span class="workspace-tab-status ${connected ? "online" : ""}"></span><span class="workspace-tab-copy">${escapeHtml(label)}</span><span class="workspace-tab-action" data-workspace-tab-action data-workspace-rename="${escapeHtml(tab.id)}" title="Rename tab" aria-label="Rename ${escapeHtml(label)} tab">${icon("edit")}</span><span class="workspace-tab-action workspace-tab-close" data-workspace-tab-action data-workspace-close="${escapeHtml(tab.id)}" title="Close tab" aria-label="Close ${escapeHtml(label)} tab">${icon("close")}</span></button>`;
-  }).join("") : `<div class="workspace-tab-placeholder">No server selected</div>`;
-  return `<div class="workspace-tabbar"><div class="workspace-tabs" role="tablist" aria-label="Open server workspaces">${tabContent}</div>${activeServerId && activeServerIsConnected() ? `<button class="button button-quiet workspace-disconnect" data-action="disconnect">Disconnect</button>` : ""}</div>`;
-}
-
-function renderWelcome(): string {
-  return renderWelcomeView();
-}
-
-function renderEmptyWorkspace(): string {
-  return renderEmptyWorkspaceView();
+  return titles[dockerTab];
 }
 
 function renderConnectedContent(): string {
   const server = activeServer();
-  if (!server) return renderWelcome();
+  if (!server) return "";
   const titles: Record<View, [string, string]> = {
     dashboard: ["Overview", "A clear read on how this machine is doing."],
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
@@ -578,7 +450,7 @@ function renderConnectedContent(): string {
     commands: ["Saved commands", "Reusable commands for this server or your whole workspace."],
     tunnels: ["SSH tunnels", "Local, remote, and SOCKS5 forwarding managed by servmgrbox."],
   };
-  const [title, subtitle] = titles[activeView];
+  const [title, subtitle] = subsectionTitle() ?? titles[activeView];
   const snapshotNotice = activeView === "dashboard"
     ? `<span class="overview-snapshot-note">${icon("info")} Snapshot metrics · not live</span>`
     : "";
@@ -587,19 +459,8 @@ function renderConnectedContent(): string {
 
 function renderView(): string {
   if (viewTransitionIsCurrent()) return renderViewLoading();
-  if (activeView === "dashboard" && !activeOperation && !dashboard && !activeServerIsConnected()) return `${errorMessage ? renderInlineError() : ""}${renderConnectPrompt()}`;
   if (errorMessage && activeView !== "dashboard") return `${renderError()}${renderViewBody()}`;
   return `${errorMessage ? renderInlineError() : ""}${renderViewBody()}`;
-}
-
-function renderConnectPrompt(): string {
-  const server = activeServer();
-  if (!server) return renderWelcome();
-  const bastion = snapshot.servers.find((candidate) => candidate.id === server.jumpHostId);
-  const route = bastion
-    ? ` The connection routes through ${escapeHtml(profileRouteLabel(bastion))}.`
-    : "";
-  return `<div class="connect-prompt"><div class="connect-prompt-art">${icon("shield")}</div><div class="eyebrow">Connection is idle</div><h2>Ready when you are.</h2><p>Nothing has contacted ${escapeHtml(server.host)} yet. servmgrbox will read this connection's saved secret only when you choose to connect.${route}</p><button class="button button-primary" data-action="connect">${icon("play")} Connect to ${escapeHtml(server.name)}</button></div>`;
 }
 
 function renderViewBody(): string {
@@ -861,13 +722,13 @@ async function openDiskPathInFiles(path: string): Promise<void> {
 function renderDocker(): string {
   const cap = activeCapabilities();
   if (cap && !cap.docker && !cap.podman) return renderUnsupported("No container runtime is available", "The SSH endpoint is not a Docker or Podman host. Install Docker or Podman on that server and reconnect; servmgrbox will detect it automatically.");
-  return `<section class="docker-workspace"><div class="subnav-tabs workspace-tabs container-platform-tabs"><button class="subnav-tab ${containerPlatformTab === "runtime" ? "active" : ""}" data-container-platform-tab="runtime">Runtime resources</button><button class="subnav-tab ${containerPlatformTab === "compose" ? "active" : ""}" data-container-platform-tab="compose">Compose projects</button></div>${containerPlatformTab === "compose" ? renderComposeProjects() : renderRuntimeResources()}${containerLogBelongsToActiveTab() ? renderContainerLogs() : ""}</section>`;
+  return `<section class="docker-workspace">${containerPlatformTab === "compose" ? renderComposeProjects() : renderRuntimeResources()}${containerLogBelongsToActiveTab() ? renderContainerLogs() : ""}</section>`;
 }
 
 function renderRuntimeResources(): string {
   if (!docker) return renderViewLoading();
   const currentDocker = docker;
-  return `<div class="docker-summary"><div class="docker-runtime"><span class="docker-mark">${icon("docker")}</span><div><div class="panel-kicker">Container runtime</div><h2>${escapeHtml(currentDocker.runtime)}</h2><p>Each resource type loads independently in manageable pages.</p></div></div><div class="docker-summary-stats">${(["containers", "images", "volumes", "networks"] as const).map((section) => `<div><strong>${dockerLoaded[section] ? currentDocker[section].length : "—"}${dockerHasMore[section] ? "+" : ""}</strong><span>${section} loaded</span></div>`).join("")}</div></div><div class="subnav-tabs">${(["containers", "images", "volumes", "networks"] as const).map((tab) => `<button class="subnav-tab ${dockerTab === tab ? "active" : ""}" data-docker-tab="${tab}">${tab[0].toUpperCase() + tab.slice(1)} <span>${dockerLoaded[tab] ? `${currentDocker[tab].length}${dockerHasMore[tab] ? "+" : ""}` : "·"}</span></button>`).join("")}<span class="subnav-spacer"></span><button class="button button-quiet" data-action="docker-pull">${icon("download")} Pull image</button><button class="button button-primary" data-action="docker-create">${icon("plus")} Create container</button></div>${!dockerLoaded[dockerTab] ? `<div class="collection-loading" role="status"><div class="spinner"></div><span>Loading ${dockerTab}…</span></div>` : dockerTab === "containers" ? renderContainers() : dockerTab === "images" ? renderImages() : dockerTab === "volumes" ? renderVolumes() : renderNetworks()}`;
+  return `<div class="docker-summary"><div class="docker-runtime"><span class="docker-mark">${icon("docker")}</span><div><div class="panel-kicker">Container runtime</div><h2>${escapeHtml(currentDocker.runtime)}</h2><p>Each resource type loads independently in manageable pages.</p></div></div><div class="docker-summary-stats">${(["containers", "images", "volumes", "networks"] as const).map((section) => `<div><strong>${dockerLoaded[section] ? currentDocker[section].length : "—"}${dockerHasMore[section] ? "+" : ""}</strong><span>${section} loaded</span></div>`).join("")}</div></div><div class="subnav-tabs"><span class="subnav-spacer"></span><button class="button button-quiet" data-action="docker-pull">${icon("download")} Pull image</button><button class="button button-primary" data-action="docker-create">${icon("plus")} Create container</button></div>${!dockerLoaded[dockerTab] ? `<div class="collection-loading" role="status"><div class="spinner"></div><span>Loading ${dockerTab}…</span></div>` : dockerTab === "containers" ? renderContainers() : dockerTab === "images" ? renderImages() : dockerTab === "volumes" ? renderVolumes() : renderNetworks()}`;
 }
 
 function renderComposeProjects(): string {
@@ -998,8 +859,7 @@ function renderAccounts(): string {
 }
 
 function renderAdministration(): string {
-  const tabs = [["firewall", "Firewall"], ["keys", "SSH keys"], ["security", "Security"], ["actions", "Maintenance"]] as const;
-  return `<section class="administration-workspace"><div class="subnav-tabs workspace-tabs">${tabs.map(([tab, label]) => `<button class="subnav-tab ${administrationTab === tab ? "active" : ""}" data-administration-tab="${tab}">${label}</button>`).join("")}</div>${renderServerTool()}</section>`;
+  return `<section class="administration-workspace">${renderServerTool()}</section>`;
 }
 
 function renderServerTool(tab: ServerToolTab = administrationTab): string {
@@ -1086,39 +946,6 @@ function showToast(message: string, kind: "success" | "info" = "success"): void 
   appToastTimer = window.setTimeout(() => dismissToast(), 2600);
 }
 
-function syncInterfaceScaleControls(): void {
-  const currentIndex = INTERFACE_SCALE_LEVELS.indexOf(interfaceScale as typeof INTERFACE_SCALE_LEVELS[number]);
-  const value = root.querySelector<HTMLElement>("[data-interface-scale-value]");
-  const decrease = root.querySelector<HTMLButtonElement>("[data-action='interface-scale-decrease']");
-  const increase = root.querySelector<HTMLButtonElement>("[data-action='interface-scale-increase']");
-  const reset = root.querySelector<HTMLButtonElement>("[data-action='interface-scale-reset']");
-  if (value) value.textContent = `${Math.round(interfaceScale * 100)}%`;
-  if (decrease) decrease.disabled = currentIndex <= 0;
-  if (increase) increase.disabled = currentIndex >= INTERFACE_SCALE_LEVELS.length - 1;
-  if (reset) reset.disabled = interfaceScale === DEFAULT_INTERFACE_SCALE;
-}
-
-async function setInterfaceScale(scale: number, announce = true): Promise<void> {
-  if (!INTERFACE_SCALE_LEVELS.includes(scale as typeof INTERFACE_SCALE_LEVELS[number])) return;
-  try {
-    await appWebview.setZoom(scale);
-    interfaceScale = scale;
-    localStorage.setItem("servmgrbox-interface-scale", String(scale));
-    syncInterfaceScaleControls();
-    window.requestAnimationFrame(() => window.requestAnimationFrame(() => fitAddon?.fit()));
-    if (announce) showToast(`Interface scale set to ${Math.round(scale * 100)}%.`, "info");
-  } catch (error) {
-    if (announce) showToast(`Could not change interface scale: ${errorText(error)}`, "info");
-  }
-}
-
-async function stepInterfaceScale(direction: -1 | 1): Promise<void> {
-  const currentIndex = INTERFACE_SCALE_LEVELS.indexOf(interfaceScale as typeof INTERFACE_SCALE_LEVELS[number]);
-  const nextIndex = Math.max(0, Math.min(INTERFACE_SCALE_LEVELS.length - 1, currentIndex + direction));
-  if (nextIndex === currentIndex) return;
-  await setInterfaceScale(INTERFACE_SCALE_LEVELS[nextIndex]);
-}
-
 function dismissToast(): void {
   if (appToastTimer !== undefined) window.clearTimeout(appToastTimer);
   appToastTimer = undefined;
@@ -1147,6 +974,7 @@ function ask(messageText: string, options: AppDialogOptions = {}): Promise<AppDi
   appDialogPrompt = { title: options.title ?? "Confirm action", message: messageText, kind: options.kind === "warning" ? "warning" : "info", confirmLabel: options.confirmLabel ?? "Continue", cancelLabel: options.cancelLabel ?? "Cancel" };
   const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
   root.insertAdjacentHTML("beforeend", renderAppDialog());
+  publishState();
   window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
   return waiter;
 }
@@ -1162,6 +990,7 @@ async function message(messageText: string, options: { title?: string } = {}): P
   appDialogPrompt = { title: options.title ?? "servmgrbox", message: messageText, kind: "info", confirmLabel: "Close" };
   const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
   root.insertAdjacentHTML("beforeend", renderAppDialog());
+  publishState();
   window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
   await waiter;
 }
@@ -1172,12 +1001,12 @@ function finishAppDialog(value: AppDialogAnswer): void {
   finishAppDialogWaiter = null;
   appDialogPrompt = null;
   root.querySelector<HTMLElement>("[data-app-dialog]")?.remove();
+  publishState();
   finish?.(value);
 }
 
 function renderModal(): string {
   if (modal === "server") return renderServerModal();
-  if (modal === "workspace-tab-rename") return renderWorkspaceTabRenameModal();
   if (modal === "service") return renderServiceModal();
   if (modal === "editor") return renderEditorModal();
   if (modal === "folder") return renderFolderModal();
@@ -1230,13 +1059,6 @@ function finishTextInput(value: string | null): void {
   modal = null;
   render();
   finish?.(value);
-}
-
-function renderWorkspaceTabRenameModal(): string {
-  const tab = openServerTabs.find((item) => item.id === renamingWorkspaceTabId);
-  const server = tab && snapshot.servers.find((item) => item.id === tab.serverId);
-  if (!tab || !server) return "";
-  return renderModalShell("Rename tab", "Give this workspace tab a short label. Leave it blank to use the server name.", `<form class="modal-body form-stack" data-form="workspace-tab-rename"><label class="field"><span>Tab name</span><input name="label" value="${escapeHtml(tab.label ?? server.name)}" maxlength="80" autofocus/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Save name</button></div></form>`, "modal-small");
 }
 
 function renderHostKeyModal(): string {
@@ -1380,9 +1202,7 @@ function renderSecurityModal(): string {
     : credentialStatus.unlocked
       ? "Unlocked for this session"
       : "Locked until you enter your master password";
-  const scalePercent = Math.round(interfaceScale * 100);
-  const scaleIndex = INTERFACE_SCALE_LEVELS.indexOf(interfaceScale as typeof INTERFACE_SCALE_LEVELS[number]);
-  return renderModalShell("Settings", "Adjust servmgrbox's appearance and manage locally saved credentials.", `<div class="modal-body security-modal-body"><section class="settings-section" aria-labelledby="appearance-settings-title"><div class="settings-section-copy"><h3 id="appearance-settings-title">Interface scale</h3><p>Increase the entire interface on HiDPI displays. You can also use ${platform === "macos" ? "Command" : "Ctrl"} +/− and ${platform === "macos" ? "Command" : "Ctrl"} 0.</p></div><div class="interface-scale-control" role="group" aria-label="Interface scale"><button class="icon-button" type="button" data-action="interface-scale-decrease" aria-label="Decrease interface scale" title="Decrease interface scale" ${scaleIndex <= 0 ? "disabled" : ""}>${icon("minus")}</button><output data-interface-scale-value aria-live="polite">${scalePercent}%</output><button class="icon-button" type="button" data-action="interface-scale-increase" aria-label="Increase interface scale" title="Increase interface scale" ${scaleIndex >= INTERFACE_SCALE_LEVELS.length - 1 ? "disabled" : ""}>${icon("plus")}</button><button class="button button-quiet scale-reset" type="button" data-action="interface-scale-reset" ${interfaceScale === DEFAULT_INTERFACE_SCALE ? "disabled" : ""}>Reset</button></div></section><div class="settings-divider"></div><div class="credential-status-card"><span>Vault status</span><strong>${status}</strong><small>Server names and connection details remain in the local profile database; saved secrets are kept in a separate encrypted file.</small></div>${renderCredentialWarning()}${credentialSettingsNotice ? `<div class="security-notice">${icon("check")}<span>${escapeHtml(credentialSettingsNotice)}</span></div>` : ""}${credentialSettingsError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(credentialSettingsError)}</span></div>` : ""}<div class="security-actions"><button class="button button-quiet" data-action="change-master-password" ${credentialStatus.configured ? "" : "disabled"}>${icon("key")} Change master password</button><button class="button button-danger" data-action="reset-credentials" ${credentialStatus.configured ? "" : "disabled"}>${icon("trash")} Reset all saved credentials</button></div><p class="security-footnote">Resetting removes saved credentials from this device but leaves your server profiles in place. You will create a new master password the next time you save credentials.</p><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button></div></div>`, "modal-security");
+  return renderModalShell("Saved passwords", "Manage the credentials encrypted on this device.", `<div class="modal-body security-modal-body"><div class="credential-status-card"><span>Vault status</span><strong>${status}</strong><small>Server names and connection details remain in the local profile database; saved secrets are kept in a separate encrypted file.</small></div>${renderCredentialWarning()}${credentialSettingsNotice ? `<div class="security-notice">${icon("check")}<span>${escapeHtml(credentialSettingsNotice)}</span></div>` : ""}${credentialSettingsError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(credentialSettingsError)}</span></div>` : ""}<div class="security-actions"><button class="button button-quiet" data-action="change-master-password" ${credentialStatus.configured ? "" : "disabled"}>${icon("key")} Change master password</button><button class="button button-danger" data-action="reset-credentials" ${credentialStatus.configured ? "" : "disabled"}>${icon("trash")} Reset all saved credentials</button></div><p class="security-footnote">Resetting removes saved credentials from this device but leaves your server profiles in place. You will create a new master password the next time you save credentials.</p><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button></div></div>`, "modal-security");
 }
 
 function renderMasterPasswordModal(): string {
@@ -1409,57 +1229,8 @@ function renderAuthFieldsForForm(form: HTMLFormElement): void {
   }
 }
 
-async function selectServer(serverId: string, openAnother = false): Promise<void> {
-  const tab = (!openAnother ? openServerTabs.find((item) => item.serverId === serverId) : undefined)
-    ?? { id: crypto.randomUUID(), serverId };
-  if (!openServerTabs.includes(tab)) openServerTabs.push(tab);
-  await selectWorkspaceTab(tab.id);
-}
-
-async function selectWorkspaceTab(workspaceTabId: string): Promise<void> {
-  const nextTab = openServerTabs.find((tab) => tab.id === workspaceTabId);
-  if (!nextTab) return;
-  cancelCurrentOperation();
-  if (logsViewer.streamId) await stopLogViewer(logsViewer, "paused");
-  if (containerLogViewer?.streamId) await stopLogViewer(containerLogViewer, "paused");
-  if (activeWorkspaceTabId) {
-    if (dashboard) dashboardSnapshots.set(activeWorkspaceTabId, dashboard);
-    serverTabViews.set(activeWorkspaceTabId, activeView);
-    if (activeTerminalTabId) activeTerminalTabByWorkspace.set(activeWorkspaceTabId, activeTerminalTabId);
-  }
-  activeWorkspaceTabId = workspaceTabId;
-  activeServerId = nextTab.serverId;
-  activeView = serverTabViews.get(workspaceTabId) ?? "dashboard";
-  const savedTerminalId = activeTerminalTabByWorkspace.get(workspaceTabId);
-  activeTerminalTabId = savedTerminalId && terminalTabs.some((tab) => tab.id === savedTerminalId && tab.workspaceTabId === workspaceTabId)
-    ? savedTerminalId
-    : activeTerminalTabs().at(-1)?.id ?? null;
-  connection = null;
-  dashboard = dashboardSnapshots.get(workspaceTabId) ?? null;
-  processes = [];
-  services = [];
-  docker = null;
-  composeProjects = [];
-  composeProjectsServerId = null;
-  ports = [];
-  cronJobs = [];
-  packagePage = null;
-  accounts = null;
-  remoteFiles = [];
-  logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-  clearContainerLogs();
-  resetPaginationState();
-  viewTransition = null;
-  clearRefreshTimer();
-  await setView(activeView);
-}
-
 async function handleClick(event: MouseEvent): Promise<void> {
   const clickedElement = event.target as HTMLElement;
-  if (workspaceTabDrag.suppressesClick() && clickedElement.closest(".workspace-tab[data-workspace-tab]")) {
-    event.preventDefault();
-    return;
-  }
   const customOption = clickedElement.closest<HTMLButtonElement>(".custom-select-option");
   if (customOption) {
     const picker = customOption.closest<HTMLElement>(".custom-select");
@@ -1488,78 +1259,20 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-window], [data-server-action], [data-action], [data-view], [data-server-id], [data-workspace-tab], [data-workspace-rename], [data-workspace-close], [data-terminal-tab], [data-terminal-close], [data-file-path], [data-file-edit], [data-file-download], [data-file-delete], [data-file-chmod], [data-file-chown], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-container-platform-tab], [data-docker-tab], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-service-action], [data-service-details], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-administration-tab], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-file-path], [data-file-edit], [data-file-download], [data-file-delete], [data-file-chmod], [data-file-chown], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-service-action], [data-service-details], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
-  if (target.dataset.serverAction) {
-    event.preventDefault();
-    event.stopPropagation();
-    const server = snapshot.servers.find((item) => item.id === target.dataset.serverId);
-    if (!server) return;
-    if (target.dataset.serverAction === "new-tab") {
-      await selectServer(server.id, true);
-    } else if (target.dataset.serverAction === "edit") {
-      editingServer = server;
-      errorMessage = "";
-      modal = "server";
-      render();
-    } else if (target.dataset.serverAction === "duplicate") {
-      await duplicateServer(server.id);
-    } else if (target.dataset.serverAction === "delete") {
-      await deleteServer(server.id);
-    }
-    return;
-  }
   if (target.dataset.terminalClose) {
     event.stopPropagation();
     await closeTerminal(target.dataset.terminalClose);
-    return;
-  }
-  if (target.dataset.workspaceRename) {
-    event.preventDefault();
-    event.stopPropagation();
-    renamingWorkspaceTabId = target.dataset.workspaceRename;
-    modal = "workspace-tab-rename";
-    render();
-    window.setTimeout(() => {
-      const input = root.querySelector<HTMLInputElement>('form[data-form="workspace-tab-rename"] input[name="label"]');
-      input?.focus();
-      input?.select();
-    }, 0);
-    return;
-  }
-  if (target.dataset.workspaceClose) {
-    event.preventDefault();
-    event.stopPropagation();
-    await closeWorkspaceTab(target.dataset.workspaceClose);
-    return;
-  }
-  if (target.dataset.workspaceTab) {
-    await selectWorkspaceTab(target.dataset.workspaceTab);
-    return;
-  }
-  if (target.dataset.window) {
-    event.preventDefault();
-    event.stopPropagation();
-    try {
-      if (target.dataset.window === "minimize") await appWindow.minimize();
-      else if (target.dataset.window === "maximize") await appWindow.toggleMaximize();
-      else await appWindow.close();
-    } catch (error) {
-      setError(error);
-    }
     return;
   }
   if (target.dataset.view) {
     await setView(target.dataset.view as View);
     return;
   }
-  if (target.dataset.serverId) {
-    await selectServer(target.dataset.serverId);
-    return;
-  }
   if (target.dataset.terminalTab) {
     activeTerminalTabId = target.dataset.terminalTab;
-    if (activeWorkspaceTabId) activeTerminalTabByWorkspace.set(activeWorkspaceTabId, activeTerminalTabId);
+    if (activeServerId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
     render();
     return;
   }
@@ -1597,18 +1310,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
   }
   if (target.dataset.diskOpenPath) {
     await openDiskPathInFiles(target.dataset.diskOpenPath);
-    return;
-  }
-  if (target.dataset.containerPlatformTab) {
-    const nextTab = target.dataset.containerPlatformTab as ContainerPlatformTab;
-    if (containerPlatformTab !== nextTab) clearContainerLogs();
-    containerPlatformTab = nextTab;
-    clearCommandResults();
-    await loadActiveView(true);
-    return;
-  }
-  if (target.dataset.dockerTab) {
-    await selectDockerSection(target.dataset.dockerTab as DockerSection);
     return;
   }
   if (target.dataset.dockerAction) {
@@ -1682,7 +1383,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
   if (target.dataset.accountTab) { accountTab = target.dataset.accountTab as typeof accountTab; render(); return; }
   if (target.dataset.userAction) { await runUserAction(target.dataset.userAction, target.dataset.userName ?? ""); return; }
   if (target.dataset.groupDelete) { await deleteGroup(target.dataset.groupDelete); return; }
-  if (target.dataset.administrationTab) { administrationTab = target.dataset.administrationTab as AdministrationTab; clearCommandResults(); await loadAdministrationTab(); return; }
   if (target.dataset.composeAction) { await runComposeAction(target.dataset.composePath ?? "", target.dataset.composeAction); return; }
   if (target.dataset.firewallAction) { await runFirewallAction(target.dataset.firewallAction); return; }
   if (target.dataset.keyRemove) { await removeAuthorizedKey(target.dataset.keyRemove); return; }
@@ -1696,11 +1396,8 @@ async function handleClick(event: MouseEvent): Promise<void> {
   const action = target.dataset.action;
   if (!action) return;
   switch (action) {
-    case "add-server": editingServer = null; modal = "server"; errorMessage = ""; render(); break;
-    case "credential-settings": credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "security"; render(); break;
     case "change-master-password": credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "change-password"; render(); break;
     case "reset-credentials": credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "reset-credentials"; render(); break;
-    case "connect": await setView("dashboard"); break;
     case "close-modal": closeModal(); break;
     case "accept-app-dialog": finishAppDialog("accept"); break;
     case "cancel-app-dialog": finishAppDialog("decline"); break;
@@ -1715,19 +1412,12 @@ async function handleClick(event: MouseEvent): Promise<void> {
       await openEditor(editorPath);
       break;
     case "editor-overwrite": await overwriteEditorConflict(); break;
-    case "cancel-operation": cancelCurrentOperation(); break;
     case "cancel-transfer": cancelTransfer(); break;
-    case "disconnect": await disconnectActiveServer(); break;
     case "save-and-test": { const form = root.querySelector<HTMLFormElement>('form[data-form="server"]'); if (form) await saveServerForm(form, true); break; }
-    case "delete-server": await deleteActiveServer(); break;
     case "refresh": composeProjectsServerId = null; await loadActiveView(false, true); break;
     case "load-more": await loadMoreActiveView(); break;
     case "retry": errorMessage = ""; await loadActiveView(false, true); break;
     case "dismiss-error": errorMessage = ""; render(); break;
-    case "theme": darkMode = !darkMode; localStorage.setItem("servmgrbox-theme", darkMode ? "dark" : "light"); render(); break;
-    case "interface-scale-decrease": await stepInterfaceScale(-1); break;
-    case "interface-scale-increase": await stepInterfaceScale(1); break;
-    case "interface-scale-reset": await setInterfaceScale(DEFAULT_INTERFACE_SCALE); break;
     case "new-terminal": await openNewTerminal(); break;
     case "reconnect-terminal": await reconnectTerminal(); break;
     case "clear-terminal": clearActiveTerminal(); break;
@@ -1751,23 +1441,13 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "add-authorized-key": await addAuthorizedKey(); break;
     case "new-command": editingCommand = null; modal = "command"; render(); break;
     case "new-tunnel": editingTunnel = null; modal = "tunnel"; render(); break;
-    case "show-help": await message("servmgrbox connects directly over SSH. Add a password or private-key profile, then use the sidebar to move between the dashboard, terminal, files, systemd services, SFTP files, container runtime, system logs, and network sockets.", { title: "How servmgrbox works" }); break;
   }
 }
 
 function handleInput(event: Event): void {
   const input = event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
   if (!input.dataset.field) return;
-  if (input.dataset.field === "server-search") {
-    serverQuery = input.value;
-    const list = root.querySelector<HTMLElement>(".server-list");
-    if (list) {
-      const servers = filteredServers();
-      list.innerHTML = servers.length ? renderServerGroups(servers) : `<div class="server-empty">${serverQuery.trim() ? "No matching servers" : "No servers saved yet"}</div>`;
-    } else {
-      render();
-    }
-  } else if (input.dataset.field === "service-search") {
+  if (input.dataset.field === "service-search") {
     const query = input.value.toLowerCase();
     root.querySelectorAll<HTMLElement>("[data-service-row]").forEach((row) => { row.hidden = !row.dataset.serviceRow!.toLowerCase().includes(query); });
   } else if (input.dataset.field === "file-search") {
@@ -1876,17 +1556,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "firewall") await submitFirewallForm(form, event.submitter as HTMLButtonElement | null);
   else if (kind === "command") await saveCommandForm(form);
   else if (kind === "tunnel") await saveTunnelForm(form);
-  else if (kind === "workspace-tab-rename") saveWorkspaceTabRenameForm(form);
-}
-
-function saveWorkspaceTabRenameForm(form: HTMLFormElement): void {
-  const tab = openServerTabs.find((item) => item.id === renamingWorkspaceTabId);
-  if (!tab) return;
-  const label = String(new FormData(form).get("label") ?? "").trim();
-  tab.label = label || undefined;
-  renamingWorkspaceTabId = null;
-  modal = null;
-  render();
 }
 
 async function submitMasterPasswordForm(form: HTMLFormElement): Promise<void> {
@@ -2015,48 +1684,23 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
     for (const invalidatedServerId of result.invalidatedServerIds) {
       await closeInteractiveSessions(invalidatedServerId);
       connectedServerIds.delete(invalidatedServerId);
-      for (const tab of openServerTabs.filter((item) => item.serverId === invalidatedServerId)) dashboardSnapshots.delete(tab.id);
+      dashboardSnapshots.delete(invalidatedServerId);
     }
     await refreshSnapshot(false);
-    let workspaceTab = openServerTabs.find((item) => item.serverId === saved.id);
-    if (!workspaceTab) {
-      workspaceTab = { id: crypto.randomUUID(), serverId: saved.id };
-      openServerTabs.push(workspaceTab);
-    }
+    const created = !editingServer;
     editingServer = null;
     modal = null;
-    if (activeWorkspaceTabId !== workspaceTab.id) {
-      await selectWorkspaceTab(workspaceTab.id);
-    } else if (result.invalidatedServerIds.includes(saved.id)) {
-      connection = null;
-      dashboard = null;
-      processes = [];
-      services = [];
-      docker = null;
-      ports = [];
-      remoteFiles = [];
-      logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-      resetPaginationState();
-    }
+    // Данные экрана прочитаны через прежнее подключение, а его больше нет.
+    if (activeServerId && result.invalidatedServerIds.includes(activeServerId)) deselectServer();
     render();
-    if (testAfter) {
-      await testActiveServer();
-    } else {
-      await setView("dashboard");
-    }
+    reportServerSaved({ serverId: saved.id, created, connect: testAfter });
   } catch (error) { setError(error); }
-}
-
-async function testActiveServer(): Promise<void> {
-  if (!activeServerId) return;
-  await setView("dashboard");
 }
 
 async function duplicateServer(serverId: string): Promise<void> {
   try {
     const duplicated = await invokeCommand<ServerProfile>("duplicate_server", { serverId });
     await refreshSnapshot(false);
-    sidebarCopyPlacement = { sourceId: serverId, copyId: duplicated.id };
     editingServer = duplicated;
     modal = "server";
     render();
@@ -2318,57 +1962,25 @@ async function deleteServer(serverId: string): Promise<void> {
     for (const affectedServerId of affectedServerIds) {
       await closeInteractiveSessions(affectedServerId);
       connectedServerIds.delete(affectedServerId);
-      for (const tab of openServerTabs.filter((item) => item.serverId === affectedServerId)) dashboardSnapshots.delete(tab.id);
+      dashboardSnapshots.delete(affectedServerId);
     }
     await invokeCommand("delete_server", { serverId: server.id });
     await refreshSnapshot(false);
-    if (affectedActiveRoute) {
-      connection = null;
-      dashboard = null;
-      processes = [];
-      services = [];
-      docker = null;
-      composeProjects = [];
-      composeProjectsServerId = null;
-      ports = [];
-      remoteFiles = [];
-      logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-      clearContainerLogs();
-      resetPaginationState();
-    }
+    // Подключение текущего сервера шло через удалённый или было им самим.
+    if (affectedActiveRoute) deselectServer();
     editingServer = null;
     modal = null;
     render();
-    if (affectedActiveRoute && activeServerId) await setView("dashboard");
   } catch (error) { setError(error); }
 }
 
-async function deleteActiveServer(): Promise<void> {
-  if (activeServerId) await deleteServer(activeServerId);
-}
-
-async function disconnectActiveServer(): Promise<void> {
-  const serverId = activeServerId;
-  if (!serverId) return;
-  cancelCurrentOperation();
-  clearRefreshTimer();
-  await closeInteractiveSessions(serverId);
-  await invokeCommand("disconnect_server", { serverId }).catch((error) => setError(error));
+/** Закрывает терминалы и подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
+async function disconnectServer(serverId: string): Promise<void> {
+  if (activeServerId === serverId) deselectServer();
   connectedServerIds.delete(serverId);
-  navigationVersion += 1;
-  connection = null;
-  dashboard = null;
-  for (const tab of openServerTabs.filter((item) => item.serverId === serverId)) dashboardSnapshots.delete(tab.id);
-  processes = [];
-  services = [];
-  docker = null;
-  composeProjects = [];
-  composeProjectsServerId = null;
-  ports = [];
-  remoteFiles = [];
-  logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-  clearContainerLogs();
-  resetPaginationState();
+  dashboardSnapshots.delete(serverId);
+  await closeInteractiveSessions(serverId);
+  await invoke("disconnect_server", { serverId }).catch((error) => setError(error));
   render();
 }
 
@@ -2380,8 +1992,8 @@ async function closeInteractiveSessions(serverId?: string): Promise<void> {
   terminalTabs = serverId ? terminalTabs.filter((tab) => tab.serverId !== serverId) : [];
   if (!serverId || activeServerId === serverId) activeTerminalTabId = null;
   if (serverId) {
-    for (const tab of openServerTabs.filter((item) => item.serverId === serverId)) activeTerminalTabByWorkspace.delete(tab.id);
-  } else activeTerminalTabByWorkspace.clear();
+    activeTerminalTabByServer.delete(serverId);
+  } else activeTerminalTabByServer.clear();
   if (!serverId || activeServerId === serverId) {
     terminalMountTabId = null;
     terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
@@ -2389,58 +2001,87 @@ async function closeInteractiveSessions(serverId?: string): Promise<void> {
   for (const tab of closingTabs) if (tab.sessionId) terminalInputChains.delete(tab.sessionId);
 }
 
-async function closeWorkspaceInteractiveSessions(workspaceTabId: string): Promise<void> {
-  const closingTabs = terminalTabs.filter((tab) => tab.workspaceTabId === workspaceTabId);
-  for (const tab of closingTabs) {
-    if (tab.sessionId) await invoke("close_terminal", { sessionId: tab.sessionId }).catch(() => undefined);
-  }
-  terminalTabs = terminalTabs.filter((tab) => tab.workspaceTabId !== workspaceTabId);
-  activeTerminalTabByWorkspace.delete(workspaceTabId);
-  if (activeWorkspaceTabId === workspaceTabId) {
-    activeTerminalTabId = null;
-    terminalMountTabId = null;
-    terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
-  }
-  for (const tab of closingTabs) if (tab.sessionId) terminalInputChains.delete(tab.sessionId);
-}
-
-async function closeWorkspaceTab(workspaceTabId: string): Promise<void> {
-  const tabIndex = openServerTabs.findIndex((tab) => tab.id === workspaceTabId);
-  if (tabIndex < 0) return;
-  const closingTab = openServerTabs[tabIndex];
-  if (activeWorkspaceTabId === workspaceTabId) cancelCurrentOperation();
-  await closeWorkspaceInteractiveSessions(workspaceTabId);
-  serverTabViews.delete(workspaceTabId);
-  dashboardSnapshots.delete(workspaceTabId);
-  openServerTabs = openServerTabs.filter((tab) => tab.id !== workspaceTabId);
-  if (!openServerTabs.some((tab) => tab.serverId === closingTab.serverId)) {
-    await invoke("disconnect_server", { serverId: closingTab.serverId }).catch(() => undefined);
-    connectedServerIds.delete(closingTab.serverId);
-  }
-  if (activeWorkspaceTabId !== workspaceTabId) { render(); return; }
-  const nextTab = openServerTabs[Math.min(tabIndex, openServerTabs.length - 1)] ?? null;
-  activeWorkspaceTabId = null;
-  activeServerId = null;
-  connection = null;
-  if (nextTab) await selectWorkspaceTab(nextTab.id);
-  else render();
-}
-
 async function refreshSnapshot(loadView = true): Promise<void> {
   snapshot = await invokeCommand<AppStateSnapshot>("get_state");
-  const activeTabIndex = activeWorkspaceTabId ? openServerTabs.findIndex((tab) => tab.id === activeWorkspaceTabId) : -1;
-  openServerTabs = openServerTabs.filter((tab) => snapshot.servers.some((server) => server.id === tab.serverId));
-  if (activeServerId && !snapshot.servers.some((server) => server.id === activeServerId)) {
-    const nextTab = openServerTabs[Math.min(Math.max(activeTabIndex, 0), openServerTabs.length - 1)] ?? null;
-    activeWorkspaceTabId = nextTab?.id ?? null;
-    activeServerId = nextTab?.serverId ?? null;
-  }
-  if (activeServerId && !activeWorkspaceTab()) {
-    const tab = { id: crypto.randomUUID(), serverId: activeServerId };
-    openServerTabs.push(tab);
-    activeWorkspaceTabId = tab.id;
-  }
+  if (activeServerId && !activeServer()) deselectServer();
   if (loadView && activeServerId) await loadActiveView();
+}
+
+/** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
+function clearServerData(): void {
+  connection = null;
+  dashboard = null;
+  processes = [];
+  services = [];
+  docker = null;
+  composeProjects = [];
+  composeProjectsServerId = null;
+  ports = [];
+  cronJobs = [];
+  packagePage = null;
+  accounts = null;
+  remoteFiles = [];
+  diskSnapshot = null;
+  diskVarLog = null;
+  firewallSnapshot = null;
+  authorizedKeys = [];
+  securitySnapshot = null;
+  savedCommands = [];
+  tunnels = [];
+  tunnelStatuses = [];
+  errorMessage = "";
+  logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
+  clearContainerLogs();
+  clearCommandResults();
+  resetPaginationState();
+  viewTransition = null;
+  clearRefreshTimer();
+}
+
+/** Уходит с сервера, оставляя его терминалы работать. */
+function leaveServer(): void {
+  cancelCurrentOperation();
+  navigationVersion += 1;
+  void stopLogViewer(logsViewer, "paused");
+  if (activeServerId && activeTerminalTabId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
+  captureMountedTerminal();
+  terminalMountTabId = null;
+  terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
+  clearServerData();
+}
+
+/** Ни один сервер не выбран: место старого экрана занял каркас. */
+function deselectServer(): void {
+  if (!activeServerId) return;
+  leaveServer();
+  activeServerId = null;
+  activeTerminalTabId = null;
+}
+
+/** Делает сервер текущим, не загружая его данных. */
+function selectServer(serverId: string): void {
+  if (activeServerId === serverId) return;
+  leaveServer();
+  activeServerId = serverId;
+  dashboard = dashboardSnapshots.get(serverId) ?? null;
+  const saved = activeTerminalTabByServer.get(serverId);
+  activeTerminalTabId = activeTerminalTabs().find((tab) => tab.id === saved)?.id ?? activeTerminalTabs().at(-1)?.id ?? null;
+}
+
+/** Показывает раздел из дерева каркаса. `false` — открыт вопрос, экран не сменился. */
+function showSection(serverId: string, section: SectionId): boolean {
+  if (modal || appDialogPrompt) return false;
+  const next = viewOf(section);
+  selectServer(serverId);
+  if (next.view === "docker" || next.view === "administration") {
+    clearContainerLogs();
+    clearCommandResults();
+  }
+  if (next.dockerTab) dockerTab = next.dockerTab;
+  if (next.containerPlatformTab) containerPlatformTab = next.containerPlatformTab;
+  if (next.administrationTab) administrationTab = next.administrationTab;
+  void setView(next.view);
+  return true;
 }
 
 async function setView(view: View): Promise<void> {
@@ -2450,11 +2091,11 @@ async function setView(view: View): Promise<void> {
   if (activeView !== view) clearCommandResults();
   if (activeView === "logs" && view !== "logs") {
     logsViewer.following = false;
-    await stopLogViewer(logsViewer, "paused");
+    // Без ожидания: пока поток закрывается, пользователь может уйти ещё дальше.
+    void stopLogViewer(logsViewer, "paused");
   }
   if (activeView === "docker" && view !== "docker") clearContainerLogs();
   activeView = view;
-  if (activeWorkspaceTabId) serverTabViews.set(activeWorkspaceTabId, view);
   errorMessage = "";
   clearRefreshTimer();
   const reuseDashboardSnapshot = view === "dashboard" && dashboard !== null;
@@ -2478,9 +2119,16 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
   if (showTransition) viewTransition = { serverId, view, version };
   errorMessage = ""; clearRefreshTimer(); render();
   try {
+    // Возможности сервера читаются вместе с обзором. Без них журналы и дерево
+    // разделов не знают, что есть на сервере, а вкладка могла открыться сразу
+    // не на обзоре.
+    if (view !== "dashboard" && !activeCapabilities()) {
+      await loadDashboard(serverId, version, view);
+      if (!viewRequestIsCurrent(serverId, view, version)) return;
+    }
     switch (view) {
       case "dashboard": {
-        if (!dashboard || forceRefresh) await loadDashboard(serverId, version);
+        if (!dashboard || forceRefresh) await loadDashboard(serverId, version, view);
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         break;
       }
@@ -2568,7 +2216,16 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
     }
   } finally {
     if (viewTransition?.serverId === serverId && viewTransition.view === view && viewTransition.version === version) viewTransition = null;
-    if (viewRequestIsCurrent(serverId, view, version)) render();
+    if (viewRequestIsCurrent(serverId, view, version)) {
+      // Подключиться не удалось или пользователь отказался: экран без данных
+      // бесполезен. Каркас покажет карточку сервера с кнопкой и причину.
+      if (!activeServerIsConnected()) {
+        const reason = errorMessage;
+        deselectServer();
+        errorMessage = reason;
+      }
+      render();
+    }
   }
 }
 
@@ -2584,18 +2241,23 @@ async function loadAdministrationTab(expectedServerId = activeServerId, expected
 
 const dashboardCardOrder: DashboardCardName[] = ["profile", "memory", "storage", "uptime", "network", "cpu"];
 
-async function loadDashboard(serverId: string, version: number): Promise<void> {
+/**
+ * Подключается к серверу и читает обзор. `view` — раздел, ради которого это
+ * делается: если пользователь ушёл с него, ответ отбрасывается. Ошибка чтения
+ * обзора мешает только самому обзору.
+ */
+async function loadDashboard(serverId: string, version: number, view: View): Promise<void> {
   if (!connection) {
     const connected = await invokeCommand<ServerConnection>("connect_server", { serverId });
-    if (!viewRequestIsCurrent(serverId, "dashboard", version)) return;
+    if (!viewRequestIsCurrent(serverId, view, version)) return;
     connection = connected;
     connectedServerIds.add(serverId);
   }
-  if (!viewRequestIsCurrent(serverId, "dashboard", version)) return;
+  if (!viewRequestIsCurrent(serverId, view, version)) return;
 
   const targetDashboard: DashboardState = { errors: {}, loading: true };
   dashboard = targetDashboard;
-  if (activeWorkspaceTabId) dashboardSnapshots.set(activeWorkspaceTabId, targetDashboard);
+  dashboardSnapshots.set(serverId, targetDashboard);
   if (viewTransition?.serverId === serverId && viewTransition.view === "dashboard" && viewTransition.version === version) {
     viewTransition = null;
   }
@@ -2603,15 +2265,15 @@ async function loadDashboard(serverId: string, version: number): Promise<void> {
 
   try {
     const cards = await invokeDashboard(serverId);
-    if (!viewRequestIsCurrent(serverId, "dashboard", version) || dashboard !== targetDashboard) return;
+    if (!viewRequestIsCurrent(serverId, view, version) || dashboard !== targetDashboard) return;
     for (const card of cards) applyDashboardCard(card);
   } catch (error) {
     if (error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled")) throw error;
-    if (!viewRequestIsCurrent(serverId, "dashboard", version) || dashboard !== targetDashboard) return;
+    if (!viewRequestIsCurrent(serverId, view, version) || dashboard !== targetDashboard) return;
     for (const cardName of dashboardCardOrder) targetDashboard.errors[cardName] = errorText(error);
-    throw error;
+    if (view === "dashboard") throw error;
   } finally {
-    if (viewRequestIsCurrent(serverId, "dashboard", version) && dashboard === targetDashboard) {
+    if (viewRequestIsCurrent(serverId, view, version) && dashboard === targetDashboard) {
       targetDashboard.loading = false;
       render();
     }
@@ -2688,14 +2350,6 @@ async function loadDockerSection(expand: boolean, expectedServerId = activeServe
   if (!viewRequestIsCurrent(expectedServerId, "docker", expectedVersion) || dockerTab !== section) return;
   mergeDockerPage(next);
   render();
-}
-
-async function selectDockerSection(section: DockerSection): Promise<void> {
-  dockerTab = section;
-  errorMessage = "";
-  render();
-  if (dockerLoaded[section]) return;
-  try { await loadDockerSection(false); } catch (error) { setError(error); }
 }
 
 async function loadMoreActiveView(): Promise<void> {
@@ -3569,7 +3223,6 @@ function closeModal(): void {
   cronDraft = null;
   cronFormError = "";
   composeScaleProject = null;
-  renamingWorkspaceTabId = null;
   serviceDetails = null;
   inspectText = "";
   credentialSettingsError = "";
@@ -3578,15 +3231,14 @@ function closeModal(): void {
 }
 
 async function openNewTerminal(command?: string, title?: string): Promise<void> {
-  if (!activeServerId || !activeWorkspaceTabId) return;
+  if (!activeServerId) return;
   const serverId = activeServerId;
-  const workspaceTabId = activeWorkspaceTabId;
   const number = activeTerminalTabs().length + 1;
   const cols = terminal?.cols ?? 110;
   const rows = terminal?.rows ?? 28;
-  const tab: TerminalTab = { id: crypto.randomUUID(), serverId, workspaceTabId, title: title ?? `session ${number}`, command, buffer: "", connecting: true, cols, rows };
+  const tab: TerminalTab = { id: crypto.randomUUID(), serverId, title: title ?? `session ${number}`, command, buffer: "", connecting: true, cols, rows };
   tab.sessionId = tab.id;
-  terminalTabs.push(tab); activeTerminalTabId = tab.id; activeTerminalTabByWorkspace.set(workspaceTabId, tab.id); activeView = "terminal"; render();
+  terminalTabs.push(tab); activeTerminalTabId = tab.id; activeTerminalTabByServer.set(serverId, tab.id); activeView = "terminal"; render();
   try {
     const started = await invokeCommand<TerminalStarted>("start_terminal", { request: { sessionId: tab.id, serverId, cols, rows, command } });
     tab.sessionId = started.sessionId; tab.connecting = false; connectedServerIds.add(serverId); render();
@@ -3606,7 +3258,7 @@ async function closeTerminal(tabId: string): Promise<void> {
   if (tab?.sessionId) await invokeCommand("close_terminal", { sessionId: tab.sessionId }).catch(() => undefined);
   terminalTabs = terminalTabs.filter((item) => item.id !== tabId);
   if (activeTerminalTabId === tabId) activeTerminalTabId = activeTerminalTabs().at(-1)?.id ?? null;
-  if (activeWorkspaceTabId && activeTerminalTabId) activeTerminalTabByWorkspace.set(activeWorkspaceTabId, activeTerminalTabId);
+  if (activeServerId && activeTerminalTabId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
   if (!activeTerminalTabs().length) { terminalMountTabId = null; terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null; }
   render();
 }
@@ -3652,6 +3304,12 @@ async function reconnectTerminal(): Promise<void> {
   await openNewTerminal(command, title);
 }
 
+/** Терминал тёмный в обеих темах: программы на сервере рассчитывают цвета на тёмный фон. */
+const terminalTheme: ITheme = { background: "#0b1f1a", foreground: "#e8f1ec", cursor: "#ffc83d", selectionBackground: "#2b5b4a" };
+
+/** Следит за местом терминала: оно меняется вместе с окном, масштабом и шириной дерева. */
+const terminalResize = new ResizeObserver(() => { fitAddon?.fit(); });
+
 function mountTerminal(): void {
   const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
   const surface = root.querySelector<HTMLElement>("[data-terminal-surface]");
@@ -3665,14 +3323,16 @@ function mountTerminal(): void {
     rows: current.rows,
     cursorBlink: true,
     convertEol: false,
-    fontFamily: "'SFMono-Regular', 'Cascadia Code', 'Roboto Mono', monospace",
-    fontSize: 13,
-    theme: { background: darkMode ? "#111412" : "#1f2521", foreground: "#e5ebe4", cursor: "#f1b986", selectionBackground: "#506b5a" },
+    fontFamily: "'IBM Plex Mono', 'SFMono-Regular', monospace",
+    fontSize: 14,
+    theme: terminalTheme,
     scrollback: 5000,
   });
   terminal.loadAddon(fitAddon);
   terminal.loadAddon(serializeAddon);
   terminal.open(surface);
+  terminalResize.disconnect();
+  terminalResize.observe(surface);
   terminal.onData((data) => {
     if (current.sessionId) queueTerminalInput(current.sessionId, data);
   });
@@ -3751,74 +3411,64 @@ function handleKeydown(event: KeyboardEvent): void {
       return;
     }
   }
-  if (event.key !== "Enter" && event.key !== " ") return;
-  const target = event.target as HTMLElement;
-  if (target.closest("[data-server-action]")) return;
-  const serverItem = target.closest<HTMLElement>(".server-item[data-server-id]");
-  if (!serverItem?.dataset.serverId) return;
-  event.preventDefault();
-  void selectServer(serverItem.dataset.serverId);
 }
-
-const workspaceTabDrag = createWorkspaceTabDragController(
-  root,
-  () => openServerTabs,
-  (tabs) => { openServerTabs = tabs; },
-);
 
 root.addEventListener("click", (event) => { void handleClick(event); });
 root.addEventListener("input", handleInput);
 root.addEventListener("change", handleChange);
 root.addEventListener("submit", (event) => { void handleSubmit(event); });
 root.addEventListener("keydown", handleKeydown);
-root.addEventListener("pointerdown", workspaceTabDrag.pointerDown);
-root.addEventListener("pointermove", workspaceTabDrag.pointerMove);
-root.addEventListener("pointerup", workspaceTabDrag.finishPointerDrag);
-root.addEventListener("pointercancel", workspaceTabDrag.finishPointerDrag);
 root.addEventListener("click", (event) => {
   const backdrop = (event.target as HTMLElement).closest<HTMLElement>("[data-backdrop], [data-app-dialog]");
   if (backdrop && event.target === backdrop) closeModal();
 });
 
-window.addEventListener("resize", () => { fitAddon?.fit(); });
-window.addEventListener("contextmenu", (event) => { event.preventDefault(); }, { capture: true });
 window.addEventListener("keydown", (event) => {
-  if ((event.metaKey || event.ctrlKey) && !event.altKey) {
-    if (event.key === "+" || event.key === "=") {
-      event.preventDefault();
-      void stepInterfaceScale(1);
-      return;
-    }
-    if (event.key === "-") {
-      event.preventDefault();
-      void stepInterfaceScale(-1);
-      return;
-    }
-    if (event.key === "0") {
-      event.preventDefault();
-      void setInterfaceScale(DEFAULT_INTERFACE_SCALE);
-      return;
-    }
-  }
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-    event.preventDefault();
-    root.querySelector<HTMLInputElement>('[data-field="server-search"]')?.focus();
-  }
   if (event.key === "Escape" && (modal || appDialogPrompt)) closeModal();
 }, { capture: true });
 
-async function bootstrap(): Promise<void> {
-  await setInterfaceScale(interfaceScale, false);
-  render();
+/** Читает список серверов. После ошибки каркас вызывает её снова. */
+async function loadServers(): Promise<void> {
+  errorMessage = "";
   try {
-    await installEventListeners();
     await refreshSnapshot(false);
     credentialStatus = await invoke<CredentialStatus>("get_credential_status");
     loading = false;
-    render();
   } catch (error) {
-    loading = false; errorMessage = errorText(error); render();
+    errorMessage = errorText(error);
   }
+  render();
 }
 
-void bootstrap();
+/** Функции, которые каркас вызывает через мост. */
+connectLegacy({
+  show: showSection,
+  hide: () => {
+    if (!activeServerId) return true;
+    if (modal || appDialogPrompt) return false;
+    deselectServer();
+    render();
+    return true;
+  },
+  disconnect: disconnectServer,
+  addServer: () => { editingServer = null; modal = "server"; errorMessage = ""; render(); },
+  editServer: (serverId) => {
+    editingServer = snapshot.servers.find((server) => server.id === serverId) ?? null;
+    if (!editingServer) return;
+    errorMessage = "";
+    modal = "server";
+    render();
+  },
+  duplicateServer,
+  deleteServer,
+  openVault: () => { credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "security"; render(); },
+  cancelOperation: () => { cancelCurrentOperation(); },
+  dismissError: () => { errorMessage = ""; render(); },
+  reload: loadServers,
+});
+
+/** Помещает старые экраны в узел каркаса и начинает работу. */
+export function mount(host: HTMLElement): void {
+  host.append(root);
+  void installEventListeners().then(loadServers);
+}

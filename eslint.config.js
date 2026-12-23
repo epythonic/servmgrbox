@@ -21,6 +21,7 @@ export default ts.config(
       // Имена и типы проверяет vue-tsc; правило не знает глобальных имён браузера.
       "no-undef": "off",
       "@typescript-eslint/consistent-type-assertions": ["error", { assertionStyle: "never" }],
+      "@typescript-eslint/no-empty-object-type": ["error", { allowInterfaces: "with-single-extends" }],
       "vue/component-api-style": ["error", ["script-setup"]],
       "vue/block-lang": ["error", { script: { lang: "ts" } }],
       "vue/no-undef-components": "error",

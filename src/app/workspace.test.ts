@@ -1,0 +1,179 @@
+/** Проверки вкладок: восстановление, подключение только по просьбе, блокировка вопросом. */
+import { createPinia, setActivePinia } from "pinia";
+import { nextTick } from "vue";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { connectLegacy, legacy, publish, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
+import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
+import { useWorkspace } from "./workspace";
+
+const backend = vi.hoisted(() => ({ getWorkspace: vi.fn(), saveWorkspace: vi.fn() }));
+vi.mock("@/shared/api/backend", () => backend);
+
+/** Сохранённый сервер; вкладкам важен только идентификатор. */
+function server(id: string): ServerProfile {
+  return { id, name: id, host: "", username: "", port: 22, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: "", updatedAt: "" };
+}
+
+/** Меняет часть состояния старого кода и ждёт, пока каркас его прочитает. */
+async function update(change: Partial<LegacyState>): Promise<void> {
+  publish({ ...legacy.value, ...change });
+  await nextTick();
+}
+
+/** Старый код: сразу «подключается» к серверу, который просят показать. */
+const commands = {
+  show: vi.fn<LegacyCommands["show"]>((serverId, section) => {
+    publish({ ...legacy.value, connected: new Set([...legacy.value.connected, serverId]), location: { serverId, section } });
+    return true;
+  }),
+  hide: vi.fn<LegacyCommands["hide"]>(() => {
+    if (legacy.value.location) publish({ ...legacy.value, location: null });
+    return true;
+  }),
+  disconnect: vi.fn<LegacyCommands["disconnect"]>((serverId) => {
+    publish({ ...legacy.value, connected: new Set([...legacy.value.connected].filter((id) => id !== serverId)) });
+    return Promise.resolve();
+  }),
+  addServer: vi.fn(),
+  editServer: vi.fn(),
+  duplicateServer: vi.fn(),
+  deleteServer: vi.fn(),
+  openVault: vi.fn(),
+  cancelOperation: vi.fn(),
+  dismissError: vi.fn(),
+  reload: vi.fn(),
+} satisfies LegacyCommands;
+
+let current: ReturnType<typeof useWorkspace> | undefined;
+
+/** Хранилище вкладок после запуска с сохранённым состоянием. */
+async function start(stored: WorkspaceState = { tabs: [], activeServerId: null }) {
+  backend.getWorkspace.mockResolvedValue(stored);
+  current = useWorkspace();
+  await current.restore();
+  return current;
+}
+
+const threeTabs: WorkspaceState = { tabs: [{ serverId: "a", section: "overview" }, { serverId: "b", section: "files" }, { serverId: "c", section: "logs" }], activeServerId: "b" };
+
+describe("workspace", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    backend.saveWorkspace.mockResolvedValue(undefined);
+    setActivePinia(createPinia());
+    connectLegacy(commands);
+    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), connected: new Set(), capabilities: new Map(), operation: null, dialogOpen: false, location: null });
+  });
+
+  // Мост общий на все проверки: прежнее хранилище не должно на него отвечать.
+  afterEach(() => { current?.$dispose(); });
+
+  it("restores the tabs without connecting", async () => {
+    const workspace = await start(threeTabs);
+    expect(workspace.tabs.map((tab) => tab.section)).toEqual(["overview", "files", "logs"]);
+    expect(workspace.activeId).toBe("b");
+    workspace.activate("c");
+    workspace.openSection("disk");
+    expect(workspace.active).toEqual({ serverId: "c", section: "disk" });
+    expect(workspace.showsLegacy).toBe(false);
+    expect(commands.show).not.toHaveBeenCalled();
+  });
+
+  it("opens an unknown section on the overview", async () => {
+    const workspace = await start({ tabs: [{ serverId: "a", section: "holograms" }], activeServerId: "a" });
+    expect(workspace.active?.section).toBe("overview");
+  });
+
+  it("connects when asked and keeps the restored section", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    expect(commands.show).toHaveBeenLastCalledWith("b", "files");
+    expect(workspace.showsLegacy).toBe(true);
+    expect(workspace.tabs.length).toBe(3);
+  });
+
+  it("keeps one tab per server and a section for each tab", async () => {
+    const workspace = await start();
+    workspace.connect("a");
+    workspace.openSection("services");
+    workspace.connect("b");
+    workspace.openSection("files");
+    workspace.connect("a");
+    expect(workspace.tabs).toEqual([{ serverId: "a", section: "services" }, { serverId: "b", section: "files" }]);
+    expect(commands.show).toHaveBeenLastCalledWith("a", "services");
+  });
+
+  it("changes nothing while a question is open", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    await update({ dialogOpen: true });
+    vi.clearAllMocks();
+    workspace.openSection("cron");
+    workspace.activate("a");
+    workspace.connect("c");
+    workspace.closeTab("b");
+    workspace.disconnect("b");
+    expect(workspace.active).toEqual({ serverId: "b", section: "files" });
+    expect(workspace.tabs.length).toBe(3);
+    expect(commands.show).not.toHaveBeenCalled();
+    expect(commands.hide).not.toHaveBeenCalled();
+    expect(commands.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("follows a move made inside the old screen", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    await update({ location: { serverId: "b", section: "disk" } });
+    expect(workspace.active?.section).toBe("disk");
+  });
+
+  it("closes the connection together with the tab and shows the neighbour", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    workspace.closeTab("b");
+    expect(commands.disconnect).toHaveBeenCalledWith("b");
+    expect(workspace.activeId).toBe("c");
+    workspace.closeTab("c");
+    workspace.closeTab("a");
+    expect(workspace.activeId).toBeNull();
+    expect(commands.disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reconnect on its own after the connection is gone", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    await nextTick();
+    vi.clearAllMocks();
+    await update({ connected: new Set(), location: null });
+    expect(workspace.showsLegacy).toBe(false);
+    expect(workspace.activeId).toBe("b");
+    expect(commands.show).not.toHaveBeenCalled();
+  });
+
+  it("drops the tab of a deleted server", async () => {
+    const workspace = await start(threeTabs);
+    await update({ servers: ["a", "c"].map(server) });
+    expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["a", "c"]);
+    expect(workspace.activeId).toBe("c");
+  });
+
+  it("shows a new server without connecting and connects after a test", async () => {
+    const workspace = await start();
+    reportServerSaved({ serverId: "a", created: true, connect: false });
+    expect(workspace.activeId).toBe("a");
+    expect(commands.show).not.toHaveBeenCalled();
+    reportServerSaved({ serverId: "b", created: false, connect: false });
+    expect(workspace.tabs.length).toBe(1);
+    reportServerSaved({ serverId: "b", created: false, connect: true });
+    expect(commands.show).toHaveBeenCalledWith("b", "overview");
+  });
+
+  it("moves tabs and saves the result", async () => {
+    const workspace = await start(threeTabs);
+    workspace.moveTab("a", 2);
+    expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["b", "c", "a"]);
+    workspace.moveTab("a", 99);
+    await nextTick();
+    expect(backend.saveWorkspace).toHaveBeenLastCalledWith({ tabs: [{ serverId: "b", section: "files" }, { serverId: "c", section: "logs" }, { serverId: "a", section: "overview" }], activeServerId: "b" });
+  });
+});

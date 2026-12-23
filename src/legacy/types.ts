@@ -1,3 +1,4 @@
+import type { RemoteCommand } from "./command-client";
 import type {
   ConnectionSummary,
   DashboardCard,
@@ -15,7 +16,7 @@ export type DockerSection = "containers" | "images" | "volumes" | "networks";
 export type ContainerPlatformTab = "runtime" | "compose";
 export type AdministrationTab = "firewall" | "keys" | "security" | "actions";
 export type ServerToolTab = AdministrationTab | "commands" | "tunnels";
-export type ModalKind = "server" | "workspace-tab-rename" | "service" | "editor" | "folder" | "docker" | "inspect" | "input-prompt" | "compose-scale" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "cron" | "user" | "user-password" | "package-details" | "command" | "tunnel" | null;
+export type ModalKind = "server" | "service" | "editor" | "folder" | "docker" | "inspect" | "input-prompt" | "compose-scale" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "cron" | "user" | "user-password" | "package-details" | "command" | "tunnel" | null;
 export type MasterPasswordPromptMode = "setup" | "unlock";
 export type DashboardCardName = DashboardCard["kind"];
 
@@ -70,16 +71,12 @@ export interface LogViewerState {
   streamId?: string;
 }
 
-export interface WorkspaceTab {
-  id: string;
-  serverId: string;
-  /** Optional per-tab label; defaults to the saved server name. */
-  label?: string;
-}
-
 export interface ActiveOperation {
   id: string;
+  command: RemoteCommand;
   label: string;
+  /** Время начала, `Date.now()`. */
+  startedAt: number;
   serverId?: string;
   cancelled: boolean;
 }

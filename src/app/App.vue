@@ -1,0 +1,203 @@
+<!--
+  Корень интерфейса. Запускает приложение по порядку: можно ли открыть данные,
+  настройки вида, старые экраны, вкладки прошлого запуска. Дальше раскладывает
+  каркас и держит клавиши, общие для всего окна.
+-->
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef } from "vue";
+import { useI18n } from "vue-i18n";
+import ConnectCard from "@/features/servers/ConnectCard.vue";
+import ServerList from "@/features/servers/ServerList.vue";
+import SettingsDialog from "@/features/settings/SettingsDialog.vue";
+import { useSettings } from "@/features/settings/store";
+import { legacy, mountLegacy, useLegacy } from "@/legacy/bridge";
+import { getStartupError } from "@/shared/api/backend";
+import type { StartupError } from "@/shared/api/models";
+import { platform } from "@/shared/api/window";
+import { errorText } from "@/shared/lib/error-text";
+import { saveFailure } from "@/shared/lib/save-failure";
+import AppButton from "@/shared/ui/AppButton.vue";
+import AppHeader from "./AppHeader.vue";
+import CommandPalette from "./CommandPalette.vue";
+import OperationBar from "./OperationBar.vue";
+import { shortcutFor } from "./shortcuts";
+import SideBar from "./SideBar.vue";
+import StartupErrorScreen from "./StartupErrorScreen.vue";
+import { useWorkspace } from "./workspace";
+
+const { t } = useI18n();
+const settings = useSettings();
+const workspace = useWorkspace();
+const stage = useTemplateRef("stage");
+
+const startupError = shallowRef<StartupError | null>(null);
+/** Сбой запуска, который бэкенд не предусмотрел. */
+const crash = ref("");
+/** Окно каркаса поверх экрана. Одновременно открыто не больше одного. */
+const overlay = ref<"palette" | "settings" | null>(null);
+
+const ready = computed(() => workspace.restored && legacy.value.ready);
+const blocked = computed(() => legacy.value.dialogOpen);
+
+/** Готовит приложение к работе. */
+async function start(): Promise<void> {
+  try {
+    startupError.value = await getStartupError();
+    if (startupError.value || !stage.value) return;
+    await settings.load();
+    await mountLegacy(stage.value);
+    await workspace.restore();
+  } catch (error) {
+    crash.value = errorText(error);
+  }
+}
+
+/** Открывает окно каркаса, если его не заслонит вопрос старого кода. */
+function open(name: "palette" | "settings"): void {
+  if (ready.value && !blocked.value) overlay.value = name;
+}
+
+/** Закрывает настройки и открывает окно паролей: оно пока в старом коде. */
+function openVault(): void {
+  overlay.value = null;
+  useLegacy().openVault();
+}
+
+/** Клавиши каркаса. Перехватываются раньше, чем их увидит терминал. */
+function onKeydown(event: KeyboardEvent): void {
+  const inTerminal = event.target instanceof Element && event.target.closest(".xterm") !== null;
+  const shortcut = shortcutFor(event, platform, inTerminal);
+  if (!shortcut) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (shortcut === "palette") open("palette");
+  else if (shortcut === "scaleReset") settings.resetScale();
+  else settings.stepScale(shortcut === "scaleUp" ? 1 : -1);
+}
+
+/** Меню WebView («Обновить», «Назад») в приложении не нужно и сбивает с толку. */
+function preventContextMenu(event: Event): void {
+  event.preventDefault();
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown, { capture: true });
+  window.addEventListener("contextmenu", preventContextMenu, { capture: true });
+  void start();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKeydown, { capture: true });
+  window.removeEventListener("contextmenu", preventContextMenu, { capture: true });
+});
+</script>
+
+<template>
+  <div class="app">
+    <AppHeader :ready="ready" :blocked="blocked" @palette="open('palette')" @settings="open('settings')" />
+    <div v-if="saveFailure" class="notice" role="alert">
+      <span>{{ t("app.saveFailed", { reason: saveFailure }) }}</span>
+      <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" @click="saveFailure = null" />
+    </div>
+    <div class="workspace">
+      <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="blocked" />
+      <main class="main">
+        <div v-if="startupError || crash || !ready || !workspace.showsLegacy" class="screen" :inert="blocked">
+          <StartupErrorScreen v-if="startupError" :error="startupError" />
+          <p v-else-if="crash" class="boot" role="alert">{{ crash }}</p>
+          <template v-else-if="ready">
+            <!-- Ошибка действия, начатого до перехода сюда: своего экрана у неё уже нет. -->
+            <p v-if="legacy.error" class="error" role="alert">
+              <span>{{ legacy.error }}</span>
+              <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" @click="useLegacy().dismissError()" />
+            </p>
+            <ConnectCard v-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" />
+            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" />
+          </template>
+          <div v-else-if="legacy.error" class="boot" role="alert">
+            <strong>{{ t("app.legacyFailed") }}</strong>
+            <span>{{ legacy.error }}</span>
+            <AppButton @click="useLegacy().reload()">{{ t("app.retry") }}</AppButton>
+          </div>
+          <p v-else class="boot" role="status">{{ t("app.loading") }}</p>
+        </div>
+        <!-- Узел старого кода. Он на месте всегда: в нём живут и окна с вопросами. -->
+        <div ref="stage" class="stage" />
+      </main>
+    </div>
+    <!-- Не блокируется окнами: отменить операцию нужно и тогда, когда открыт редактор. -->
+    <OperationBar v-if="ready" />
+    <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" />
+    <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="openVault" />
+  </div>
+</template>
+
+<style scoped>
+@layer components {
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+  }
+
+  .workspace {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .main {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .screen {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+
+  .stage {
+    display: contents;
+  }
+
+  .boot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 80px 24px;
+    color: var(--muted);
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
+  .error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 14px 14px 0;
+    padding: 8px 8px 8px 14px;
+    border: 1px solid var(--err);
+    border-radius: 8px;
+    background: var(--err-soft);
+    color: var(--err);
+    overflow-wrap: anywhere;
+  }
+
+  .notice {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 8px 6px 14px;
+    background: var(--warn-soft);
+    color: var(--text);
+  }
+}
+</style>

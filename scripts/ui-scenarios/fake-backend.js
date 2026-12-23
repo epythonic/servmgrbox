@@ -25,12 +25,33 @@
     firewall: { provider: "ufw", enabled: false, rules: [], sshPort: 22 },
     /** Учётные записи «сервера»; `active` — пользователь соединения, `kept` — почему нельзя стереть его каталог. */
     accounts: { active: "root", users: [], groups: [] },
+    /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
+    workspace: { tabs: [], activeServerId: null },
+    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
+    /** Ошибка, с которой «запустилось» приложение. */
+    startupError: null,
+    /** Возможности «сервера»: их читает обзор. */
+    capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     next: {},
     held: {},
     /** Обработчики событий Tauri, на которые подписался интерфейс. */
     listeners: {},
   };
   window.__fake = fake;
+
+  /**
+   * Начальные состояния для отдельного кадра: их задаёт адрес страницы
+   * (`?seed=restored`). Так проверяется то, что бывает только при запуске.
+   */
+  const seeds = {
+    /** Две вкладки прошлого запуска, выбрана вторая. */
+    restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
+    /** База, которую обновила более новая версия. */
+    tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
+    /** Сервер без systemd и контейнеров. */
+    bare: () => { Object.assign(fake.capabilities, { systemd: false, docker: false, podman: false, packageManager: "apk" }); },
+  };
+  seeds[new URLSearchParams(location.search).get("seed")]?.();
   let shaCounter = 1;
 
   /** Задерживает ответ на команду, пока сценарий не вызовет release. */
@@ -49,13 +70,21 @@
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
 
+  /** Карточка обзора с возможностями сервера; остальные карточки сценариям не нужны. */
+  const profileCard = (serverId) => ({ kind: "profile", summary: { serverId, architecture: "x86_64", hostname: "test", os: "Debian 12", kernel: "6.1", capabilities: fake.capabilities, connectedAt: now } });
+
   const handlers = {
+    get_startup_error: () => fake.startupError,
+    get_workspace: () => structuredClone(fake.workspace),
+    save_workspace: ({ workspace }) => { fake.workspace = structuredClone(workspace); return null; },
+    get_settings: () => structuredClone(fake.settings),
+    save_settings: ({ settings }) => { fake.settings = structuredClone(settings); return null; },
     get_state: () => ({ version: 1, sshKeys: [], sshConfigEntries: [], servers: [{ id: "s1", name: "Test", host: "localhost", username: "root", port: 2221, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now }, { id: "s2", name: "Other", host: "localhost", username: "root", port: 2222, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now }] }),
     get_credential_status: () => ({ configured: true, unlocked: true }),
     connect_server: ({ serverId }) => ({ serverId, connectedAt: now }),
     disconnect_server: () => null,
     cancel_operation: () => null,
-    get_dashboard: () => [],
+    get_dashboard: ({ serverId }) => [profileCard(serverId)],
     list_remote_files: () => ({ hasMore: false, items: Object.keys(fake.files).map((path) => ({ name: path.split("/").pop(), path, kind: "file", sizeBytes: fake.files[path].content.length, hidden: false, permissions: "rw-r--r--" })) }),
     read_remote_file: ({ path }) => { const file = fake.files[path]; return { content: file.content, sha256: file.sha, lineEnding: file.lineEnding }; },
     write_remote_file: ({ path, content, expectedSha256 }) => {
@@ -78,6 +107,12 @@
       fake.keys.splice(index, 1);
       return { status: "done" };
     },
+    get_services: () => ({ hasMore: false, items: [] }),
+    get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),
+    start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
+    close_terminal: () => null,
+    terminal_input: () => null,
+    terminal_resize: () => null,
     get_cron_jobs: () => fake.cron.map((job) => ({ ...job })),
     save_cron_job: () => ({ status: "done" }),
     cron_action: () => ({ status: "done" }),

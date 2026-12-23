@@ -60,7 +60,18 @@
   const editorArea = `${editorForm} textarea`;
   const editorText = () => $(editorArea)?.value;
   const openEditor = async () => { await click("[data-file-edit]"); await until(() => $(editorArea), "the editor"); };
-  const showFiles = () => click('[data-view="files"]');
+  const tab = (id) => `[data-tab="${id}"]`;
+  const idle = () => !$('[data-shell="cancel-operation"]');
+  /** Открывает раздел в дереве каркаса. */
+  const openSection = (id) => click(`[data-section="${id}"]`);
+  /** Открывает сервер из списка и ждёт, пока он подключится. */
+  const openServer = async (id) => {
+    if (!$(`[data-server-open="${id}"]`)) await click('[data-shell="server-list"]');
+    await click(`[data-server-open="${id}"]`);
+    await until(() => $(`${tab(id)}.active .status-dot.connected`) && idle(), `server ${id} to connect`, 10000);
+    await pause();
+  };
+  const showFiles = () => openSection("files");
   /** Закрывает редактор, соглашаясь бросить несохранённый текст, если спросят. */
   const closeEditor = async () => {
     if (!$(editorArea)) return;
@@ -153,7 +164,7 @@
     await fill(editorArea, "cancelled late\n");
     fake.hold("write_remote_file");
     await submit(editorForm);
-    const cancelButton = $('[data-action="cancel-operation"]');
+    const cancelButton = $('[data-shell="cancel-operation"]');
     check("editor: the operation offers Cancel while saving", Boolean(cancelButton));
     cancelButton?.click();
     await pause();
@@ -194,7 +205,7 @@
     { id: "a".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:AAAA", comment: "alice", key: "ssh-ed25519 AAAA alice " },
     { id: "b".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:BBBB", comment: "bob", key: "ssh-ed25519 BBBB bob" },
   ];
-  const showKeys = async () => { await click('[data-view="administration"]'); await click('[data-administration-tab="keys"]'); };
+  const showKeys = async () => { await openSection("ssh-keys"); };
   const removeKey = (id) => click(`[data-key-remove="${id}"]`);
   const lastKeyCall = () => fake.argsOf("authorized_key_action").at(-1);
 
@@ -222,7 +233,7 @@
     check("keys: last key removed after two confirmations", fake.keys.length === 0 && lastKeyCall().confirmLast === true);
 
     fake.keys = sampleKeys();
-    await click('[data-administration-tab="keys"]');
+    await openSection("ssh-keys");
     fake.keys = fake.keys.filter((key) => key.id !== first);
     await removeKey(first);
     await acceptDialog();
@@ -246,7 +257,7 @@
 
   async function cronScenarios() {
     fake.cron = [{ id: "user:c1", source: "crontab", user: "root", schedule: "0 2 * * *", command: "/usr/bin/backup", enabled: true, humanSchedule: "At 02:00", editable: true }];
-    await click('[data-view="cron"]');
+    await openSection("cron");
     check("cron: job listed", count("[data-cron-edit]") === 1);
 
     fake.next.cron_action = () => ({ status: "gone" });
@@ -285,7 +296,7 @@
   }
 
   const firewallForm = 'form[data-form="firewall"]';
-  const showFirewall = async () => { await click('[data-view="administration"]'); await click('[data-administration-tab="firewall"]'); };
+  const showFirewall = async () => { await openSection("firewall"); };
   const firewallCalls = () => fake.argsOf("firewall_action");
   const dialogTitle = () => text("[data-app-dialog] h2");
   const dialogText = () => text("[data-app-dialog] .app-dialog-message");
@@ -410,7 +421,7 @@
     await until(() => $("[data-file-edit]"), "the file list");
     const firewallReads = fake.argsOf("get_firewall").length;
     fake.hold("list_remote_files");
-    await click('[data-view="files"]');
+    await openSection("files");
     fake.release("firewall_action");
     await pause(200);
     fake.release("list_remote_files");
@@ -419,7 +430,7 @@
     check("firewall: and does not break what was being loaded there", count("[data-file-edit]") >= 1 && !notice().includes("cancel"), notice());
 
     // То же для cron: исход действия не перечитывает раздел, из которого ушли.
-    await click('[data-view="cron"]');
+    await openSection("cron");
     await until(() => $("[data-cron-action]"), "the cron list");
     fake.hold("cron_action");
     await click('[data-cron-action="disable"]');
@@ -491,7 +502,7 @@
     const changes = () => fake.argsOf("set_account_groups");
     const groupField = '[data-form="input-prompt"] input';
     await switchTo("s1");
-    await click('[data-view="accounts"]');
+    await openSection("users");
     await until(() => $(act("delete-user", "bob")), "the user list");
     check("accounts: a system account cannot be deleted", $(act("delete-user", "www-data")).disabled && !$(act("delete-user", "bob")).disabled);
 
@@ -544,7 +555,7 @@
     await until(() => changes().length === 1, "the group change");
     check("accounts: the shown groups are sent for comparison", changes()[0].expected.join() === "docker,sudo" && changes()[0].groups.join() === "docker,sudo,audio", JSON.stringify(changes()[0]));
 
-    await until(() => $(act("groups", "alice")) && !$('[data-action="cancel-operation"]'), "the refreshed list");
+    await until(() => $(act("groups", "alice")) && !$('[data-shell="cancel-operation"]'), "the refreshed list");
     await click(act("groups", "alice"));
     await until(() => $(groupField), "the group form");
     await fill(groupField, "docker");
@@ -571,7 +582,7 @@
     await switchTo("s1");
 
     // Сервер меняют, пока после действия перечитывается список.
-    await click('[data-view="accounts"]');
+    await openSection("users");
     await until(() => $(act("delete-user", "eve")) || $('[data-account-tab="users"]'), "the accounts view");
     await click('[data-account-tab="users"]');
     await until(() => $(act("lock", "alice")), "the user list");
@@ -595,14 +606,14 @@
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
       fake.next.get_accounts = () => { throw error; };
-      await click('[data-view="accounts"]');
+      await openSection("users");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
     await until(() => notice().includes("marked as revoked"), "the revoked key error");
     check("host keys: a revoked key cannot be trusted", !asked(), notice());
 
-    await click('[data-view="files"]');
+    await openSection("files");
     await open({ kind: "hostKeyMismatch", host: "web", port: 2222, keyType: "Ed25519", oldFingerprints: ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA"], newFingerprint: "SHA256:NEW" });
     await until(asked, "the changed key question");
     const comparison = text(".host-key-comparison");
@@ -611,7 +622,7 @@
     check("host keys: refusing changes nothing", fake.argsOf("replace_host_key").length === 0);
 
     // Сначала неизвестен ключ промежуточного сервера, затем ключ цели.
-    await click('[data-view="files"]');
+    await openSection("files");
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
@@ -624,7 +635,7 @@
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
     // Согласие не помогло: тот же вопрос не задаётся бесконечно.
-    await click('[data-view="files"]');
+    await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
     fake.next.get_accounts = () => { throw question("web", "SHA256:WEB"); };
@@ -633,17 +644,17 @@
     check("host keys: the same question is not repeated", !asked());
   }
 
-  const serverItem = (id) => `.server-item[data-server-id="${id}"]`;
-  /** Открывает другой сервер и ждёт, пока его экран загрузится. */
+  /** Переходит на вкладку сервера (или открывает её) и ждёт, пока экран загрузится. */
   const switchTo = async (id) => {
-    await click(serverItem(id));
-    await until(() => $(`${serverItem(id)}.active`) && !$('[data-action="cancel-operation"]'), `server ${id} to open`);
+    if (!$(tab(id))) return openServer(id);
+    await click(tab(id));
+    await until(() => $(`${tab(id)}.active`) && idle(), `server ${id} to open`);
     await pause();
   };
   const drop = async (path) => { fake.emit("tauri://drag-drop", { paths: [path] }); await pause(); };
   const uploads = () => fake.argsOf("upload_path");
   const conflict = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/etc/app.conf"], count: 1 }; };
-  const notice = () => `${text(".error-state")}${text(".inline-error")}`;
+  const notice = () => `${text(".error-state")}${text(".inline-error")}${text(".screen > .error")}`;
 
   /**
    * Действие начато на одном сервере, а ответ пришёл, когда открыт другой:
@@ -687,21 +698,21 @@
     await until(() => fake.argsOf("list_remote_files").length > listed, "the folder to be read again");
     check("upload: the folder is read again after a cancelled upload", true);
 
-    // Редактор: отказ в сохранении, пришедший на другом сервере, называет сервер.
+    // Редактор: пока файл сохраняется, уйти на другой сервер нельзя, и отказ виден там, где набран текст.
     await openEditor();
     await fill(editorArea, "typed on the first server\n");
     fake.hold("write_remote_file");
     fake.next.write_remote_file = () => ({ status: "refused", message: "the disk is full" });
     await submit(editorForm);
-    await switchTo("s2");
+    await click(tab("s2"));
+    check("editor: the server cannot be changed while the file is being saved", Boolean($(`${tab("s1")}.active`)) && Boolean($(editorArea)));
     fake.release("write_remote_file");
-    await pause(200);
-    check("editor: the outcome of a save on another server names the server", notice().includes("On Test:") && notice().includes("the disk is full"), notice());
-    await switchTo("s1");
+    await until(() => text(".modal").includes("the disk is full"), "the refusal");
+    check("editor: a refused save keeps the typed text", editorText() === "typed on the first server\n", editorText());
     await closeEditor();
 
     // Cron: исход действия на одном сервере не показывается как событие другого.
-    await click('[data-view="cron"]');
+    await openSection("cron");
     await until(() => $("[data-cron-action]"), "the cron list");
     fake.hold("cron_action");
     fake.next.cron_action = () => ({ status: "gone" });
@@ -741,6 +752,143 @@
     check("keys: 'key file changed' on another server names the server", notice().includes("On Test:") && notice().includes("key file changed on the server"), notice());
   }
 
+  /** Открывает интерфейс в отдельном кадре с заданным начальным состоянием. */
+  const openFrame = async (seed, readySelector) => {
+    const frame = document.createElement("iframe");
+    frame.src = `${location.pathname}?seed=${seed}`;
+    frame.style.cssText = "position:fixed;inset:0;width:1100px;height:700px;z-index:9999;border:0;opacity:0.01";
+    document.body.append(frame);
+    await until(() => frame.contentDocument?.querySelector(readySelector), `${readySelector} in the ${seed} frame`, 10000);
+    const page = frame.contentDocument;
+    return {
+      fake: frame.contentWindow.__fake,
+      count: (selector) => page.querySelectorAll(selector).length,
+      text: (selector) => page.querySelector(selector)?.textContent ?? "",
+      click: async (selector) => { (await until(() => page.querySelector(selector), selector)).click(); await pause(); },
+      close: () => frame.remove(),
+    };
+  };
+  const press = async (target, init) => { target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init })); await pause(); };
+  const section = () => $("[data-section][aria-selected=true]")?.dataset.section;
+
+  /** Каркас: вкладки, дерево, палитра и то, что бывает только при запуске. */
+  async function shellScenarios() {
+    // Раздел у каждой вкладки свой, вторая вкладка того же сервера не появляется.
+    await switchTo("s1");
+    await openSection("cron");
+    await switchTo("s2");
+    await showFiles();
+    await switchTo("s1");
+    check("shell: each tab keeps its own section", section() === "cron", section());
+    await openServer("s2");
+    check("shell: a server that is open gets no second tab", count("[data-tab]") === 2 && Boolean($(`${tab("s2")}.active`)), String(count("[data-tab]")));
+    await until(() => fake.workspace.activeServerId === "s2", "the workspace to be saved");
+    check("shell: the open tabs are saved", JSON.stringify(fake.workspace.tabs) === JSON.stringify([{ serverId: "s1", section: "cron" }, { serverId: "s2", section: "files" }]), JSON.stringify(fake.workspace.tabs));
+
+    // Опоздавший ответ: список файлов одного сервера не должен появиться под другим.
+    await switchTo("s1");
+    fake.hold("list_remote_files");
+    fake.next.list_remote_files = () => ({ hasMore: false, items: [{ name: "only-on-the-first", path: "/only-on-the-first", kind: "file", sizeBytes: 1, hidden: false, permissions: "rw-r--r--" }] });
+    await showFiles();
+    await click(tab("s2"));
+    fake.release("list_remote_files");
+    await until(idle, "the second server to load");
+    await pause(200);
+    check("shell: a late answer of one server is not shown on another", !document.body.textContent.includes("only-on-the-first"));
+
+    // Переход внутри старого экрана ведёт за собой дерево.
+    await openSection("disk");
+    await click('[data-disk-tab="files"]');
+    await click("[data-disk-open-path]");
+    check("shell: the tree follows a move made inside a screen", section() === "files", section());
+
+    // Открытый редактор: уйти нельзя, набранное цело.
+    await openEditor();
+    await fill(editorArea, "unsaved\n");
+    await openSection("cron");
+    await click(tab("s1"));
+    check("shell: navigation waits while the editor is open", section() === "files" && Boolean($(`${tab("s2")}.active`)) && editorText() === "unsaved\n", section());
+    await press(window, { key: "k", code: "KeyK", ctrlKey: true, shiftKey: true });
+    check("shell: the palette does not open over a dialog", !$("dialog[open]"));
+    check("shell: the window can still be moved and closed", !$(".window-controls").closest("[inert]"));
+    await closeEditor();
+
+    // Палитра: неверная раскладка, выбор с клавиатуры.
+    await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
+    await fill("dialog[open] input", "ашкуцфдд");
+    check("shell: the palette understands the wrong keyboard layout", text("dialog[open] [aria-selected=true] .label") === "Firewall", text("dialog[open] [role=listbox]"));
+    await fill("dialog[open] input", "cron");
+    await press($("dialog[open] input"), { key: "Enter" });
+    check("shell: Enter in the palette opens the section", !$("dialog[open]") && section() === "cron", section());
+
+    // Терминал: на Linux и Windows Ctrl+K остаётся оболочке.
+    await openSection("terminal");
+    const screen = await until(() => $(".xterm textarea"), "the terminal");
+    const shortcut = new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true, bubbles: true, cancelable: true });
+    screen.dispatchEvent(shortcut);
+    await pause();
+    check("shell: Ctrl+K in the terminal does not open the palette", !$("dialog[open]"));
+    await press(screen, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
+    check("shell: Ctrl+Shift+K opens the palette from the terminal", Boolean($("dialog[open]")));
+    await click('dialog[open] [data-palette="section:files"]');
+
+    // Настройки применяются сразу и сохраняются.
+    await click('[data-shell="settings"]');
+    await click('dialog[open] input[name="language"][value="ru"]');
+    await click('dialog[open] input[name="theme"][value="dark"]');
+    check("shell: the language changes without a restart", text('[data-section="files"]').includes("Обозреватель"), text('[data-section="files"]'));
+    check("shell: the theme changes at once", document.documentElement.dataset.theme === "dark");
+    await until(() => fake.settings.language === "ru" && fake.settings.theme === "dark", "the settings to be saved");
+    check("shell: the connection survives a language change", Boolean($(`${tab("s2")} .status-dot.connected`)));
+    await click('dialog[open] input[name="language"][value="en"]');
+    await click('dialog[open] input[name="theme"][value="light"]');
+    await click('[data-shell="close-settings"]');
+
+    // Сбой сохранения: одно сообщение, работа продолжается.
+    fake.next.save_workspace = () => { throw { kind: "message", message: "disk is full" }; };
+    await openSection("cron");
+    await until(() => text(".notice").includes("disk is full"), "the save failure notice");
+    check("shell: a failed save is reported and does not stop the work", section() === "cron");
+    await click(".notice button");
+
+    // Закрытие вкладки закрывает подключение.
+    const disconnects = fake.argsOf("disconnect_server").length;
+    await click(`${tab("s2")} .close`);
+    check("shell: closing a tab disconnects its server", fake.argsOf("disconnect_server").slice(disconnects).some((args) => args.serverId === "s2") && !$(tab("s2")));
+    await switchTo("s1");
+
+    const restored = await openFrame("restored", '[data-shell="connect"]');
+    check("start: the tabs, their order and the section are back", restored.count("[data-tab]") === 2 && restored.text(".tab.active .name") === "Other" && restored.text("[aria-selected=true][data-section]").includes("Обозреватель"), restored.text(".server-tabs"));
+    await restored.click('[data-tab="s1"]');
+    check("start: nothing is connected until the user asks", restored.fake.argsOf("connect_server").length === 0 && restored.count(".status-dot.connected") === 0);
+    // Подключение не состоялось: снова карточка сервера, а не пустой экран.
+    restored.fake.next.connect_server = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:FIRST" }; };
+    await restored.click('[data-shell="connect"]');
+    await restored.click('[data-action="reject-host-key"]');
+    await until(() => restored.count('[data-shell="connect"]') === 1, "the connect card after a refusal");
+    check("start: refusing the host key returns to the connect card", restored.count(".status-dot.connected") === 0 && restored.fake.argsOf("accept_host_key").length === 0);
+    restored.fake.next.connect_server = () => { throw { kind: "message", message: "No route to host" }; };
+    await restored.click('[data-shell="connect"]');
+    await until(() => restored.text(".screen > .error").includes("No route to host"), "the connection error");
+    check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1);
+    await restored.click('[data-shell="connect"]');
+    await until(() => restored.fake.argsOf("get_services").length === 1, "the restored section to load");
+    check("start: connecting opens the restored section", restored.fake.argsOf("connect_server")[0]?.serverId === "s1");
+    restored.close();
+
+    const tooNew = await openFrame("tooNew", ".startup-error");
+    check("start: a newer database is explained with its location", tooNew.text(".startup-error").includes("/data/servmgrbox.sqlite3") && tooNew.text("h1").includes("newer version"), tooNew.text(".startup-error"));
+    check("start: nothing else is asked of the backend after that", tooNew.fake.calls.every((call) => call.command === "get_startup_error" || call.command.startsWith("plugin:")), tooNew.fake.calls.map((call) => call.command).join());
+    tooNew.close();
+
+    const bare = await openFrame("bare", '[data-server-open="s1"]');
+    await bare.click('[data-server-open="s1"]');
+    await until(() => bare.text('[data-section="services"]').includes("systemd"), "the capabilities");
+    await bare.click('[data-section="services"]');
+    check("shell: a section the server cannot offer says why and stays closed", bare.count('[data-section="services"][aria-disabled=true]') === 1 && bare.fake.argsOf("get_services").length === 0);
+    bare.close();
+  }
+
   /** Показывает итог в углу страницы. */
   function showPanel() {
     const panel = document.createElement("pre");
@@ -753,9 +901,7 @@
 
   async function run() {
     try {
-      const server = await until(() => $(".server-item[data-server-id]"), "the server list", 10000);
-      server.click();
-      await until(() => $('[data-view="files"]:not([disabled])'), "the connection", 10000);
+      await openServer("s1");
       await editorScenarios();
       await keyScenarios();
       await cronScenarios();
@@ -764,6 +910,7 @@
       await pathScenarios();
       await accountScenarios();
       await hostKeyScenarios();
+      await shellScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -773,5 +920,6 @@
     showPanel();
   }
 
-  window.addEventListener("load", () => { void run(); });
+  // В кадре с заданным состоянием работает только интерфейс: проверяет его внешняя страница.
+  if (!location.search) window.addEventListener("load", () => { void run(); });
 })();

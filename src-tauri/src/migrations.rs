@@ -133,8 +133,10 @@ fn create_profiles(transaction: &Transaction) -> rusqlite::Result<()> {
 
 /// Версия 2: открытые вкладки и настройки приложения.
 fn add_workspace(transaction: &Transaction) -> rusqlite::Result<()> {
-    // Ранние базы версии 1 созданы до появления промежуточных серверов, а
-    // номер версии тогда не меняли, поэтому столбец проверяется отдельно.
+    // Номер версии 1 не меняли, когда добавляли таблицы и столбцы: прежний код
+    // досоздавал их при каждом запуске. Поэтому в базе версии 1 может не быть
+    // любой таблицы, кроме серверов, и столбца промежуточного сервера.
+    create_profiles(transaction)?;
     let has_jump_host: bool = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('servers') WHERE name = 'jump_host_id')",
         [],
@@ -221,6 +223,20 @@ mod tests {
             1
         );
         assert!(has_table(&connection, "workspace_tabs").unwrap());
+    }
+
+    /// База версии 1 без таблиц, появившихся позже: они создаются, серверы целы.
+    #[test]
+    fn tables_added_under_the_same_version_are_created() {
+        let mut connection = first_release();
+        connection
+            .execute_batch("DROP TABLE server_notes;")
+            .unwrap();
+        upgrade(&mut connection).unwrap();
+        for table in ["server_notes", "saved_commands", "tunnels"] {
+            assert!(has_table(&connection, table).unwrap(), "{table}");
+        }
+        assert_eq!(count(&connection, "SELECT COUNT(*) FROM servers"), 1);
     }
 
     /// Сломавшийся шаг отменяет и те, что выполнились до него.

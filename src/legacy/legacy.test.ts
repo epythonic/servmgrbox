@@ -1,0 +1,27 @@
+/** Проверки соответствия старого кода каркасу: разделы и названия операций. */
+import { describe, expect, it } from "vitest";
+import { ru } from "../shared/i18n/ru";
+import { navigation, sections } from "../shared/sections";
+import { remoteOperationLabels } from "./command-client";
+import { sectionOf, viewOf } from "./sections";
+
+describe("sections", () => {
+  const ids = navigation.flatMap((item) => (item.kind === "group" ? [...item.children] : [item.id]));
+
+  it("are all in the tree exactly once", () => {
+    expect([...ids].sort()).toEqual(Object.keys(sections).sort());
+  });
+
+  it("survive the way to the old screen and back", () => {
+    for (const id of ids) {
+      const location = viewOf(id);
+      expect(sectionOf({ dockerTab: "volumes", containerPlatformTab: "runtime", administrationTab: "keys", ...location }), id).toBe(id);
+    }
+  });
+});
+
+describe("operations", () => {
+  it("all have a name in the operation bar", () => {
+    expect(Object.keys(ru.operations.names).sort()).toEqual(Object.keys(remoteOperationLabels).sort());
+  });
+});
