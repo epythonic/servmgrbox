@@ -2352,7 +2352,7 @@ pub fn file_action(
 ) -> Result<(), String> {
     let path = remote_path(path)?;
     if action == "delete" {
-        refuse_deleting_root(&path)?;
+        check_deletable(&path)?;
     }
     with_client(store, server_id, operation_id, |client, profile| {
         client.check_cancelled()?;
@@ -2466,24 +2466,33 @@ fn permissions_string(value: u32) -> String {
         .collect()
 }
 
-/// Отказывает в удалении пути, у которого нет ни одного именованного
-/// компонента, то есть корня `/`. Интерфейс такого не предлагает; проверка
-/// стоит в бэкенде, потому что удаление рекурсивное и необратимое.
-fn refuse_deleting_root(path: &Path) -> Result<(), String> {
+/// Проверяет, что путь можно отдавать на удаление. Проверка стоит в бэкенде,
+/// хотя интерфейс таких путей не отправляет: удаление рекурсивное и
+/// необратимое.
+///
+/// Отклоняется корень `/` и путь с косой чертой в конце. С такой чертой
+/// `lstat` проходит сквозь символическую ссылку, и вместо ссылки стёрлось бы
+/// содержимое каталога, на который она ведёт.
+fn check_deletable(path: &Path) -> Result<(), String> {
     let named = path
         .components()
         .any(|component| matches!(component, std::path::Component::Normal(_)));
-    if named {
-        Ok(())
-    } else {
-        Err("The root folder of the server cannot be deleted".to_string())
+    if !named {
+        return Err("The root folder of the server cannot be deleted".to_string());
     }
+    if path.to_string_lossy().ends_with('/') {
+        return Err(format!(
+            "The path to delete must not end with a slash: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Удаляет файл или каталог со всем содержимым через SFTP.
 ///
 /// Путь проверяется через `lstat`: символическая ссылка удаляется сама, а то,
-/// на что она ведёт, остаётся. Удаление не атомарно: отмена или ошибка
+/// на что она ведёт, остаётся. Путь должен пройти `check_deletable`. Удаление не атомарно: отмена или ошибка
 /// оставляют каталог удалённым наполовину.
 fn delete_remote(
     sftp: &ssh2::Sftp,
@@ -2514,13 +2523,20 @@ fn delete_remote(
 mod tests {
     use super::*;
 
+    /// Косая черта в конце провела бы удаление сквозь ссылку.
+    #[test]
+    fn a_path_ending_with_a_slash_is_never_deleted() {
+        assert!(check_deletable(Path::new("/srv/link/")).is_err());
+        assert!(check_deletable(Path::new("/srv/link//")).is_err());
+    }
+
     /// Корень удалить нельзя, как бы он ни был записан.
     #[test]
     fn the_root_folder_is_never_deleted() {
-        assert!(refuse_deleting_root(Path::new("/")).is_err());
-        assert!(refuse_deleting_root(Path::new("//")).is_err());
-        assert!(refuse_deleting_root(Path::new("/srv")).is_ok());
-        assert!(refuse_deleting_root(Path::new("/srv/data ")).is_ok());
+        assert!(check_deletable(Path::new("/")).is_err());
+        assert!(check_deletable(Path::new("//")).is_err());
+        assert!(check_deletable(Path::new("/srv")).is_ok());
+        assert!(check_deletable(Path::new("/srv/data ")).is_ok());
     }
 }
 
@@ -2543,7 +2559,7 @@ mod live_tests {
             &format!("mkdir '{dir}/data' '{dir}/data ' && echo keep > '{dir}/data/a' && echo drop > '{dir}/data /a'"),
         );
         let path = remote_path(&format!("{dir}/data ")).unwrap();
-        refuse_deleting_root(&path).unwrap();
+        check_deletable(&path).unwrap();
         let sftp = client.sftp().unwrap();
         delete_remote(&sftp, &path, None).unwrap();
         drop(sftp);
@@ -2556,5 +2572,26 @@ mod live_tests {
             ),
             "gone"
         );
+    }
+
+    /// Удаление ссылки на каталог убирает только саму ссылку, а её путь с
+    /// косой чертой в конце отклоняется.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_deleting_a_link_spares_the_folder_it_points_to() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "delete-link");
+        sh(
+            &mut client,
+            &format!("mkdir '{dir}/target' && echo keep > '{dir}/target/a' && ln -s '{dir}/target' '{dir}/link'"),
+        );
+        assert!(check_deletable(&remote_path(&format!("{dir}/link/")).unwrap()).is_err());
+        let path = remote_path(&format!("{dir}/link")).unwrap();
+        check_deletable(&path).unwrap();
+        let sftp = client.sftp().unwrap();
+        delete_remote(&sftp, &path, None).unwrap();
+        drop(sftp);
+        assert_eq!(sh(&mut client, &format!("ls -A '{dir}'")), "target");
+        assert_eq!(sh(&mut client, &format!("cat '{dir}/target/a'")), "keep");
     }
 }
