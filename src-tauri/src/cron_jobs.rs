@@ -8,12 +8,10 @@
 //! Запись идёт через `scripts/replace_crontab.sh`: скрипт ставит новый
 //! crontab, только если текущий остался таким, каким был прочитан.
 
-use crate::cron_schedule::CronSchedule;
+use crate::cron_schedule::{CronKind, CronSchedule};
 use crate::models::{CronJob, CronJobInput, CronWriteResult};
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
-use crate::ssh::{
-    quote_shell, sanitize_remote_message, with_client, RawOutput, SshClient, COMMAND_TIMEOUT,
-};
+use crate::ssh::{sanitize_remote_message, with_client, RawOutput, SshClient, COMMAND_TIMEOUT};
 use crate::storage::Store;
 use chrono::{DateTime, FixedOffset};
 use std::io::Write;
@@ -23,9 +21,11 @@ use uuid::Uuid;
 /// Скрипт установки crontab. Тот же файл запускают сценарии в
 /// `scripts/remote-writes/`.
 const INSTALL_SCRIPT: &str = include_str!("scripts/replace_crontab.sh");
-/// Печатает часы сервера со смещением пояса, а за ними строки системных файлов
-/// cron, перед каждой — имя файла и табуляция.
-const SYSTEM_LISTING: &str = r#"date +%Y-%m-%dT%H:%M:%S%z; for f in /etc/crontab /etc/cron.d/*; do [ -r "$f" ] || continue; awk -v f="$f" 'NF { print f "\t" $0 }' "$f"; done"#;
+/// Скрипт, который сообщает часы сервера, вид программы cron и системные файлы.
+/// Тот же файл запускают сценарии в `scripts/remote-writes/`.
+const LISTING_SCRIPT: &str = include_str!("scripts/cron_listing.sh");
+/// Предел вывода `LISTING_SCRIPT`.
+const LISTING_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 /// Предел размера crontab. Обрезанный crontab править нельзя.
 const CRONTAB_LIMIT_BYTES: usize = 1024 * 1024;
 /// Ставится перед задачей, чтобы отключить её, не удаляя из файла.
@@ -364,21 +364,37 @@ fn leaves_a_copy(status: i32) -> bool {
 ///
 /// Если правится существующая задача и расписание в ней прежнее, оно не
 /// проверяется: сервер его уже принял, и правка команды не должна упираться в
-/// запись, которой не понимает приложение.
-fn check_schedule(crontab: &[u8], id: Option<&str>, schedule: &str) -> Result<(), EditError> {
-    let Err(reason) = CronSchedule::parse(schedule) else {
+/// запись, которой не понимает приложение. О задаче, которой уже нет, сообщит
+/// `apply`: ошибка в расписании только сбила бы с толку.
+fn check_schedule(
+    crontab: &[u8],
+    id: Option<&str>,
+    schedule: &str,
+    kind: CronKind,
+) -> Result<(), EditError> {
+    let Err(reason) = CronSchedule::parse(schedule, kind) else {
         return Ok(());
     };
-    let is_unchanged = id.is_some_and(|id| {
+    let is_acceptable = id.is_some_and(|id| {
         user_jobs(crontab)
             .iter()
-            .any(|job| job.id == id && job.schedule.split(' ').eq(schedule.split_whitespace()))
+            .find(|job| job.id == id)
+            .is_none_or(|job| job.schedule.split(' ').eq(schedule.split_whitespace()))
     });
-    if is_unchanged {
+    if is_acceptable {
         Ok(())
     } else {
         Err(EditError::Refused(reason))
     }
+}
+
+/// Что сервер сообщил о своём cron.
+struct ServerCron<'a> {
+    /// Часы сервера. `None`, если их не удалось прочитать.
+    now: Option<DateTime<FixedOffset>>,
+    kind: CronKind,
+    /// Строки системных файлов: имя файла, табуляция, текст.
+    files: &'a str,
 }
 
 /// Время следующего запуска в формате RFC 3339 по часам сервера. `None`, если
@@ -387,9 +403,9 @@ fn check_schedule(crontab: &[u8], id: Option<&str>, schedule: &str) -> Result<()
 ///
 /// Смещение пояса берётся текущее, поэтому после перевода часов прогноз может
 /// ошибиться на час.
-fn next_cron_run(schedule: &str, now: Option<DateTime<FixedOffset>>) -> Option<String> {
-    let now = now?;
-    CronSchedule::parse(schedule)
+fn next_cron_run(schedule: &str, server: &ServerCron<'_>) -> Option<String> {
+    let now = server.now?;
+    CronSchedule::parse(schedule, server.kind)
         .ok()?
         .next_after(now.naive_local())?
         .and_local_timezone(*now.offset())
@@ -397,13 +413,19 @@ fn next_cron_run(schedule: &str, now: Option<DateTime<FixedOffset>>) -> Option<S
         .map(|time| time.to_rfc3339())
 }
 
-/// Читает ответ `SYSTEM_LISTING`: часы сервера и строки системных файлов.
-fn parse_system_listing(text: &str) -> (Option<DateTime<FixedOffset>>, &str) {
-    let (clock, files) = text.split_once('\n').unwrap_or((text, ""));
-    (
-        DateTime::parse_from_str(clock.trim(), "%Y-%m-%dT%H:%M:%S%z").ok(),
+/// Читает ответ `LISTING_SCRIPT`.
+fn parse_listing(text: &str) -> ServerCron<'_> {
+    let (clock, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let (kind, files) = rest.split_once('\n').unwrap_or((rest, ""));
+    ServerCron {
+        now: DateTime::parse_from_str(clock.trim(), "%Y-%m-%dT%H:%M:%S%z").ok(),
+        kind: if kind.trim() == "busybox" {
+            CronKind::BusyBox
+        } else {
+            CronKind::Standard
+        },
         files,
-    )
+    }
 }
 
 /// Словесное описание распространённых расписаний.
@@ -569,11 +591,9 @@ pub fn cron_jobs(
         // Crontab, который не удалось прочитать, показывается здесь пустым.
         // Любая попытка его изменить читает его заново и сообщает о сбое.
         let user_crontab = read_user_crontab(client).ok().flatten().unwrap_or_default();
-        // `sh -c`: оболочка входа может не понимать синтаксис POSIX.
-        let listing = client
-            .exec(&format!("sh -c {}", quote_shell(SYSTEM_LISTING)))?
-            .stdout;
-        let (now, system) = parse_system_listing(&listing);
+        let listing =
+            client.exec_posix_script_bounded(LISTING_SCRIPT, &["files"], LISTING_LIMIT_BYTES)?;
+        let server = parse_listing(&listing);
         let mut jobs = user_jobs(&user_crontab)
             .into_iter()
             .map(|job| CronJob {
@@ -581,14 +601,18 @@ pub fn cron_jobs(
                 source: "User crontab".to_string(),
                 user: profile.username.clone(),
                 human_schedule: human_cron(&job.schedule),
-                next_run: next_cron_run(&job.schedule, now),
+                // Отключённая задача не запустится.
+                next_run: job
+                    .enabled
+                    .then(|| next_cron_run(&job.schedule, &server))
+                    .flatten(),
                 schedule: job.schedule,
                 command: job.command,
                 enabled: job.enabled,
                 editable: true,
             })
             .collect::<Vec<_>>();
-        for (index, line) in system.lines().enumerate() {
+        for (index, line) in server.files.lines().enumerate() {
             let Some((source, cron_line)) = line.split_once('\t') else {
                 continue;
             };
@@ -611,7 +635,7 @@ pub fn cron_jobs(
                 command: fields[6..].join(" "),
                 enabled: true,
                 human_schedule: human_cron(&schedule),
-                next_run: next_cron_run(&schedule, now),
+                next_run: next_cron_run(&schedule, &server),
                 schedule,
                 editable: false,
             });
@@ -646,8 +670,10 @@ pub fn save_cron_job(
     }
     let line = job_line(&input.schedule, &input.command, input.enabled);
     with_client(store, server_id, operation_id, |client, _| {
+        let listing = client.exec_posix_script_bounded(LISTING_SCRIPT, &[], LISTING_LIMIT_BYTES)?;
+        let kind = parse_listing(&listing).kind;
         change_user_crontab(client, &|current| {
-            check_schedule(current, input.id.as_deref(), &input.schedule)?;
+            check_schedule(current, input.id.as_deref(), &input.schedule, kind)?;
             let change = match input.id.as_deref() {
                 Some(id) => Change::Replace { id, line: &line },
                 None => Change::Add { line: &line },
@@ -993,20 +1019,20 @@ mod tests {
     fn an_unchanged_schedule_is_not_checked() {
         let crontab = b"0 0 ? *  5-1 /odd\n0 1 * * * /plain\n";
         let odd = id_of(crontab, "/odd");
-        assert_eq!(check_schedule(crontab, None, "0 0 * * 0"), Ok(()));
-        assert_eq!(check_schedule(crontab, Some(&odd), " 0 0 ?  * 5-1"), Ok(()));
-        assert_eq!(check_schedule(crontab, Some(&odd), "0 0 * * 7"), Ok(()));
+        let check = |id, schedule| check_schedule(crontab, id, schedule, CronKind::Standard);
+        assert_eq!(check(None, "0 0 * * 0"), Ok(()));
+        assert_eq!(check(Some(odd.as_str()), " 0 0 ?  * 5-1"), Ok(()));
+        assert_eq!(check(Some(&odd), "0 0 * * 7"), Ok(()));
+        // О пропавшей задаче сообщит `apply`.
+        assert_eq!(check(Some("user:gone"), "0 0 ? * 5-1"), Ok(()));
+        assert!(check_schedule(crontab, None, "0 0 * * 7", CronKind::BusyBox).is_err());
         for (id, schedule) in [
             (None, "0 0 ? * 5-1"),
             (Some(odd.as_str()), "0 1 ? * 5-1"),
             (Some(&id_of(crontab, "/plain")), "0 0 ? * 5-1"),
-            (Some("user:gone"), "0 0 ? * 5-1"),
         ] {
             assert!(
-                matches!(
-                    check_schedule(crontab, id, schedule),
-                    Err(EditError::Refused(_))
-                ),
+                matches!(check(id, schedule), Err(EditError::Refused(_))),
                 "{id:?} {schedule}"
             );
         }
@@ -1016,17 +1042,21 @@ mod tests {
     /// расписания времени нет.
     #[test]
     fn the_forecast_uses_the_clock_of_the_server() {
-        let (now, files) = parse_system_listing("2026-12-23T23:30:00+0300\n/etc/crontab\tline\n");
-        assert_eq!(files, "/etc/crontab\tline\n");
+        let server = parse_listing("2026-12-23T23:30:00+0300\nother\n/etc/crontab\tline\n");
+        assert_eq!(server.files, "/etc/crontab\tline\n");
         assert_eq!(
-            next_cron_run("0 2 * * *", now).as_deref(),
+            next_cron_run("0 2 * * *", &server).as_deref(),
             Some("2026-12-24T02:00:00+03:00")
         );
-        assert_eq!(next_cron_run("0 0 31 2 *", now), None);
-        assert_eq!(next_cron_run("0 0 ? * *", now), None);
-        for clock in ["", "date: not found\n", "\n/etc/crontab\tline"] {
-            let (now, _) = parse_system_listing(clock);
-            assert_eq!(next_cron_run("0 2 * * *", now), None, "{clock:?}");
+        assert!(next_cron_run("0 0 * * 7", &server).is_some());
+        assert_eq!(next_cron_run("0 0 31 2 *", &server), None);
+        assert_eq!(next_cron_run("0 0 ? * *", &server), None);
+        let busybox = parse_listing("2026-12-23T23:30:00+0300\nbusybox\n");
+        assert_eq!((busybox.kind, busybox.files), (CronKind::BusyBox, ""));
+        assert_eq!(next_cron_run("0 0 * * 7", &busybox), None);
+        for listing in ["", "date: not found\n", "\nother\n/etc/crontab\tline"] {
+            let server = parse_listing(listing);
+            assert_eq!(next_cron_run("0 2 * * *", &server), None, "{listing:?}");
         }
     }
 }
@@ -1198,6 +1228,15 @@ mod live_tests {
         assert_eq!(sh(&mut root, "crontab -l"), "0 0 * * 0 /weekly");
         let run = DateTime::parse_from_rfc3339(&list().next_run.unwrap()).unwrap();
         assert_eq!(run.format("%a %H:%M %z").to_string(), "Sun 00:00 +0530");
+
+        // На сервере BusyBox: воскресенье как `7` значило бы «каждый день».
+        assert!(save(&input(None, "0 0 * * 7", "/never"))
+            .unwrap_err()
+            .contains("every day"));
+        let id = list().id;
+        let disabled = cron_action(&live.store, &server.id, &id, "disable", None);
+        assert_eq!(disabled, Ok(CronWriteResult::Done));
+        assert_eq!(list().next_run, None);
 
         // Неверное расписание не записывается, а прежнее правке не мешает.
         assert!(save(&input(None, "0 24 * * *", "/never"))

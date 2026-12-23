@@ -5,7 +5,7 @@
 //! медленный клиент не задерживает остальных.
 
 use crate::models::{TunnelConfig, TunnelStatus};
-use crate::ssh::SshClient;
+use crate::ssh::{SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -25,6 +25,8 @@ const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_PAUSE: Duration = Duration::from_millis(40);
 /// Сколько непереданных данных копить в одну сторону.
 const BUFFER_LIMIT: usize = 256 * 1024;
+/// Сколько ждать, пока клиент SOCKS5 прочитает отказ и закроет соединение.
+const SOCKS_REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Код libssh2 «операция ещё не завершена» в неблокирующем режиме.
 const SSH_WOULD_BLOCK: ssh2::ErrorCode = ssh2::ErrorCode::Session(-37);
 /// Ответы SOCKS5 (RFC 1928, раздел 6).
@@ -206,22 +208,31 @@ fn serve_local(
     };
     let mut fail = |code: u8, error: String| {
         if is_socks {
-            let _ = socks_reply(&mut socket, code);
+            refuse(&mut socket, &socks_message(code));
         }
         error
     };
+    // Пока клиент присылал запрос, туннель могли остановить.
+    if !running.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let mut client = store
         .get_server(&tunnel.server_id)
         .and_then(|profile| SshClient::connect_with_cancellation(&profile, None, store))
         .map_err(|error| fail(SOCKS_GENERAL_FAILURE, error))?;
+    if !running.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let channel = client
         .direct_tcpip(&host, port)
         .map_err(|error| fail(SOCKS_CONNECTION_REFUSED, error))?;
     if is_socks {
-        socks_reply(&mut socket, SOCKS_SUCCEEDED).map_err(|error| error.to_string())?;
+        socket
+            .write_all(&socks_message(SOCKS_SUCCEEDED))
+            .map_err(|error| error.to_string())?;
     }
     client.set_nonblocking()?;
-    pump(channel, socket, running)
+    pump(channel, socket, running, &AtomicBool::new(false))
 }
 
 /// Просит сервер слушать порт и передаёт соединения с него цели, доступной с
@@ -240,16 +251,39 @@ fn run_remote(
         .channel_forward_listen(tunnel.bind_port, Some(&tunnel.bind_host), None)
         .map_err(|error| format!("Could not request remote forwarding: {error}"))?;
     client.set_nonblocking()?;
+    let keepalive_interval = Duration::from_secs(KEEPALIVE_INTERVAL_SECONDS.into());
+    let mut next_keepalive = Instant::now() + keepalive_interval;
+    let sent = Arc::new(AtomicBool::new(false));
     while running.load(Ordering::SeqCst) {
+        if Instant::now() >= next_keepalive {
+            next_keepalive = Instant::now() + keepalive_interval;
+            // Без этого обрыв простаивающего туннеля никто не заметит. Если
+            // каналы недавно отправляли данные, проверка не нужна и опасна:
+            // при полном буфере libssh2 начала бы пакет и бросила его, а он
+            // задержал бы все каналы.
+            if !sent.swap(false, Ordering::SeqCst) {
+                match client.session_mut().keepalive_send() {
+                    Err(error) if error.code() != SSH_WOULD_BLOCK => {
+                        return Err(format!("The connection to the server was lost: {error}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
         match listener.accept() {
-            Ok(channel) => {
+            Ok(mut channel) => {
                 let target_host = tunnel.target_host.clone();
                 let target_port = tunnel.target_port;
                 let running = running.clone();
+                let sent = sent.clone();
                 thread::spawn(move || {
-                    let result = TcpStream::connect((target_host.as_str(), target_port))
-                        .map_err(|error| format!("Could not reach local tunnel target: {error}"))
-                        .and_then(|socket| pump(channel, socket, &running));
+                    let result = match TcpStream::connect((target_host.as_str(), target_port)) {
+                        Ok(socket) => pump(channel, socket, &running, &sent),
+                        Err(error) => {
+                            release(&mut channel, &mut Flow::default(), &running);
+                            Err(format!("Could not reach local tunnel target: {error}"))
+                        }
+                    };
                     if let Err(error) = result {
                         eprintln!("servmgrbox remote tunnel connection failed: {error}");
                     }
@@ -267,6 +301,8 @@ fn run_remote(
 struct Flow {
     /// Прочитано, но ещё не отдано.
     buffer: Vec<u8>,
+    /// Последняя отправка не прошла: получатель пока не готов.
+    blocked: bool,
     /// Источник закончил отправку.
     source_done: bool,
     /// Получателю передано всё, включая конец данных.
@@ -293,9 +329,13 @@ impl Flow {
             Ok(0) => Err(ErrorKind::WriteZero.into()),
             Ok(size) => {
                 self.buffer.drain(..size);
+                self.blocked = false;
                 Ok(true)
             }
-            Err(error) if is_not_ready(&error) => Ok(false),
+            Err(error) if is_not_ready(&error) => {
+                self.blocked = true;
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -308,7 +348,7 @@ fn is_not_ready(error: &std::io::Error) -> bool {
 
 /// Передаёт данные между каналом SSH и сокетом, пока обе стороны не закончат,
 /// сервер не закроет канал или туннель не остановят. Сессия канала уже
-/// неблокирующая.
+/// неблокирующая. `sent` поднимается, когда в канал ушли данные.
 ///
 /// Направления независимы: клиент, закончивший отправку, всё равно получает
 /// ответ целиком.
@@ -316,32 +356,53 @@ fn pump(
     mut channel: ssh2::Channel,
     mut socket: TcpStream,
     running: &AtomicBool,
+    sent: &AtomicBool,
 ) -> Result<(), String> {
     socket
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
-    let result = exchange(&mut channel, &mut socket, running);
-    // В неблокирующем режиме закрытие может не уйти с первого раза, а в
-    // обратном туннеле сессия живёт дальше и канал остался бы открытым.
-    for _ in 0..50 {
-        match channel.close() {
-            Err(error) if error.code() == SSH_WOULD_BLOCK => {
-                thread::sleep(Duration::from_millis(4));
-            }
-            _ => break,
-        }
-    }
+    let mut to_ssh = Flow::default();
+    let result = exchange(&mut channel, &mut socket, &mut to_ssh, running, sent);
+    // Клиент не должен ждать, пока закроется канал.
+    drop(socket);
+    release(&mut channel, &mut to_ssh, running);
     result
+}
+
+/// Закрывает канал и ждёт подтверждения сервера, пока туннель работает.
+///
+/// В обратном туннеле все каналы делят одну сессию. Пакет, отправленный не
+/// целиком, libssh2 хранит до повтора той же операции, а остальным каналам до
+/// этого отказывает, поэтому бросить канал на полпути нельзя: туннель встал бы
+/// целиком. Канал без подтверждения остался бы в памяти до конца сессии.
+fn release(channel: &mut ssh2::Channel, to_ssh: &mut Flow, running: &AtomicBool) {
+    let mut scratch = [0u8; 32 * 1024];
+    while running.load(Ordering::SeqCst) {
+        // Чтение тоже отправляет пакеты, и начатый надо закончить. Сами данные
+        // уже никому не нужны.
+        let _ = channel.read(&mut scratch);
+        // При нулевом окне пакет не мог быть начат, а ждать окна можно вечно.
+        let unfinished = to_ssh.blocked && channel.write_window().remaining > 0;
+        if !unfinished || !matches!(to_ssh.drain_into(channel), Ok(false)) {
+            to_ssh.blocked = false;
+            match channel.close() {
+                Err(error) if error.code() == SSH_WOULD_BLOCK => {}
+                _ => return,
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Цикл передачи для `pump`.
 fn exchange(
     channel: &mut ssh2::Channel,
     socket: &mut TcpStream,
+    to_ssh: &mut Flow,
     running: &AtomicBool,
+    sent: &AtomicBool,
 ) -> Result<(), String> {
     let mut chunk = [0u8; 32 * 1024];
-    let mut to_ssh = Flow::default();
     let mut to_socket = Flow::default();
     while running.load(Ordering::SeqCst) && !(to_ssh.finished && to_socket.finished) {
         let mut progressed = false;
@@ -356,9 +417,13 @@ fn exchange(
                 Err(error) => return Err(format!("Tunnel socket read failed: {error}")),
             }
         }
-        progressed |= to_ssh
+        if to_ssh
             .drain_into(channel)
-            .map_err(|error| format!("Tunnel SSH write failed: {error}"))?;
+            .map_err(|error| format!("Tunnel SSH write failed: {error}"))?
+        {
+            sent.store(true, Ordering::SeqCst);
+            progressed = true;
+        }
         if to_ssh.is_drained() {
             match channel.send_eof() {
                 Ok(()) => to_ssh.finished = true,
@@ -467,9 +532,22 @@ impl Deadline<'_> {
     }
 }
 
-/// Отвечает клиенту SOCKS5. Адрес в ответе нулевой: клиенту он не нужен.
-fn socks_reply(stream: &mut TcpStream, code: u8) -> std::io::Result<()> {
-    stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
+/// Ответ на запрос SOCKS5. Адрес в нём нулевой: клиенту он не нужен.
+fn socks_message(code: u8) -> [u8; 10] {
+    [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+
+/// Отправляет отказ и ждёт, пока клиент закроет соединение. Если закрыть его
+/// с непрочитанным остатком запроса, клиент получит сброс вместо ответа.
+fn refuse(stream: &mut TcpStream, message: &[u8]) {
+    if stream.write_all(message).is_err() || stream.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let mut rest = Deadline {
+        stream,
+        until: Instant::now() + SOCKS_REFUSAL_TIMEOUT,
+    };
+    while rest.bytes::<1>().is_ok() {}
 }
 
 /// Проводит рукопожатие SOCKS5 и возвращает цель. Имя хоста не разрешается:
@@ -483,7 +561,7 @@ fn socks_target(stream: &mut TcpStream, timeout: Duration) -> Result<(String, u1
         return Err("Only SOCKS5 is supported".to_string());
     }
     if !input.counted()?.contains(&0) {
-        let _ = input.stream.write_all(&[5, 0xff]);
+        refuse(input.stream, &[5, 0xff]);
         return Err("SOCKS client requires authentication".to_string());
     }
     input
@@ -492,7 +570,7 @@ fn socks_target(stream: &mut TcpStream, timeout: Duration) -> Result<(String, u1
         .map_err(|error| error.to_string())?;
     let [_, command, _, address_type] = input.bytes()?;
     if command != 1 {
-        let _ = socks_reply(input.stream, SOCKS_UNKNOWN_COMMAND);
+        refuse(input.stream, &socks_message(SOCKS_UNKNOWN_COMMAND));
         return Err("Only SOCKS CONNECT is supported".to_string());
     }
     let host = match address_type {
@@ -501,12 +579,12 @@ fn socks_target(stream: &mut TcpStream, timeout: Duration) -> Result<(String, u1
             .ok()
             .filter(|host| !host.is_empty())
             .ok_or_else(|| {
-                let _ = socks_reply(input.stream, SOCKS_GENERAL_FAILURE);
+                refuse(input.stream, &socks_message(SOCKS_GENERAL_FAILURE));
                 "Invalid SOCKS host".to_string()
             })?,
         4 => Ipv6Addr::from(input.bytes::<16>()?).to_string(),
         _ => {
-            let _ = socks_reply(input.stream, SOCKS_UNKNOWN_ADDRESS_TYPE);
+            refuse(input.stream, &socks_message(SOCKS_UNKNOWN_ADDRESS_TYPE));
             return Err("Invalid SOCKS address".to_string());
         }
     };
@@ -547,10 +625,11 @@ mod tests {
             thread::sleep(Duration::from_millis(30));
             client.write_all(part).unwrap();
         }
-        let target = server.join().unwrap();
         let mut received = Vec::new();
-        let _ = client.read_to_end(&mut received);
-        (target, received)
+        // Сброс соединения вместо ответа — ошибка туннеля.
+        client.read_to_end(&mut received).unwrap();
+        drop(client);
+        (server.join().unwrap(), received)
     }
 
     /// Адреса всех видов читаются, даже если приходят по частям.
@@ -578,18 +657,18 @@ mod tests {
     fn unsupported_socks_requests_are_refused() {
         let refused = |code| vec![5, 0, 5, code, 0, 1, 0, 0, 0, 0, 0, 0];
         let cases: [(&'static [&'static [u8]], Vec<u8>); 5] = [
-            (&[b"GET"], vec![]),
+            (&[b"G"], vec![]),
             (&[b"\x05\x01\x02"], vec![5, 0xff]),
             (
-                &[b"\x05\x01\x00\x05\x02\x00\x01"],
+                &[b"\x05\x01\x00\x05\x03\x00\x01\x0a\x00\x00\x05\x00\x50"],
                 refused(SOCKS_UNKNOWN_COMMAND),
             ),
             (
-                &[b"\x05\x01\x00\x05\x01\x00\x09"],
+                &[b"\x05\x01\x00\x05\x01\x00\x09\x01\x02"],
                 refused(SOCKS_UNKNOWN_ADDRESS_TYPE),
             ),
             (
-                &[b"\x05\x01\x00\x05\x01\x00\x03\x00"],
+                &[b"\x05\x01\x00\x05\x01\x00\x03\x00\x00\x50"],
                 refused(SOCKS_GENERAL_FAILURE),
             ),
         ];
@@ -652,8 +731,13 @@ mod live_tests {
 
         /// То же с заданным портом приёма.
         fn start_on(kind: &str, port: u16, target: u16) -> Self {
+            Self::start_via(2224, kind, port, target)
+        }
+
+        /// То же через порт SSH на этом компьютере.
+        fn start_via(ssh_port: u16, kind: &str, port: u16, target: u16) -> Self {
             let live = Live::new();
-            let server = live.trusted_server(2224);
+            let server = live.trusted_server(ssh_port);
             let config = TunnelConfig {
                 id: uuid::Uuid::new_v4().to_string(),
                 server_id: server.id,
@@ -720,6 +804,38 @@ mod live_tests {
     fn free_port() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
+    }
+
+    /// Посредник перед `sbx-alpine-fw`. Пока поднят `frozen`, он не принимает
+    /// данные от приложения, и отправка упирается в полный буфер. Возвращает
+    /// свой порт.
+    fn freezable_link(frozen: Arc<AtomicBool>) -> u16 {
+        /// Копирует данные в одну сторону, пока её не закроют.
+        fn copy(mut from: TcpStream, mut to: TcpStream, frozen: &AtomicBool) {
+            let mut chunk = [0; 4096];
+            loop {
+                while frozen.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                match from.read(&mut chunk) {
+                    Ok(size) if size > 0 && to.write_all(&chunk[..size]).is_ok() => {}
+                    _ => break,
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for app in listener.incoming().flatten() {
+                let server = TcpStream::connect("127.0.0.1:2224").unwrap();
+                let (app_out, server_out) = (app.try_clone().unwrap(), server.try_clone().unwrap());
+                let frozen = frozen.clone();
+                thread::spawn(move || copy(app, server, &frozen));
+                thread::spawn(move || copy(server_out, app_out, &AtomicBool::new(false)));
+            }
+        });
+        port
     }
 
     /// Запускает на сервере службу, которая дочитывает запрос до конца и
@@ -823,5 +939,58 @@ mod live_tests {
         assert!(tunnel.status().running);
         drop(tunnel);
         assert!(wait_for(&mut root, "0"), "the port is still taken");
+    }
+
+    /// Соединение, оборвавшееся посреди отправки, не останавливает остальные:
+    /// начатый пакет дописывается, хотя его данные уже никому не нужны.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_connection_broken_while_sending_does_not_block_the_others() {
+        let _turn = firewall_server_turn();
+        let mut root = root_client();
+        let frozen = Arc::new(AtomicBool::new(false));
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let link = frozen.clone();
+        let target = thread::spawn(move || {
+            // Первое соединение забивает замороженную связь и обрывается.
+            let (mut first, _) = target.accept().unwrap();
+            link.store(true, Ordering::SeqCst);
+            first
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            while first.write_all(&[7; 64 * 1024]).is_ok() {}
+            drop(first);
+            // Второе отвечает как обычно.
+            let (mut second, _) = target.accept().unwrap();
+            let mut request = String::new();
+            second.read_to_string(&mut request).unwrap();
+            write!(second, "you said {}", request.trim()).unwrap();
+        });
+        let ssh_port = freezable_link(frozen.clone());
+        let tunnel = Running::start_via(ssh_port, "remote", 18083, target_port);
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(100));
+            if sh(
+                &mut root,
+                "netstat -tln | grep -c '127.0.0.1:18083 ' || true",
+            ) == "1"
+            {
+                break;
+            }
+        }
+        // Данные с сервера, пришедшие после обрыва, показывают туннелю, что
+        // цели больше нет, пока его пакет ещё не отправлен.
+        sh(
+            &mut root,
+            "(for i in 1 2 3 4 5; do echo $i; sleep 1; done | nc 127.0.0.1 18083 >/dev/null 2>&1 &) ; sleep 5",
+        );
+        assert!(frozen.swap(false, Ordering::SeqCst), "never connected");
+        assert_eq!(
+            sh(&mut root, "echo hi | nc -w 8 127.0.0.1 18083"),
+            "you said hi"
+        );
+        assert!(tunnel.status().running);
+        target.join().unwrap();
     }
 }

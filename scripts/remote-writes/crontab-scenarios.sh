@@ -1,5 +1,6 @@
 #!/bin/sh
-# Сценарии для src-tauri/src/scripts/replace_crontab.sh. Выполняется от root
+# Сценарии для replace_crontab.sh и cron_listing.sh из src-tauri/src/scripts/.
+# Выполняется от root
 # в одноразовом контейнере, который запускает scripts/test-remote-writes.sh,
 # с тем crontab, что есть в образе: BusyBox в Alpine, Vixie cron в Debian.
 
@@ -141,5 +142,25 @@ upload 11 '0 11 * * * /mine
 head -c 2600 $S | sh -s -- "$W/.servmgrbox-11.tmp" "$before" "sha256:$(sum "$W/.servmgrbox-11.tmp")" >/dev/null 2>&1; rc=$?
 expect "fails" yes "$([ $rc -ne 0 ] && echo yes || echo no)"
 expect "crontab kept" "0 5 * * * /keep" "$(crontab -l)"
+
+echo "12. clock, kind of cron and system files"
+L=/scripts/cron_listing.sh
+rm -rf /etc/crontab /etc/cron.d
+mkdir -p /etc/cron.d/folder
+printf '# note\n\n1 2 * * * root /a   b\n' >/etc/crontab
+printf '3 4 * * * root /c' >'/etc/cron.d/odd\name x'
+sh $L files >$W/listing; rc=$?
+expect "exit status" 0 $rc
+expect "clock with an offset" 1 "$(sed -n 1p $W/listing | grep -Ec '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}[+-][0-9]{4}$')"
+if [ -e /etc/alpine-release ]; then kind=busybox; else kind=other; fi
+expect "kind of cron" $kind "$(sed -n 2p $W/listing)"
+printf '/etc/crontab\t# note\n/etc/crontab\t1 2 * * * root /a   b\n/etc/cron.d/odd\\name x\t3 4 * * * root /c\n' >$W/wanted
+expect "lines of the files" "$(cat $W/wanted)" "$(tail -n +3 $W/listing)"
+expect "without files only two lines" 2 "$(sh $L | wc -l | tr -d ' ')"
+expect "the crontab is kept" "0 5 * * * /keep" "$(crontab -l)"
+rm -r /etc/crontab /etc/cron.d
+expect "no files at all" 2 "$(sh $L files | wc -l | tr -d ' ')"
+PATH=/nosha sh $L files >$W/listing 2>/dev/null; rc=$?
+expect "missing programs do not stop it" 0 $rc
 
 exit $failed
