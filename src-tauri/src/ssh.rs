@@ -1676,7 +1676,7 @@ mod tests {
 /// `remote_write::live_tests`. Файл ключей — временный, настоящий
 /// `~/.ssh/known_hosts` тесты не открывают.
 #[cfg(test)]
-mod live_tests {
+pub(crate) mod live_tests {
     use super::*;
     use crate::known_hosts::tests::{key, line};
     use crate::remote_write::live_tests::firewall_server_turn;
@@ -1687,15 +1687,15 @@ mod live_tests {
     const WITH_CERTIFICATE: u16 = 2224;
 
     /// Хранилище с временным файлом ключей.
-    struct Live {
-        store: Store,
+    pub(crate) struct Live {
+        pub store: Store,
         dir: PathBuf,
         known_hosts: PathBuf,
     }
 
     impl Live {
         /// Создаёт хранилище; файла ключей ещё нет.
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir =
                 std::env::temp_dir().join(format!("servmgrbox-test-{}", uuid::Uuid::new_v4()));
             let known_hosts = dir.join("known_hosts");
@@ -1720,6 +1720,12 @@ mod live_tests {
             }))
             .unwrap();
             self.store.save_server(&draft).unwrap()
+        }
+
+        /// То же, но ключ сервера уже записан: подключение идёт без вопросов.
+        pub(crate) fn trusted_server(&self, port: u16) -> ServerProfile {
+            self.write(&[self.real_line(&format!("[127.0.0.1]:{port}"), port, "ssh-ed25519")]);
+            self.server(port, None)
         }
 
         /// Подключается со входом; возвращает текст ошибки.

@@ -200,6 +200,7 @@ servmgrbox/
 │   │   ├── file_editor.rs    # file editor: reading and saving text files
 │   │   ├── file_transfer.rs  # uploading and downloading files and folders
 │   │   ├── cron_jobs.rs      # cron jobs
+│   │   ├── cron_schedule.rs  # validating cron schedules, the next run
 │   │   ├── authorized_keys.rs # SSH keys
 │   │   ├── providers.rs      # overview, processes, services, files, Docker, packages, logs
 │   │   ├── firewall.rs       # firewall: enabling with a rollback, rules

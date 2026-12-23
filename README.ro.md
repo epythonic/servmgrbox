@@ -200,6 +200,7 @@ servmgrbox/
 │   │   ├── file_editor.rs    # editorul de fișiere: citirea și salvarea textului
 │   │   ├── file_transfer.rs  # încărcarea și descărcarea fișierelor și dosarelor
 │   │   ├── cron_jobs.rs      # sarcini cron
+│   │   ├── cron_schedule.rs  # verificarea programărilor cron, următoarea rulare
 │   │   ├── authorized_keys.rs # chei SSH
 │   │   ├── providers.rs      # sumar, procese, servicii, fișiere, Docker, pachete, loguri
 │   │   ├── firewall.rs       # firewall: activare cu revenire automată, reguli

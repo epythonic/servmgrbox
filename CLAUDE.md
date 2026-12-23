@@ -61,6 +61,7 @@ Current state:
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
 | `accounts.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs`, `compose.rs` | sections already moved into their own modules; use them as the example |
 | `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker and the rest |
+| `cron_schedule.rs` | cron schedules: validation and the next run |
 | `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
 | `credentials.rs`, `storage.rs`, `models.rs` | secrets, SQLite, models |
 

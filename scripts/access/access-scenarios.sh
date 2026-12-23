@@ -14,6 +14,9 @@ expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "wanted [$2], got [$3
 as_user() { script=$1; shift; su u -c "sh -s -- $*" <"$script" >/tmp/out 2>/tmp/err; echo $?; }
 # alive PID: жив ли процесс (зомби не считается)
 alive() { if grep -s '^State:' "/proc/$1/status" | grep -qv Z; then echo yes; else echo no; fi; }
+# after_kill PID: то же после сигнала. kill возвращается раньше, чем процесс
+# исчезает, поэтому завершения ждём до 5 секунд
+after_kill() { tries=0; while [ "$(alive "$1")" = yes ] && [ $tries -lt 5 ]; do sleep 1; tries=$((tries + 1)); done; alive "$1"; }
 # start [USER]: запустить долгий процесс и напечатать его PID
 start() { if [ -n "$1" ]; then su u -c 'sleep 60 >/dev/null 2>&1 & echo $!'; else sleep 60 >/dev/null 2>&1 & echo $!; fi; }
 
@@ -61,7 +64,7 @@ expect "no Compose" 127 "$(as_user $C "'/srv/my app/compose.yml'")"
 
 echo "4. signals"
 own=$(start u); foreign=$(start)
-expect "an own process" "0 no" "$(as_user $S "$own" KILL) $(alive "$own")"
+expect "an own process" "0 no" "$(as_user $S "$own" KILL) $(after_kill "$own")"
 expect "a foreign process is left alone" "44 yes" "$(as_user $S "$foreign" KILL) $(alive "$foreign")"
 expect "a missing process" 43 "$(as_user $S 4000000 TERM)"
 kill "$foreign"

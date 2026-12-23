@@ -200,6 +200,7 @@ servmgrbox/
 │   │   ├── file_editor.rs    # редактор файлов: чтение и сохранение текста
 │   │   ├── file_transfer.rs  # загрузка и скачивание файлов и папок
 │   │   ├── cron_jobs.rs      # задачи cron
+│   │   ├── cron_schedule.rs  # проверка расписаний cron, следующий запуск
 │   │   ├── authorized_keys.rs # SSH-ключи
 │   │   ├── providers.rs      # обзор, процессы, службы, файлы, Docker, пакеты, логи
 │   │   ├── firewall.rs       # файрвол: включение с откатом, правила

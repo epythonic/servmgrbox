@@ -4,6 +4,7 @@ mod compose;
 mod container_runtime;
 mod credentials;
 mod cron_jobs;
+mod cron_schedule;
 mod disk;
 mod file_editor;
 mod file_transfer;

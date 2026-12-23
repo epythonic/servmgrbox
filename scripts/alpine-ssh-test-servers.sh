@@ -131,10 +131,12 @@ FIREWALL_PORT=2224
 # This server also has a host certificate, which must not look like a changed
 # key, and forwards connections, so that it can be tested as a bastion. The
 # penalty for frequent connections is off: the host key tests connect many times
-# without signing in.
+# without signing in. Its clock runs at UTC+5:30, so that a cron forecast made in
+# UTC is noticed.
 firewall_setup_cmd() {
   cat <<EOF
-apk add --no-cache ufw sudo openssh-server &&
+apk add --no-cache ufw sudo openssh-server tzdata &&
+cp /usr/share/zoneinfo/Asia/Kolkata /etc/localtime &&
 adduser -D fwadmin && echo 'fwadmin:${PASSWORD}' | chpasswd &&
 adduser -D fwpass && echo 'fwpass:${PASSWORD}' | chpasswd &&
 adduser -D fwshell && echo 'fwshell:${PASSWORD}' | chpasswd &&

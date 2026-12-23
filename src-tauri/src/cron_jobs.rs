@@ -8,20 +8,24 @@
 //! Запись идёт через `scripts/replace_crontab.sh`: скрипт ставит новый
 //! crontab, только если текущий остался таким, каким был прочитан.
 
+use crate::cron_schedule::CronSchedule;
 use crate::models::{CronJob, CronJobInput, CronWriteResult};
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
-use crate::ssh::{sanitize_remote_message, with_client, RawOutput, SshClient, COMMAND_TIMEOUT};
+use crate::ssh::{
+    quote_shell, sanitize_remote_message, with_client, RawOutput, SshClient, COMMAND_TIMEOUT,
+};
 use crate::storage::Store;
-use ::cron::Schedule;
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset};
 use std::io::Write;
 use std::path::PathBuf;
-use std::str::FromStr;
 use uuid::Uuid;
 
 /// Скрипт установки crontab. Тот же файл запускают сценарии в
 /// `scripts/remote-writes/`.
 const INSTALL_SCRIPT: &str = include_str!("scripts/replace_crontab.sh");
+/// Печатает часы сервера со смещением пояса, а за ними строки системных файлов
+/// cron, перед каждой — имя файла и табуляция.
+const SYSTEM_LISTING: &str = r#"date +%Y-%m-%dT%H:%M:%S%z; for f in /etc/crontab /etc/cron.d/*; do [ -r "$f" ] || continue; awk -v f="$f" 'NF { print f "\t" $0 }' "$f"; done"#;
 /// Предел размера crontab. Обрезанный crontab править нельзя.
 const CRONTAB_LIMIT_BYTES: usize = 1024 * 1024;
 /// Ставится перед задачей, чтобы отключить её, не удаляя из файла.
@@ -356,27 +360,50 @@ fn leaves_a_copy(status: i32) -> bool {
     !matches!(status, 0 | 2 | 10 | 11 | 12 | 14 | 16)
 }
 
-/// Проверяет расписание из пяти полей. Воскресенье как `0` пока отклоняется:
-/// это известная ошибка (пункт 1.5 аудита).
-fn validate_cron(value: &str) -> Result<(), String> {
-    let fields = value.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 {
-        return Err("Cron schedules need exactly five fields".to_string());
+/// Проверяет расписание для записи в `crontab`.
+///
+/// Если правится существующая задача и расписание в ней прежнее, оно не
+/// проверяется: сервер его уже принял, и правка команды не должна упираться в
+/// запись, которой не понимает приложение.
+fn check_schedule(crontab: &[u8], id: Option<&str>, schedule: &str) -> Result<(), EditError> {
+    let Err(reason) = CronSchedule::parse(schedule) else {
+        return Ok(());
+    };
+    let is_unchanged = id.is_some_and(|id| {
+        user_jobs(crontab)
+            .iter()
+            .any(|job| job.id == id && job.schedule.split(' ').eq(schedule.split_whitespace()))
+    });
+    if is_unchanged {
+        Ok(())
+    } else {
+        Err(EditError::Refused(reason))
     }
-    Schedule::from_str(&format!("0 {value}"))
-        .map(|_| ())
-        .map_err(|_| "That cron expression is not valid".to_string())
 }
 
-/// Время следующего запуска в формате RFC 3339. `None`, если расписание
-/// разобрать не удалось. Только для показа: на сервере расписание исполняет
-/// сам cron.
-fn next_cron_run(value: &str) -> Option<String> {
-    Schedule::from_str(&format!("0 {value}"))
+/// Время следующего запуска в формате RFC 3339 по часам сервера. `None`, если
+/// часы неизвестны, расписание не понято или никогда не наступит. Только для
+/// показа: расписание исполняет сам cron.
+///
+/// Смещение пояса берётся текущее, поэтому после перевода часов прогноз может
+/// ошибиться на час.
+fn next_cron_run(schedule: &str, now: Option<DateTime<FixedOffset>>) -> Option<String> {
+    let now = now?;
+    CronSchedule::parse(schedule)
         .ok()?
-        .upcoming(Utc)
-        .next()
+        .next_after(now.naive_local())?
+        .and_local_timezone(*now.offset())
+        .single()
         .map(|time| time.to_rfc3339())
+}
+
+/// Читает ответ `SYSTEM_LISTING`: часы сервера и строки системных файлов.
+fn parse_system_listing(text: &str) -> (Option<DateTime<FixedOffset>>, &str) {
+    let (clock, files) = text.split_once('\n').unwrap_or((text, ""));
+    (
+        DateTime::parse_from_str(clock.trim(), "%Y-%m-%dT%H:%M:%S%z").ok(),
+        files,
+    )
 }
 
 /// Словесное описание распространённых расписаний.
@@ -542,6 +569,11 @@ pub fn cron_jobs(
         // Crontab, который не удалось прочитать, показывается здесь пустым.
         // Любая попытка его изменить читает его заново и сообщает о сбое.
         let user_crontab = read_user_crontab(client).ok().flatten().unwrap_or_default();
+        // `sh -c`: оболочка входа может не понимать синтаксис POSIX.
+        let listing = client
+            .exec(&format!("sh -c {}", quote_shell(SYSTEM_LISTING)))?
+            .stdout;
+        let (now, system) = parse_system_listing(&listing);
         let mut jobs = user_jobs(&user_crontab)
             .into_iter()
             .map(|job| CronJob {
@@ -549,16 +581,13 @@ pub fn cron_jobs(
                 source: "User crontab".to_string(),
                 user: profile.username.clone(),
                 human_schedule: human_cron(&job.schedule),
-                next_run: next_cron_run(&job.schedule),
+                next_run: next_cron_run(&job.schedule, now),
                 schedule: job.schedule,
                 command: job.command,
                 enabled: job.enabled,
                 editable: true,
             })
             .collect::<Vec<_>>();
-        let system = client.exec(
-            "for f in /etc/crontab /etc/cron.d/*; do [ -r \"$f\" ] || continue; awk -v f=\"$f\" 'NF { print f \"\\t\" $0 }' \"$f\"; done",
-        )?.stdout;
         for (index, line) in system.lines().enumerate() {
             let Some((source, cron_line)) = line.split_once('\t') else {
                 continue;
@@ -582,7 +611,7 @@ pub fn cron_jobs(
                 command: fields[6..].join(" "),
                 enabled: true,
                 human_schedule: human_cron(&schedule),
-                next_run: next_cron_run(&schedule),
+                next_run: next_cron_run(&schedule, now),
                 schedule,
                 editable: false,
             });
@@ -602,7 +631,6 @@ pub fn save_cron_job(
     input: &CronJobInput,
     operation_id: Option<&str>,
 ) -> Result<CronWriteResult, String> {
-    validate_cron(&input.schedule)?;
     if input.command.trim().is_empty()
         || input.command.contains('\n')
         || input.command.contains('\r')
@@ -619,6 +647,7 @@ pub fn save_cron_job(
     let line = job_line(&input.schedule, &input.command, input.enabled);
     with_client(store, server_id, operation_id, |client, _| {
         change_user_crontab(client, &|current| {
+            check_schedule(current, input.id.as_deref(), &input.schedule)?;
             let change = match input.id.as_deref() {
                 Some(id) => Change::Replace { id, line: &line },
                 None => Change::Add { line: &line },
@@ -959,12 +988,46 @@ mod tests {
             .contains("not known"));
     }
 
-    /// Расписание принимается только из пяти верных полей.
+    /// Новое расписание проверяется, а прежнее при правке команды — нет.
     #[test]
-    fn schedules_need_five_valid_fields() {
-        assert!(validate_cron("0 1 * * *").is_ok());
-        assert!(validate_cron("0 1 * *").is_err());
-        assert!(validate_cron("61 1 * * *").is_err());
+    fn an_unchanged_schedule_is_not_checked() {
+        let crontab = b"0 0 ? *  5-1 /odd\n0 1 * * * /plain\n";
+        let odd = id_of(crontab, "/odd");
+        assert_eq!(check_schedule(crontab, None, "0 0 * * 0"), Ok(()));
+        assert_eq!(check_schedule(crontab, Some(&odd), " 0 0 ?  * 5-1"), Ok(()));
+        assert_eq!(check_schedule(crontab, Some(&odd), "0 0 * * 7"), Ok(()));
+        for (id, schedule) in [
+            (None, "0 0 ? * 5-1"),
+            (Some(odd.as_str()), "0 1 ? * 5-1"),
+            (Some(&id_of(crontab, "/plain")), "0 0 ? * 5-1"),
+            (Some("user:gone"), "0 0 ? * 5-1"),
+        ] {
+            assert!(
+                matches!(
+                    check_schedule(crontab, id, schedule),
+                    Err(EditError::Refused(_))
+                ),
+                "{id:?} {schedule}"
+            );
+        }
+    }
+
+    /// Прогноз считается по часам сервера. Без них или без понятного
+    /// расписания времени нет.
+    #[test]
+    fn the_forecast_uses_the_clock_of_the_server() {
+        let (now, files) = parse_system_listing("2026-12-23T23:30:00+0300\n/etc/crontab\tline\n");
+        assert_eq!(files, "/etc/crontab\tline\n");
+        assert_eq!(
+            next_cron_run("0 2 * * *", now).as_deref(),
+            Some("2026-12-24T02:00:00+03:00")
+        );
+        assert_eq!(next_cron_run("0 0 31 2 *", now), None);
+        assert_eq!(next_cron_run("0 0 ? * *", now), None);
+        for clock in ["", "date: not found\n", "\n/etc/crontab\tline"] {
+            let (now, _) = parse_system_listing(clock);
+            assert_eq!(next_cron_run("0 2 * * *", now), None, "{clock:?}");
+        }
     }
 }
 
@@ -1101,5 +1164,51 @@ mod live_tests {
         );
         assert_eq!(sh(&mut client, "ls -A ~ | grep -c servmgrbox || true"), "0");
         sh(&mut client, "crontab -r");
+    }
+
+    /// Воскресенье как `0` записывается, а прогноз — воскресная полночь по
+    /// часам сервера: они идут по UTC+5:30.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_sunday_job_is_saved_and_forecast_by_the_server_clock() {
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
+        let mut root = crate::sudo::live_tests::root_client();
+        sh(&mut root, "crontab -r 2>/dev/null; true");
+        let live = crate::ssh::live_tests::Live::new();
+        let server = live.trusted_server(2224);
+        let input = |id: Option<String>, schedule: &str, command: &str| CronJobInput {
+            id,
+            schedule: schedule.to_string(),
+            command: command.to_string(),
+            enabled: true,
+        };
+        let save = |input: &CronJobInput| save_cron_job(&live.store, &server.id, input, None);
+        let list = || {
+            cron_jobs(&live.store, &server.id, None)
+                .unwrap()
+                .into_iter()
+                .find(|job| job.editable)
+                .unwrap()
+        };
+
+        assert_eq!(
+            save(&input(None, "0 0 * * 0", "/weekly")),
+            Ok(CronWriteResult::Done)
+        );
+        assert_eq!(sh(&mut root, "crontab -l"), "0 0 * * 0 /weekly");
+        let run = DateTime::parse_from_rfc3339(&list().next_run.unwrap()).unwrap();
+        assert_eq!(run.format("%a %H:%M %z").to_string(), "Sun 00:00 +0530");
+
+        // Неверное расписание не записывается, а прежнее правке не мешает.
+        assert!(save(&input(None, "0 24 * * *", "/never"))
+            .unwrap_err()
+            .contains("hour"));
+        sh(&mut root, "echo '0 0 ? * 1 /odd' | crontab -");
+        let odd = list();
+        assert_eq!(odd.next_run, None);
+        let edited = input(Some(odd.id), &odd.schedule, "/changed");
+        assert_eq!(save(&edited), Ok(CronWriteResult::Done));
+        assert_eq!(sh(&mut root, "crontab -l"), "0 0 ? * 1 /changed");
+        sh(&mut root, "crontab -r");
     }
 }
