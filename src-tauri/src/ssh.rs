@@ -1720,6 +1720,20 @@ pub(crate) mod live_tests {
         known_hosts: PathBuf,
     }
 
+    /// Очередь к `sbx-debian-systemd`: тесты меняют на нём службы и пакеты.
+    static SYSTEMD_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Сервер с systemd, APT и журналом: хранилище, идентификатор профиля и
+    /// очередь. Упавший тест очередь не ломает.
+    pub(crate) fn systemd_server() -> (Live, String, std::sync::MutexGuard<'static, ()>) {
+        let turn = SYSTEMD_SERVER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = Live::new();
+        let server = live.trusted_server(2225);
+        (live, server.id, turn)
+    }
+
     /// Хранилище с профилем `sbx-alpine-fw` и его идентификатор.
     pub(crate) fn fw_server() -> (Live, String) {
         let live = Live::new();

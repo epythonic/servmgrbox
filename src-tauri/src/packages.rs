@@ -178,3 +178,68 @@ mod tests {
         }
     }
 }
+
+/// Сквозные тесты на Debian с настоящим APT; серверы и запуск описаны в
+/// `remote_write::live_tests`.
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::ssh::live_tests::systemd_server;
+
+    /// Пакет виден установленным с доступным обновлением, обновляется, удаляется
+    /// и ставится снова.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_package_is_found_upgraded_removed_and_installed() {
+        let (live, id, _turn) = systemd_server();
+        let name = "servmgrbox-demo";
+        let act = |action: &str| package_action(&live.store, &id, action, Some(name), None);
+        let list = |query: &str, upgrades: bool| {
+            packages(&live.store, &id, query, upgrades, 0, 5000, None).unwrap()
+        };
+        let demo = |page: PackagePage| {
+            let mut items = page.packages.items.into_iter();
+            items.find(|item| item.name == name)
+        };
+        // Исходное состояние: прошлый запуск мог прерваться где угодно.
+        crate::tier3::run_command(
+            &live.store,
+            &id,
+            "apt-get install -y --allow-downgrades servmgrbox-demo=1.0",
+            None,
+        )
+        .unwrap();
+        act("update").unwrap();
+
+        let found = demo(list("", false)).unwrap();
+        assert_eq!((found.version.as_str(), found.installed), ("1.0", true));
+        assert_eq!(found.upgrade_version.as_deref(), Some("2.0"));
+        assert_eq!(found.architecture, "all");
+        assert_eq!(found.description, "Test package - with a dash");
+        let upgrades = list("", true);
+        assert_eq!(
+            (upgrades.packages.items.len(), upgrades.pending_upgrades),
+            (1, 1)
+        );
+        let page = packages(&live.store, &id, "", false, 0, 2, None)
+            .unwrap()
+            .packages;
+        assert_eq!((page.items.len(), page.has_more), (2, true));
+
+        act("upgrade").unwrap();
+        assert_eq!(demo(list("", false)).unwrap().version, "2.0");
+        assert_eq!(list("", true).pending_upgrades, 0);
+        act("remove").unwrap();
+        assert!(demo(list("", false)).is_none());
+        let found = demo(list("servmgrbox", false)).unwrap();
+        assert!(!found.installed);
+        assert_eq!(found.description, "Test package - with a dash");
+        act("install").unwrap();
+        assert!(demo(list("servmgrbox", false)).unwrap().installed);
+        let details = package_details(&live.store, &id, name, None).unwrap();
+        assert!(details.contains("Maintainer: Test"));
+        assert!(
+            package_action(&live.store, &id, "install", Some("no-such-package"), None).is_err()
+        );
+    }
+}

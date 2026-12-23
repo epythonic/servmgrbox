@@ -481,7 +481,7 @@ mod tests {
 mod live_tests {
     use super::*;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
-    use crate::ssh::live_tests::fw_server;
+    use crate::ssh::live_tests::{fw_server, systemd_server};
     use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
 
     /// Журнал из файла читается от пользователя соединения, а закрытый — от
@@ -521,5 +521,50 @@ mod live_tests {
         let files = log_files(&live.store, &id, None).unwrap();
         assert!(files.contains(&"/var/log/live-test/open.log".to_string()));
         sh(&mut root, "rm -r /var/log/live-test");
+    }
+
+    /// Журнал systemd: отбор по службе, тексту, важности и времени.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_journal_is_filtered() {
+        let (live, id, _turn) = systemd_server();
+        let mark = uuid::Uuid::new_v4().simple().to_string();
+        crate::tier3::run_command(
+            &live.store,
+            &id,
+            &format!("echo 'plain {mark} a.b' | systemd-cat -p info; echo 'broken {mark} axb' | systemd-cat -p err; journalctl --sync"),
+            None,
+        )
+        .unwrap();
+        let read = |fields: serde_json::Value| {
+            let mut request = serde_json::json!({ "source": "system", "lines": 200 });
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let request: LogsRequest = serde_json::from_value(request).unwrap();
+            logs(&live.store, &id, &request, None)
+        };
+        let all = read(serde_json::json!({ "query": mark })).unwrap();
+        assert!(all.contains("plain") && all.contains("broken"), "{all}");
+        // Точка в запросе — это точка, а не любой символ.
+        let exact = read(serde_json::json!({ "query": format!("{mark} a.b") })).unwrap();
+        assert!(
+            exact.contains("plain") && !exact.contains("broken"),
+            "{exact}"
+        );
+        let errors = read(serde_json::json!({ "query": mark, "severity": "error" })).unwrap();
+        assert!(
+            !errors.contains("plain") && errors.contains("broken"),
+            "{errors}"
+        );
+        let unit = read(serde_json::json!({ "service": "zz-failed.service" })).unwrap();
+        assert!(
+            unit.contains("zz-failed.service") && !unit.contains(&mark),
+            "{unit}"
+        );
+        let recent = read(serde_json::json!({ "query": mark, "since": "1 hour ago" })).unwrap();
+        assert!(recent.contains("plain"));
+        assert!(read(serde_json::json!({ "severity": "loud" })).is_err());
     }
 }

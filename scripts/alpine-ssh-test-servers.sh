@@ -12,8 +12,9 @@
 #
 # -----------------------------------------------------------------------------
 # USAGE
-#   ./scripts/alpine-ssh-test-servers.sh up       # start all 3 servers (+ verify) and the firewall server
+#   ./scripts/alpine-ssh-test-servers.sh up       # start all 3 servers (+ verify), the firewall and the systemd server
 #   ./scripts/alpine-ssh-test-servers.sh up-firewall   # (re)create only the firewall server
+#   ./scripts/alpine-ssh-test-servers.sh up-systemd    # (re)create only the systemd server
 #   ./scripts/alpine-ssh-test-servers.sh down     # stop and remove all 3
 #   ./scripts/alpine-ssh-test-servers.sh stop     # stop only (keeps containers)
 #   ./scripts/alpine-ssh-test-servers.sh start    # start previously stopped ones
@@ -33,6 +34,12 @@
 #   A fourth server, sbx-alpine-fw on port 2224, has UFW installed and the
 #   NET_ADMIN capability: the live firewall tests enable and disable UFW on
 #   it. It is separate so that a firewall test cannot cut off the others.
+#
+#   A fifth server, sbx-debian-systemd on port 2225, runs Debian with systemd,
+#   APT and the journal: the live tests of services, packages and system logs
+#   need them. Root with the same password. It works without --privileged but
+#   needs a Docker that knows `writable-cgroups` (tested with 29.10). Its image
+#   is described in scripts/debian-systemd/.
 #
 #   Connect manually:
 #     ssh -p 2221 root@localhost
@@ -157,6 +164,27 @@ up_firewall() {
   echo "  [ok] $FIREWALL_NAME  →  localhost:${FIREWALL_PORT}  (UFW, NET_ADMIN)"
 }
 
+# The systemd server. The image is rebuilt when its description changes; Docker
+# keeps the layers, so an unchanged one costs a second.
+SYSTEMD_NAME="sbx-debian-systemd"
+SYSTEMD_PORT=2225
+SYSTEMD_IMAGE="servmgrbox-test-systemd"
+
+up_systemd() {
+  docker rm -f "$SYSTEMD_NAME" >/dev/null 2>&1 || true
+  if docker build -q -t "$SYSTEMD_IMAGE" --build-arg "PASSWORD=${PASSWORD}" \
+      "$(dirname "$0")/debian-systemd" >/dev/null &&
+    docker run -d --name "$SYSTEMD_NAME" -p "${SYSTEMD_PORT}:22" \
+      --cap-add SYS_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
+      --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$SYSTEMD_IMAGE" >/dev/null; then
+    echo "  [ok] $SYSTEMD_NAME  →  localhost:${SYSTEMD_PORT}  (systemd, APT)"
+  else
+    docker rm -f "$SYSTEMD_NAME" >/dev/null 2>&1 || true
+    echo "  [--] $SYSTEMD_NAME did not start; this Docker may not know writable-cgroups." >&2
+    echo "       The live tests of services and packages will fail, the others will not." >&2
+  fi
+}
+
 cmd_up() {
   command -v docker >/dev/null || { echo "ERROR: docker not found" >&2; exit 1; }
   docker info >/dev/null 2>&1 || { echo "ERROR: docker daemon not running" >&2; exit 1; }
@@ -164,6 +192,7 @@ cmd_up() {
   echo "Creating 3 Alpine SSH servers..."
   for i in 1 2 3; do up_one "$i"; done
   up_firewall
+  up_systemd
 
   echo "Waiting for sshd to come up..."
   sleep 8
@@ -178,16 +207,16 @@ cmd_up() {
 }
 
 cmd_down() {
-  docker rm -f sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" 2>/dev/null \
-    && echo "Removed sbx-alpine-1/2/3 and $FIREWALL_NAME" \
+  docker rm -f sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME" 2>/dev/null \
+    && echo "Removed sbx-alpine-1/2/3, $FIREWALL_NAME and $SYSTEMD_NAME" \
     || echo "Nothing to remove."
 }
 
-cmd_stop() { docker stop sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" 2>/dev/null || echo "Nothing to stop."; }
-cmd_start() { docker start sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" 2>/dev/null || echo "Nothing to start."; }
+cmd_stop() { docker stop sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME" 2>/dev/null || echo "Nothing to stop."; }
+cmd_start() { docker start sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME" 2>/dev/null || echo "Nothing to start."; }
 
 cmd_status() {
-  docker ps -a --filter "name=sbx-alpine" \
+  docker ps -a --filter "name=sbx-alpine" --filter "name=$SYSTEMD_NAME" \
     --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 }
 
@@ -221,12 +250,13 @@ cmd="${1:-help}"
 case "$cmd" in
   up)     cmd_up ;;
   up-firewall) up_firewall ;;
+  up-systemd) up_systemd ;;
   down)   cmd_down ;;
   stop)   cmd_stop ;;
   start)  cmd_start ;;
   status) cmd_status ;;
   test)   cmd_test ;;
   logs)   shift; cmd_logs "${1:-}" ;;
-  help|-h|--help) sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,68p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "Unknown command: $cmd (see '$0 help')" >&2; exit 1 ;;
 esac
