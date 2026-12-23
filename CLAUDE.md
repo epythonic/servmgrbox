@@ -75,6 +75,7 @@ Rules:
 - Layers: command → section module → `container_runtime.rs` → `sudo.rs` / `remote_write.rs` → `ssh.rs`. Section modules do not depend on each other or on Tauri.
 - Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
 - Scripts that run on the server live as separate files in `scripts/` and are included with `include_str!`, not assembled in Rust strings.
+- A server has two cached connections (`ssh.rs`): one for the screens, taken with `with_client`, and one for long work, taken with `with_long_work_client`. A command that can run for long (a file transfer, packages, Compose, an image pull, a command the user wrote) uses the second, so that a read for a screen never waits behind it.
 
 ### Interface, `src/`
 
@@ -87,15 +88,16 @@ src/
 ├── features/       # one folder per section: overview/, files/, docker/, firewall/ ...
 │   └── <feature>/  #   components, composables and types of that section
 ├── shared/
-│   ├── api/        # typed wrappers around Tauri commands and events
+│   ├── api/        # typed wrappers around Tauri commands and events; operations.ts runs commands as operations
 │   ├── ui/         # shared components that know nothing about sections
-│   ├── lib/        # formatting and other pure functions
+│   ├── lib/        # the queue of operations, the question gate, formatting and other pure functions
 │   └── i18n/       # ru and en dictionaries
 ├── styles/         # theme variables and base styles
 └── legacy/         # the old screens and the bridge to them
 ```
 
 - `invoke` and `listen` are called only from `shared/api/`. Components do not import them.
+- A command sent to a server runs as an operation: through `runOperation` from `shared/api/operations.ts`, never through a bare `invoke`. A new command gets its kind in the `operationKinds` table of `shared/lib/operation-queue.ts`: `read` (may be cancelled by a newer read of the same place), `action` (queued per server, never cancelled automatically) or `long` (queued, runs over the second connection). A command missing from the table is treated as an action. A new command also gets its name in the `operations.names` dictionaries.
 - A section does not import from another section; shared code moves up into `shared/`.
 - One component is one file and one job. Past 300 lines, split it.
 - State belongs to a server and a section, not to a module as a whole: data from one server must never be shown under the name of another (audit item 2.5).

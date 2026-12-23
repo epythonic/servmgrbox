@@ -94,7 +94,9 @@ flowchart LR
     B -->|SSH| J[Bastion host] -->|SSH| S
 ```
 
-The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own.
+The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own. Long work — file transfers, package operations, Compose, image pulls, saved and quick commands — runs over a second connection and does not hold up the screens.
+
+Every command sent to a server is an operation of its own. A read that is no longer needed is cancelled automatically; actions and file transfers wait in their server's queue and are not cancelled when you leave the screen. The list of operations shows what is running, what is waiting and how each one ended, and closing a tab or the window while work is running asks first.
 
 ### Connection and privileges
 
@@ -188,7 +190,7 @@ servmgrbox/
 │   ├── main.ts               # entry point
 │   ├── app/                  # shell: header, server tabs, section tree, palette, operation bar
 │   ├── features/             # sections in Vue: server list, settings
-│   ├── shared/               # backend commands and reply types, shared components, functions, ru and en dictionaries
+│   ├── shared/               # backend commands and reply types, the queue of operations, shared components, functions, ru and en dictionaries
 │   ├── styles/               # themes and base styles
 │   └── legacy/               # the old views and the bridge to them; they move to Vue one at a time
 ├── src-tauri/

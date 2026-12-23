@@ -94,7 +94,9 @@ flowchart LR
     B -->|SSH| J[Server intermediar] -->|SSH| S
 ```
 
-Interfața nu accesează direct rețeaua sau fișierele: totul trece prin comenzile backendului. Cererile obișnuite către un server folosesc o conexiune comună, iar terminalele, logurile în timp real și tunelurile își deschid propriile conexiuni.
+Interfața nu accesează direct rețeaua sau fișierele: totul trece prin comenzile backendului. Cererile obișnuite către un server folosesc o conexiune comună, iar terminalele, logurile în timp real și tunelurile își deschid propriile conexiuni. Lucrul de durată — transferul de fișiere, operațiile cu pachete, Compose, descărcarea imaginilor, comenzile salvate și cele rapide — merge pe o a doua conexiune și nu ține ecranele pe loc.
+
+Fiecare comandă trimisă unui server este o operație separată. O citire de care nu mai este nevoie se anulează singură; acțiunile și transferurile de fișiere așteaptă în coada serverului lor și nu se anulează când părăsiți ecranul. Lista operațiilor arată ce rulează, ce așteaptă și cum s-a încheiat fiecare, iar închiderea unei file sau a ferestrei în timp ce ceva rulează întreabă mai întâi.
 
 ### Conectare și drepturi
 
@@ -188,7 +190,7 @@ servmgrbox/
 │   ├── main.ts               # punctul de intrare
 │   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, paleta, bara operațiilor
 │   ├── features/             # secțiuni în Vue: lista serverelor, setări
-│   ├── shared/               # comenzile backendului și tipurile răspunsurilor, componente comune, funcții, dicționare ru și en
+│   ├── shared/               # comenzile backendului și tipurile răspunsurilor, coada operațiilor, componente comune, funcții, dicționare ru și en
 │   ├── styles/               # teme și stiluri de bază
 │   └── legacy/               # ecranele vechi și puntea către ele; trec la Vue pe rând
 ├── src-tauri/
