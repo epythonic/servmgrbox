@@ -43,3 +43,16 @@
 - [x] 6.1 `CLAUDE.md`: клиент операций в структуре `src/shared/`, правило «новая команда к серверу получает вид в таблице», правило о долгих командах и втором соединении. Проверка: описанные файлы существуют.
 - [x] 6.2 `README.md`, `README.ru.md`, `README.ro.md`: структура и поведение операций. Проверка: три файла изменены одинаково.
 - [x] 6.3 `docs/AUDIT.md`: отметить 1.4 и строку 2.7 о занятом сервере, шаг 4, замечания 1.3 о результате сохранения и об исходе на другом сервере. Проверка: ссылки ведут на существующие файлы.
+
+## 7. Исправления по ревью
+
+- [x] 7.1 Несколько файлов из окна выбора: назначение запоминается один раз, все файлы встают в очередь сразу; скачивание и действия с файлами запоминают сервер до вопроса. Проверка: сценарий «picked files go to the server they were picked for».
+- [x] 7.2 Вывод и ошибка действия другого сервера не показываются на открытом экране: `setError` узнаёт сервер записанной неудачи, сохранённые и быстрые команды и Compose сверяют сервер после ответа. Проверка: сценарии «the output of a command does not appear on another server», «a failed action is not shown as an error of another server».
+- [x] 7.3 Вопросы о замене файлов задаются по очереди, а не теряются при занятом окне. Проверка: сценарий «every file that already exists gets its own question».
+- [x] 7.4 Ворота вопросов не повторяют команду, отменённую, пока был открыт её вопрос. Проверка: тест «does not run a command that was cancelled while its question was open».
+- [x] 7.5 Набранное в форме переживает перерисовку экрана: `src/legacy/form-drafts.ts`. Проверка: тесты модуля, сценарии «what is typed in a form survives the end of another operation» и «the form is empty again after its rule is added».
+- [x] 7.6 Вопрос о ключе и пароле заслоняет открытое окно и возвращает его после ответа; форма после своего действия закрывает только своё окно. Проверка: сценарии «an action that ends does not close a question it did not ask», «the editor comes back with its text after a question of another operation».
+- [x] 7.7 Папка перечитывается после загрузки и действия с файлом, только пока её список на экране. Проверка: сценарий «the end of an upload does not cancel what another section reads».
+- [x] 7.8 Успех команды, начатой до отключения, не отмечает сервер подключённым. Проверка: тест прослойки и сценарий «work that ends after the disconnect does not mark the server as connected».
+- [x] 7.9 Запуск туннеля убран из таблицы операций: бэкенд отвечает сразу и подключается в фоне, ждать и отменять нечего. Проверка: тест «keeps out a command that only starts background work and names no server».
+- [x] 7.10 Escape в вопросе каркаса не закрывает окно старого экрана под ним. Проверка: сценарий «Escape in a question of the shell leaves the editor under it open».

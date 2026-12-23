@@ -90,6 +90,15 @@ export function isRecordedFailure(error: unknown): boolean {
   return queue.recorded(error);
 }
 
+/**
+ * Сервер действия, неудача которого уже стоит в списке операций с этой ошибкой;
+ * `undefined`, если ошибка не записана. Экран другого сервера такую ошибку у
+ * себя не показывает.
+ */
+export function failureServer(error: unknown): string | undefined {
+  return queue.recordedServer(error);
+}
+
 /** Убирает итог из списка. */
 export function dismissResult(resultId: string): void {
   queue.dismiss(resultId);

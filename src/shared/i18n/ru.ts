@@ -252,7 +252,6 @@ export const ru = {
       get_security_snapshot: "Проверка обновлений",
       run_quick_action: "Обслуживание сервера",
       run_saved_command: "Выполнение сохранённой команды",
-      start_tunnel: "Открытие туннеля",
       // Название нужно каждой команде к серверу: строка операций показывает его.
     } satisfies Record<RemoteCommand, string>,
   },

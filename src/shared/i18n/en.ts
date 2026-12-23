@@ -247,7 +247,6 @@ export const en: Messages = {
       get_security_snapshot: "Checking for updates",
       run_quick_action: "Server maintenance",
       run_saved_command: "Running the saved command",
-      start_tunnel: "Opening the tunnel",
     },
   },
 };

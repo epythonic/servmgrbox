@@ -420,6 +420,9 @@
     await submitRule("allow", 443);
     await until(() => firewallCalls().length === before + 1, "the allow rule");
     check("firewall: an allow rule is sent without questions", !$("[data-app-dialog]") && firewallCalls().at(-1).action === "allow");
+    await until(idle, "the rule list after the new rule");
+    await pause();
+    check("firewall: the form is empty again after its rule is added", $(`${firewallForm} [name="port"]`)?.value === "", JSON.stringify($(`${firewallForm} [name="port"]`)?.value));
 
     // Файрвол уже включён: о подтверждённом доступе не говорится, его никто не проверял.
     fake.firewall.enabled = false;
@@ -1135,6 +1138,178 @@
     await clearOutcomes();
   }
 
+  /**
+   * Операция кончается, когда пользователь уже занят другим: её исход, её
+   * вопросы и перерисовка экрана не должны попадать на чужой сервер и стирать
+   * то, что открыто и набрано.
+   */
+  async function backgroundScenarios() {
+    const rows = (state) => [...document.querySelectorAll(`[data-operation][data-state="${state}"]`)];
+    const cancelled = (operationId) => fake.argsOf("cancel_operation").some((args) => args.operationId === operationId);
+    const quiet = async (what) => { await until(idle, what); await pause(150); };
+    const screen = () => text(".content-area");
+    const filesShown = () => until(() => $("[data-file-edit]") && idle(), "the file list");
+    const hostKey = (fingerprint) => ({ kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint });
+    const asked = () => $('[data-action="trust-host-key"]');
+    fake.commands = [{ id: "c1", name: "uptime", command: "uptime", serverId: null }];
+    await switchTo("s1");
+    await clearOutcomes();
+    await showFiles();
+    await filesShown();
+
+    // Несколько файлов из окна выбора: все встают в очередь сервера, для которого выбраны.
+    const before = uploads().length;
+    fake.picked = ["/local/p1.bin", "/local/p2.bin"];
+    fake.hold("upload_path");
+    await click('[data-action="upload-file"]');
+    await until(() => uploads().length === before + 1, "the first picked file to start");
+    await showOperations();
+    check("background: every picked file is queued at once", rows("running").length === 1 && rows("queued").length === 1, `${rows("running").length} running, ${rows("queued").length} waiting`);
+    await switchTo("s2");
+    await showFiles();
+    fake.release("upload_path");
+    await until(() => uploads().length === before + 2 && idle(), "the second picked file");
+    check("background: picked files go to the server they were picked for", uploads().slice(before).every((args) => args.serverId === "s1"), uploads().slice(before).map((args) => args.serverId).join());
+    fake.picked = null;
+    await clearOutcomes();
+
+    // Вывод и ошибка команды, начатой на одном сервере, не показываются на экране другого.
+    const runOnFirst = async () => {
+      await switchTo("s1");
+      await openSection("commands");
+      await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands of the first server");
+      fake.hold("run_saved_command");
+      await click('[data-command-run="c1"]');
+      await switchTo("s2");
+      await openSection("commands");
+      await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands of the second server");
+      fake.release("run_saved_command");
+      await quiet("the command to finish");
+    };
+    await runOnFirst();
+    check("background: the output of a command does not appear on another server", !screen().includes("on s1"), screen().slice(0, 300));
+    fake.next.run_saved_command = () => { throw { kind: "message", message: "boom on the first server" }; };
+    await runOnFirst();
+    check("background: a failed action is not shown as an error of another server", !`${notice()}${screen()}`.includes("boom on the first server"), notice());
+    const failure = await outcomeWith("boom on the first server");
+    check("background: the failure stays in the list under its own server", failure.split("\n").some((line) => line.includes("boom on the first server") && line.includes("Test")), failure);
+    await clearOutcomes();
+
+    // Два файла, и оба уже есть на сервере: спросить нужно про каждый.
+    await switchTo("s1");
+    await showFiles();
+    await filesShown();
+    const overwrites = () => uploads().filter((args) => args.overwrite).length;
+    const overwritesBefore = overwrites();
+    fake.next.upload_path = () => { fake.next.upload_path = conflict; conflict(); };
+    await drop("/local/x.conf");
+    await drop("/local/y.conf");
+    await until(() => $("[data-app-dialog]") && idle(), "the first replace question");
+    await acceptDialog();
+    await pause(250);
+    const askedAgain = Boolean($("[data-app-dialog]"));
+    check("background: every file that already exists gets its own question", askedAgain);
+    if (askedAgain) await acceptDialog();
+    await quiet("the replaced uploads");
+    check("background: both files are replaced after two agreements", overwrites() === overwritesBefore + 2, `${overwrites() - overwritesBefore} replaced`);
+    await clearOutcomes();
+
+    // Набранное в форме переживает конец фоновой операции.
+    const folderName = 'form[data-form="folder"] input[name="name"]';
+    fake.hold("upload_path");
+    await drop("/local/slow.bin");
+    await click('[data-action="new-folder"]');
+    await fill(folderName, "typed-name");
+    $(folderName).focus();
+    $(folderName).setSelectionRange(2, 4);
+    fake.release("upload_path");
+    await quiet("the background upload");
+    check("background: what is typed in a form survives the end of another operation", $(folderName)?.value === "typed-name", JSON.stringify($(folderName)?.value));
+    check("background: the cursor stays where it was in that form", document.activeElement === $(folderName) && $(folderName)?.selectionStart === 2 && $(folderName)?.selectionEnd === 4, `${document.activeElement?.tagName} ${$(folderName)?.selectionStart}-${$(folderName)?.selectionEnd}`);
+
+    // Действие, которое кончилось, закрывает только своё окно, а не вопрос другой операции.
+    if ($(folderName)) await fill(folderName, "typed-name");
+    fake.hold("remote_file_action");
+    await submit('form[data-form="folder"]');
+    await click('[data-action="close-modal"]');
+    fake.next.get_accounts = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("users");
+    await until(asked, "the host key question of another operation");
+    fake.release("remote_file_action");
+    await quiet("the folder to be created");
+    const stillAsked = Boolean(asked());
+    check("background: an action that ends does not close a question it did not ask", stillAsked);
+    if (stillAsked) await click('[data-action="trust-host-key"]');
+    await quiet("the answer to be used");
+    check("background: the answer reaches the operation that asked", fake.argsOf("accept_host_key").some((args) => JSON.stringify(args).includes("SHA256:BACKGROUND")));
+
+    // Вопрос фоновой операции не уносит с собой открытый редактор.
+    await showFiles();
+    await filesShown();
+    await openEditor();
+    await fill(editorArea, "unsaved text\n");
+    fake.next.upload_path = () => { throw hostKey("SHA256:EDITOR"); };
+    await drop("/local/z.bin");
+    await until(asked, "the host key question over the editor");
+    await click('[data-action="trust-host-key"]');
+    await quiet("the upload after the answer");
+    check("background: the editor comes back with its text after a question of another operation", editorText() === "unsaved text\n", JSON.stringify(editorText()));
+
+    // Escape в вопросе каркаса не закрывает окно старого экрана под ним.
+    await closeEditor();
+    await openSection("commands");
+    await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands");
+    fake.hold("run_saved_command");
+    await click('[data-command-run="c1"]');
+    await showFiles();
+    await filesShown();
+    await openEditor();
+    await fill(editorArea, "unsaved text\n");
+    await click('[data-shell="operations"]');
+    await click('[data-operation="run_saved_command"][data-state="running"] [data-shell="cancel-one"]');
+    await until(() => $('[data-shell="confirm"]'), "the question before cancelling");
+    await pressEscape();
+    check("background: Escape in a question of the shell leaves the editor under it open", editorText() === "unsaved text\n", JSON.stringify(editorText()));
+    if ($('[data-shell="confirm"]')) await click('[data-shell="confirm-no"]');
+    fake.release("run_saved_command");
+    await quiet("the command to finish");
+    await closeEditor();
+    await clearOutcomes();
+
+    // Конец загрузки не обрывает чтение другого раздела того же сервера.
+    await filesShown();
+    fake.hold("upload_path");
+    await drop("/local/r.bin");
+    const servicesBefore = fake.argsOf("get_services").length;
+    fake.hold("get_services");
+    await openSection("services");
+    await until(() => fake.argsOf("get_services").length > servicesBefore, "the services to be read");
+    const reading = fake.argsOf("get_services").at(-1);
+    fake.release("upload_path");
+    await pause(300);
+    check("background: the end of an upload does not cancel what another section reads", !cancelled(reading.operationId), JSON.stringify(fake.argsOf("cancel_operation").slice(-2)));
+    fake.release("get_services");
+    await quiet("the services");
+    await clearOutcomes();
+
+    // Работа, которая кончилась после отключения, не делает сервер снова «подключённым».
+    await showFiles();
+    await filesShown();
+    fake.hold("upload_path");
+    await drop("/local/last.bin");
+    await until(() => uploads().at(-1)?.localPath === "/local/last.bin", "the last upload to start");
+    await click(`${tab("s1")} .close`);
+    await click('[data-shell="confirm-yes"]');
+    await until(() => !$(tab("s1")), "the tab to close");
+    fake.release("upload_path");
+    await outcomeWith("last.bin");
+    await quiet("the last upload");
+    if (!$('[data-server-open="s1"]')) await click('[data-shell="server-list"]');
+    check("background: work that ends after the disconnect does not mark the server as connected", Boolean($('[data-server-open="s1"]')) && !$('[data-server-open="s1"] .connected'), $('[data-server-open="s1"]')?.outerHTML.slice(0, 300));
+    await clearOutcomes();
+    await openServer("s1");
+  }
+
   /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
   async function connectionScenarios() {
     const failure = (message) => () => { throw { kind: "message", message }; };
@@ -1212,6 +1387,7 @@
       await hostKeyScenarios();
       await shellScenarios();
       await operationScenarios();
+      await backgroundScenarios();
       await connectionScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);

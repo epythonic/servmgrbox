@@ -58,6 +58,10 @@ describe("command kinds", () => {
     expect(kindOf("package_action")).toBe("long");
   });
 
+  it("keeps out a command that only starts background work and names no server", () => {
+    expect(isRemoteCommand("start_tunnel")).toBe(false);
+  });
+
   it("reads Compose logs although the command also changes projects", () => {
     expect(kindOf("compose_action", { action: "logs" })).toBe("read");
     expect(kindOf("compose_action", { action: "up" })).toBe("long");
@@ -170,6 +174,8 @@ describe("actions", () => {
     expect(outcomes()).toEqual(["service_action:done", "service_action:failed"]);
     expect(queue.recorded(await first.catch((error: unknown) => error))).toBe(true);
     expect(queue.recorded(new Error("unit not found"))).toBe(false);
+    expect(queue.recordedServer(await first.catch((error: unknown) => error))).toBe("a");
+    expect(queue.recordedServer(new Error("unit not found"))).toBeUndefined();
     expect(queue.view().results[1]).toMatchObject({ message: "unit not found", serverId: "a", seen: false });
   });
 

@@ -24,6 +24,11 @@ export type OperationKind = "read" | "action" | "long";
  * по этой таблице проверяются подписи в словарях и на старых экранах, и без
  * строки сборка не пройдёт. Сомневаешься — `action`: лишний раз не отменить
  * чтение дешевле, чем оборвать действие.
+ *
+ * Сюда попадает только команда, которая сама обращается к серверу, называет
+ * его в аргументах и ждёт ответа. Запуск туннеля сюда не входит: бэкенд сразу
+ * отвечает и подключается в фоне, так что ждать и отменять у такой операции
+ * было бы нечего.
  */
 export const operationKinds = {
   connect_server: "read",
@@ -74,7 +79,6 @@ export const operationKinds = {
   get_security_snapshot: "read",
   run_quick_action: "long",
   run_saved_command: "long",
-  start_tunnel: "action",
 } as const satisfies Record<string, OperationKind>;
 
 /** Команда к серверу, которая ведётся как операция. */
@@ -293,6 +297,13 @@ export interface OperationQueue {
    * сообщает об исходе сам, по ней узнаёт, что второе сообщение не нужно.
    */
   recorded: (error: unknown) => boolean;
+  /**
+   * Сервер действия, неудачей которого записана эта ошибка. Экран другого
+   * сервера по нему узнаёт, что ошибка не его: она уже стоит в списке операций
+   * под именем своего сервера. `undefined` — ошибка не записана или действие
+   * не обращалось к серверу.
+   */
+  recordedServer: (error: unknown) => string | undefined;
   /** Пользователь открыл список: отметка о новых итогах больше не нужна. */
   markSeen: () => void;
   view: () => OperationsView;
@@ -303,8 +314,8 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
   /** Все операции в порядке начала: и идущие, и ожидающие. */
   let entries: Entry[] = [];
   let results: OperationResult[] = [];
-  /** Ошибки действий, попавшие в итоги. */
-  const recordedFailures = new WeakSet<object>();
+  /** Ошибки действий, попавшие в итоги, и сервер каждого действия. */
+  const recordedFailures = new WeakMap<object, string | undefined>();
 
   /** Дорожка операции: действия и долгая работа одного сервера идут по одному; чтения не ждут. */
   function laneOf({ kind, serverId }: Operation): string | null {
@@ -368,7 +379,7 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
     } else {
       if (!entry.expects?.(answer.error)) {
         recordOutcome(entry, "failed", dependencies.describe(answer.error));
-        if (typeof answer.error === "object" && answer.error !== null) recordedFailures.add(answer.error);
+        if (typeof answer.error === "object" && answer.error !== null) recordedFailures.set(answer.error, operation.serverId);
       }
       leave(entry);
       entry.reject(answer.error);
@@ -478,6 +489,8 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
     },
 
     recorded: (error) => typeof error === "object" && error !== null && recordedFailures.has(error),
+
+    recordedServer: (error) => (typeof error === "object" && error !== null ? recordedFailures.get(error) : undefined),
 
     view: () => ({ active: entries.map(({ operation }) => ({ ...operation })), results }),
   };

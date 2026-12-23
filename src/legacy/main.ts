@@ -6,9 +6,10 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { icon } from "./icons";
 import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
-import { isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
+import { failureServer, isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
 import { connectLegacy, publish, reportConnectionClosed, reportServerSaved } from "./bridge";
+import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
 import { sectionOf, viewOf } from "./sections";
 import { platform } from "../shared/api/window";
 import type { SectionId } from "../shared/sections";
@@ -76,6 +77,19 @@ let activeView: View = "dashboard";
 let loading = true;
 let errorMessage = "";
 let modal: ModalKind = null;
+/**
+ * Окна, которые заслонил вопрос о ключе сервера или мастер-пароле, снизу
+ * вверх. Вопрос может прийти от фоновой операции, когда открыт редактор или
+ * форма: после ответа заслонённое окно возвращается на экран.
+ */
+let modalsBehind: Exclude<ModalKind, null>[] = [];
+/**
+ * Формы, в которые пользователь что-то ввёл и ещё не отправил. Набранное в них
+ * переживает перерисовку экрана: её может вызвать и чужая фоновая операция.
+ */
+const changedForms = new Set<string>();
+/** Черновики форм, окно которых заслонено вопросом. */
+let heldDrafts: FormDraft[] = [];
 let editingServer: ServerProfile | null = null;
 let credentialStatus: CredentialStatus = { configured: false, unlocked: false };
 let masterPasswordPrompt: { mode: MasterPasswordPromptMode; error: string } | null = null;
@@ -203,10 +217,32 @@ function errorKind(error: unknown): string | null {
   return structured && typeof structured.kind === "string" ? structured.kind : null;
 }
 
+/** Открывает окно вопроса поверх того, что открыто сейчас. */
+function openQuestionModal(kind: "host-key" | "master-password"): void {
+  if (modal && modal !== kind) modalsBehind.push(modal);
+  modal = kind;
+}
+
+/** Закрывает окно вопроса и возвращает на экран то, что он заслонил. */
+function closeQuestionModal(): void {
+  modal = modalsBehind.pop() ?? null;
+}
+
+/**
+ * Закрывает окно формы после её действия. Действие могло идти долго: за это
+ * время форму могли закрыть и открыть другое окно или получить вопрос от
+ * другой операции. Чужое окно остаётся на месте; закрыть вопрос значило бы
+ * оставить без ответа всех, кто его ждёт.
+ */
+function closeOwnModal(kind: Exclude<ModalKind, null>): void {
+  if (modal === kind) modal = null;
+  else modalsBehind = modalsBehind.filter((behind) => behind !== kind);
+}
+
 function requestHostKeyDecision(mismatch: HostKeyMismatch, serverId: string): Promise<boolean> {
   if (hostKeyWaiter) return hostKeyWaiter;
   hostKeyPrompt = { mismatch, error: "", serverId };
-  modal = "host-key";
+  openQuestionModal("host-key");
   errorMessage = "";
   hostKeyWaiter = new Promise<boolean>((resolve) => { finishHostKeyWaiter = resolve; });
   render();
@@ -216,7 +252,7 @@ function requestHostKeyDecision(mismatch: HostKeyMismatch, serverId: string): Pr
 function requestHostKeyTrust(unknown: HostKeyUnknown, serverId: string): Promise<boolean> {
   if (hostKeyWaiter) return hostKeyWaiter;
   hostKeyPrompt = { unknown, error: "", serverId };
-  modal = "host-key";
+  openQuestionModal("host-key");
   errorMessage = "";
   hostKeyWaiter = new Promise<boolean>((resolve) => { finishHostKeyWaiter = resolve; });
   render();
@@ -228,7 +264,7 @@ function finishHostKeyPrompt(trust: boolean): void {
   finishHostKeyWaiter = null;
   hostKeyWaiter = null;
   hostKeyPrompt = null;
-  modal = null;
+  closeQuestionModal();
   render();
   finish?.(trust);
 }
@@ -240,7 +276,7 @@ function credentialPromptMode(error: unknown): MasterPasswordPromptMode {
 function requestMasterPassword(mode: MasterPasswordPromptMode, error = ""): Promise<string | null> {
   if (masterPasswordWaiter) return masterPasswordWaiter;
   masterPasswordPrompt = { mode, error };
-  modal = "master-password";
+  openQuestionModal("master-password");
   errorMessage = "";
   masterPasswordWaiter = new Promise<string | null>((resolve) => { finishMasterPasswordWaiter = resolve; });
   render();
@@ -253,7 +289,7 @@ function finishMasterPasswordPrompt(value: string | null): void {
   finishMasterPasswordWaiter = null;
   masterPasswordWaiter = null;
   masterPasswordPrompt = null;
-  modal = null;
+  closeQuestionModal();
   render();
   finish?.(value);
 }
@@ -277,8 +313,16 @@ async function unlockForCredentialError(error: unknown): Promise<void> {
   }
 }
 
+/** Номер подключения каждого сервера: растёт, когда подключение закрыто. */
+const connectionEpochs = new Map<string, number>();
+/** Отмечает, что подключение сервера закрыто: успех команд, начатых раньше, его не вернёт. */
+function endConnectionEpoch(serverId: string): void {
+  connectionEpochs.set(serverId, (connectionEpochs.get(serverId) ?? 0) + 1);
+}
+
 const { cancelCurrentOperation, invokeCommand, screenOperation } = createCommandClient({
   onRemoteOperationSuccess: (serverId) => { connectedServerIds.add(serverId); },
+  connectionEpoch: (serverId) => connectionEpochs.get(serverId) ?? 0,
   // Команда могла успеть выполниться: показанный список уже не обязан быть верным.
   onInterrupted: (serverId) => { if (serverId === activeServerId) void loadActiveView(); },
   render: (serverId) => { if (!serverId || serverId === activeServerId) render(); },
@@ -288,8 +332,15 @@ setPrompts({ unlock: unlockForCredentialError, trustHostKey: requestHostKeyTrust
 /** Чем занят показанный экран: его чтение или действие его сервера. */
 const activeOperation = (): ActiveOperation | null => screenOperation(activeServerId);
 
+/**
+ * Показывает ошибку на открытом экране. Неудача действия, начатого на другом
+ * сервере, сюда не попадает: уход с сервера действие не отменяет, и его ошибка
+ * уже стоит в списке операций под именем своего сервера.
+ */
 function setError(error: unknown): void {
   if (error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled")) return;
+  const owner = failureServer(error);
+  if (owner !== undefined && owner !== activeServerId) return;
   errorMessage = errorText(error);
   render();
 }
@@ -361,7 +412,14 @@ function render(): void {
   const previousContent = root.querySelector<HTMLElement>(".content-area");
   if (previousContent && renderedLocation) viewScrollPositions.set(renderedLocation, previousContent.scrollTop);
   const nextLocation = activeServerId ? `${activeServerId}:${activeView}` : "";
+  const captured = captureDrafts(root, changedForms);
+  const drafts = [...captured, ...heldDrafts.filter((held) => !captured.some((draft) => draft.form === held.form))];
+  const focus = captureFocus(root);
   root.innerHTML = `${activeServerId ? `<section class="content-area">${renderConnectedContent()}</section>` : ""}${renderOverlays()}`;
+  const kept = applyDrafts(root, drafts);
+  // Черновик формы, которой на экране нет, хранится, только пока её окно заслонено вопросом.
+  heldDrafts = modalsBehind.length ? drafts : [];
+  if (!modalsBehind.length) for (const name of changedForms) if (!kept.has(name)) changedForms.delete(name);
   const nextContent = root.querySelector<HTMLElement>(".content-area");
   if (nextContent) nextContent.scrollTop = viewScrollPositions.get(nextLocation) ?? 0;
   if (shouldScrollToContainerLogs && nextContent) {
@@ -375,6 +433,7 @@ function render(): void {
     }, 0);
   }
   enhanceSelects(root);
+  restoreFocus(root, focus);
   renderedLocation = nextLocation;
   if (activeServerId && activeView === "terminal" && !modal) window.setTimeout(() => mountTerminal(), 0);
   publishState();
@@ -956,6 +1015,29 @@ function finishAppDialog(value: AppDialogAnswer): void {
   root.querySelector<HTMLElement>("[data-app-dialog]")?.remove();
   publishState();
   finish?.(value);
+  const waiting = appDialogFreeWaiters;
+  appDialogFreeWaiters = [];
+  for (const proceed of waiting) proceed();
+}
+
+/** Кто ждёт, пока закроется окно вопроса. */
+let appDialogFreeWaiters: (() => void)[] = [];
+/** Очередь вопросов, заданных через `askInTurn`. */
+let questionsInTurn: Promise<unknown> = Promise.resolve();
+
+/**
+ * Задаёт вопрос, когда до него дойдёт очередь и окно вопроса будет свободно.
+ * Нужен фоновым операциям: `ask` при занятом окне сразу отвечает отказом, и
+ * вопрос второй загрузки пропал бы, пока открыт вопрос первой. Экран за время
+ * ожидания мог смениться, поэтому `question` сама проверяет, уместен ли вопрос.
+ */
+function askInTurn<T>(question: () => Promise<T>): Promise<T> {
+  const answer = questionsInTurn.then(async () => {
+    while (finishAppDialogWaiter) await new Promise<void>((resolve) => { appDialogFreeWaiters.push(resolve); });
+    return question();
+  });
+  questionsInTurn = answer.catch(() => undefined);
+  return answer;
 }
 
 function renderModal(): string {
@@ -1641,7 +1723,7 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
     await refreshSnapshot(false);
     const created = !editingServer;
     editingServer = null;
-    modal = null;
+    closeOwnModal("server");
     // Данные экрана прочитаны через прежнее подключение, а его больше нет.
     if (activeServerId && result.invalidatedServerIds.includes(activeServerId)) deselectServer();
     render();
@@ -1759,7 +1841,7 @@ async function createUserForm(form: HTMLFormElement): Promise<void> {
   if (!activeServerId) return;
   const data = new FormData(form);
   const input = { name: String(data.get("name") ?? ""), home: String(data.get("home") ?? "") || undefined, shell: String(data.get("shell") ?? "") || undefined, groups: String(data.get("groups") ?? "").split(",").map((item) => item.trim()).filter(Boolean), password: String(data.get("password") ?? "") || undefined };
-  try { await invokeCommand("create_user", { serverId: activeServerId, input }); modal = null; await loadActiveView(); } catch (error) { setError(error); }
+  try { await invokeCommand("create_user", { serverId: activeServerId, input }); closeOwnModal("user"); await loadActiveView(); } catch (error) { setError(error); }
 }
 
 /** Текст исхода, о котором нужно сказать отдельно; пустая строка — всё выполнено. */
@@ -1874,7 +1956,7 @@ async function resetUserPasswordForm(form: HTMLFormElement): Promise<void> {
   const data = new FormData(form);
   const password = String(data.get("password") ?? "");
   if (password !== String(data.get("confirmation") ?? "")) { errorMessage = "The passwords do not match."; render(); return; }
-  try { await invokeCommand("reset_user_password", { serverId: activeServerId, name: passwordUser, password }); modal = null; passwordUser = ""; await loadActiveView(); } catch (error) { setError(error); }
+  try { await invokeCommand("reset_user_password", { serverId: activeServerId, name: passwordUser, password }); closeOwnModal("user-password"); passwordUser = ""; await loadActiveView(); } catch (error) { setError(error); }
 }
 
 /** Спрашивает имя и создаёт группу. */
@@ -1919,7 +2001,7 @@ async function deleteServer(serverId: string): Promise<void> {
     // Подключение текущего сервера шло через удалённый или было им самим.
     if (affectedActiveRoute) deselectServer();
     editingServer = null;
-    modal = null;
+    closeOwnModal("server");
     render();
   } catch (error) { setError(error); }
 }
@@ -1929,6 +2011,7 @@ async function deleteServer(serverId: string): Promise<void> {
  * каркасу: без просьбы пользователя к серверу больше не подключаются.
  */
 function forgetConnection(serverId: string): void {
+  endConnectionEpoch(serverId);
   connectedServerIds.delete(serverId);
   dashboardSnapshots.delete(serverId);
   reportConnectionClosed(serverId);
@@ -1936,7 +2019,7 @@ function forgetConnection(serverId: string): void {
 
 /** То же для всех серверов: сменили мастер-пароль или стёрли сохранённые пароли. */
 function forgetAllConnections(): void {
-  for (const server of snapshot.servers) reportConnectionClosed(server.id);
+  for (const server of snapshot.servers) { endConnectionEpoch(server.id); reportConnectionClosed(server.id); }
   connectedServerIds.clear();
   dashboardSnapshots.clear();
 }
@@ -1944,6 +2027,7 @@ function forgetAllConnections(): void {
 /** Закрывает терминалы и подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
 async function disconnectServer(serverId: string): Promise<void> {
   if (activeServerId === serverId) deselectServer();
+  endConnectionEpoch(serverId);
   connectedServerIds.delete(serverId);
   dashboardSnapshots.delete(serverId);
   await closeInteractiveSessions(serverId);
@@ -2427,7 +2511,8 @@ async function saveEditor(content: string, expectedSha256: string | null): Promi
     editorSaving = false;
   }
 
-  const editorOnScreen = modal === "editor" && activeServerId === serverId && editorPath === path;
+  // Редактор, заслонённый вопросом другой операции, тоже открыт: он вернётся после ответа.
+  const editorOnScreen = (modal === "editor" || modalsBehind.includes("editor")) && activeServerId === serverId && editorPath === path;
   if (!editorOnScreen) {
     // Редактора уже нет, но человек должен узнать, что стало с файлом.
     if (notice) {
@@ -2443,7 +2528,7 @@ async function saveEditor(content: string, expectedSha256: string | null): Promi
     render();
     return;
   }
-  modal = null;
+  closeOwnModal("editor");
   render();
   try { await loadFiles(); } catch (error) {
     if (error instanceof OperationCancelledError) return;
@@ -2453,13 +2538,24 @@ async function saveEditor(content: string, expectedSha256: string | null): Promi
   }
 }
 
+/**
+ * Перечитывает папку после действия с файлом, если список файлов этого
+ * сервера всё ещё на экране. Действие ждёт своей очереди и ответа сервера, и за
+ * это время могли открыть другой раздел: чтение папки заняло бы ячейку экрана
+ * и оборвало бы то, что читается там.
+ */
+async function refreshFilesOf(serverId: string): Promise<void> {
+  if (activeServerId === serverId && activeView === "files") await loadFiles();
+}
+
 async function createFolder(form: HTMLFormElement): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
   const name = String(new FormData(form).get("name") ?? "").trim();
   if (!/^[^/]+$/.test(name)) { errorMessage = "Folder name cannot contain a slash."; render(); return; }
   try {
     const path = `${remotePath.replace(/\/$/, "")}/${name}` || `/${name}`;
-    await invokeCommand("remote_file_action", { serverId: activeServerId, action: "mkdir", path }); modal = null; await loadFiles();
+    await invokeCommand("remote_file_action", { serverId, action: "mkdir", path }); closeOwnModal("folder"); await refreshFilesOf(serverId);
   } catch (error) { setError(error); }
 }
 
@@ -2470,24 +2566,28 @@ async function createFolder(form: HTMLFormElement): Promise<void> {
  */
 async function deleteRemote(path: string): Promise<void> {
   if (!activeServerId) return;
+  // Сервер запоминается до вопроса: путь относится к нему, что бы ни открыли потом.
+  const serverId = activeServerId;
   const file = remoteFiles.find((item) => item.path === path);
   if (!await confirm(`Delete "${file?.name ?? path}"? This cannot be undone remotely.`, { title: "Delete remote item", kind: "warning" })) return;
-  try { await invokeCommand("remote_file_action", { serverId: activeServerId, action: "delete", path }); await loadFiles(); } catch (error) { setError(error); }
+  try { await invokeCommand("remote_file_action", { serverId, action: "delete", path }); await refreshFilesOf(serverId); } catch (error) { setError(error); }
 }
 
 async function changeRemoteMode(path: string): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
   const mode = await requestTextInput({ title: "Change permissions", label: "Permissions in octal", defaultValue: "644" });
   if (!mode) return;
-  try { await invokeCommand("remote_file_action", { serverId: activeServerId, action: "chmod", path, mode }); await loadFiles(); } catch (error) { setError(error); }
+  try { await invokeCommand("remote_file_action", { serverId, action: "chmod", path, mode }); await refreshFilesOf(serverId); } catch (error) { setError(error); }
 }
 
 async function changeRemoteOwner(path: string): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
   const file = remoteFiles.find((item) => item.path === path);
   const owner = await requestTextInput({ title: "Change owner", label: "Owner as uid:gid", defaultValue: `${file?.uid ?? "0"}:${file?.gid ?? "0"}` });
   if (!owner) return;
-  try { await invokeCommand("remote_file_action", { serverId: activeServerId, action: "chown", path, target: owner }); await loadFiles(); } catch (error) { setError(error); }
+  try { await invokeCommand("remote_file_action", { serverId, action: "chown", path, target: owner }); await refreshFilesOf(serverId); } catch (error) { setError(error); }
 }
 
 async function uploadLocalPathFallback(kind: "file" | "folder"): Promise<string[] | null> {
@@ -2498,8 +2598,22 @@ async function uploadLocalPathFallback(kind: "file" | "folder"): Promise<string[
   return [selected.trim()];
 }
 
+/** Куда идёт загрузка: сервер и папка, открытые в момент, когда пользователь её начал. */
+interface UploadTarget { serverId: string; remotePath: string }
+
+/** Сервер и папка, открытые сейчас. */
+function uploadTarget(): UploadTarget | null {
+  return activeServerId ? { serverId: activeServerId, remotePath } : null;
+}
+
+/**
+ * Загружает выбранные файлы. Все встают в очередь сразу и с одним назначением:
+ * иначе файл, до которого очередь дошла позже, ушёл бы на сервер и в папку,
+ * открытые к тому времени.
+ */
 async function uploadLocal(): Promise<void> {
-  if (!activeServerId) return;
+  const target = uploadTarget();
+  if (!target) return;
   let selected: string[] | null = null;
   try {
     const picked = await open({ multiple: true, directory: false });
@@ -2509,11 +2623,13 @@ async function uploadLocal(): Promise<void> {
     selected = await uploadLocalPathFallback("file");
   }
   if (!selected) return;
-  for (const path of selected) await transferUpload(path);
+  for (const path of selected) void transferUpload(path, target);
 }
 
+/** Загружает выбранную папку; назначение запоминается так же, как у файлов. */
 async function uploadLocalFolder(): Promise<void> {
-  if (!activeServerId) return;
+  const target = uploadTarget();
+  if (!target) return;
   let selected: string[] | null = null;
   try {
     const picked = await open({ multiple: false, directory: true });
@@ -2523,7 +2639,7 @@ async function uploadLocalFolder(): Promise<void> {
     selected = await uploadLocalPathFallback("folder");
   }
   if (!selected) return;
-  for (const path of selected) await transferUpload(path);
+  for (const path of selected) void transferUpload(path, target);
 }
 
 /** Имя файла или папки без пути: так передача называется в списке операций. */
@@ -2536,12 +2652,13 @@ function baseName(path: string): string {
  * одна за другой; уход с экрана или с сервера их не останавливает, а ход и
  * отмена каждой — в списке операций каркаса.
  */
-async function transferUpload(localPath: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const targetPath = remotePath;
+async function transferUpload(localPath: string, target = uploadTarget()): Promise<void> {
+  if (!target) return;
+  const { serverId, remotePath: targetPath } = target;
   const stillHere = (): boolean => activeServerId === serverId && remotePath === targetPath;
-  const refresh = async (): Promise<void> => { if (stillHere()) await loadFiles(); };
+  // Список перечитывается, только пока он на экране: чтение занимает ячейку экрана
+  // и оборвало бы то, что пользователь тем временем открыл в другом разделе.
+  const refresh = async (): Promise<void> => { if (stillHere() && activeView === "files") await loadFiles(); };
   const isConflict = (error: unknown): boolean => errorKind(error) === "uploadConflict";
   /** Вопрос «заменить?» — не неудача: пока на него не ответили, итога у загрузки нет. */
   const upload = (overwrite: boolean): Promise<TransferProgress> => invokeCommand<TransferProgress>(
@@ -2567,10 +2684,12 @@ async function transferUpload(localPath: string): Promise<void> {
     const listed = paths.map((path) => `• ${path}`).join("\n");
     const remaining = count > paths.length ? `\n…and ${count - paths.length} more.` : "";
     // Вопрос о замене задаётся только на том сервере и в той папке, куда шла загрузка.
-    const here = stillHere();
-    const agreed = here
-      && await confirm(`${count} remote ${count === 1 ? "file already exists" : "files already exist"}. Replace ${count === 1 ? "it" : "them"}?\n${listed}${remaining}`, { title: "Replace remote files?", kind: "warning" })
-      && stillHere();
+    // Окно вопроса одно: следующий файл ждёт ответа о предыдущем, а не получает отказ.
+    let here = false;
+    const agreed = await askInTurn(async () => {
+      here = stillHere();
+      return here && await confirm(`${count} remote ${count === 1 ? "file already exists" : "files already exist"}. Replace ${count === 1 ? "it" : "them"}?\n${listed}${remaining}`, { title: "Replace remote files?", kind: "warning" });
+    }) && stillHere();
     if (agreed) {
       try {
         await upload(true);
@@ -2584,6 +2703,8 @@ async function transferUpload(localPath: string): Promise<void> {
 
 async function downloadRemote(path: string): Promise<void> {
   if (!activeServerId) return;
+  // Сервер запоминается до окна выбора: путь относится к нему, что бы ни открыли потом.
+  const serverId = activeServerId;
   const file = remoteFiles.find((item) => item.path === path);
   const directory = file?.kind === "directory";
   let localPath: string | null = null;
@@ -2605,7 +2726,6 @@ async function downloadRemote(path: string): Promise<void> {
     });
   }
   if (!localPath?.trim()) return;
-  const serverId = activeServerId;
   try {
     await invokeCommand<TransferProgress>("download_path", { serverId, remotePath: path, localPath: localPath.trim() }, { subject: file?.name ?? baseName(path) });
   } catch (error) { if (activeServerId === serverId) setError(error); }
@@ -2732,7 +2852,7 @@ async function createDocker(form: HTMLFormElement): Promise<void> {
   const data = new FormData(form);
   const lines = (key: string) => String(data.get(key) ?? "").split("\n").map((value) => value.trim()).filter(Boolean);
   const input = { image: String(data.get("image") ?? ""), name: String(data.get("name") ?? "") || undefined, command: String(data.get("command") ?? "") || undefined, ports: lines("ports"), environment: lines("environment"), volumes: lines("volumes"), networks: lines("networks"), restartPolicy: String(data.get("restartPolicy") ?? "no"), detached: data.get("detached") === "on", removeOnExit: data.get("removeOnExit") === "on", memoryLimit: String(data.get("memoryLimit") ?? "") || undefined, cpuLimit: String(data.get("cpuLimit") ?? "") || undefined };
-  try { await invokeCommand("docker_create", { serverId: activeServerId, input }); modal = null; await loadActiveView(false, true); } catch (error) { setError(error); }
+  try { await invokeCommand("docker_create", { serverId: activeServerId, input }); closeOwnModal("docker"); await loadActiveView(false, true); } catch (error) { setError(error); }
 }
 
 function logViewerForScope(scope?: string): LogViewerState | null {
@@ -2933,23 +3053,28 @@ async function runComposeAction(path: string, action: string): Promise<void> {
     command = enteredCommand.trim();
   }
   if (["down", "rebuild"].includes(action) && !await confirm(`${action} ${project?.name ?? path}?`, { title: "Confirm Compose action", kind: "warning" })) return;
+  const serverId = activeServerId;
   try {
-    const output = await invokeCommand<string>("compose_action", { serverId: activeServerId, path, action, service, command, lines: undefined, since: undefined });
-    if (action === "exec") setCommandResults([{ serverId: activeServerId, serverName: project?.name ?? "Compose", stdout: output, stderr: "", exitCode: 0 }], false);
-    composeProjectsServerId = null;
+    const output = await invokeCommand<string>("compose_action", { serverId, path, action, service, command, lines: undefined, since: undefined });
+    if (composeProjectsServerId === serverId) composeProjectsServerId = null;
+    // Действие Compose идёт долго, и за это время могли открыть другой сервер:
+    // его экран не трогается, а итог остаётся в списке операций.
+    if (activeServerId !== serverId) return;
+    if (action === "exec") setCommandResults([{ serverId, serverName: project?.name ?? "Compose", stdout: output, stderr: "", exitCode: 0 }], false);
     await loadActiveView();
     if (action === "exec" && activeView === "docker" && containerPlatformTab === "compose") {
       shouldScrollToCommandResults = true;
       render();
     }
   } catch (error) {
+    if (activeServerId !== serverId) return;
     if (action === "exec" && /(?:service|container).*not running/i.test(errorText(error))) {
       showToast(`Start ${service ?? "the selected service"} before running a command.`, "info");
       return;
     }
     if (action === "exec" && !(error instanceof OperationCancelledError) && !errorText(error).toLowerCase().includes("operation cancelled")) {
       setCommandResults([{
-        serverId: activeServerId,
+        serverId,
         serverName: project?.name ?? "Compose",
         stdout: "",
         stderr: "",
@@ -2972,7 +3097,7 @@ async function submitComposeScaleForm(form: HTMLFormElement): Promise<void> {
   if (!project.services.includes(service) || !/^\d+$/.test(replicas)) return;
   try {
     await invokeCommand<string>("compose_action", { serverId: activeServerId, path: project.path, action: "scale", service: undefined, command: `${service}=${replicas}`, lines: undefined, since: undefined });
-    modal = null;
+    closeOwnModal("compose-scale");
     composeScaleProject = null;
     composeProjectsServerId = null;
     await loadActiveView();
@@ -3127,17 +3252,32 @@ async function removeAuthorizedKey(id: string): Promise<void> {
 async function runQuickAction(action: string): Promise<void> {
   if (!activeServerId) return;
   if (["reboot", "shutdown", "restart-ssh", "clear-cache"].includes(action) && !await confirm(`Run ${action.replaceAll("-", " ")} on ${activeServer()?.name}?`, { title: "Confirm server action", kind: "warning" })) return;
-  try { const output = await invokeCommand<string>("run_quick_action", { serverId: activeServerId, action }); setCommandResults([{ serverId: activeServerId, serverName: activeServer()?.name ?? "Server", stdout: output, stderr: "", exitCode: 0 }]); render(); } catch (error) { setError(error); }
+  const serverId = activeServerId;
+  const serverName = activeServer()?.name ?? "Server";
+  try {
+    const output = await invokeCommand<string>("run_quick_action", { serverId, action });
+    // Вывод относится к своему серверу; если открыт уже другой, итог остаётся в списке операций.
+    if (activeServerId !== serverId) return;
+    setCommandResults([{ serverId, serverName, stdout: output, stderr: "", exitCode: 0 }]);
+    render();
+  } catch (error) { setError(error); }
 }
 
 async function saveCommandForm(form: HTMLFormElement): Promise<void> {
   if (!activeServerId) return; const data = new FormData(form);
-  try { await invokeCommand("save_saved_command", { input: { id: editingCommand?.id, serverId: data.get("global") === "on" ? undefined : activeServerId, name: String(data.get("name") ?? ""), command: String(data.get("command") ?? "") } }); modal = null; editingCommand = null; await loadActiveView(); } catch (error) { setError(error); }
+  try { await invokeCommand("save_saved_command", { input: { id: editingCommand?.id, serverId: data.get("global") === "on" ? undefined : activeServerId, name: String(data.get("name") ?? ""), command: String(data.get("command") ?? "") } }); closeOwnModal("command"); editingCommand = null; await loadActiveView(); } catch (error) { setError(error); }
 }
 
 async function runSavedCommand(id: string): Promise<void> {
   if (!activeServerId) return; const item = savedCommands.find((command) => command.id === id); if (!item) return;
-  try { setCommandResults([await invokeCommand<CommandResult>("run_saved_command", { serverId: activeServerId, command: item.command })]); render(); } catch (error) { setError(error); }
+  const serverId = activeServerId;
+  try {
+    const result = await invokeCommand<CommandResult>("run_saved_command", { serverId, command: item.command });
+    // Вывод относится к своему серверу; если открыт уже другой, итог остаётся в списке операций.
+    if (activeServerId !== serverId) return;
+    setCommandResults([result]);
+    render();
+  } catch (error) { setError(error); }
 }
 
 async function deleteSavedCommand(id: string): Promise<void> {
@@ -3149,7 +3289,7 @@ async function saveTunnelForm(form: HTMLFormElement): Promise<void> {
   if (!activeServerId) return; const data = new FormData(form);
   const input = { id: editingTunnel?.id, serverId: activeServerId, name: String(data.get("name") ?? ""), kind: String(data.get("kind") ?? "local"), bindHost: String(data.get("bindHost") ?? "127.0.0.1"), bindPort: Number(data.get("bindPort")), targetHost: String(data.get("targetHost") ?? ""), targetPort: Number(data.get("targetPort") || 1) };
   if (!["127.0.0.1", "::1", "localhost"].includes(input.bindHost) && !await confirm(`Binding to ${input.bindHost} may expose this tunnel to other machines. Continue?`, { title: "Public tunnel binding", kind: "warning" })) return;
-  try { if (editingTunnel && tunnelStatuses.find((status) => status.id === editingTunnel?.id)?.running) await invokeCommand("stop_tunnel", { id: editingTunnel.id }); await invokeCommand("save_tunnel", { input }); modal = null; editingTunnel = null; await loadActiveView(); } catch (error) { setError(error); }
+  try { if (editingTunnel && tunnelStatuses.find((status) => status.id === editingTunnel?.id)?.running) await invokeCommand("stop_tunnel", { id: editingTunnel.id }); await invokeCommand("save_tunnel", { input }); closeOwnModal("tunnel"); editingTunnel = null; await loadActiveView(); } catch (error) { setError(error); }
 }
 
 async function toggleTunnel(id: string, running: boolean): Promise<void> {
@@ -3383,6 +3523,14 @@ function handleKeydown(event: KeyboardEvent): void {
 
 root.addEventListener("click", (event) => { void handleClick(event); });
 root.addEventListener("input", handleInput);
+/** Имя формы, в которой произошло событие. */
+const formNameOf = (target: EventTarget | null): string | undefined => (target instanceof Element ? target.closest<HTMLFormElement>("form[data-form]")?.dataset.form : undefined);
+/** Отмечает форму как изменённую пользователем. */
+const markFormChanged = (event: Event): void => { const name = formNameOf(event.target); if (name) changedForms.add(name); };
+root.addEventListener("input", markFormChanged, { capture: true });
+root.addEventListener("change", markFormChanged, { capture: true });
+// Отправленная форма больше не черновик: что с ней будет дальше, решает её обработчик.
+root.addEventListener("submit", (event) => { const name = formNameOf(event.target); if (name) changedForms.delete(name); }, { capture: true });
 root.addEventListener("change", handleChange);
 root.addEventListener("submit", (event) => { void handleSubmit(event); });
 root.addEventListener("keydown", handleKeydown);
@@ -3392,7 +3540,9 @@ root.addEventListener("click", (event) => {
 });
 
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && (modal || appDialogPrompt)) closeModal();
+  // Окно каркаса (например, вопрос об отмене операции) лежит поверх окна старого
+  // экрана и закрывается своим Escape; окно под ним при этом остаётся.
+  if (event.key === "Escape" && (modal || appDialogPrompt) && !document.querySelector("dialog[open]")) closeModal();
 }, { capture: true });
 
 /**

@@ -23,6 +23,10 @@
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
     keys: [],
     cron: [],
+    /** Сохранённые команды. */
+    commands: [],
+    /** Что вернёт окно выбора файлов; `null` — пользователь закрыл окно. */
+    picked: null,
     /** Файрвол «сервера» и порт, на который пришло SSH-соединение. */
     firewall: { provider: "ufw", enabled: false, rules: [], sshPort: 22 },
     /** Учётные записи «сервера»; `active` — пользователь соединения, `kept` — почему нельзя стереть его каталог. */
@@ -134,6 +138,8 @@
       return { status: "done" };
     },
     get_services: () => ({ hasMore: false, items: [] }),
+    get_saved_commands: () => structuredClone(fake.commands),
+    run_saved_command: ({ serverId, command }) => ({ serverId, serverName: fake.servers.find((server) => server.id === serverId)?.name ?? "", stdout: `output of ${command} on ${serverId}`, stderr: "", exitCode: 0 }),
     get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,
@@ -176,6 +182,8 @@
       fake.calls.push({ command, args });
       if (command === "plugin:event|listen" && fake.failListen === args.event) { fake.failListen = null; throw "event.listen not allowed"; }
       if (command === "plugin:event|listen") { fake.listeners[args.event] = window[`_${args.handler}`]; return args.handler; }
+      // Окно выбора файлов: сценарий заранее говорит, что «выбрал пользователь».
+      if (command === "plugin:dialog|open" && fake.picked) return fake.picked;
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;
       // Ответ приходит не в том же тике, что и вызов: так сценарий видит операцию в строке, как при настоящем бэкенде.

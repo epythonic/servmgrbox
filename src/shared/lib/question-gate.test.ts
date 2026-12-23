@@ -102,6 +102,17 @@ describe("question gate", () => {
     expect(trustHostKey).not.toHaveBeenCalled();
   });
 
+  it("does not run a command that was cancelled while its question was open", async () => {
+    let wanted = true;
+    // Пользователь отменил операцию в списке, а потом всё же ответил на её вопрос.
+    const { gate, acceptHostKey } = setup({ trustHostKey: () => { wanted = false; return Promise.resolve(true); } });
+    const call = failingWith(unknownKey("web", "SHA256:WEB"));
+    await expect(gate.attempt(call, "a", () => wanted)).rejects.toBeInstanceOf(OperationCancelledError);
+    expect(call).toHaveBeenCalledTimes(1);
+    // Ключ пользователь видел и принял: согласие остаётся в силе для следующей команды.
+    expect(acceptHostKey).toHaveBeenCalledTimes(1);
+  });
+
   it("shows one window at a time", async () => {
     let open = 0;
     let most = 0;

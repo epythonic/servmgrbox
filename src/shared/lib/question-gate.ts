@@ -167,6 +167,9 @@ export function createQuestionGate(dependencies: GateDependencies): QuestionGate
           agreed.add(question.key);
           answers += 1;
         });
+        // Пока окно было открыто, операцию могли отменить в списке. Ответ на вопрос
+        // остаётся в силе, но саму команду повторять уже нельзя.
+        if (!wanted()) throw new OperationCancelledError();
       }
     },
   };

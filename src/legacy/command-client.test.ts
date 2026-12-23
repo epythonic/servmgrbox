@@ -12,8 +12,11 @@ let pending: { command: string; answer: (value: unknown) => void; fail: (error: 
 async function setup() {
   vi.resetModules();
   const { createCommandClient, OperationCancelledError } = await import("./command-client");
-  const options = { onRemoteOperationSuccess: vi.fn(), onInterrupted: vi.fn(), render: vi.fn() };
-  return { ...createCommandClient(options), ...options, OperationCancelledError };
+  const epochs = new Map<string, number>();
+  const options = { onRemoteOperationSuccess: vi.fn(), onInterrupted: vi.fn(), render: vi.fn(), connectionEpoch: (serverId: string) => epochs.get(serverId) ?? 0 };
+  /** Пользователь отключился от сервера. */
+  const disconnect = (serverId: string): void => { epochs.set(serverId, (epochs.get(serverId) ?? 0) + 1); };
+  return { ...createCommandClient(options), ...options, disconnect, OperationCancelledError };
 }
 
 /** Просьбы об отмене, ушедшие на бэкенд. */
@@ -41,6 +44,20 @@ describe("command client of the old screens", () => {
     void invokeCommand("get_services", { serverId: "b" }).catch(() => undefined);
     expect(screenOperation("b")).toMatchObject({ command: "get_services" });
     expect(screenOperation("a")).toMatchObject({ command: "get_services" });
+  });
+
+  it("marks a server as connected only if it was not disconnected while the command ran", async () => {
+    const { invokeCommand, onRemoteOperationSuccess, disconnect } = await setup();
+    const kept = invokeCommand("service_action", { serverId: "a" });
+    pending[0]?.answer("ok");
+    await kept;
+    expect(onRemoteOperationSuccess).toHaveBeenCalledTimes(1);
+
+    const outlived = invokeCommand("package_action", { serverId: "a" });
+    disconnect("a");
+    pending[1]?.answer("ok");
+    await expect(outlived).resolves.toBe("ok");
+    expect(onRemoteOperationSuccess).toHaveBeenCalledTimes(1);
   });
 
   it("cancels only the read of the screen when the user moves on", async () => {

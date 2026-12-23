@@ -59,7 +59,6 @@ export const remoteOperationLabels = {
   get_security_snapshot: "Checking updates and security status…",
   run_quick_action: "Running the server action…",
   run_saved_command: "Running the saved command…",
-  start_tunnel: "Starting the SSH tunnel…",
 } as const satisfies Record<RemoteCommand, string>;
 
 /**
@@ -93,6 +92,12 @@ export function errorText(error: unknown): string {
 export interface CommandClientOptions {
   /** Команда к серверу выполнена: сервер считается подключённым. */
   onRemoteOperationSuccess: (serverId: string) => void;
+  /**
+   * Номер подключения сервера: растёт каждый раз, когда подключение закрыто.
+   * Команда, начатая до отключения, доходит до конца по своему соединению, но
+   * её успех не значит, что сервер снова подключён.
+   */
+  connectionEpoch: (serverId: string) => number;
   /** Действие прервано и могло успеть выполниться: экран этого сервера должен перечитать данные. */
   onInterrupted: (serverId: string) => void;
   /**
@@ -134,11 +139,12 @@ export function createCommandClient(options: CommandClientOptions) {
   const invokeCommand = async <T>(command: string, args?: CommandArguments, runOptions?: RunOptions): Promise<T> => {
     if (!isRemoteCommand(command)) return runLocal<T>(command, args);
     const serverId = serverOf(args);
+    const epoch = serverId ? options.connectionEpoch(serverId) : 0;
     const running = runOperation<T>(command, args, { slot: SCREEN, ...runOptions });
     options.render(serverId);
     try {
       const result = await running;
-      if (serverId) options.onRemoteOperationSuccess(serverId);
+      if (serverId && options.connectionEpoch(serverId) === epoch) options.onRemoteOperationSuccess(serverId);
       return result;
     } catch (error) {
       if (serverId && error instanceof OperationCancelledError && error.outcome === "interrupted") options.onInterrupted(serverId);
