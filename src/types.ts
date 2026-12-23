@@ -359,9 +359,14 @@ export interface LinuxUser {
   gid: number;
   home: string;
   shell: string;
+  /** Основная группа и все дополнительные. */
   groups: string[];
+  /** Только дополнительные группы. */
+  supplementaryGroups: string[];
   lastLogin?: string;
   locked: boolean;
+  /** Системная запись: из приложения не удаляется. */
+  system: boolean;
 }
 
 export interface LinuxGroup {
@@ -374,6 +379,29 @@ export interface AccountSnapshot {
   users: LinuxUser[];
   groups: LinuxGroup[];
 }
+
+/** Что удалится вместе с учётной записью; возвращается бэкенду с согласием. */
+export interface AccountDeletePlan {
+  name: string;
+  uid: number;
+  home: string;
+  system: boolean;
+  /** Почему домашний каталог стирать нельзя; null, если можно. */
+  homeKeptBecause: string | null;
+}
+
+/** Результат изменения учётной записи или группы. */
+export type AccountActionResult =
+  | { status: "done" }
+  /** На сервере уже не то, что показано; ничего не изменено. */
+  | { status: "changed" }
+  /** Пользователь соединения потерял бы эти группы; ничего не изменено. */
+  | { status: "adminAccessAtRisk"; groups: string[] }
+  /** Запись удалена, домашний каталог остался. */
+  | { status: "homeKept"; path: string; reason: string }
+  /** Изменена часть групп; `groups` — то, что получилось. */
+  | { status: "partlyChanged"; groups: string[]; reason: string }
+  | { status: "unknown"; reason: string };
 
 export interface ComposeProject { name: string; path: string; services: string[]; running: number; topology: string[]; environment: string[]; }
 export interface ContainerExec { command: string; shell: string; }

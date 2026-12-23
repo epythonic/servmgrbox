@@ -475,6 +475,90 @@
     await click('[data-action="refresh"]');
   }
 
+  /**
+   * Пользователи и группы: что стирается и какие группы меняются, видно до
+   * записи, а исход относится к серверу, на котором действие начато.
+   */
+  async function accountScenarios() {
+    const account = (name, uid, supplementaryGroups, extra = {}) => ({ name, uid, gid: uid, home: `/home/${name}`, shell: "/bin/sh", groups: [name, ...supplementaryGroups], supplementaryGroups, locked: false, system: false, ...extra });
+    fake.accounts = {
+      active: "alice",
+      users: [account("alice", 1000, ["docker", "sudo"]), account("bob", 1001, []), account("eve", 1002, [], { home: "/srv", kept: "it does not belong to this user" }), account("www-data", 33, [], { home: "/var/www", system: true })],
+      groups: [{ name: "sudo", gid: 27, members: ["alice"] }, { name: "docker", gid: 998, members: ["alice"] }],
+    };
+    const act = (action, name) => `[data-user-action="${action}"][data-user-name="${name}"]`;
+    const deletions = () => fake.argsOf("delete_account");
+    const changes = () => fake.argsOf("set_account_groups");
+    const groupField = '[data-form="input-prompt"] input';
+    await switchTo("s1");
+    await click('[data-view="accounts"]');
+    await until(() => $(act("delete-user", "bob")), "the user list");
+    check("accounts: a system account cannot be deleted", $(act("delete-user", "www-data")).disabled && !$(act("delete-user", "bob")).disabled);
+
+    await click(act("delete-user", "bob"));
+    await until(() => $("[data-app-dialog]"), "the delete question");
+    check("accounts: the delete question names the UID and the home folder", dialogText().includes("UID 1001") && dialogText().includes("/home/bob"), dialogText());
+    await declineDialog();
+    check("accounts: declining deletes nothing", deletions().length === 0);
+    await click(act("delete-user", "bob"));
+    await until(() => $("[data-app-dialog]"), "the delete question");
+    await acceptDialog();
+    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
+    check("accounts: erasing the home folder is a separate question", dialogText().includes('"/home/bob"'), dialogText());
+    await declineDialog();
+    await until(() => deletions().length === 1, "the deletion");
+    check("accounts: keeping the folder deletes only the account", deletions()[0].eraseHome === false && deletions()[0].plan.uid === 1001, JSON.stringify(deletions()[0]));
+    await until(() => text(".app-toast").includes("/home/bob"), "the toast");
+    check("accounts: the outcome names the folder that stays", true);
+
+    await click(act("delete-user", "eve"));
+    await until(() => $("[data-app-dialog]"), "the delete question");
+    check("accounts: a folder that is not theirs is said to stay", dialogText().includes("/srv will not be erased") && dialogText().includes("does not belong"), dialogText());
+    fake.next.delete_account = () => ({ status: "homeKept", path: "/srv", reason: "a file system is mounted there" });
+    await acceptDialog();
+    await until(() => deletions().length === 2, "the deletion");
+    check("accounts: such a folder is not offered for erasing", deletions()[1].eraseHome === false);
+    await until(() => notice().includes("was deleted, but the home folder /srv stays"), "the partial outcome");
+    check("accounts: a partial outcome is called partial", true);
+
+    await click(act("groups", "alice"));
+    await until(() => $(groupField), "the group form");
+    check("accounts: the group form opens with the current groups", $(groupField).value === "docker,sudo", $(groupField).value);
+    await fill(groupField, "docker,sudo,audio");
+    await submit('[data-form="input-prompt"]');
+    await until(() => dialogTitle().includes("Change the groups?"), "the group question");
+    check("accounts: only the added group is listed", dialogText().includes("Add to: audio") && !dialogText().includes("Remove from"), dialogText());
+    await acceptDialog();
+    await until(() => changes().length === 1, "the group change");
+    check("accounts: the shown groups are sent for comparison", changes()[0].expected.join() === "docker,sudo" && changes()[0].groups.join() === "docker,sudo,audio", JSON.stringify(changes()[0]));
+
+    await until(() => $(act("groups", "alice")) && !$('[data-action="cancel-operation"]'), "the refreshed list");
+    await click(act("groups", "alice"));
+    await until(() => $(groupField), "the group form");
+    await fill(groupField, "docker");
+    await submit('[data-form="input-prompt"]');
+    await until(() => dialogTitle().includes("Change the groups?"), "the group question");
+    check("accounts: removed groups are listed", dialogText().includes("Remove from: sudo, audio"), dialogText());
+    await acceptDialog();
+    await until(() => dialogTitle().includes("Give up administrator access?"), "the administrator question");
+    check("accounts: losing sudo asks again and names the group", dialogText().includes("sudo") && dialogText().includes("alice"), dialogText());
+    await declineDialog();
+    check("accounts: keeping access changes nothing", changes().length === 2 && fake.accounts.users[0].supplementaryGroups.includes("sudo"));
+
+    fake.hold("account_action");
+    fake.next.account_action = () => ({ status: "unknown", reason: "connection reset" });
+    await click('[data-account-tab="groups"]');
+    await click('[data-group-delete="docker"]');
+    await until(() => $("[data-app-dialog]"), "the group deletion question");
+    check("accounts: deleting a group names its members", dialogText().includes("alice"), dialogText());
+    await acceptDialog();
+    await switchTo("s2");
+    fake.release("account_action");
+    await until(() => notice().includes("On Test:"), "the outcome on another server");
+    check("accounts: an outcome on another server names the server", notice().includes("outcome is not known"), notice());
+    await switchTo("s1");
+  }
+
   const serverItem = (id) => `.server-item[data-server-id="${id}"]`;
   /** Открывает другой сервер и ждёт, пока его экран загрузится. */
   const switchTo = async (id) => {
@@ -604,6 +688,7 @@
       await otherServerScenarios();
       await firewallScenarios();
       await pathScenarios();
+      await accountScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

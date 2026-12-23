@@ -573,9 +573,14 @@ pub struct LinuxUser {
     pub gid: u32,
     pub home: String,
     pub shell: String,
+    /// Основная группа и все дополнительные, для показа в списке.
     pub groups: Vec<String>,
+    /// Только дополнительные группы: с этим списком открывается форма групп.
+    pub supplementary_groups: Vec<String>,
     pub last_login: Option<String>,
     pub locked: bool,
+    /// UID вне диапазона обычных пользователей: из приложения не удаляется.
+    pub system: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -591,6 +596,44 @@ pub struct LinuxGroup {
 pub struct AccountSnapshot {
     pub users: Vec<LinuxUser>,
     pub groups: Vec<LinuxGroup>,
+}
+
+/// Что будет удалено вместе с учётной записью. Показывается в вопросе и
+/// возвращается с согласием: если запись успела измениться, удаления не будет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDeletePlan {
+    pub name: String,
+    pub uid: u32,
+    pub home: String,
+    /// Системная запись: удаление будет отклонено.
+    pub system: bool,
+    /// Почему домашний каталог стирать нельзя; пусто, если можно.
+    pub home_kept_because: Option<String>,
+}
+
+/// Результат изменения учётной записи или группы. Отказ до начала изменений
+/// приходит обычной ошибкой.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum AccountActionResult {
+    /// Выполнено и проверено на сервере.
+    Done,
+    /// На сервере уже не то, что видел пользователь. Ничего не изменено.
+    Changed,
+    /// Пользователь соединения потерял бы эти группы администраторов. Ничего
+    /// не изменено, нужно отдельное подтверждение.
+    AdminAccessAtRisk { groups: Vec<String> },
+    /// Запись удалена, а домашний каталог остался или стёрт не до конца.
+    HomeKept { path: String, reason: String },
+    /// Изменена только часть групп; `groups` — то, что получилось.
+    PartlyChanged { groups: Vec<String>, reason: String },
+    /// Связь прервалась после начала изменения.
+    Unknown { reason: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]

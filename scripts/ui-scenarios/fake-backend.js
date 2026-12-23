@@ -23,6 +23,8 @@
     cron: [],
     /** Файрвол «сервера» и порт, на который пришло SSH-соединение. */
     firewall: { provider: "ufw", enabled: false, rules: [], sshPort: 22 },
+    /** Учётные записи «сервера»; `active` — пользователь соединения, `kept` — почему нельзя стереть его каталог. */
+    accounts: { active: "root", users: [], groups: [] },
     next: {},
     held: {},
     /** Обработчики событий Tauri, на которые подписался интерфейс. */
@@ -81,6 +83,16 @@
     cron_action: () => ({ status: "done" }),
     remote_file_action: ({ action, path }) => { if (action === "delete") delete fake.files[path]; return null; },
     upload_path: ({ localPath }) => ({ transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
+    get_accounts: () => structuredClone({ users: fake.accounts.users, groups: fake.accounts.groups }),
+    account_delete_plan: ({ name }) => { const user = fake.accounts.users.find((item) => item.name === name); return { name, uid: user.uid, home: user.home, system: user.system, homeKeptBecause: user.kept ?? null }; },
+    delete_account: ({ plan }) => { fake.accounts.users = fake.accounts.users.filter((user) => user.name !== plan.name); return { status: "done" }; },
+    set_account_groups: ({ name, groups, confirmAdminLoss }) => {
+      const user = fake.accounts.users.find((item) => item.name === name);
+      if (name === fake.accounts.active && user.supplementaryGroups.includes("sudo") && !groups.includes("sudo") && !confirmAdminLoss) return { status: "adminAccessAtRisk", groups: ["sudo"] };
+      user.supplementaryGroups = groups; user.groups = [name, ...groups];
+      return { status: "done" };
+    },
+    account_action: () => ({ status: "done" }),
     get_firewall: () => ({ provider: fake.firewall.provider, enabled: fake.firewall.enabled, rules: [...fake.firewall.rules] }),
     firewall_enable_plan: () => ({ provider: fake.firewall.provider, sshPort: fake.firewall.sshPort, sshPortSource: "connection", ruleExists: false, ruleToAdd: `ufw allow ${fake.firewall.sshPort}/tcp`, rollbackSeconds: 90 }),
     firewall_action: ({ action, port, protocol, confirmSshPort }) => {

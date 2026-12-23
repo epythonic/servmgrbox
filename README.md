@@ -167,6 +167,7 @@ cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
 ./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
 ./scripts/test-firewall.sh                               # the firewall script with UFW, in Docker
+./scripts/test-accounts.sh                               # the account and group scripts, in Docker
 ```
 
 Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`.
@@ -196,8 +197,9 @@ servmgrbox/
 │   │   ├── file_transfer.rs  # uploading and downloading files and folders
 │   │   ├── cron_jobs.rs      # cron jobs
 │   │   ├── authorized_keys.rs # SSH keys
-│   │   ├── providers.rs      # overview, processes, services, files, Docker, packages, users, logs
+│   │   ├── providers.rs      # overview, processes, services, files, Docker, packages, logs
 │   │   ├── firewall.rs       # firewall: enabling with a rollback, rules
+│   │   ├── accounts.rs       # users and groups
 │   │   ├── tier3.rs          # Compose, updates, quick actions
 │   │   ├── disk.rs           # disk usage
 │   │   ├── terminal.rs       # terminals

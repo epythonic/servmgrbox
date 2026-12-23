@@ -56,7 +56,7 @@ Current state:
 | `lib.rs` | Tauri commands, `AppError`, the window, `~/.ssh/config` import |
 | `ssh.rs` | connections, host keys, command execution, sudo, `quote_shell` |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
-| `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs` | sections already moved into their own modules; use them as the example |
+| `accounts.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs` | sections already moved into their own modules; use them as the example |
 | `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker, Compose and the rest |
 | `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
 | `credentials.rs`, `storage.rs`, `models.rs` | secrets, SQLite, models |
@@ -115,13 +115,14 @@ cargo test --manifest-path src-tauri/Cargo.toml     # unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against the SSH test servers
 ./scripts/test-remote-writes.sh                     # server write scripts, needs Docker
 ./scripts/test-firewall.sh                          # firewall script with UFW, needs Docker
+./scripts/test-accounts.sh                          # account and group scripts, needs Docker
 npm run dev                                         # then open /scripts/ui-scenarios/ for the interface scenarios
 npm run tauri dev                                   # run the app
 ```
 
-- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs` or `firewall.rs`, run `test-remote-writes.sh`, `test-firewall.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
+- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs`, `accounts.rs` or `firewall.rs`, run `test-remote-writes.sh`, `test-firewall.sh`, `test-accounts.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
 - The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
-- A new server script gets scenarios in `scripts/remote-writes/` or `scripts/firewall/`.
+- A new server script gets scenarios in `scripts/remote-writes/`, `scripts/firewall/` or `scripts/accounts/`.
 - A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`.
 - If something was not checked on a real server or in the app window, say so plainly.
 

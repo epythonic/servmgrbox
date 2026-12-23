@@ -1,0 +1,133 @@
+# Сценарии удаления учётных записей и смены групп (account_delete.sh и
+# account_groups.sh). Запускаются в одноразовом контейнере от root через
+# scripts/test-accounts.sh.
+D=/scripts/account_delete.sh
+G=/scripts/account_groups.sh
+failed=0
+export LC_ALL=C
+ok() { printf '  ok    %s\n' "$1"; }
+bad() { printf '  FAIL  %s: %s\n' "$1" "$2"; failed=1; }
+# expect NAME WANTED ACTUAL: сравнить ожидаемое с полученным
+expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "wanted [$2], got [$3]"; fi; }
+# add NAME HOME [UID]: создать запись, не трогая каталог
+add() {
+  if command -v useradd >/dev/null 2>&1; then
+    useradd -M -d "$2" ${3:+-o -u "$3"} "$1"
+  else
+    adduser -D -H -h "$2" "$1" 2>/dev/null
+    [ -z "$3" ] || sed -i "s/^\($1:x\):[0-9]*:/\1:$3:/" /etc/passwd
+  fi
+}
+# own NAME HOME: создать каталог с файлом, принадлежащий пользователю
+own() { mkdir -p "$2"; echo data > "$2/file"; chown -R "$1" "$2"; }
+# uid NAME: UID записи; пусто, если её нет
+uid() { awk -F: -v n="$1" '$1 == n { print $3 }' /etc/passwd; }
+# erase NAME: строка плана о каталоге
+erase() { sh $D plan "$1" | tail -n 1; }
+# try NAME HOME yes|no: удалить; печатает код выхода, stderr остаётся в /tmp/err
+try() { sh $D delete "$1" "$(uid "$1")" "$2" "$3" 2>/tmp/err; echo $?; }
+# there PATH: есть ли что-то по этому пути
+there() { if [ -e "$1" ]; then echo there; else echo gone; fi; }
+# member NAME: дополнительные группы пользователя через запятую
+member() { awk -F: -v n="$1" '{ k = split($4, m, ","); for (i = 1; i <= k; i++) if (m[i] == n) print $1 }' /etc/group | sort | paste -s -d , -; }
+# newgroup NAME: создать группу, если её нет
+newgroup() { grep -q "^$1:" /etc/group || groupadd "$1" 2>/dev/null || addgroup "$1"; }
+
+echo "1. the plan names the UID and the home folder and changes nothing"
+add alice /home/alice; own alice /home/alice
+expect "plan" "uid $(uid alice)|home /home/alice|system no|erase yes" "$(sh $D plan alice | paste -s -d '|' -)"
+expect "alice is still there" there "$(there /home/alice/file)"
+
+echo "2. without consent the home folder stays"
+expect "exit status" 0 "$(try alice /home/alice no)"
+expect "the account is gone" "" "$(uid alice)"
+expect "the folder stays" there "$(there /home/alice/file)"
+
+echo "3. with consent the home folder is erased"
+add bob "/home/bob smith"; own bob "/home/bob smith"
+expect "exit status" 0 "$(try bob "/home/bob smith" yes)"
+expect "the account is gone" "" "$(uid bob)"
+expect "the folder is gone" gone "$(there "/home/bob smith")"
+
+echo "4. a folder of somebody else is never erased"
+mkdir -p /srv/data /opt/other; echo keep > /srv/data/file; echo keep > /srv/file
+add svc /srv
+expect "one level deep" "erase no it is not a folder inside another folder" "$(erase svc)"
+expect "refused" 12 "$(try svc /srv yes)"
+expect "the account stays after a refusal" yes "$([ -n "$(uid svc)" ] && echo yes)"
+expect "/srv stays" there "$(there /srv/file)"
+add svc2 /srv/data
+expect "owned by root" "erase no it does not belong to this user" "$(erase svc2)"
+expect "refused" 12 "$(try svc2 /srv/data yes)"
+expect "deleted without the folder" 0 "$(try svc2 /srv/data no)"
+expect "/srv/data stays" there "$(there /srv/data/file)"
+
+echo "5. shared and nested home folders stay"
+add twin1 /home/twin; own twin1 /home/twin; add twin2 /home/twin
+expect "shared" "erase no it is shared with the home folder of twin2" "$(erase twin1)"
+expect "refused" 12 "$(try twin1 /home/twin yes)"
+add outer /home/outer; own outer /home/outer
+add inner /home/outer/inner; own inner /home/outer/inner
+expect "another home inside" "erase no it is shared with the home folder of inner" "$(erase outer)"
+expect "inside another home" "erase no it is shared with the home folder of outer" "$(erase inner)"
+expect "refused" 12 "$(try outer /home/outer yes)"
+expect "the nested folder stays" there "$(there /home/outer/inner/file)"
+
+echo "6. links, missing and system folders"
+mkdir -p /real; echo keep > /real/file
+add linked /home/linked; ln -s /real /home/linked; chown -h linked /home/linked; chown linked /real
+expect "a link" "erase no it is a symbolic link" "$(erase linked)"
+ln -s /home /people
+add via /people/via; own via /people/via
+expect "a path through a link" "erase no its path leads through a symbolic link" "$(erase via)"
+add nohome /home/nothing
+expect "a missing folder" "erase no it does not exist" "$(erase nohome)"
+add sysdir /usr/local/thing; own sysdir /usr/local/thing
+expect "a system folder" "erase no it is a system folder" "$(erase sysdir)"
+
+echo "7. mount points stay"
+add mounted "/home/mo unted"; own mounted "/home/mo unted"; mkdir "/home/mo unted/disk"
+mount -t tmpfs none "/home/mo unted/disk"
+expect "a mount inside" "erase no a file system is mounted there" "$(erase mounted)"
+expect "refused" 12 "$(try mounted "/home/mo unted" yes)"
+umount "/home/mo unted/disk"
+expect "free again" "erase yes" "$(erase mounted)"
+
+echo "8. protected accounts"
+mkdir -p /var/www; chown 33 /var/www
+system=$(awk -F: '$3 > 0 && $3 < 1000 { print $1; exit }' /etc/passwd)
+expect "a system account is marked" "system yes" "$(sh $D plan "$system" | grep '^system')"
+expect "and refused" 12 "$(try "$system" "$(awk -F: -v n="$system" '$1 == n { print $6 }' /etc/passwd)" no)"
+expect "and stays" yes "$([ -n "$(uid "$system")" ] && echo yes)"
+add toor /home/toor 0
+expect "UID 0 is refused" 12 "$(try toor /home/toor no)"
+expect "nobody is a system account" "system yes" "$(sh $D plan nobody | grep '^system')"
+
+echo "9. a stale plan and a missing account"
+add moved /home/moved
+sh $D delete moved 4242 /home/moved no 2>/dev/null; expect "another UID" 10 $?
+sh $D delete moved "$(uid moved)" /home/elsewhere no 2>/dev/null; expect "another folder" 10 $?
+expect "nothing was deleted" yes "$([ -n "$(uid moved)" ] && echo yes)"
+sh $D plan ghost >/dev/null 2>&1; expect "no such account" 11 $?
+
+echo "10. a user with running processes is not deleted"
+add busy /home/busy; own busy /home/busy
+su -s /bin/sh busy -c 'exec sleep 60' &
+sleep 1
+expect "refused" 12 "$(try busy /home/busy yes)"
+expect "says why" yes "$(grep -q 'running processes' /tmp/err && echo yes)"
+expect "the folder stays" there "$(there /home/busy/file)"
+
+echo "11. groups are replaced only when they are what was shown"
+newgroup sudo; newgroup docker; newgroup staff2
+add carol /home/carol
+sh $G carol "" "sudo" ; expect "first group" "0 sudo" "$? $(member carol)"
+sh $G carol "sudo" "docker,sudo"; expect "adding keeps the others" "0 docker,sudo" "$? $(member carol)"
+sh $G carol "sudo" "docker" 2>/dev/null; expect "a stale list is refused" "10 docker,sudo" "$? $(member carol)"
+sh $G carol "sudo,docker" "docker,nosuch" 2>/tmp/err; expect "a missing group is refused" "12 docker,sudo" "$? $(member carol)"
+expect "and named" yes "$(grep -q nosuch /tmp/err && echo yes)"
+sh $G carol "docker,sudo" "staff2,docker"; expect "swapping one" "0 docker,staff2" "$? $(member carol)"
+sh $G carol "docker,staff2" ""; expect "clearing" "0 " "$? $(member carol)"
+sh $G ghost "" "sudo" 2>/dev/null; expect "no such account" 11 $?
+
+exit $failed

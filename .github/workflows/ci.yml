@@ -74,3 +74,8 @@ jobs:
       # этого даётся право NET_ADMIN.
       - name: Run the firewall scenarios
         run: ./scripts/test-firewall.sh
+
+      # Удаление пользователей и смена групп; одному сценарию нужно право
+      # SYS_ADMIN, чтобы смонтировать tmpfs внутри контейнера.
+      - name: Run the account scenarios
+        run: ./scripts/test-accounts.sh

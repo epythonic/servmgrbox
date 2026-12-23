@@ -16,6 +16,8 @@ import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLo
 import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DashboardCardName, DashboardState, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View, WorkspaceTab } from "./app/types";
 import type {
   AppStateSnapshot,
+  AccountActionResult,
+  AccountDeletePlan,
   AccountSnapshot,
   ContainerInfo,
   ContainerExec,
@@ -984,7 +986,7 @@ function renderAccounts(): string {
   const groups = accounts?.groups ?? [];
   const userRows = users.map((user) => {
     const protectedAccount = user.uid === 0 || user.name === activeServer()?.username;
-    return `<tr><td><strong>${escapeHtml(user.name)}</strong><small class="row-subtitle">${user.locked ? "Locked" : (user.lastLogin ?? "Login allowed")}</small></td><td class="mono">${user.uid} / ${user.gid}</td><td class="mono muted-text">${escapeHtml(user.home)}</td><td class="mono muted-text">${escapeHtml(user.shell)}</td><td><span class="command-cell">${escapeHtml(user.groups.join(", ") || "—")}</span></td><td><div class="row-actions"><button class="row-action" data-user-action="shell" data-user-name="${escapeHtml(user.name)}" title="Change shell">${icon("terminalSmall")}</button><button class="row-action" data-user-action="groups" data-user-name="${escapeHtml(user.name)}" title="Set groups (requires usermod; unavailable on minimal Alpine without shadow)">${icon("users")}</button><button class="row-action" data-user-action="password" data-user-name="${escapeHtml(user.name)}" title="Reset password">${icon("key")}</button><button class="row-action" data-user-action="${user.locked ? "unlock" : "lock"}" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : user.locked ? "Unlock" : "Lock"}" ${protectedAccount ? "disabled" : ""}>${user.locked ? icon("play") : icon("pause")}</button><button class="row-action danger" data-user-action="delete-user" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : "Delete"}" ${protectedAccount ? "disabled" : ""}>${icon("trash")}</button></div></td></tr>`;
+    return `<tr><td><strong>${escapeHtml(user.name)}</strong><small class="row-subtitle">${user.locked ? "Locked" : (user.lastLogin ?? "Login allowed")}</small></td><td class="mono">${user.uid} / ${user.gid}</td><td class="mono muted-text">${escapeHtml(user.home)}</td><td class="mono muted-text">${escapeHtml(user.shell)}</td><td><span class="command-cell">${escapeHtml(user.groups.join(", ") || "—")}</span></td><td><div class="row-actions"><button class="row-action" data-user-action="shell" data-user-name="${escapeHtml(user.name)}" title="Change shell">${icon("terminalSmall")}</button><button class="row-action" data-user-action="groups" data-user-name="${escapeHtml(user.name)}" title="Set groups">${icon("users")}</button><button class="row-action" data-user-action="password" data-user-name="${escapeHtml(user.name)}" title="Reset password">${icon("key")}</button><button class="row-action" data-user-action="${user.locked ? "unlock" : "lock"}" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : user.locked ? "Unlock" : "Lock"}" ${protectedAccount ? "disabled" : ""}>${user.locked ? icon("play") : icon("pause")}</button><button class="row-action danger" data-user-action="delete-user" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : user.system ? "System account: remove the package that created it" : "Delete"}" ${protectedAccount || user.system ? "disabled" : ""}>${icon("trash")}</button></div></td></tr>`;
   }).join("");
   const groupRows = groups.map((group) => `<tr><td><strong>${escapeHtml(group.name)}</strong></td><td class="mono">${group.gid}</td><td class="muted-text">${escapeHtml(group.members.join(", ") || "—")}</td><td><button class="row-action danger" data-group-delete="${escapeHtml(group.name)}" title="Delete group">${icon("trash")}</button></td></tr>`).join("");
   const table = accountTab === "users"
@@ -2141,18 +2143,110 @@ async function createUserForm(form: HTMLFormElement): Promise<void> {
   try { await invokeCommand("create_user", { serverId: activeServerId, input }); modal = null; await loadActiveView(); } catch (error) { setError(error); }
 }
 
+/** Текст исхода, о котором нужно сказать отдельно; пустая строка — всё выполнено. */
+function accountOutcomeMessage(name: string, result: AccountActionResult): string {
+  switch (result.status) {
+    case "done": return "";
+    case "changed": return `${name} changed on the server after the list was read, so nothing was done. Check the refreshed list and try again.`;
+    case "adminAccessAtRisk": return "";
+    case "homeKept": return `The user ${name} was deleted, but the home folder ${result.path} stays on the server: ${result.reason}`;
+    case "partlyChanged": return `Only some of the groups were changed. ${name} is now in: ${result.groups.join(", ") || "no supplementary groups"}. (${result.reason})`;
+    case "unknown": return `The connection dropped while ${name} was being changed, so the outcome is not known. Check it on the server. (${result.reason})`;
+  }
+}
+
+/** Открыт ли раздел учётных записей этого сервера: только тогда его можно перечитывать и задавать в нём вопросы. */
+function accountsAreOpen(serverId: string): boolean {
+  return activeServerId === serverId && activeView === "accounts";
+}
+
+/**
+ * Выполняет изменение учётной записи или группы и показывает исход. Сервер
+ * запоминается вызывающим до первого вопроса, и исход относится к нему, даже
+ * если открыт уже другой. `perform` возвращает null, если пользователь
+ * отказался.
+ */
+async function changeAccount(serverId: string, name: string, done: () => string, perform: () => Promise<AccountActionResult | null>): Promise<void> {
+  try {
+    const result = await perform();
+    if (!result) return;
+    const message = accountOutcomeMessage(name, result);
+    if (activeServerId !== serverId) {
+      if (message) reportForOtherServer(serverId, message);
+      return;
+    }
+    if (accountsAreOpen(serverId)) await loadActiveView();
+    if (message) { errorMessage = message; render(); }
+    else if (result.status === "done") showToast(done());
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, errorText(error)); return; }
+    setError(error);
+  }
+}
+
+/**
+ * Удаляет пользователя по плану с сервера. Согласие на удаление записи и на
+ * стирание домашнего каталога — два разных вопроса; без второго каталог
+ * остаётся.
+ */
+async function deleteUser(serverId: string, name: string): Promise<void> {
+  let kept = "";
+  await changeAccount(serverId, name, () => kept ? `User ${name} deleted. The home folder stays at ${kept}` : `User ${name} deleted`, async () => {
+    const plan = await invokeCommand<AccountDeletePlan>("account_delete_plan", { serverId, name });
+    if (!accountsAreOpen(serverId)) return null;
+    const home = plan.homeKeptBecause === null
+      ? `Home folder: ${plan.home}. You will be asked about it separately.`
+      : `The home folder ${plan.home || "(none)"} will not be erased: ${plan.homeKeptBecause}.`;
+    if (!await confirm(`Delete the user "${plan.name}" (UID ${plan.uid})?\n${home}`, { title: "Delete the user?", kind: "warning", confirmLabel: "Delete user" }) || !accountsAreOpen(serverId)) return null;
+    let eraseHome = false;
+    if (plan.homeKeptBecause === null) {
+      eraseHome = await confirm(`Also erase "${plan.home}" with everything in it? This cannot be undone.\nThe user will be deleted either way.`, { title: "Erase the home folder?", kind: "warning", confirmLabel: "Erase folder", cancelLabel: "Keep folder" });
+      if (!accountsAreOpen(serverId)) return null;
+      if (!eraseHome) kept = plan.home;
+    }
+    return invokeCommand<AccountActionResult>("delete_account", { serverId, plan, eraseHome });
+  });
+}
+
+/** Меняет дополнительные группы: форма открывается с текущим составом, до записи показывается разница. */
+async function changeUserGroups(serverId: string, name: string): Promise<void> {
+  const user = accounts?.users.find((item) => item.name === name);
+  if (!user) return;
+  const expected = user.supplementaryGroups;
+  const primary = user.groups.find((group) => !expected.includes(group));
+  const value = await requestTextInput({ title: "Change supplementary groups", label: `Groups of ${name}, separated by commas${primary ? ` (the primary group ${primary} is not listed)` : ""}`, defaultValue: expected.join(","), allowEmpty: true, placeholder: "sudo,docker" });
+  if (value === null || !accountsAreOpen(serverId)) return;
+  const groups = [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
+  const added = groups.filter((group) => !expected.includes(group));
+  const removed = expected.filter((group) => !groups.includes(group));
+  if (!added.length && !removed.length) { showToast("The groups are already like that", "info"); return; }
+  const changes = [added.length ? `Add to: ${added.join(", ")}` : "", removed.length ? `Remove from: ${removed.join(", ")}` : ""].filter(Boolean).join("\n");
+  await changeAccount(serverId, name, () => `Groups of ${name} changed`, async () => {
+    if (!await confirm(`Change the groups of "${name}"?\n${changes}`, { title: "Change the groups?", kind: "warning", confirmLabel: "Change groups" }) || !accountsAreOpen(serverId)) return null;
+    const args = { serverId, name, expected, groups };
+    const result = await invokeCommand<AccountActionResult>("set_account_groups", args);
+    if (result.status !== "adminAccessAtRisk") return result;
+    if (!accountsAreOpen(serverId)) return null;
+    // О том, что это пользователь соединения, говорит сервер, а не форма.
+    const proceed = await confirm(`This connection is signed in as ${name}. Without ${result.groups.join(", ")} you can lose administrator access to this server.`, { title: "Give up administrator access?", kind: "warning", confirmLabel: "Remove anyway", cancelLabel: "Keep access" });
+    if (!proceed || !accountsAreOpen(serverId)) return null;
+    return invokeCommand<AccountActionResult>("set_account_groups", { ...args, confirmAdminLoss: true });
+  });
+}
+
+/** Выполняет действие из строки пользователя. */
 async function runUserAction(action: string, name: string): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
   if (action === "password") { passwordUser = name; modal = "user-password"; render(); return; }
+  if (action === "delete-user") { await deleteUser(serverId, name); return; }
+  if (action === "groups") { await changeUserGroups(serverId, name); return; }
   let value: string | undefined;
   if (action === "shell") { value = (await requestTextInput({ title: "Change login shell", label: `New login shell for ${name}`, defaultValue: accounts?.users.find((user) => user.name === name)?.shell ?? "", placeholder: "/bin/sh" })) ?? undefined; if (!value) return; }
-  if (action === "groups") {
-    value = (await requestTextInput({ title: "Change supplementary groups", label: `Complete comma-separated group list for ${name}`, defaultValue: "", allowEmpty: true, placeholder: "sudo,docker" })) ?? undefined;
-    if (value === undefined) return;
-    if (!value.trim() && !await confirm(`Remove ${name} from every supplementary group?`, { title: "Clear supplementary groups", kind: "warning" })) return;
-  }
-  if ((action === "delete-user" || action === "lock") && !await confirm(action === "delete-user" ? `Delete ${name} and their home directory?` : `Lock ${name}?`, { title: "Confirm account change", kind: "warning" })) return;
-  try { await invokeCommand("account_action", { serverId: activeServerId, action, name, value }); await loadActiveView(); } catch (error) { setError(error); }
+  if (action === "lock" && !await confirm(`Lock ${name}?`, { title: "Confirm account change", kind: "warning" })) return;
+  if (!accountsAreOpen(serverId)) return;
+  await changeAccount(serverId, name, () => `${name} updated`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action, name, value }));
 }
 
 async function resetUserPasswordForm(form: HTMLFormElement): Promise<void> {
@@ -2165,14 +2259,20 @@ async function resetUserPasswordForm(form: HTMLFormElement): Promise<void> {
 
 async function createGroup(): Promise<void> {
   if (!activeServerId) return;
+  const serverId = activeServerId;
   const name = (await requestTextInput({ title: "Create group", label: "Group name", defaultValue: "" }))?.trim();
-  if (!name) return;
-  try { await invokeCommand("account_action", { serverId: activeServerId, action: "create-group", name }); await loadActiveView(); } catch (error) { setError(error); }
+  if (!name || !accountsAreOpen(serverId)) return;
+  await changeAccount(serverId, name, () => `Group ${name} created`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action: "create-group", name }));
 }
 
+/** Удаляет группу; вопрос называет её участников. */
 async function deleteGroup(name: string): Promise<void> {
-  if (!activeServerId || !await confirm(`Delete group ${name}?`, { title: "Delete group", kind: "warning" })) return;
-  try { await invokeCommand("account_action", { serverId: activeServerId, action: "delete-group", name }); await loadActiveView(); } catch (error) { setError(error); }
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const members = accounts?.groups.find((group) => group.name === name)?.members ?? [];
+  const who = members.length ? `Its members lose it: ${members.join(", ")}.` : "It has no listed members.";
+  if (!await confirm(`Delete the group "${name}"?\n${who}`, { title: "Delete group", kind: "warning", confirmLabel: "Delete group" }) || !accountsAreOpen(serverId)) return;
+  await changeAccount(serverId, name, () => `Group ${name} deleted`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action: "delete-group", name }));
 }
 
 async function deleteServer(serverId: string): Promise<void> {

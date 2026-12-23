@@ -40,6 +40,9 @@ export const remoteOperationLabels: Record<string, string> = {
   package_action: "Running the package operation…",
   get_accounts: "Reading users and groups…",
   create_user: "Creating the Linux user…",
+  account_delete_plan: "Reading the account…",
+  delete_account: "Deleting the account…",
+  set_account_groups: "Changing the groups…",
   account_action: "Updating the account…",
   reset_user_password: "Resetting the password…",
   get_compose_projects: "Loading Compose projects…",
@@ -69,6 +72,9 @@ const committingCommands: ReadonlySet<string> = new Set([
   "save_cron_job",
   "cron_action",
   "firewall_action",
+  "delete_account",
+  "set_account_groups",
+  "account_action",
 ]);
 
 /** Structured error payloads produced by the backend's `AppError`. */

@@ -795,7 +795,7 @@ pub fn action(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::VecDeque;
 
@@ -1437,11 +1437,13 @@ mod tests {
 
     const LIVE_ADDRESS: &str = "127.0.0.1:2224";
 
-    /// Живые тесты меняют один и тот же файрвол, поэтому идут по очереди.
+    /// Живые тесты меняют один и тот же файрвол, поэтому идут по очереди. В той
+    /// же очереди стоят тесты других разделов на этом сервере: файрвол временно
+    /// закрывает SSH.
     static LIVE_FIREWALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Ждёт своей очереди на тестовый файрвол. Упавший тест очередь не ломает.
-    fn live_turn() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn live_turn() -> std::sync::MutexGuard<'static, ()> {
         LIVE_FIREWALL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

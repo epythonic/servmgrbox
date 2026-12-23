@@ -1,3 +1,4 @@
+mod accounts;
 mod authorized_keys;
 mod credentials;
 mod cron_jobs;
@@ -432,7 +433,7 @@ fn get_accounts(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<AccountSnapshot, AppError> {
-    Ok(providers::accounts(
+    Ok(accounts::accounts(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -446,7 +447,7 @@ fn create_user(
     input: UserCreateInput,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::create_user(
+    Ok(accounts::create_user(
         &state.store,
         &server_id,
         &input,
@@ -454,6 +455,65 @@ fn create_user(
     )?)
 }
 
+/// Описывает, что удалится вместе с учётной записью; ничего не меняет.
+#[tauri::command(async)]
+fn account_delete_plan(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    operation_id: Option<String>,
+) -> Result<AccountDeletePlan, AppError> {
+    Ok(accounts::delete_plan(
+        &state.store,
+        &server_id,
+        &name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет учётную запись по показанному плану; домашний каталог стирает
+/// только с `erase_home`.
+#[tauri::command(async)]
+fn delete_account(
+    state: State<'_, AppState>,
+    server_id: String,
+    plan: AccountDeletePlan,
+    erase_home: bool,
+    operation_id: Option<String>,
+) -> Result<AccountActionResult, AppError> {
+    Ok(accounts::delete_user(
+        &state.store,
+        &server_id,
+        &plan,
+        erase_home,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Заменяет дополнительные группы пользователя, если на сервере сейчас
+/// `expected`.
+#[tauri::command(async)]
+fn set_account_groups(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    expected: Vec<String>,
+    groups: Vec<String>,
+    confirm_admin_loss: Option<bool>,
+    operation_id: Option<String>,
+) -> Result<AccountActionResult, AppError> {
+    Ok(accounts::set_groups(
+        &state.store,
+        &server_id,
+        &name,
+        &expected,
+        &groups,
+        confirm_admin_loss.unwrap_or(false),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Простое действие: блокировка, оболочка входа, создание и удаление группы.
 #[tauri::command(async)]
 fn account_action(
     state: State<'_, AppState>,
@@ -462,8 +522,8 @@ fn account_action(
     name: String,
     value: Option<String>,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(providers::account_action(
+) -> Result<AccountActionResult, AppError> {
+    Ok(accounts::action(
         &state.store,
         &server_id,
         &action,
@@ -482,7 +542,7 @@ fn reset_user_password(
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
     let password = Zeroizing::new(password);
-    Ok(providers::reset_user_password(
+    Ok(accounts::reset_user_password(
         &state.store,
         &server_id,
         &name,
@@ -1547,6 +1607,9 @@ pub fn run() {
             package_action,
             get_accounts,
             create_user,
+            account_delete_plan,
+            delete_account,
+            set_account_groups,
             account_action,
             reset_user_password,
             get_compose_projects,
