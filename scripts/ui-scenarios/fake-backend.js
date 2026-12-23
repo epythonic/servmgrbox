@@ -91,6 +91,7 @@
 
   const handlers = {
     get_startup_error: () => fake.startupError,
+    set_quit_label: () => null,
     get_workspace: () => structuredClone(fake.workspace),
     save_workspace: ({ workspace }) => { fake.workspace = structuredClone(workspace); return null; },
     get_settings: () => structuredClone(fake.settings),

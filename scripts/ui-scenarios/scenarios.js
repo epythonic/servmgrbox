@@ -873,6 +873,7 @@
     check("shell: the theme changes at once", document.documentElement.dataset.theme === "dark");
     await until(() => fake.settings.language === "ru" && fake.settings.theme === "dark", "the settings to be saved");
     check("shell: the connection survives a language change", Boolean($(`${tab("s2")} .status-dot.connected`)));
+    check("shell: the Quit item of the app menu is renamed with the language", fake.argsOf("set_quit_label").at(-1)?.label === "Завершить servmgrbox", JSON.stringify(fake.argsOf("set_quit_label").at(-1)));
     await click('dialog[open] input[name="language"][value="en"]');
     await click('dialog[open] input[name="theme"][value="light"]');
     await click('[data-shell="close-settings"]');
@@ -940,7 +941,7 @@
 
     const tooNew = await openFrame("tooNew", ".startup-error");
     check("start: a newer database is explained with its location", tooNew.text(".startup-error").includes("/data/servmgrbox.sqlite3") && tooNew.text("h1").includes("newer version"), tooNew.text(".startup-error"));
-    check("start: nothing else is asked of the backend after that", tooNew.fake.calls.every((call) => call.command === "get_startup_error" || call.command.startsWith("plugin:")), tooNew.fake.calls.map((call) => call.command).join());
+    check("start: nothing else is asked of the backend after that", tooNew.fake.calls.every((call) => ["get_startup_error", "set_quit_label"].includes(call.command) || call.command.startsWith("plugin:")), tooNew.fake.calls.map((call) => call.command).join());
     tooNew.close();
 
     const bare = await openFrame("bare", '[data-server-open="s1"]');

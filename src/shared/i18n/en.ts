@@ -6,6 +6,7 @@ export const en: Messages = {
     loading: "Opening the app…",
     legacyFailed: "Could not load the server list",
     retry: "Try again",
+    quit: "Quit servmgrbox",
     dismiss: "Dismiss the message",
     saveFailed: "Could not save the open tabs or the settings: {reason}. You can keep working, but you will have to open them again after a restart.",
   },

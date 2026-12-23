@@ -14,7 +14,7 @@ import { legacy, mountLegacy, useLegacy } from "@/legacy/bridge";
 import { getStartupError } from "@/shared/api/backend";
 import type { StartupError } from "@/shared/api/models";
 import { operations, watchTransfers } from "@/shared/api/operations";
-import { onCloseRequested, platform } from "@/shared/api/window";
+import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { errorText } from "@/shared/lib/error-text";
 import { saveFailure } from "@/shared/lib/save-failure";
 import AppButton from "@/shared/ui/AppButton.vue";
@@ -29,7 +29,7 @@ import SideBar from "./SideBar.vue";
 import StartupErrorScreen from "./StartupErrorScreen.vue";
 import { useWorkspace } from "./workspace";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
 const { titleOf } = useOperationTexts();
@@ -68,6 +68,9 @@ async function mayClose(): Promise<boolean> {
     cancelLabel: t("operations.confirmQuit.stay"),
   });
 }
+
+// Меню приложения рисует система, а не интерфейс: свой пункт в нём подписывается на языке интерфейса.
+watch(locale, () => { void setQuitLabel(t("app.quit")).catch(() => undefined); }, { immediate: true });
 
 /** Готовит приложение к работе. */
 async function start(): Promise<void> {

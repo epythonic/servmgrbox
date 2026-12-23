@@ -1,4 +1,5 @@
 /** Окно приложения: кнопки своей шапки, масштаб и система, на которой оно открыто. */
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -37,6 +38,14 @@ export async function onCloseRequested(mayClose: () => Promise<boolean>): Promis
   await getCurrentWindow().onCloseRequested(async (event) => {
     if (!(await mayClose())) event.preventDefault();
   });
+}
+
+/**
+ * Подписывает пункт «Завершить» в меню приложения на языке интерфейса. Меню
+ * есть только в macOS; в остальных системах вызов ничего не меняет.
+ */
+export function setQuitLabel(label: string): Promise<void> {
+  return invoke("set_quit_label", { label });
 }
 
 /** Меняет масштаб всего окна; `percent` — в процентах, 100 — обычный. */

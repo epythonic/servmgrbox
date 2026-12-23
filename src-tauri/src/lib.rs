@@ -1559,6 +1559,105 @@ fn monitor_for_window<R: Runtime>(window: &WebviewWindow<R>) -> Option<tauri::Mo
         })
 }
 
+/// Идентификатор пункта меню «Завершить».
+#[cfg(target_os = "macos")]
+const QUIT_MENU_ITEM: &str = "quit";
+
+/// Пункт меню «Завершить»: интерфейс подписывает его на своём языке.
+#[cfg(target_os = "macos")]
+struct QuitMenuItem(tauri::menu::MenuItem<tauri::Wry>);
+
+/// Ставит меню приложения на macOS. Оно повторяет стандартное, кроме пункта
+/// «Завершить»: стандартный завершает программу сразу, не спрашивая окно, и
+/// действие, которое идёт на сервере, обрывалось бы без предупреждения. Свой
+/// пункт просит окно закрыться, и интерфейс успевает задать вопрос. Завершение
+/// из Dock и при выходе из системы по-прежнему вопроса не задаёт.
+#[cfg(target_os = "macos")]
+fn install_app_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    let handle = app.handle();
+    let name = handle.package_info().name.clone();
+    let quit = MenuItem::with_id(
+        handle,
+        QUIT_MENU_ITEM,
+        format!("Quit {name}"),
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+    let application = Submenu::with_items(
+        handle,
+        &name,
+        true,
+        &[
+            &PredefinedMenuItem::about(handle, None, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::services(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::hide(handle, None)?,
+            &PredefinedMenuItem::hide_others(handle, None)?,
+            &PredefinedMenuItem::show_all(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &quit,
+        ],
+    )?;
+    // Без меню правки в окне не работают Cmd+C, Cmd+V и Cmd+Z.
+    let edit = Submenu::with_items(
+        handle,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(handle, None)?,
+            &PredefinedMenuItem::redo(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::cut(handle, None)?,
+            &PredefinedMenuItem::copy(handle, None)?,
+            &PredefinedMenuItem::paste(handle, None)?,
+            &PredefinedMenuItem::select_all(handle, None)?,
+        ],
+    )?;
+    let window = Submenu::with_items(
+        handle,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(handle, None)?,
+            &PredefinedMenuItem::maximize(handle, None)?,
+            &PredefinedMenuItem::fullscreen(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::close_window(handle, None)?,
+        ],
+    )?;
+    app.set_menu(Menu::with_items(handle, &[&application, &edit, &window])?)?;
+    app.manage(QuitMenuItem(quit));
+    app.on_menu_event(|app, event| {
+        if event.id().as_ref() != QUIT_MENU_ITEM {
+            return;
+        }
+        match app.get_webview_window("main") {
+            // Окно получает обычный запрос закрытия и может отказать.
+            Some(window) => {
+                let _ = window.close();
+            }
+            None => app.exit(0),
+        }
+    });
+    Ok(())
+}
+
+/// Подписывает пункт меню «Завершить» на языке интерфейса. Меню приложения
+/// есть только в macOS; в остальных системах команда ничего не делает.
+#[tauri::command]
+fn set_quit_label(app: AppHandle, label: String) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    if let Some(item) = app.try_state::<QuitMenuItem>() {
+        item.0.set_text(label).map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, label);
+    Ok(())
+}
+
 fn fit_initial_window_to_work_area<R: Runtime>(window: &WebviewWindow<R>) {
     let Some(monitor) = monitor_for_window(window) else {
         return;
@@ -1634,6 +1733,8 @@ pub fn run() {
                 Err(error) => Some(error),
             };
             app.manage(StartupStatus(startup_error));
+            #[cfg(target_os = "macos")]
+            install_app_menu(app)?;
             if let Some(window) = app.get_webview_window("main") {
                 fit_initial_window_to_work_area(&window);
                 window.show()?;
@@ -1642,6 +1743,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_startup_error,
+            set_quit_label,
             get_workspace,
             save_workspace,
             get_settings,
