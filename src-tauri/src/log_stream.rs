@@ -1,3 +1,9 @@
+//! Живые журналы: новые строки передаются в интерфейс событиями, пока
+//! пользователь не закроет просмотр.
+//!
+//! Команду чтения собирает `logs.rs`. У каждого просмотра своё соединение и
+//! свой поток.
+
 use crate::logs;
 use crate::models::{LogStreamEvent, LogStreamRequest, LogStreamStarted};
 use crate::ssh::{command_error, is_permission_error, SshClient, KEEPALIVE_INTERVAL_SECONDS};
@@ -12,18 +18,26 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+/// Пауза, когда новых данных нет.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Пауза перед повтором неудачной проверки связи.
 const KEEPALIVE_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// После стольких неудач подряд связь считается потерянной.
 const MAX_KEEPALIVE_FAILURES: u8 = 3;
 
+/// Открытый просмотр журнала.
 #[derive(Clone)]
 pub struct LogSession {
     server_id: String,
+    /// Сообщение сюда завершает поток просмотра.
     close: mpsc::Sender<()>,
 }
 
+/// Открытые просмотры по идентификатору, который выбрал интерфейс.
 pub type LogSessions = Arc<Mutex<HashMap<String, LogSession>>>;
 
+/// Открывает просмотр журнала. Права выясняет отдельная команда, которая ничего
+/// не меняет; сама команда чтения запускается один раз, при нужде от root.
 pub fn start(
     app: AppHandle,
     store: Store,
@@ -156,6 +170,7 @@ pub fn start(
     })
 }
 
+/// Просит закончить просмотр. Уже закрытый не считается ошибкой.
 pub fn close(sessions: &LogSessions, session_id: &str) -> Result<(), String> {
     if let Some(sender) = sessions
         .lock()
@@ -168,6 +183,7 @@ pub fn close(sessions: &LogSessions, session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Просит закончить все просмотры одного сервера.
 pub fn close_server(sessions: &LogSessions, server_id: &str) {
     let senders = sessions
         .lock()
@@ -185,6 +201,7 @@ pub fn close_server(sessions: &LogSessions, server_id: &str) {
     }
 }
 
+/// Просит закончить все просмотры.
 pub fn close_all(sessions: &LogSessions) {
     let senders = sessions
         .lock()
@@ -201,6 +218,8 @@ pub fn close_all(sessions: &LogSessions) {
     }
 }
 
+/// Отправляет интерфейсу полученный текст. Символ, пришедший не целиком, ждёт в
+/// `pending` следующей порции; неверные байты заменяются.
 fn emit_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>, data: &[u8]) {
     pending.extend_from_slice(data);
     let mut output = String::new();
@@ -238,6 +257,7 @@ fn emit_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>, data: &[u
     }
 }
 
+/// Отправляет остаток `pending` в конце просмотра.
 fn flush_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>) {
     if pending.is_empty() {
         return;

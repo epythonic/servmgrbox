@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Запускает сценарии скриптов, которые выясняют права до действия, в
-# одноразовых контейнерах Alpine и Debian. Это те же файлы из
+# Запускает сценарии скриптов, которые выясняют права до действия или только
+# читают, в одноразовых контейнерах Alpine и Debian. Это те же файлы из
 # src-tauri/src/scripts/, которые приложение отправляет на сервер.
 #
 #   ./scripts/test-access.sh
@@ -13,21 +13,23 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="$(mktemp -d)"
 trap 'rm -r "$logs"' EXIT
 
-# run IMAGE LOG: все сценарии на одном образе
+# run IMAGE SCENARIOS LOG: один файл сценариев на одном образе
 run() {
   docker run --rm --init --network none \
     -v "$root/src-tauri/src/scripts:/scripts:ro" \
-    -v "$root/scripts/access/access-scenarios.sh:/scenarios.sh:ro" \
-    "$1" sh /scenarios.sh >"$2" 2>&1
+    -v "$root/scripts/access/$2-scenarios.sh:/scenarios.sh:ro" \
+    "$1" sh /scenarios.sh >"$3" 2>&1
 }
 
-# Образы независимы, поэтому проверяются одновременно.
+# Запуски независимы, поэтому идут одновременно.
 status=0
-run alpine:3 "$logs/alpine" & alpine=$!
-run debian:stable-slim "$logs/debian" & debian=$!
-wait "$alpine" || status=1
-wait "$debian" || status=1
-for name in alpine debian; do
+pids=
+for scenarios in access reading; do
+  run alpine:3 $scenarios "$logs/$scenarios-alpine" & pids="$pids $!"
+  run debian:stable-slim $scenarios "$logs/$scenarios-debian" & pids="$pids $!"
+done
+for pid in $pids; do wait "$pid" || status=1; done
+for name in access-alpine access-debian reading-alpine reading-debian; do
   echo
   echo "== $name"
   cat "$logs/$name"

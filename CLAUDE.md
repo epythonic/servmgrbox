@@ -124,7 +124,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against th
 ./scripts/test-remote-writes.sh                     # server write scripts, needs Docker
 ./scripts/test-firewall.sh                          # firewall script with UFW, needs Docker
 ./scripts/test-accounts.sh                          # account and group scripts, needs Docker
-./scripts/test-access.sh                            # scripts that check rights beforehand, needs Docker
+./scripts/test-access.sh                            # scripts that check rights beforehand or only read, needs Docker
 npm run dev                                         # then open /scripts/ui-scenarios/ for the interface scenarios
 npm run tauri dev                                   # run the app
 ```
