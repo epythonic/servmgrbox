@@ -19,7 +19,7 @@ use crate::remote_write::{
     is_directory, remote_path, replace_file, write_failure, Expected, Links, NewFileMode,
     SshRemote, Verify, SFTP_NO_SUCH_FILE,
 };
-use crate::ssh::{ensure_not_cancelled, with_client, OPERATION_CANCELLED};
+use crate::ssh::{ensure_not_cancelled, with_long_work_client, OPERATION_CANCELLED};
 use crate::storage::Store;
 use ssh2::{ErrorCode, Sftp};
 use std::collections::HashSet;
@@ -60,11 +60,17 @@ struct Transfer<'a> {
 }
 
 impl<'a> Transfer<'a> {
-    /// Новая передача со своим идентификатором; объём становится известен в
-    /// `begin`.
-    fn new(direction: &'static str, label: &str, report: Report<'a>) -> Self {
+    /// Новая передача; объём становится известен в `begin`. Идентификатором
+    /// служит идентификатор операции: по нему интерфейс находит в очереди
+    /// передачу, к которой относится сообщение. Без операции он свой.
+    fn new(
+        direction: &'static str,
+        label: &str,
+        report: Report<'a>,
+        operation_id: Option<&str>,
+    ) -> Self {
         Self {
-            id: Uuid::new_v4().to_string(),
+            id: operation_id.map_or_else(|| Uuid::new_v4().to_string(), str::to_string),
             direction,
             label: label.to_string(),
             completed_bytes: 0,
@@ -471,9 +477,9 @@ pub fn upload_path(
 ) -> Result<TransferProgress, String> {
     let remote_root = remote_path(remote_directory)?;
     let plan = UploadPlan::read(&resolve_local_path(local_path))?;
-    let mut transfer = Transfer::new("upload", local_path, report);
+    let mut transfer = Transfer::new("upload", local_path, report, operation_id);
     transfer.begin(plan.total_bytes(), plan.total_files());
-    let result = with_client(store, server_id, operation_id, |client, _| {
+    let result = with_long_work_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
         ensure_not_cancelled(cancellation.as_ref())?;
@@ -715,8 +721,13 @@ pub fn download_path(
 ) -> Result<TransferProgress, String> {
     let remote_source = remote_path(remote_source)?;
     let local_target = resolve_local_path(local_target);
-    let mut transfer = Transfer::new("download", &remote_source.to_string_lossy(), report);
-    let result = with_client(store, server_id, operation_id, |client, _| {
+    let mut transfer = Transfer::new(
+        "download",
+        &remote_source.to_string_lossy(),
+        report,
+        operation_id,
+    );
+    let result = with_long_work_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
         download(
@@ -1219,13 +1230,33 @@ mod tests {
         assert_eq!(payload["paths"][0], "/srv/site/index.html");
     }
 
+    /// Сообщения передачи несут идентификатор операции: по нему интерфейс
+    /// находит её в очереди. Без операции идентификатор свой и непустой.
+    #[test]
+    fn a_transfer_is_known_by_the_id_of_its_operation() {
+        let seen = RefCell::new(Vec::new());
+        let report = |progress: &TransferProgress| seen.borrow_mut().push(progress.clone());
+        let mut queued = Transfer::new("upload", "a.txt", &report, Some("operation-7"));
+        queued.begin(10, 1);
+        let mut alone = Transfer::new("upload", "b.txt", &report, None);
+        alone.begin(10, 1);
+
+        let ids: Vec<String> = seen
+            .borrow()
+            .iter()
+            .map(|progress| progress.transfer_id.clone())
+            .collect();
+        assert_eq!(ids[0], "operation-7");
+        assert!(!ids[1].is_empty() && ids[1] != "operation-7");
+    }
+
     /// Передача сообщает о начале, о каждой части и об итоге, с одним и тем же
     /// идентификатором.
     #[test]
     fn a_transfer_reports_its_start_progress_and_end() {
         let seen = RefCell::new(Vec::new());
         let report = |progress: &TransferProgress| seen.borrow_mut().push(progress.clone());
-        let mut transfer = Transfer::new("upload", "/home/me/site", &report);
+        let mut transfer = Transfer::new("upload", "/home/me/site", &report, None);
         transfer.begin(10, 2);
         transfer.advance(4, Path::new("/home/me/site/a"));
         transfer.file_done();
@@ -1252,7 +1283,7 @@ mod tests {
     fn a_failed_transfer_reports_the_error() {
         let seen = RefCell::new(Vec::new());
         let report = |progress: &TransferProgress| seen.borrow_mut().push(progress.clone());
-        let transfer = Transfer::new("download", "/srv/a", &report);
+        let transfer = Transfer::new("download", "/srv/a", &report, None);
         assert_eq!(
             transfer.finish(Err("boom".to_string())).unwrap_err(),
             "boom"
@@ -1286,7 +1317,7 @@ mod live_tests {
         let seen = RefCell::new(Vec::new());
         let report = |progress: &TransferProgress| seen.borrow_mut().push(progress.clone());
         let plan = UploadPlan::read(source).unwrap();
-        let mut transfer = Transfer::new("upload", &source.to_string_lossy(), &report);
+        let mut transfer = Transfer::new("upload", &source.to_string_lossy(), &report, None);
         transfer.begin(plan.total_bytes(), plan.total_files());
         let mut remote = SshRemote::new(client).unwrap();
         let result = upload(
@@ -1489,7 +1520,7 @@ mod live_tests {
         let source = scratch.join("site");
         let tree = local_tree(&source).unwrap();
         let report = |_: &TransferProgress| {};
-        let mut transfer = Transfer::new("upload", "site", &report);
+        let mut transfer = Transfer::new("upload", "site", &report, None);
         let mut remote = SshRemote::new(&mut client).unwrap();
 
         // Ступень записи вызывается напрямую, как если бы проверка прошла до
@@ -1581,7 +1612,7 @@ mod live_tests {
         target: &Path,
     ) -> Result<TransferProgress, String> {
         let report = |_: &TransferProgress| {};
-        let mut transfer = Transfer::new("download", source, &report);
+        let mut transfer = Transfer::new("download", source, &report, None);
         let sftp = client.sftp().unwrap();
         let result = download(
             &sftp,
@@ -1672,7 +1703,7 @@ mod live_tests {
                 cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         };
-        let mut transfer = Transfer::new("download", "src", &report);
+        let mut transfer = Transfer::new("download", "src", &report, None);
         let sftp = client.sftp().unwrap();
         let result = download(
             &sftp,

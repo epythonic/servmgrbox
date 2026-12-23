@@ -7,8 +7,8 @@ use crate::container_runtime::run_container_log_command;
 use crate::models::*;
 use crate::paging::{page, page_limit};
 use crate::ssh::{
-    command_error, quote_shell, with_client, ContainerRuntime, COMMAND_TIMEOUT,
-    LONG_COMMAND_TIMEOUT,
+    command_error, quote_shell, with_client, with_long_work_client, ContainerRuntime,
+    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use serde_json::Value;
@@ -210,7 +210,7 @@ pub fn docker_pull(
     if image.trim().is_empty() {
         return Err("Enter an image name".to_string());
     }
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         let runtime = container_runtime::detect(client)?;
         let command = format!("{} pull {}", runtime.program, quote_shell(image));
         // На медленном канале загрузка образа может молчать минутами.

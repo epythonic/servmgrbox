@@ -8,8 +8,8 @@ use crate::models::ComposeProject;
 use crate::models::ServerProfile;
 use crate::ssh::{
     bounded_output, command_error, is_permission_error, posix_script_command, quote_shell,
-    with_client, ExecOutput, SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
-    MAX_LOG_OUTPUT_BYTES,
+    with_client, with_long_work_client, ExecOutput, SshClient, COMMAND_TIMEOUT,
+    LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
 use crate::sudo::run_as;
@@ -84,13 +84,18 @@ pub fn compose_action(
     if let Some(service) = request.service {
         validate_simple_name(service, "service")?;
     }
-    with_client(store, server_id, operation_id, |client, profile| {
-        if request.action == "logs" {
+    // Журнал — чтение, и ждать за сборкой или передачей файла ему незачем.
+    // Остальное меняет проект и может идти минутами: для этого у сервера
+    // отдельное соединение.
+    if request.action == "logs" {
+        with_client(store, server_id, operation_id, |client, profile| {
             compose_logs(client, profile, store, request)
-        } else {
+        })
+    } else {
+        with_long_work_client(store, server_id, operation_id, |client, profile| {
             change_compose(client, profile, store, request)
-        }
-    })
+        })
+    }
 }
 
 /// Читает журнал проекта: сначала от пользователя соединения, при отказе — от

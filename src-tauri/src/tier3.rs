@@ -1,6 +1,7 @@
 use crate::models::*;
 use crate::ssh::{
-    bounded_output, command_error, with_client, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
+    bounded_output, command_error, with_client, with_long_work_client, LONG_COMMAND_TIMEOUT,
+    MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
 use crate::sudo::execute_privileged_long;
@@ -111,7 +112,7 @@ pub fn quick_action(
         "install-tools" => "if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y curl git htop jq; elif command -v dnf >/dev/null 2>&1; then dnf install -y curl git htop jq; elif command -v yum >/dev/null 2>&1; then yum install -y curl git htop jq; elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install curl git htop jq; elif command -v pacman >/dev/null 2>&1; then pacman -S --needed --noconfirm curl git htop jq; elif command -v apk >/dev/null 2>&1; then apk add curl git htop jq; else echo 'No supported package manager is installed (APT, DNF, YUM, Zypper, Pacman, or APK)' >&2; exit 69; fi",
         _ => return Err("Unsupported server action".to_string()),
     };
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         execute_privileged_long(client, profile, store, command)
     })
 }
@@ -125,7 +126,7 @@ pub fn run_command(
     if command.trim().is_empty() || command.len() > 20_000 {
         return Err("Enter a command no larger than 20 KB".to_string());
     }
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         let output = client.exec(command)?;
         Ok(CommandResult {
             server_id: server_id.to_string(),

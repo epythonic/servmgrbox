@@ -34,9 +34,107 @@ const HOST_KEY_MISMATCH: &str = "HOST_KEY_MISMATCH:";
 const HOST_KEY_UNKNOWN: &str = "HOST_KEY_UNKNOWN:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
-struct CachedClient {
+/// Для чего открыто соединение сервера. У каждого назначения своё соединение,
+/// поэтому долгая работа не задерживает экраны: команда держит соединение всё
+/// время, пока выполняется.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ConnectionUse {
+    /// Чтения и короткие действия экранов.
+    Screens,
+    /// Передача файлов, пакеты, Compose, загрузка образа, произвольные команды.
+    LongWork,
+}
+
+/// Соединение из кэша и профиль, с которым оно открыто.
+struct Cached<C> {
     profile_key: String,
-    client: Arc<Mutex<SshClient>>,
+    client: Arc<Mutex<C>>,
+}
+
+/// Открытые соединения по паре «сервер, назначение». Тип соединения —
+/// параметр, чтобы правила кэша проверялись тестами без сети.
+struct ConnectionCache<C> {
+    entries: HashMap<(String, ConnectionUse), Cached<C>>,
+}
+
+impl<C> ConnectionCache<C> {
+    /// Пустой кэш.
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Соединение сервера для этого назначения, если оно открыто с тем же
+    /// профилем. Соединение с прежним профилем из кэша убирается: адрес или
+    /// вход изменились.
+    fn reusable(
+        &mut self,
+        server_id: &str,
+        purpose: ConnectionUse,
+        profile_key: &str,
+    ) -> Option<Arc<Mutex<C>>> {
+        let slot = (server_id.to_string(), purpose);
+        if self
+            .entries
+            .get(&slot)
+            .is_some_and(|cached| cached.profile_key != profile_key)
+        {
+            self.entries.remove(&slot);
+        }
+        self.entries.get(&slot).map(|cached| cached.client.clone())
+    }
+
+    /// Запоминает новое соединение вместо прежнего.
+    fn remember(
+        &mut self,
+        server_id: &str,
+        purpose: ConnectionUse,
+        profile_key: String,
+        client: Arc<Mutex<C>>,
+    ) {
+        self.entries.insert(
+            (server_id.to_string(), purpose),
+            Cached {
+                profile_key,
+                client,
+            },
+        );
+    }
+
+    /// Убирает соединение, если в кэше всё ещё оно: пока команда работала, его
+    /// могли заменить новым.
+    fn forget(
+        &mut self,
+        server_id: &str,
+        purpose: ConnectionUse,
+        profile_key: &str,
+        client: &Arc<Mutex<C>>,
+    ) {
+        let slot = (server_id.to_string(), purpose);
+        if self.entries.get(&slot).is_some_and(|cached| {
+            cached.profile_key == profile_key && Arc::ptr_eq(&cached.client, client)
+        }) {
+            self.entries.remove(&slot);
+        }
+    }
+
+    /// Забирает из кэша все соединения сервера.
+    fn take_server(&mut self, server_id: &str) -> Vec<Arc<Mutex<C>>> {
+        [ConnectionUse::Screens, ConnectionUse::LongWork]
+            .into_iter()
+            .filter_map(|purpose| self.entries.remove(&(server_id.to_string(), purpose)))
+            .map(|cached| cached.client)
+            .collect()
+    }
+
+    /// Забирает из кэша все соединения.
+    fn take_all(&mut self) -> Vec<Arc<Mutex<C>>> {
+        self.entries
+            .drain()
+            .map(|(_, cached)| cached.client)
+            .collect()
+    }
 }
 
 struct OperationState {
@@ -55,11 +153,11 @@ impl OperationHandle {
     }
 }
 
-static CONNECTIONS: OnceLock<Mutex<HashMap<String, CachedClient>>> = OnceLock::new();
+static CONNECTIONS: OnceLock<Mutex<ConnectionCache<SshClient>>> = OnceLock::new();
 static OPERATIONS: OnceLock<Mutex<HashMap<String, OperationState>>> = OnceLock::new();
 
-fn connections() -> &'static Mutex<HashMap<String, CachedClient>> {
-    CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+fn connections() -> &'static Mutex<ConnectionCache<SshClient>> {
+    CONNECTIONS.get_or_init(|| Mutex::new(ConnectionCache::new()))
 }
 
 fn operations() -> &'static Mutex<HashMap<String, OperationState>> {
@@ -994,9 +1092,54 @@ pub fn replace_host_key(
     KnownHosts::replace(store.known_hosts_path()?, host, port, &key)
 }
 
+/// Выполняет чтение или короткое действие на соединении экранов. Соединение
+/// открывается при первом обращении и держится до отключения сервера.
 pub fn with_client<T, F>(
     store: &Store,
     server_id: &str,
+    operation_id: Option<&str>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+{
+    with_cached_client(
+        store,
+        server_id,
+        ConnectionUse::Screens,
+        operation_id,
+        operation,
+    )
+}
+
+/// Выполняет долгую работу на отдельном соединении сервера: пока она идёт,
+/// экраны того же сервера продолжают читать и действовать. Две долгие команды
+/// одного сервера ждут друг друга.
+pub fn with_long_work_client<T, F>(
+    store: &Store,
+    server_id: &str,
+    operation_id: Option<&str>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+{
+    with_cached_client(
+        store,
+        server_id,
+        ConnectionUse::LongWork,
+        operation_id,
+        operation,
+    )
+}
+
+/// Берёт соединение сервера для этого назначения, проверяет, что оно живо,
+/// и выполняет на нём операцию. Отменённая операция отвечает
+/// `OPERATION_CANCELLED`, если не начала замену на сервере.
+fn with_cached_client<T, F>(
+    store: &Store,
+    server_id: &str,
+    purpose: ConnectionUse,
     operation_id: Option<&str>,
     operation: F,
 ) -> Result<T, String>
@@ -1018,6 +1161,7 @@ where
         match cached_client(
             store,
             server_id,
+            purpose,
             &profile,
             operation_handle.as_ref().map(|handle| &handle.cancelled),
         ) {
@@ -1051,7 +1195,7 @@ where
                         usable
                     };
                     if !usable {
-                        invalidate_cached(server_id, &profile_key, &client);
+                        invalidate_cached(server_id, purpose, &profile_key, &client);
                         last_error =
                             Some("The cached SSH connection is no longer usable".to_string());
                         if attempt == 0 {
@@ -1114,7 +1258,9 @@ where
         (result, connection_usable)
     };
     match &result {
-        Err(_) if !connection_usable => invalidate_cached(server_id, &profile_key, &client),
+        Err(_) if !connection_usable => {
+            invalidate_cached(server_id, purpose, &profile_key, &client);
+        }
         Ok(_) => {
             let _ = store.mark_connected(server_id);
         }
@@ -1156,31 +1302,32 @@ pub fn cancel_operation(operation_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Закрывает оба соединения сервера. Соединение, занятое командой, из кэша
+/// убирается, но не рвётся: команда доходит до конца, и только потом оно
+/// закрывается. Изменяющую команду нельзя обрывать на полпути.
 pub fn disconnect_server(server_id: &str) -> Result<(), String> {
-    let cached = connections()
+    let clients = connections()
         .lock()
         .map_err(|_| "SSH connection lock was poisoned".to_string())?
-        .remove(server_id);
-    if let Some(cached) = cached {
-        if let Ok(client) = cached.client.try_lock() {
-            let _ = client.disconnect();
-        }
-    }
+        .take_server(server_id);
+    disconnect_idle(clients);
     Ok(())
 }
 
+/// Закрывает соединения всех серверов; занятые доводят свою команду до конца.
 pub fn disconnect_all() {
-    let cached = connections().lock().map(|mut clients| {
-        clients
-            .drain()
-            .map(|(_, cached)| cached)
-            .collect::<Vec<_>>()
-    });
-    let Ok(cached) = cached else {
-        return;
-    };
-    for cached in cached {
-        if let Ok(client) = cached.client.try_lock() {
+    if let Ok(mut cache) = connections().lock() {
+        let clients = cache.take_all();
+        drop(cache);
+        disconnect_idle(clients);
+    }
+}
+
+/// Рвёт свободные соединения. Занятое закроется само, когда команда отпустит
+/// последнюю ссылку на него.
+fn disconnect_idle(clients: Vec<Arc<Mutex<SshClient>>>) {
+    for client in clients {
+        if let Ok(client) = client.try_lock() {
             let _ = client.disconnect();
         }
     }
@@ -1290,9 +1437,12 @@ pub(crate) fn profile_key(profile: &ServerProfile) -> String {
     )
 }
 
+/// Соединение сервера для этого назначения: из кэша или новое. Второе значение
+/// говорит, что соединение взято из кэша и его надо проверить перед работой.
 fn cached_client(
     store: &Store,
     server_id: &str,
+    purpose: ConnectionUse,
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
 ) -> Result<(Arc<Mutex<SshClient>>, bool), String> {
@@ -1300,15 +1450,10 @@ fn cached_client(
     if let Some(client) = connections()
         .lock()
         .map_err(|_| "SSH connection lock was poisoned".to_string())?
-        .get(server_id)
-        .and_then(|cached| (cached.profile_key == key).then(|| cached.client.clone()))
+        .reusable(server_id, purpose, &key)
     {
         return Ok((client, true));
     }
-    connections()
-        .lock()
-        .map_err(|_| "SSH connection lock was poisoned".to_string())?
-        .remove(server_id);
     let client = Arc::new(Mutex::new(SshClient::connect_with_cancellation(
         profile,
         cancellation,
@@ -1317,13 +1462,7 @@ fn cached_client(
     connections()
         .lock()
         .map_err(|_| "SSH connection lock was poisoned".to_string())?
-        .insert(
-            server_id.to_string(),
-            CachedClient {
-                profile_key: key,
-                client: client.clone(),
-            },
-        );
+        .remember(server_id, purpose, key, client.clone());
     Ok((client, false))
 }
 
@@ -1343,18 +1482,16 @@ fn lock_client<'a>(
     }
 }
 
+/// Убирает из кэша соединение, которое перестало отвечать, если его ещё не
+/// заменили новым.
 fn invalidate_cached(
     server_id: &str,
+    purpose: ConnectionUse,
     expected_profile_key: &str,
     expected_client: &Arc<Mutex<SshClient>>,
 ) {
     if let Ok(mut clients) = connections().lock() {
-        if clients.get(server_id).is_some_and(|cached| {
-            cached.profile_key == expected_profile_key
-                && Arc::ptr_eq(&cached.client, expected_client)
-        }) {
-            clients.remove(server_id);
-        }
+        clients.forget(server_id, purpose, expected_profile_key, expected_client);
     }
 }
 
@@ -1608,6 +1745,84 @@ mod tests {
         assert_eq!(settle(Ok("saved"), false, None), Ok("saved"));
     }
 
+    /// У экранов и у долгой работы разные соединения, и каждое берётся из кэша
+    /// повторно.
+    #[test]
+    fn each_use_of_a_server_has_its_own_connection() {
+        let mut cache = ConnectionCache::new();
+        let screens = Arc::new(Mutex::new(1));
+        let long_work = Arc::new(Mutex::new(2));
+        cache.remember("a", ConnectionUse::Screens, "key".into(), screens.clone());
+        cache.remember(
+            "a",
+            ConnectionUse::LongWork,
+            "key".into(),
+            long_work.clone(),
+        );
+
+        let found = |cache: &mut ConnectionCache<i32>, server: &str, purpose| {
+            cache.reusable(server, purpose, "key")
+        };
+        assert!(Arc::ptr_eq(
+            &found(&mut cache, "a", ConnectionUse::Screens).unwrap(),
+            &screens
+        ));
+        assert!(Arc::ptr_eq(
+            &found(&mut cache, "a", ConnectionUse::LongWork).unwrap(),
+            &long_work
+        ));
+        assert!(found(&mut cache, "b", ConnectionUse::Screens).is_none());
+    }
+
+    /// Соединение, открытое с прежним адресом или входом, больше не выдаётся.
+    #[test]
+    fn a_connection_of_a_changed_profile_is_not_reused() {
+        let mut cache = ConnectionCache::new();
+        cache.remember(
+            "a",
+            ConnectionUse::Screens,
+            "old".into(),
+            Arc::new(Mutex::new(1)),
+        );
+        assert!(cache.reusable("a", ConnectionUse::Screens, "new").is_none());
+        assert!(cache.reusable("a", ConnectionUse::Screens, "old").is_none());
+    }
+
+    /// Отказавшее соединение убирается, только если его ещё не заменили.
+    #[test]
+    fn only_the_same_connection_is_forgotten() {
+        let mut cache = ConnectionCache::new();
+        let broken = Arc::new(Mutex::new(1));
+        let fresh = Arc::new(Mutex::new(2));
+        cache.remember("a", ConnectionUse::Screens, "key".into(), fresh.clone());
+        cache.forget("a", ConnectionUse::Screens, "key", &broken);
+        assert!(cache.reusable("a", ConnectionUse::Screens, "key").is_some());
+        cache.forget("a", ConnectionUse::LongWork, "key", &fresh);
+        assert!(cache.reusable("a", ConnectionUse::Screens, "key").is_some());
+        cache.forget("a", ConnectionUse::Screens, "key", &fresh);
+        assert!(cache.reusable("a", ConnectionUse::Screens, "key").is_none());
+    }
+
+    /// Отключение сервера забирает оба его соединения и не трогает чужие.
+    #[test]
+    fn disconnecting_takes_both_connections_of_one_server() {
+        let mut cache = ConnectionCache::new();
+        for (server, purpose) in [
+            ("a", ConnectionUse::Screens),
+            ("a", ConnectionUse::LongWork),
+            ("b", ConnectionUse::Screens),
+        ] {
+            cache.remember(server, purpose, "key".into(), Arc::new(Mutex::new(0)));
+        }
+        assert_eq!(cache.take_server("a").len(), 2);
+        assert!(cache
+            .reusable("a", ConnectionUse::LongWork, "key")
+            .is_none());
+        assert!(cache.reusable("b", ConnectionUse::Screens, "key").is_some());
+        assert_eq!(cache.take_all().len(), 1);
+        assert!(cache.reusable("b", ConnectionUse::Screens, "key").is_none());
+    }
+
     /// Вопрос о ключе промежуточного сервера доходит до интерфейса, а обычная
     /// ошибка называет этот сервер.
     #[test]
@@ -1808,6 +2023,92 @@ pub(crate) mod live_tests {
     /// Отпечаток из вопроса о новом или изменившемся ключе.
     fn asked(error: &str, marker: &str) -> serde_json::Value {
         serde_json::from_str(error.strip_prefix(marker).expect(error)).unwrap()
+    }
+
+    /// Порт, с которого пришло соединение: по нему соединения отличают друг от друга.
+    fn source_port(client: &mut SshClient) -> Result<String, String> {
+        let printed = client.exec_ok("echo \"$SSH_CONNECTION\"")?;
+        Ok(printed
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// У долгой работы своё соединение, и оба берутся из кэша повторно.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_long_work_has_a_connection_of_its_own() {
+        let live = Live::new();
+        let server = live.trusted_server(PLAIN);
+        let screens = || {
+            with_client(&live.store, &server.id, None, |client, _| {
+                source_port(client)
+            })
+        };
+        let long_work = || {
+            with_long_work_client(&live.store, &server.id, None, |client, _| {
+                source_port(client)
+            })
+        };
+
+        let (first, second) = (screens().unwrap(), long_work().unwrap());
+        assert!(!first.is_empty() && !second.is_empty());
+        assert_ne!(first, second);
+        assert_eq!(screens().unwrap(), first);
+        assert_eq!(long_work().unwrap(), second);
+
+        disconnect_server(&server.id).unwrap();
+        assert_ne!(screens().unwrap(), first);
+        assert_ne!(long_work().unwrap(), second);
+        disconnect_server(&server.id).unwrap();
+    }
+
+    /// Пока идёт долгая команда, экран того же сервера получает ответ сразу.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_read_does_not_wait_for_long_work() {
+        let live = Live::new();
+        let server = live.trusted_server(PLAIN);
+        std::thread::scope(|scope| {
+            let long = scope.spawn(|| {
+                with_long_work_client(&live.store, &server.id, None, |client, _| {
+                    client.exec_ok("sleep 3; echo finished")
+                })
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            let started = Instant::now();
+            let read = with_client(&live.store, &server.id, None, |client, _| {
+                client.exec_ok("echo read")
+            });
+            assert_eq!(read.unwrap().trim(), "read");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(long.join().unwrap().unwrap().trim(), "finished");
+        });
+        disconnect_server(&server.id).unwrap();
+    }
+
+    /// Отключение сервера не обрывает команду, которая уже выполняется.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_running_command_survives_a_disconnect() {
+        let live = Live::new();
+        let server = live.trusted_server(PLAIN);
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| {
+                with_client(&live.store, &server.id, None, |client, _| {
+                    client.exec_ok("sleep 2; echo finished")
+                })
+            });
+            std::thread::sleep(Duration::from_millis(700));
+            disconnect_server(&server.id).unwrap();
+            assert_eq!(running.join().unwrap().unwrap().trim(), "finished");
+        });
+        disconnect_server(&server.id).unwrap();
     }
 
     /// Любой записанный тип ключа подходит, а остальные случаи отвечают так же,

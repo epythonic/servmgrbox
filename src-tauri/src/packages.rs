@@ -2,7 +2,7 @@
 
 use crate::models::*;
 use crate::paging::{page, page_limit};
-use crate::ssh::{detect_capabilities, quote_shell, with_client};
+use crate::ssh::{detect_capabilities, quote_shell, with_client, with_long_work_client};
 use crate::storage::Store;
 use crate::sudo::execute_privileged_long;
 
@@ -145,7 +145,8 @@ pub fn package_action(
         }
         _ => return Err("Unsupported package action".to_string()),
     };
-    with_client(store, server_id, operation_id, |client, profile| {
+    // Отдельное соединение: пока идёт apt-get, экраны сервера не ждут.
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         // apt-get update/upgrade может молчать по нескольку минут.
         execute_privileged_long(client, profile, store, &command)
     })
