@@ -1,5 +1,5 @@
+use crate::logs;
 use crate::models::{LogStreamEvent, LogStreamRequest, LogStreamStarted};
-use crate::providers;
 use crate::ssh::{command_error, is_permission_error, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
 use crate::sudo::root_access;
@@ -35,10 +35,8 @@ pub fn start(
         .to_string();
     let profile = store.get_server(&request.server_id)?;
     let mut client = SshClient::connect_with_cancellation(&profile, None, &store)?;
-    let direct_command =
-        providers::log_command(&mut client, &profile, &store, &request.logs, true)?;
-    let access_command =
-        providers::log_access_command(&mut client, &profile, &store, &request.logs)?;
+    let direct_command = logs::log_command(&mut client, &profile, &store, &request.logs, true)?;
+    let access_command = logs::log_access_command(&mut client, &profile, &store, &request.logs)?;
     let probe = client.exec(&access_command)?;
     let (command, input) = if probe.exit_code == 0 {
         (direct_command, None)

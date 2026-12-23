@@ -7,8 +7,8 @@
 
 use crate::models::ServerProfile;
 use crate::ssh::{
-    command_error, detect_capabilities, is_permission_error, is_permission_message, quote_shell,
-    ContainerRuntime, ExecOutput, SshClient, COMMAND_TIMEOUT,
+    bounded_output, command_error, detect_capabilities, is_permission_error, is_permission_message,
+    quote_shell, ContainerRuntime, ExecOutput, SshClient, COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
 use crate::sudo::{self, RootMethod};
@@ -264,6 +264,73 @@ pub(crate) fn terminal_command(
     ))
 }
 
+/// Читает журнал или описание через Docker или Podman с правами, которые
+/// нужны этой среде.
+pub(crate) fn run_container_log_command(
+    client: &mut crate::ssh::SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    command: &str,
+) -> Result<String, String> {
+    let output = run(
+        client,
+        profile,
+        store,
+        runtime,
+        command,
+        Some(MAX_LOG_OUTPUT_BYTES),
+        COMMAND_TIMEOUT,
+    )?;
+    if output.exit_code == 0 {
+        Ok(bounded_output(output.stdout))
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+/// Команда Compose для проекта через ту программу, которая есть на сервере.
+pub(crate) fn compose_command(path: &str, args: &str) -> String {
+    let path = quote_shell(path);
+    format!(
+        "if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then docker compose -f {path} {args}; elif command -v docker-compose >/dev/null 2>&1; then docker-compose -f {path} {args}; elif command -v podman-compose >/dev/null 2>&1; then podman-compose -f {path} {args}; else echo 'Docker Compose is unavailable' >&2; exit 127; fi"
+    )
+}
+
+/// Фильтр времени в записи, понятной Docker. `None`, если он не задан.
+fn docker_since_argument(since: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = since.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value
+        .chars()
+        .any(|character| matches!(character, '\0' | '\n' | '\r'))
+    {
+        return Err("Invalid log time filter".to_string());
+    }
+    let value = match value {
+        "1 hour ago" => "1h".to_string(),
+        "today" => "today".to_string(),
+        _ => value.to_string(),
+    };
+    Ok(Some(value))
+}
+
+/// Фильтр времени для `--since`, готовый для команды. Начало сегодняшнего дня
+/// вычисляет сервер по своим часам.
+pub(crate) fn docker_since_shell_argument(since: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = docker_since_argument(since)? else {
+        return Ok(None);
+    };
+    if value == "today" {
+        return Ok(Some(
+            "\"$(date '+%Y-%m-%dT00:00:00%z' | sed 's/\\([+-][0-9][0-9]\\)\\([0-9][0-9]\\)$/\\1:\\2/')\""
+                .to_string(),
+        ));
+    }
+    Ok(Some(quote_shell(&value)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +379,22 @@ mod tests {
         assert_eq!(
             find_shell(|_| Ok(output(1, "no such container"))),
             Err("no such container".to_string())
+        );
+    }
+
+    /// Фильтр времени: «сегодня» считает сервер, остальное экранируется.
+    #[test]
+    fn the_time_filter_is_quoted() {
+        assert_eq!(docker_since_shell_argument(None), Ok(None));
+        assert_eq!(docker_since_shell_argument(Some(" ")), Ok(None));
+        assert_eq!(
+            docker_since_shell_argument(Some("2h; id")),
+            Ok(Some("'2h; id'".to_string()))
+        );
+        let today = docker_since_shell_argument(Some("today")).unwrap().unwrap();
+        assert!(
+            today.starts_with("\"$(date '+%Y-%m-%dT00:00:00%z'"),
+            "{today}"
         );
     }
 }

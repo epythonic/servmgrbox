@@ -59,15 +59,17 @@ Current state:
 | `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
 | `container_runtime.rs` | Docker or Podman and the rights they need |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
-| `accounts.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `authorized_keys.rs`, `firewall.rs`, `compose.rs` | sections already moved into their own modules; use them as the example |
-| `providers.rs`, `tier3.rs` | the remaining sections: processes, services, files, Docker and the rest |
+| `overview.rs`, `processes.rs`, `services.rs`, `packages.rs`, `containers.rs`, `compose.rs`, `logs.rs`, `ports.rs`, `file_browser.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `accounts.rs`, `authorized_keys.rs`, `firewall.rs`, `disk.rs` | sections, one module each |
+| `tier3.rs` | updates, quick actions, running a command; not split yet |
+| `paging.rs` | splitting long lists into pages |
 | `cron_schedule.rs` | cron schedules: validation and the next run |
 | `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
 | `credentials.rs`, `storage.rs`, `models.rs` | secrets, SQLite, models |
 
 Rules:
 
-- `providers.rs` (2500+ lines) and `tier3.rs` do not grow. A new section is a new module named after what it does (`firewall.rs`, `packages.rs`); when you change an old section substantially, move it into its own module.
+- One section is one module named after what it does (`firewall.rs`, `packages.rs`). `tier3.rs` does not grow; when you change its code substantially, move it into its own module.
+- Code that several sections need goes one layer down (`container_runtime.rs`, `ssh.rs`, `paging.rs`), not into another section.
 - A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`.
 - Layers: command → section module → `container_runtime.rs` → `sudo.rs` / `remote_write.rs` → `ssh.rs`. Section modules do not depend on each other or on Tauri.
 - Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.

@@ -1482,6 +1482,18 @@ pub fn quote_shell(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Проверяет имя службы systemd перед подстановкой в команду.
+pub(crate) fn validate_unit_name(value: &str) -> Result<(), String> {
+    if value.trim().is_empty()
+        || value.chars().any(|character| {
+            character.is_whitespace() || character == ';' || character == '&' || character == '|'
+        })
+    {
+        return Err("Invalid systemd service name".to_string());
+    }
+    Ok(())
+}
+
 pub fn expand_path(value: &str) -> PathBuf {
     if let Some(rest) = value.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -1670,6 +1682,21 @@ mod tests {
         assert!(!append_output(&mut buffer, &[0u8; 4096], None));
         assert_eq!(buffer.len(), 4096);
     }
+
+    /// Имя службы не может нести с собой вторую команду.
+    #[test]
+    fn unit_names_cannot_carry_a_command() {
+        for name in [
+            "ssh.service",
+            "getty@tty1.service",
+            r"dev-disk-by\x2did.swap",
+        ] {
+            assert!(validate_unit_name(name).is_ok(), "{name}");
+        }
+        for name in ["", " ", "a b", "a;b", "a&b", "a|b", "a\nb"] {
+            assert!(validate_unit_name(name).is_err(), "{name:?}");
+        }
+    }
 }
 
 /// Проверка ключей на настоящих серверах; запуск описан в
@@ -1691,6 +1718,13 @@ pub(crate) mod live_tests {
         pub store: Store,
         dir: PathBuf,
         known_hosts: PathBuf,
+    }
+
+    /// Хранилище с профилем `sbx-alpine-fw` и его идентификатор.
+    pub(crate) fn fw_server() -> (Live, String) {
+        let live = Live::new();
+        let server = live.trusted_server(2224);
+        (live, server.id)
     }
 
     impl Live {

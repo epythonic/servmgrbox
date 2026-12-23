@@ -202,11 +202,19 @@ servmgrbox/
 │   │   ├── cron_jobs.rs      # sarcini cron
 │   │   ├── cron_schedule.rs  # verificarea programărilor cron, următoarea rulare
 │   │   ├── authorized_keys.rs # chei SSH
-│   │   ├── providers.rs      # sumar, procese, servicii, fișiere, Docker, pachete, loguri
+│   │   ├── overview.rs       # conectarea și sumarul
+│   │   ├── processes.rs      # procese
+│   │   ├── services.rs       # servicii systemd
+│   │   ├── packages.rs       # pachete APT
+│   │   ├── containers.rs     # containere, imagini, volume și rețele Docker și Podman
+│   │   ├── logs.rs           # jurnale de sistem, containere și fișiere
+│   │   ├── ports.rs          # porturi deschise
+│   │   ├── file_browser.rs   # lista fișierelor și acțiuni asupra lor
+│   │   ├── paging.rs         # împărțirea listelor lungi în pagini
 │   │   ├── firewall.rs       # firewall: activare cu revenire automată, reguli
 │   │   ├── accounts.rs       # utilizatori și grupuri
 │   │   ├── compose.rs        # proiecte Docker Compose
-│   │   ├── tier3.rs          # Compose, actualizări, acțiuni rapide
+│   │   ├── tier3.rs          # actualizări, acțiuni rapide
 │   │   ├── disk.rs           # analiza spațiului pe disc
 │   │   ├── terminal.rs       # terminale
 │   │   ├── log_stream.rs     # loguri în timp real
@@ -229,9 +237,9 @@ servmgrbox/
 - [x] Nume și identificator proprii
 - [x] Actualizarea dependențelor cu vulnerabilități cunoscute
 - [ ] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
-- [ ] SOCKS5 pe macOS: acum nu funcționează
+- [x] SOCKS5 pe macOS
 - [ ] Teste automate și CI
-- [ ] Împărțirea `providers.rs` în module
+- [x] Împărțirea `providers.rs` în module
 - [ ] Mutarea interfeței pe Vue 3, ecran cu ecran
 - [ ] Programe de instalare proprii
 

@@ -202,11 +202,19 @@ servmgrbox/
 │   │   ├── cron_jobs.rs      # cron jobs
 │   │   ├── cron_schedule.rs  # validating cron schedules, the next run
 │   │   ├── authorized_keys.rs # SSH keys
-│   │   ├── providers.rs      # overview, processes, services, files, Docker, packages, logs
+│   │   ├── overview.rs       # connecting and the overview
+│   │   ├── processes.rs      # processes
+│   │   ├── services.rs       # systemd services
+│   │   ├── packages.rs       # APT packages
+│   │   ├── containers.rs     # Docker and Podman containers, images, volumes, networks
+│   │   ├── logs.rs           # system, container and file logs
+│   │   ├── ports.rs          # open ports
+│   │   ├── file_browser.rs   # the file list and actions on files
+│   │   ├── paging.rs         # splitting long lists into pages
 │   │   ├── firewall.rs       # firewall: enabling with a rollback, rules
 │   │   ├── accounts.rs       # users and groups
 │   │   ├── compose.rs        # Docker Compose projects
-│   │   ├── tier3.rs          # Compose, updates, quick actions
+│   │   ├── tier3.rs          # updates, quick actions
 │   │   ├── disk.rs           # disk usage
 │   │   ├── terminal.rs       # terminals
 │   │   ├── log_stream.rs     # live logs
@@ -229,9 +237,9 @@ servmgrbox/
 - [x] Its own name and identifier
 - [x] Update the dependencies with known vulnerabilities
 - [ ] Fix the bugs that can cost access or data
-- [ ] SOCKS5 on macOS: does not work now
+- [x] SOCKS5 on macOS
 - [ ] Automated tests and CI
-- [ ] Split `providers.rs` into modules
+- [x] Split `providers.rs` into modules
 - [ ] Move the interface to Vue 3, one screen at a time
 - [ ] Its own installer builds
 

@@ -3,10 +3,9 @@
 //! Нужен ли root, выясняется до действия, и действие запускается не больше
 //! одного раза (`docs/AUDIT.md`, пункт 1.9).
 
-use crate::container_runtime::find_shell;
+use crate::container_runtime::{compose_command, docker_since_shell_argument, find_shell};
 use crate::models::ComposeProject;
 use crate::models::ServerProfile;
-use crate::providers::docker_since_shell_argument;
 use crate::ssh::{
     bounded_output, command_error, is_permission_error, posix_script_command, quote_shell,
     with_client, ExecOutput, SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
@@ -243,14 +242,6 @@ fn validate_simple_name(value: &str, label: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-/// Команда Compose для проекта через ту программу, которая есть на сервере.
-pub(crate) fn compose_command(path: &str, args: &str) -> String {
-    let path = quote_shell(path);
-    format!(
-        "if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then docker compose -f {path} {args}; elif command -v docker-compose >/dev/null 2>&1; then docker-compose -f {path} {args}; elif command -v podman-compose >/dev/null 2>&1; then podman-compose -f {path} {args}; else echo 'Docker Compose is unavailable' >&2; exit 127; fi"
-    )
 }
 
 /// Значение после маркера и табуляции, если строка с него начинается.

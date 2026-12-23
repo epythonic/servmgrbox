@@ -2,18 +2,26 @@ mod accounts;
 mod authorized_keys;
 mod compose;
 mod container_runtime;
+mod containers;
 mod credentials;
 mod cron_jobs;
 mod cron_schedule;
 mod disk;
+mod file_browser;
 mod file_editor;
 mod file_transfer;
 mod firewall;
 mod known_hosts;
 mod log_stream;
+mod logs;
 mod models;
-mod providers;
+mod overview;
+mod packages;
+mod paging;
+mod ports;
+mod processes;
 mod remote_write;
+mod services;
 mod ssh;
 mod storage;
 mod sudo;
@@ -389,7 +397,7 @@ fn get_packages(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<PackagePage, AppError> {
-    Ok(providers::packages(
+    Ok(packages::packages(
         &state.store,
         &server_id,
         &query,
@@ -407,7 +415,7 @@ fn get_package_details(
     name: String,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::package_details(
+    Ok(packages::package_details(
         &state.store,
         &server_id,
         &name,
@@ -423,7 +431,7 @@ fn package_action(
     name: Option<String>,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::package_action(
+    Ok(packages::package_action(
         &state.store,
         &server_id,
         &action,
@@ -822,7 +830,7 @@ fn connect_server(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ServerConnection, AppError> {
-    Ok(providers::connect(
+    Ok(overview::connect(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -869,7 +877,7 @@ fn get_dashboard(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<DashboardCard>, AppError> {
-    Ok(providers::dashboard(
+    Ok(overview::dashboard(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -910,7 +918,7 @@ fn get_processes(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<Page<ProcessInfo>, AppError> {
-    Ok(providers::processes(
+    Ok(processes::processes(
         &state.store,
         &server_id,
         offset,
@@ -927,7 +935,7 @@ fn signal_process(
     force: bool,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::signal_process(
+    Ok(processes::signal_process(
         &state.store,
         &server_id,
         pid,
@@ -944,7 +952,7 @@ fn get_services(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<Page<ServiceInfo>, AppError> {
-    Ok(providers::services(
+    Ok(services::services(
         &state.store,
         &server_id,
         offset,
@@ -960,7 +968,7 @@ fn get_service_details(
     service: String,
     operation_id: Option<String>,
 ) -> Result<ServiceDetails, AppError> {
-    Ok(providers::service_details(
+    Ok(services::service_details(
         &state.store,
         &server_id,
         &service,
@@ -976,7 +984,7 @@ fn service_action(
     action: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::service_action(
+    Ok(services::service_action(
         &state.store,
         &server_id,
         &service,
@@ -994,7 +1002,7 @@ fn get_docker(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<DockerPage, AppError> {
-    Ok(providers::docker_snapshot(
+    Ok(containers::docker_snapshot(
         &state.store,
         &server_id,
         &section,
@@ -1012,7 +1020,7 @@ fn docker_action(
     target: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::docker_action(
+    Ok(containers::docker_action(
         &state.store,
         &server_id,
         &action,
@@ -1028,7 +1036,7 @@ fn container_exec(
     container: String,
     operation_id: Option<String>,
 ) -> Result<ContainerExec, AppError> {
-    Ok(providers::container_exec(
+    Ok(containers::container_exec(
         &state.store,
         &server_id,
         &container,
@@ -1044,7 +1052,7 @@ fn docker_inspect(
     kind: String,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::docker_inspect(
+    Ok(containers::docker_inspect(
         &state.store,
         &server_id,
         &target,
@@ -1060,7 +1068,7 @@ fn docker_pull(
     image: String,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::docker_pull(
+    Ok(containers::docker_pull(
         &state.store,
         &server_id,
         &image,
@@ -1075,7 +1083,7 @@ fn docker_create(
     input: DockerCreateInput,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::docker_create(
+    Ok(containers::docker_create(
         &state.store,
         &server_id,
         &input,
@@ -1090,7 +1098,7 @@ fn get_logs(
     request: LogsRequest,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::logs(
+    Ok(logs::logs(
         &state.store,
         &server_id,
         &request,
@@ -1104,7 +1112,7 @@ fn get_log_files(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<String>, AppError> {
-    Ok(providers::log_files(
+    Ok(logs::log_files(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -1138,7 +1146,7 @@ fn get_ports(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<Page<PortInfo>, AppError> {
-    Ok(providers::ports(
+    Ok(ports::ports(
         &state.store,
         &server_id,
         offset,
@@ -1154,7 +1162,7 @@ fn list_remote_files(
     request: RemotePathRequest,
     operation_id: Option<String>,
 ) -> Result<Page<RemoteFile>, AppError> {
-    Ok(providers::list_files(
+    Ok(file_browser::list_files(
         &state.store,
         &server_id,
         &request,
@@ -1213,7 +1221,7 @@ fn remote_file_action(
     mode: Option<String>,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::file_action(
+    Ok(file_browser::file_action(
         &state.store,
         &server_id,
         &action,
