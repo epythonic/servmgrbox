@@ -22,14 +22,17 @@ case "$section" in
   *) printf 'Unknown container resource section\n' >&2; exit 64 ;;
 esac
 
+is_podman=
 format='{{json .}}'
 stats_format=$format
 # Podman отвечает на `{{json .}}` иначе, чем Docker, и в каждой версии по-своему,
 # поэтому нужные поля запрашиваются по одному в записи Docker. Команда `docker`
-# тоже может оказаться Podman. Docker так не спрашивают: в старых версиях
+# тоже может оказаться Podman: ссылкой на него, и тогда он называет себя
+# «docker version», а настоящий Docker — «Docker version». Docker так не спрашивают: в старых версиях
 # некоторых полей ещё нет.
 case $("$runtime" --version 2>/dev/null) in
-  podman*)
+  podman*|'docker version'*)
+    is_podman=1
     case "$section" in
       # .State у Podman 4 — это «Up 2 seconds ago», а не состояние.
       containers) format='{"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},"State":{{json .ListContainer.State}},"Status":{{json .Status}},"Ports":{{json .Ports}}}' ;;
@@ -53,7 +56,12 @@ printf '__SERVMGRBOX_DOCKER_ITEMS_V1__\n%s\n' "$items"
 printf '__SERVMGRBOX_DOCKER_STATS_V1__\n'
 if [ "$section" = containers ] && [ -n "$items" ]; then
   ids=$(printf '%s\n' "$items" | sed -n 's/.*"ID"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '/^[[:alnum:]_.:-][[:alnum:]_.:-]*$/p' | sed -n "1,${limit}p")
-  if [ -n "$ids" ]; then
+  # Podman отказывается считать нагрузку, если среди названных есть хоть один
+  # остановленный контейнер. Без имён он сам берёт все работающие; лишние
+  # отбросит приложение.
+  if [ -n "$is_podman" ]; then
+    "$runtime" stats --no-stream --format "$stats_format" 2>/dev/null || true
+  elif [ -n "$ids" ]; then
     # Идентификаторы отобраны выше по допустимым знакам, поэтому без кавычек они
     # безопасно расходятся на отдельные аргументы.
     "$runtime" stats --no-stream --format "$stats_format" $ids 2>/dev/null || true

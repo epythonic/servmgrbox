@@ -36,6 +36,7 @@ echo "2. pages of containers"
 cat > /usr/bin/fake <<'FAKE'
 #!/bin/sh
 case $1 in
+  --version) echo 'Docker version 29.10.1, build abc' ;;
   ps) for i in 1 2 3 4; do echo "{\"ID\":\"id$i\",\"Names\":\"web$i\"}"; done ;;
   volume) echo 'no volumes here' >&2; exit 7 ;;
   network) : ;;
@@ -64,7 +65,8 @@ echo "3. Podman, also under the name of docker"
 cat > /usr/bin/fakepod <<'FAKE'
 #!/bin/sh
 case "$1 $*" in
-  "--version "*) echo 'podman version 4.3.1'; exit ;;
+  # Podman называет себя именем, под которым его вызвали.
+  "--version "*) echo "$(cat /tmp/podman-name) version 4.3.1"; exit ;;
   *'{{json .}}'*) printf '[\n  {\n    "Names": [\n      "web"\n    ]\n  }\n]\n'; exit ;;
   *.Scope*) echo "can't evaluate field Scope" >&2; exit 125 ;;
   "network "*.Driver*) [ ! -e /tmp/podman3 ] || { echo "can't evaluate field Driver" >&2; exit 125; } ;;
@@ -75,11 +77,13 @@ case "$1 $*" in
   "volume "*.Driver*) echo '{"Name":"data","Driver":"local"}' ;;
   "network "*.Driver*) echo '{"ID":"2f259bab93aa","Name":"podman","Driver":"bridge"}' ;;
   "network "*.Name*) echo '{"ID":"2f259bab93aa","Name":"podman"}' ;;
-  "stats "*.CPUPerc*b1b68fe3e386) echo '{"ID":"b1b68fe3e386","CPUPerc":"1.50%"}' ;;
+  "stats "*b1b68fe3e386) echo 'Error: container state improper' >&2; exit 125 ;;
+  "stats "*.CPUPerc*) echo '{"ID":"b1b68fe3e386","CPUPerc":"1.50%"}' ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
 FAKE
 chmod 755 /usr/bin/fakepod
+echo podman > /tmp/podman-name
 # items: строки между маркерами
 items() { sed '1d;/^__SERVMGRBOX_DOCKER_STATS_V1__$/,$d' /tmp/out; }
 for section in containers:web images:localhost/x volumes:data networks:podman; do
@@ -88,8 +92,11 @@ for section in containers:web images:localhost/x volumes:data networks:podman; d
 done
 list fakepod containers 0 5 >/tmp/code
 expect "the state is a state" 1 "$(items | grep -c '"State":"running"')"
-expect "load is asked by id" '{"ID":"b1b68fe3e386","CPUPerc":"1.50%"}' "$(tail -1 /tmp/out)"
+expect "load is asked without ids" '{"ID":"b1b68fe3e386","CPUPerc":"1.50%"}' "$(tail -1 /tmp/out)"
 
+echo docker > /tmp/podman-name
+expect "a link named docker" 0 "$(list fakepod containers 0 5)"
+expect "is still Podman" 1 "$(items | grep -c '"State":"running"')"
 touch /tmp/podman3
 expect "networks of Podman 3" 0 "$(list fakepod networks 0 5)"
 expect "come without a driver" '{"ID":"2f259bab93aa","Name":"podman"}' "$(items)"
