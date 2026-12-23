@@ -14,6 +14,7 @@ mod firewall;
 mod known_hosts;
 mod log_stream;
 mod logs;
+mod migrations;
 mod models;
 mod overview;
 mod packages;
@@ -28,13 +29,14 @@ mod sudo;
 mod terminal;
 mod tier3;
 mod tunnels;
+mod workspace;
 
 use log_stream::LogSessions;
 use models::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Runtime, State,
@@ -187,7 +189,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn open(data_path: PathBuf) -> Result<Self, String> {
+    /// Открывает данные приложения из его папки.
+    fn open(data_path: &Path) -> Result<Self, StartupError> {
         Ok(Self {
             store: storage::Store::open(
                 &data_path.join("servmgrbox.sqlite3"),
@@ -197,6 +200,40 @@ impl AppState {
             log_streams: Arc::new(Mutex::new(HashMap::new())),
         })
     }
+}
+
+/// Ошибка, с которой приложение запустилось; `None`, если данные открылись.
+struct StartupStatus(Option<StartupError>);
+
+/// Первая команда интерфейса: можно ли работать дальше. Если вернулась ошибка,
+/// состояния приложения нет, и другие команды вызывать нельзя.
+#[tauri::command]
+fn get_startup_error(status: State<'_, StartupStatus>) -> Option<StartupError> {
+    status.0.clone()
+}
+
+/// Вкладки, открытые в прошлый раз.
+#[tauri::command(async)]
+fn get_workspace(state: State<'_, AppState>) -> Result<WorkspaceState, AppError> {
+    Ok(workspace::load(&state.store)?)
+}
+
+/// Сохраняет открытые вкладки, заменяя прежние.
+#[tauri::command(async)]
+fn save_workspace(state: State<'_, AppState>, workspace: WorkspaceState) -> Result<(), AppError> {
+    Ok(workspace::save(&state.store, &workspace)?)
+}
+
+/// Настройки вида: язык, тема, масштаб, дерево.
+#[tauri::command(async)]
+fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, AppError> {
+    Ok(workspace::load_settings(&state.store)?)
+}
+
+/// Сохраняет настройки вида, заменяя прежние.
+#[tauri::command(async)]
+fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), AppError> {
+    Ok(workspace::save_settings(&state.store, &settings)?)
 }
 
 #[tauri::command(async)]
@@ -1587,8 +1624,16 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_local_data_dir()?;
-            let state = AppState::open(data_dir).map_err(std::io::Error::other)?;
-            app.manage(state);
+            // Окно открывается и без данных: в нём интерфейс объясняет, что
+            // случилось. Остальные команды он в этом случае не вызывает.
+            let startup_error = match AppState::open(&data_dir) {
+                Ok(state) => {
+                    app.manage(state);
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            app.manage(StartupStatus(startup_error));
             if let Some(window) = app.get_webview_window("main") {
                 fit_initial_window_to_work_area(&window);
                 window.show()?;
@@ -1596,6 +1641,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_startup_error,
+            get_workspace,
+            save_workspace,
+            get_settings,
+            save_settings,
             get_credential_status,
             unlock_credentials,
             change_master_password,

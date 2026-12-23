@@ -1,3 +1,7 @@
+/**
+ * Типы ответов бэкенда. Повторяют `src-tauri/src/models.rs` и меняются вместе
+ * с ним в одном коммите.
+ */
 export type AuthMethod = "password" | "privateKey";
 
 export interface ServerProfile {
@@ -465,3 +469,37 @@ export interface CronWriteResult {
 export interface KeyActionResult {
   status: "done" | "alreadyPresent" | "notFound" | "lastKey" | "changed";
 }
+
+/** Открытая вкладка: сервер и раздел, на котором её оставили. */
+export interface WorkspaceTab {
+  serverId: string;
+  section: string;
+}
+
+/** Открытые вкладки по порядку и та, что выбрана. */
+export interface WorkspaceState {
+  tabs: WorkspaceTab[];
+  activeServerId: string | null;
+}
+
+/** Язык интерфейса. */
+export type Language = "ru" | "en";
+
+/** Тема оформления; `system` повторяет тему операционной системы. */
+export type Theme = "light" | "dark" | "system";
+
+/** Настройки вида. `null` значит, что пользователь ничего не выбирал. */
+export interface AppSettings {
+  language: Language | null;
+  theme: Theme | null;
+  /** Масштаб окна в процентах. */
+  scale: number | null;
+  sidebarCollapsed: boolean | null;
+  /** Раскрытые группы в дереве разделов. */
+  expandedGroups: string[] | null;
+}
+
+/** Почему приложение не смогло открыть свои данные при запуске. */
+export type StartupError =
+  | { kind: "databaseTooNew"; path: string }
+  | { kind: "databaseUnreadable" | "credentialsUnreadable" | "dataFolder"; path: string; detail: string };

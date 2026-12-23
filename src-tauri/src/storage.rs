@@ -1,9 +1,10 @@
 use crate::credentials::CredentialStore;
-use crate::models::{AuthMethod, ServerDraft, ServerProfile};
+use crate::migrations::{self, UpgradeError};
+use crate::models::{AuthMethod, ServerDraft, ServerProfile, StartupError};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -30,84 +31,53 @@ impl Store {
         self
     }
 
-    pub fn open(path: &Path, credentials_path: &Path) -> Result<Self, String> {
+    /// Открывает базу и хранилище паролей, при необходимости обновляя схему.
+    /// При ошибке файлы остаются такими, какими были.
+    pub fn open(path: &Path, credentials_path: &Path) -> Result<Self, StartupError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("Could not create servmgrbox data directory: {error}"))?;
+            std::fs::create_dir_all(parent).map_err(|error| StartupError::DataFolder {
+                path: parent.display().to_string(),
+                detail: error.to_string(),
+            })?;
         }
-        let connection = Connection::open(path)
-            .map_err(|error| format!("Could not open servmgrbox database: {error}"))?;
-        connection
-            .execute_batch(
-                "PRAGMA foreign_keys = ON;
-                 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
-                 CREATE TABLE IF NOT EXISTS servers (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    name TEXT NOT NULL,
-                    host TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    port INTEGER NOT NULL,
-                    auth_method TEXT NOT NULL,
-                    key_path TEXT,
-                    group_name TEXT,
-                    tags_json TEXT NOT NULL DEFAULT '[]',
-                    favorite INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_connected_at TEXT,
-                    jump_host_id TEXT REFERENCES servers(id) ON DELETE SET NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS server_notes (
-                    server_id TEXT PRIMARY KEY NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-                    notes TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS saved_commands (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    server_id TEXT REFERENCES servers(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,
-                    command TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS tunnels (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    bind_host TEXT NOT NULL,
-                    bind_port INTEGER NOT NULL,
-                    target_host TEXT NOT NULL,
-                    target_port INTEGER NOT NULL
-                 );
-                 INSERT INTO schema_version(version)
-                 SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version);",
-            )
-            .map_err(|error| format!("Could not initialize servmgrbox database: {error}"))?;
-        let has_jump_host = {
-            let mut statement = connection
-                .prepare("PRAGMA table_info(servers)")
-                .map_err(|error| format!("Could not inspect servmgrbox database: {error}"))?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(|error| format!("Could not inspect servmgrbox database: {error}"))?;
-            columns
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|error| format!("Could not inspect servmgrbox database: {error}"))?
-                .iter()
-                .any(|column| column == "jump_host_id")
+        let unreadable = |error: rusqlite::Error| StartupError::DatabaseUnreadable {
+            path: path.display().to_string(),
+            detail: error.to_string(),
         };
-        if !has_jump_host {
-            connection
-                .execute(
-                    "ALTER TABLE servers ADD COLUMN jump_host_id TEXT REFERENCES servers(id) ON DELETE SET NULL",
-                    [],
-                )
-                .map_err(|error| format!("Could not add bastion support to servmgrbox database: {error}"))?;
-        }
+        let mut connection = Connection::open(path).map_err(unreadable)?;
+        // Внутри транзакции эта настройка не действует, поэтому она стоит до обновления.
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(unreadable)?;
+        migrations::upgrade(&mut connection).map_err(|error| match error {
+            UpgradeError::TooNew { found, supported } => {
+                eprintln!("Database schema {found} is newer than the supported {supported}");
+                StartupError::DatabaseTooNew {
+                    path: path.display().to_string(),
+                }
+            }
+            UpgradeError::Database(error) => unreadable(error),
+        })?;
+        let credentials = CredentialStore::open(credentials_path).map_err(|detail| {
+            StartupError::CredentialsUnreadable {
+                path: credentials_path.display().to_string(),
+                detail,
+            }
+        })?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
-            credentials: CredentialStore::open(credentials_path)?,
+            credentials,
             known_hosts: dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")),
         })
+    }
+
+    /// Соединение с базой для модулей, у которых есть свои таблицы. Пока оно
+    /// занято, остальные обращения к базе ждут: держать его во время работы с
+    /// сервером нельзя.
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
+        self.connection
+            .lock()
+            .map_err(|_| "servmgrbox database lock was poisoned".to_string())
     }
 
     pub fn credential_status(&self) -> crate::models::CredentialStatus {
@@ -138,10 +108,7 @@ impl Store {
     }
 
     pub fn list_servers(&self) -> Result<Vec<ServerProfile>, String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         let mut statement = connection
             .prepare(
                 "SELECT id, name, host, username, port, auth_method, key_path, group_name,
@@ -159,10 +126,7 @@ impl Store {
     }
 
     pub fn get_server(&self, id: &str) -> Result<ServerProfile, String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection
             .query_row(
                 "SELECT id, name, host, username, port, auth_method, key_path, group_name,
@@ -236,10 +200,7 @@ impl Store {
         if updates_credentials {
             self.credentials.ensure_unlocked()?;
         }
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection
             .execute(
                 "INSERT INTO servers
@@ -328,10 +289,7 @@ impl Store {
 
     pub fn delete_server(&self, id: &str) -> Result<(), String> {
         self.credentials.remove_server(id)?;
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection
             .execute("DELETE FROM servers WHERE id = ?1", [id])
             .map_err(|error| format!("Could not delete server: {error}"))?;
@@ -362,10 +320,7 @@ impl Store {
 
     pub fn mark_connected(&self, id: &str) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection
             .execute(
                 "UPDATE servers SET last_connected_at = ?1 WHERE id = ?2",
@@ -379,10 +334,7 @@ impl Store {
         &self,
         server_id: Option<&str>,
     ) -> Result<Vec<crate::models::SavedCommand>, String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT id, server_id, name, command FROM saved_commands WHERE server_id IS NULL OR server_id = ?1 ORDER BY name COLLATE NOCASE"
         ).map_err(|error| format!("Could not read saved commands: {error}"))?;
@@ -417,10 +369,7 @@ impl Store {
             .clone()
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection.execute(
             "INSERT INTO saved_commands(id, server_id, name, command) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, name=excluded.name, command=excluded.command",
             params![id, input.server_id, name, command],
@@ -434,10 +383,7 @@ impl Store {
     }
 
     pub fn delete_saved_command(&self, id: &str) -> Result<(), String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection
             .execute("DELETE FROM saved_commands WHERE id = ?1", [id])
             .map_err(|error| format!("Could not delete command: {error}"))?;
@@ -448,10 +394,7 @@ impl Store {
         &self,
         server_id: &str,
     ) -> Result<Vec<crate::models::TunnelConfig>, String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         let mut statement = connection.prepare("SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port FROM tunnels WHERE server_id=?1 ORDER BY name COLLATE NOCASE")
             .map_err(|error| format!("Could not read tunnels: {error}"))?;
         let rows = statement
@@ -473,10 +416,7 @@ impl Store {
     }
 
     pub fn get_tunnel(&self, id: &str) -> Result<crate::models::TunnelConfig, String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection
             .query_row(
                 "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port FROM tunnels WHERE id=?1",
@@ -521,20 +461,14 @@ impl Store {
             target_host,
             target_port: input.target_port as u16,
         };
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection.execute("INSERT INTO tunnels(id,server_id,name,kind,bind_host,bind_port,target_host,target_port) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,bind_host=excluded.bind_host,bind_port=excluded.bind_port,target_host=excluded.target_host,target_port=excluded.target_port", params![tunnel.id,tunnel.server_id,tunnel.name,tunnel.kind,tunnel.bind_host,tunnel.bind_port,tunnel.target_host,tunnel.target_port])
             .map_err(|error| format!("Could not save tunnel: {error}"))?;
         Ok(tunnel)
     }
 
     pub fn delete_tunnel(&self, id: &str) -> Result<(), String> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())?;
+        let connection = self.connection()?;
         connection
             .execute("DELETE FROM tunnels WHERE id=?1", [id])
             .map_err(|error| format!("Could not delete tunnel: {error}"))?;
@@ -577,25 +511,25 @@ fn row_to_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerProfile> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Хранилище во временной папке, которая удаляется вместе с ним.
-    struct TempStore {
+    pub(crate) struct TempStore {
         dir: std::path::PathBuf,
-        store: Store,
+        pub(crate) store: Store,
     }
 
     impl TempStore {
         /// Создаёт пустую базу в новой папке внутри временного каталога системы.
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("servmgrbox-test-{}", Uuid::new_v4()));
             let store = Store::open(&dir.join("servmgrbox.db"), &dir.join("vault.bin")).unwrap();
             Self { dir, store }
         }
 
         /// Открывает ту же базу ещё раз, как после перезапуска приложения.
-        fn reopen(&self) -> Store {
+        pub(crate) fn reopen(&self) -> Store {
             Store::open(&self.dir.join("servmgrbox.db"), &self.dir.join("vault.bin")).unwrap()
         }
     }
@@ -607,7 +541,7 @@ mod tests {
     }
 
     /// Черновик сервера без секретов: для него не нужно открытое хранилище паролей.
-    fn draft(name: &str) -> ServerDraft {
+    pub(crate) fn draft(name: &str) -> ServerDraft {
         serde_json::from_value(serde_json::json!({
             "name": name,
             "host": "192.0.2.10",
@@ -650,5 +584,39 @@ mod tests {
         bad.port = 70_000;
         assert!(temp.store.save_server(&bad).is_err());
         assert!(temp.store.list_servers().unwrap().is_empty());
+    }
+
+    /// Повреждённый файл называется в ошибке и остаётся нетронутым.
+    #[test]
+    fn a_damaged_database_is_reported_and_kept() {
+        let dir = std::env::temp_dir().join(format!("servmgrbox-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("servmgrbox.db");
+        let damaged = b"this is not a database, but it is long enough to be read as one".repeat(20);
+        std::fs::write(&path, &damaged).unwrap();
+        let result = Store::open(&path, &dir.join("vault.bin")).map(|_| ());
+        let kept = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(&result, Err(StartupError::DatabaseUnreadable { path: named, .. }) if *named == path.display().to_string()),
+            "{result:?}"
+        );
+        assert_eq!(kept, damaged);
+    }
+
+    /// База новее приложения не открывается и не меняется ни на байт.
+    #[test]
+    fn a_newer_database_is_kept_as_it_was() {
+        let temp = TempStore::new();
+        let path = temp.dir.join("servmgrbox.db");
+        temp.store
+            .connection()
+            .unwrap()
+            .execute("UPDATE schema_version SET version = 99", [])
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let result = Store::open(&path, &temp.dir.join("vault.bin")).map(|_| ());
+        assert!(matches!(result, Err(StartupError::DatabaseTooNew { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

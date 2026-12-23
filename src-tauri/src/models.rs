@@ -889,3 +889,67 @@ pub enum KeyActionResult {
     /// Файл изменился на сервере за время правки. Ничего не записано.
     Changed,
 }
+
+/// Открытая вкладка: сервер и раздел, на котором её оставили.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTab {
+    pub server_id: String,
+    pub section: String,
+}
+
+/// Открытые вкладки по порядку и та, что выбрана.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceState {
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_server_id: Option<String>,
+}
+
+/// Язык интерфейса.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Language {
+    Ru,
+    En,
+}
+
+/// Тема оформления; `System` повторяет тему операционной системы.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    Light,
+    Dark,
+    System,
+}
+
+/// Настройки вида. `None` значит, что пользователь ничего не выбирал.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub language: Option<Language>,
+    pub theme: Option<Theme>,
+    /// Масштаб окна в процентах.
+    pub scale: Option<u32>,
+    pub sidebar_collapsed: Option<bool>,
+    /// Раскрытые группы в дереве разделов.
+    pub expanded_groups: Option<Vec<String>>,
+}
+
+/// Почему приложение не смогло открыть свои данные при запуске.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum StartupError {
+    /// Базу обновила более новая версия приложения.
+    DatabaseTooNew { path: String },
+    /// База не открывается, повреждена или не обновилась.
+    DatabaseUnreadable { path: String, detail: String },
+    /// Хранилище паролей не открывается.
+    CredentialsUnreadable { path: String, detail: String },
+    /// Не удалось создать папку с данными.
+    DataFolder { path: String, detail: String },
+}
