@@ -1,6 +1,12 @@
+/**
+ * Вызов команд бэкенда из старых экранов. Следит, чтобы на сервере шла одна
+ * операция за раз, отличает отмену от ошибки и повторяет команду после того,
+ * как пользователь ввёл мастер-пароль или ответил на вопрос о ключе сервера.
+ */
 import { invoke } from "@tauri-apps/api/core";
 import type { ActiveOperation, HostKeyMismatch, HostKeyUnknown } from "./types";
 
+/** Операцию отменил пользователь или сменила другая: показывать нечего. */
 export class OperationCancelledError extends Error {
   constructor() {
     super("Operation cancelled");
@@ -86,7 +92,7 @@ const committingCommands: ReadonlySet<string> = new Set([
   "account_action",
 ]);
 
-/** Structured error payloads produced by the backend's `AppError`. */
+/** Ошибка бэкенда: `AppError` с типом в `kind` и данными, которые зависят от типа. */
 interface StructuredError {
   kind?: string;
   message?: string;
@@ -98,10 +104,12 @@ interface StructuredError {
   fingerprint?: unknown;
 }
 
+/** Читает ошибку как ответ бэкенда; `null`, если это не объект. */
 function asStructured(error: unknown): StructuredError | null {
   return error !== null && typeof error === "object" ? (error as StructuredError) : null;
 }
 
+/** Текст ошибки для показа пользователю. */
 export function errorText(error: unknown): string {
   const structured = asStructured(error);
   if (structured && typeof structured.message === "string") return structured.message;
@@ -111,6 +119,7 @@ export function errorText(error: unknown): string {
   return String(error instanceof Error ? error.message : error ?? "Something went wrong");
 }
 
+/** Сервер, к которому обращается команда: из её аргументов. */
 function operationServerId(args?: Record<string, unknown>): string | undefined {
   if (typeof args?.serverId === "string") return args.serverId;
   const request = args?.request;
@@ -127,11 +136,13 @@ function isBackendCancellation(error: unknown): boolean {
   return asStructured(error)?.kind === "cancelled";
 }
 
+/** Бэкенду нужен мастер-пароль, чтобы прочитать сохранённые пароли. */
 function isCredentialError(error: unknown): boolean {
   const kind = asStructured(error)?.kind;
   return kind === "masterPasswordRequired" || kind === "masterPasswordSetupRequired";
 }
 
+/** Данные вопроса об изменившемся ключе сервера; `null`, если ошибка не об этом или неполная. */
 function hostKeyMismatch(error: unknown): HostKeyMismatch | null {
   const structured = asStructured(error);
   if (structured?.kind !== "hostKeyMismatch") return null;
@@ -147,6 +158,7 @@ function hostKeyMismatch(error: unknown): HostKeyMismatch | null {
   };
 }
 
+/** Данные вопроса о незнакомом ключе сервера; `null`, если ошибка не об этом или неполная. */
 function hostKeyUnknown(error: unknown): HostKeyUnknown | null {
   const structured = asStructured(error);
   if (structured?.kind !== "hostKeyUnknown") return null;
@@ -159,6 +171,7 @@ function hostKeyUnknown(error: unknown): HostKeyUnknown | null {
   };
 }
 
+/** Что спросить у пользователя перед повтором команды. */
 type Recovery =
   | { type: "credentials" }
   | { type: "mismatch"; mismatch: HostKeyMismatch }
@@ -175,6 +188,7 @@ function recoveryFor(error: unknown, retryWithMasterPassword: boolean): Recovery
   return null;
 }
 
+/** Что старый экран даёт клиенту команд: текущая операция, перерисовка и вопросы пользователю. */
 export interface CommandClientOptions {
   getActiveOperation: () => ActiveOperation | null;
   setActiveOperation: (operation: ActiveOperation | null) => void;
@@ -185,7 +199,9 @@ export interface CommandClientOptions {
   requestHostKeyTrust: (unknown: HostKeyUnknown) => Promise<boolean>;
 }
 
+/** Создаёт клиент команд: `invokeCommand` вызывает команду, `cancelCurrentOperation` отменяет текущую операцию. */
 export function createCommandClient(options: CommandClientOptions) {
+  /** Отменяет текущую операцию. С идентификатором — только если она всё ещё та самая. */
   const cancelCurrentOperation = (expectedOperationId?: string): void => {
     const operation = options.getActiveOperation();
     if (!operation || (expectedOperationId && operation.id !== expectedOperationId)) return;
@@ -195,6 +211,7 @@ export function createCommandClient(options: CommandClientOptions) {
     options.render();
   };
 
+  /** Спрашивает то, чего не хватило команде, и повторяет её. Отказ пользователя — отмена. */
   const recoverAndRetry = async <T>(
     command: string,
     args: Record<string, unknown> | undefined,
@@ -233,6 +250,11 @@ export function createCommandClient(options: CommandClientOptions) {
     throw new OperationCancelledError();
   };
 
+  /**
+   * Вызывает команду. Команда к серверу становится текущей операцией и отменяет
+   * прежнюю; её ответ, пришедший после отмены, отбрасывается, кроме команд из
+   * `committingCommands`.
+   */
   const invokeCommand = async <T>(command: string, args?: Record<string, unknown>, retryWithMasterPassword = true, answeredHostKeys: ReadonlySet<string> = new Set()): Promise<T> => {
     if (!isRemoteCommand(command)) {
       try {

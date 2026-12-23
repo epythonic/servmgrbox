@@ -4,7 +4,7 @@
   каркас и держит клавиши, общие для всего окна.
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
 import ServerList from "@/features/servers/ServerList.vue";
@@ -38,6 +38,11 @@ const overlay = ref<"palette" | "settings" | null>(null);
 
 const ready = computed(() => workspace.restored && legacy.value.ready);
 const blocked = computed(() => legacy.value.dialogOpen);
+
+// Вопрос старого кода мог появиться позже окна каркаса: ответ сервера пришёл,
+// когда палитра уже открыта. Окно каркаса лежит в верхнем слое и заслонило бы
+// вопрос, а Escape, которым его закрывают, ответил бы на вопрос отказом.
+watch(blocked, (value) => { if (value) overlay.value = null; });
 
 /** Готовит приложение к работе. */
 async function start(): Promise<void> {

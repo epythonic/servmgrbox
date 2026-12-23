@@ -69,6 +69,9 @@ export interface SavedServer {
 /** Что каркас делает с сохранённым сервером. */
 export type ServerSavedHandler = (server: SavedServer) => void;
 
+/** Что каркас делает, когда подключение сервера закрыто не по его просьбе. */
+export type ConnectionClosedHandler = (serverId: string) => void;
+
 /** Состояние старого кода; каркас только читает его. */
 export const legacy = shallowRef<LegacyState>({
   ready: false,
@@ -83,6 +86,7 @@ export const legacy = shallowRef<LegacyState>({
 
 let commands: LegacyCommands | null = null;
 let serverSaved: ServerSavedHandler = () => undefined;
+let connectionClosed: ConnectionClosedHandler = () => undefined;
 
 /** Старый код сообщает своё состояние. Вызывается из него после каждой перерисовки. */
 export function publish(state: LegacyState): void {
@@ -102,6 +106,21 @@ export function reportServerSaved(server: SavedServer): void {
 /** Каркас узнаёт о серверах, сохранённых в форме. */
 export function onServerSaved(handler: ServerSavedHandler): void {
   serverSaved = handler;
+}
+
+/**
+ * Старый код сообщает, что закрыл подключение сервера: сервер изменили или
+ * удалили, сменили мастер-пароль. Это событие, а не часть `LegacyState`:
+ * состояние каркас читает с задержкой, и к тому времени пользователь мог уже
+ * попросить новое подключение («Сохранить и проверить»).
+ */
+export function reportConnectionClosed(serverId: string): void {
+  connectionClosed(serverId);
+}
+
+/** Каркас узнаёт о подключениях, закрытых старым кодом. */
+export function onConnectionClosed(handler: ConnectionClosedHandler): void {
+  connectionClosed = handler;
 }
 
 /**

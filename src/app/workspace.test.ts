@@ -2,7 +2,7 @@
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectLegacy, legacy, publish, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
+import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { useWorkspace } from "./workspace";
 
@@ -150,11 +150,57 @@ describe("workspace", () => {
     expect(commands.show).not.toHaveBeenCalled();
   });
 
+  it("does not reconnect to a server whose connection the old code closed", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    workspace.connect("c");
+    await nextTick();
+    vi.clearAllMocks();
+    reportConnectionClosed("b");
+    workspace.activate("b");
+    expect(workspace.showsLegacy).toBe(false);
+    expect(commands.show).not.toHaveBeenCalled();
+  });
+
+  it("leaves the failure of one server behind when another tab is shown", async () => {
+    const workspace = await start(threeTabs);
+    await update({ error: "No route to host" });
+    workspace.openSection("disk");
+    expect(commands.dismissError).not.toHaveBeenCalled();
+    workspace.activate("c");
+    expect(commands.dismissError).toHaveBeenCalledTimes(1);
+  });
+
   it("drops the tab of a deleted server", async () => {
     const workspace = await start(threeTabs);
     await update({ servers: ["a", "c"].map(server) });
     expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["a", "c"]);
     expect(workspace.activeId).toBe("c");
+  });
+
+  it("connects again when a connected server is saved with a test", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    await nextTick();
+    // Сохранение закрыло прежнее подключение, и тут же пользователь просит новое: оно ещё не готово.
+    commands.show.mockImplementationOnce((serverId, section) => { publish({ ...legacy.value, location: { serverId, section } }); return true; });
+    reportConnectionClosed("b");
+    publish({ ...legacy.value, connected: new Set(), location: null });
+    reportServerSaved({ serverId: "b", created: false, connect: true });
+    await nextTick();
+    expect(workspace.showsLegacy).toBe(true);
+    expect(legacy.value.location?.serverId).toBe("b");
+  });
+
+  it("keeps the neighbour connected when the server of the shown tab is deleted", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("c");
+    workspace.connect("b");
+    await update({ servers: ["a", "c"].map(server), connected: new Set(["c"]), location: null });
+    await nextTick();
+    expect(workspace.activeId).toBe("c");
+    expect(workspace.showsLegacy).toBe(true);
+    expect(legacy.value.location?.serverId).toBe("c");
   });
 
   it("shows a new server without connecting and connects after a test", async () => {

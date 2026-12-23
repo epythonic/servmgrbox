@@ -851,6 +851,35 @@
     check("shell: a failed save is reported and does not stop the work", section() === "cron");
     await click(".notice button");
 
+    // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
+    fake.hold("get_accounts");
+    fake.next.get_accounts = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("users");
+    await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
+    const paletteWasOpen = Boolean($("dialog[open]"));
+    fake.release("get_accounts");
+    await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
+    check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
+    await click('[data-action="reject-host-key"]');
+
+    // Папка, открытая на одном сервере, не переходит на другой.
+    fake.next.list_remote_files = () => ({ hasMore: false, items: [{ name: "srv", path: "/srv", kind: "directory", sizeBytes: 0, hidden: false, permissions: "rwxr-xr-x" }] });
+    await showFiles();
+    await click('[data-file-path="/srv"]');
+    await switchTo("s1");
+    await showFiles();
+    check("shell: a folder opened on one server is not opened on another", fake.argsOf("list_remote_files").at(-1).request.path === "/", fake.argsOf("list_remote_files").at(-1).request.path);
+    await switchTo("s2");
+
+    // Кнопку отпустили за пределами полосы вкладок: `pointerup` до неё не дошёл.
+    const order = () => [...document.querySelectorAll("[data-tab]")].map((element) => element.dataset.tab).join();
+    const strip = $(".server-tabs");
+    const edge = $(tab("s2")).getBoundingClientRect().right - 2;
+    $(tab("s1")).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, buttons: 1, clientX: $(tab("s1")).getBoundingClientRect().left + 4, pointerId: 1 }));
+    for (const clientX of [edge - 1, edge]) strip.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 0, clientX, pointerId: 1 }));
+    await pause();
+    check("shell: tabs do not move under a pointer whose button is up", order() === "s1,s2", order());
+
     // Закрытие вкладки закрывает подключение.
     const disconnects = fake.argsOf("disconnect_server").length;
     await click(`${tab("s2")} .close`);
@@ -889,6 +918,60 @@
     bare.close();
   }
 
+  /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
+  async function connectionScenarios() {
+    const failure = (message) => () => { throw { kind: "message", message }; };
+    const page = await openFrame("restored", '[data-shell="connect"]');
+    const quiet = async (frame) => { await until(() => frame.count('[data-shell="cancel-operation"]') === 0, "the frame to finish"); await pause(150); };
+
+    page.fake.next.connect_server = failure("No route to host");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.text(".screen > .error").includes("No route to host"), "the connection error");
+    await page.click(tab("s1"));
+    check("connection: the failure of one server is not shown on another", page.count(".screen > .error") === 0, page.text(".screen > .error"));
+
+    // Обзор, чтение которого бросили ради другого раздела, читается заново.
+    await page.click(tab("s2"));
+    page.fake.hold("get_dashboard");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.fake.argsOf("get_dashboard").length === 1, "the capabilities to be asked");
+    await page.click('[data-section="overview"]');
+    page.fake.release("get_dashboard");
+    await quiet(page);
+    check("connection: an overview abandoned halfway is read again", page.fake.argsOf("get_dashboard").length === 2 && !page.text(".dashboard-card-skeleton").includes("Loading"), `${page.fake.argsOf("get_dashboard").length} ${page.text(".dashboard-card-skeleton")}`);
+
+    // «Сохранить и проверить» у подключённого сервера: прежнее подключение закрыто, новое открывается.
+    const connects = page.fake.argsOf("connect_server").length;
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server="s2"] [data-server-action="edit"]');
+    await page.click('[data-action="save-and-test"]');
+    await pause(300);
+    await quiet(page);
+    check("connection: 'Save & test' connects to a server that was connected", page.count(`${tab("s2")}.active .status-dot.connected`) === 1 && page.count('[data-shell="connect"]') === 0 && page.fake.argsOf("connect_server").length === connects + 1, `${page.fake.argsOf("connect_server").length - connects} new connections, ${page.count('[data-shell="connect"]')} connect cards`);
+    page.close();
+
+    // Терминал — первый раздел после запуска, и сервер не ответил.
+    const shell = await openFrame("terminal", '[data-shell="connect"]');
+    shell.fake.next.start_terminal = failure("No route to host");
+    await shell.click('[data-shell="connect"]');
+    await pause(300);
+    await quiet(shell);
+    check("connection: a terminal that could not connect says why and offers to connect again", shell.text(".screen > .error").includes("No route to host") && shell.count('[data-shell="connect"]') === 1, `${shell.text(".screen > .error")} | ${shell.count('[data-shell="connect"]')} connect cards`);
+    if (shell.count('[data-shell="connect"]')) await shell.click('[data-shell="connect"]');
+    await pause(300);
+    check("connection: the next attempt opens the terminal", shell.fake.argsOf("start_terminal").length === 2 && shell.count(".xterm") === 1 && shell.count(".terminal-tab") === 1, `${shell.fake.argsOf("start_terminal").length} attempts, ${shell.count(".terminal-tab")} terminal tabs`);
+    shell.close();
+
+    // События бэкенда не подключились: без них терминалы и журналы молчат.
+    const silent = await openFrame("noEvents", ".boot");
+    await pause(300);
+    check("start: a failed subscription to backend events is reported", silent.text(".boot").includes("event.listen not allowed"), silent.text(".boot"));
+    if (silent.count(".boot button")) await silent.click(".boot button");
+    await pause(300);
+    check("start: trying again loads the server list", silent.count('[data-server-open="s1"]') === 1 && Boolean(silent.fake.listeners["terminal-output"]));
+    silent.close();
+  }
+
   /** Показывает итог в углу страницы. */
   function showPanel() {
     const panel = document.createElement("pre");
@@ -911,6 +994,7 @@
       await accountScenarios();
       await hostKeyScenarios();
       await shellScenarios();
+      await connectionScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

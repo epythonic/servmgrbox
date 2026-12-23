@@ -7,7 +7,7 @@
  */
 import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
-import { legacy, onServerSaved, useLegacy, type LegacyState } from "@/legacy/bridge";
+import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
 import { createLatestSaver } from "@/shared/lib/latest-saver";
@@ -53,6 +53,8 @@ export const useWorkspace = defineStore("workspace", () => {
    */
   function go(serverId: string | null, section?: SectionId): boolean {
     if (legacy.value.dialogOpen) return false;
+    // Причина сбоя относится к серверу, с которого уходят: над другим она вводит в заблуждение.
+    if (serverId !== activeId.value && legacy.value.error) useLegacy().dismissError();
     const tab = tabs.value.find((item) => item.serverId === serverId);
     const target = section ?? tab?.section ?? defaultSection;
     const shown = serverId !== null && opened.value.has(serverId) ? useLegacy().show(serverId, target) : useLegacy().hide();
@@ -122,17 +124,16 @@ export const useWorkspace = defineStore("workspace", () => {
   }
 
   /** Подстраивает вкладки под то, что произошло внутри старого кода. */
-  function follow(state: LegacyState, previous: LegacyState): void {
-    if (!state.ready) return;
-    // Подключение закрыто: сервер изменили, сменили мастер-пароль или убрали
-    // промежуточный сервер. Снова подключаться без просьбы нельзя.
-    for (const serverId of previous.connected) if (!state.connected.has(serverId)) setOpened(serverId, false);
+  function follow(): void {
+    if (!legacy.value.ready) return;
+    const { servers } = legacy.value;
     for (const { serverId } of [...tabs.value]) {
-      if (state.servers.some((server) => server.id === serverId)) continue;
+      if (servers.some((server) => server.id === serverId)) continue;
       setOpened(serverId, false);
       removeTab(serverId);
     }
-    const { location } = state;
+    // Читается заново: закрытая вкладка могла показать соседнюю, и старый экран уже другой.
+    const { location } = legacy.value;
     if (!location) {
       // Старый код сам ушёл с сервера: подключение, которое там было, больше не годится.
       if (activeId.value !== null) setOpened(activeId.value, false);
@@ -143,7 +144,7 @@ export const useWorkspace = defineStore("workspace", () => {
   }
 
   const save = createLatestSaver(saveWorkspace, reportSaveFailure);
-  watch(legacy, (state, previous) => { if (restored.value) follow(state, previous); });
+  watch(legacy, () => { if (restored.value) follow(); });
   watch(
     () => ({ tabs: tabs.value.map((tab) => ({ ...tab })), activeServerId: activeId.value }),
     (state, before) => { if (restored.value && JSON.stringify(state) !== JSON.stringify(before)) save(state); },
@@ -161,6 +162,9 @@ export const useWorkspace = defineStore("workspace", () => {
       if (wanted) connect(serverId);
       else if (created) openTab(serverId);
     });
+    // Подключение закрыто: сервер изменили, сменили мастер-пароль или убрали
+    // промежуточный сервер. Снова подключаться без просьбы нельзя.
+    onConnectionClosed((serverId) => { setOpened(serverId, false); });
     // Прочитанное состояние не нужно тут же записывать обратно.
     await nextTick();
     restored.value = true;

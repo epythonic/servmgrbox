@@ -7,7 +7,7 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { icon } from "./icons";
 import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
-import { connectLegacy, publish, reportServerSaved } from "./bridge";
+import { connectLegacy, publish, reportConnectionClosed, reportServerSaved } from "./bridge";
 import { sectionOf, viewOf } from "./sections";
 import { platform } from "../shared/api/window";
 import type { SectionId } from "../shared/sections";
@@ -1590,10 +1590,9 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     clearRefreshTimer();
     await closeInteractiveSessions();
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
-    connectedServerIds.clear();
+    forgetAllConnections();
     connection = null;
     dashboard = null;
-    dashboardSnapshots.clear();
     processes = [];
     services = [];
     docker = null;
@@ -1626,11 +1625,10 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     clearRefreshTimer();
     await closeInteractiveSessions();
     await invoke("reset_credentials", { masterPassword: password });
-    connectedServerIds.clear();
+    forgetAllConnections();
     credentialStatus = { configured: false, unlocked: false };
     connection = null;
     dashboard = null;
-    dashboardSnapshots.clear();
     processes = [];
     services = [];
     docker = null;
@@ -1683,8 +1681,7 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
     const saved = result.server;
     for (const invalidatedServerId of result.invalidatedServerIds) {
       await closeInteractiveSessions(invalidatedServerId);
-      connectedServerIds.delete(invalidatedServerId);
-      dashboardSnapshots.delete(invalidatedServerId);
+      forgetConnection(invalidatedServerId);
     }
     await refreshSnapshot(false);
     const created = !editingServer;
@@ -1961,8 +1958,7 @@ async function deleteServer(serverId: string): Promise<void> {
     const affectedServerIds = snapshot.servers.filter((profile) => profileRouteContains(profile, server.id)).map((profile) => profile.id);
     for (const affectedServerId of affectedServerIds) {
       await closeInteractiveSessions(affectedServerId);
-      connectedServerIds.delete(affectedServerId);
-      dashboardSnapshots.delete(affectedServerId);
+      forgetConnection(affectedServerId);
     }
     await invokeCommand("delete_server", { serverId: server.id });
     await refreshSnapshot(false);
@@ -1972,6 +1968,23 @@ async function deleteServer(serverId: string): Promise<void> {
     modal = null;
     render();
   } catch (error) { setError(error); }
+}
+
+/**
+ * Забывает подключение сервера, которое закрыл бэкенд, и сообщает об этом
+ * каркасу: без просьбы пользователя к серверу больше не подключаются.
+ */
+function forgetConnection(serverId: string): void {
+  connectedServerIds.delete(serverId);
+  dashboardSnapshots.delete(serverId);
+  reportConnectionClosed(serverId);
+}
+
+/** То же для всех серверов: сменили мастер-пароль или стёрли сохранённые пароли. */
+function forgetAllConnections(): void {
+  for (const server of snapshot.servers) reportConnectionClosed(server.id);
+  connectedServerIds.clear();
+  dashboardSnapshots.clear();
 }
 
 /** Закрывает терминалы и подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
@@ -2021,6 +2034,9 @@ function clearServerData(): void {
   packagePage = null;
   accounts = null;
   remoteFiles = [];
+  remotePath = "/";
+  remoteFileSearch = "";
+  discoveredLogFiles = [];
   diskSnapshot = null;
   diskVarLog = null;
   firewallSnapshot = null;
@@ -2098,7 +2114,9 @@ async function setView(view: View): Promise<void> {
   activeView = view;
   errorMessage = "";
   clearRefreshTimer();
-  const reuseDashboardSnapshot = view === "dashboard" && dashboard !== null;
+  // Снимок с `loading` остался от чтения, брошенного ради другого раздела или
+  // сервера: его уже никто не дочитает.
+  const reuseDashboardSnapshot = view === "dashboard" && dashboard !== null && !dashboard.loading;
   const reuseContainerSnapshot = view === "docker" && (containerPlatformTab === "compose"
     ? composeProjectsServerId === activeServerId
     : dockerLoaded[dockerTab]);
@@ -2128,7 +2146,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
     }
     switch (view) {
       case "dashboard": {
-        if (!dashboard || forceRefresh) await loadDashboard(serverId, version, view);
+        if (!dashboard || dashboard.loading || forceRefresh) await loadDashboard(serverId, version, view);
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         break;
       }
@@ -3243,13 +3261,25 @@ async function openNewTerminal(command?: string, title?: string): Promise<void> 
     const started = await invokeCommand<TerminalStarted>("start_terminal", { request: { sessionId: tab.id, serverId, cols, rows, command } });
     tab.sessionId = started.sessionId; tab.connecting = false; connectedServerIds.add(serverId); render();
   } catch (error) {
-    if (error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled")) {
-      terminalTabs = terminalTabs.filter((item) => item.id !== tab.id);
-      if (activeTerminalTabId === tab.id) activeTerminalTabId = activeTerminalTabs().at(-1)?.id ?? null;
-      render();
+    const cancelled = error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled");
+    const others = terminalTabs.filter((item) => item.id !== tab.id);
+    const connected = connectedServerIds.has(serverId) || others.some((item) => item.serverId === serverId && !item.closed);
+    if (!cancelled && connected) {
+      tab.connecting = false; tab.closed = true; tab.buffer += `\r\n[Unable to open terminal: ${errorText(error)}]\r\n`; setError(error);
       return;
     }
-    tab.connecting = false; tab.closed = true; tab.buffer += `\r\n[Unable to open terminal: ${errorText(error)}]\r\n`; setError(error);
+    terminalTabs = others;
+    if (activeTerminalTabId === tab.id) activeTerminalTabId = activeTerminalTabs().at(-1)?.id ?? null;
+    // Терминал был первой попыткой подключиться, и она не состоялась. Закрытая
+    // вкладка терминала заняла бы место новой, и повторная попытка ничего бы не
+    // открыла, а пустой экран бесполезен. Каркас покажет карточку сервера с
+    // кнопкой и причину. Если пользователь уже ушёл в другой раздел, подключение
+    // — забота того раздела.
+    if (!connected && activeServerId === serverId && activeView === "terminal") {
+      deselectServer();
+      if (!cancelled) errorMessage = errorText(error);
+    }
+    render();
   }
 }
 
@@ -3427,14 +3457,26 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && (modal || appDialogPrompt)) closeModal();
 }, { capture: true });
 
-/** Читает список серверов. После ошибки каркас вызывает её снова. */
+/**
+ * События бэкенда подключены. Без них терминалы, журналы и передача файлов
+ * молчат, поэтому список серверов без них не показывается.
+ */
+let listening = false;
+
+/** Подключает события бэкенда и читает список серверов. После ошибки каркас вызывает её снова. */
 async function loadServers(): Promise<void> {
   errorMessage = "";
   try {
+    if (!listening) {
+      await installEventListeners();
+      listening = true;
+    }
     await refreshSnapshot(false);
     credentialStatus = await invoke<CredentialStatus>("get_credential_status");
     loading = false;
   } catch (error) {
+    // Часть подписок могла состояться: при повторе они появились бы дважды.
+    if (!listening) for (const unlisten of terminalUnlisteners.splice(0)) unlisten();
     errorMessage = errorText(error);
   }
   render();
@@ -3470,5 +3512,5 @@ connectLegacy({
 /** Помещает старые экраны в узел каркаса и начинает работу. */
 export function mount(host: HTMLElement): void {
   host.append(root);
-  void installEventListeners().then(loadServers);
+  void loadServers();
 }

@@ -30,6 +30,10 @@
     settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
     /** Ошибка, с которой «запустилось» приложение. */
     startupError: null,
+    /** Сколько ближайших подписок на события Tauri завершится ошибкой. */
+    failListen: 0,
+    /** Сохранённые серверы. */
+    servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
     /** Возможности «сервера»: их читает обзор. */
     capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     next: {},
@@ -48,6 +52,10 @@
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
+    /** Единственная вкладка прошлого запуска стоит на терминале. */
+    terminal: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "terminal" }], activeServerId: "s1" }; },
+    /** Первая подписка на события бэкенда не удалась. */
+    noEvents: () => { fake.failListen = 1; },
     /** Сервер без systemd и контейнеров. */
     bare: () => { Object.assign(fake.capabilities, { systemd: false, docker: false, podman: false, packageManager: "apk" }); },
   };
@@ -79,7 +87,15 @@
     save_workspace: ({ workspace }) => { fake.workspace = structuredClone(workspace); return null; },
     get_settings: () => structuredClone(fake.settings),
     save_settings: ({ settings }) => { fake.settings = structuredClone(settings); return null; },
-    get_state: () => ({ version: 1, sshKeys: [], sshConfigEntries: [], servers: [{ id: "s1", name: "Test", host: "localhost", username: "root", port: 2221, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now }, { id: "s2", name: "Other", host: "localhost", username: "root", port: 2222, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now }] }),
+    get_state: () => ({ version: 1, sshKeys: [], sshConfigEntries: [], servers: structuredClone(fake.servers) }),
+    // Как настоящий бэкенд: изменённый сервер теряет подключение.
+    save_server: ({ draft }) => {
+      const known = fake.servers.find((server) => server.id === draft.id);
+      const server = { ...(known ?? { id: `s${fake.servers.length + 1}`, createdAt: now }), ...draft, updatedAt: now };
+      if (known) Object.assign(known, server);
+      else fake.servers.push(server);
+      return { server: structuredClone(server), invalidatedServerIds: known ? [server.id] : [] };
+    },
     get_credential_status: () => ({ configured: true, unlocked: true }),
     connect_server: ({ serverId }) => ({ serverId, connectedAt: now }),
     disconnect_server: () => null,
@@ -148,6 +164,7 @@
     convertFileSrc: (path) => path,
     invoke: async (command, args) => {
       fake.calls.push({ command, args });
+      if (command === "plugin:event|listen" && fake.failListen > 0) { fake.failListen -= 1; throw "event.listen not allowed"; }
       if (command === "plugin:event|listen") { fake.listeners[args.event] = window[`_${args.handler}`]; return args.handler; }
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;

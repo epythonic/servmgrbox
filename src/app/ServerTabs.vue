@@ -69,6 +69,12 @@ function onPointerdown(event: PointerEvent, id: string): void {
 function onPointermove(event: PointerEvent): void {
   const current = drag.value;
   if (!current || !list.value) return;
+  // Кнопку отпустили за пределами полосы, и `pointerup` сюда не пришёл: пока
+  // указатель не захвачен, полоса его не получает.
+  if ((event.buttons & 1) === 0) {
+    drag.value = null;
+    return;
+  }
   if (!current.moved) {
     if (Math.abs(event.clientX - current.startX) < dragThreshold) return;
     current.moved = true;
