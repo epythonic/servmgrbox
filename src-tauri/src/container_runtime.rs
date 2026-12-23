@@ -327,6 +327,7 @@ pub(crate) mod live_tests {
     /// Записывает каждый вызов с именем пользователя. Режимы: `open` —
     /// доступен всем, `closed` — только root, `stopped` — служба не отвечает.
     /// Команды в контейнере пишут «Permission denied» и завершаются с кодом 1.
+    /// Ответы `ps` и `stats` берутся из одноимённых файлов рядом с журналом.
     const PROGRAM: &str = r#"#!/bin/sh
 dir=/tmp/fake-docker
 echo "$(id -un) $*" >> $dir/log
@@ -341,7 +342,7 @@ denied() { echo 'sh: /data: Permission denied' >&2; exit 1; }
 if [ "$1" = info ]; then daemon 2>&1; exit 0; fi
 if [ "$1" != compose ]; then
   daemon
-  case "$*" in *' -c exit') exit 0 ;; inspect*) echo true ;; run*|exec*) denied ;; esac
+  case "$*" in *' -c exit') exit 0 ;; inspect*) echo true ;; run*|exec*) denied ;; 'ps -a'*|stats*) cat "$dir/$1" 2>/dev/null ;; esac
   exit 0
 fi
 [ "$2" != version ] || exit 0

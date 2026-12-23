@@ -2222,6 +2222,40 @@ mod tests {
         assert!(check_deletable(Path::new("/srv/data ")).is_ok());
     }
 
+    /// Вид записи и права берутся из режима файла.
+    #[test]
+    fn a_remote_file_is_described_by_its_mode() {
+        for (perm, kind, permissions) in [
+            (0o100644, "file", "rw-r--r--"),
+            (0o040755, "directory", "rwxr-xr-x"),
+            (0o120777, "symlink", "rwxrwxrwx"),
+            (0o100000, "file", "---------"),
+        ] {
+            let stat = FileStat {
+                size: Some(5),
+                uid: Some(1000),
+                gid: Some(100),
+                perm: Some(perm),
+                atime: None,
+                mtime: Some(7),
+            };
+            let file = remote_file(PathBuf::from("/srv/.my file"), stat, true);
+            assert_eq!(
+                (file.name.as_str(), file.path.as_str()),
+                (".my file", "/srv/.my file")
+            );
+            assert_eq!(
+                (file.kind.as_str(), file.permissions.as_deref()),
+                (kind, Some(permissions))
+            );
+            assert_eq!((file.size_bytes, file.modified_at), (5, Some(7)));
+            assert_eq!(
+                (file.uid, file.gid, file.hidden),
+                (Some(1000), Some(100), true)
+            );
+        }
+    }
+
     /// Права читаются как восьмеричное число, включая полный запрет.
     #[test]
     fn permission_modes_are_octal() {
@@ -2237,6 +2271,409 @@ mod tests {
         for text in ["", " ", "89", "abc", "10000", "-644", "+644", "6 4 4"] {
             assert!(parse_mode(text).is_err(), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    /// Вывод скрипта делится на разделы, а строки до первого маркера и
+    /// неизвестный раздел ничего не ломают.
+    #[test]
+    fn the_overview_is_split_into_sections() {
+        let output = "motd\n\n__SERVMGRBOX_OVERVIEW_V1__profile\nhostname\tweb\nkernel\t6.1\n\n__SERVMGRBOX_OVERVIEW_V1__uptime\n169330\n";
+        let sections = parse_overview_sections(output);
+        let profile = parse_keyed_section(section(&sections, "profile"));
+        assert_eq!(profile.get("hostname"), Some(&"web"));
+        assert_eq!(profile.get("kernel"), Some(&"6.1"));
+        assert_eq!(section(&sections, "uptime"), "169330\n");
+        assert_eq!(section(&sections, "missing"), "");
+    }
+
+    /// Память считается по `MemAvailable`, а на старых ядрах — по сумме
+    /// свободной, буферов и кеша без общей.
+    #[test]
+    fn memory_is_read_with_and_without_the_available_line() {
+        let memory = parse_memory(
+            "MemTotal:        6044512 kB\nMemFree:          397316 kB\nMemAvailable:    1743824 kB\nBuffers:          135576 kB\nCached:          1175656 kB\nSwapCached:        23448 kB\nShmem:            147488 kB\nSReclaimable:     378096 kB\n",
+        );
+        assert_eq!(memory.total_bytes, 6_044_512 * 1024);
+        assert_eq!(memory.free_bytes, 1_743_824 * 1024);
+        assert_eq!(memory.used_bytes, (6_044_512 - 1_743_824) * 1024);
+        assert!((memory.percent - 71.15).abs() < 0.01, "{}", memory.percent);
+        let old = parse_memory(
+            "MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 200 kB\nShmem: 30 kB\nSReclaimable: 20 kB\n",
+        );
+        assert_eq!(old.free_bytes, 340 * 1024);
+        assert_eq!(parse_memory("").percent, 0.0);
+    }
+
+    /// Подкачка, в том числе отсутствующая.
+    #[test]
+    fn swap_is_read() {
+        let swap = parse_swap("SwapCached: 23448 kB\nSwapTotal: 1000 kB\nSwapFree: 750 kB\n");
+        assert_eq!(
+            (swap.total_bytes, swap.used_bytes),
+            (1000 * 1024, 250 * 1024)
+        );
+        assert_eq!(swap.percent, 25.0);
+        assert_eq!(parse_swap("MemTotal: 5 kB\n").percent, 0.0);
+    }
+
+    /// Загрузка процессора — доля времени не в простое между двумя замерами.
+    #[test]
+    fn cpu_load_is_the_share_of_busy_time() {
+        let load = parse_cpu_utilization("100 0 100 700 100 0 0 0", "150 0 110 720 120 0 0 0");
+        assert_eq!(load, 60.0);
+        assert_eq!(parse_cpu_utilization("1 2 3 4 5", "1 2 3 4 5"), 0.0);
+        assert_eq!(parse_cpu_utilization("", "1 2 3 4 5"), 0.0);
+    }
+
+    /// Диски из `df -P` BusyBox и GNU: пустые пропускаются, пробел в точке
+    /// монтирования сохраняется.
+    #[test]
+    fn disks_are_read_from_df() {
+        let disks = parse_disks(
+            "Filesystem           1024-blocks    Used Available Capacity Mounted on\noverlay              128676020  24829456  97264036  20% /\nproc                         0         0         0   0% /proc\n/dev/sdb1                 1000       250       750      25% /mnt/my disk\nbroken line\n",
+        );
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].filesystem, "overlay");
+        assert_eq!(disks[0].total_bytes, 128_676_020 * 1024);
+        assert_eq!(disks[0].used_bytes, 24_829_456 * 1024);
+        assert_eq!(disks[0].available_bytes, 97_264_036 * 1024);
+        assert_eq!((disks[0].percent, disks[0].mount.as_str()), (20.0, "/"));
+        assert_eq!(disks[1].mount, "/mnt/my disk");
+    }
+
+    /// Адреса одного интерфейса собираются вместе; вывод `hostname -I` не
+    /// похож на `ip -o addr` и здесь ничего не даёт.
+    #[test]
+    fn interfaces_collect_their_addresses() {
+        let interfaces = parse_interfaces(
+            "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n1: lo    inet6 ::1/128 scope host \\       valid_lft forever preferred_lft forever\n11: eth0    inet 172.17.0.6/16 brd 172.17.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n",
+        );
+        assert_eq!(interfaces.len(), 2);
+        assert_eq!(interfaces[0].name, "lo");
+        assert_eq!(interfaces[0].addresses, ["127.0.0.1/8", "::1/128"]);
+        assert_eq!(interfaces[1].name, "eth0");
+        assert_eq!(interfaces[1].addresses, ["172.17.0.6/16"]);
+        assert!(parse_interfaces("172.17.0.6 \n").is_empty());
+    }
+
+    /// Средняя нагрузка — первые три числа `/proc/loadavg`.
+    #[test]
+    fn load_averages_are_the_first_three_numbers() {
+        assert_eq!(
+            parse_load_averages("0.19 0.22 0.46 11/495 21"),
+            [0.19, 0.22, 0.46]
+        );
+        assert_eq!(parse_load_averages(""), [0.0; 3]);
+    }
+}
+
+#[cfg(test)]
+mod services_tests {
+    use super::*;
+
+    /// Имя службы не может нести с собой вторую команду.
+    #[test]
+    fn unit_names_cannot_carry_a_command() {
+        for name in [
+            "ssh.service",
+            "getty@tty1.service",
+            r"dev-disk-by\x2did.swap",
+        ] {
+            assert!(validate_unit_name(name).is_ok(), "{name}");
+        }
+        for name in ["", " ", "a b", "a;b", "a&b", "a|b", "a\nb"] {
+            assert!(validate_unit_name(name).is_err(), "{name:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod packages_tests {
+    use super::*;
+
+    /// Имя пакета Debian, в том числе с архитектурой.
+    #[test]
+    fn package_names_are_checked() {
+        for name in ["curl", "libstdc++6", "python3.11", "libc6:arm64"] {
+            assert!(validate_package_name(name).is_ok(), "{name}");
+        }
+        for name in ["", "a b", "a;b", "a/b", "a$b", "пакет"] {
+            assert!(validate_package_name(name).is_err(), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod containers_tests {
+    use super::*;
+
+    /// Ответ скрипта принимается, только если дошли обе части.
+    #[test]
+    fn the_collection_needs_both_parts() {
+        let output = "__SERVMGRBOX_DOCKER_ITEMS_V1__\n{\"a\":1}\n{\"a\":2}\n__SERVMGRBOX_DOCKER_STATS_V1__\n{\"b\":1}\n";
+        assert_eq!(
+            parse_docker_collection(output),
+            Ok(("{\"a\":1}\n{\"a\":2}", "{\"b\":1}\n"))
+        );
+        assert_eq!(
+            parse_docker_collection(
+                "__SERVMGRBOX_DOCKER_ITEMS_V1__\n\n__SERVMGRBOX_DOCKER_STATS_V1__\n"
+            ),
+            Ok(("", ""))
+        );
+        assert!(parse_docker_collection("__SERVMGRBOX_DOCKER_ITEMS_V1__\n{}").is_err());
+        assert!(parse_docker_collection("motd\n").is_err());
+    }
+
+    /// Контейнеры и нагрузка из ответов Docker; чужие строки пропускаются.
+    #[test]
+    fn containers_and_their_load_are_read() {
+        let containers = parse_docker_containers(
+            "WARNING: text\n{\"ID\":\"093d1a2ce470\",\"Image\":\"alpine:latest\",\"Names\":\"web\",\"Ports\":\"0.0.0.0:2224-\\u003e22/tcp\",\"State\":\"running\",\"Status\":\"Up About an hour\"}\n",
+        );
+        assert_eq!(containers.len(), 1);
+        let container = &containers[0];
+        assert_eq!(container.id, "093d1a2ce470");
+        assert_eq!(container.name, "web");
+        assert_eq!(container.image, "alpine:latest");
+        assert_eq!(container.ports, "0.0.0.0:2224->22/tcp");
+        assert_eq!(container.state, "running");
+        assert_eq!(container.status, "Up About an hour");
+        let stats = parse_docker_stats(
+            "{\"BlockIO\":\"10.9MB / 66.2MB\",\"CPUPerc\":\"1.50%\",\"ID\":\"093d1a2ce470\",\"MemPerc\":\"0.23%\",\"MemUsage\":\"13.5MiB / 5.764GiB\",\"Name\":\"web\",\"NetIO\":\"33.1MB / 1.55MB\"}\n",
+        );
+        let load = &stats[0];
+        assert_eq!(
+            (load.id.as_str(), load.name.as_str()),
+            ("093d1a2ce470", "web")
+        );
+        assert_eq!(
+            (load.cpu_percent, load.memory_percent),
+            (Some(1.5), Some(0.23))
+        );
+        assert_eq!(load.memory_usage_bytes, Some(14_155_776));
+        assert_eq!(load.memory_limit_bytes, Some(6_189_047_873));
+        assert_eq!(load.network_rx_bytes, Some(33_100_000));
+        assert_eq!(load.network_tx_bytes, Some(1_550_000));
+        assert_eq!(load.block_read_bytes, Some(10_900_000));
+        assert_eq!(load.block_write_bytes, Some(66_200_000));
+    }
+
+    /// Образы, тома и сети.
+    #[test]
+    fn images_volumes_and_networks_are_read() {
+        let images = parse_docker_images(
+            "{\"CreatedAt\":\"2026-12-16\",\"CreatedSince\":\"7 days ago\",\"ID\":\"deacde40308b\",\"Repository\":\"alpine\",\"Size\":\"13.6MB\",\"Tag\":\"3\"}",
+        );
+        assert_eq!(images[0].id, "deacde40308b");
+        assert_eq!(images[0].repository, "alpine");
+        assert_eq!(
+            (images[0].tag.as_str(), images[0].size.as_str()),
+            ("3", "13.6MB")
+        );
+        assert_eq!(images[0].created, "7 days ago");
+        let volumes = parse_docker_volumes(
+            "{\"Driver\":\"local\",\"Mountpoint\":\"/var/lib/docker/volumes/db/_data\",\"Name\":\"db\"}",
+        );
+        assert_eq!(
+            (volumes[0].name.as_str(), volumes[0].driver.as_str()),
+            ("db", "local")
+        );
+        let networks = parse_docker_networks(
+            "{\"Driver\":\"bridge\",\"ID\":\"7cc0da4c0c4c\",\"Name\":\"bridge\",\"Scope\":\"local\"}",
+        );
+        assert_eq!(networks[0].id, "7cc0da4c0c4c");
+        assert_eq!(
+            (networks[0].name.as_str(), networks[0].scope.as_str()),
+            ("bridge", "local")
+        );
+    }
+
+    /// Размеры с двоичными и десятичными приставками.
+    #[test]
+    fn sizes_are_read_with_their_units() {
+        for (text, bytes) in [
+            ("0B", 0),
+            ("512", 512),
+            ("1.5kB", 1500),
+            ("2KiB", 2048),
+            ("1 MB", 1_000_000),
+            ("1GiB", 1_073_741_824),
+        ] {
+            assert_eq!(parse_human_size(text), Some(bytes), "{text}");
+        }
+        assert_eq!(parse_human_size("--"), None);
+        assert_eq!(parse_pair_sizes("1kB / --"), (Some(1000), None));
+        assert_eq!(parse_pair_sizes(""), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod logs_tests {
+    use super::*;
+
+    /// Запрос журнала с этими полями.
+    fn request(fields: serde_json::Value) -> LogsRequest {
+        let mut request = serde_json::json!({ "source": "system", "lines": 100 });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(request).unwrap()
+    }
+
+    /// Источник определяется заполненным полем: файл важнее Compose, а Compose
+    /// важнее контейнера.
+    #[test]
+    fn the_source_follows_the_filled_field() {
+        for (fields, source, in_container) in [
+            (serde_json::json!({}), "system", false),
+            (serde_json::json!({ "container": " " }), "system", false),
+            (serde_json::json!({ "container": "web" }), "container", true),
+            (
+                serde_json::json!({ "container": "web", "composePath": "/a.yml" }),
+                "compose",
+                false,
+            ),
+            (
+                serde_json::json!({ "composePath": "/a.yml", "filePath": "/b.log" }),
+                "file",
+                false,
+            ),
+            (
+                serde_json::json!({ "container": "web", "filePath": "/b.log" }),
+                "file",
+                true,
+            ),
+        ] {
+            let request = request(fields.clone());
+            assert_eq!(resolved_log_source(&request), source, "{fields}");
+            assert_eq!(reads_container(&request), in_container, "{fields}");
+        }
+    }
+
+    /// Команда журнала контейнера: число строк ограничено, значения
+    /// экранированы.
+    #[test]
+    fn container_logs_are_requested_with_limits() {
+        assert_eq!(
+            docker_logs_command("docker", "web", 0, None).unwrap(),
+            "docker logs --tail 1 'web'"
+        );
+        assert_eq!(
+            docker_logs_command("podman", "a b", 9000, Some("1 hour ago")).unwrap(),
+            "podman logs --tail 5000 --since '1h' 'a b'"
+        );
+        assert!(docker_logs_command("docker", "web", 5, Some("a\nb")).is_err());
+    }
+
+    /// Фильтр времени: «сегодня» считает сервер, остальное экранируется.
+    #[test]
+    fn the_time_filter_is_quoted() {
+        assert_eq!(docker_since_shell_argument(None), Ok(None));
+        assert_eq!(docker_since_shell_argument(Some(" ")), Ok(None));
+        assert_eq!(
+            docker_since_shell_argument(Some("2h; id")),
+            Ok(Some("'2h; id'".to_string()))
+        );
+        let today = docker_since_shell_argument(Some("today")).unwrap().unwrap();
+        assert!(
+            today.starts_with("\"$(date '+%Y-%m-%dT00:00:00%z'"),
+            "{today}"
+        );
+    }
+
+    /// Текст поиска в журнале — не регулярное выражение.
+    #[test]
+    fn the_search_text_is_not_a_pattern() {
+        assert_eq!(journal_grep_pattern("a.b*[c] (d)"), r"a\.b\*\[c\] \(d\)");
+    }
+
+    /// Путь журнала абсолютный и в одну строку, имя службы Compose простое.
+    #[test]
+    fn paths_and_names_are_checked() {
+        assert!(validate_log_path("/var/log/my app.log").is_ok());
+        for path in ["", "var/log/a", "/a\nb", "/a\0b"] {
+            assert!(validate_log_path(path).is_err(), "{path:?}");
+        }
+        assert!(validate_simple_log_name("web_1.a-b", "Compose service").is_ok());
+        assert_eq!(
+            validate_simple_log_name("a b", "Compose service"),
+            Err("Invalid Compose service".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod ports_tests {
+    use super::*;
+
+    /// Протокол, состояние, адреса и PID каждой строки.
+    fn summary(ports: &[PortInfo]) -> Vec<(&str, &str, &str, &str, Option<u32>)> {
+        ports
+            .iter()
+            .map(|port| {
+                (
+                    port.protocol.as_str(),
+                    port.state.as_str(),
+                    port.local_address.as_str(),
+                    port.remote_address.as_str(),
+                    port.pid,
+                )
+            })
+            .collect()
+    }
+
+    /// Вывод `ss -H -tunap` из Debian 12.
+    #[test]
+    fn sockets_are_read_from_ss() {
+        let ports = parse_ss_ports(
+            "udp UNCONN    0      0         0.0.0.0:53            0.0.0.0:*  users:((\"nc\",pid=368,fd=3))\ntcp LISTEN    0      1       127.0.0.1:8080          0.0.0.0:*  users:((\"nc\",pid=367,fd=3))\ntcp TIME-WAIT 0      0      172.17.0.6:39496 151.101.130.132:80                            \n",
+        );
+        assert_eq!(
+            summary(&ports),
+            [
+                ("udp", "UNCONN", "0.0.0.0:53", "0.0.0.0:*", Some(368)),
+                ("tcp", "LISTEN", "127.0.0.1:8080", "0.0.0.0:*", Some(367)),
+                (
+                    "tcp",
+                    "TIME-WAIT",
+                    "172.17.0.6:39496",
+                    "151.101.130.132:80",
+                    None
+                ),
+            ]
+        );
+        assert_eq!(ports[1].process, "users:((\"nc\",pid=367,fd=3))");
+    }
+
+    /// Вывод `netstat -tunap`: у UDP состояния нет, а имя программы может
+    /// содержать пробелы.
+    #[test]
+    fn sockets_are_read_from_netstat() {
+        let ports = parse_netstat_ports(
+            "tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      1/sshd -D -e [liste\ntcp        0      0 172.17.0.6:39496        151.101.130.132:80      TIME_WAIT   -                   \nudp        0      0 0.0.0.0:53              0.0.0.0:*                           368/nc              \nActive UNIX domain sockets\n",
+        );
+        assert_eq!(
+            summary(&ports),
+            [
+                ("tcp", "LISTEN", "0.0.0.0:22", "0.0.0.0:*", Some(1)),
+                (
+                    "tcp",
+                    "TIME_WAIT",
+                    "172.17.0.6:39496",
+                    "151.101.130.132:80",
+                    None
+                ),
+                ("udp", "—", "0.0.0.0:53", "0.0.0.0:*", Some(368)),
+            ]
+        );
+        assert_eq!(ports[0].process, "1/sshd -D -e [liste");
     }
 }
 
@@ -2406,5 +2843,241 @@ mod live_tests {
         )
         .unwrap_err();
         assert!(error.contains("no process"), "{error}");
+    }
+
+    /// Хранилище с профилем `sbx-alpine-fw` и его идентификатор.
+    fn fw_server() -> (Live, String) {
+        let live = Live::new();
+        let server = live.trusted_server(2224);
+        (live, server.id)
+    }
+
+    /// Обзор собирает все карточки с правдоподобными значениями.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_overview_has_every_card() {
+        let _turn = firewall_server_turn();
+        let (live, id) = fw_server();
+        assert_eq!(
+            super::connect(&live.store, &id, None).unwrap().server_id,
+            id
+        );
+        let cards = dashboard(&live.store, &id, None).unwrap();
+        let hostname = sh(&mut root_client(), "hostname");
+        let mut seen = Vec::new();
+        for card in cards {
+            seen.push(match card {
+                DashboardCard::Profile { summary } => {
+                    assert_eq!(
+                        (summary.server_id, summary.hostname),
+                        (id.clone(), hostname.clone())
+                    );
+                    assert!(summary.os.starts_with("Alpine Linux"), "{}", summary.os);
+                    assert_eq!(summary.capabilities.package_manager.as_deref(), Some("apk"));
+                    "profile"
+                }
+                DashboardCard::Cpu {
+                    cpu_percent,
+                    cpu_cores,
+                    ..
+                } => {
+                    assert!((0.0..=100.0).contains(&cpu_percent) && cpu_cores > 0);
+                    "cpu"
+                }
+                DashboardCard::Memory { memory, .. } => {
+                    assert!(memory.used_bytes > 0 && memory.used_bytes < memory.total_bytes);
+                    "memory"
+                }
+                DashboardCard::Storage { disks } => {
+                    assert!(disks.iter().any(|disk| disk.mount == "/"));
+                    "storage"
+                }
+                DashboardCard::Uptime { uptime_seconds, .. } => {
+                    assert!(uptime_seconds > 0);
+                    "uptime"
+                }
+                DashboardCard::Network { interfaces } => {
+                    assert!(!interfaces.is_empty());
+                    "network"
+                }
+            });
+        }
+        assert_eq!(
+            seen,
+            ["profile", "cpu", "memory", "storage", "uptime", "network"]
+        );
+    }
+
+    /// Страницы процессов и портов не пересекаются и сообщают о продолжении.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_processes_and_ports_are_listed_by_pages() {
+        let _turn = firewall_server_turn();
+        let mut root = root_client();
+        sh(
+            &mut root,
+            "for i in 1 2 3; do sleep 47 >/dev/null 2>&1 & done",
+        );
+        let (live, id) = fw_server();
+        let all = processes(&live.store, &id, 0, 500, None).unwrap();
+        assert!(!all.has_more);
+        let sleeping = all.items.iter().filter(|item| item.command == "sleep 47");
+        assert!(sleeping.clone().count() >= 3);
+        assert!(sleeping
+            .clone()
+            .all(|item| item.user == "root" && item.pid > 1));
+        let first = processes(&live.store, &id, 0, 2, None).unwrap();
+        assert_eq!((first.items.len(), first.has_more), (2, true));
+        assert_eq!(first.items[0].pid, 1);
+        let second = processes(&live.store, &id, 2, 2, None).unwrap();
+        assert!(second
+            .items
+            .iter()
+            .all(|item| item.pid > first.items[1].pid));
+
+        let sockets = ports(&live.store, &id, 0, 500, None).unwrap();
+        let ssh = sockets
+            .items
+            .iter()
+            .find(|item| item.local_address == "0.0.0.0:22" && item.state == "LISTEN")
+            .unwrap();
+        assert_eq!((ssh.protocol.as_str(), ssh.pid), ("tcp", Some(1)));
+        let first = ports(&live.store, &id, 0, 1, None).unwrap();
+        assert_eq!((first.items.len(), first.has_more), (1, true));
+    }
+
+    /// Файлы: скрытые показываются по запросу, страницы не пересекаются,
+    /// каталог создаётся и удаляется.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_files_are_listed_created_and_deleted() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "browse");
+        sh(
+            &mut client,
+            &format!("cd '{dir}' && echo 12345 > a && ln -s a link && : > .hidden"),
+        );
+        let live = Live::new();
+        let id = live.trusted_server(2221).id;
+        let list = |hidden: bool, offset: usize, limit: usize| {
+            let request: RemotePathRequest = serde_json::from_value(serde_json::json!({
+                "path": dir, "showHidden": hidden, "offset": offset, "limit": limit,
+            }))
+            .unwrap();
+            let page = list_files(&live.store, &id, &request, None).unwrap();
+            let names = page
+                .items
+                .iter()
+                .map(|file| (file.name.clone(), file.kind.clone()));
+            (names.collect::<Vec<_>>(), page.has_more)
+        };
+        let act = |action: &str, name: &str, target: Option<&str>| {
+            let path = format!("{dir}/{name}");
+            let target = target.map(str::to_string);
+            file_action(&live.store, &id, action, &path, target, None, None)
+        };
+        assert_eq!(act("mkdir", "folder", None), Ok(()));
+        let (mut names, has_more) = list(false, 0, 50);
+        names.sort();
+        let entry = |name: &str, kind: &str| (name.to_string(), kind.to_string());
+        assert_eq!(
+            names,
+            [
+                entry("a", "file"),
+                entry("folder", "directory"),
+                entry("link", "symlink")
+            ]
+        );
+        assert!(!has_more);
+        assert_eq!(list(true, 0, 50).0.len(), 4);
+        let (mut pages, has_more) = list(false, 0, 2);
+        assert!(has_more);
+        pages.extend(list(false, 2, 2).0);
+        pages.sort();
+        assert_eq!(pages, names);
+
+        assert_eq!(act("chown", "a", Some("1:1")), Ok(()));
+        assert!(act("chown", "a", Some("root")).is_err());
+        assert_eq!(sh(&mut client, &format!("stat -c %u:%g '{dir}/a'")), "1:1");
+        assert_eq!(act("delete", "folder", None), Ok(()));
+        assert!(act("nothing", "a", None).is_err());
+        assert_eq!(list(false, 0, 50).0.len(), 2);
+    }
+
+    /// Журнал из файла читается от пользователя соединения, а закрытый — от
+    /// root; список журналов находит файл.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_log_file_is_read_with_the_needed_rights() {
+        let _turn = firewall_server_turn();
+        let mut root = root_client();
+        sh(
+            &mut root,
+            "mkdir -p /var/log/live-test && seq 1 20 > /var/log/live-test/open.log && cp /var/log/live-test/open.log /var/log/live-test/closed.log && chmod 600 /var/log/live-test/closed.log",
+        );
+        let mut live = LiveAccount::connect("fwadmin", PASSWORD);
+        for name in ["open", "closed"] {
+            let request: LogsRequest = serde_json::from_value(serde_json::json!({
+                "source": "file", "lines": 3, "filePath": format!("/var/log/live-test/{name}.log"),
+            }))
+            .unwrap();
+            let command = log_command(
+                &mut live.client,
+                &live.profile,
+                &live.store,
+                &request,
+                false,
+            )
+            .unwrap();
+            let text =
+                run_log_command(&mut live.client, &live.profile, &live.store, &command).unwrap();
+            assert_eq!(text.trim(), "18\n19\n20", "{name}");
+            let access =
+                log_access_command(&mut live.client, &live.profile, &live.store, &request).unwrap();
+            let readable = live.client.exec(&access).unwrap().exit_code == 0;
+            assert_eq!(readable, name == "open");
+        }
+        let (live, id) = fw_server();
+        let files = log_files(&live.store, &id, None).unwrap();
+        assert!(files.contains(&"/var/log/live-test/open.log".to_string()));
+        sh(&mut root, "rm -r /var/log/live-test");
+    }
+
+    /// Контейнеры приходят страницей вместе с нагрузкой, найденной по
+    /// идентификатору, а описание — как его печатает программа.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_containers_are_listed_with_their_load() {
+        let _turn = firewall_server_turn();
+        let mut docker = FakeDocker::install();
+        docker.mode("open");
+        sh(
+            &mut docker.root,
+            r#"cd /tmp/fake-docker
+for i in 1 2 3; do echo "{\"ID\":\"id$i\",\"Names\":\"web$i\",\"State\":\"running\"}"; done > ps
+echo '{"ID":"id2","Name":"web2","CPUPerc":"2.5%"}' > stats"#,
+        );
+        let (live, id) = fw_server();
+        let page = docker_snapshot(&live.store, &id, "containers", 0, 2, None).unwrap();
+        let load = page
+            .containers
+            .iter()
+            .map(|item| (item.name.as_str(), item.cpu_percent))
+            .collect::<Vec<_>>();
+        assert_eq!(load, [("web1", None), ("web2", Some(2.5))]);
+        assert_eq!((page.runtime.as_str(), page.has_more), ("docker", true));
+        assert_eq!(
+            docker.calls(" stats "),
+            ["root stats --no-stream --format {{json .}} id1 id2"]
+        );
+        let page = docker_snapshot(&live.store, &id, "containers", 2, 2, None).unwrap();
+        assert_eq!((page.containers.len(), page.has_more), (1, false));
+        let page = docker_snapshot(&live.store, &id, "volumes", 0, 2, None).unwrap();
+        assert!(page.volumes.is_empty());
+        assert!(docker_snapshot(&live.store, &id, "pods", 0, 2, None).is_err());
+        let text = docker_inspect(&live.store, &id, "web1", "container", None).unwrap();
+        assert_eq!(text.trim(), "true");
+        docker_action(&live.store, &id, "volume-rm", "my data", None).unwrap();
+        assert_eq!(docker.calls(" volume rm "), ["root volume rm my data"]);
     }
 }
