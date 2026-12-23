@@ -93,6 +93,8 @@
       return { status: "done" };
     },
     account_action: () => ({ status: "done" }),
+    accept_host_key: () => null,
+    replace_host_key: () => null,
     get_firewall: () => ({ provider: fake.firewall.provider, enabled: fake.firewall.enabled, rules: [...fake.firewall.rules] }),
     firewall_enable_plan: () => ({ provider: fake.firewall.provider, sshPort: fake.firewall.sshPort, sshPortSource: "connection", ruleExists: false, ruleToAdd: `ufw allow ${fake.firewall.sshPort}/tcp`, rollbackSeconds: 90 }),
     firewall_action: ({ action, port, protocol, confirmSshPort }) => {

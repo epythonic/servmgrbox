@@ -1,14 +1,9 @@
+use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
 use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
 use crate::storage::Store;
-use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use ssh2::{
-    Channel, CheckResult, ErrorCode, KeyboardInteractivePrompt, KnownHostFileKind, Prompt, Session,
-    Sftp,
-};
+use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, MethodType, Prompt, Session, Sftp};
 use std::collections::HashMap;
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -33,6 +28,10 @@ pub(crate) const MAX_LOG_OUTPUT_BYTES: usize = 1024 * 1024;
 pub(crate) const KEEPALIVE_INTERVAL_SECONDS: u32 = 15;
 const PENDING_CANCELLATION_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_CANCELLATIONS: usize = 1_024;
+/// Начало ошибки об изменившемся ключе сервера; дальше идёт JSON для окна.
+const HOST_KEY_MISMATCH: &str = "HOST_KEY_MISMATCH:";
+/// Начало ошибки о новом ключе сервера; дальше идёт JSON для окна.
+const HOST_KEY_UNKNOWN: &str = "HOST_KEY_UNKNOWN:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 struct CachedClient {
@@ -129,7 +128,7 @@ impl SshClient {
         }
         visited.push(profile.id.clone());
         let session = open_session(profile, cancellation, store, visited)?;
-        verify_host_key(&session, profile)?;
+        verify_host_key(&session, profile, store)?;
         authenticate(&session, profile, store)?;
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
         ensure_not_cancelled(cancellation)?;
@@ -535,9 +534,7 @@ fn open_session(
         // Промежуточные узлы всегда сверяются с known_hosts; проверку
         // пропускает только первое знакомство и только для своей цели.
         let jump_client = SshClient::connect_profile(&jump_profile, cancellation, store, visited)
-            .map_err(|error| {
-            format!("Could not connect through {}: {error}", jump_profile.name)
-        })?;
+            .map_err(|error| through_bastion(&jump_profile.name, error))?;
         jump_stream(jump_client, profile, cancellation.cloned())?
     } else {
         direct_stream(profile, cancellation)?
@@ -549,11 +546,27 @@ fn open_session(
         Session::new().map_err(|error| format!("Could not create SSH session: {error}"))?;
     session.set_tcp_stream(tcp);
     session.set_timeout(COMMAND_TIMEOUT.as_millis().min(u32::MAX as u128) as u32);
+    prefer_known_key_types(&session, profile, store)?;
     session
         .handshake()
         .map_err(|error| format!("SSH handshake failed: {error}"))?;
     ensure_not_cancelled(cancellation)?;
     Ok(session)
+}
+
+/// Называет промежуточный сервер в его ошибке. Отмена и служебные ошибки
+/// остаются как есть: по их началу интерфейс задаёт вопрос о ключе сервера или
+/// мастер-пароле.
+fn through_bastion(name: &str, error: String) -> String {
+    let is_control = error == OPERATION_CANCELLED
+        || CONTROL_MARKERS
+            .iter()
+            .any(|marker| error.starts_with(marker));
+    if is_control {
+        error
+    } else {
+        format!("Could not connect through {name}: {error}")
+    }
 }
 
 fn direct_stream(
@@ -848,293 +861,131 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
     Ok(())
 }
 
-fn verify_host_key(session: &Session, profile: &ServerProfile) -> Result<(), String> {
+/// Сверяет ключ сервера с `known_hosts`. Новый и изменившийся ключи молча не
+/// принимаются: отпечатки отдаются интерфейсу, чтобы решил пользователь.
+/// Отозванный ключ — обычная ошибка, решать там нечего.
+fn verify_host_key(
+    session: &Session,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<(), String> {
     let Some((key, key_type)) = session.host_key() else {
         return Err("The SSH server did not present a host key".to_string());
     };
-    let Some(home) = dirs::home_dir() else {
-        return Err("Could not locate your home directory for SSH host verification".to_string());
-    };
-    let ssh_dir = home.join(".ssh");
-    let known_hosts_path = ssh_dir.join("known_hosts");
-    let mut known_hosts = session
-        .known_hosts()
-        .map_err(|error| format!("Could not initialize SSH host verification: {error}"))?;
-    if known_hosts_path.exists() {
-        known_hosts
-            .read_file(&known_hosts_path, KnownHostFileKind::OpenSSH)
-            .map_err(|error| format!("Could not read ~/.ssh/known_hosts: {error}"))?;
-    }
-    match known_hosts.check_port(&profile.host, profile.port, key) {
-        CheckResult::Match => Ok(()),
-        CheckResult::Mismatch => {
-            let old_fingerprints = mismatched_fingerprints(session, &known_hosts, profile, key);
-            Err(format!(
-                "HOST_KEY_MISMATCH:{}",
-                json!({
-                    "host": profile.host,
-                    "port": profile.port,
-                    "keyType": format!("{key_type:?}"),
-                    "oldFingerprints": old_fingerprints,
-                    "newFingerprint": host_key_fingerprint(key),
-                })
-            ))
-        }
-        CheckResult::Failure => Err(format!(
-            "Could not verify the SSH host key for {}",
-            profile.host
+    let known_hosts = KnownHosts::load(store.known_hosts_path()?)?;
+    match known_hosts.verdict(&profile.host, profile.port, key) {
+        Verdict::Trusted => Ok(()),
+        Verdict::Unknown => Err(format!(
+            "{HOST_KEY_UNKNOWN}{}",
+            json!({
+                "host": profile.host,
+                "port": profile.port,
+                "keyType": format!("{key_type:?}"),
+                "fingerprint": fingerprint(key),
+            })
         )),
-        CheckResult::NotFound => {
-            // При первом знакомстве ключ молча не принимается. Отпечаток
-            // отдаётся интерфейсу, чтобы пользователь проверил его до любой
-            // записи в ~/.ssh/known_hosts.
-            Err(format!(
-                "HOST_KEY_UNKNOWN:{}",
-                json!({
-                    "host": profile.host,
-                    "port": profile.port,
-                    "keyType": format!("{key_type:?}"),
-                    "fingerprint": host_key_fingerprint(key),
-                })
-            ))
+        Verdict::Changed(previous) => Err(format!(
+            "{HOST_KEY_MISMATCH}{}",
+            json!({
+                "host": profile.host,
+                "port": profile.port,
+                "keyType": format!("{key_type:?}"),
+                "oldFingerprints": previous,
+                "newFingerprint": fingerprint(key),
+            })
+        )),
+        Verdict::Revoked => Err(format!(
+            "The host key of {} is marked as revoked in ~/.ssh/known_hosts, so servmgrbox does not connect. Key: {}",
+            profile.host,
+            fingerprint(key)
+        )),
+    }
+}
+
+/// Просит у сервера ключ того типа, который уже записан в `known_hosts`.
+/// Вызывается до рукопожатия.
+fn prefer_known_key_types(
+    session: &Session,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<(), String> {
+    let failed = |error| format!("Could not choose the SSH host key type: {error}");
+    let supported = session
+        .supported_algs(MethodType::HostKey)
+        .map_err(failed)?;
+    let algorithms = KnownHosts::load(store.known_hosts_path()?)?.preferred_algorithms(
+        &profile.host,
+        profile.port,
+        &supported,
+    );
+    session
+        .method_pref(MethodType::HostKey, &algorithms.join(","))
+        .map_err(failed)
+}
+
+/// Снова подключается к узлу, о ключе которого спросили пользователя, и
+/// возвращает этот ключ. Узел ищется в цепочке промежуточных серверов профиля.
+/// Если отпечаток уже не тот, что видел пользователь, это ошибка.
+fn confirmed_host_key(
+    store: &Store,
+    server_id: &str,
+    expected_host: &str,
+    expected_port: u16,
+    expected_fingerprint: &str,
+) -> Result<Vec<u8>, String> {
+    let mut current = store.get_server(server_id)?;
+    let mut seen = std::collections::HashSet::new();
+    let node = loop {
+        if !seen.insert(current.id.clone()) {
+            return Err("Bastion profiles contain a connection cycle".to_string());
         }
-    }
-}
-
-/// Записывает принятый пользователем ключ хоста, дописывая одну строку в
-/// ~/.ssh/known_hosts. Дописывание (вместо перезаписи всего файла через
-/// libssh2) не теряет правку, которую одновременно делает ssh-keygen или
-/// OpenSSH.
-fn append_known_host_line(profile: &ServerProfile, key: &[u8]) -> Result<(), String> {
-    let Some(home) = dirs::home_dir() else {
-        return Err("Could not locate your home directory for SSH host verification".to_string());
+        if current.host == expected_host && current.port == expected_port {
+            break current;
+        }
+        let Some(next) = current.jump_host_id.as_deref() else {
+            return Err("The SSH host-key prompt no longer matches this bastion chain".to_string());
+        };
+        current = store.get_server(next)?;
     };
-    let ssh_dir = home.join(".ssh");
-    fs::create_dir_all(&ssh_dir).map_err(|error| format!("Could not create ~/.ssh: {error}"))?;
-    let algorithm = host_key_algorithm(key)
-        .ok_or_else(|| "Could not determine the SSH host key algorithm".to_string())?;
-    use base64::Engine as _;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-    let host = if profile.port == 22 {
-        profile.host.clone()
-    } else {
-        format!("[{}]:{}", profile.host, profile.port)
+    // На самом узле вход не выполняется, а промежуточные до него `open_session`
+    // проверяет как обычно.
+    let mut visited = vec![node.id.clone()];
+    let session = open_session(&node, None, store, &mut visited)?;
+    let Some((key, _)) = session.host_key() else {
+        return Err("The SSH server did not present a host key".to_string());
     };
-    let line = format!("{host} {algorithm} {encoded} added by servmgrbox\n");
-    let known_hosts_path = ssh_dir.join("known_hosts");
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&known_hosts_path)
-        .map_err(|error| format!("Could not open ~/.ssh/known_hosts: {error}"))?;
-    file.write_all(line.as_bytes())
-        .map_err(|error| format!("Could not save ~/.ssh/known_hosts: {error}"))?;
-    file.sync_all()
-        .map_err(|error| format!("Could not save ~/.ssh/known_hosts: {error}"))
+    let presented = fingerprint(key);
+    if presented != expected_fingerprint {
+        return Err(format!(
+            "The SSH host key for {} changed again. Expected {expected_fingerprint}, but the server now presents {presented}. Connect again to review it.",
+            node.host
+        ));
+    }
+    Ok(key.to_vec())
 }
 
-/// Достаёт название алгоритма (например, `ssh-ed25519`) из сырых байтов
-/// ключа SSH. Формат начинается со строки алгоритма с префиксом длины.
-fn host_key_algorithm(key: &[u8]) -> Option<String> {
-    if key.len() < 4 {
-        return None;
-    }
-    let length = u32::from_be_bytes([key[0], key[1], key[2], key[3]]) as usize;
-    if length == 0 || key.len() < 4 + length {
-        return None;
-    }
-    std::str::from_utf8(&key[4..4 + length])
-        .ok()
-        .map(str::to_string)
-}
-
-/// Записывает ключ хоста, который пользователь явно принял при первом
-/// знакомстве. Проходит цепочку промежуточных узлов, находит узел с
-/// ожидаемым ключом, заново сверяет отпечаток и дописывает ключ в known_hosts.
+/// Записывает ключ, который пользователь принял при первом знакомстве.
 pub fn accept_host_key(
     store: &Store,
     server_id: &str,
-    expected_host: &str,
-    expected_port: u16,
-    expected_fingerprint: &str,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
 ) -> Result<(), String> {
-    let mut chain = Vec::new();
-    let mut current = store.get_server(server_id)?;
-    let mut seen = std::collections::HashSet::new();
-    loop {
-        if !seen.insert(current.id.clone()) {
-            return Err("Bastion profiles contain a connection cycle".to_string());
-        }
-        let next = current.jump_host_id.clone();
-        chain.push(current);
-        let Some(next) = next else { break };
-        current = store.get_server(&next)?;
-    }
-    for candidate in chain.into_iter().rev() {
-        if candidate.host != expected_host || candidate.port != expected_port {
-            continue;
-        }
-        // Транспорт устанавливается заново, без аутентификации на цели.
-        // Промежуточные узлы `open_session` по-прежнему аутентифицирует и сверяет.
-        let mut visited = vec![candidate.id.clone()];
-        let session = open_session(&candidate, None, store, &mut visited)?;
-        let Some((key, _)) = session.host_key() else {
-            return Err("The SSH server did not present a host key".to_string());
-        };
-        let fingerprint = host_key_fingerprint(key);
-        if fingerprint != expected_fingerprint {
-            return Err(format!(
-                "The SSH host key for {} changed before it could be accepted. Expected {expected_fingerprint}, but the server now presents {fingerprint}. Connect again to review it.",
-                candidate.host
-            ));
-        }
-        return append_known_host_line(&candidate, key);
-    }
-    Err("The SSH host-key prompt no longer matches this bastion chain".to_string())
+    let key = confirmed_host_key(store, server_id, host, port, fingerprint)?;
+    KnownHosts::accept(store.known_hosts_path()?, host, port, &key)
 }
 
-fn host_key_fingerprint(key: &[u8]) -> String {
-    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)))
-}
-
-fn host_entry_matches(
-    session: &Session,
-    known_hosts: &ssh2::KnownHosts,
-    entry: &ssh2::Host,
-    profile: &ServerProfile,
-    presented_key: &[u8],
-) -> Result<bool, String> {
-    let line = known_hosts
-        .write_string(entry, KnownHostFileKind::OpenSSH)
-        .map_err(|error| format!("Could not inspect the saved SSH host key: {error}"))?;
-    let mut single = session
-        .known_hosts()
-        .map_err(|error| format!("Could not inspect the saved SSH host key: {error}"))?;
-    single
-        .read_str(&line, KnownHostFileKind::OpenSSH)
-        .map_err(|error| format!("Could not inspect the saved SSH host key: {error}"))?;
-    Ok(matches!(
-        single.check_port(&profile.host, profile.port, presented_key),
-        CheckResult::Match | CheckResult::Mismatch
-    ))
-}
-
-fn mismatched_fingerprints(
-    session: &Session,
-    known_hosts: &ssh2::KnownHosts,
-    profile: &ServerProfile,
-    presented_key: &[u8],
-) -> Vec<String> {
-    known_hosts
-        .hosts()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|entry| {
-            host_entry_matches(session, known_hosts, entry, profile, presented_key).unwrap_or(false)
-        })
-        .filter_map(|entry| {
-            base64::engine::general_purpose::STANDARD
-                .decode(entry.key())
-                .ok()
-        })
-        .map(|key| host_key_fingerprint(&key))
-        .collect()
-}
-
+/// Заменяет прежние ключи узла ключом, с которым согласился пользователь.
 pub fn replace_host_key(
     store: &Store,
     server_id: &str,
-    expected_host: &str,
-    expected_port: u16,
-    expected_fingerprint: &str,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
 ) -> Result<(), String> {
-    let mut chain = Vec::new();
-    let mut current = store.get_server(server_id)?;
-    let mut seen = std::collections::HashSet::new();
-    loop {
-        if !seen.insert(current.id.clone()) {
-            return Err("Bastion profiles contain a connection cycle".to_string());
-        }
-        let next = current.jump_host_id.clone();
-        chain.push(current);
-        let Some(next) = next else { break };
-        current = store.get_server(&next)?;
-    }
-    let mut selected = None;
-    for candidate in chain.into_iter().rev() {
-        if candidate.host != expected_host || candidate.port != expected_port {
-            continue;
-        }
-        let mut visited = vec![candidate.id.clone()];
-        let session = open_session(&candidate, None, store, &mut visited)?;
-        let Some((key, _)) = session.host_key() else {
-            return Err("The SSH server did not present a host key".to_string());
-        };
-        if host_key_fingerprint(key) == expected_fingerprint {
-            selected = Some((candidate, session));
-            break;
-        }
-        verify_host_key(&session, &candidate)?;
-    }
-    let Some((profile, session)) = selected else {
-        return Err("The SSH host-key prompt no longer matches this bastion chain".to_string());
-    };
-    let Some((key, key_type)) = session.host_key() else {
-        return Err("The SSH server did not present a host key".to_string());
-    };
-    let fingerprint = host_key_fingerprint(key);
-    if fingerprint != expected_fingerprint {
-        return Err(format!(
-            "The SSH host key changed again. Expected {expected_fingerprint}, but the server now presents {fingerprint}."
-        ));
-    }
-    let Some(home) = dirs::home_dir() else {
-        return Err("Could not locate your home directory for SSH host verification".to_string());
-    };
-    let ssh_dir = home.join(".ssh");
-    let known_hosts_path = ssh_dir.join("known_hosts");
-    let mut known_hosts = session
-        .known_hosts()
-        .map_err(|error| format!("Could not initialize SSH host verification: {error}"))?;
-    if known_hosts_path.exists() {
-        known_hosts
-            .read_file(&known_hosts_path, KnownHostFileKind::OpenSSH)
-            .map_err(|error| format!("Could not read ~/.ssh/known_hosts: {error}"))?;
-    }
-    if !matches!(
-        known_hosts.check_port(&profile.host, profile.port, key),
-        CheckResult::Mismatch | CheckResult::Match
-    ) {
-        return Err(format!(
-            "The saved SSH host key for {} changed before it could be replaced. Connect again to review it.",
-            profile.host
-        ));
-    }
-    loop {
-        let matching_entry = known_hosts
-            .hosts()
-            .map_err(|error| format!("Could not inspect saved SSH host keys: {error}"))?
-            .into_iter()
-            .find(|entry| {
-                host_entry_matches(&session, &known_hosts, entry, &profile, key).unwrap_or(false)
-            });
-        let Some(entry) = matching_entry else { break };
-        known_hosts
-            .remove(&entry)
-            .map_err(|error| format!("Could not remove the old SSH host key: {error}"))?;
-    }
-    fs::create_dir_all(&ssh_dir).map_err(|error| format!("Could not create ~/.ssh: {error}"))?;
-    let host = if profile.port == 22 {
-        profile.host.clone()
-    } else {
-        format!("[{}]:{}", profile.host, profile.port)
-    };
-    known_hosts
-        .add(&host, key, "replaced by servmgrbox", key_type.into())
-        .map_err(|error| format!("Could not record the new SSH host key: {error}"))?;
-    known_hosts
-        .write_file(&known_hosts_path, KnownHostFileKind::OpenSSH)
-        .map_err(|error| format!("Could not save ~/.ssh/known_hosts: {error}"))
+    let key = confirmed_host_key(store, server_id, host, port, fingerprint)?;
+    KnownHosts::replace(store.known_hosts_path()?, host, port, &key)
 }
 
 pub fn with_client<T, F>(
@@ -1277,6 +1128,7 @@ fn is_retryable_connection_error(error: &str) -> bool {
         "choose an ssh private key",
         "host_key_",
         "master_password_",
+        "marked as revoked",
     ]
     .iter()
     .any(|message| error.contains(message))
@@ -1504,8 +1356,8 @@ fn invalidate_cached(
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
 const CONTROL_MARKERS: [&str; 5] = [
-    "HOST_KEY_MISMATCH:",
-    "HOST_KEY_UNKNOWN:",
+    HOST_KEY_MISMATCH,
+    HOST_KEY_UNKNOWN,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -1738,6 +1590,23 @@ mod tests {
         assert_eq!(settle(Ok("saved"), false, None), Ok("saved"));
     }
 
+    /// Вопрос о ключе промежуточного сервера доходит до интерфейса, а обычная
+    /// ошибка называет этот сервер.
+    #[test]
+    fn a_bastion_question_is_not_turned_into_plain_text() {
+        for error in [
+            "HOST_KEY_UNKNOWN:{}",
+            "HOST_KEY_MISMATCH:{}",
+            OPERATION_CANCELLED,
+        ] {
+            assert_eq!(through_bastion("gate", error.to_string()), error);
+        }
+        assert_eq!(
+            through_bastion("gate", "refused".to_string()),
+            "Could not connect through gate: refused"
+        );
+    }
+
     /// `umask` печатает восьмеричное число; всё остальное отвергается.
     #[test]
     fn umask_output_is_read_as_octal() {
@@ -1776,5 +1645,185 @@ mod tests {
         let mut buffer = Vec::new();
         assert!(!append_output(&mut buffer, &[0u8; 4096], None));
         assert_eq!(buffer.len(), 4096);
+    }
+}
+
+/// Проверка ключей на настоящих серверах; запуск описан в
+/// `remote_write::live_tests`. Файл ключей — временный, настоящий
+/// `~/.ssh/known_hosts` тесты не открывают.
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::known_hosts::tests::{key, line};
+    use crate::remote_write::live_tests::firewall_server_turn;
+
+    /// Порт сервера, у которого есть ключи всех типов.
+    const PLAIN: u16 = 2221;
+    /// Порт сервера, у которого есть ещё и сертификат хоста.
+    const WITH_CERTIFICATE: u16 = 2224;
+
+    /// Хранилище с временным файлом ключей.
+    struct Live {
+        store: Store,
+        dir: PathBuf,
+        known_hosts: PathBuf,
+    }
+
+    impl Live {
+        /// Создаёт хранилище; файла ключей ещё нет.
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("servmgrbox-test-{}", uuid::Uuid::new_v4()));
+            let known_hosts = dir.join("known_hosts");
+            let store = Store::open(&dir.join("servmgrbox.db"), &dir.join("vault.bin"))
+                .unwrap()
+                .with_known_hosts(known_hosts.clone());
+            store
+                .unlock_credentials("master-password-for-tests")
+                .unwrap();
+            Self {
+                store,
+                dir,
+                known_hosts,
+            }
+        }
+
+        /// Сохраняет профиль root на этом порту.
+        fn server(&self, port: u16, jump: Option<&str>) -> ServerProfile {
+            let draft = serde_json::from_value(json!({
+                "name": format!("port {port}"), "host": "127.0.0.1", "username": "root",
+                "port": port, "password": "servmgrbox123", "jumpHostId": jump,
+            }))
+            .unwrap();
+            self.store.save_server(&draft).unwrap()
+        }
+
+        /// Подключается со входом; возвращает текст ошибки.
+        fn connect(&self, profile: &ServerProfile) -> Result<(), String> {
+            SshClient::connect_with_cancellation(profile, None, &self.store).map(|_| ())
+        }
+
+        /// Записывает файл ключей.
+        fn write(&self, lines: &[String]) {
+            std::fs::write(&self.known_hosts, lines.join("\n")).unwrap();
+        }
+
+        /// Строка с настоящим ключом сервера этого типа.
+        fn real_line(&self, names: &str, port: u16, algorithm: &str) -> String {
+            let stream = TcpStream::connect(("127.0.0.1", port))
+                .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
+            let mut session = Session::new().unwrap();
+            session.set_tcp_stream(stream);
+            session.method_pref(MethodType::HostKey, algorithm).unwrap();
+            session.handshake().unwrap();
+            line(names, session.host_key().unwrap().0)
+        }
+    }
+
+    impl Drop for Live {
+        /// Удаляет хранилище и файл ключей.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Отпечаток из вопроса о новом или изменившемся ключе.
+    fn asked(error: &str, marker: &str) -> serde_json::Value {
+        serde_json::from_str(error.strip_prefix(marker).expect(error)).unwrap()
+    }
+
+    /// Любой записанный тип ключа подходит, а остальные случаи отвечают так же,
+    /// как `ssh`.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_host_keys_are_judged_like_openssh_does() {
+        let live = Live::new();
+        let server = live.server(PLAIN, None);
+        let own = format!("[127.0.0.1]:{PLAIN}");
+        for algorithm in ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512"] {
+            live.write(&[live.real_line(&own, PLAIN, algorithm)]);
+            assert_eq!(live.connect(&server), Ok(()), "{algorithm}");
+        }
+        let ed25519 = live.real_line(&own, PLAIN, "ssh-ed25519");
+        let other = |names: &str| line(names, &key("ssh-ed25519", 1));
+
+        live.write(&["garbage".to_string(), ed25519.clone()]);
+        assert_eq!(live.connect(&server), Ok(()));
+        live.write(&[live.real_line("127.0.0.?,[127.*]:*", PLAIN, "ssh-ed25519")]);
+        assert_eq!(live.connect(&server), Ok(()));
+
+        live.write(&[ed25519.clone(), format!("@revoked {ed25519}")]);
+        let error = live.connect(&server).unwrap_err();
+        assert!(error.contains("marked as revoked"), "{error}");
+        live.write(&[other("127.0.0.1")]);
+        asked(&live.connect(&server).unwrap_err(), HOST_KEY_UNKNOWN);
+        live.write(&[other(&own)]);
+        asked(&live.connect(&server).unwrap_err(), HOST_KEY_MISMATCH);
+    }
+
+    /// Полный круг: вопрос, согласие, вход, смена ключа, предупреждение,
+    /// замена, вход. Запись порта 22 остаётся.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_host_key_is_accepted_and_replaced() {
+        let live = Live::new();
+        let server = live.server(PLAIN, None);
+        let question = asked(&live.connect(&server).unwrap_err(), HOST_KEY_UNKNOWN);
+        let shown = question["fingerprint"].as_str().unwrap();
+        assert!(accept_host_key(&live.store, &server.id, "127.0.0.1", PLAIN, "SHA256:x").is_err());
+        assert!(!live.known_hosts.exists());
+        accept_host_key(&live.store, &server.id, "127.0.0.1", PLAIN, shown).unwrap();
+        assert_eq!(live.connect(&server), Ok(()));
+
+        let old = key("ecdsa-sha2-nistp256", 1);
+        let neighbour = line("127.0.0.1", &old);
+        live.write(&[
+            neighbour.clone(),
+            line(&format!("[127.0.0.1]:{PLAIN}"), &old),
+        ]);
+        let question = asked(&live.connect(&server).unwrap_err(), HOST_KEY_MISMATCH);
+        assert_eq!(
+            question["oldFingerprints"],
+            json!([format!("ecdsa-sha2-nistp256 {}", fingerprint(&old))])
+        );
+        let shown = question["newFingerprint"].as_str().unwrap();
+        replace_host_key(&live.store, &server.id, "127.0.0.1", PLAIN, shown).unwrap();
+        assert_eq!(live.connect(&server), Ok(()));
+        let text = std::fs::read_to_string(&live.known_hosts).unwrap();
+        assert!(text.starts_with(&format!("{neighbour}\n")), "{text}");
+        assert_eq!(text.lines().count(), 2);
+        // Обе записи находит и сам OpenSSH.
+        for name in ["127.0.0.1".to_string(), format!("[127.0.0.1]:{PLAIN}")] {
+            let found = std::process::Command::new("ssh-keygen")
+                .args(["-F", &name, "-f"])
+                .arg(&live.known_hosts)
+                .output()
+                .unwrap();
+            assert!(found.status.success(), "{name}: {text}");
+        }
+    }
+
+    /// Сертификат хоста не выдаётся за подмену, а о ключе промежуточного
+    /// сервера спрашивают так же, как о ключе цели.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_certificate_and_a_bastion_raise_no_false_alarm() {
+        let _turn = firewall_server_turn();
+        let live = Live::new();
+        let gate = live.server(WITH_CERTIFICATE, None);
+        let own = format!("[127.0.0.1]:{WITH_CERTIFICATE}");
+        live.write(&[live.real_line(&own, WITH_CERTIFICATE, "ssh-ed25519")]);
+        assert_eq!(live.connect(&gate), Ok(()));
+
+        // За промежуточным сервером стоит он же, на своём порту 22.
+        std::fs::remove_file(&live.known_hosts).unwrap();
+        let target = live.server(22, Some(&gate.id));
+        for port in [WITH_CERTIFICATE, 22] {
+            let question = asked(&live.connect(&target).unwrap_err(), HOST_KEY_UNKNOWN);
+            assert_eq!(question["port"], port);
+            let shown = question["fingerprint"].as_str().unwrap();
+            accept_host_key(&live.store, &target.id, "127.0.0.1", port, shown).unwrap();
+        }
+        assert_eq!(live.connect(&target), Ok(()));
     }
 }

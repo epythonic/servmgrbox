@@ -191,7 +191,8 @@ servmgrbox/
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră, import din ~/.ssh/config
-│   │   ├── ssh.rs            # conexiuni, cheile serverelor, executarea comenzilor
+│   │   ├── ssh.rs            # conexiuni, verificarea cheii serverului, executarea comenzilor
+│   │   ├── known_hosts.rs    # fișierul cu cheile serverelor, comun cu OpenSSH
 │   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
 │   │   ├── container_runtime.rs  # Docker sau Podman și drepturile necesare
 │   │   ├── remote_write.rs   # înlocuirea sigură a fișierelor pe server

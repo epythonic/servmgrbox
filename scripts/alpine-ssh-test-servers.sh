@@ -127,14 +127,24 @@ FIREWALL_PORT=2224
 # not depend on one. fwshell may run only the shell without a password: the app
 # must notice that and not send the password at all. sudo writes a log, which
 # shows how many wrong passwords it has seen.
+#
+# This server also has a host certificate, which must not look like a changed
+# key, and forwards connections, so that it can be tested as a bastion. The
+# penalty for frequent connections is off: the host key tests connect many times
+# without signing in.
 firewall_setup_cmd() {
   cat <<EOF
-apk add --no-cache ufw sudo &&
+apk add --no-cache ufw sudo openssh-server &&
 adduser -D fwadmin && echo 'fwadmin:${PASSWORD}' | chpasswd &&
 adduser -D fwpass && echo 'fwpass:${PASSWORD}' | chpasswd &&
 adduser -D fwshell && echo 'fwshell:${PASSWORD}' | chpasswd &&
 printf 'Defaults use_pty\\nDefaults logfile=/var/log/sudo.log\\nDefaults:fwpass timestamp_timeout=0\\nfwadmin ALL=(ALL) NOPASSWD: ALL\\nfwpass ALL=(ALL) ALL\\nfwshell ALL=(ALL) ALL\\nfwshell ALL=(ALL) NOPASSWD: /bin/sh\\n' > /etc/sudoers.d/servmgrbox-test &&
-chmod 440 /etc/sudoers.d/servmgrbox-test
+chmod 440 /etc/sudoers.d/servmgrbox-test &&
+ssh-keygen -A &&
+ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/test_ca &&
+ssh-keygen -q -s /etc/ssh/test_ca -I test-host -h /etc/ssh/ssh_host_ed25519_key.pub &&
+sed -i '/^AllowTcpForwarding/d' /etc/ssh/sshd_config &&
+printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nHostKey /etc/ssh/ssh_host_ecdsa_key\nHostKey /etc/ssh/ssh_host_rsa_key\nHostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub\nAllowTcpForwarding yes\nPerSourcePenalties no\n' >> /etc/ssh/sshd_config
 EOF
 }
 

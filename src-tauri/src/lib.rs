@@ -8,6 +8,7 @@ mod disk;
 mod file_editor;
 mod file_transfer;
 mod firewall;
+mod known_hosts;
 mod log_stream;
 mod models;
 mod providers;

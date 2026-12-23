@@ -2,7 +2,7 @@ use crate::credentials::CredentialStore;
 use crate::models::{AuthMethod, ServerDraft, ServerProfile};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -10,9 +10,26 @@ use uuid::Uuid;
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
     credentials: CredentialStore,
+    /// Файл с ключами серверов; `None`, если домашний каталог не найден.
+    known_hosts: Option<PathBuf>,
 }
 
 impl Store {
+    /// Файл с ключами серверов, общий с OpenSSH.
+    pub(crate) fn known_hosts_path(&self) -> Result<&Path, String> {
+        self.known_hosts.as_deref().ok_or_else(|| {
+            "Could not locate your home directory for SSH host verification".to_string()
+        })
+    }
+
+    /// То же хранилище с другим файлом ключей: тесты не должны трогать
+    /// настоящий `~/.ssh/known_hosts`.
+    #[cfg(test)]
+    pub(crate) fn with_known_hosts(mut self, path: PathBuf) -> Self {
+        self.known_hosts = Some(path);
+        self
+    }
+
     pub fn open(path: &Path, credentials_path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -89,6 +106,7 @@ impl Store {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             credentials: CredentialStore::open(credentials_path)?,
+            known_hosts: dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")),
         })
     }
 

@@ -54,7 +54,8 @@ Current state:
 | File | Contents |
 | --- | --- |
 | `lib.rs` | Tauri commands, `AppError`, the window, `~/.ssh/config` import |
-| `ssh.rs` | connections, host keys, command execution, `quote_shell` |
+| `ssh.rs` | connections, checking the host key, command execution, `quote_shell` |
+| `known_hosts.rs` | the `known_hosts` file shared with OpenSSH: parsing, verdict, editing |
 | `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
 | `container_runtime.rs` | Docker or Podman and the rights they need |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
@@ -105,6 +106,7 @@ The app runs commands on other people's servers, often as root. A mistake here c
 - A command that changes something runs at most once. Find out beforehand, with a probe that changes nothing, whether it needs root (`sudo.rs`, `container_runtime.rs`); never repeat it as root because of its output. Only reads may be repeated.
 - Do not ignore the exit code and stderr. Report success only after checking the result.
 - Server scripts are written in POSIX `sh` and must work on BusyBox (Alpine) and GNU coreutils (Debian).
+- `~/.ssh/known_hosts` belongs to the user and to OpenSSH: only `known_hosts.rs` reads or edits it, and tests use a temporary file (`Store::with_known_hosts`).
 - The sudo password is passed only through stdin. Keep secrets in `Zeroizing`; do not write them to logs, errors or events.
 - Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that.
 - Backend errors are returned as `AppError`, not as a string. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.

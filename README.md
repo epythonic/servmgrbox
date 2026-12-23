@@ -191,7 +191,8 @@ servmgrbox/
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
-│   │   ├── ssh.rs            # connections, host keys, running commands
+│   │   ├── ssh.rs            # connections, checking the host key, running commands
+│   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
 │   │   ├── sudo.rs           # running commands as root, checking the sudo password
 │   │   ├── container_runtime.rs  # Docker or Podman and the rights they need
 │   │   ├── remote_write.rs   # safe replacement of files on a server

@@ -588,6 +588,36 @@
     await switchTo("s1");
   }
 
+  /** Вопросы о ключе сервера: новый, изменившийся и отозванный. */
+  async function hostKeyScenarios() {
+    const asked = () => $('[data-action="trust-host-key"]');
+    const open = async (error) => {
+      fake.next.get_accounts = () => { throw error; };
+      await click('[data-view="accounts"]');
+    };
+    await switchTo("s1");
+    await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
+    await until(() => notice().includes("marked as revoked"), "the revoked key error");
+    check("host keys: a revoked key cannot be trusted", !asked(), notice());
+
+    await click('[data-view="files"]');
+    await open({ kind: "hostKeyMismatch", host: "web", port: 2222, keyType: "Ed25519", oldFingerprints: ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA"], newFingerprint: "SHA256:NEW" });
+    await until(asked, "the changed key question");
+    const comparison = text(".host-key-comparison");
+    check("host keys: a changed key shows the old keys with their types", ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA", "SHA256:NEW"].every((part) => comparison.includes(part)), comparison);
+    await click('[data-action="reject-host-key"]');
+    check("host keys: refusing changes nothing", fake.argsOf("replace_host_key").length === 0);
+
+    await click('[data-view="files"]');
+    await open({ kind: "hostKeyUnknown", host: "gate", port: 22, keyType: "Ed25519", fingerprint: "SHA256:GATE" });
+    await until(asked, "the first contact question");
+    await click('[data-action="trust-host-key"]');
+    await until(() => fake.argsOf("accept_host_key").length === 1, "the accepted key");
+    const accepted = fake.argsOf("accept_host_key")[0];
+    check("host keys: the shown key is the one that is accepted", accepted.expectedHost === "gate" && accepted.expectedPort === 22 && accepted.expectedFingerprint === "SHA256:GATE", JSON.stringify(accepted));
+    await until(() => $("[data-user-action]"), "the user list");
+  }
+
   const serverItem = (id) => `.server-item[data-server-id="${id}"]`;
   /** Открывает другой сервер и ждёт, пока его экран загрузится. */
   const switchTo = async (id) => {
@@ -718,6 +748,7 @@
       await firewallScenarios();
       await pathScenarios();
       await accountScenarios();
+      await hostKeyScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }
