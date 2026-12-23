@@ -4,6 +4,8 @@
  *
  * Формы числа идут через `|`: один, несколько, много.
  */
+import type { RemoteCommand } from "../lib/operation-queue";
+
 export const ru = {
   app: {
     loading: "Открываю приложение…",
@@ -147,9 +149,58 @@ export const ru = {
     hint: "↑ ↓ — выбрать, Enter — открыть, Esc — закрыть",
   },
   operations: {
-    label: "Текущая операция",
+    label: "Операции",
     idle: "Операций нет",
     cancel: "Отменить",
+    cancelling: "Отменяется…",
+    queued: "ждёт",
+    summary: "Выполняется: {running}, ждёт: {queued}",
+    open: "Список операций",
+    attention: "Требуют внимания: {count}",
+    transferred: "{done} из {total}",
+    files: "файлов: {done} из {total}",
+    list: {
+      title: "Операции",
+      close: "Закрыть список",
+      empty: "Сейчас ничего не выполняется.",
+      active: "Выполняются и ждут",
+      noServer: "Без сервера",
+      cancelOne: "Отменить: {name}",
+      cancelQueued: "Отменить ожидающие: {count}",
+      more: "И ещё {count}.",
+      results: "Итоги",
+      clear: "Убрать все итоги",
+      dismiss: "Убрать итог: {name}",
+      note: "Сообщение",
+    },
+    outcomes: {
+      done: "Выполнено",
+      failed: "Ошибка",
+      notStarted: "Не начато: на сервер не отправлялось",
+      cancelled: "Отменено: на сервере ничего не изменено",
+      interrupted: "Прервано: команда могла успеть выполниться, проверьте состояние сервера",
+    },
+    confirmCancel: {
+      title: "Прервать операцию?",
+      text: "«{name}» на сервере {server} уже выполняется. Если её прервать, сервер может остаться в промежуточном состоянии, а команда может успеть выполниться.",
+      confirm: "Прервать",
+      keep: "Не прерывать",
+    },
+    confirmLeave: {
+      title: "На сервере {server} есть незавершённая работа",
+      running: "Выполняется: {names}.",
+      queued: "Ждёт: {names}.",
+      text: "То, что выполняется, будет доведено до конца, и итог появится в списке операций. То, что ждёт, не начнётся.",
+      closeTab: "Закрыть вкладку",
+      disconnect: "Отключиться",
+      stay: "Остаться",
+    },
+    confirmQuit: {
+      title: "Закрыть приложение?",
+      text: "Выполняется: {names}. Закрытие прервёт эту работу, и чем она закончилась на сервере, останется неизвестным.",
+      quit: "Закрыть приложение",
+      stay: "Не закрывать",
+    },
     names: {
       connect_server: "Подключение",
       get_dashboard: "Чтение обзора",
@@ -173,6 +224,8 @@ export const ru = {
       remote_file_action: "Действие с файлами",
       upload_path: "Отправка на сервер",
       download_path: "Загрузка с сервера",
+      get_disk_snapshot: "Чтение сведений о дисках",
+      get_disk_varlog: "Чтение размера журналов",
       start_terminal: "Открытие терминала",
       get_cron_jobs: "Чтение заданий cron",
       save_cron_job: "Сохранение задания cron",
@@ -198,7 +251,8 @@ export const ru = {
       run_quick_action: "Обслуживание сервера",
       run_saved_command: "Выполнение сохранённой команды",
       start_tunnel: "Открытие туннеля",
-    },
+      // Название нужно каждой команде к серверу: строка операций показывает его.
+    } satisfies Record<RemoteCommand, string>,
   },
 };
 

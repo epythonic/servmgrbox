@@ -1,0 +1,117 @@
+/**
+ * Операции на серверах: единственный путь, которым интерфейс вызывает команды
+ * к серверам. Команда становится операцией в очереди
+ * (`shared/lib/operation-queue.ts`), вопросы о мастер-пароле и ключе сервера
+ * проходят через одни ворота (`shared/lib/question-gate.ts`), а состояние
+ * очереди доступно каркасу для строки и списка операций.
+ */
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { shallowRef } from "vue";
+import { errorText } from "../lib/error-text";
+import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
+import { createQuestionGate, type Prompts } from "../lib/question-gate";
+import type { TransferProgress } from "./models";
+
+/** Тот, кто показывает окна с вопросами. Пока это старый код; позже — окна на Vue. */
+let prompts: Prompts | null = null;
+
+/** Назначает того, кто задаёт вопросы пользователю. Вызывается один раз при запуске. */
+export function setPrompts(owner: Prompts): void {
+  prompts = owner;
+}
+
+/** Окна с вопросами. До `setPrompts` спрашивать некому, и это ошибка запуска. */
+function asking(): Prompts {
+  if (!prompts) throw new Error("Nobody can ask the user yet");
+  return prompts;
+}
+
+const gate = createQuestionGate({
+  unlock: (error) => asking().unlock(error),
+  trustHostKey: (question, serverId) => asking().trustHostKey(question, serverId),
+  replaceHostKey: (question, serverId) => asking().replaceHostKey(question, serverId),
+  acceptHostKey: (serverId, { host, port, fingerprint }) => invoke("accept_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: fingerprint }),
+  replaceKnownHostKey: (serverId, { host, port, newFingerprint }) => invoke("replace_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: newFingerprint }),
+});
+
+/** Операции и их итоги; каркас только читает. Объект каждый раз новый. */
+export const operations = shallowRef<OperationsView>({ active: [], results: [] });
+
+const queue = createOperationQueue({
+  execute: <T>(command: string, args: CommandArguments, serverId: string | undefined, wanted: () => boolean) => gate.attempt(() => invoke<T>(command, args), serverId, wanted),
+  // Отмена — просьба: чем операция закончилась, скажет её собственный ответ.
+  requestCancel: (operationId) => { void invoke("cancel_operation", { operationId }).catch(() => undefined); },
+  describe: errorText,
+  changed: () => { operations.value = queue.view(); },
+  now: () => Date.now(),
+  newId: () => crypto.randomUUID(),
+});
+
+/**
+ * Вызывает команду к серверу как операцию. Чтение выполняется сразу, действие
+ * ждёт прежних действий того же сервера. Чем заканчивается обещание, описано у
+ * `OperationQueue.run`.
+ */
+export function runOperation<T>(command: string, args?: CommandArguments, options?: RunOptions): Promise<T> {
+  return queue.run<T>(command, args, options);
+}
+
+/**
+ * Вызывает местную команду, которая операцией не считается (список серверов,
+ * сохранение профиля), но тоже может потребовать мастер-пароль.
+ */
+export function runLocal<T>(command: string, args?: CommandArguments): Promise<T> {
+  return gate.attempt(() => invoke<T>(command, args), serverOf(args));
+}
+
+/** Отменяет операцию: ожидающая не начнётся, идущую бэкенд остановит, если ещё может. */
+export function cancelOperation(operationId: string): void {
+  queue.cancel(operationId);
+}
+
+/** Отменяет чтение ячейки: его результат больше не нужен. */
+export function cancelRead(slot: string, operationId?: string): void {
+  queue.cancelSlot(slot, operationId);
+}
+
+/** Убирает ожидающие операции сервера: подключение к нему закрыто, и новое без просьбы пользователя открывать нельзя. */
+export function dropQueuedOperations(serverId: string): void {
+  queue.dropQueued(serverId);
+}
+
+/** Добавляет в итоги сообщение экрана о действии, которое закончилось не на глазах у пользователя. */
+export function reportOutcome(note: { serverId?: string; message: string; failed: boolean }): void {
+  queue.report(note);
+}
+
+/** Убирает итог из списка. */
+export function dismissResult(resultId: string): void {
+  queue.dismiss(resultId);
+}
+
+/** Убирает все итоги. */
+export function dismissResults(): void {
+  queue.dismissAll();
+}
+
+/** Пользователь открыл список операций. */
+export function markResultsSeen(): void {
+  queue.markSeen();
+}
+
+/** Действия и передачи сервера, идущие и ожидающие. Чтения не считаются: их можно бросить. */
+export function workOf(serverId: string): Operation[] {
+  return operations.value.active.filter((operation) => operation.serverId === serverId && operation.kind !== "read");
+}
+
+/**
+ * Начинает слушать ход передачи файлов. Вызывается один раз при запуске; без
+ * этого передачи идут, но их ход не виден.
+ */
+export async function watchTransfers(): Promise<void> {
+  await listen<TransferProgress>("transfer-progress", ({ payload }) => {
+    const { completedBytes, totalBytes, completedFiles, totalFiles } = payload;
+    queue.progress(payload.transferId, { completedBytes, totalBytes, completedFiles, totalFiles });
+  });
+}
