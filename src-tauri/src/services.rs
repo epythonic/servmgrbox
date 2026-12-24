@@ -8,7 +8,7 @@ use crate::ssh::{
 use crate::storage::Store;
 use crate::sudo::execute_privileged_long;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Предел вывода скрипта списка.
 const SERVICE_LIST_LIMIT_BYTES: usize = 4 * 1024 * 1024;
@@ -201,8 +201,10 @@ fn parse_list(output: &str, mark: &str) -> Option<ServiceList> {
         })
         .unwrap_or_default();
     let access = access_of(&parts);
+    let mut known = HashSet::new();
     let mut units = lines
         .iter()
+        .chain(parts.get("idle").into_iter().flatten())
         .filter_map(|line| {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             let [name, load, active, sub, description @ ..] = fields.as_slice() else {
@@ -225,7 +227,10 @@ fn parse_list(output: &str, mark: &str) -> Option<ServiceList> {
                 guards_access: guards_access(name, access),
             })
         })
+        // Файл службы может быть ссылкой: тогда её имя приходит дважды.
+        .filter(|unit| known.insert(unit.name.clone()))
         .collect::<Vec<_>>();
+    units.sort_by_cached_key(|unit| (unit.active != ActiveState::Failed, unit.name.to_lowercase()));
     let truncated = units.len() > UNIT_LIMIT;
     units.truncate(UNIT_LIMIT);
     Some(ServiceList { units, truncated })
@@ -532,6 +537,34 @@ mod tests {
         // Соединение пришло через другую службу: обычное имя не защищено.
         let other = parse_list("MARK units\nsshd.service loaded active running SSH\nMARK access\nsshd@7.service\nMARK end\n", "MARK").unwrap();
         assert!(!unit(&other, "sshd.service").guards_access);
+    }
+
+    /// Незагруженные службы стоят в одном порядке с остальными, повтор имени
+    /// отброшен.
+    #[test]
+    fn installed_services_are_listed_beside_the_loaded_ones() {
+        let output = "M units\nzeta.service loaded failed failed Z\nBeta.service loaded active running B\nweb.service loaded active running Web\nM idle\nalpha.service loaded inactive dead Runs at night\nweb.service loaded active running Web\ngone.service masked inactive dead\nM files\nalpha.service\tdisabled\nM access\nM end\n";
+        let list = parse_list(output, "M").unwrap();
+        let names = list.units.iter().map(|unit| unit.name.as_str());
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [
+                "zeta.service",
+                "alpha.service",
+                "Beta.service",
+                "gone.service",
+                "web.service"
+            ]
+        );
+        let alpha = unit(&list, "alpha.service");
+        assert_eq!(
+            (alpha.active, alpha.autostart, alpha.description.as_deref()),
+            (
+                ActiveState::Inactive,
+                Some(Autostart::Disabled),
+                Some("Runs at night")
+            )
+        );
     }
 
     /// Текст сервера не может начать часть: метку он не знает.
@@ -891,6 +924,23 @@ mod live_tests {
             act(unit, ServiceAction::Enable).unwrap().unit.autostart,
             Some(Autostart::Enabled)
         );
+
+        // Остановленная служба с выключенным автозапуском не пропадает из
+        // списка, хотя systemd выгружает её из памяти.
+        act(unit, ServiceAction::Disable).unwrap();
+        act(unit, ServiceAction::Stop).unwrap();
+        let listed = list_services(&live.store, &id, None).unwrap().units;
+        let idle = listed.iter().find(|known| known.name == unit).unwrap();
+        assert_eq!(
+            (idle.active, idle.autostart, idle.description.as_deref()),
+            (
+                ActiveState::Inactive,
+                Some(Autostart::Disabled),
+                Some("Test service that runs")
+            )
+        );
+        act(unit, ServiceAction::Enable).unwrap();
+        act(unit, ServiceAction::Start).unwrap();
 
         let failure = reason(act("zz-failed.service", ServiceAction::Start));
         assert_eq!(failure.reason, ServiceReason::Failed);

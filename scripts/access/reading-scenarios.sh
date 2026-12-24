@@ -119,6 +119,9 @@ a.service                              enabled         enabled
 c-failed.service                       disabled        enabled
 e@.service                             static          -
 f.service                              masked          enabled
+idle.service                           disabled        enabled
+odd\x2dname.service                    disabled        enabled
+other-name.service                     alias           -
 x.socket                               enabled         enabled
 
 12 unit files listed.
@@ -131,6 +134,11 @@ case $1 in
   list-unit-files) cat /tmp/files ;;
   show)
     echo "$*" > /tmp/asked
+    case "$*" in *idle.service*)
+      printf 'Description=Runs = at night\nId=idle.service\nLoadState=loaded\nSubState=dead\nActiveState=inactive\n\n'
+      printf 'Id=odd\\x2dname.service\nDescription=\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n'
+      exit 0 ;;
+    esac
     # Старый systemd не знает, как отдать время числом.
     case "$*" in *--timestamp=unix*) [ ! -e /tmp/old ] || { echo 'unrecognized option' >&2; exit 1; } ;; esac
     [ ! -e /tmp/noshow ] || { echo 'Failed to get properties' >&2; exit 4; }
@@ -153,9 +161,11 @@ section() { awk -v name="$1" '/^MARK / { on = ($0 == "MARK " name); next } on' /
 fake_proc
 expect "exit status" 0 "$(listing MARK)"
 expect "nothing in stderr" "" "$(cat /tmp/err)"
-expect "every part in order" "units files access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+expect "every part in order" "units idle files access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
 expect "failed first, missing left out, nothing paged" "c-failed.service d-old.service a.service e@1.service f.service" "$(section units | awk '{ print $1 }' | paste -s -d ' ' -)"
-expect "the states of the unit files" "a.service=enabled c-failed.service=disabled e@.service=static f.service=masked" "$(section files | tr '\t' '=' | paste -s -d ' ' -)"
+expect "only the installed ones that are not loaded are asked about" '--no-pager -p Id -p Description -p LoadState -p ActiveState -p SubState -- idle.service odd\x2dname.service' "$(sed 's/^show //' /tmp/asked)"
+expect "and are listed like the loaded ones" 'idle.service loaded inactive dead Runs = at night|odd\x2dname.service loaded inactive dead ' "$(section idle | paste -s -d '|' -)"
+expect "the states of the unit files" 'a.service=enabled c-failed.service=disabled e@.service=static f.service=masked idle.service=disabled odd\x2dname.service=disabled other-name.service=alias' "$(section files | tr '\t' '=' | paste -s -d ' ' -)"
 expect "the access service is unknown outside a session" "" "$(section access)"
 expect "a mark must be given" 64 "$(listing '')"
 expect "and be a plain word" 64 "$(listing 'a b')"
