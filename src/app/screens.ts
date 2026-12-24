@@ -17,6 +17,7 @@ import CronScreen from "@/features/cron/CronScreen.vue";
 import FilesScreen from "@/features/files/FilesScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
+import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
 import type { SectionId } from "@/shared/sections";
 
 const screens: Partial<Record<SectionId, Component>> = {
@@ -29,6 +30,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   volumes: VolumesScreen,
   "container-networks": NetworksScreen,
   compose: ComposeScreen,
+  "ssh-keys": KeysScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

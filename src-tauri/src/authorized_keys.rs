@@ -20,8 +20,8 @@ mod verdict;
 
 use crate::key_failure::{KeyFailure, KeyReason};
 use crate::models::{
-    AuthorizedKey, KeyActionResult, KeyAddResult, KeyExpiry, KeyLimits, KeyList, KeyPreview,
-    KeyRemoveResult, KeyRisk, KeySettings, KeyVerdict, LegacyAuthorizedKey, SshdSettings,
+    AuthorizedKey, KeyAddResult, KeyExpiry, KeyLimits, KeyList, KeyPreview, KeyRemoveResult,
+    KeyRisk, KeySettings, KeyVerdict, SshdSettings,
 };
 use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote, SFTP_NO_SUCH_FILE};
 use crate::ssh::{is_control_error, with_client, SshClient};
@@ -252,65 +252,6 @@ pub(crate) fn remove(
     with_client(store, server_id, operation_id, |client, profile| {
         edit::remove(client, id, accepted, settings, &connection_key(profile))
     })
-}
-
-/// Что старый экран просит сделать с файлом ключей. Уходит вместе с ним.
-pub enum KeyAction<'a> {
-    Add { key: &'a str },
-    Remove { id: &'a str },
-}
-
-/// Список ключей для старого экрана. Уходит вместе с ним.
-pub fn authorized_keys(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<LegacyAuthorizedKey>, String> {
-    let list = list(store, server_id, None, operation_id)?;
-    Ok(list
-        .keys
-        .into_iter()
-        .map(|key| LegacyAuthorizedKey {
-            key: format!("{} {}", key.kind, key.comment),
-            id: key.id,
-            kind: key.kind,
-            fingerprint: key.fingerprint,
-            comment: key.comment,
-        })
-        .collect())
-}
-
-/// Правка ключей для старого экрана: он умеет спросить только о последнем
-/// ключе. Уходит вместе с ним.
-pub fn authorized_key_action(
-    store: &Store,
-    server_id: &str,
-    action: KeyAction<'_>,
-    confirm_last: bool,
-    operation_id: Option<&str>,
-) -> Result<KeyActionResult, String> {
-    let accepted: &[KeyRisk] = if confirm_last {
-        &[KeyRisk::Last, KeyRisk::Own]
-    } else {
-        &[]
-    };
-    match action {
-        KeyAction::Add { key } => {
-            add(store, server_id, key, operation_id).map(|result| match result {
-                KeyAddResult::Done { .. } => KeyActionResult::Done,
-                KeyAddResult::AlreadyPresent { .. } => KeyActionResult::AlreadyPresent,
-                KeyAddResult::Changed => KeyActionResult::Changed,
-            })
-        }
-        KeyAction::Remove { id } => {
-            remove(store, server_id, id, accepted, None, operation_id).map(|result| match result {
-                KeyRemoveResult::Done => KeyActionResult::Done,
-                KeyRemoveResult::NotFound => KeyActionResult::NotFound,
-                KeyRemoveResult::Changed => KeyActionResult::Changed,
-                KeyRemoveResult::NeedsConsent { .. } => KeyActionResult::LastKey,
-            })
-        }
-    }
 }
 
 #[cfg(test)]

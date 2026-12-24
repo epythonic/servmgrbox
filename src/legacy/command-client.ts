@@ -71,8 +71,6 @@ export const remoteOperationLabels = {
   read_key_settings: "Reading the SSH server settings…",
   add_authorized_key: "Adding the SSH key…",
   remove_authorized_key: "Removing the SSH key…",
-  get_authorized_keys: "Reading authorized SSH keys…",
-  authorized_key_action: "Updating authorized SSH keys…",
   get_security_snapshot: "Checking updates and security status…",
   run_quick_action: "Running the server action…",
   run_saved_command: "Running the saved command…",

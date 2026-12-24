@@ -29,7 +29,6 @@ import type {
   PackageInfo,
   PackagePage,
   ProcessInfo,
-  KeyActionResult,
   ServerCapabilities,
   ServerProfile,
   ServerSaveResult,
@@ -41,7 +40,6 @@ import type {
   FirewallActionResult,
   FirewallEnablePlan,
   FirewallSnapshot,
-  LegacyAuthorizedKey as AuthorizedKey,
   SecuritySnapshot,
   SavedCommand,
   TunnelConfig,
@@ -113,7 +111,6 @@ let accounts: AccountSnapshot | null = null;
 let accountTab: "users" | "groups" = "users";
 let administrationTab: AdministrationTab = "firewall";
 let firewallSnapshot: FirewallSnapshot | null = null;
-let authorizedKeys: AuthorizedKey[] = [];
 let securitySnapshot: SecuritySnapshot | null = null;
 let savedCommands: SavedCommand[] = [];
 let editingCommand: SavedCommand | null = null;
@@ -382,7 +379,6 @@ function subsectionTitle(): [string, string] | null {
   if (activeView === "administration") {
     const titles: Record<AdministrationTab, [string, string]> = {
       firewall: ["Firewall", "Which ports this server accepts connections on."],
-      keys: ["SSH keys", "Who can sign in to this account without a password."],
       security: ["Security updates", "Pending updates and the security posture of the server."],
       actions: ["Maintenance", "Common actions for the whole server."],
     };
@@ -693,7 +689,6 @@ function renderAdministration(): string {
 
 function renderServerTool(tab: ServerToolTab = administrationTab): string {
   if (tab === "firewall") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(firewallSnapshot?.provider ?? "Firewall")}</div><h2>${firewallSnapshot?.provider ? (firewallSnapshot.enabled ? "Firewall enabled" : "Firewall disabled") : "No supported firewall detected"}</h2><p>UFW and firewalld rules. Enabling keeps the port of your SSH connection open and is undone if access is lost.</p></div>${firewallSnapshot?.provider ? `<button class="button ${firewallSnapshot.enabled ? "button-danger" : "button-primary"}" data-firewall-action="${firewallSnapshot.enabled ? "disable" : "enable"}">${firewallSnapshot.enabled ? "Disable" : "Enable"}</button>` : ""}</div><div class="lockout-warning">${icon("shield")} Firewall changes can lock you out. Keep the current SSH port allowed and an existing session open while testing.</div><form class="inline-tier3-form" data-form="firewall"><input name="port" type="number" min="1" max="65535" required placeholder="Port"/><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select><input name="source" placeholder="Source IP/CIDR (optional)"/><button class="button button-primary" name="effect" value="allow">Allow</button><button class="button button-danger" name="effect" value="deny">Deny</button></form><pre class="tier3-output">${escapeHtml(firewallSnapshot?.rules.join("\n") || "No rules returned.")}</pre></section>`;
-  if (tab === "keys") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">~/.ssh/authorized_keys</div><h2>${authorizedKeys.length} authorized keys</h2><p>Fingerprints are calculated remotely with ssh-keygen.</p></div><button class="button button-primary" data-action="add-authorized-key">${icon("plus")} Add public key</button></div><div class="table-scroll"><table><thead><tr><th>Type</th><th>Fingerprint</th><th>Comment</th><th></th></tr></thead><tbody>${authorizedKeys.length ? authorizedKeys.map((key) => `<tr><td><span class="tag-chip">${escapeHtml(key.kind)}</span></td><td class="mono">${escapeHtml(key.fingerprint)}</td><td>${escapeHtml(key.comment || "—")}</td><td><button class="row-action danger" data-key-remove="${escapeHtml(key.id)}" title="Remove key">${icon("trash")}</button></td></tr>`).join("") : `<tr><td colspan="4"><div class="empty-table">No authorized keys found.</div></td></tr>`}</tbody></table></div></section>`;
   if (tab === "security") return `<div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div>`;
   if (tab === "actions") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
   if (tab === "commands") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Favorites & saved commands</div><h2>${savedCommands.length} reusable actions</h2><p>Global commands are available on every server; server commands stay with this profile.</p></div><button class="button button-primary" data-action="new-command">${icon("plus")} Save command</button></div><div class="command-list">${savedCommands.length ? savedCommands.map((item) => `<article class="command-row"><div><strong>${escapeHtml(item.name)}</strong><code>${escapeHtml(item.command)}</code><small>${item.serverId ? "This server" : "All servers"}</small></div><div class="row-actions"><button class="row-action" data-command-run="${escapeHtml(item.id)}" title="Run">${icon("play")}</button><button class="row-action" data-command-edit="${escapeHtml(item.id)}" title="Edit">${icon("edit")}</button><button class="row-action danger" data-command-delete="${escapeHtml(item.id)}" title="Delete">${icon("trash")}</button></div></article>`).join("") : `<div class="empty-table">No saved commands yet.</div>`}</div>${renderCommandResults()}</section>`;
@@ -989,7 +984,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-firewall-action], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1060,7 +1055,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
   if (target.dataset.userAction) { await runUserAction(target.dataset.userAction, target.dataset.userName ?? ""); return; }
   if (target.dataset.groupDelete) { await deleteGroup(target.dataset.groupDelete); return; }
   if (target.dataset.firewallAction) { await runFirewallAction(target.dataset.firewallAction); return; }
-  if (target.dataset.keyRemove) { await removeAuthorizedKey(target.dataset.keyRemove); return; }
   if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
   if (target.dataset.commandRun) { await runSavedCommand(target.dataset.commandRun); return; }
   if (target.dataset.commandEdit) { editingCommand = savedCommands.find((item) => item.id === target.dataset.commandEdit) ?? null; modal = "command"; render(); return; }
@@ -1094,7 +1088,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "new-user": modal = "user"; render(); break;
     case "new-group": await createGroup(); break;
     case "copy-package-details": await copyText(packageDetailsText); break;
-    case "add-authorized-key": await addAuthorizedKey(); break;
     case "new-command": editingCommand = null; modal = "command"; render(); break;
     case "new-tunnel": editingTunnel = null; modal = "tunnel"; render(); break;
   }
@@ -1591,7 +1584,6 @@ function clearServerData(): void {
   diskSnapshot = null;
   diskVarLog = null;
   firewallSnapshot = null;
-  authorizedKeys = [];
   securitySnapshot = null;
   savedCommands = [];
   tunnels = [];
@@ -1797,7 +1789,6 @@ async function loadAdministrationTab(expectedServerId = activeServerId, expected
   if (!expectedServerId) return;
   try {
     if (administrationTab === "firewall") firewallSnapshot = await invokeCommand<FirewallSnapshot>("get_firewall", { serverId: expectedServerId });
-    else if (administrationTab === "keys") authorizedKeys = await invokeCommand<AuthorizedKey[]>("get_authorized_keys", { serverId: expectedServerId });
     else if (administrationTab === "security") securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
     if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) render();
   } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
@@ -2094,63 +2085,6 @@ async function runFirewallAction(action: string, port?: number, protocol?: strin
 
 async function submitFirewallForm(form: HTMLFormElement, submitter: HTMLButtonElement | null): Promise<void> {
   const data = new FormData(form); await runFirewallAction(submitter?.value || "allow", Number(data.get("port")), String(data.get("protocol") ?? "tcp"), String(data.get("source") ?? "").trim());
-}
-
-/** Текст о том, что `authorized_keys` изменился на сервере за время действия и ничего не записано. */
-const keyFileChangedMessage = "The key file changed on the server while it was being edited, so nothing was written. Refresh this view, check the keys and try again.";
-/** Текст о том, что удаляемого ключа в файле на сервере уже нет. */
-const keyGoneMessage = "That key is no longer in the key file on the server. Refresh this view to see the keys that are there now.";
-
-/** Добавляет открытый ключ, который вводит пользователь, в `authorized_keys` активного сервера. */
-async function addAuthorizedKey(): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const key = await requestTextInput({ title: "Add authorized key", label: "OpenSSH public key", defaultValue: "", multiline: true, placeholder: "ssh-ed25519 AAAA…" });
-  if (!key || activeServerId !== serverId) return;
-  try {
-    const result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "add", key: key.trim() });
-    if (activeServerId !== serverId) {
-      if (result.status === "changed") reportForOtherServer(serverId, keyFileChangedMessage);
-      return;
-    }
-    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
-    if (result.status === "alreadyPresent") showToast("That key is already authorized", "info");
-    else if (result.status === "changed") showOutcome(serverId, keyFileChangedMessage);
-  } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
-  }
-}
-
-/** Удаляет ключ после подтверждения; для последнего ключа на сервере спрашивает ещё раз. */
-async function removeAuthorizedKey(id: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const key = authorizedKeys.find((item) => item.id === id);
-  if (!key || !await confirm(`Remove ${key.fingerprint}? Make sure another login method works first.`, { title: "Remove authorized key", kind: "warning" })) return;
-  if (activeServerId !== serverId) return;
-  try {
-    let result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id });
-    if (result.status === "lastKey") {
-      // Вопрос о последнем ключе относится к разделу, где начато удаление: на другом экране его не задают.
-      if (!administrationTabIsOpen(serverId, "keys")) return;
-      // О том, что ключ последний, говорит сервер, а не список на экране.
-      const proceed = await confirm(`${key.fingerprint} is the last authorized key on this server. After removing it nobody can sign in with a key, and if password sign-in is off you will be locked out.`, { title: "Remove the last key?", kind: "warning", confirmLabel: "Remove the last key", cancelLabel: "Keep it" });
-      if (!administrationTabIsOpen(serverId, "keys")) return;
-      if (!proceed) { await loadAdministrationTab(); return; }
-      result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id, confirmLast: true });
-    }
-    const message = result.status === "notFound" ? keyGoneMessage : result.status === "changed" ? keyFileChangedMessage : "";
-    if (activeServerId !== serverId) {
-      if (message) reportForOtherServer(serverId, message);
-      return;
-    }
-    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
-    if (message) showOutcome(serverId, message);
-  } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
-  }
 }
 
 async function runQuickAction(action: string): Promise<void> {

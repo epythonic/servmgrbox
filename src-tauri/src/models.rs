@@ -1552,17 +1552,6 @@ pub enum KeyRemoveResult {
     },
 }
 
-/// Ключ для старого экрана; уходит вместе с ним.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyAuthorizedKey {
-    pub id: String,
-    pub kind: String,
-    pub fingerprint: String,
-    pub comment: String,
-    pub key: String,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecuritySnapshot {
@@ -1721,20 +1710,6 @@ pub enum CronWriteResult {
     /// Задачи в том виде, в каком её видел пользователь, больше нет. Ничего
     /// не записано.
     Gone,
-}
-
-/// Результат добавления или удаления SSH-ключа в `authorized_keys`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-pub enum KeyActionResult {
-    Done,
-    AlreadyPresent,
-    NotFound,
-    /// После удаления не осталось бы ни одного ключа. Ничего не записано;
-    /// вызов повторяют с `confirm_last`, когда пользователь согласился.
-    LastKey,
-    /// Файл изменился на сервере за время правки. Ничего не записано.
-    Changed,
 }
 
 /// Открытая вкладка: сервер и раздел, на котором её оставили.

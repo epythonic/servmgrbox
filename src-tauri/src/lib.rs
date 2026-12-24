@@ -868,48 +868,6 @@ fn remove_authorized_key(
 }
 
 #[tauri::command(async)]
-fn get_authorized_keys(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<Vec<models::LegacyAuthorizedKey>, AppError> {
-    Ok(authorized_keys::authorized_keys(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
-}
-
-/// Добавляет или удаляет ключ в `authorized_keys`. Для `add` передаётся
-/// текст ключа в `key`, для `remove` — идентификатор строки в `id`, как он
-/// пришёл в списке ключей. Удаление последнего ключа возвращает `LastKey` и
-/// ничего не пишет, пока вызов не повторён с `confirm_last`: интерфейс обязан
-/// спросить пользователя отдельно.
-#[tauri::command(async)]
-fn authorized_key_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    action: String,
-    key: Option<String>,
-    id: Option<String>,
-    confirm_last: Option<bool>,
-    operation_id: Option<String>,
-) -> Result<KeyActionResult, AppError> {
-    let action = match (action.as_str(), key.as_deref(), id.as_deref()) {
-        ("add", Some(key), _) => authorized_keys::KeyAction::Add { key },
-        ("remove", _, Some(id)) => authorized_keys::KeyAction::Remove { id },
-        _ => return Err("Invalid SSH key action".to_string().into()),
-    };
-    Ok(authorized_keys::authorized_key_action(
-        &state.store,
-        &server_id,
-        action,
-        confirm_last.unwrap_or(false),
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
 fn get_security_snapshot(
     state: State<'_, AppState>,
     server_id: String,
@@ -2140,8 +2098,6 @@ pub fn run() {
             inspect_public_key,
             add_authorized_key,
             remove_authorized_key,
-            get_authorized_keys,
-            authorized_key_action,
             get_security_snapshot,
             run_quick_action,
             get_saved_commands,

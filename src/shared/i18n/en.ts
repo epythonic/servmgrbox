@@ -1114,6 +1114,7 @@ export const en: Messages = {
       alreadyPresent: "This key is already in the file: its line is selected. It was not added again.",
       changed: "The key file changed on the server during the edit. Nothing was written, and the list is up to date: check it and try again.",
       notFound: "This key is no longer in the file. The list is up to date.",
+      needsConsent: "The key was not removed: on the server the removal turned out to be riskier than the list showed. Open the section and remove it again.",
       cancelled: "Cancelled, the keys are the same.",
     },
     form: {
@@ -1324,8 +1325,6 @@ export const en: Messages = {
       read_key_settings: "Reading the sshd settings",
       add_authorized_key: "Adding an SSH key",
       remove_authorized_key: "Removing an SSH key",
-      get_authorized_keys: "Reading SSH keys",
-      authorized_key_action: "Changing SSH keys",
       get_security_snapshot: "Checking for updates",
       run_quick_action: "Server maintenance",
       run_saved_command: "Running the saved command",

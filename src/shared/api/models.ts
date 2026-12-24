@@ -1040,7 +1040,6 @@ export type FirewallActionResult =
   | { status: "rolledBack"; reason: string }
   /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
   | { status: "unverified"; reason: string; rollbackSeconds: number };
-export interface LegacyAuthorizedKey { id: string; kind: string; fingerprint: string; comment: string; key: string; }
 export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
 export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }
 export interface TunnelConfig { id: string; serverId: string; name: string; kind: "local" | "remote" | "socks"; bindHost: string; bindPort: number; targetHost: string; targetPort: number; }
@@ -1073,11 +1072,6 @@ export type RemoteWriteResult =
 export interface CronWriteResult {
   /** `changed`: crontab изменился на сервере; `gone`: задачи в прежнем виде больше нет. В обоих случаях ничего не записано. */
   status: "done" | "changed" | "gone";
-}
-
-/** Результат добавления или удаления SSH-ключа в `authorized_keys`. */
-export interface KeyActionResult {
-  status: "done" | "alreadyPresent" | "notFound" | "lastKey" | "changed";
 }
 
 /** Открытая вкладка: сервер и раздел, на котором её оставили. */
