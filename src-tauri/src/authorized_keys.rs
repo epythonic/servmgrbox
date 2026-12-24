@@ -9,6 +9,7 @@
 
 mod edit;
 mod line;
+mod options;
 
 use crate::models::{AuthorizedKey, KeyActionResult};
 use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote};
