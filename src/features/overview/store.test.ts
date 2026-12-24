@@ -154,6 +154,48 @@ describe("overview store", () => {
     expect(store.stateOf("a")?.overview ?? null).toBeNull();
   });
 
+  it("closes the session when the login is rejected, so that it is not tried again every period", async () => {
+    const { store, openSession, sessionOf } = await setup();
+    await openSession("a");
+    void store.read("a", true);
+    await answer("a", overview("a", 20));
+    const failure = { kind: "connectionFailed", step: "authentication", server: "a", host: "10.0.0.1", port: 22, detail: "denied", target: null, message: "rejected" };
+    void store.read("a", true);
+    await answer("a", { error: failure });
+    expect(sessionOf("a")).toEqual({ state: "failed", failure });
+    expect(store.stateOf("a")).toBeNull();
+    await store.read("a", true);
+    expect(pending).toEqual([]);
+  });
+
+  it("closes the session when the user does not trust the changed key", async () => {
+    const { store, openSession, sessionOf } = await setup();
+    const { setPrompts } = await import("@/shared/api/operations");
+    let questions = 0;
+    setPrompts({ unlock: () => Promise.resolve(), trustHostKey: () => Promise.resolve(false), replaceHostKey: () => { questions += 1; return Promise.resolve(false); } });
+    await openSession("a");
+    void store.read("a", true);
+    await answer("a", { error: { kind: "hostKeyMismatch", host: "10.0.0.1", port: 22, keyType: "Ed25519", oldFingerprints: ["SHA256:OLD"], newFingerprint: "SHA256:NEW" } });
+    expect(questions).toBe(1);
+    expect(sessionOf("a")).toBeNull();
+    await store.read("a", true);
+    expect(pending).toEqual([]);
+  });
+
+  it("stops the reading nobody waits for and keeps what was shown", async () => {
+    const { store, openSession, operations } = await setup();
+    await openSession("a");
+    void store.read("a", true);
+    await answer("a", overview("a", 20));
+    void store.read("a", true);
+    const id = operations.value.active[0]?.id;
+    store.stop("a");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(tauri.invoke).toHaveBeenCalledWith("cancel_operation", { operationId: id });
+    expect(store.stateOf("a")).toMatchObject({ reading: false, error: null });
+    expect(store.stateOf("a")?.history.length).toBe(1);
+  });
+
   it("stays reading while a newer reading replaces an older one", async () => {
     const { store, openSession } = await setup();
     await openSession("a");

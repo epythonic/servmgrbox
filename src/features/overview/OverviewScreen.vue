@@ -5,7 +5,7 @@
   сказано «нет данных», а неудачное чтение прежних сведений не стирает.
 -->
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onBeforeUnmount } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ServerProfile } from "@/shared/api/models";
 import { capabilitiesOf } from "@/shared/api/sessions";
@@ -49,6 +49,8 @@ const { refresh } = usePolling(() => {
   asked = false;
   return store.read(server.id, background);
 }, refreshPeriodMs);
+
+onBeforeUnmount(() => { store.stop(server.id); });
 
 /** Читает сведения сейчас. Пока идёт чтение, просьба не нужна: его ответ и будет свежим. */
 function refreshNow(): void {

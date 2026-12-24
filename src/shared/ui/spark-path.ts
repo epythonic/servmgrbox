@@ -24,6 +24,7 @@ export function sparkPath(values: readonly (number | null)[], frame: SparkFrame)
   const max = frame.max > 0 ? frame.max : 1;
   const step = slots > 1 ? width / (slots - 1) : 0;
   const shown = values.slice(-slots);
+  /** Округляет координату до сотых: точнее экран не покажет, а атрибут короче. */
   const round = (value: number): number => Math.round(value * 100) / 100;
   const commands: string[] = [];
   let drawing = false;

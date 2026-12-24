@@ -7,8 +7,8 @@
 import { defineStore } from "pinia";
 import { shallowRef, watch } from "vue";
 import type { ServerOverview } from "@/shared/api/models";
-import { runOperation } from "@/shared/api/operations";
-import { isConnected, sessionOf } from "@/shared/api/sessions";
+import { cancelRead, runOperation } from "@/shared/api/operations";
+import { endSessionAfter, isConnected, sessionOf } from "@/shared/api/sessions";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { appendGap, appendSample, sampleOf, type Sample } from "./metrics";
 
@@ -32,6 +32,9 @@ export interface OverviewState {
 }
 
 const empty: OverviewState = { overview: null, readAt: null, cpuPercent: null, history: [], error: null, reading: false };
+
+/** Ячейка чтения обзора: у каждого сервера своя. */
+const slotOf = (serverId: string): string => `overview:${serverId}`;
 
 export const useOverview = defineStore("overview", () => {
   const states = shallowRef<ReadonlyMap<string, OverviewState>>(new Map());
@@ -62,7 +65,9 @@ export const useOverview = defineStore("overview", () => {
    * Читает обзор сервера. `background` — экран обновляет показанное сам, а не
    * по просьбе пользователя. Ничего не делает, если сеанс сервера не открыт.
    * Ошибку не бросает: она записывается рядом с прежними сведениями, которые
-   * остаются на месте. Новое чтение того же сервера вытесняет прежнее.
+   * остаются на месте. Новое чтение того же сервера вытесняет прежнее. Если
+   * без пользователя к серверу уже не подключиться, сеанс закрывается: иначе
+   * обзор сам повторял бы вопрос или отклонённый вход каждый период.
    */
   async function read(serverId: string, background: boolean): Promise<void> {
     const session = sessionOf(serverId);
@@ -75,7 +80,7 @@ export const useOverview = defineStore("overview", () => {
     };
     patch(serverId, { reading: count(serverId, 1) });
     try {
-      const overview = await runOperation<ServerOverview>("get_overview", { serverId }, { slot: `overview:${serverId}`, background });
+      const overview = await runOperation<ServerOverview>("get_overview", { serverId }, { slot: slotOf(serverId), background });
       const reading = count(serverId, -1);
       if (!current()) return;
       const before = stateOf(serverId);
@@ -85,11 +90,19 @@ export const useOverview = defineStore("overview", () => {
       patch(serverId, { overview, readAt: at, cpuPercent: sample.cpu, history: appendSample(before?.history ?? [], sample), error: null, reading });
     } catch (error) {
       const reading = count(serverId, -1);
-      if (!current()) return;
+      if (!current() || endSessionAfter(serverId, error)) return;
       // Чтение вытеснено более новым или отменено в списке операций: сбоем это не считается.
       if (error instanceof OperationCancelledError) patch(serverId, { reading });
       else patch(serverId, { error, history: appendGap(stateOf(serverId)?.history ?? [], Date.now()), reading });
     }
+  }
+
+  /**
+   * Бросает идущее чтение сервера: на обзор больше не смотрят. Соединение у
+   * экранов сервера одно, и зависшее чтение задержало бы следующий раздел.
+   */
+  function stop(serverId: string): void {
+    cancelRead(slotOf(serverId));
   }
 
   // Сеанс закрыт: сведения и история сервера стираются, следующий сеанс начинает с пустого места.
@@ -107,5 +120,5 @@ export const useOverview = defineStore("overview", () => {
     { flush: "sync" },
   );
 
-  return { stateOf, read };
+  return { stateOf, read, stop };
 });

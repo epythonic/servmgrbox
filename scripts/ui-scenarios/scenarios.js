@@ -1487,7 +1487,8 @@
     await page.click('[data-section="files"]');
     await page.click(tab("s2"));
     check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count(".screen[inert]") === 1 && server.argsOf("list_remote_files").length === 0);
-    await page.click('[data-action="reject-host-key"]');
+    await page.click('[data-action="trust-host-key"]');
+    await until(() => page.count(".screen[inert]") === 0 && server.busy() === 0, "the reading after the answer");
     await pause(100);
     check("overview: after the answer the overview is still there and reports no failure", page.count('[data-overview="cpu"]') === 1 && page.count('[data-overview="stale"]') === 0 && page.count(".screen[inert]") === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
 
@@ -1533,6 +1534,42 @@
     await page.click('dialog[open] input[name="language"][value="ru"]');
     await page.click('[data-shell="close-settings"]');
     check("overview: the language changes on the open screen and keeps the history", page.text(".screen-header h1") === "Обзор" && page.text('[data-overview="memory"]').includes("ГБ") && page.text('[data-overview="uptime"]') === "1 день 23 часа" && page.count('[data-overview="cpu"] svg.spark-line') === 1, page.text('[data-overview="memory"]'));
+
+    // Уход с обзора бросает идущее чтение: на том же соединении ждёт следующий раздел.
+    server.hold("get_overview");
+    const held = reads();
+    await page.click('[data-overview="refresh"]');
+    await until(() => reads() > held, "the reading to start");
+    const cancels = server.argsOf("cancel_operation").length;
+    const reading = server.argsOf("get_overview").at(-1).operationId;
+    await page.click('[data-section="files"]');
+    await until(() => page.count(".overview") === 0, "the files section");
+    check("overview: leaving stops the reading that is still going", server.argsOf("cancel_operation").slice(cancels).some((args) => args.operationId === reading), JSON.stringify(server.argsOf("cancel_operation").slice(cancels)));
+    server.release("get_overview");
+    await page.click('[data-section="overview"]');
+    await until(() => page.count(".overview") === 1 && server.busy() === 0, "the overview again");
+    await pause(60);
+
+    // Соединение оборвалось, и без пользователя к серверу уже не подключиться:
+    // сеанс закрыт, вопрос и отклонённый вход сами не повторяются.
+    for (const [what, error, reason] of [
+      ["a changed key that was not trusted", { kind: "hostKeyMismatch", host: "localhost", port: 2221, keyType: "Ed25519", oldFingerprints: ["SHA256:OLD"], newFingerprint: "SHA256:EVIL" }, ""],
+      ["a rejected login", server.connectionFailure("authentication", "s1", "denied"), "Сервер «Test» отклонил вход"],
+    ]) {
+      server.next.get_overview = () => { throw error; };
+      await page.click('[data-overview="refresh"]');
+      if (!reason) {
+        await until(() => page.count('[data-action="reject-host-key"]') === 1, "the question about the changed key");
+        await page.click('[data-action="reject-host-key"]');
+      }
+      await until(() => page.count('[data-shell="connect"]') === 1, `the connect card after ${what}`);
+      const [asked, logins] = [reads(), server.argsOf("connect_server").length];
+      await pause(5600);
+      check(`overview: ${what} is not tried again until the user asks`, reads() === asked && server.argsOf("connect_server").length === logins && page.count('[data-action="reject-host-key"]') === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 0, `${reads() - asked} readings`);
+      if (reason) check("overview: the connect card says why the session ended", page.text('[data-shell="connect-failure"] strong') === reason, page.text('[data-shell="connect-failure"]'));
+      await page.click('[data-shell="connect"]');
+      await until(() => page.count('[data-overview="cpu"]') === 1 && server.busy() === 0, "the overview after connecting again");
+    }
 
     // Отключение стирает сведения: новый сеанс начинает с пустой истории.
     await page.click(".server-button");

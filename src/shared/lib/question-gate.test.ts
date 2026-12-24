@@ -1,7 +1,7 @@
 /** Проверки ворот вопросов: один вопрос за раз, без повторов и без лишних окон. */
 import { describe, expect, it, vi } from "vitest";
 import { OperationCancelledError } from "./operation-queue";
-import { createQuestionGate, type GateDependencies } from "./question-gate";
+import { createQuestionGate, QuestionRefusedError, type GateDependencies } from "./question-gate";
 
 /** Ошибка бэкенда: хранилище паролей заперто. */
 const locked = { kind: "masterPasswordRequired", message: "Unlock the vault" };
@@ -55,6 +55,8 @@ describe("question gate", () => {
     const call = vi.fn(() => Promise.reject(unknownKey("web", "SHA256:WEB")));
     const results = await Promise.allSettled([gate.attempt(call, "a"), gate.attempt(call, "a")]);
     expect(results.map((result) => result.status === "rejected" && result.reason instanceof OperationCancelledError)).toEqual([true, true]);
+    // Отказ отличим от обычной отмены у обеих команд, хотя спросили один раз.
+    expect(results.map((result) => result.status === "rejected" && result.reason instanceof QuestionRefusedError)).toEqual([true, true]);
     expect(trustHostKey).toHaveBeenCalledTimes(1);
     expect(acceptHostKey).not.toHaveBeenCalled();
 

@@ -9,6 +9,18 @@
  */
 import { OperationCancelledError } from "./operation-queue";
 
+/**
+ * Пользователь отказался отвечать на вопрос. Для большинства это та же отмена,
+ * но сама собой команда теперь не удастся: без ответа к серверу не
+ * подключиться, а повтор задал бы тот же вопрос.
+ */
+export class QuestionRefusedError extends OperationCancelledError {
+  constructor() {
+    super();
+    this.name = "QuestionRefusedError";
+  }
+}
+
 /** Сервер встречен впервые: его ключа нет в `~/.ssh/known_hosts`. */
 export interface HostKeyUnknown {
   host: string;
@@ -90,8 +102,9 @@ function questionOf(error: unknown, mayUnlock: boolean): Question | null {
 export interface QuestionGate {
   /**
    * Вызывает команду и, если ей не хватило ответа пользователя, спрашивает и
-   * повторяет. Отказ пользователя — `OperationCancelledError`. `wanted`
-   * отвечает, нужен ли ещё результат: если нет, вопрос не задаётся.
+   * повторяет. Отказ пользователя — `QuestionRefusedError`. `wanted` отвечает,
+   * нужен ли ещё результат: если нет, вопрос не задаётся, а ошибка —
+   * `OperationCancelledError`.
    */
   attempt: <T>(call: () => Promise<T>, serverId?: string, wanted?: () => boolean) => Promise<T>;
 }
@@ -134,15 +147,17 @@ export function createQuestionGate(dependencies: GateDependencies): QuestionGate
         const question = questionOf(error, mayUnlock);
         if (!question) throw error;
         await inTurn(async () => {
-          if (!wanted() || refused.has(question.key)) throw new OperationCancelledError();
+          if (!wanted()) throw new OperationCancelledError();
+          if (refused.has(question.key)) throw new QuestionRefusedError();
           // Пока команда ждала окна, на чей-то вопрос ответили: возможно, это был и её вопрос.
           if (answers !== answersBefore) return;
           if (question.type === "credentials") {
             try {
               await dependencies.unlock(error);
             } catch (unlockError) {
-              if (unlockError instanceof OperationCancelledError) refused.add(question.key);
-              throw unlockError;
+              if (!(unlockError instanceof OperationCancelledError)) throw unlockError;
+              refused.add(question.key);
+              throw new QuestionRefusedError();
             }
             // Второй раз о пароле эта попытка не спрашивает: хранилище уже отперто.
             mayUnlock = false;
@@ -160,7 +175,7 @@ export function createQuestionGate(dependencies: GateDependencies): QuestionGate
             : await dependencies.replaceHostKey(question.mismatch, serverId);
           if (!accepted) {
             refused.add(question.key);
-            throw new OperationCancelledError();
+            throw new QuestionRefusedError();
           }
           if (question.type === "unknown") await dependencies.acceptHostKey(serverId, question.unknown);
           else await dependencies.replaceKnownHostKey(serverId, question.mismatch);

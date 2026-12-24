@@ -21,6 +21,11 @@ cat /proc/meminfo 2>/dev/null || true
 marker storage
 df -Pk 2>/dev/null || df -kP 2>/dev/null || true
 
+# Точки монтирования готовых образов (snap, ISO). Образ всегда занят целиком и
+# места не требует, поэтому заполненным диском его считать нельзя.
+marker images
+awk '$3 ~ /^(squashfs|erofs|cramfs|iso9660|udf|fuse\.snapfuse|fuse\.squashfuse(_ll)?)$/ {print $2}' /proc/mounts 2>/dev/null || true
+
 marker uptime
 # Две строки всегда: время работы и нагрузка. Пустая строка значит «не прочитано».
 awk '{print int($1); exit}' /proc/uptime 2>/dev/null || printf '\n'

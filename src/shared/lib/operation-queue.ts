@@ -283,7 +283,7 @@ interface Entry {
 /** Очередь операций. */
 export interface OperationQueue {
   /**
-   * Начинает операцию. Обещание чтения, которое вытеснили или отменили,
+   * Начинает операцию. Обещание чтения, которое вытеснили или отменили, сразу
    * отклоняется `OperationCancelledError`. Обещание действия завершается
    * настоящим ответом бэкенда; `OperationCancelledError` оно получает, только
    * если действие убрали из очереди или бэкенд сам ответил «отменено».
@@ -369,13 +369,11 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
   function finish(entry: Entry, answer: { deliver: () => void } | { error: unknown }): void {
     const { operation } = entry;
     if (operation.kind === "read") {
-      // Вытесненное или отменённое чтение из списка уже убрано.
-      if (entry.dropped) entry.reject(new OperationCancelledError());
-      else {
-        leave(entry);
-        if ("error" in answer) entry.reject(answer.error);
-        else answer.deliver();
-      }
+      // Вытесненное или отменённое чтение из списка уже убрано, и вызывающий об этом знает.
+      if (entry.dropped) return;
+      leave(entry);
+      if ("error" in answer) entry.reject(answer.error);
+      else answer.deliver();
     } else if (!("error" in answer)) {
       recordOutcome(entry, "done");
       leave(entry);
@@ -398,11 +396,16 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
     dependencies.changed();
   }
 
-  /** Снимает чтение: из списка оно пропадает сразу, ответ будет отброшен. */
+  /**
+   * Снимает чтение: из списка оно пропадает сразу, и вызывающий узнаёт об этом
+   * сразу. Ждать ответа бэкенда нельзя: зависший сервер ответит через десятки
+   * секунд, и всё это время экран считал бы, что чтение идёт.
+   */
   function dropRead(entry: Entry): void {
     entry.dropped = true;
     entries = entries.filter((item) => item !== entry);
     dependencies.requestCancel(entry.operation.id);
+    entry.reject(new OperationCancelledError());
   }
 
   /** Убирает операцию, которая ещё не ушла на сервер. */

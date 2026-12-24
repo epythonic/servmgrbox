@@ -1,6 +1,6 @@
+/** Состояние навигации и показа старых экранов. Бэкенд об этих типах не знает. */
 import type { RemoteCommand } from "../shared/lib/operation-queue";
 
-/** Frontend-only navigation and presentation state. */
 export type View = "terminal" | "processes" | "services" | "files" | "disk" | "docker" | "logs" | "network" | "cron" | "packages" | "accounts" | "administration" | "commands" | "tunnels";
 export type DiskTab = "mounts" | "files" | "dirs" | "docker" | "varlog";
 export type DockerSection = "containers" | "images" | "volumes" | "networks";

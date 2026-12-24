@@ -30,6 +30,7 @@ type Translate = (key: string, named?: Record<string, unknown>, plural?: number)
  * каждом вызове, поэтому результат следует за сменой языка.
  */
 export function createFormatters(t: Translate, locale: () => string): Formatters {
+  /** Число с разделителями языка и не больше чем `digits` знаками после запятой. */
   const number = (value: number, digits = 0): string => new Intl.NumberFormat(locale(), { maximumFractionDigits: digits }).format(value);
   return {
     number,

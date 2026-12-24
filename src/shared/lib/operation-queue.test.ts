@@ -138,6 +138,20 @@ describe("reads", () => {
     await expect(read).rejects.toBeInstanceOf(OperationCancelledError);
   });
 
+  it("answers the caller at once when it is cancelled or replaced, not when the server does", async () => {
+    const { queue, calls } = setup();
+    const cancelled = queue.run("connect_server", { serverId: "a" }, { slot: "session:a" });
+    queue.cancel("op-1");
+    await expect(cancelled).rejects.toBeInstanceOf(OperationCancelledError);
+    const replaced = queue.run("get_services", { serverId: "a" }, { slot: "screen" });
+    const fresh = queue.run("get_ports", { serverId: "a" }, { slot: "screen" });
+    await expect(replaced).rejects.toBeInstanceOf(OperationCancelledError);
+    // Опоздавший ответ отменённого чтения ничего не меняет.
+    calls[0]?.answer("late");
+    calls[1]?.fail(new Error("late"));
+    expect(await settled(fresh)).toBe("pending");
+  });
+
   it("cancels the read of a slot only while it is still the same read", () => {
     const { queue, cancelled } = setup();
     void queue.run("get_overview", { serverId: "a" }, { slot: "screen" }).catch(() => undefined);

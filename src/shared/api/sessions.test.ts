@@ -116,6 +116,47 @@ describe("sessions", () => {
     expect(sessionOf("a")).toBeNull();
   });
 
+  it("stop connecting as soon as the user cancels, and connect anew when asked again", async () => {
+    const { openSession, sessionOf, OperationCancelledError } = await load();
+    const { cancelOperation, operations } = await import("./operations");
+    const stuck = heldConnection();
+    const attempt = openSession("a");
+    cancelOperation(operations.value.active[0]?.id ?? "");
+    // Сервер так и не ответил, а карточка уже снова предлагает подключиться.
+    await expect(attempt).rejects.toBeInstanceOf(OperationCancelledError);
+    expect(sessionOf("a")).toBeNull();
+    const again = heldConnection();
+    const second = openSession("a");
+    expect(connects()).toBe(2);
+    stuck.fail({ kind: "cancelled", message: "Operation cancelled" });
+    again.answer("a");
+    await second;
+    expect(sessionOf("a")).toMatchObject({ state: "connected" });
+  });
+
+  it("end when a later command cannot connect without the user", async () => {
+    const { openSession, endSessionAfter, sessionOf, OperationCancelledError } = await load();
+    const { QuestionRefusedError } = await import("../lib/question-gate");
+    const failure = (step: string) => ({ kind: "connectionFailed", step, server: "a", host: "10.0.0.1", port: 22, detail: "denied", target: null, message: "rejected" });
+    // Сеть пропала, чтение отменили: сеанс остаётся, следующая попытка может удаться.
+    acceptNext("a");
+    await openSession("a");
+    for (const error of [failure("timeout"), failure("handshake"), { kind: "message", message: "boom" }, new OperationCancelledError()]) {
+      expect(endSessionAfter("a", error)).toBe(false);
+      expect(sessionOf("a")).toMatchObject({ state: "connected" });
+    }
+    // Вход отклонён: причина остаётся у сеанса.
+    for (const step of ["authentication", "privateKey"]) {
+      expect(endSessionAfter("a", failure(step))).toBe(true);
+      expect(sessionOf("a")).toEqual({ state: "failed", failure: failure(step) });
+      acceptNext("a");
+      await openSession("a");
+    }
+    // Пользователь отказался отвечать на вопрос: сеанс закрыт без причины.
+    expect(endSessionAfter("a", new QuestionRefusedError())).toBe(true);
+    expect(sessionOf("a")).toBeNull();
+  });
+
   it("have no reason when the user refused the question", async () => {
     const { openSession, sessionOf, OperationCancelledError } = await load();
     const { setPrompts } = await import("./operations");

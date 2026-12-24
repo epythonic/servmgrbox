@@ -29,6 +29,9 @@ pub(crate) const MAX_LOG_OUTPUT_BYTES: usize = 1024 * 1024;
 pub(crate) const KEEPALIVE_INTERVAL_SECONDS: u32 = 15;
 const PENDING_CANCELLATION_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_CANCELLATIONS: usize = 1_024;
+/// Чем выполняется скрипт, поданный через stdin. Переменную задаёт `env`:
+/// оболочка входа бывает и `csh`, а она запись `ИМЯ=значение команда` не понимает.
+const POSIX_SHELL: &str = "env LC_ALL=C sh -s";
 /// Начало ошибки об изменившемся ключе сервера; дальше идёт JSON для окна.
 const HOST_KEY_MISMATCH: &str = "HOST_KEY_MISMATCH:";
 /// Начало ошибки о новом ключе сервера; дальше идёт JSON для окна.
@@ -51,7 +54,7 @@ pub(crate) enum ConnectionStep {
     Timeout,
     /// До сервера нет пути по сети.
     Unreachable,
-    /// Соединение есть, но обмен ключами SSH не состоялся.
+    /// Соединение есть, но обмен ключами SSH не состоялся или прервался вход.
     Handshake,
     /// Сервер отклонил вход.
     Authentication,
@@ -146,16 +149,25 @@ fn connect_step(kind: ErrorKind) -> Option<ConnectionStep> {
     }
 }
 
-/// Шаг сбоя входа по ключу. Файл ключа, который не удалось прочитать или
-/// расшифровать, libssh2 отличает кодом `LIBSSH2_ERROR_FILE`; всё остальное —
-/// отказ сервера.
-fn key_failure_step(code: ErrorCode) -> ConnectionStep {
-    /// `LIBSSH2_ERROR_FILE` из `libssh2.h`.
-    const LIBSSH2_ERROR_FILE: i32 = -16;
-    if code == ErrorCode::Session(LIBSSH2_ERROR_FILE) {
-        ConnectionStep::PrivateKey
-    } else {
-        ConnectionStep::Authentication
+/// Шаг сбоя входа по коду libssh2: файл ключа не прочитан или не расшифрован,
+/// сервер замолчал, соединение оборвалось; всё остальное — отказ сервера.
+///
+/// Сообщение сервера о разрыве (`LIBSSH2_ERROR_SOCKET_DISCONNECT`) считается
+/// отказом: так sshd отвечает, когда попытки входа исчерпаны, и повтор только
+/// прибавил бы неудачных входов. Обрыв при входе по ключу libssh2 местами
+/// сообщает тем же кодом, что и отказ, и отличить его нельзя.
+fn login_failure_step(code: ErrorCode) -> ConnectionStep {
+    // Коды из `libssh2.h`.
+    const SOCKET_SEND: i32 = -7;
+    const TIMEOUT: i32 = -9;
+    const FILE: i32 = -16;
+    const SOCKET_TIMEOUT: i32 = -30;
+    const SOCKET_RECV: i32 = -43;
+    match code {
+        ErrorCode::Session(FILE) => ConnectionStep::PrivateKey,
+        ErrorCode::Session(TIMEOUT | SOCKET_TIMEOUT) => ConnectionStep::Timeout,
+        ErrorCode::Session(SOCKET_SEND | SOCKET_RECV) => ConnectionStep::Handshake,
+        _ => ConnectionStep::Authentication,
     }
 }
 
@@ -462,6 +474,24 @@ impl SshClient {
         )
     }
 
+    /// Выполняет скрипт, который собирает сведения и пропускает то, чего
+    /// сервер не дал. Возвращает вывод с любым кодом выхода: чего в выводе
+    /// нет, решает вызывающий. Ошибка — обрыв, отмена и вывод сверх предела.
+    pub(crate) fn exec_posix_survey(
+        &mut self,
+        script: &str,
+        max_output_bytes: usize,
+    ) -> Result<ExecOutput, String> {
+        let output = self.exec_with_input_limited_timeout(
+            &posix_script_command(POSIX_SHELL, &[]),
+            Some(script.as_bytes()),
+            Some(max_output_bytes.saturating_add(1)),
+            COMMAND_TIMEOUT,
+        )?;
+        ensure_output_fits(&output, max_output_bytes)?;
+        Ok(output)
+    }
+
     pub(crate) fn exec_posix_script_bounded_with_timeout(
         &mut self,
         script: &str,
@@ -469,7 +499,7 @@ impl SshClient {
         max_output_bytes: usize,
         idle_timeout: Duration,
     ) -> Result<String, String> {
-        let command = posix_script_command("LC_ALL=C sh -s", arguments);
+        let command = posix_script_command(POSIX_SHELL, arguments);
         execute_posix_script_bounded(
             self,
             &command,
@@ -989,12 +1019,19 @@ impl<'a> KeyboardInteractivePrompt for PasswordPrompter<'a> {
     }
 }
 
-/// Входит на сервер паролем или ключом из профиля. Отказ сервера и негодный
-/// файл ключа возвращаются причиной сбоя подключения со своим шагом.
+/// Входит на сервер паролем или ключом из профиля. Отказ сервера, негодный
+/// файл ключа и связь, пропавшая посреди входа, возвращаются причиной сбоя
+/// подключения со своим шагом.
 fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Result<(), String> {
     let rejected = |detail: String| {
         ConnectionFailure::new(ConnectionStep::Authentication, profile, detail).into_error()
     };
+    /// Причина, если связь с сервером пропала; `None`, если сервер ответил.
+    fn lost(error: &ssh2::Error, profile: &ServerProfile) -> Option<String> {
+        let step = login_failure_step(error.code());
+        matches!(step, ConnectionStep::Timeout | ConnectionStep::Handshake)
+            .then(|| ConnectionFailure::new(step, profile, error.message()).into_error())
+    }
     match profile.auth_method {
         AuthMethod::Password => {
             let password =
@@ -1005,7 +1042,14 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                     )
                 })?);
 
-            let methods = session.auth_methods(&profile.username).unwrap_or("");
+            let methods = match session.auth_methods(&profile.username) {
+                Ok(methods) => methods,
+                // Пробовать пароль по пропавшей связи — ждать ещё один таймаут.
+                Err(error) => match lost(&error, profile) {
+                    Some(reason) => return Err(reason),
+                    None => "",
+                },
+            };
             let supports_password =
                 methods.is_empty() || methods.split(',').any(|m| m.trim() == "password");
             let supports_kbdint = methods.is_empty()
@@ -1024,6 +1068,9 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
 
             if supports_password {
                 if let Err(error) = session.userauth_password(&profile.username, &password) {
+                    if let Some(reason) = lost(&error, profile) {
+                        return Err(reason);
+                    }
                     pwd_error = Some(error.message().to_string());
                 }
             }
@@ -1033,6 +1080,9 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                 if let Err(error) =
                     session.userauth_keyboard_interactive(&profile.username, &mut prompter)
                 {
+                    if let Some(reason) = lost(&error, profile) {
+                        return Err(reason);
+                    }
                     kbd_error = Some(error.message().to_string());
                 }
             }
@@ -1083,8 +1133,12 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                     passphrase.as_deref().map(|value| value.as_str()),
                 )
                 .map_err(|error| {
-                    ConnectionFailure::new(key_failure_step(error.code()), profile, error.message())
-                        .into_error()
+                    ConnectionFailure::new(
+                        login_failure_step(error.code()),
+                        profile,
+                        error.message(),
+                    )
+                    .into_error()
                 })?;
         }
     }
@@ -1753,16 +1807,22 @@ fn execute_posix_script_bounded(
     validate_script_output(output, max_output_bytes)
 }
 
-/// Возвращает stdout скрипта. Ошибка — ненулевой код и вывод сверх предела.
-pub(crate) fn validate_script_output(
-    output: ExecOutput,
-    max_output_bytes: usize,
-) -> Result<String, String> {
+/// Ошибка, если вывод скрипта больше предела: его остаток отброшен.
+fn ensure_output_fits(output: &ExecOutput, max_output_bytes: usize) -> Result<(), String> {
     if output.stdout.len() > max_output_bytes || output.stderr.len() > max_output_bytes {
         return Err(format!(
             "Remote script output exceeded the {max_output_bytes} byte limit"
         ));
     }
+    Ok(())
+}
+
+/// Возвращает stdout скрипта. Ошибка — ненулевой код и вывод сверх предела.
+pub(crate) fn validate_script_output(
+    output: ExecOutput,
+    max_output_bytes: usize,
+) -> Result<String, String> {
+    ensure_output_fits(&output, max_output_bytes)?;
     if output.exit_code == 0 {
         Ok(output.stdout)
     } else {
@@ -1801,17 +1861,15 @@ const CAPABILITIES_SCRIPT: &str = include_str!("scripts/capabilities.sh");
 const MAX_CAPABILITIES_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Выясняет, что есть на сервере, и запоминает ответ у соединения: второй раз
-/// сервер не спрашивается. Ничего на сервере не меняет.
+/// сервер не спрашивается. Ничего на сервере не меняет. Код выхода пробы
+/// подключению не мешает: чего она не выяснила, то считается отсутствующим, а
+/// терминал нужен и на сервере с испорченным окружением.
 pub fn detect_capabilities(client: &mut SshClient) -> Result<ServerCapabilities, String> {
     if let Some(capabilities) = client.capabilities.as_ref() {
         return Ok(capabilities.clone());
     }
-    let probe = client.exec_posix_script_bounded(
-        CAPABILITIES_SCRIPT,
-        &[],
-        MAX_CAPABILITIES_OUTPUT_BYTES,
-    )?;
-    let capabilities = parse_capabilities_probe(&probe);
+    let probe = client.exec_posix_survey(CAPABILITIES_SCRIPT, MAX_CAPABILITIES_OUTPUT_BYTES)?;
+    let capabilities = parse_capabilities_probe(&probe.stdout);
     client.capabilities = Some(capabilities.clone());
     Ok(capabilities)
 }
@@ -2117,20 +2175,27 @@ mod tests {
         assert_eq!(connect_step(ErrorKind::ConnectionReset), None);
     }
 
-    /// Непрочитанный файл ключа отличается от отказа сервера кодом libssh2.
+    /// Отказ сервера отличается кодом libssh2 от непрочитанного файла ключа и
+    /// от связи, пропавшей посреди входа. Разрыв, о котором сервер сообщил
+    /// сам, остаётся отказом: так sshd отвечает на исчерпанные попытки.
     #[test]
-    fn a_key_file_that_cannot_be_read_is_not_a_rejected_login() {
-        assert_eq!(
-            key_failure_step(ErrorCode::Session(-16)),
-            ConnectionStep::PrivateKey
-        );
-        for code in [
-            ErrorCode::Session(-18),
-            ErrorCode::Session(-19),
-            ErrorCode::SFTP(16),
+    fn only_an_answer_of_the_server_is_a_rejected_login() {
+        for (code, step) in [
+            (-16, ConnectionStep::PrivateKey),
+            (-9, ConnectionStep::Timeout),
+            (-30, ConnectionStep::Timeout),
+            (-7, ConnectionStep::Handshake),
+            (-43, ConnectionStep::Handshake),
+            (-13, ConnectionStep::Authentication),
+            (-18, ConnectionStep::Authentication),
+            (-19, ConnectionStep::Authentication),
         ] {
-            assert_eq!(key_failure_step(code), ConnectionStep::Authentication);
+            assert_eq!(login_failure_step(ErrorCode::Session(code)), step, "{code}");
         }
+        assert_eq!(
+            login_failure_step(ErrorCode::SFTP(16)),
+            ConnectionStep::Authentication
+        );
     }
 
     /// Текст отказа, составленный сервером, остаётся подробностью: он не
@@ -2727,6 +2792,70 @@ pub(crate) mod live_tests {
             json!({ "name": "nowhere", "host": "servmgrbox-test.invalid", "username": "root", "port": 22, "password": "x" }),
         );
         assert_eq!(unknown.step, ConnectionStep::Resolve);
+    }
+
+    /// Чем заканчивается соединение посреди входа.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Loss {
+        /// Сервер замолчал, соединение не закрыто.
+        Silence,
+        /// Соединение закрыто.
+        Closed,
+    }
+
+    /// Начинает вход на `PLAIN`, когда рукопожатие уже прошло, а соединение
+    /// пропало, и возвращает названный шаг. Настоящий сервер стоит за
+    /// посредником: иначе сеть не оборвать в нужный миг.
+    fn step_of_a_lost_login(live: &Live, profile: &ServerProfile, loss: Loss) -> ConnectionStep {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (relay, _) = listener.accept().unwrap();
+        let server = TcpStream::connect(("127.0.0.1", PLAIN)).unwrap();
+        let lost = Arc::new(AtomicBool::new(false));
+        let threads = [(&relay, &server), (&server, &relay)].map(|(from, to)| {
+            let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+            let lost = lost.clone();
+            thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(size @ 1..) = from.read(&mut buffer) {
+                    if !lost.load(Ordering::SeqCst) && to.write_all(&buffer[..size]).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let mut session = Session::new().unwrap();
+        session.set_tcp_stream(near);
+        session.handshake().unwrap();
+        session.set_timeout(700);
+        lost.store(true, Ordering::SeqCst);
+        if loss == Loss::Closed {
+            relay.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let error = authenticate(&session, profile, &live.store).unwrap_err();
+        let _ = relay.shutdown(std::net::Shutdown::Both);
+        let _ = server.shutdown(std::net::Shutdown::Both);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        ConnectionFailure::parse(&error).expect(&error).step
+    }
+
+    /// Связь, пропавшая во время входа, — не отказ сервера: пароль и ключ
+    /// остаются верными, и пользователь не должен идти их менять.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_connection_lost_during_the_login_is_not_a_rejection() {
+        let live = Live::new();
+        let profile = live.server(PLAIN, None);
+        assert_eq!(
+            step_of_a_lost_login(&live, &profile, Loss::Silence),
+            ConnectionStep::Timeout
+        );
+        assert_eq!(
+            step_of_a_lost_login(&live, &profile, Loss::Closed),
+            ConnectionStep::Handshake
+        );
     }
 
     /// Отказ во входе на промежуточный сервер называет его, а не конечный.

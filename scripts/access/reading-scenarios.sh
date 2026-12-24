@@ -17,7 +17,7 @@ value() { part "$1" | awk -F '\t' -v key="$2" '$1 == key { print $2; exit }'; }
 echo "1. the overview"
 sh -s <$O >/tmp/overview 2>/tmp/err
 expect "nothing in stderr" "" "$(cat /tmp/err)"
-expect "every section" "profile memory storage uptime network cpu" \
+expect "every section" "profile memory storage images uptime network cpu" \
   "$(sed -n 's/^__SERVMGRBOX_OVERVIEW_V1__//p' /tmp/overview | paste -s -d ' ' -)"
 expect "hostname" "$(hostname)" "$(value profile hostname)"
 expect "kernel" "$(uname -r)" "$(value profile kernel)"
@@ -166,5 +166,13 @@ mv /etc/os-release /etc/os-release.kept
 expect "exit status without os-release" 0 "$(probe)"
 expect "the kernel names the system" "$(uname -s)" "$(has distro)"
 expect "the rest is still read" $manager "$(has packageManager)"
+# Испорченное описание: незакрытая кавычка и exit не обрывают пробу.
+printf 'NAME="broken\n' >/etc/os-release
+expect "exit status with a broken os-release" 0 "$(probe)"
+expect "nothing in stderr about it" "" "$(cat /tmp/err)"
+expect "the kernel names the system then" "$(uname -s)" "$(has distro)"
+expect "the rest is read in spite of it" $manager "$(has packageManager)"
+printf 'exit 3\n' >/etc/os-release
+expect "an os-release that exits does not stop the probe" "0 $manager" "$(probe) $(has packageManager)"
 
 exit $failed

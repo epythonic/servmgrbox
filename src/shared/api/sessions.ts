@@ -9,7 +9,9 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { shallowRef } from "vue";
+import { connectionFailureOf } from "../lib/connection-failure";
 import { OperationCancelledError } from "../lib/operation-queue";
+import { QuestionRefusedError } from "../lib/question-gate";
 import type { ServerCapabilities, ServerConnection } from "./models";
 import { cancelRead, runOperation } from "./operations";
 
@@ -35,6 +37,7 @@ const generations = new Map<string, number>();
 
 /** Ячейка чтения, в которой идёт подключение сервера. */
 const slotOf = (serverId: string): string => `session:${serverId}`;
+/** Номер текущего сеанса сервера; ноль, пока его не закрывали. */
 const generationOf = (serverId: string): number => generations.get(serverId) ?? 0;
 
 /** Записывает сеанс сервера; `null` убирает его. */
@@ -107,6 +110,29 @@ export function closeSession(serverId: string): void {
   generations.set(serverId, generationOf(serverId) + 1);
   if (pending.delete(serverId)) cancelRead(slotOf(serverId));
   if (sessions.value.has(serverId)) store(serverId, null);
+}
+
+/**
+ * Закрывает сеанс, если ошибка команды значит, что без пользователя к серверу
+ * больше не подключиться: он отказался отвечать на вопрос о ключе или
+ * мастер-пароле либо сервер отклонил вход. Возвращает, закрыт ли сеанс.
+ *
+ * Нужна экрану, который перечитывает данные сам. Соединение могло оборваться,
+ * и каждое такое чтение подключается заново: оно снова и снова задавало бы тот
+ * же вопрос или пробовало тот же пароль, пока сервер не заблокирует адрес.
+ * Причина отклонённого входа остаётся у сеанса. Остальные сбои сеанс не
+ * закрывают: сеть может вернуться сама.
+ */
+export function endSessionAfter(serverId: string, error: unknown): boolean {
+  if (error instanceof QuestionRefusedError) {
+    closeSession(serverId);
+    return true;
+  }
+  const step = connectionFailureOf(error)?.step;
+  if (step !== "authentication" && step !== "privateKey") return false;
+  closeSession(serverId);
+  store(serverId, { state: "failed", failure: error });
+  return true;
 }
 
 /** Закрывает все сеансы: сменили мастер-пароль или стёрли сохранённые пароли. */

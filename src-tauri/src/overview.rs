@@ -6,10 +6,10 @@
 //! интерфейс на своём языке.
 
 use crate::models::*;
-use crate::ssh::{detect_capabilities, with_client};
+use crate::ssh::{command_error, detect_capabilities, with_client};
 use crate::storage::Store;
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Предел вывода `OVERVIEW_SCRIPT`.
 const MAX_OVERVIEW_OUTPUT_BYTES: usize = 256 * 1024;
@@ -38,7 +38,8 @@ pub fn connect(
 
 /// Собирает обзор сервера одним скриптом. Ничего на сервере не меняет и не
 /// требует root. Система и архитектура берутся из возможностей, которые
-/// соединение уже знает или выяснит тут же.
+/// соединение уже знает или выяснит тут же. Код выхода скрипта не важен;
+/// ошибка — только если он не напечатал ни одного раздела.
 pub fn overview(
     store: &Store,
     server_id: &str,
@@ -46,9 +47,11 @@ pub fn overview(
 ) -> Result<ServerOverview, String> {
     with_client(store, server_id, operation_id, |client, profile| {
         let capabilities = detect_capabilities(client)?;
-        let output =
-            client.exec_posix_script_bounded(OVERVIEW_SCRIPT, &[], MAX_OVERVIEW_OUTPUT_BYTES)?;
-        Ok(parse_overview(&profile.id, &capabilities, &output))
+        let output = client.exec_posix_survey(OVERVIEW_SCRIPT, MAX_OVERVIEW_OUTPUT_BYTES)?;
+        if !output.stdout.contains(OVERVIEW_SECTION_MARKER) {
+            return Err(command_error(&output));
+        }
+        Ok(parse_overview(&profile.id, &capabilities, &output.stdout))
     })
 }
 
@@ -87,7 +90,7 @@ fn parse_overview(
         },
         memory: parse_memory(section(&sections, "memory")),
         swap: parse_swap(section(&sections, "memory")),
-        disks: parse_disks(section(&sections, "storage")),
+        disks: parse_disks(section(&sections, "storage"), section(&sections, "images")),
         uptime_seconds,
         load_averages,
         interfaces: parse_network(section(&sections, "network")),
@@ -263,8 +266,11 @@ fn parse_swap(value: &str) -> Option<SwapStats> {
     })
 }
 
-/// Читает `df -P`: до двадцати файловых систем ненулевого размера.
-fn parse_disks(value: &str) -> Vec<DiskUsage> {
+/// Читает `df -P`: файловые системы ненулевого размера, кроме готовых образов.
+/// `images` — точки монтирования образов в записи `/proc/mounts`. Список не
+/// обрезается: что показать, выбирает интерфейс, и ему нужно их число.
+fn parse_disks(value: &str, images: &str) -> Vec<DiskUsage> {
+    let images = images.lines().map(unescape_mount).collect::<HashSet<_>>();
     value
         .lines()
         .skip(1)
@@ -287,8 +293,24 @@ fn parse_disks(value: &str) -> Vec<DiskUsage> {
             })
         })
         .filter(|disk: &DiskUsage| disk.total_bytes > 0)
-        .take(20)
+        // Корень показывается всегда, даже если сервер запущен с образа.
+        .filter(|disk| disk.mount == "/" || !images.contains(&disk.mount))
         .collect()
+}
+
+/// Точка монтирования из `/proc/mounts`: пробел, табуляция, перевод строки и
+/// обратная черта записаны там восьмеричными кодами.
+fn unescape_mount(value: &str) -> String {
+    [
+        ("\\040", " "),
+        ("\\011", "\t"),
+        ("\\012", "\n"),
+        ("\\134", "\\"),
+    ]
+    .iter()
+    .fold(value.to_string(), |value, (code, character)| {
+        value.replace(code, character)
+    })
 }
 
 /// Сетевые интерфейсы сервера. Вывод `ip -o addr` даёт имена; без программы
@@ -440,6 +462,7 @@ mod tests {
     fn disks_are_read_from_df() {
         let disks = parse_disks(
             "Filesystem           1024-blocks    Used Available Capacity Mounted on\noverlay              128676020  24829456  97264036  20% /\nproc                         0         0         0   0% /proc\n/dev/sdb1                 1000       250       750      25% /mnt/my disk\nbroken line\n",
+            "",
         );
         assert_eq!(disks.len(), 2);
         assert_eq!(disks[0].filesystem, "overlay");
@@ -448,6 +471,25 @@ mod tests {
         assert_eq!(disks[0].available_bytes, 97_264_036 * 1024);
         assert_eq!((disks[0].percent, disks[0].mount.as_str()), (20.0, "/"));
         assert_eq!(disks[1].mount, "/mnt/my disk");
+    }
+
+    /// Образы snap всегда заняты целиком: среди дисков их нет, сколько бы их
+    /// ни было, а настоящий диск из-за них не теряется. Корень остаётся, даже
+    /// если это образ.
+    #[test]
+    fn mounted_images_are_not_disks() {
+        let mut df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/loop9 900 900 0 100% /\n".to_string();
+        let mut images = "/\n/media/my\\040disc\n".to_string();
+        for number in 0..30 {
+            df += &format!("/dev/loop{number} 128 128 0 100% /snap/core/{number}\n");
+            images += &format!("/snap/core/{number}\n");
+        }
+        df += "/dev/sr0 700 700 0 100% /media/my disc\n/dev/sda2 1000 880 120 88% /var\n";
+        let mounts = parse_disks(&df, &images)
+            .into_iter()
+            .map(|disk| disk.mount)
+            .collect::<Vec<_>>();
+        assert_eq!(mounts, ["/", "/var"]);
     }
 
     /// Адреса одного интерфейса собираются вместе; вывод `hostname -I` не

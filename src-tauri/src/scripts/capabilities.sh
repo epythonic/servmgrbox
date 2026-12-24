@@ -6,17 +6,18 @@
 # выхода не важен. Ничего не меняет и не требует root.
 # Скрипт рассчитан на POSIX sh и работает на BusyBox и GNU.
 
-printf 'distro\t'
+# Описание системы — тоже скрипт. Оно выполняется в подоболочке: испорченный
+# файл обрывает только её, а не всю пробу.
+system=
 os_release=
 if [ -r /etc/os-release ]; then os_release=/etc/os-release
 elif [ -r /usr/lib/os-release ]; then os_release=/usr/lib/os-release
 fi
 if [ -n "$os_release" ]; then
-  . "$os_release"
-  printf '%s' "${PRETTY_NAME:-${NAME:-}}"
-else
-  uname -s 2>/dev/null || true
+  system=$({ . "$os_release" >/dev/null; printf '%s' "${PRETTY_NAME:-${NAME:-}}"; } 2>/dev/null)
 fi
+if [ -z "$system" ]; then system=$(uname -s 2>/dev/null); fi
+printf 'distro\t%s' "$system"
 printf '\narchitecture\t'
 uname -m 2>/dev/null || true
 printf '\n'
