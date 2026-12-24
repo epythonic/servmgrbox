@@ -1,0 +1,282 @@
+//! Чтение контейнеров, образов, томов и сетей скриптом `container_items.sh` и
+//! разбор состояния контейнера. Этим пользуются «Контейнеры» и Compose.
+
+use crate::container_runtime;
+use crate::models::{Container, ContainerHealth, ContainerState, ServerProfile};
+use crate::script_output::{new_mark, sections};
+use crate::ssh::{ContainerRuntime, SshClient};
+use crate::storage::Store;
+use chrono::DateTime;
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// Скрипт, который читает список одного вида ресурсов.
+const ITEMS_SCRIPT: &str = include_str!("scripts/container_items.sh");
+/// Предел вывода скрипта. Состояние одного контейнера занимает до 20 КБ: в нём
+/// лежит журнал проверок здоровья.
+const ITEMS_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Сколько байт из этого предела отдано состояниям; остальное — записям списка.
+/// Что не поместилось, скрипт не печатает и говорит об этом.
+const STATES_LIMIT_BYTES: usize = 13 * 1024 * 1024;
+/// Сколько записей уходит в интерфейс; сверх этого список помечен неполным.
+pub(crate) const ITEM_LIMIT: usize = 2000;
+
+/// Читает записи одного раздела. `only` оставляет один контейнер: по имени
+/// или полному идентификатору.
+pub(crate) fn read_items(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    section: &str,
+    only: &str,
+) -> Result<(String, String), String> {
+    let mark = new_mark();
+    let limit = (ITEM_LIMIT + 1).to_string();
+    let room = STATES_LIMIT_BYTES.to_string();
+    let output = container_runtime::run_script(
+        client,
+        profile,
+        store,
+        runtime,
+        ITEMS_SCRIPT,
+        &[&runtime.program, &mark, section, &limit, &room, only],
+        ITEMS_LIMIT_BYTES,
+    )?;
+    if !sections(&output, &mark).contains_key("end") {
+        return Err("The container runtime returned an incomplete resource response".to_string());
+    }
+    Ok((output, mark))
+}
+
+/// Контейнер по имени или полному идентификатору; `None` — его нет.
+pub(crate) fn container_on(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    target: &str,
+) -> Result<Option<Container>, String> {
+    let (output, mark) = read_items(client, profile, store, runtime, "containers", target)?;
+    Ok(parse_containers(&sections(&output, &mark))
+        .into_iter()
+        .next())
+}
+
+/// Строки JSON одной части; строки, которые не JSON, пропускаются.
+pub(crate) fn records(parts: &HashMap<&str, Vec<&str>>, name: &str) -> Vec<Value> {
+    parts
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Непустой текст поля. `<none>` и `N/A` программа пишет, когда сказать нечего.
+pub(crate) fn reported(value: &Value, key: &str) -> Option<String> {
+    let text = json_text(value, key);
+    (!matches!(text.as_str(), "" | "<none>" | "N/A")).then_some(text)
+}
+
+/// Время в секундах Unix. Год 1 и раньше значит «этого ещё не было».
+pub(crate) fn moment(text: &str) -> Option<i64> {
+    let seconds = DateTime::parse_from_rfc3339(text).ok()?.timestamp();
+    (seconds > 0).then_some(seconds)
+}
+
+/// Состояние по слову Docker или Podman.
+fn container_state(word: &str) -> ContainerState {
+    match word {
+        "running" => ContainerState::Running,
+        "restarting" => ContainerState::Restarting,
+        "paused" => ContainerState::Paused,
+        "exited" | "stopped" => ContainerState::Exited,
+        "created" | "configured" | "initialized" => ContainerState::Created,
+        "removing" | "stopping" => ContainerState::Removing,
+        "dead" => ContainerState::Dead,
+        _ => ContainerState::Other,
+    }
+}
+
+/// Итог проверки здоровья. Podman 3 и 4 называют поле `Healthcheck`, а у
+/// контейнера без проверки пишут пустую строку.
+fn health(state: &Value) -> Option<ContainerHealth> {
+    let report = state.get("Health").or_else(|| state.get("Healthcheck"))?;
+    match report.get("Status")?.as_str()? {
+        "healthy" => Some(ContainerHealth::Healthy),
+        "unhealthy" => Some(ContainerHealth::Unhealthy),
+        "starting" => Some(ContainerHealth::Starting),
+        _ => None,
+    }
+}
+
+/// Контейнеры из частей `items`, `states` и `now`. Контейнер, который исчез
+/// между двумя чтениями, пропущен.
+pub(crate) fn parse_containers(parts: &HashMap<&str, Vec<&str>>) -> Vec<Container> {
+    let now = parts
+        .get("now")
+        .and_then(|lines| lines.first()?.parse::<i64>().ok());
+    let states = records(parts, "states")
+        .into_iter()
+        .map(|value| (json_text(&value, "ID"), value))
+        .collect::<HashMap<_, _>>();
+    records(parts, "items")
+        .iter()
+        .filter_map(|item| {
+            let id = json_text(item, "ID");
+            let details = states.get(&id)?;
+            let state = details.get("State")?;
+            let word = json_text(state, "Status");
+            let kind = container_state(&word);
+            let ended = matches!(
+                kind,
+                ContainerState::Exited | ContainerState::Dead | ContainerState::Restarting
+            );
+            let started_at = moment(&json_text(state, "StartedAt"));
+            let exit_code = state
+                .get("ExitCode")
+                .and_then(Value::as_i64)
+                .filter(|_| ended)
+                .and_then(|code| i32::try_from(code).ok());
+            // Пометка о памяти остаётся и у того, кто потерял один из своих
+            // процессов, но доработал до конца: это не сбой.
+            let out_of_memory =
+                exit_code.is_some_and(|code| code != 0) && state["OOMKilled"] == Value::Bool(true);
+            Some(Container {
+                name: own_name(&json_text(item, "Names")),
+                image: json_text(item, "Image"),
+                state: kind,
+                state_raw: (kind == ContainerState::Other).then_some(word),
+                health: health(state),
+                started_at,
+                running_seconds: started_at
+                    .zip(now)
+                    .filter(|_| kind == ContainerState::Running)
+                    .map(|(started, now)| (now - started).max(0)),
+                finished_at: moment(&json_text(state, "FinishedAt")),
+                exit_code,
+                out_of_memory,
+                ports: json_text(item, "Ports")
+                    .split(", ")
+                    .filter(|port| !port.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                restart_policy: reported(details, "Restart").filter(|policy| policy != "no"),
+                project: reported(details, "Project"),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// Собственное имя контейнера. Старый Docker перечисляет рядом имена, под
+/// которыми его видят связанные контейнеры: в них есть косая черта.
+fn own_name(names: &str) -> String {
+    names
+        .split(',')
+        .find(|name| !name.contains('/'))
+        .unwrap_or(names)
+        .to_string()
+}
+
+/// Строковое поле; пустая строка, если его нет.
+pub(crate) fn json_text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Вывод `container_items.sh` на Docker 29, сокращённый.
+    const CONTAINERS: &str = r#"M items
+{"ID":"aa","Names":"web","Image":"nginx:1","Ports":"0.0.0.0:80-\u003e80/tcp, [::]:80-\u003e80/tcp"}
+{"ID":"bb","Names":"db/link,job","Image":"job","Ports":""}
+{"ID":"cc","Names":"loop","Image":"loop","Ports":""}
+{"ID":"dd","Names":"gone","Image":"gone","Ports":""}
+{"ID":"ee","Names":"odd","Image":"odd","Ports":""}
+M states
+{"ID":"aa","State":{"Status":"running","OOMKilled":true,"ExitCode":0,"StartedAt":"2026-12-24T12:22:18.597011792Z","FinishedAt":"0001-01-01T00:00:00Z","Health":{"Status":"unhealthy"}},"Restart":"unless-stopped","Project":"shop"}
+{"ID":"bb","State":{"Status":"exited","OOMKilled":true,"ExitCode":7,"StartedAt":"2026-12-24T12:22:18Z","FinishedAt":"2026-12-24T15:22:19.5+03:00"},"Restart":"no","Project":""}
+{"ID":"cc","State":{"Status":"restarting","ExitCode":3},"Restart":"always","Project":null}
+{"ID":"ee","State":{"Status":"hibernating","Healthcheck":{"Status":""}},"Restart":"","Project":""}
+M now
+1798114998
+M end
+"#;
+
+    /// Состояние, время, код и проект читаются из двух частей; исчезнувший
+    /// контейнер пропущен, незнакомое слово остаётся словом.
+    #[test]
+    fn containers_are_read_with_their_state() {
+        let items = parse_containers(&sections(CONTAINERS, "M"));
+        let names = items.iter().map(|item| item.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["web", "job", "loop", "odd"]);
+        let web = &items[0];
+        assert_eq!(
+            (web.state, web.health, web.exit_code),
+            (
+                ContainerState::Running,
+                Some(ContainerHealth::Unhealthy),
+                None
+            )
+        );
+        assert_eq!(
+            (web.started_at, web.finished_at),
+            (Some(1_798_114_938), None)
+        );
+        assert_eq!(web.ports, ["0.0.0.0:80->80/tcp", "[::]:80->80/tcp"]);
+        assert_eq!(web.restart_policy.as_deref(), Some("unless-stopped"));
+        assert_eq!(web.project.as_deref(), Some("shop"));
+        let job = &items[1];
+        assert_eq!(
+            (job.state, job.exit_code),
+            (ContainerState::Exited, Some(7))
+        );
+        assert_eq!(job.finished_at, Some(1_798_114_939));
+        assert_eq!(
+            (job.health, &job.restart_policy, &job.project),
+            (None, &None, &None)
+        );
+        assert_eq!(
+            (items[2].state, items[2].exit_code),
+            (ContainerState::Restarting, Some(3))
+        );
+        // Время работы — по часам сервера; память виновата, только если сбой был.
+        assert_eq!((web.running_seconds, web.out_of_memory), (Some(60), false));
+        assert_eq!((job.running_seconds, job.out_of_memory), (None, true));
+        assert!(!items[2].out_of_memory);
+        assert_eq!(items[3].state_raw.as_deref(), Some("hibernating"));
+        assert_eq!(items[3].health, None);
+    }
+
+    /// Без часов сервера время работы не выдумывается, а от спешащих оно не
+    /// становится отрицательным.
+    #[test]
+    fn the_running_time_needs_the_clock_of_the_server() {
+        let silent = CONTAINERS.replace("M now\n1798114998\n", "");
+        let ahead = CONTAINERS.replace("1798114998", "1");
+        for (text, seconds) in [(silent, None), (ahead, Some(0))] {
+            let items = parse_containers(&sections(&text, "M"));
+            assert_eq!(items[0].running_seconds, seconds);
+        }
+    }
+
+    /// Слова Podman значат то же, что слова Docker.
+    #[test]
+    fn the_words_of_podman_are_understood() {
+        for (word, state) in [
+            ("stopped", ContainerState::Exited),
+            ("configured", ContainerState::Created),
+            ("stopping", ContainerState::Removing),
+            ("dead", ContainerState::Dead),
+        ] {
+            assert_eq!(container_state(word), state, "{word}");
+        }
+    }
+}

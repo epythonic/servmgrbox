@@ -318,14 +318,6 @@ pub(crate) fn run_container_log_command(
     }
 }
 
-/// Команда Compose для проекта через ту программу, которая есть на сервере.
-pub(crate) fn compose_command(path: &str, args: &str) -> String {
-    let path = quote_shell(path);
-    format!(
-        "if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then docker compose -f {path} {args}; elif command -v docker-compose >/dev/null 2>&1; then docker-compose -f {path} {args}; elif command -v podman-compose >/dev/null 2>&1; then podman-compose -f {path} {args}; else echo 'Docker Compose is unavailable' >&2; exit 127; fi"
-    )
-}
-
 /// Фильтр времени в записи, понятной Docker. `None`, если он не задан.
 fn docker_since_argument(since: Option<&str>) -> Result<Option<String>, String> {
     let Some(value) = since.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -458,8 +450,13 @@ if [ "$1" != compose ]; then
   exit 0
 fi
 [ "$2" != version ] || exit 0
-file=$3
-shift 3
+shift
+file=compose.yml
+while :; do case $1 in
+  -f) file=$2; shift 2 ;;
+  -p|--project-directory|--env-file) shift 2 ;;
+  *) break ;;
+esac; done
 cat "$file" >/dev/null || exit 1
 [ "$1" != config ] || exit 0
 daemon

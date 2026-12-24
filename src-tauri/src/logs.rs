@@ -3,6 +3,7 @@
 //! Живую передачу новых строк ведёт `log_stream.rs`; команду для неё собирает этот
 //! модуль.
 
+use crate::compose_target;
 use crate::container_runtime;
 use crate::container_runtime::{docker_since_shell_argument, run_container_log_command};
 use crate::models::*;
@@ -86,7 +87,7 @@ pub(crate) fn log_command(
                 validate_simple_log_name(service, "Compose service")?;
                 args.push_str(&format!(" {}", quote_shell(service)));
             }
-            Ok(container_runtime::compose_command(path, &args))
+            compose_target::log_command(client, profile, store, path, &args)
         }
         "file" => {
             let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
@@ -193,10 +194,8 @@ pub(crate) fn log_access_command(
                 request.compose_path.as_deref(),
                 "Choose a Compose project first",
             )?;
-            Ok(format!(
-                "{} >/dev/null",
-                container_runtime::compose_command(path, "ps")
-            ))
+            let command = compose_target::log_command(client, profile, store, path, "ps")?;
+            Ok(format!("{{ {command}; }} >/dev/null"))
         }
         "file" => {
             let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;

@@ -2,7 +2,8 @@
 #
 #   PROGRAM MARK SECTION LIMIT ROOM [ONLY]
 #
-# SECTION — containers, images, volumes или networks. LIMIT — сколько записей
+# SECTION — containers, compose, images, volumes или networks; compose — это
+# контейнеры проектов Compose, в их состоянии есть метки, образ и время создания. LIMIT — сколько записей
 # напечатать не больше. ROOM — сколько байт отдать состояниям: вывод длиннее
 # своего предела приложение отбросило бы целиком. ONLY — имя или полный
 # идентификатор одного контейнера.
@@ -35,12 +36,20 @@ case "$only" in *[!A-Za-z0-9_.-]*) echo 'Invalid container name' >&2; exit 64 ;;
 
 # inspect_states ID...: состояние каждого контейнера строкой JSON
 inspect_states() {
-  "$runtime" container inspect --format '{"ID":{{json .ID}},"State":{{json .State}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"Project":{{json (index .Config.Labels "com.docker.compose.project")}}}' "$@"
+  "$runtime" container inspect --format '{"ID":{{json .ID}},"State":{{json .State}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"Project":{{json (index .Config.Labels "com.docker.compose.project")}}'"$more"'}' "$@"
 }
 
+more=
+filter=
 case "$section" in
-  containers)
-    items=$("$runtime" ps -a --no-trunc --format '{"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},"Ports":{{json .Ports}}}') || exit $?
+  containers|compose)
+    if [ "$section" = compose ]; then
+      more=',"Labels":{{json .Config.Labels}},"Image":{{json .Image}},"Created":{{json .Created}}'
+      filter='--filter label=com.docker.compose.project'
+      section=containers
+    fi
+    # shellcheck disable=SC2086 # фильтр — два слова или ни одного
+    items=$("$runtime" ps -a --no-trunc $filter --format '{"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},"Ports":{{json .Ports}}}') || exit $?
     if [ -n "$only" ]; then
       items=$(printf '%s\n' "$items" | grep -F -e "\"ID\":\"$only\"" -e "\"Names\":\"$only\"")
     fi

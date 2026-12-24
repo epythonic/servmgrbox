@@ -3,7 +3,11 @@
 //! Нужен ли root, выясняется до действия, и действие запускается не больше
 //! одного раза (`docs/AUDIT.md`, пункт 1.9).
 
-use crate::container_runtime::{compose_command, docker_since_shell_argument, find_shell};
+use crate::compose_target::{
+    compose_command, find_program, log_command, running_sources, source_of_file, ComposeProgram,
+    ComposeSource, NO_COMPOSE,
+};
+use crate::container_runtime::{self, docker_since_shell_argument, find_shell};
 use crate::models::ComposeProject;
 use crate::models::ServerProfile;
 use crate::ssh::{
@@ -29,8 +33,8 @@ const COMPOSE_SCAN_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Скрипт обхода проектов.
 const COMPOSE_SCAN_SCRIPT: &str = include_str!("scripts/compose_scan.sh");
-/// Скрипт, который выясняет права на проект; его проверяют и сценарии в
-/// `scripts/access/`.
+/// Скрипт, который выясняет, видны ли файлы проекта; его проверяют и сценарии
+/// в `scripts/access/`.
 const COMPOSE_PROBE_SCRIPT: &str = include_str!("scripts/compose_probe.sh");
 /// Код `COMPOSE_PROBE_SCRIPT`: файла проекта нет.
 const PROBE_NO_FILE: i32 = 43;
@@ -117,7 +121,7 @@ fn compose_logs(
         " {}",
         request.service.map(quote_shell).unwrap_or_default()
     ));
-    let command = compose_command(request.path, &args);
+    let command = log_command(client, profile, store, request.path, &args)?;
     let mut read = |as_root| {
         run_as(
             client,
@@ -140,23 +144,73 @@ fn compose_logs(
     }
 }
 
-/// Выясняет, нужен ли root, чтобы работать с проектом: читает его файлы
-/// (`config`) и обращается к службе (`ps`), ничего не меняя.
+/// Проект, программа для него и права, с которыми пойдёт действие.
+struct Prepared {
+    source: ComposeSource,
+    program: ComposeProgram,
+    as_root: bool,
+}
+
+/// Выясняет, из чего собран проект и нужен ли для него root, ничего не меняя.
 ///
-/// Compose может работать через другую программу, чем раздел Docker, и сам
-/// читает `env_file` и включённые файлы, поэтому спрашивается именно он. Если
-/// проба не удалась не из-за прав, действие запускать нельзя.
-fn compose_needs_root(client: &mut SshClient, path: &str) -> Result<bool, String> {
+/// Файлы, которых пользователь не видит, находит скрипт. Но Compose сам читает
+/// `env_file` и включённые файлы, поэтому спрашивается и он: `config` и `ps`.
+/// Если проба не удалась не из-за прав, действие запускать нельзя.
+fn prepare(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    path: &str,
+) -> Result<Prepared, String> {
+    let runtime = container_runtime::detect(client)?;
+    let source = source_of_file(running_sources(client, profile, store, &runtime)?, path)?;
+    let mut files = source.files.iter().map(String::as_str).collect::<Vec<_>>();
+    if files.is_empty() {
+        files.push(path);
+    }
     let output = client.exec_with_input(
-        &posix_script_command("env LC_ALL=C sh -s", &[path]),
+        &posix_script_command("env LC_ALL=C sh -s", &files),
         Some(COMPOSE_PROBE_SCRIPT.as_bytes()),
     )?;
-    match output.exit_code {
-        0 => Ok(false),
-        PROBE_CLOSED_FILE => Ok(true),
-        PROBE_NO_FILE => Err(format!("There is no Compose file {path} on the server")),
-        _ if is_permission_error(&output) => Ok(true),
-        _ => Err(command_error(&output)),
+    let mut as_root = match output.exit_code {
+        0 => runtime.as_root,
+        PROBE_CLOSED_FILE => true,
+        PROBE_NO_FILE => {
+            return Err(format!(
+                "There is no Compose file {} on the server",
+                output.stdout.trim()
+            ))
+        }
+        _ => return Err(command_error(&output)),
+    };
+    loop {
+        let program = find_program(client, profile, store, as_root)?.ok_or(NO_COMPOSE)?;
+        let ask = |arguments| {
+            format!(
+                "{{ {}; }} >/dev/null",
+                compose_command(program, &source, arguments)
+            )
+        };
+        let probe = run_as(
+            client,
+            profile,
+            store,
+            as_root,
+            &format!("{} && {}", ask("config"), ask("ps")),
+            None,
+            COMMAND_TIMEOUT,
+        )?;
+        if probe.exit_code == 0 {
+            return Ok(Prepared {
+                source,
+                program,
+                as_root,
+            });
+        }
+        if as_root || !is_permission_error(&probe) {
+            return Err(command_error(&probe));
+        }
+        as_root = true;
     }
 }
 
@@ -177,24 +231,24 @@ fn change_compose(
         "pull" => Some("pull".to_string()),
         "rebuild" => Some("up -d --build".to_string()),
         "scale" => Some(format!(
-            "up -d --scale {}",
-            quote_shell(
-                command
-                    .filter(|value| value.contains('='))
-                    .ok_or_else(|| "Enter scale as service=count".to_string())?
-            )
+            "up -d --no-deps {}",
+            scale_arguments(command.unwrap_or_default())?
         )),
         "exec" => None,
         _ => return Err("Unsupported Compose action".to_string()),
     };
-    let as_root = compose_needs_root(client, request.path)?;
+    let Prepared {
+        source,
+        program,
+        as_root,
+    } = prepare(client, profile, store, request.path)?;
     let mut run = |args: &str, idle| -> Result<ExecOutput, String> {
         run_as(
             client,
             profile,
             store,
             as_root,
-            &compose_command(request.path, args),
+            &compose_command(program, &source, args),
             None,
             idle,
         )
@@ -234,6 +288,21 @@ fn change_compose(
     } else {
         Err(command_error(&output))
     }
+}
+
+/// Параметры `up` для числа копий одной службы из записи `служба=число`. Имя
+/// службы стоит и в конце: без него запустились бы все остальные.
+fn scale_arguments(value: &str) -> Result<String, String> {
+    let (service, _) = value
+        .split_once('=')
+        .filter(|(_, count)| count.parse::<u32>().is_ok())
+        .ok_or("Enter scale as service=count")?;
+    validate_simple_name(service, "service")?;
+    Ok(format!(
+        "--scale {} {}",
+        quote_shell(value),
+        quote_shell(service)
+    ))
 }
 
 /// Проверяет имя службы Compose.
@@ -395,13 +464,36 @@ fn compose_metadata(text: &str) -> (Vec<String>, Vec<String>) {
     (topology, environment)
 }
 
-/// Сквозные тесты Compose на `sbx-alpine-fw` с подставным Docker; серверы и
-/// запуск описаны в `remote_write::live_tests`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Число копий относится к одной службе, и чужой параметр не проходит.
+    #[test]
+    fn a_scale_names_one_service() {
+        assert_eq!(
+            scale_arguments("web=2"),
+            Ok(format!(
+                "--scale {} {}",
+                quote_shell("web=2"),
+                quote_shell("web")
+            ))
+        );
+        for value in ["", "web", "web=", "web=-1", "web=x", "a b=2", "=2"] {
+            assert!(scale_arguments(value).is_err(), "{value}");
+        }
+    }
+}
+
+/// Сквозные тесты Compose: на `sbx-alpine-fw` с подставным Docker и на
+/// `sbx-docker` с настоящим; серверы и запуск описаны в
+/// `remote_write::live_tests`.
 #[cfg(test)]
 mod live_tests {
     use super::*;
     use crate::container_runtime::live_tests::FakeDocker;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
+    use crate::ssh::live_tests::docker_server;
     use crate::sudo::live_tests::{LiveAccount, PASSWORD};
 
     const FILE: &str = "/tmp/fake-docker/compose.yml";
@@ -445,10 +537,7 @@ mod live_tests {
                 )
                 .unwrap_err();
                 assert_eq!(error, "sh: /data: Permission denied", "{mode} {user}");
-                assert_eq!(
-                    docker.calls(call),
-                    [format!("{runs_as} compose -f {FILE} {call}")]
-                );
+                assert_eq!(docker.calls(call), [format!("{runs_as} compose {call}")]);
             }
         }
 
@@ -481,5 +570,57 @@ mod live_tests {
         .unwrap_err();
         assert!(error.contains("failed to connect"), "{error}");
         assert!(docker.calls(" up ").is_empty());
+    }
+
+    /// Действие не теряет настройки из дополнительного файла, соседний файл не
+    /// выдаёт себя за проект, а число копий одной службы не трогает остальные.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_compose_keeps_every_file_of_a_project() {
+        let Some((live, id, _turn)) = docker_server() else {
+            return;
+        };
+        let on = |command: &str| {
+            with_client(&live.store, &id, None, |client, _| client.exec_ok(command))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let act = |file: &str, action, command| {
+            let path = format!("/srv/sbx-shop/{file}");
+            let request = ComposeRequest {
+                path: &path,
+                action,
+                service: None,
+                command,
+                lines: None,
+                since: None,
+            };
+            compose_action(&live.store, &id, &request, None)
+        };
+        on("mkdir -p /srv/sbx-shop; cd /srv/sbx-shop; printf 'services:\n  web:\n    image: alpine:3\n    command: sleep 600\n  side:\n    image: alpine:3\n    command: sleep 600\n' > compose.yml; printf 'services:\n  web:\n    environment:\n      KEPT: \"1\"\n' > compose.override.yml; cp compose.yml prod-compose.yml");
+        let web = "docker inspect sbx-shop-web-1 --format '{{.Id}} {{.Config.Env}}'";
+        // Первый запуск — из папки, и дополнительный файл уже прочитан.
+        act("compose.yml", "up", None).unwrap();
+        let first = on(web);
+        assert!(first.contains("KEPT=1"), "{first}");
+        act("compose.yml", "up", None).unwrap();
+        assert_eq!(on(web), first, "nothing changed, nothing is recreated");
+
+        let refused = act("prod-compose.yml", "down", None).unwrap_err();
+        assert!(refused.contains("running from other files"), "{refused}");
+        assert_eq!(on(web), first);
+        let projects = compose_projects(&live.store, &id, None).unwrap();
+        let ours = projects.iter().filter(|item| item.name == "sbx-shop");
+        assert_eq!(ours.count(), 1);
+
+        on("docker stop -t 0 sbx-shop-side-1");
+        act("compose.yml", "scale", Some("web=2")).unwrap();
+        assert_eq!(
+            on("docker ps --format '{{.Names}}' | sort | paste -s -d ' ' -"),
+            "sbx-shop-web-1 sbx-shop-web-2"
+        );
+        act("compose.yml", "down", None).unwrap();
+        assert_eq!(on("docker ps -aq; rm -r /srv/sbx-shop"), "");
     }
 }

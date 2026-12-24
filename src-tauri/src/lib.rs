@@ -1,7 +1,9 @@
 mod accounts;
 mod authorized_keys;
 mod compose;
+mod compose_target;
 mod container_failure;
+mod container_items;
 mod container_runtime;
 mod containers;
 mod credentials;
