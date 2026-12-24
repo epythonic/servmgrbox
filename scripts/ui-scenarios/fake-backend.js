@@ -50,7 +50,8 @@
     /** Сведения о контейнерах сверх обычных: имя → изменённые свойства. */
     containerProfiles: {},
     keys: [],
-    cron: [],
+    /** Задачи cron «сервера» и то, что сказано вокруг них; чего в задаче нет, добавляет `fake.cronJob`. */
+    cron: { clock: "2026-12-24T12:00:00+03:00", program: "debian", daemon: "running", jobs: [], userFailure: null, unread: [], cut: [] },
     /** Сохранённые команды. */
     commands: [],
     /** Что вернёт окно выбора файлов; `null` — пользователь закрыл окно. */
@@ -107,6 +108,21 @@
    * (`?seed=restored`). Так проверяется то, что бывает только при запуске.
    */
   const seeds = {
+    /** Задачи cron, с которыми бывает всякое. */
+    cron: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "cron" }, { serverId: "s2", section: "cron" }], activeServerId: "s1" };
+      const skipped = (reason, line = null) => ({ run: { kind: "skipped", skip: { reason, line } } });
+      fake.cron.jobs = [
+        fake.cronJob("/usr/bin/backup --all", "0 9 * * 1-5", { summary: { kind: "weekly", days: [1, 2, 3, 4, 5], times: [540] }, run: { kind: "next", at: "2026-12-25T09:00:00+03:00" } }),
+        fake.cronJob("tar cf /b/$(date +%F).tar /srv", "7,22 3-5 1 */2 mon", { summary: { kind: "custom" } }),
+        fake.cronJob("/opt/warm-up", "@reboot", { summary: { kind: "atStart" }, run: { kind: "atStart" } }),
+        fake.cronJob("/usr/bin/old", "0 0 1 * *", { summary: { kind: "monthly", day: 1, times: [0] }, enabled: false, run: { kind: "disabled" } }),
+        fake.systemJob("/etc/crontab", 12, "run-parts /etc/cron.hourly"),
+        fake.systemJob("/etc/cron.d/backup.bak", 3, "/old/backup", skipped("fileName")),
+        fake.systemJob("/etc/cron.d/broken", 2, "/one", skipped("badLine", 5)),
+        fake.systemJob("/etc/cron.d/tokyo", 4, "/market/open", { run: { kind: "otherZone", zone: "Asia/Tokyo" } }),
+      ];
+    },
     /** Две вкладки прошлого запуска, выбрана вторая. */
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
     /** База, которую обновила более новая версия. */
@@ -251,6 +267,12 @@
   };
   /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
   fake.serviceFailure = (reason, unit, detail = "", profile = null) => ({ kind: "serviceFailed", reason, unit, detail, profile });
+  /** Задача cron пользователя в том виде, в каком её отдаёт бэкенд; идентификатор — содержимое строки. */
+  fake.cronJob = (command, schedule = "0 2 * * *", change = {}) => ({ id: `user:${schedule} ${command}${change.enabled === false ? ":off" : ""}`, origin: { kind: "user" }, user: "root", schedule, summary: { kind: "daily", times: [120] }, command, enabled: true, run: { kind: "next", at: "2026-12-25T02:00:00+03:00" }, ...change });
+  /** Задача системного файла. */
+  fake.systemJob = (path, line, command, change = {}) => ({ ...fake.cronJob(command, "17 * * * *"), id: `system:${path}:${line}`, origin: { kind: "system", path, line }, summary: { kind: "hourly", minute: 17 }, run: { kind: "next", at: "2026-12-24T12:17:00+03:00" }, ...change });
+  /** Отказ по crontab в том виде, в каком его отдаёт бэкенд. */
+  fake.cronFailure = (reason, change = {}) => ({ kind: "cronFailed", reason, target: "", detail: "", field: null, hint: null, ...change });
   /** Контейнер «сервера» в том виде, в каком его отдаёт бэкенд; идентификатор — имя, дополненное нулями. */
   fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...given,
     // Время работы считает сервер по своим часам.
@@ -494,9 +516,40 @@
     close_log_stream: () => null,
     terminal_input: () => null,
     terminal_resize: () => null,
-    get_cron_jobs: () => fake.cron.map((job) => ({ ...job })),
-    save_cron_job: () => ({ status: "done" }),
-    cron_action: () => ({ status: "done" }),
+    list_cron_jobs: () => structuredClone(fake.cron),
+    // Как настоящий бэкенд: строка с новым содержимым получает новый идентификатор, а прежний ничего не находит.
+    save_cron_job: ({ input }) => {
+      const { jobs } = fake.cron;
+      const index = jobs.findIndex((job) => job.id === input.id);
+      if (input.id !== null && index < 0) return { status: "gone" };
+      const job = fake.cronJob(input.command, input.schedule, { enabled: input.enabled, ...(input.enabled ? {} : { run: { kind: "disabled" } }) });
+      if (index < 0) jobs.push(job);
+      else jobs[index] = job;
+      return { status: "done" };
+    },
+    run_cron_action: ({ id, action }) => {
+      const { jobs } = fake.cron;
+      const index = jobs.findIndex((job) => job.id === id);
+      if (index < 0) return { status: "gone" };
+      const { command, schedule } = jobs[index];
+      if (action === "delete") jobs.splice(index, 1);
+      else jobs[index] = fake.cronJob(command, schedule, action === "enable" ? {} : { enabled: false, run: { kind: "disabled" } });
+      return { status: "done" };
+    },
+    // Правила расписаний живут в бэкенде; здесь только то, что набирают сценарии.
+    forecast_cron_schedule: ({ schedule }) => {
+      const known = {
+        "0 * * * *": { summary: { kind: "hourly", minute: 0 }, runs: ["2026-12-24T13:00:00+03:00", "2026-12-24T14:00:00+03:00", "2026-12-24T15:00:00+03:00"] },
+        "30 6 * * 1": { summary: { kind: "weekly", days: [1], times: [390] }, runs: ["2026-12-28T06:30:00+03:00", "2027-01-04T06:30:00+03:00", "2027-01-11T06:30:00+03:00"] },
+        "0 9 * * 1-5": { summary: { kind: "weekly", days: [1, 2, 3, 4, 5], times: [540] }, runs: ["2026-12-25T09:00:00+03:00", "2026-12-28T09:00:00+03:00", "2026-12-29T09:00:00+03:00"] },
+        "@reboot": { summary: { kind: "atStart" }, run: { kind: "atStart" }, runs: [] },
+        "0 0 31 2 *": { summary: { kind: "custom" }, run: { kind: "never" }, runs: [] },
+      };
+      if (schedule === "5/15 * * * *") throw { kind: "cronFailed", reason: "field", target: "5/15", detail: "", field: "minute", hint: { kind: "stepNeedsRange", suggestion: "5-59/15" } };
+      if (schedule.trim().split(/\s+/).length !== 5 && !known[schedule]) throw { kind: "cronFailed", reason: "fieldCount", target: "", detail: "", field: null, hint: null };
+      const { summary, runs, run } = known[schedule] ?? { summary: { kind: "custom" }, runs: ["2026-12-25T03:00:00+03:00"] };
+      return { summary, runs, run: run ?? { kind: "next", at: runs[0] } };
+    },
     // Как настоящий бэкенд: занятое имя не заменяется, пока об этом не попросили.
     upload_path: ({ localPath, remotePath, overwrite }) => {
       const target = `${remotePath === "/" ? "" : remotePath}/${localPath.split(/[\\/]/).pop()}`;

@@ -22,7 +22,6 @@ import type {
   AccountSnapshot,
   Container,
   ResourceList,
-  CronJob,
   CredentialStatus,
   DiskExplorerSnapshot,
   LargestDirectory,
@@ -30,7 +29,6 @@ import type {
   PackageInfo,
   PackagePage,
   ProcessInfo,
-  CronWriteResult,
   KeyActionResult,
   ServerCapabilities,
   ServerProfile,
@@ -107,8 +105,6 @@ let logContainers: string[] | null = null;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
 let ports: import("../shared/api/models").PortInfo[] = [];
-let cronJobs: CronJob[] = [];
-let editingCron: CronJob | null = null;
 let packagePage: PackagePage | null = null;
 let packageQuery = "";
 let packageUpgradesOnly = false;
@@ -129,10 +125,6 @@ let shouldScrollToCommandResults = false;
 let passwordUser = "";
 let processesHasMore = false;
 let portsHaveMore = false;
-/** Причина, по которой задачу cron не удалось сохранить; показывается внутри формы. */
-let cronFormError = "";
-/** Введённое в форму cron: переживает перерисовку, пока форма открыта. */
-let cronDraft: { schedule: string; command: string; enabled: boolean } | null = null;
 let refreshTimer: number | undefined;
 let terminalTabs: TerminalTab[] = [];
 let activeTerminalTabId: string | null = null;
@@ -408,7 +400,6 @@ function renderConnectedContent(): string {
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     logs: ["System logs", "The recent story behind what is happening."],
     network: ["Network sockets", "Listening ports and active connections."],
-    cron: ["Cron jobs", "Scheduled commands for this server."],
     packages: ["Packages", "Installed software and pending APT upgrades."],
     accounts: ["Users & groups", "Linux identities, access, and membership."],
     administration: ["Administration", "Firewall, SSH access, security posture, and maintenance."],
@@ -431,7 +422,6 @@ function renderViewBody(): string {
     case "disk": return renderDisk();
     case "logs": return renderLogs();
     case "network": return renderNetwork();
-    case "cron": return renderCron();
     case "packages": return renderPackages();
     case "accounts": return renderAccounts();
     case "administration": return renderAdministration();
@@ -677,11 +667,6 @@ function renderNetwork(): string {
   return `<section class="network-workspace"><div class="network-cards"><div class="network-stat"><span class="stat-icon coral">${icon("network")}</span><div><strong>${listening.length}</strong><span>listening sockets loaded</span></div></div><div class="network-stat"><span class="stat-icon sage">${icon("network")}</span><div><strong>${active.length}</strong><span>active connections loaded</span></div></div><div class="network-stat"><span class="stat-icon blue">${icon("shield")}</span><div><strong>${new Set(ports.map((port) => port.protocol)).size}</strong><span>protocols loaded</span></div></div></div><section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(networkTool)} network sockets</div><h2>${ports.length} ports & connections loaded</h2><p>Process mapping depends on the remote user's permissions.</p></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="table-scroll"><table><thead><tr><th>Protocol</th><th>State</th><th>Local address</th><th>Remote address</th><th>Process</th></tr></thead><tbody>${ports.length ? ports.map((port) => `<tr><td><span class="protocol-chip">${escapeHtml(port.protocol)}</span></td><td><span class="state-label ${port.state.toLowerCase().includes("listen") ? "good" : "muted"}">${escapeHtml(port.state)}</span></td><td class="mono">${escapeHtml(port.localAddress)}</td><td class="mono muted-text">${escapeHtml(port.remoteAddress)}</td><td><span class="process-inline">${escapeHtml(port.process || "—")}</span></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No sockets returned. Refresh after connecting.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(portsHaveMore, ports.length, "connections")}</section></section>`;
 }
 
-function renderCron(): string {
-  if (activeCapabilities()?.cron === false) return renderUnsupported("Cron is unavailable", "Install a crontab implementation on this server to manage scheduled commands.");
-  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">crontab & system schedules</div><h2>${cronJobs.length} scheduled jobs</h2><p>User jobs are editable; system cron files are shown read-only.</p></div><button class="button button-primary" data-action="new-cron">${icon("plus")} Add job</button></div><div class="table-scroll"><table><thead><tr><th>Status</th><th>Schedule</th><th>Command</th><th>User / source</th><th>Next run</th><th></th></tr></thead><tbody>${cronJobs.length ? cronJobs.map((job) => `<tr><td><span class="state-label ${job.enabled ? "good" : "muted"}">${job.enabled ? "Enabled" : "Disabled"}</span></td><td><strong>${escapeHtml(job.humanSchedule)}</strong><small class="row-subtitle mono">${escapeHtml(job.schedule)}</small></td><td><span class="command-cell mono">${escapeHtml(job.command)}</span></td><td>${escapeHtml(job.user)}<small class="row-subtitle">${escapeHtml(job.source)}</small></td><td class="muted-text">${job.nextRun ? formatDate(job.nextRun) : "—"}</td><td><div class="row-actions">${job.editable ? `<button class="row-action" data-cron-edit="${escapeHtml(job.id)}" title="Edit">${icon("edit")}</button><button class="row-action" data-cron-action="${job.enabled ? "disable" : "enable"}" data-cron-id="${escapeHtml(job.id)}" title="${job.enabled ? "Disable" : "Enable"}">${job.enabled ? icon("pause") : icon("play")}</button><button class="row-action danger" data-cron-action="delete" data-cron-id="${escapeHtml(job.id)}" title="Delete">${icon("trash")}</button>` : `<span class="tag-chip">read-only</span>`}</div></td></tr>`).join("") : `<tr><td colspan="6"><div class="empty-table">No cron jobs found.</div></td></tr>`}</tbody></table></div></section>`;
-}
-
 function renderPackages(): string {
   if (activeCapabilities()?.packageManager && activeCapabilities()?.packageManager !== "apt-get") return renderUnsupported("APT is required", "Tier-2 package management currently targets Debian and Ubuntu servers using APT.");
   const items = packagePage?.packages.items ?? [];
@@ -812,7 +797,6 @@ function renderModal(): string {
   if (modal === "host-key") return renderHostKeyModal();
   if (modal === "change-password") return renderChangePasswordModal();
   if (modal === "reset-credentials") return renderResetCredentialsModal();
-  if (modal === "cron") return renderCronModal();
   if (modal === "user") return renderUserModal();
   if (modal === "user-password") return renderUserPasswordModal();
   if (modal === "package-details") return renderPackageDetailsModal();
@@ -878,15 +862,6 @@ function renderHostKeyModal(): string {
     `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Verify this change before continuing.</strong><p>A changed host key can be expected after a server rebuild, but it can also indicate that another machine is intercepting the connection.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Previously trusted</span>${oldKeys}</div><div><span>Presented now</span><code>${escapeHtml(mismatch.newFingerprint)}</code></div></div><p class="security-footnote">Confirm the new fingerprint through a trusted channel before replacing the saved entry in <code>~/.ssh/known_hosts</code>.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust new key & connect</button></div></div>`,
     "modal-security",
   );
-}
-
-function renderCronModal(): string {
-  const job = editingCron;
-  // После отказа форма показывает то, что ввёл пользователь, а не исходные значения задачи.
-  const schedule = cronDraft?.schedule ?? job?.schedule ?? "0 * * * *";
-  const command = cronDraft?.command ?? job?.command ?? "";
-  const enabled = cronDraft?.enabled ?? job?.enabled !== false;
-  return renderModalShell(job ? "Edit cron job" : "Add cron job", "Use a five-field cron expression. Jobs run as the connected SSH user.", `<form class="modal-body form-stack" data-form="cron">${cronFormError ? `<div class="inline-error" role="alert">${icon("info")}<span>${escapeHtml(cronFormError)}</span></div>` : ""}<label class="field"><span>Common schedule</span><select data-field="cron-preset"><option value="">Custom expression</option><option value="*/5 * * * *">Every 5 minutes</option><option value="0 * * * *">Every hour</option><option value="0 0 * * *">Daily at midnight</option><option value="0 0 * * 0">Weekly on Sunday</option><option value="0 0 1 * *">Monthly</option></select></label><label class="field"><span>Cron expression</span><input name="schedule" value="${escapeHtml(schedule)}" required placeholder="0 * * * *"/><small class="field-hint">minute · hour · day of month · month · day of week</small></label><label class="field"><span>Command</span><textarea name="command" required rows="4" placeholder="/usr/local/bin/backup">${escapeHtml(command)}</textarea></label><label class="favorite-check"><input type="checkbox" name="enabled" ${enabled ? "checked" : ""}/><span></span>Enabled</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Save cron job</button></div></form>`, "modal-small");
 }
 
 function renderUserModal(): string {
@@ -1014,7 +989,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1079,12 +1054,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     if (proceed) await runProcessAction(pid, force);
     return;
   }
-  if (target.dataset.cronEdit) {
-    editingCron = cronJobs.find((job) => job.id === target.dataset.cronEdit) ?? null;
-    cronDraft = null; cronFormError = "";
-    modal = "cron"; render(); return;
-  }
-  if (target.dataset.cronAction) { await runCronAction(target.dataset.cronId ?? "", target.dataset.cronAction); return; }
   if (target.dataset.packageDetails) { await openPackageDetails(target.dataset.packageDetails); return; }
   if (target.dataset.packageAction) { await runPackageAction(target.dataset.packageAction, target.dataset.packageName); return; }
   if (target.dataset.accountTab) { accountTab = target.dataset.accountTab as typeof accountTab; render(); return; }
@@ -1121,7 +1090,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "load-log-viewer": await loadLogViewer(logsViewer); break;
     case "copy-log-viewer": await copyText(logsViewer.text); break;
     case "clear-log-viewer": logsViewer.text = ""; updateLogViewerDom(logsViewer); break;
-    case "new-cron": editingCron = null; cronDraft = null; cronFormError = ""; modal = "cron"; render(); break;
     case "search-packages": await loadActiveView(true); break;
     case "new-user": modal = "user"; render(); break;
     case "new-group": await createGroup(); break;
@@ -1151,11 +1119,6 @@ function handleInput(event: Event): void {
 
 function handleChange(event: Event): void {
   const input = event.target as HTMLInputElement | HTMLSelectElement;
-  if (input.dataset.field === "cron-preset") {
-    const schedule = input.closest<HTMLFormElement>("form")?.elements.namedItem("schedule") as HTMLInputElement | null;
-    if (schedule && input.value) schedule.value = input.value;
-    return;
-  }
   if (input.dataset.field === "package-upgrades") {
     packageUpgradesOnly = (input as HTMLInputElement).checked;
     void loadActiveView(true);
@@ -1217,7 +1180,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "reset-credentials") await resetCredentialsForm(form);
   else if (kind === "server") await saveServerForm(form, false);
   else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
-  else if (kind === "cron") await saveCronForm(form);
   else if (kind === "user") await createUserForm(form);
   else if (kind === "user-password") await resetUserPasswordForm(form);
   else if (kind === "firewall") await submitFirewallForm(form, event.submitter as HTMLButtonElement | null);
@@ -1382,65 +1344,6 @@ function showOutcome(serverId: string, message: string): void {
   if (activeServerId !== serverId) { reportForOtherServer(serverId, message); return; }
   errorMessage = message;
   render();
-}
-
-/** Что показать, когда crontab или задача изменились на сервере и запись не состоялась. */
-function cronConflictMessage(result: CronWriteResult): string {
-  return result.status === "gone"
-    ? "That cron job is no longer in the crontab in the form shown here, so nothing was changed. The list below shows what is on the server now."
-    : "The crontab changed on the server while it was being edited, so nothing was written. The list below shows what is on the server now.";
-}
-
-/**
- * Сохраняет задачу из формы. При ошибке ввода форма остаётся открытой с
- * введённым текстом и причиной; закрывается она при успехе и тогда, когда
- * crontab или задача изменились на сервере.
- */
-async function saveCronForm(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const data = new FormData(form);
-  cronDraft = { schedule: String(data.get("schedule") ?? ""), command: String(data.get("command") ?? ""), enabled: data.get("enabled") === "on" };
-  cronFormError = "";
-  try {
-    const result = await invokeCommand<CronWriteResult>("save_cron_job", { serverId, input: { id: editingCron?.id, ...cronDraft } });
-    if (activeServerId !== serverId) {
-      if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
-      return;
-    }
-    // Закрывается только форма задачи: пользователь мог успеть открыть другое окно.
-    if (modal === "cron") { modal = null; editingCron = null; cronDraft = null; }
-    if (activeView === "cron") await loadActiveView(); else render();
-    if (result.status !== "done") showOutcome(serverId, cronConflictMessage(result));
-  } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
-    cronFormError = errorText(error);
-    if (modal === "cron") render(); else setError(error);
-  }
-}
-
-/** Включает, отключает или удаляет задачу и показывает список таким, каков он на сервере. */
-async function runCronAction(id: string, action: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  if (action === "delete" && !await confirm("Delete this cron job?", { title: "Delete cron job", kind: "warning" })) return;
-  if (activeServerId !== serverId) return;
-  try {
-    const result = await invokeCommand<CronWriteResult>("cron_action", { serverId, id, action });
-    if (activeServerId !== serverId) {
-      if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
-      return;
-    }
-    if (activeView === "cron") await loadActiveView();
-    if (result.status !== "done") showOutcome(serverId, cronConflictMessage(result));
-  } catch (error) {
-    // Сначала показываем, что на сервере сейчас, затем причину отказа.
-    if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
-    if (activeView === "cron") await loadActiveView();
-    if (activeServerId === serverId) setError(error); else reportForOtherServer(serverId, error);
-  }
 }
 
 async function openPackageDetails(name: string): Promise<void> {
@@ -1682,7 +1585,6 @@ function clearServerData(): void {
   processes = [];
   logContainers = null;
   ports = [];
-  cronJobs = [];
   packagePage = null;
   accounts = null;
   discoveredLogFiles = [];
@@ -1846,11 +1748,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         const nextPorts = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: Math.max(PORT_PAGE_SIZE, ports.length) });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         ports = nextPorts.items; portsHaveMore = nextPorts.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 8_000); break;
-      }
-      case "cron": {
-        const next = await invokeCommand<CronJob[]>("get_cron_jobs", { serverId });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        cronJobs = next; break;
       }
       case "packages": {
         const next = await invokeCommand<PackagePage>("get_packages", { serverId, query: packageQuery, upgradesOnly: packageUpgradesOnly, offset: 0, limit: Math.max(100, packagePage?.packages.items.length ?? 0) });
@@ -2327,8 +2224,6 @@ function closeModal(): void {
     return;
   }
   modal = null;
-  cronDraft = null;
-  cronFormError = "";
   credentialSettingsError = "";
   credentialSettingsNotice = "";
   render();

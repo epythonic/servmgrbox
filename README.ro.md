@@ -68,7 +68,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Administrare</h3>
-      Cron, pachete APT, utilizatori și grupuri, chei SSH, UFW și firewalld, actualizări disponibile, comenzi salvate.
+      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Pachete APT, utilizatori și grupuri, chei SSH, UFW și firewalld, actualizări disponibile, comenzi salvate.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, și Compose sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose și cron sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -178,7 +178,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe s
 
 Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`; fără `up-docker`, testele pentru containere sunt sărite și anunță acest lucru.
 
-Carcasa, dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. Funcțiile care nu au nevoie de fereastră sunt verificate de `npm test`, iar limitele dintre straturi de `npm run lint`. Restul verificați-l pe serverele de test.
+Carcasa, dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. O adresă cu `#cron` sau cu numele altei secțiuni rulează doar scenariile acesteia. Funcțiile care nu au nevoie de fereastră sunt verificate de `npm test`, iar limitele dintre straturi de `npm run lint`. Restul verificați-l pe serverele de test.
 
 Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. Serverbox, aplicația originală, își ține datele în alt dosar, așa că cele două nu se influențează.
 
@@ -212,8 +212,9 @@ servmgrbox/
 │   │   ├── script_output.rs  # împărțirea rezultatului unui script de pe server în secțiuni
 │   │   ├── file_editor.rs    # editorul de fișiere: citirea și salvarea textului
 │   │   ├── file_transfer.rs  # încărcarea și descărcarea fișierelor și dosarelor
-│   │   ├── cron_jobs.rs      # sarcini cron
-│   │   ├── cron_schedule.rs  # verificarea programărilor cron, următoarea rulare
+│   │   ├── cron_jobs.rs      # sarcini cron: lista, modificarea crontab, ce fișiere sare cron
+│   │   ├── cron_failure.rs   # motivul pentru care citirea sau modificarea crontab a fost refuzată
+│   │   ├── cron_schedule.rs  # verificarea programărilor cron, descrierea lor și următoarele rulări
 │   │   ├── authorized_keys.rs # chei SSH
 │   │   ├── overview.rs       # conectarea și sumarul
 │   │   ├── processes.rs      # procese

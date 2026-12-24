@@ -10,7 +10,9 @@ import { listen } from "@tauri-apps/api/event";
 import { shallowRef } from "vue";
 import { i18n } from "../i18n";
 import { errorText } from "../lib/error-text";
+import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
+import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
 import { describeServiceFailure } from "../lib/service-failure";
 import { whileAsking } from "../lib/open-questions";
@@ -41,8 +43,9 @@ const gate = createQuestionGate({
 });
 
 /**
- * Текст ошибки для списка операций. У отказа в действии с файлом, со службой
- * или с контейнером сообщения нет: его причина названа кодом, и слова подставляются здесь.
+ * Текст ошибки для списка операций. У отказа с кодом (файл, служба, контейнер,
+ * проект Compose, crontab) сообщения нет, и слова подставляются здесь. Новый
+ * вид отказа без строки здесь показался бы как `[object Object]`.
  */
 function describeError(error: unknown): string {
   const { t } = i18n.global;
@@ -53,7 +56,11 @@ function describeError(error: unknown): string {
   const service = describeServiceFailure(error);
   if (service.coded) return joined(t(service.key, service.params), service.detail);
   const container = describeContainerFailure(error);
-  return container.coded ? joined(t(container.key, container.params), container.detail) : errorText(error);
+  if (container.coded) return joined(t(container.key, container.params), container.detail);
+  const compose = describeComposeFailure(error);
+  if (compose.coded) return joined(t(compose.key, compose.params), compose.detail);
+  const cron = describeCronFailure(error);
+  return cron.coded ? joined(cronFailureWords(cron, t).join(" "), cron.detail) : errorText(error);
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */

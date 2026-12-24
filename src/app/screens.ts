@@ -13,6 +13,7 @@ import ContainersScreen from "@/features/containers/ContainersScreen.vue";
 import ImagesScreen from "@/features/containers/ImagesScreen.vue";
 import NetworksScreen from "@/features/containers/NetworksScreen.vue";
 import VolumesScreen from "@/features/containers/VolumesScreen.vue";
+import CronScreen from "@/features/cron/CronScreen.vue";
 import FilesScreen from "@/features/files/FilesScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
@@ -22,6 +23,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   overview: OverviewScreen,
   files: FilesScreen,
   services: ServicesScreen,
+  cron: CronScreen,
   containers: ContainersScreen,
   images: ImagesScreen,
   volumes: VolumesScreen,

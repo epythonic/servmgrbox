@@ -8,6 +8,7 @@ mod container_items;
 mod container_runtime;
 mod containers;
 mod credentials;
+mod cron_failure;
 mod cron_jobs;
 mod cron_schedule;
 mod disk;
@@ -108,6 +109,9 @@ pub(crate) enum AppError {
     ContainerFailed(container_failure::ContainerFailure),
     /// Отказ в действии с проектом Compose; причину назначило приложение.
     ComposeFailed(compose_failure::ComposeFailure),
+    /// Отказ в чтении или изменении crontab; причину назначило приложение. В
+    /// `Box` по той же причине, что и сбой подключения.
+    CronFailed(Box<cron_failure::CronFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -157,6 +161,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = compose_failure::ComposeFailure::parse(&value) {
             return AppError::ComposeFailed(failure);
+        }
+        if let Some(failure) = cron_failure::CronFailure::parse(&value) {
+            return AppError::CronFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -409,17 +416,33 @@ fn duplicate_server(
     Ok(state.store.duplicate_server(&server_id)?)
 }
 
-/// Список задач cron подключённого пользователя и системных задач.
+/// Задачи подключённого пользователя и системные задачи.
 #[tauri::command(async)]
-fn get_cron_jobs(
+fn list_cron_jobs(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<Vec<CronJob>, AppError> {
-    Ok(cron_jobs::cron_jobs(
+) -> Result<CronList, AppError> {
+    Ok(cron_jobs::list(
         &state.store,
         &server_id,
         operation_id.as_deref(),
+    )?)
+}
+
+/// Ближайшие запуски введённого расписания; к серверу не обращается.
+#[tauri::command]
+fn forecast_cron_schedule(
+    schedule: String,
+    program: cron_schedule::CronKind,
+    clock: Option<String>,
+    elapsed: u32,
+) -> Result<CronForecast, AppError> {
+    Ok(cron_jobs::forecast(
+        &schedule,
+        program,
+        clock.as_deref(),
+        elapsed,
     )?)
 }
 
@@ -432,7 +455,7 @@ fn save_cron_job(
     input: CronJobInput,
     operation_id: Option<String>,
 ) -> Result<CronWriteResult, AppError> {
-    Ok(cron_jobs::save_cron_job(
+    Ok(cron_jobs::save(
         &state.store,
         &server_id,
         &input,
@@ -442,18 +465,18 @@ fn save_cron_job(
 
 /// Включает, отключает или удаляет задачу в личном crontab пользователя.
 #[tauri::command(async)]
-fn cron_action(
+fn run_cron_action(
     state: State<'_, AppState>,
     server_id: String,
     id: String,
-    action: String,
+    action: CronAction,
     operation_id: Option<String>,
 ) -> Result<CronWriteResult, AppError> {
-    Ok(cron_jobs::cron_action(
+    Ok(cron_jobs::run_action(
         &state.store,
         &server_id,
         &id,
-        &action,
+        action,
         operation_id.as_deref(),
     )?)
 }
@@ -2009,9 +2032,10 @@ pub fn run() {
             list_services,
             read_service,
             run_service_action,
-            get_cron_jobs,
+            list_cron_jobs,
+            forecast_cron_schedule,
             save_cron_job,
-            cron_action,
+            run_cron_action,
             get_packages,
             get_package_details,
             package_action,
@@ -2145,6 +2169,26 @@ mod tests {
         assert_eq!(sent["target"], "shop");
         let inside = "build: COMPOSE_FAILED:{}".to_string();
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ cron приходит интерфейсу с причиной, полем и советом.
+    #[test]
+    fn a_cron_refusal_is_typed() {
+        use cron_schedule::{CronKind, CronTiming};
+        let error = CronTiming::parse("5/15 * * * *", CronKind::Debian).unwrap_err();
+        let error = cron_failure::CronFailure::from(error).into_error();
+        let sent = serde_json::to_value(AppError::from(error)).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "kind": "cronFailed",
+                "reason": "field",
+                "target": "5/15",
+                "detail": "",
+                "field": "minute",
+                "hint": { "kind": "stepNeedsRange", "suggestion": "5-59/15" }
+            })
+        );
     }
 
     /// Отменой считается только сообщение, целиком равное служебному тексту

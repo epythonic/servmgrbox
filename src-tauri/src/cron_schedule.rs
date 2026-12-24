@@ -1,4 +1,4 @@
-//! Расписание cron из пяти полей: проверка и время следующего запуска.
+//! Расписание cron: проверка, время запусков и описание для показа.
 //!
 //! Правила взяты у программы cron, а не у библиотек для Quartz: воскресенье —
 //! это `0` и `7`, а если ограничены и день месяца, и день недели, достаточно
@@ -8,7 +8,8 @@
 //! Модуль ничего не знает о сервере и часовых поясах: время он получает и
 //! возвращает по местным часам сервера.
 
-use chrono::{Datelike, Days, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Datelike, Days, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use serde::{Deserialize, Serialize};
 
 /// Сколько дней искать запуск. Восьми лет хватает для 29 февраля даже через
 /// 2100 год, который не високосный.
@@ -20,20 +21,117 @@ const MONTHS: [&str; 12] = [
 /// Сокращения дней недели, начиная с воскресенья.
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
-/// Какая программа cron исполняет расписание. Отличия BusyBox проверены на
-/// версии 1.38.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Сокращения вместо пяти полей и поля, которые они значат. `@reboot` среди них
+/// нет: времени у него не бывает.
+const NICKNAMES: [(&str, &str); 7] = [
+    ("@hourly", "0 * * * *"),
+    ("@daily", "0 0 * * *"),
+    ("@midnight", "0 0 * * *"),
+    ("@weekly", "0 0 * * 0"),
+    ("@monthly", "0 0 1 * *"),
+    ("@yearly", "0 0 1 1 *"),
+    ("@annually", "0 0 1 1 *"),
+];
+/// Сокращение для задачи, которая запускается вместе с программой cron.
+const AT_START: &str = "@reboot";
+/// Сколько разных времён ещё перечисляется словами.
+const LISTED_TIMES: usize = 4;
+
+/// Какая программа cron работает на сервере. Отличия проверены на cron из
+/// Debian 12 и 13, cronie 1.7 и BusyBox 1.38.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum CronKind {
-    /// Vixie cron и его потомки: Debian cron, cronie.
-    Standard,
+    /// Vixie cron из Debian и Ubuntu.
+    Debian,
+    /// cronie: Fedora, RHEL, SUSE, Arch.
+    Cronie,
     /// `crond` из BusyBox (Alpine, OpenWrt).
     BusyBox,
+    /// Программа не узнана; расписания понимаются как в Vixie cron.
+    Other,
+}
+
+/// Поле расписания, как его называет отказ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum FieldName {
+    Minute,
+    Hour,
+    DayOfMonth,
+    Month,
+    DayOfWeek,
+}
+
+/// Совет к частой ошибке в поле.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum ScheduleHint {
+    /// Cron этого сервера знает воскресенье только как `0` и запускал бы
+    /// задачу каждый день.
+    SundayIsZero,
+    /// Шаг нельзя ставить после одного числа; `suggestion` — та же мысль
+    /// диапазоном.
+    StepNeedsRange { suggestion: String },
+}
+
+/// Почему расписание не принято.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleError {
+    /// Полей не пять.
+    FieldCount,
+    /// Сокращение, которого не знает cron.
+    Nickname { value: String },
+    /// Значение одного из полей.
+    Field {
+        field: FieldName,
+        value: String,
+        hint: Option<ScheduleHint>,
+    },
+}
+
+/// Описание расписания, которое интерфейс превращает в слова. Время суток — в
+/// минутах от полуночи, воскресенье — `0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum CronSummary {
+    EveryMinute,
+    EveryMinutes {
+        step: u32,
+    },
+    Hourly {
+        minute: u32,
+    },
+    EveryHours {
+        step: u32,
+        minute: u32,
+    },
+    Daily {
+        times: Vec<u32>,
+    },
+    Weekly {
+        days: Vec<u32>,
+        times: Vec<u32>,
+    },
+    Monthly {
+        day: u32,
+        times: Vec<u32>,
+    },
+    Yearly {
+        month: u32,
+        day: u32,
+        times: Vec<u32>,
+    },
+    /// Вместе с программой cron.
+    AtStart,
+    /// Словами не описывается.
+    Custom,
 }
 
 /// Поле расписания: границы и сокращения значений.
 struct Field {
-    /// Название для сообщения об ошибке.
-    name: &'static str,
+    /// Название для отказа.
+    name: FieldName,
     min: u32,
     max: u32,
     /// Сокращения по порядку, начиная со значения `min`.
@@ -43,31 +141,31 @@ struct Field {
 /// Поля в том порядке, в каком они стоят в crontab.
 const FIELDS: [Field; 5] = [
     Field {
-        name: "minute",
+        name: FieldName::Minute,
         min: 0,
         max: 59,
         names: &[],
     },
     Field {
-        name: "hour",
+        name: FieldName::Hour,
         min: 0,
         max: 23,
         names: &[],
     },
     Field {
-        name: "day of month",
+        name: FieldName::DayOfMonth,
         min: 1,
         max: 31,
         names: &[],
     },
     Field {
-        name: "month",
+        name: FieldName::Month,
         min: 1,
         max: 12,
         names: &MONTHS,
     },
     Field {
-        name: "day of week",
+        name: FieldName::DayOfWeek,
         min: 0,
         max: 7,
         names: &WEEKDAYS,
@@ -140,31 +238,106 @@ impl Field {
         }
     }
 
-    /// Почему поле не принято; для частых ошибок — с советом.
-    fn refusal(&self, text: &str, kind: CronKind) -> String {
-        let mut message = format!(
-            "The {} field of the schedule is not valid: {text}",
-            self.name
-        );
+    /// Отказ, называющий поле; для частых ошибок — с советом.
+    fn refusal(&self, text: &str, kind: CronKind) -> ScheduleError {
         let is_number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
-        if kind == CronKind::BusyBox
+        let hint = if kind == CronKind::BusyBox
             && self.max == 7
-            && self.parse(text, CronKind::Standard).is_some()
+            && self.parse(text, CronKind::Other).is_some()
         {
-            message.push_str(
-                ". Cron on this server would run the job every day: it knows Sunday only as 0",
-            );
-        } else if let Some((first, step)) = text
-            .split(',')
-            .filter_map(|item| item.split_once('/'))
-            .find(|(first, step)| !first.is_empty() && is_number(first) && is_number(step))
-        {
-            message.push_str(&format!(
-                ". Write {first}-{}/{step} instead of {first}/{step}",
-                self.star(kind).1
-            ));
+            Some(ScheduleHint::SundayIsZero)
+        } else {
+            text.split(',')
+                .filter_map(|item| item.split_once('/'))
+                .find(|(first, step)| !first.is_empty() && is_number(first) && is_number(step))
+                .map(|(first, step)| ScheduleHint::StepNeedsRange {
+                    suggestion: format!("{first}-{}/{step}", self.star(kind).1),
+                })
+        };
+        ScheduleError::Field {
+            field: self.name,
+            value: text.to_string(),
+            hint,
         }
-        message
+    }
+
+    /// Отклонит ли поле любая программа cron. Разбор строже, чем у них:
+    /// `5/15` или `6-1` одни отклоняют, другие нет, и о таких полях ничего не
+    /// утверждается.
+    fn is_hopeless(&self, text: &str) -> bool {
+        text.split(',').any(|item| {
+            let (range, step) = item.split_once('/').unwrap_or((item, "1"));
+            let step_is_wrong = step.is_empty()
+                || step.bytes().any(|byte| !byte.is_ascii_digit())
+                || step.bytes().all(|byte| byte == b'0');
+            // `0~59` — случайное значение в новых cronie.
+            let range_is_wrong = range != "*"
+                && !range.contains('~')
+                && range
+                    .splitn(2, '-')
+                    .any(|value| self.value(value, CronKind::Other).is_none());
+            step_is_wrong || range_is_wrong
+        })
+    }
+}
+
+/// Расписание без знака `-` впереди: cronie такую задачу исполняет, только не
+/// пишет о ней в журнал, а остальные программы знака не понимают.
+fn without_quiet_mark(schedule: &str, kind: CronKind) -> &str {
+    let quiet = schedule
+        .strip_prefix('-')
+        .filter(|_| kind == CronKind::Cronie);
+    quiet.unwrap_or(schedule)
+}
+
+/// Есть ли в расписании ошибка, с которой его точно не примет программа `kind`.
+pub(crate) fn is_hopeless(schedule: &str, kind: CronKind) -> bool {
+    let schedule = without_quiet_mark(schedule, kind);
+    if schedule.starts_with('@') {
+        return schedule != AT_START && !NICKNAMES.iter().any(|(name, _)| *name == schedule);
+    }
+    let parts = schedule.split_whitespace().collect::<Vec<_>>();
+    parts.len() != FIELDS.len()
+        || FIELDS
+            .iter()
+            .zip(parts)
+            .any(|(field, part)| field.is_hopeless(part))
+}
+
+/// Когда запускается задача.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CronTiming {
+    /// Вместе с программой cron.
+    AtStart,
+    /// По часам.
+    Clock(CronSchedule),
+}
+
+impl CronTiming {
+    /// Разбирает пять полей или сокращение так, как их поймёт `kind`.
+    pub(crate) fn parse(text: &str, kind: CronKind) -> Result<Self, ScheduleError> {
+        let text = without_quiet_mark(text.trim(), kind);
+        if text == AT_START {
+            return Ok(Self::AtStart);
+        }
+        let fields = match NICKNAMES.iter().find(|(name, _)| *name == text) {
+            Some((_, fields)) => fields,
+            None if text.starts_with('@') => {
+                return Err(ScheduleError::Nickname {
+                    value: text.to_string(),
+                });
+            }
+            None => text,
+        };
+        CronSchedule::parse(fields, kind).map(Self::Clock)
+    }
+
+    /// Описание для показа.
+    pub(crate) fn summary(&self) -> CronSummary {
+        match self {
+            Self::AtStart => CronSummary::AtStart,
+            Self::Clock(schedule) => schedule.summary(),
+        }
     }
 }
 
@@ -184,11 +357,9 @@ pub(crate) struct CronSchedule {
 impl CronSchedule {
     /// Разбирает пять полей, разделённых пробелами, так, как их поймёт `kind`.
     /// Ошибка называет поле.
-    pub(crate) fn parse(text: &str, kind: CronKind) -> Result<Self, String> {
+    fn parse(text: &str, kind: CronKind) -> Result<Self, ScheduleError> {
         let parts = text.split_whitespace().collect::<Vec<_>>();
-        let parts: [&str; 5] = parts
-            .try_into()
-            .map_err(|_| "Cron schedules need exactly five fields".to_string())?;
+        let parts: [&str; 5] = parts.try_into().map_err(|_| ScheduleError::FieldCount)?;
         let mut bits = [0; 5];
         for ((field, part), bits) in FIELDS.iter().zip(parts).zip(&mut bits) {
             *bits = field
@@ -197,12 +368,14 @@ impl CronSchedule {
         }
         let [minutes, hours, days, months, weekdays] = bits;
         let both_days = match kind {
-            // Важен первый символ, поэтому `*/2` считается полем без
-            // ограничения.
-            CronKind::Standard => parts[2].starts_with('*') || parts[4].starts_with('*'),
             // Важно, все ли значения отмечены. Нулевой день месяца отмечает
             // только `*`, поэтому `1-31` — это ограничение.
             CronKind::BusyBox => days == u64::from(u32::MAX) || weekdays & 0x7f == 0x7f,
+            // Важен первый символ, поэтому `*/2` считается полем без
+            // ограничения.
+            CronKind::Debian | CronKind::Cronie | CronKind::Other => {
+                parts[2].starts_with('*') || parts[4].starts_with('*')
+            }
         };
         Ok(Self {
             minutes,
@@ -243,6 +416,83 @@ impl CronSchedule {
         }
         None
     }
+
+    /// Описание, выведенное из отмеченных значений, а не из записи: `*`, `0-59`
+    /// и `*/1` описываются одинаково, и слова не расходятся с прогнозом.
+    fn summary(&self) -> CronSummary {
+        /// Отмеченные значения поля по порядку.
+        fn values(bits: u64, range: std::ops::RangeInclusive<u32>) -> Vec<u32> {
+            range.filter(|value| bits >> value & 1 == 1).collect()
+        }
+        /// Шаг, с которым значения делят круг из `size` поровну, начиная с нуля.
+        fn even_step(values: &[u32], size: u32) -> Option<u32> {
+            let count = u32::try_from(values.len())
+                .ok()
+                .filter(|count| *count > 1)?;
+            let step = size / count;
+            (step * count == size && (0..size).step_by(step as usize).eq(values.iter().copied()))
+                .then_some(step)
+        }
+        let minutes = values(self.minutes, 0..=59);
+        let hours = values(self.hours, 0..=23);
+        let days = values(self.days, 1..=31);
+        let months = values(self.months, 1..=12);
+        let weekdays = values(self.weekdays, 0..=6);
+        let every_date = days.len() == 31;
+        let every_weekday = weekdays.len() == 7;
+        let every_day = if self.both_days {
+            every_date && every_weekday
+        } else {
+            every_date || every_weekday
+        };
+        let every_month = months.len() == 12;
+        let times = hours
+            .iter()
+            .flat_map(|hour| minutes.iter().map(move |minute| hour * 60 + minute))
+            .collect::<Vec<_>>();
+
+        if every_month && every_day {
+            match (even_step(&hours, 24), even_step(&minutes, 60), &minutes[..]) {
+                (Some(1), Some(1), _) => return CronSummary::EveryMinute,
+                (Some(1), Some(step), _) => return CronSummary::EveryMinutes { step },
+                (Some(1), None, [minute]) => return CronSummary::Hourly { minute: *minute },
+                (Some(step), None, [minute]) if times.len() > LISTED_TIMES => {
+                    return CronSummary::EveryHours {
+                        step,
+                        minute: *minute,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if times.len() > LISTED_TIMES {
+            return CronSummary::Custom;
+        }
+        match (&months[..], &days[..]) {
+            _ if every_month && every_day => CronSummary::Daily { times },
+            _ if every_month && self.both_days && every_date => CronSummary::Weekly {
+                days: weekdays,
+                times,
+            },
+            (_, [day]) if every_month && self.both_days && every_weekday => {
+                CronSummary::Monthly { day: *day, times }
+            }
+            // Даты, которой не бывает, словами не назвать: 31 февраля показалось
+            // бы как 2 марта. Год взят високосный.
+            ([month], [day])
+                if self.both_days
+                    && every_weekday
+                    && NaiveDate::from_ymd_opt(2024, *month, *day).is_some() =>
+            {
+                CronSummary::Yearly {
+                    month: *month,
+                    day: *day,
+                    times,
+                }
+            }
+            _ => CronSummary::Custom,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -251,7 +501,7 @@ mod tests {
 
     /// Ближайшие запуски после среды 23.12.2026, 12:00.
     fn runs(schedule: &str, count: usize) -> Vec<String> {
-        runs_on(CronKind::Standard, schedule, count)
+        runs_on(CronKind::Debian, schedule, count)
     }
 
     /// То же для заданной программы cron.
@@ -267,8 +517,8 @@ mod tests {
     }
 
     /// Разбор по правилам Vixie cron.
-    fn standard(schedule: &str) -> Result<CronSchedule, String> {
-        CronSchedule::parse(schedule, CronKind::Standard)
+    fn standard(schedule: &str) -> Result<CronSchedule, ScheduleError> {
+        CronSchedule::parse(schedule, CronKind::Debian)
     }
 
     /// Время из текста.
@@ -405,12 +655,26 @@ mod tests {
             assert!(standard(invalid).is_err(), "{invalid}");
         }
         for fields in ["", "* * * *", "* * * * * *"] {
-            assert!(standard(fields).unwrap_err().contains("five"), "{fields}");
+            assert_eq!(standard(fields), Err(ScheduleError::FieldCount), "{fields}");
         }
-        let error = standard("0 24 * * *").unwrap_err();
-        assert!(error.contains("hour") && error.contains("24"), "{error}");
-        let error = standard("1,5/15 * * * *").unwrap_err();
-        assert!(error.contains("Write 5-59/15 instead"), "{error}");
+        assert_eq!(
+            standard("0 24 * * *"),
+            Err(ScheduleError::Field {
+                field: FieldName::Hour,
+                value: "24".to_string(),
+                hint: None
+            })
+        );
+        assert_eq!(
+            standard("1,5/15 * * * *"),
+            Err(ScheduleError::Field {
+                field: FieldName::Minute,
+                value: "1,5/15".to_string(),
+                hint: Some(ScheduleHint::StepNeedsRange {
+                    suggestion: "5-59/15".to_string()
+                })
+            })
+        );
     }
 
     /// BusyBox: чётные дни месяца, «или» и для `*/2`, воскресенье только `0`.
@@ -418,6 +682,13 @@ mod tests {
     #[test]
     fn busybox_reads_some_schedules_differently() {
         let busybox = |schedule, count| runs_on(CronKind::BusyBox, schedule, count);
+        let hint_of = |weekday: &str| match CronSchedule::parse(
+            &format!("0 0 * * {weekday}"),
+            CronKind::BusyBox,
+        ) {
+            Err(ScheduleError::Field { hint, .. }) => hint,
+            other => panic!("{weekday}: {other:?}"),
+        };
         assert_eq!(
             busybox("0 0 */2 * *", 4),
             [
@@ -449,11 +720,173 @@ mod tests {
             assert_eq!(busybox(same, 5), runs(same, 5), "{same}");
         }
         for sunday in ["7", "5-7", "0,7", "0-7", "1-7/5"] {
-            let error =
-                CronSchedule::parse(&format!("0 0 * * {sunday}"), CronKind::BusyBox).unwrap_err();
-            assert!(error.contains("every day"), "{sunday}: {error}");
+            assert_eq!(
+                hint_of(sunday),
+                Some(ScheduleHint::SundayIsZero),
+                "{sunday}"
+            );
         }
-        let error = CronSchedule::parse("0 0 * * 8", CronKind::BusyBox).unwrap_err();
-        assert!(!error.contains("every day"), "{error}");
+        assert_eq!(hint_of("8"), None);
+    }
+
+    /// Сокращения значат то же, что их поля; `@reboot` времени не имеет, а
+    /// неизвестное слово или лишний текст после сокращения отклоняются.
+    #[test]
+    fn nicknames_stand_for_their_fields() {
+        let parse = |text| CronTiming::parse(text, CronKind::Debian);
+        assert_eq!(parse("@reboot"), Ok(CronTiming::AtStart));
+        assert_eq!(parse(" @weekly "), parse("0 0 * * 0"));
+        assert_eq!(parse("@midnight"), parse("@daily"));
+        assert_eq!(parse("@annually"), parse("0 0 1 1 *"));
+        for wrong in ["@fortnightly", "@Daily", "@daily 5", "@"] {
+            assert_eq!(
+                parse(wrong),
+                Err(ScheduleError::Nickname {
+                    value: wrong.to_string()
+                })
+            );
+        }
+        assert!(NICKNAMES
+            .iter()
+            .all(|(name, _)| CronTiming::parse(name, CronKind::BusyBox).is_ok()));
+    }
+
+    /// Описание получает только расписание, которое укладывается в слова
+    /// целиком.
+    #[test]
+    fn only_a_schedule_that_fits_is_described() {
+        use CronSummary::*;
+        let of = |text, kind| CronTiming::parse(text, kind).unwrap().summary();
+        let nine = vec![540];
+        for (schedule, summary) in [
+            ("* * * * *", EveryMinute),
+            ("0-59 */1 1-31 * 1", EveryMinute),
+            ("*/5 * * * *", EveryMinutes { step: 5 }),
+            ("0,30 * * * *", EveryMinutes { step: 30 }),
+            ("@hourly", Hourly { minute: 0 }),
+            ("15 * * * *", Hourly { minute: 15 }),
+            ("5 */4 * * *", EveryHours { step: 4, minute: 5 }),
+            (
+                "0 */12 * * *",
+                Daily {
+                    times: vec![0, 720],
+                },
+            ),
+            (
+                "30 6,18 * * *",
+                Daily {
+                    times: vec![390, 1110],
+                },
+            ),
+            (
+                "0 9 * * 1-5",
+                Weekly {
+                    days: vec![1, 2, 3, 4, 5],
+                    times: nine.clone(),
+                },
+            ),
+            (
+                "0 9 * * 0-7",
+                Daily {
+                    times: nine.clone(),
+                },
+            ),
+            (
+                "@weekly",
+                Weekly {
+                    days: vec![0],
+                    times: vec![0],
+                },
+            ),
+            (
+                "@monthly",
+                Monthly {
+                    day: 1,
+                    times: vec![0],
+                },
+            ),
+            (
+                "0 9 25 12 *",
+                Yearly {
+                    month: 12,
+                    day: 25,
+                    times: nine,
+                },
+            ),
+            (
+                "0 0 29 2 *",
+                Yearly {
+                    month: 2,
+                    day: 29,
+                    times: vec![0],
+                },
+            ),
+            ("@reboot", AtStart),
+        ] {
+            assert_eq!(of(schedule, CronKind::Debian), summary, "{schedule}");
+        }
+        for odd in [
+            "7,22 3-5 1 */2 mon",
+            "*/7 * * * *",
+            "0 0 1 * 1",
+            "0 0 */2 * *",
+            "0 0 */2 * 1",
+            "* 9 * * *",
+            "0 9 1,15 * *",
+            "0 9 * 6 *",
+            "0 0 31 2 *",
+            "0 0 31 4 *",
+        ] {
+            assert_eq!(of(odd, CronKind::Debian), Custom, "{odd}");
+            assert_eq!(of(odd, CronKind::BusyBox), Custom, "{odd}");
+        }
+        // BusyBox понимает `1-31` вместе с днём недели как «любой из них».
+        assert_eq!(
+            of("0 0 1-31 * 1", CronKind::BusyBox),
+            Daily { times: vec![0] }
+        );
+        assert_eq!(
+            of("0 9 * * 1", CronKind::BusyBox),
+            Weekly {
+                days: vec![1],
+                times: vec![540]
+            }
+        );
+    }
+
+    /// Негодным называется только то, что точно отклонит программа сервера.
+    #[test]
+    fn a_doubtful_schedule_is_not_called_hopeless() {
+        for doubtful in [
+            "5/15 * * * *",
+            "* * * * mon/2",
+            "* * * * 6-1",
+            "0~59 * * * *",
+            "0 0 * * 7",
+            "@reboot",
+            "@daily",
+        ] {
+            assert!(!is_hopeless(doubtful, CronKind::Debian), "{doubtful}");
+        }
+        for hopeless in [
+            "* 25 * * *",
+            "*/0 * * * *",
+            "* * * january *",
+            "nonsense line here x y",
+            "-* * * * *",
+            "* * * *",
+            "1,,2 * * * *",
+            "@fortnightly",
+        ] {
+            assert!(is_hopeless(hopeless, CronKind::Debian), "{hopeless}");
+        }
+        // Знак `-` впереди cronie понимает, и на время запуска он не влияет.
+        assert!(!is_hopeless("-* * * * *", CronKind::Cronie));
+        assert!(is_hopeless("-* 25 * * *", CronKind::Cronie));
+        assert_eq!(
+            CronTiming::parse("-@daily", CronKind::Cronie),
+            CronTiming::parse("@daily", CronKind::Cronie)
+        );
+        assert!(CronTiming::parse("-@daily", CronKind::Debian).is_err());
     }
 }
