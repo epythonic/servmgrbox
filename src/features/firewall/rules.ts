@@ -97,9 +97,9 @@ export function summaryNotes(firewall: Firewall, docker: boolean): SummaryNote[]
   const { enabled, other, provider, rules, unlisted, zone } = firewall;
   const name = providerName(provider);
   const notes: (SummaryNote | false)[] = [
+    sshNote(firewall),
     !enabled && rules.length > 0 && { id: "off", text: t("firewall.status.offRules"), warn: false },
     { id: "unlisted", text: t(`firewall.${enabled ? "unlisted" : "unlistedOff"}.${unlisted}`), warn: unlisted !== "deny" },
-    sshNote(firewall),
     docker && { id: "docker", text: t("firewall.docker"), warn: true },
     other && { id: "other", text: t("firewall.status.other", { name, other: providerName(provider === "ufw" ? "firewalld" : "ufw") }), warn: true },
     zone !== null && {

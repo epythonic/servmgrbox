@@ -362,143 +362,44 @@
     await click(`[data-cron-action="${action}"]`);
   };
 
-  const firewallForm = 'form[data-form="firewall"]';
-  const showFirewall = async () => { await openSection("firewall"); };
-  const firewallCalls = () => fake.argsOf("firewall_action");
   const dialogTitle = () => text("[data-app-dialog] h2");
   const dialogText = () => text("[data-app-dialog] .app-dialog-message");
-  const firewallHeading = () => text(".panel-head h2");
-  /** Заполняет форму правила и отправляет её кнопкой Allow или Deny. */
-  const submitRule = async (effect, port, source = "") => {
-    await fill(`${firewallForm} [name="port"]`, String(port));
-    await fill(`${firewallForm} [name="source"]`, source);
-    $(firewallForm).requestSubmit($(`${firewallForm} button[value="${effect}"]`));
-    await pause();
+  /** Открывает «Файрвол» с выключенным UFW и начинает включение; ответ сервера придержан. */
+  const startEnabling = async () => {
+    fake.firewall.enabled = false;
+    await openSection("firewall");
+    await until(() => $('[data-firewall="refresh"]') && idle(), "the firewall screen");
+    await click('[data-firewall="refresh"]');
+    await until(() => text('[data-firewall="power"]') === "Enable" && idle(), "the firewall that is off");
+    await click('[data-firewall="power"]');
+    await until(() => $('[data-shell="confirm"]'), "the enable plan");
+    fake.hold("enable_firewall");
+    await click('[data-shell="confirm-yes"]');
   };
 
-  /** Раздел Firewall: план перед включением, исходы включения, запрет на порт SSH, выключение. */
-  async function firewallScenarios() {
-    fake.firewall = { provider: "ufw", enabled: false, rules: [], sshPort: 2222 };
+  /** Исход включения файрвола, который пришёл, когда открыт другой раздел или другой сервер. */
+  async function awayScenarios() {
+    fake.firewall.sshPort = 2222;
+    fake.firewall.rules = [];
     await switchTo("s1");
-    await showFirewall();
-    check("firewall: a disabled firewall offers Enable", firewallHeading().includes("Firewall disabled") && count('[data-firewall-action="enable"]') === 1, firewallHeading());
 
-    // Включение показывает план и ничего не делает без согласия.
-    let before = firewallCalls().length;
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    check("firewall: enabling asks first", dialogTitle().includes("Enable the firewall?"), dialogTitle());
-    check("firewall: the plan names the port of the connection and the rule to add", dialogText().includes("Port 2222 is the port this SSH connection arrived on") && dialogText().includes("ufw allow 2222/tcp"), dialogText());
-    check("firewall: the plan explains the rollback", dialogText().includes("turned off again") && dialogText().includes("within 90 seconds"), dialogText());
-    await declineDialog();
-    check("firewall: declining changes nothing", firewallCalls().length === before && fake.firewall.enabled === false);
-
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    await acceptDialog();
-    await until(() => firewallHeading().includes("Firewall enabled"), "the enabled state");
-    check("firewall: enabling sends the port the plan showed", firewallCalls().at(-1).action === "enable" && firewallCalls().at(-1).expectedSshPort === 2222, JSON.stringify(firewallCalls().at(-1)));
-    check("firewall: success is announced only after access was confirmed", text(".app-toast").includes("SSH access confirmed"), text(".app-toast"));
-
-    // Выключение объясняет последствие правдиво.
-    await click('[data-firewall-action="disable"]');
-    check("firewall: disabling explains that ports become open, not that SSH is lost", dialogText().includes("opens every port") && dialogText().includes("SSH access is not affected"), dialogText());
-    await acceptDialog();
-    await until(() => firewallHeading().includes("Firewall disabled"), "the disabled state");
-
-    // Порт взят из профиля: план говорит, что это предположение.
-    fake.next.firewall_enable_plan = () => ({ provider: "ufw", sshPort: 22, sshPortSource: "profile", ruleExists: true, ruleToAdd: null, rollbackSeconds: 90 });
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    check("firewall: a port taken from the profile is called an assumption", dialogText().includes("this is an assumption"), dialogText());
-    check("firewall: an existing rule is left as it is", dialogText().includes("already is a rule that allows port 22") && !dialogText().includes("ufw allow"), dialogText());
-
-    // Включение откатилось: причина показана, экран показывает сервер.
-    await until(() => !$(".app-toast"), "the earlier notice to go away", 5000);
-    fake.next.firewall_action = () => ({ status: "rolledBack", reason: "connection timed out" });
-    await acceptDialog();
-    await until(() => notice().includes("turned off again"), "the rollback notice");
-    check("firewall: a rollback is reported with its reason", notice().includes("connection timed out") && firewallHeading().includes("Firewall disabled"), notice());
-    check("firewall: a rollback is not announced as success", !text(".app-toast").includes("SSH access confirmed"));
-
-    // Исход неизвестен: сказано, когда сервер выключит файрвол сам.
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.next.firewall_action = () => ({ status: "unverified", reason: "connection lost", rollbackSeconds: 90 });
-    await acceptDialog();
-    await until(() => notice().includes("could not be confirmed"), "the unverified notice");
-    check("firewall: an unconfirmed result says when the server undoes it", notice().includes("within 90 seconds") && notice().includes("connection lost"), notice());
-
-    // Отказ сервера показан как ошибка.
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.next.firewall_action = () => { throw { kind: "message", message: "The firewall was not enabled. ERROR: problem running ufw-init" }; };
-    await acceptDialog();
-    await until(() => notice().includes("ufw-init"), "the error");
-    check("firewall: a failure to enable is shown", notice().includes("was not enabled"), notice());
-
-    // Запрет на порт SSH: сервер требует отдельного подтверждения.
-    before = firewallCalls().length;
-    await submitRule("deny", 2222);
-    check("firewall: a deny rule asks first", dialogTitle().includes("Add a deny rule?"), dialogTitle());
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Block the SSH port?"), "the SSH port question");
-    check("firewall: blocking the SSH port asks again and names the port", dialogText().includes("Port 2222 is the port of your current SSH connection"), dialogText());
-    await declineDialog();
-    check("firewall: declining sends no confirmed rule", firewallCalls().length === before + 1 && !firewallCalls().at(-1).confirmSshPort && fake.firewall.rules.length === 0, JSON.stringify(firewallCalls().at(-1)));
-
-    await submitRule("deny", 2222);
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Block the SSH port?"), "the SSH port question");
-    await acceptDialog();
-    await until(() => fake.firewall.rules.length === 1, "the deny rule");
-    check("firewall: the confirmed rule is sent with the confirmation", firewallCalls().at(-1).confirmSshPort === true && firewallCalls().at(-1).port === 2222);
-
-    // Запрет на другой порт и разрешение: без второго вопроса.
-    await submitRule("deny", 8080, "203.0.113.0/24");
-    check("firewall: the deny question names the port and the source", dialogText().includes("port 8080 from 203.0.113.0/24"), dialogText());
-    await acceptDialog();
-    await until(() => fake.firewall.rules.length === 2, "the second rule");
-    check("firewall: another port needs one confirmation", !$("[data-app-dialog]") && firewallCalls().at(-1).source === "203.0.113.0/24");
-    before = firewallCalls().length;
-    await submitRule("allow", 443);
-    await until(() => firewallCalls().length === before + 1, "the allow rule");
-    check("firewall: an allow rule is sent without questions", !$("[data-app-dialog]") && firewallCalls().at(-1).action === "allow");
-    await until(idle, "the rule list after the new rule");
-    await pause();
-    check("firewall: the form is empty again after its rule is added", $(`${firewallForm} [name="port"]`)?.value === "", JSON.stringify($(`${firewallForm} [name="port"]`)?.value));
-
-    // Файрвол уже включён: о подтверждённом доступе не говорится, его никто не проверял.
-    fake.firewall.enabled = false;
-    await showFirewall();
-    await until(() => !$(".app-toast"), "the earlier notice to go away", 5000);
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.next.firewall_action = () => { fake.firewall.enabled = true; return { status: "alreadyEnabled" }; };
-    await acceptDialog();
-    await until(() => text(".app-toast").includes("already enabled"), "the already-enabled notice");
-    check("firewall: an already enabled firewall is not announced as confirmed", !text(".app-toast").includes("SSH access confirmed"), text(".app-toast"));
-
-    // Исход пришёл, когда открыт другой раздел того же сервера: он не перечитывает
-    // файрвол и не обрывает загрузку, начатую в новом разделе.
-    fake.firewall.enabled = false;
-    await showFirewall();
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.hold("firewall_action");
-    await acceptDialog();
+    // Другой раздел того же сервера: файрвол не перечитывается, и загрузка,
+    // начатая в новом разделе, не обрывается.
+    await startEnabling();
     await showCron();
-    const firewallReads = fake.argsOf("get_firewall").length;
+    const firewallReads = fake.argsOf("read_firewall").length;
     const neighbourReads = fake.argsOf("list_cron_jobs").length;
     fake.hold("list_cron_jobs");
     await click('[data-cron="refresh"]');
-    fake.release("firewall_action");
+    fake.release("enable_firewall");
     await pause(200);
     const reading = fake.argsOf("list_cron_jobs").at(-1);
     fake.release("list_cron_jobs");
     await pause(200);
-    check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("get_firewall").length === firewallReads, String(fake.argsOf("get_firewall").length - firewallReads));
+    check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("read_firewall").length === firewallReads, String(fake.argsOf("read_firewall").length - firewallReads));
     check("firewall: and does not break what was being loaded there", fake.argsOf("list_cron_jobs").length === neighbourReads + 1 && fake.argsOf("cancel_operation").every((args) => args.operationId !== reading.operationId) && !notice().includes("cancel"), notice());
+    check("firewall: and is kept in the list of operations", (await outcomeWith("a new connection confirmed SSH access")).includes("Test"), outcomes());
+    await clearOutcomes();
 
     // То же для cron: исход действия не перечитывает раздел, из которого ушли.
     await showCron();
@@ -511,15 +412,10 @@
     check("cron: a result that arrives in another section does not reload cron", fake.argsOf("list_cron_jobs").length === cronReads && Boolean($(fileRow("app.conf"))));
 
     // Исход включения, пришедший на другом сервере, называет сервер.
-    fake.firewall.enabled = false;
-    await showFirewall();
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.hold("firewall_action");
-    fake.next.firewall_action = () => ({ status: "rolledBack", reason: "no route" });
-    await acceptDialog();
+    await startEnabling();
+    fake.next.enable_firewall = () => ({ status: "rolledBack", reason: "no route" });
     await switchTo("s2");
-    fake.release("firewall_action");
+    fake.release("enable_firewall");
     await pause(200);
     const firewallOutcome = await outcomeWith("turned off again");
     check("firewall: an outcome on another server names the server", firewallOutcome.includes("Test") && !notice().includes("turned off again"), firewallOutcome);
@@ -3116,8 +3012,279 @@
     page.close();
   }
 
+  /** Раздел «Файрвол»: правила, сводка, форма, удаление, включение и чего экран не знает. */
+  async function firewallScenarios() {
+    const page = await openFrame("firewall", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-firewall="${name}"]`;
+    const row = (name) => `[data-firewall-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const note = (id) => page.text(`[data-firewall-note="${id}"]`);
+    const shown = () => page.texts(`[data-firewall-row] ${at("name")} .text`);
+    const said = () => page.text(at("notice"));
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const title = () => page.text('[data-shell="confirm"] h2');
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const asked = () => until(() => page.count('[data-shell="confirm"]') === 1, "the question");
+    const answer = async (agreed) => { await page.click(`[data-shell="confirm-${agreed ? "yes" : "no"}"]`); await calm(); };
+    const mainAnswer = () => page.attr('[data-shell="confirm"] .primary', "data-shell");
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const remove = async (name) => { await pick(name); await page.click(at("remove")); await asked(); };
+    const power = async () => { await page.click(at("power")); await asked(); };
+    const formOpen = () => page.count(at("form-port")) === 1;
+    const type = async (port, source = "") => { await page.fill(at("form-port"), port); await page.fill(at("form-source"), source); await calm(); };
+    const submit = async () => { await page.click(at("submit")); await pause(60); };
+    const added = () => server.argsOf("add_firewall_rule");
+    const removed = () => server.argsOf("remove_firewall_rule");
+    const sample = structuredClone(server.firewall.rules);
+
+    // Первое чтение не удалось: это не «правил нет» и не «выключен».
+    server.next.read_firewall = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("firewall: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0 && page.count(at("status")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the rules");
+    await calm();
+
+    // Правила выключенного файрвола.
+    check("firewall: the rules are shown while the firewall is off", shown().length === 6 && page.text(at("status")).includes("UFW is off"), shown().join(" | "));
+    check("firewall: and it is said when they take effect", note("off").includes("once it is enabled"), note("off"));
+    check("firewall: a rule is shown by its parts", [cell("5432", "action"), cell("5432", "source"), cell("5432", "protocol"), cell("5432", "direction")].join("|") === "Allow|10.0.0.0/8|TCP|incoming", cell("5432", "source"));
+    check("firewall: a profile names its ports", shown()[2] === "WWW Full (80,443/tcp)" && cell("WWW Full (80,443/tcp)", "protocol") === "TCP", shown()[2]);
+    const strange = "allow proto ah from 192.0.2.0/24";
+    check("firewall: a rule the app does not understand is shown as written", shown()[4] === strange && cell(strange, "action") === "—", shown()[4]);
+    check("firewall: only the rule for the SSH port is marked", page.count(at("ssh-badge")) === 1 && page.count(`${row("22")} ${at("ssh-badge")}`) === 1);
+    check("firewall: the summary names what opens the SSH port", note("ssh").includes("port 22") && note("ssh").includes("allow 22/tcp"), note("ssh"));
+    check("firewall: and what happens to ports without a rule", note("unlisted").includes("ports that no rule names are closed"), note("unlisted"));
+    check("firewall: a server with Docker is warned about its ports", note("docker").includes("do not close the ports that containers publish"), note("docker"));
+    check("firewall: it is said what the screen does not show", note("limits").includes("nftables or iptables"), note("limits"));
+    await pick("25");
+    check("firewall: a rule for outgoing connections is shown but not changed", page.count(at("remove")) === 0 && page.text(at("selection")).includes("only shows rules for outgoing"), page.text(at("selection")));
+    await pick("5432");
+    check("firewall: the chosen rule is written in full with its comment", page.text(at("facts")).includes("allow from 10.0.0.0/8 to any port 5432 proto tcp") && page.text(at("facts")).includes("database"), page.text(at("facts")));
+    await page.click(at("clear"));
+
+    // Поиск сервер не спрашивает.
+    const reads = server.argsOf("read_firewall").length;
+    await page.fill(at("search"), "10.0");
+    const byAddress = shown().join();
+    await page.fill(at("search"), "443");
+    const byPort = shown().join();
+    await page.fill(at("search"), "zzz");
+    check("firewall: a search looks at ports and addresses, and an empty one names the query", byAddress === "5432" && byPort === "WWW Full (80,443/tcp)" && page.text(at("empty")).includes("“zzz”") && server.argsOf("read_firewall").length === reads, `${byAddress} ${byPort}`);
+    await page.fill(at("search"), "");
+
+    // Включение: план, отказ, согласие.
+    server.firewall.sshPort = 2222;
+    server.firewall.rules = [];
+    await refresh();
+    check("firewall: a missing rule for the SSH port is not a surprise while it is off", note("ssh").includes("The app adds such a rule") && page.text(at("empty")).includes("no rules"), note("ssh"));
+    await power();
+    check("firewall: enabling asks first", title() === "Enable UFW?", title());
+    check("firewall: the plan names the port of the connection and the rule to add", question().includes("port 2222") && question().includes("ufw allow 2222/tcp"), question());
+    check("firewall: the plan explains the rollback", question().includes("turned off") && question().includes("90 s"), question());
+    await answer(false);
+    check("firewall: declining changes nothing", server.argsOf("enable_firewall").length === 0 && !server.firewall.enabled && page.attr(at("power"), "disabled") === null);
+    await power();
+    server.hold("enable_firewall");
+    await page.click('[data-shell="confirm-yes"]');
+    await pause(60);
+    check("firewall: nothing else can be started meanwhile", page.attr(at("power"), "disabled") !== null && page.attr(at("add"), "disabled") !== null);
+    server.release("enable_firewall");
+    await until(() => said() !== "", "the outcome");
+    await calm();
+    check("firewall: enabling sends the port the plan showed", server.argsOf("enable_firewall").at(-1).expectedSshPort === 2222, JSON.stringify(server.argsOf("enable_firewall").at(-1)));
+    check("firewall: success is announced only after access was confirmed", said().includes("a new connection confirmed SSH access") && page.text(at("status")).includes("UFW is on"), said());
+
+    // Выключение объясняет последствие правдиво.
+    await power();
+    check("firewall: disabling explains that ports become open and the rules stay", question().includes("stops closing the ports") && question().includes("rules are kept"), question());
+    await answer(true);
+    check("firewall: the firewall is off again", page.text(at("status")).includes("UFW is off") && server.argsOf("disable_firewall").length === 1, page.text(at("status")));
+
+    // Порт взят из профиля: план говорит, что это предположение.
+    server.next.firewall_enable_plan = () => ({ provider: "ufw", sshPort: 22, sshPortSource: "profile", ruleExists: true, ruleToAdd: null, rollbackSeconds: 90 });
+    await power();
+    check("firewall: a port taken from the profile is called so", question().includes("did not report the port") && question().includes("connection settings"), question());
+    check("firewall: an existing rule is left as it is", question().includes("already a rule for this port") && !question().includes("ufw allow"), question());
+    server.next.enable_firewall = () => ({ status: "rolledBack", reason: "connection timed out" });
+    await answer(true);
+    check("firewall: a rollback is reported with its reason", said().includes("turned off again") && said().includes("connection timed out") && page.text(at("status")).includes("UFW is off"), said());
+    check("firewall: a rollback is not announced as success", !said().includes("confirmed SSH access") && page.attr(at("notice"), "role") === "alert");
+    await power();
+    server.next.enable_firewall = () => ({ status: "unverified", reason: "connection lost", rollbackSeconds: 90 });
+    await answer(true);
+    check("firewall: an unconfirmed result says when the server undoes it", said().includes("within 90 s") && said().includes("connection lost"), said());
+    await power();
+    server.next.enable_firewall = () => { throw server.firewallFailure("rejected", { detail: "ERROR: problem running ufw-init" }); };
+    await answer(true);
+    check("firewall: a failure to enable is named, with the answer of the firewall apart", said().includes("The firewall rejected the command") && said().includes("ufw-init"), said());
+    await power();
+    server.next.enable_firewall = () => { throw server.firewallFailure("sshPortChanged", { target: "2200" }); };
+    await answer(true);
+    check("firewall: a new SSH port is named", said().includes("is now 2200"), said());
+    await power();
+    server.next.enable_firewall = () => { server.firewall.enabled = true; return { status: "alreadyEnabled" }; };
+    await answer(true);
+    check("firewall: an already enabled firewall is not announced as confirmed", said().includes("already on") && !said().includes("confirmed"), said());
+
+    // Форма: ошибка под своим полем, ничего не отправлено.
+    server.firewall.sshPort = 22;
+    server.firewall.rules = structuredClone(sample);
+    await refresh();
+    await page.click(at("add"));
+    await type("70000", "somewhere");
+    check("firewall: a wrong port and a wrong address are named under their fields", page.text(at("port-error")).includes("from 1 to 65535") && page.text(at("source-answer")).includes("neither an address nor a network"), `${page.text(at("port-error"))} ${page.text(at("source-answer"))}`);
+    await submit();
+    check("firewall: and nothing is sent", added().length === 0 && formOpen());
+    await type("8443", "10.1.2.3/8");
+    check("firewall: the network is shown as it will be written", page.text(at("port-error")) === "" && page.text(at("source-answer")).includes("10.0.0.0/8"), page.text(at("source-answer")));
+
+    // Обновление и отказ сервера введённого не трогают.
+    server.firewall.rules.push(server.rule("allow 3000/tcp"));
+    await refresh();
+    check("firewall: a rule added in the terminal appears, and the form keeps what was typed", shown().includes("3000") && page.value(at("form-port")) === "8443" && page.value(at("form-source")) === "10.1.2.3/8", shown().join());
+    server.next.add_firewall_rule = () => { throw server.firewallFailure("rejected", { detail: "ERROR: Invalid syntax" }); };
+    await submit();
+    await calm();
+    check("firewall: a refusal keeps the form and names the reason", formOpen() && page.value(at("form-port")) === "8443" && page.text(at("problem")).includes("rejected the command") && page.text(at("problem")).includes("Invalid syntax"), page.text(at("problem")));
+    server.next.add_firewall_rule = () => { throw server.firewallFailure("passwordMissing"); };
+    await submit();
+    await calm();
+    check("firewall: a missing sudo password is named", page.text(at("problem")).includes("no saved sudo password"), page.text(at("problem")));
+    server.next.add_firewall_rule = () => { throw server.firewallFailure("notApplied"); };
+    await submit();
+    await calm();
+    check("firewall: a rule that did not appear is not a success", formOpen() && page.text(at("problem")).includes("its rules did not change"), page.text(at("problem")));
+    await page.click(at("cancel"));
+    await asked();
+    check("firewall: closing asks about the text", title() === "Close without saving?", title());
+    await answer(false);
+    await type("443");
+    let before = added().length;
+    await submit();
+    await calm();
+    check("firewall: an allow rule is sent without questions", !formOpen() && page.count('[data-shell="confirm"]') === 0 && added().length === before + 1 && added().at(-1).rule.effect === "allow" && added().at(-1).rule.source === null, JSON.stringify(added().at(-1)));
+    check("firewall: the added rule is selected", page.text(at("selected")) === "443" && said().includes("The rule was added"), said());
+    await page.click(at("add"));
+    check("firewall: the form is empty again after its rule is added", page.value(at("form-port")) === "" && page.value(at("form-source")) === "");
+    await type("443");
+    await submit();
+    await calm();
+    check("firewall: a repeated rule is not called added", !formOpen() && said().includes("already there") && page.text(at("selected")) === "443", said());
+
+    // Запрет: обычный — без второго вопроса, порт SSH — с отдельным согласием.
+    await page.click(at("add"));
+    await page.click(at("effect-deny"));
+    check("firewall: the form says how a deny is checked", page.text(at("hints")).includes("the deny is undone"), page.text(at("hints")));
+    await type("8080", "203.0.113.0/24");
+    await submit();
+    await calm();
+    check("firewall: a deny for another port needs no second question and stands first", !formOpen() && added().at(-1).rule.source === "203.0.113.0/24" && shown()[0] === "8080", shown().join());
+    await page.click(at("add"));
+    await page.click(at("effect-deny"));
+    await type("22");
+    before = added().length;
+    await submit();
+    await asked();
+    check("firewall: denying the SSH port asks and names the port", question().includes("connected through port 22") && page.text('[data-shell="confirm-yes"]').includes("Deny port 22"), question());
+    check("firewall: the main button of this question is the refusal", mainAnswer() === "confirm-no", String(mainAnswer()));
+    await answer(false);
+    check("firewall: declining sends no consent and keeps the form", added().length === before + 1 && !added().at(-1).acceptSshRisk && formOpen() && page.value(at("form-port")) === "22" && server.firewall.rules.every((rule) => rule.id !== "deny 22/tcp"));
+    await submit();
+    await asked();
+    server.next.add_firewall_rule = () => ({ status: "rolledBack", reason: "timed out" });
+    await answer(true);
+    check("firewall: a deny that cuts SSH off is undone, and the form says so", added().at(-1).acceptSshRisk === true && formOpen() && page.text(at("problem")).includes("The change was undone") && page.text(at("problem")).includes("timed out"), page.text(at("problem")));
+    await page.click(at("cancel"));
+    await answer(true);
+
+    // Удаление.
+    await remove("3000");
+    check("firewall: removing a rule asks and explains the check", title() === "Remove the rule?" && question().includes("allow 3000/tcp") && question().includes("the rule comes back"), question());
+    await answer(false);
+    check("firewall: declining removes nothing", removed().length === 0 && shown().includes("3000"));
+    await remove("3000");
+    await answer(true);
+    check("firewall: a plain rule is removed after one question", !shown().includes("3000") && removed().at(-1).id === "allow 3000/tcp" && removed().at(-1).acceptSshRisk === false && said().includes("was removed"), said());
+    await remove("22");
+    check("firewall: the only rule for SSH has a question of its own", title().includes("lets SSH in") && question().includes("Only this rule opens port 22") && mainAnswer() === "confirm-no", question());
+    before = removed().length;
+    await answer(false);
+    check("firewall: without consent nothing is sent", removed().length === before);
+    await remove("22");
+    server.next.remove_firewall_rule = () => ({ status: "rolledBack", reason: "timed out" });
+    await answer(true);
+    check("firewall: a removal that cuts SSH off is undone", removed().at(-1).acceptSshRisk === true && said().includes("rules are as before") && shown().includes("22"), said());
+    server.firewall.rules.push(server.rule("allow 22/udp", { id: "allow 22", protocol: "any", opensSsh: true }));
+    await refresh();
+    await page.click(`${row("22")} ${at("name")}`);
+    await page.click(at("remove"));
+    await asked();
+    check("firewall: one of two rules for SSH needs no consent", question().includes("Port 22 of your SSH connection stays open") && mainAnswer() !== "confirm-no", question());
+    await answer(false);
+    await remove(strange);
+    check("firewall: a rule the app does not understand needs the same consent as SSH", question().includes("does not know what this rule opens") && mainAnswer() === "confirm-no", question());
+    await answer(false);
+    await pick("9090");
+    server.firewall.rules = server.firewall.rules.filter((rule) => rule.id !== "deny 9090/tcp");
+    await remove("9090");
+    await answer(true);
+    check("firewall: a rule that is already gone is refused, and the list is new", said().includes("the list was out of date") && !shown().includes("9090"), said());
+
+    // Неизвестное состояние и отсутствие файрвола.
+    server.firewallGap = { status: "unknown", installed: ["ufw"], reason: "needsRoot", detail: "" };
+    await refresh();
+    check("firewall: without root the state is unknown, not off", page.text(at("unknown")).includes("UFW is installed, but its state is unknown") && page.text(at("unknown")).includes("no root rights") && page.count(at("status")) === 0, page.text(at("unknown")));
+    check("firewall: and no action is offered", page.count(at("power")) === 0 && page.count(at("add")) === 0 && page.count(at("table")) === 0);
+    server.firewallGap = { status: "absent" };
+    await refresh();
+    check("firewall: a server without a firewall says so and offers nothing", page.text(at("absent")).includes("neither UFW nor firewalld") && page.count(at("power")) === 0 && page.count(at("add")) === 0, page.text(at("absent")));
+    server.firewallGap = null;
+
+    // firewalld: зоны, второй файрвол, правила до и после перезапуска.
+    server.firewall = {
+      provider: "firewalld", other: true, enabled: true, unlisted: "deny", zone: { name: "public", others: ["internal"] }, sshPort: 22,
+      rules: [
+        server.rule("service ssh", { protocol: "any", service: { name: "ssh", ports: ["22/tcp"] }, opensSsh: true }),
+        server.rule("port 9090/tcp", { ports: "9090", scope: "runtime" }),
+        server.rule("port 7000/tcp", { ports: "7000", scope: "permanent" }),
+      ],
+    };
+    await refresh();
+    check("firewall: the service that opens SSH is named", note("ssh").includes("opened by the service ssh"), note("ssh"));
+    check("firewall: the second firewall and the other zones are named", note("other").includes("UFW is installed on this server too") && note("zones").includes("public") && note("zones").includes("internal"), note("zones"));
+    check("firewall: rules until and after a restart are marked", cell("9090", "scope") === "until restart" && cell("7000", "scope") === "after restart", cell("9090", "scope"));
+    await pick("9090");
+    check("firewall: and it is explained what the mark means", page.text(at("selection")).includes("only until firewalld restarts"), page.text(at("selection")));
+    await page.click(at("add"));
+    await type("6000");
+    server.next.add_firewall_rule = () => ({ status: "runtimeOnly", detail: "read-only file system" });
+    await submit();
+    await calm();
+    check("firewall: a rule that was not written for good is not a plain success", said().includes("gone after firewalld restarts") && said().includes("read-only file system"), said());
+
+    // Две вкладки: ответ одного сервера не показан под именем другого.
+    await page.fill(at("search"), "ssh");
+    server.hold("read_firewall");
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("read_firewall");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-firewall-server="s2"]') === 1 && page.count(at("table")) === 1, "the firewall of the second server");
+    await calm();
+    check("firewall: the search and the choice stay with their server", page.value(at("search")) === "" && page.count(at("selection")) === 0 && said() === "");
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count('[data-firewall-server="s1"]') === 1, "the first server");
+    check("firewall: and are there on the way back", page.value(at("search")) === "ssh" && shown().join() === "ssh (22/tcp)", shown().join());
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
@@ -3131,7 +3298,7 @@
       await editorScenarios();
       await keyScenarios();
       await otherServerScenarios();
-      await firewallScenarios();
+      await awayScenarios();
       await pathScenarios();
       await accountScenarios();
       await hostKeyScenarios();

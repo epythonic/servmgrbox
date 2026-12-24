@@ -61,8 +61,10 @@
     commands: [],
     /** Что вернёт окно выбора файлов; `null` — пользователь закрыл окно. */
     picked: null,
-    /** Файрвол «сервера» и порт, на который пришло SSH-соединение. */
-    firewall: { provider: "ufw", enabled: false, rules: [], sshPort: 22 },
+    /** Файрвол «сервера» и порт, на который пришло SSH-соединение; чего в правиле нет, добавляет `fake.rule`. */
+    firewall: { provider: "ufw", other: false, enabled: false, unlisted: "deny", zone: null, rules: [], sshPort: 22 },
+    /** Ответ о файрволе вместо прочитанных правил: состояние неизвестно или файрвола нет. */
+    firewallGap: null,
     /** Учётные записи «сервера»; `active` — пользователь соединения, `kept` — почему нельзя стереть его каталог. */
     accounts: { active: "root", users: [], groups: [] },
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
@@ -126,6 +128,18 @@
         fake.systemJob("/etc/cron.d/backup.bak", 3, "/old/backup", skipped("fileName")),
         fake.systemJob("/etc/cron.d/broken", 2, "/one", skipped("badLine", 5)),
         fake.systemJob("/etc/cron.d/tokyo", 4, "/market/open", { run: { kind: "otherZone", zone: "Asia/Tokyo" } }),
+      ];
+    },
+    /** Правила файрвола, с которыми бывает всякое. */
+    firewall: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "firewall" }, { serverId: "s2", section: "firewall" }], activeServerId: "s1" };
+      fake.firewall.rules = [
+        fake.rule("allow 22/tcp"),
+        fake.rule("allow from 10.0.0.0/8 to any port 5432 proto tcp", { ports: "5432", source: "10.0.0.0/8", comment: "database" }),
+        fake.rule("allow 'WWW Full'", { ports: null, protocol: "any", service: { name: "WWW Full", ports: ["80,443/tcp"] } }),
+        fake.rule("deny 9090/tcp"),
+        fake.rule("allow proto ah from 192.0.2.0/24", { ports: null, protocol: "any", action: "other", parsed: false }),
+        fake.rule("deny out 25/tcp", { ports: "25", direction: "out", removable: false }),
       ];
     },
     /** Ключи, с которыми бывает всякое. */
@@ -305,6 +319,26 @@
     const [, options = "", kind, data, comment = ""] = found;
     if (data === "CUT") throw fake.keyFailure("truncated");
     return { ...fake.key(comment, { kind, options, fingerprint: `SHA256:${data}` }), id: `line of ${text.trim()}` };
+  };
+  /** Отказ в действии с файрволом: код причины и то, к чему он относится. */
+  fake.firewallFailure = (reason, change = {}) => ({ kind: "firewallFailed", reason, target: "", detail: "", ...change });
+  /** Правило файрвола; действие и порт короткой записи (`allow 22/tcp`) берутся из неё самой. */
+  fake.rule = (id, change = {}) => {
+    const [, action = "allow", ports = null, protocol = "tcp"] = /^(allow|deny) (\d+)\/(tcp|udp)$/u.exec(id) ?? [];
+    return {
+      id, comment: null, action: id.startsWith("deny") ? "deny" : action, direction: "in", ports, protocol, service: null, source: null, destination: null,
+      interface: null, scope: "both", parsed: true, removable: true, opensSsh: action === "allow" && ports === String(fake.firewall.sshPort), ...change,
+    };
+  };
+  /** Правила, которые сейчас открывают порт SSH. */
+  fake.openingSsh = () => fake.firewall.rules.filter((rule) => rule.opensSsh).map((rule) => rule.id);
+  /** Файрвол так, как его прочитал бы бэкенд. */
+  fake.firewallState = () => {
+    if (fake.firewallGap) return structuredClone(fake.firewallGap);
+    const { sshPort, sshSource = "connection", access, ...firewall } = fake.firewall;
+    const ids = fake.openingSsh();
+    const derived = ids.length ? { kind: "rules", ids } : { kind: firewall.unlisted === "allow" ? "policy" : "closed" };
+    return structuredClone({ status: "read", firewall: { ...firewall, ssh: { port: sshPort, source: sshSource, access: access ?? derived } } });
   };
   /** Задача cron пользователя в том виде, в каком её отдаёт бэкенд; идентификатор — содержимое строки. */
   fake.cronJob = (command, schedule = "0 2 * * *", change = {}) => ({ id: `user:${schedule} ${command}${change.enabled === false ? ":off" : ""}`, origin: { kind: "user" }, user: "root", schedule, summary: { kind: "daily", times: [120] }, command, enabled: true, run: { kind: "next", at: "2026-12-25T02:00:00+03:00" }, ...change });
@@ -619,14 +653,44 @@
     account_action: () => ({ status: "done" }),
     accept_host_key: () => null,
     replace_host_key: () => null,
-    get_firewall: () => ({ provider: fake.firewall.provider, enabled: fake.firewall.enabled, rules: [...fake.firewall.rules] }),
-    firewall_enable_plan: () => ({ provider: fake.firewall.provider, sshPort: fake.firewall.sshPort, sshPortSource: "connection", ruleExists: false, ruleToAdd: `ufw allow ${fake.firewall.sshPort}/tcp`, rollbackSeconds: 90 }),
-    firewall_action: ({ action, port, protocol, confirmSshPort }) => {
-      if (action === "enable") { fake.firewall.enabled = true; return { status: "done" }; }
-      if (action === "disable") { fake.firewall.enabled = false; return { status: "done" }; }
-      if (action === "deny" && protocol === "tcp" && port === fake.firewall.sshPort && !confirmSshPort) return { status: "sshPortAtRisk", port };
-      fake.firewall.rules.push(`${port}/${protocol} ${action.toUpperCase()}`);
+    read_firewall: () => fake.firewallState(),
+    firewall_enable_plan: () => {
+      const { provider, sshPort } = fake.firewall;
+      const ruleExists = fake.openingSsh().length > 0;
+      return { provider, sshPort, sshPortSource: "connection", ruleExists, ruleToAdd: ruleExists ? null : `ufw allow ${sshPort}/tcp`, rollbackSeconds: 90 };
+    },
+    enable_firewall: () => {
+      const { firewall } = fake;
+      if (!fake.openingSsh().length) firewall.rules.push(fake.rule(`allow ${firewall.sshPort}/tcp`));
+      firewall.enabled = true;
       return { status: "done" };
+    },
+    disable_firewall: () => { fake.firewall.enabled = false; return { status: "done" }; },
+    // Местная проверка: настоящий бэкенд разбирает адрес и обнуляет биты узла.
+    check_firewall_rule: ({ rule }) => {
+      if (rule.port < 1 || rule.port > 65535) throw fake.firewallFailure("badPort");
+      if (rule.source !== null && !/^[\d.]+(?:\/\d+)?$/u.test(rule.source)) throw fake.firewallFailure("badSource");
+      return { source: rule.source === "10.1.2.3/8" ? "10.0.0.0/8" : rule.source };
+    },
+    // Как настоящий бэкенд: повтор не добавляется, порт SSH требует согласия, запрет встаёт первым.
+    add_firewall_rule: ({ rule, acceptSshRisk }) => {
+      const { firewall } = fake;
+      const { effect, port, protocol, source } = rule;
+      const id = source ? `${effect} from ${source} to any port ${port} proto ${protocol}` : `${effect} ${port}/${protocol}`;
+      if (firewall.rules.some((known) => known.id === id)) return { status: "alreadyPresent", id };
+      if (effect === "deny" && protocol === "tcp" && port === firewall.sshPort && !acceptSshRisk) return { status: "needsConsent", sshPort: port };
+      const added = fake.rule(id, { ports: String(port), protocol, source });
+      firewall.rules = effect === "deny" ? [added, ...firewall.rules] : [...firewall.rules, added];
+      return { status: "done", id, shadowed: false };
+    },
+    remove_firewall_rule: ({ id, acceptSshRisk }) => {
+      const { firewall } = fake;
+      const rule = firewall.rules.find((known) => known.id === id);
+      if (!rule) throw fake.firewallFailure("changed", { target: id });
+      const last = rule.opensSsh && fake.openingSsh().length === 1 && firewall.unlisted !== "allow";
+      if ((last || !rule.parsed) && !acceptSshRisk) return { status: "needsConsent", sshPort: firewall.sshPort };
+      firewall.rules = firewall.rules.filter((known) => known !== rule);
+      return { status: "done", id: null, shadowed: false };
     },
   };
 

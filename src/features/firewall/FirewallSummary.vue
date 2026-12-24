@@ -35,7 +35,8 @@ const notes = computed(() => summaryNotes(firewall, docker));
     flex: 0 1 auto;
     flex-direction: column;
     gap: 6px;
-    min-height: 64px;
+    /* В низком окне видны хотя бы состояние и порт SSH; остальное прокручивается. */
+    min-height: 90px;
     padding: 10px 12px;
     overflow: auto;
     border: 1px solid var(--line);
