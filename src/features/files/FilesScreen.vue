@@ -116,17 +116,6 @@ const emptyText = computed(() => {
         <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" data-files="dismiss-notice" @click="store.setNotice(server.id, null)" />
       </div>
 
-      <SelectionBar
-        v-if="chosen.length"
-        :entries="chosen"
-        @edit="editor.open(server.id, $event.path)"
-        @download="downloadEntries(server.id, chosen)"
-        @rename="dialog = { kind: 'name', task: { kind: 'rename', entry: $event } }"
-        @access="dialog = { kind: 'access', entries: chosen }"
-        @delete="deleteEntries(server.id, chosen)"
-        @clear="store.selectAll(server.id, false)"
-      />
-
       <FolderProblem
         v-if="state.error"
         :error="state.error"
@@ -155,12 +144,28 @@ const emptyText = computed(() => {
           @sort="store.sortBy(server.id, $event)"
           @more="store.more(server.id)"
         />
-        <p class="foot" data-files="foot">
-          <span v-if="state.entries.length < state.total">{{ t("files.list.shown", { shown: format.number(state.entries.length), total: format.number(state.total) }) }}</span>
-          <span v-else>{{ t("files.list.total", { count: format.number(state.total) }, state.total) }}</span>
-          <span v-if="!state.showHidden && state.hiddenCount > 0" data-files="hidden-count">{{ t("files.list.hidden", { count: format.number(state.hiddenCount) }) }}</span>
-          <span>{{ t("files.list.dropHint", { path: state.path }) }}</span>
-        </p>
+        <!--
+          Действия над выбранным занимают место подписи под таблицей и той же высоты:
+          появившись, они не сдвигают строки, и второй щелчок двойного попадает в ту же запись.
+        -->
+        <div class="under">
+          <SelectionBar
+            v-if="chosen.length"
+            :entries="chosen"
+            @edit="editor.open(server.id, $event.path)"
+            @download="downloadEntries(server.id, chosen)"
+            @rename="dialog = { kind: 'name', task: { kind: 'rename', entry: $event } }"
+            @access="dialog = { kind: 'access', entries: chosen }"
+            @delete="deleteEntries(server.id, chosen)"
+            @clear="store.selectAll(server.id, false)"
+          />
+          <p v-else class="foot" data-files="foot">
+            <span v-if="state.entries.length < state.total">{{ t("files.list.shown", { shown: format.number(state.entries.length), total: format.number(state.total) }) }}</span>
+            <span v-else>{{ t("files.list.total", { count: format.number(state.total) }, state.total) }}</span>
+            <span v-if="!state.showHidden && state.hiddenCount > 0" data-files="hidden-count">{{ t("files.list.hidden", { count: format.number(state.hiddenCount) }) }}</span>
+            <span>{{ t("files.list.dropHint", { path: state.path }) }}</span>
+          </p>
+        </div>
       </template>
     </div>
 
@@ -211,6 +216,14 @@ const emptyText = computed(() => {
     flex-direction: column;
     gap: 4px;
     min-width: 0;
+  }
+
+  .under {
+    display: flex;
+    flex: none;
+    align-items: center;
+    min-height: 48px;
+    container: files-under / inline-size;
   }
 
   .status,

@@ -860,6 +860,8 @@
       texts: (selector) => [...page.querySelectorAll(selector)].map((element) => element.textContent.replace(/\s+/g, " ").trim()),
       attr: (selector, name) => page.querySelector(selector)?.getAttribute(name) ?? null,
       click: async (selector) => { (await until(() => page.querySelector(selector), selector)).click(); await pause(); },
+      /** Место элемента в окне кадра. */
+      rect: (selector) => page.querySelector(selector).getBoundingClientRect(),
       /** Значение поля; `undefined`, если поля нет. */
       value: (selector) => page.querySelector(selector)?.value,
       /** Вводит текст в поле так, как это сделал бы пользователь. */
@@ -1760,6 +1762,14 @@
     await page.click(at("select-all"));
     check("files: and clears the selection", page.count(at("selection")) === 0);
 
+    // Первый щелчок двойного выбирает запись; строки при этом не двигаются, и второй попадает в неё же.
+    const top = () => page.rect(row("notes.txt")).top;
+    const before = top();
+    const footHeight = page.rect(".under").height;
+    await pick("notes.txt");
+    check("files: selecting an entry moves no row and keeps the height of the strip under the table", top() === before && page.rect(".under").height === footHeight && page.rect(at("selection")).height <= footHeight, `${before}→${top()} ${footHeight}→${page.rect(".under").height}`);
+    await pick("notes.txt");
+
     // Папка, которую не прочитать, пустая и «пустая» из-за скрытых.
     await enter("locked", "/srv/locked");
     check("files: a folder that may not be read says why, as whom it was read, and keeps the server's words apart", page.text(at("problem")).includes("user “root”") && page.text(at("problem-detail")) === "Permission denied" && page.count(at("open-terminal")) === 1 && page.count(at("table")) === 0, page.text(at("problem")));
@@ -1931,7 +1941,9 @@
     await page.click('[data-shell="settings"]');
     await page.click('dialog[open] input[name="language"][value="ru"]');
     await page.click('[data-shell="close-settings"]');
-    check("files: the language changes on the open screen", page.text(at("hidden-count")) === "Скрыто: 2" && page.text(at("selected")).includes("Выбрано") && page.text(at("hidden")).trim() === "Скрытые" && here() === "/srv", `${page.text(at("hidden-count"))} | ${page.text(at("selected"))}`);
+    const selectedText = page.text(at("selected"));
+    await clear();
+    check("files: the language changes on the open screen", page.text(at("hidden-count")) === "Скрыто: 2" && selectedText.includes("Выбрано") && page.text(at("hidden")).trim() === "Скрытые" && here() === "/srv", `${page.text(at("hidden-count"))} | ${selectedText}`);
     page.close();
   }
 
