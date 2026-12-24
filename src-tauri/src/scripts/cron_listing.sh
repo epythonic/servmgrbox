@@ -16,11 +16,13 @@
 #                   owner     владелец не root,
 #                   linkowner владелец самой ссылки не root,
 #                   writable  писать может группа или любой,
+#                   exec      файл исполняемый,
 #                   links     у файла есть другие имена,
 #                   nonewline последняя строка без перевода строки,
 #                   cut       показано только начало,
 #                   или `-`, если ничего;
-#   unread PATH     прочитать нельзя.
+#   unread PATH     прочитать нельзя;
+#   missing         пользователи из этих файлов, которых на сервере нет.
 #
 # Скрипт сообщает о файлах только факты, а решает приложение
 # (cron_jobs/system_files.rs). Ничего не меняет. Рассчитан на POSIX sh.
@@ -82,6 +84,7 @@ LS
   [ "$owner" = 0 ] || facts=$facts,owner
   [ "$link_owner" = 0 ] || facts=$facts,linkowner
   case $mode in ?????w* | ????????w*) facts=$facts,writable ;; esac
+  case $mode in -*x*) facts=$facts,exec ;; esac
   [ "$links" = 1 ] || facts=$facts,links
   [ -z "$(tail -c 1 "$file" 2>/dev/null)" ] || facts=$facts,nonewline
   [ -z "$(tail -c +$((limit + 1)) "$file" 2>/dev/null | head -c 1 | tr '\0\n' 'xx')" ] || facts=$facts,cut
@@ -91,5 +94,17 @@ LS
   head -c "$limit" "$file" 2>/dev/null
   # Метка следующей части должна начать строку.
   echo
+done
+
+command -v id >/dev/null 2>&1 || exit 0
+part missing
+# Имя пользователя — шестое слово, а после сокращения на @ — второе. Слово из
+# строки, которая не задача, никому не помешает: его не спросят.
+for file in /etc/crontab /etc/cron.d/*; do
+  [ -f "$file" ] && [ -r "$file" ] || continue
+  head -c "$limit" "$file" 2>/dev/null | awk '/^[ \t]*#/ { next } { print ($1 ~ /^@/) ? $2 : $6 }'
+done | sort -u | while read -r name; do
+  case $name in '' | -* | *[!A-Za-z0-9_.-]*) continue ;; esac
+  id -u "$name" >/dev/null 2>&1 || printf '%s\n' "$name"
 done
 exit 0

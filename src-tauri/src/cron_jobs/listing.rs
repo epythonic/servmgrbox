@@ -43,6 +43,7 @@ pub(super) fn parse_listing(output: &str, mark: &str) -> ServerCron {
         "busybox" => CronKind::BusyBox,
         _ => CronKind::Other,
     };
+    let missing = parts.get("missing").map_or(&[][..], Vec::as_slice);
     let mut files = parts
         .iter()
         .filter_map(|(name, lines)| {
@@ -53,7 +54,15 @@ pub(super) fn parse_listing(output: &str, mark: &str) -> ServerCron {
             // Скрипт дописывает к файлу перевод строки; у файла, который им
             // кончается, получается лишняя пустая строка.
             let lines = lines.strip_suffix(&[""]).unwrap_or(lines);
-            Some((number, SystemFile { path, facts, lines }))
+            Some((
+                number,
+                SystemFile {
+                    path,
+                    facts,
+                    lines,
+                    missing,
+                },
+            ))
         })
         .collect::<Vec<_>>();
     files.sort_by_key(|(number, _)| *number);

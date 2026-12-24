@@ -175,9 +175,12 @@ echo '* * * * * root /x' >$W/target; ln -s $W/target /etc/cron.d/link
 ln -s $W/target /etc/cron.d/theirs; chown -h 1000 /etc/cron.d/theirs
 f long; awk 'BEGIN { for (i = 0; i < 20000; i++) print "# 0123456789012" }' >>/etc/cron.d/long
 sh $L M files >$W/listing
-for want in plain:- group:writable other:writable exec:- owner:owner,linkowner hard:links empty:- link:- theirs:linkowner long:cut; do
+for want in plain:- group:writable other:writable exec:exec owner:owner,linkowner hard:links empty:- link:- theirs:linkowner long:cut; do
   expect "${want%%:*}" "${want#*:}" "$(facts "/etc/cron.d/${want%%:*}")"
 done
+printf '@daily nosuchuser /x\n* * * * * root /y\n# * * * * * noone /z\n* * * * * -u /q\n' >/etc/cron.d/users
+sh $L M files >$W/listing
+expect "only the missing user is named" nosuchuser "$(part missing)"
 chmod 600 /etc/cron.d/plain; chmod 755 $W; cp $L $W/listing.sh; chmod 644 $W/listing.sh
 if command -v setpriv >/dev/null && setpriv --version 2>&1 | grep -q util-linux; then as="setpriv --reuid 1000 --regid 1000 --clear-groups"; else adduser -D reader 2>/dev/null; as="su reader -s /bin/sh -c"; fi
 case $as in

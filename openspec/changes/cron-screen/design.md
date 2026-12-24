@@ -18,6 +18,9 @@
 | точка или пробел в имени файла | нет | да | — |
 | ссылка, владелец которой не root | нет | да | — |
 | у файла есть жёсткая ссылка | нет | да | — |
+| исполняемый файл | да | нет | — |
+| `-` перед расписанием | пропадает весь файл | да | — |
+| пользователя нет на сервере | пропадает весь файл | пропадает строка | — |
 | негодная строка в файле | пропадает весь файл | пропадает строка | — |
 | `x.rpmsave`, `x.rpmorig`, `x.rpmnew`, `x~`, `.x`, `#x` | нет | нет | — |
 | ссылка на файл root | да | да | — |
@@ -67,7 +70,7 @@ CronJob       { id, origin: { kind: "user" } | { kind: "system", path, line },
                 user, schedule, summary, command, enabled, run: CronRun }
 CronRun       next { at } | atStart | never | otherZone { zone } | disabled
               | skipped { skip: { reason, line? } } | unknown
-CronSkip      busyBox | fileName | owner | writable | hardLinks | badLine | noNewline
+CronSkip      busyBox | fileName | owner | writable | executable | hardLinks | noUser | badLine | noNewline
 CronSummary   everyMinute | everyMinutes { step } | hourly { minute } | everyHours { step, minute }
               | daily { times } | weekly { days, times } | monthly { day, times }
               | yearly { month, day, times } | atStart | custom
@@ -141,8 +144,7 @@ src/features/cron/
 - [На Debian может стоять cronie или systemd-cron] → cronie узнаётся по `-V`. systemd-cron ответит как Debian: он читает те же файлы, но таймерами, и имя процесса у него другое — экран скажет, что программа cron не найдена. Записать в аудит как ограничение.
 - [Контейнер или `hidepid` скрывает процессы] → состояние `hidden`, экран молчит.
 - [Cron из контейнера виден среди процессов сервера] → у такого процесса в `NSpid` несколько номеров, и он не считается.
-- [Файл отключён из-за пользователя, которого нет на сервере] → это не проверяется; известное ограничение.
-- [Разбор расписаний строже, чем у cron] → негодной строка называется, только если её отклонит любая программа.
+- [Разбор расписаний строже, чем у cron] → негодной строка называется, только если её точно отклонит программа этого сервера.
 - [Описание словами может разойтись с правилами BusyBox] → описание считается из тех же полей, что прогноз; `*/2` в днях месяца остаётся `custom`.
 - [Прогноз ошибается на час после перевода часов] → известное ограничение, остаётся.
 - [Форма после `changed` повторяет запись] → запись снова сверяет crontab и строку: перезаписать чужое она не может.

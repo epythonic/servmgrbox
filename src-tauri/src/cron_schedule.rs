@@ -281,8 +281,18 @@ impl Field {
     }
 }
 
-/// Есть ли в расписании ошибка, с которой его не примет ни одна программа cron.
-pub(crate) fn is_hopeless(schedule: &str) -> bool {
+/// Расписание без знака `-` впереди: cronie такую задачу исполняет, только не
+/// пишет о ней в журнал, а остальные программы знака не понимают.
+fn without_quiet_mark(schedule: &str, kind: CronKind) -> &str {
+    let quiet = schedule
+        .strip_prefix('-')
+        .filter(|_| kind == CronKind::Cronie);
+    quiet.unwrap_or(schedule)
+}
+
+/// Есть ли в расписании ошибка, с которой его точно не примет программа `kind`.
+pub(crate) fn is_hopeless(schedule: &str, kind: CronKind) -> bool {
+    let schedule = without_quiet_mark(schedule, kind);
     if schedule.starts_with('@') {
         return schedule != AT_START && !NICKNAMES.iter().any(|(name, _)| *name == schedule);
     }
@@ -306,7 +316,7 @@ pub(crate) enum CronTiming {
 impl CronTiming {
     /// Разбирает пять полей или сокращение так, как их поймёт `kind`.
     pub(crate) fn parse(text: &str, kind: CronKind) -> Result<Self, ScheduleError> {
-        let text = text.trim();
+        let text = without_quiet_mark(text.trim(), kind);
         if text == AT_START {
             return Ok(Self::AtStart);
         }
@@ -826,7 +836,7 @@ mod tests {
         );
     }
 
-    /// Негодным называется только то, что отклонит любая программа cron.
+    /// Негодным называется только то, что точно отклонит программа сервера.
     #[test]
     fn a_doubtful_schedule_is_not_called_hopeless() {
         for doubtful in [
@@ -838,7 +848,7 @@ mod tests {
             "@reboot",
             "@daily",
         ] {
-            assert!(!is_hopeless(doubtful), "{doubtful}");
+            assert!(!is_hopeless(doubtful, CronKind::Debian), "{doubtful}");
         }
         for hopeless in [
             "* 25 * * *",
@@ -850,7 +860,15 @@ mod tests {
             "1,,2 * * * *",
             "@fortnightly",
         ] {
-            assert!(is_hopeless(hopeless), "{hopeless}");
+            assert!(is_hopeless(hopeless, CronKind::Debian), "{hopeless}");
         }
+        // Знак `-` впереди cronie понимает, и на время запуска он не влияет.
+        assert!(!is_hopeless("-* * * * *", CronKind::Cronie));
+        assert!(is_hopeless("-* 25 * * *", CronKind::Cronie));
+        assert_eq!(
+            CronTiming::parse("-@daily", CronKind::Cronie),
+            CronTiming::parse("@daily", CronKind::Cronie)
+        );
+        assert!(CronTiming::parse("-@daily", CronKind::Debian).is_err());
     }
 }

@@ -105,7 +105,9 @@ pub(super) fn split_job(line: &[u8]) -> Option<(String, &[u8])> {
     if rest.is_empty() || rest[0] == b'#' || assignment(rest).is_some() {
         return None;
     }
-    let count = if rest[0] == b'@' { 1 } else { 5 };
+    // Знак `-` перед расписанием понимает cronie.
+    let mark = rest.strip_prefix(b"-").unwrap_or(rest);
+    let count = if mark.starts_with(b"@") { 1 } else { 5 };
     let mut fields = Vec::with_capacity(count);
     for _ in 0..count {
         let end = rest.iter().position(u8::is_ascii_whitespace)?;

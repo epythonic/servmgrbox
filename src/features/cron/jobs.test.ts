@@ -9,7 +9,7 @@ function job(change: Partial<CronJob> = {}): CronJob {
   return { id: "user:1:0", origin: { kind: "user" }, user: "root", schedule: "0 9 * * *", summary: { kind: "daily", times: [540] }, command: "/backup", enabled: true, run: { kind: "unknown" }, ...change };
 }
 
-const skips: CronSkipReason[] = ["busyBox", "fileName", "owner", "writable", "hardLinks", "badLine", "noNewline"];
+const skips: CronSkipReason[] = ["busyBox", "fileName", "owner", "writable", "executable", "hardLinks", "noUser", "badLine", "noNewline"];
 
 beforeEach(() => { setLanguage("ru"); });
 

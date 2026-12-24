@@ -18,6 +18,8 @@ pub(super) struct SystemFile<'a> {
     /// Что в файле насторожит cron; слова перечислены в заголовке скрипта.
     pub(super) facts: Vec<&'a str>,
     pub(super) lines: &'a [&'a str],
+    /// Пользователи, которых на сервере нет.
+    pub(super) missing: &'a [&'a str],
 }
 
 /// Задача системного файла.
@@ -77,7 +79,10 @@ impl SystemFile<'_> {
             return whole(CronSkipReason::Writable);
         }
         if !debian {
-            return None;
+            return self
+                .is("exec")
+                .then(|| whole(CronSkipReason::Executable))
+                .flatten();
         }
         // Дальше — то, на чём cron из Debian бросает весь файл, а cronie нет.
         if self.is("links") {
@@ -86,10 +91,12 @@ impl SystemFile<'_> {
         let broken = self
             .whole_lines()
             .iter()
-            .position(|line| is_broken(line))
-            .map(|index| CronSkip {
-                reason: CronSkipReason::BadLine,
-                line: Some(index + 1),
+            .enumerate()
+            .find_map(|(index, line)| {
+                Some(CronSkip {
+                    reason: self.fault(line, kind)?,
+                    line: Some(index + 1),
+                })
             });
         broken.or_else(|| {
             self.unfinished_line().map(|line| CronSkip {
@@ -97,6 +104,27 @@ impl SystemFile<'_> {
                 line: Some(line),
             })
         })
+    }
+
+    /// Почему cron не примет эту строку; `None`, если примет или это не ясно.
+    /// Cron из Debian из-за такой строки бросает весь файл, cronie — только её.
+    fn fault(&self, line: &str, kind: CronKind) -> Option<CronSkipReason> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || assignment(line.as_bytes()).is_some() {
+            return None;
+        }
+        // После расписания нет даже пользователя.
+        let Some((schedule, rest)) = split_job(line.as_bytes()) else {
+            return Some(CronSkipReason::BadLine);
+        };
+        if is_hopeless(&schedule, kind) {
+            return Some(CronSkipReason::BadLine);
+        }
+        let user = rest.split(u8::is_ascii_whitespace).next()?;
+        self.missing
+            .iter()
+            .any(|name| name.as_bytes() == user)
+            .then_some(CronSkipReason::NoUser)
     }
 
     /// Задачи файла по порядку строк.
@@ -124,8 +152,8 @@ impl SystemFile<'_> {
             let line = index + 1;
             let own_skip = if unfinished == Some(line) {
                 Some(CronSkipReason::NoNewline)
-            } else if kind == CronKind::Cronie && is_hopeless(&schedule) {
-                Some(CronSkipReason::BadLine)
+            } else if kind == CronKind::Cronie {
+                self.fault(text, kind)
             } else {
                 None
             }
@@ -160,21 +188,6 @@ fn is_accepted_name(path: &str, kind: CronKind) -> bool {
             .any(|ending| name.ends_with(ending))
 }
 
-/// Есть ли в строке системного файла ошибка, на которой cron из Debian бросает
-/// весь файл. Сомнительное расписание ошибкой не считается. Несуществующий
-/// пользователь тоже отключил бы файл, но это приложение не проверяет.
-fn is_broken(line: &str) -> bool {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') || assignment(line.as_bytes()).is_some() {
-        return false;
-    }
-    match split_job(line.as_bytes()) {
-        Some((schedule, _)) => is_hopeless(&schedule),
-        // Нет даже пользователя.
-        None => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +203,7 @@ mod tests {
             path,
             facts: facts.to_vec(),
             lines,
+            missing: &["gone"],
         };
         file.jobs(kind)
             .into_iter()
@@ -230,6 +244,8 @@ mod tests {
             ),
             ("/etc/crontab", &["owner"], Some(Owner), Some(Owner)),
             ("/etc/cron.d/a", &["linkowner"], Some(Owner), None),
+            ("/etc/cron.d/a", &["exec"], None, Some(Executable)),
+            ("/etc/crontab", &["exec"], None, Some(Executable)),
             ("/etc/cron.d/a", &["links"], Some(HardLinks), None),
             ("/etc/crontab", &["links"], Some(HardLinks), None),
         ] {
@@ -281,6 +297,21 @@ mod tests {
         // показанная строка неполна.
         assert_eq!(run(CronKind::Debian, &["nonewline", "cut"], &last), [None]);
 
+        // Пакет удалён вместе с пользователем, а его файл остался.
+        let user = ["* * * * * gone /a", "@daily root /b"];
+        let nobody = Some((NoUser, Some(1)));
+        assert_eq!(run(CronKind::Debian, &[], &user), [nobody, nobody]);
+        assert_eq!(run(CronKind::Cronie, &[], &user), [nobody, None]);
+        assert_eq!(run(CronKind::Other, &[], &user), [None, None]);
+
+        let file = SystemFile {
+            path: "/etc/crontab",
+            facts: Vec::new(),
+            lines: &[],
+            missing: &[],
+        };
+        let is_broken = |line| file.fault(line, CronKind::Debian).is_some();
+        assert_eq!(file.fault("-* * * * * root /x", CronKind::Cronie), None);
         for fine in [
             "A = b",
             "\tMAILTO=\"\"",
@@ -307,6 +338,7 @@ mod tests {
         let file = SystemFile {
             path: "/etc/crontab",
             facts: Vec::new(),
+            missing: &[],
             lines: &[
                 "# note",
                 "@reboot\troot   echo \"a   b\"  ",
