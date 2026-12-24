@@ -1,5 +1,5 @@
-# Сценарии key_access.sh: что он сообщает о часах, правах на пути к файлу
-# ключей и группах.
+# Сценарии скриптов раздела «SSH-ключи»: key_access.sh (часы, права на пути к
+# файлу ключей, группы), key_write_probe.sh и sshd_settings.sh.
 # Запускаются в одноразовом контейнере от root через scripts/test-access.sh.
 S=/scripts/key_access.sh
 failed=0
@@ -79,5 +79,42 @@ expect "a home with a space" "$uid 755 /home/two words" "$(of path | awk '{ prin
 echo "5. a wrong mark"
 expect "is refused" 64 "$(sh $S 'M 1' >/dev/null 2>&1; echo $?)"
 expect "so is none" 64 "$(sh $S >/dev/null 2>&1; echo $?)"
+
+echo "6. why a write failed"
+cp /scripts/key_write_probe.sh /tmp/probe; chmod 644 /tmp/probe
+# probe FILE SIZE: ответ скрипта, запущенного от пользователя keys
+probe() { su keys -s /bin/sh -c "sh /tmp/probe '$1' $2" 2>&1; }
+fresh
+expect "nothing is wrong" open "$(probe $H/.ssh/authorized_keys 100)"
+rm -r $H/.ssh
+expect "the folder is not there yet" open "$(probe $H/.ssh/authorized_keys 100)"
+fresh; chown -R root $H; chmod 644 $H/.ssh/authorized_keys; chmod 755 $H/.ssh
+expect "neither the file nor its folder may be written" closed "$(probe $H/.ssh/authorized_keys 100)"
+chown keys $H/.ssh/authorized_keys
+expect "the file alone may be written" open "$(probe $H/.ssh/authorized_keys 100)"
+# /small — файловая система на 64 КБ (scripts/test-access.sh).
+expect "there is room for a small file" open "$(probe /small/keys 100)"
+expect "there is no room for a big one" full "$(probe /small/keys 100000)"
+head -c 60000 /dev/zero >/small/filler
+expect "no room is left" full "$(probe /small/keys 100)"
+rm /small/filler
+expect "a wrong size" 64 "$(sh /tmp/probe /small/keys x >/dev/null 2>&1; echo $?)"
+
+echo "7. the settings of sshd"
+mkdir -p /tmp/bin
+# settings ARGUMENTS...: запускает скрипт с подставным sshd
+settings() { PATH=/tmp/bin:$PATH sh /scripts/sshd_settings.sh "$@" >/tmp/out 2>/tmp/err; echo $?; }
+expect "there is no sshd" 0 "$(settings M1 keys)"
+expect "and it is said" "sshd was not found" "$(of failed)"
+printf '#!/bin/sh\necho "asked $*"\n' >/tmp/bin/sshd; chmod 755 /tmp/bin/sshd
+expect "the settings are asked" 0 "$(settings M1 keys 10.0.0.5 10.0.0.9 2222)"
+expect "for this user and this connection" \
+  "asked -T -C user=keys,addr=10.0.0.5,host=10.0.0.5,laddr=10.0.0.9,lport=2222" "$(of settings)"
+settings M1 keys >/dev/null
+expect "an unknown connection is left out" "asked -T -C user=keys" "$(of settings)"
+printf '#!/bin/sh\necho "no hostkeys available" >&2\nexit 1\n' >/tmp/bin/sshd
+expect "a refusal is an answer too" 0 "$(settings M1 keys)"
+expect "with the words of sshd" "no hostkeys available" "$(of failed)"
+expect "and without settings" "" "$(of settings)"
 
 exit $failed

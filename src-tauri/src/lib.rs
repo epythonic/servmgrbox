@@ -17,6 +17,7 @@ mod file_editor;
 mod file_failure;
 mod file_transfer;
 mod firewall;
+mod key_failure;
 mod known_hosts;
 mod log_stream;
 mod logs;
@@ -112,6 +113,8 @@ pub(crate) enum AppError {
     /// Отказ в чтении или изменении crontab; причину назначило приложение. В
     /// `Box` по той же причине, что и сбой подключения.
     CronFailed(Box<cron_failure::CronFailure>),
+    /// Отказ в чтении или изменении SSH-ключей; причину назначило приложение.
+    KeyFailed(Box<key_failure::KeyFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -164,6 +167,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = cron_failure::CronFailure::parse(&value) {
             return AppError::CronFailed(Box::new(failure));
+        }
+        if let Some(failure) = key_failure::KeyFailure::parse(&value) {
+            return AppError::KeyFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -785,12 +791,88 @@ fn firewall_action(
     )?)
 }
 
+/// Ключи подключённого пользователя и то, как их поймёт sshd. `settings` —
+/// настройки, прочитанные `read_key_settings`; без них о части ключей сказать
+/// нечего.
+#[tauri::command(async)]
+fn list_authorized_keys(
+    state: State<'_, AppState>,
+    server_id: String,
+    settings: Option<SshdSettings>,
+    operation_id: Option<String>,
+) -> Result<KeyList, AppError> {
+    Ok(authorized_keys::list(
+        &state.store,
+        &server_id,
+        settings.as_ref(),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Настройки sshd для подключённого пользователя. Нужен root; без него ответ —
+/// «неизвестны» с причиной, а не ошибка.
+#[tauri::command(async)]
+fn read_key_settings(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<KeySettings, AppError> {
+    Ok(authorized_keys::settings(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Разбирает ключ, который пользователь ещё вводит. К серверу не обращается.
+#[tauri::command]
+fn inspect_public_key(text: String) -> Result<KeyPreview, AppError> {
+    Ok(authorized_keys::inspect(&text)?)
+}
+
+/// Добавляет ключ в файл подключённого пользователя.
+#[tauri::command(async)]
+fn add_authorized_key(
+    state: State<'_, AppState>,
+    server_id: String,
+    key: String,
+    operation_id: Option<String>,
+) -> Result<KeyAddResult, AppError> {
+    Ok(authorized_keys::add(
+        &state.store,
+        &server_id,
+        &key,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет ключ по идентификатору строки из списка. `accepted` — опасности, с
+/// которыми пользователь согласился; если их больше, ничего не пишется.
+#[tauri::command(async)]
+fn remove_authorized_key(
+    state: State<'_, AppState>,
+    server_id: String,
+    id: String,
+    accepted: Vec<KeyRisk>,
+    settings: Option<SshdSettings>,
+    operation_id: Option<String>,
+) -> Result<KeyRemoveResult, AppError> {
+    Ok(authorized_keys::remove(
+        &state.store,
+        &server_id,
+        &id,
+        &accepted,
+        settings.as_ref(),
+        operation_id.as_deref(),
+    )?)
+}
+
 #[tauri::command(async)]
 fn get_authorized_keys(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<Vec<AuthorizedKey>, AppError> {
+) -> Result<Vec<models::LegacyAuthorizedKey>, AppError> {
     Ok(authorized_keys::authorized_keys(
         &state.store,
         &server_id,
@@ -2053,6 +2135,11 @@ pub fn run() {
             get_firewall,
             firewall_enable_plan,
             firewall_action,
+            list_authorized_keys,
+            read_key_settings,
+            inspect_public_key,
+            add_authorized_key,
+            remove_authorized_key,
             get_authorized_keys,
             authorized_key_action,
             get_security_snapshot,

@@ -87,17 +87,18 @@ fn fields(text: &[u8]) -> Vec<(usize, &[u8])> {
     fields
 }
 
-/// Части данных ключа: каждая записана четырьмя байтами длины и содержимым.
-/// `None`, если данные обрываются посреди части.
+/// Отделяет от данных ключа первую часть: четыре байта длины и содержимое.
+/// `None`, если данные обрываются раньше.
+pub(super) fn split_part(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = data.split_first_chunk::<4>()?;
+    rest.split_at_checked(usize::try_from(u32::from_be_bytes(*length)).ok()?)
+}
+
+/// Все части данных ключа; `None`, если последняя оборвана.
 fn blob_parts(mut blob: &[u8]) -> Option<Vec<&[u8]>> {
     let mut parts = Vec::new();
     while !blob.is_empty() {
-        let (length, rest) = blob.split_first_chunk::<4>()?;
-        let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-        if rest.len() < length {
-            return None;
-        }
-        let (part, rest) = rest.split_at(length);
+        let (part, rest) = split_part(blob)?;
         parts.push(part);
         blob = rest;
     }

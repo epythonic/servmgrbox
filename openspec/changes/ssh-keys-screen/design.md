@@ -76,18 +76,20 @@
 ### 2. Модель
 
 ```
-KeyList     { keys: AuthorizedKey[], program: openssh|dropbear|other, clock?,
-              obstacle?: KeyObstacle, settings: SshdSettings | null, settingsFailure?,
-              otherLines: number, missing: boolean }
-AuthorizedKey { id, kind, bits?, fingerprint, comment, options: string,
-              limits: { from?, command?, expires?, authority, restricted },
-              unknownOptions: string[], verdict: KeyVerdict,
-              own: yes|no|unknown, twinOf?: id }
+KeyList     { keys: AuthorizedKey[], program: openssh|dropbear|other,
+              obstacle: KeyObstacle | null, otherLines, hidden, missing: boolean }
+AuthorizedKey { id, kind, bits | null, fingerprint, comment, options: string,
+              limits: { from, command, expires: {at, utc}, authority, restricted },
+              unknownOptions: string[], verdict: KeyVerdict, own: yes|no|unknown }
 KeyVerdict  works | commandOnly | authority | expired | badOptions | badExpiry
             | tooShort { required } | algorithm | unknown
-KeyObstacle writable { path } | owner { path } | otherFile { files }
-            | pubkeyOff | notReadable
+KeyObstacle writable { path } | owner { path } | otherFile { files } | pubkeyOff
+KeySettings read { settings } | unknown { reason: needsRoot|notOpenSsh|failed, detail }
 ```
+
+Настройки приходят отдельной командой, и интерфейс передаёт их в чтение списка и в удаление. Хранить их в соединении отклонено: ответ зависел бы от того, что читали раньше.
+
+Одинаковые строки показаны одной: у них один идентификатор, и удаляются они вместе. Разные строки с одним ключом узнаются по отпечатку. Файл, который нельзя прочесть, — отказ чтения, а не препятствие.
 
 Вердикты — чистая функция `(строка, часы, настройки, программа) → вердикт`, препятствие — `(путь, группа, debian, настройки)`. Обе проверяются без сервера повторением таблицы.
 
@@ -99,7 +101,7 @@ OpenSSH 10.6 печатает ключевые слова `sshd -T` пропис
 
 ### 3. Свой ключ
 
-Открытая половина ключа подключения берётся на этом компьютере: из файла `<ключ>.pub`, а без него — из заголовка закрытого ключа в формате OpenSSH, где она лежит незашифрованной. Старый PEM без `.pub` даёт `own: unknown`. Сам закрытый ключ не расшифровывается, и в интерфейс уходит только признак.
+Открытая половина ключа подключения берётся на этом компьютере: из заголовка закрытого ключа в формате OpenSSH, где она лежит незашифрованной, а без него — из файла `<ключ>.pub`. Он идёт вторым: `.pub` может остаться от другого ключа. Старый PEM без `.pub` даёт `own: unknown`. Сам закрытый ключ не расшифровывается, и в интерфейс уходит только признак.
 
 Сверяются данные ключа, а не строка: комментарии и параметры у строк бывают разные.
 
@@ -121,7 +123,9 @@ OpenSSH 10.6 печатает ключевые слова `sshd -T` пропис
 
 ### 6. Отказы
 
-`KeyFailure { reason, target, detail }` в `key_failure.rs`, пометка `KEY_FAILED:`. Причины: `notAKey`, `truncated`, `severalLines`, `tooLong`, `privateKey`, `unreadable`, `tooLarge`, `noSpace`, `readOnly`, `notWritten`, `restored`, `damaged`, `unknown`. Исходы записи берутся из `ReplaceOutcome`, а не из текста.
+`KeyFailure { reason, target, detail }` в `key_failure.rs`, пометка `KEY_FAILED:`. Причины: `notAKey`, `truncated`, `severalLines`, `tooLong`, `privateKey`, `certificate`, `badOptions`, `unreadable`, `tooLarge`, `noSpace`, `readOnly`, `missingTool`, `notWritten`, `restored`, `damaged`, `unknown`. Исходы записи берутся из `ReplaceOutcome`, а не из текста. Место и право записи после отказа проверяет отдельный запрос (`key_write_probe.sh`): сам отказ сервера о них не говорит.
+
+Строка, которую sshd всё равно пропустит (ошибка в параметрах, сертификат), не добавляется.
 
 Исход `unknown` обрабатывается как у Cron: экран перечитывает файл и ищет в нём ключ, прежде чем предлагать повтор.
 
@@ -136,7 +140,7 @@ OpenSSH 10.6 печатает ключевые слова `sshd -T` пропис
 
 Обе записи остаются в списке команд, о которых бэкенд знает, началась ли замена. Список и настройки читаются в разных ячейках: медленный sudo не задерживает ключи.
 
-`authorized_keys.rs` делится: `authorized_keys/line.rs` (разбор строки), `options.rs` (параметры), `verdict.rs` (вердикты и препятствия), `edit.rs` (правка), `access.rs` (скрипт и `sshd -T`).
+`authorized_keys.rs` делится: `authorized_keys/line.rs` (разбор строки), `options.rs` (параметры), `verdict.rs` (вердикты и препятствия), `edit.rs` (правка), `access.rs` (скрипты `key_access.sh` и `sshd_settings.sh`), `own_key.rs` (ключ подключения).
 
 ### 8. Интерфейс
 

@@ -1,45 +1,83 @@
 //! Правка `authorized_keys`: новое содержимое считается в памяти по байтам
 //! файла, а сам файл подменяется целиком через `remote_write`.
+//!
+//! Что останется после удаления, решает файл, только что прочитанный с сервера,
+//! а не список на экране.
 
-use super::line::{key_lines, line_id, line_text, parse_key_line};
-use super::{key_file, AUTHORIZED_KEYS_LIMIT};
-use crate::models::KeyActionResult;
-use crate::remote_write::{
-    read_remote_bytes, replace_file, sha256_hex, write_failure, Expected, Links, NewFileMode,
-    Remote as _, ReplaceOutcome, SshRemote, Verify,
+use super::line::{find_key, key_lines, line_id, KeyLine, NotAKey};
+use super::own_key::ConnectionKey;
+use super::{key_file, read_key_file, Rules};
+use crate::key_failure::{KeyFailure, KeyReason};
+use crate::models::{
+    KeyAddResult, KeyRemoveResult, KeyRisk, KeyVerdict, OwnKey, SshdSettings, WriteRefusal,
 };
-use std::sync::{atomic::AtomicBool, Arc};
+use crate::remote_write::{
+    replace_file, sha256_hex, write_failure, Expected, Links, NewFileMode, Remote as _,
+    ReplaceOutcome, SshRemote, Verify,
+};
+use crate::ssh::{is_control_error, SshClient};
 
 /// Предел длины строки добавляемого ключа.
 const KEY_LINE_LIMIT: usize = 20_000;
+/// Скрипт, который после отказа выясняет, есть ли место и право записи.
+const PROBE_SCRIPT: &str = include_str!("../scripts/key_write_probe.sh");
+/// Предел его вывода: он печатает одно слово.
+const PROBE_LIMIT: usize = 4 * 1024;
 
-/// Что нужно сделать с файлом ключей.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyAction<'a> {
-    /// Добавить строку с открытым ключом.
-    Add { key: &'a str },
-    /// Удалить строку с этим идентификатором (см. `line_id`).
-    Remove { id: &'a str },
-}
-
-/// Что сделала бы правка `authorized_keys`. Вычисляется по байтам файла, без
-/// обращения к серверу и без изменения других строк.
+/// Ключ с такими данными уже есть в строке `id`; записывать нечего.
 #[derive(Debug, PartialEq, Eq)]
-enum KeyEdit {
-    /// Новое содержимое файла.
-    Write(Vec<u8>),
-    /// Ключ уже есть; записывать нечего.
-    AlreadyPresent,
-    /// Удаляемого ключа в файле нет.
-    NotFound,
-    /// После удаления не осталось бы ни одного ключа.
-    LastKey,
+struct AlreadyPresent {
+    id: String,
 }
 
-/// Добавляет ключ отдельной строкой в конец файла.
-fn add_key(file: &[u8], key: &str) -> KeyEdit {
-    if key_lines(file).any(|line| line_text(line) == key.as_bytes()) {
-        return KeyEdit::AlreadyPresent;
+/// Почему удаление ничего не пишет.
+#[derive(Debug, PartialEq, Eq)]
+enum NotRemoved {
+    /// Такого ключа в файле нет.
+    NotFound,
+    /// Удаление может закрыть доступ, а пользователь на это не соглашался.
+    NeedsConsent { own: OwnKey, last: bool },
+}
+
+/// Проверяет текст, который пользователь хочет добавить, и находит в нём ключ.
+/// Возвращает строку для файла вместе с разобранным ключом. Закрытый ключ
+/// узнаётся первым, и ни один отказ введённого текста не повторяет.
+pub(super) fn validate_key(text: &str) -> Result<(String, KeyLine), KeyFailure> {
+    let refuse = |reason| Err(KeyFailure::new(reason));
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.contains("PRIVATE KEY") || text.contains("PuTTY-User-Key-File") {
+        return refuse(KeyReason::PrivateKey);
+    }
+    if text.len() > KEY_LINE_LIMIT {
+        return refuse(KeyReason::TooLong);
+    }
+    if text.contains(['\n', '\r']) {
+        return refuse(KeyReason::SeveralLines);
+    }
+    if text.contains('\0') {
+        return refuse(KeyReason::NotAKey);
+    }
+    let key = match find_key(text.as_bytes()) {
+        Ok(key) => key,
+        Err(NotAKey::Truncated) => return refuse(KeyReason::Truncated),
+        Err(NotAKey::Other) => return refuse(KeyReason::NotAKey),
+    };
+    if key.kind.contains("-cert-v") {
+        return refuse(KeyReason::Certificate);
+    }
+    let options = super::options::parse_options(key.options.as_bytes());
+    if key.split_options || options.broken || options.bad_expiry {
+        return refuse(KeyReason::BadOptions);
+    }
+    Ok((text.to_string(), key))
+}
+
+/// Добавляет ключ отдельной строкой в конец файла. Повтор узнаётся по данным
+/// ключа, а не по строке: комментарий и параметры бывают разными.
+fn add_key(file: &[u8], line: &str, blob: &[u8]) -> Result<Vec<u8>, AlreadyPresent> {
+    let present = key_lines(file).find(|line| find_key(line).is_ok_and(|key| key.blob == blob));
+    if let Some(line) = present {
+        return Err(AlreadyPresent { id: line_id(line) });
     }
     let mut updated = file.to_vec();
     // Последняя строка без перевода строки иначе склеилась бы с новым ключом,
@@ -47,137 +85,241 @@ fn add_key(file: &[u8], key: &str) -> KeyEdit {
     if !updated.is_empty() && !updated.ends_with(b"\n") {
         updated.push(b'\n');
     }
-    updated.extend_from_slice(key.as_bytes());
+    updated.extend_from_slice(line.as_bytes());
     updated.push(b'\n');
-    KeyEdit::Write(updated)
+    Ok(updated)
 }
 
-/// Удаляет строки с этим идентификатором. Без `allow_last` отказывается
-/// убирать последний оставшийся ключ; оставшиеся ключи считаются тем же
-/// разбором, что и в списке.
-fn remove_key(file: &[u8], id: &str, allow_last: bool) -> KeyEdit {
+/// Удаляет ключ с этим идентификатором, во всех одинаковых строках сразу.
+///
+/// Отказывается, пока пользователь не согласился с тем, что после удаления не
+/// останется ключа, по которому пустят (`Last`), или что приложение само вошло
+/// этим ключом (`Own`). Ключ, который останется в другой годной строке, доступа
+/// не лишает.
+fn remove_key(
+    file: &[u8],
+    id: &str,
+    accepted: &[KeyRisk],
+    rules: &Rules<'_>,
+    own: &ConnectionKey,
+) -> Result<Vec<u8>, NotRemoved> {
     let mut updated = Vec::with_capacity(file.len());
-    let mut removed = false;
-    let mut keys_left = 0;
+    let mut removed = None;
+    let mut left = Vec::new();
     for line in key_lines(file) {
-        if line_id(line) == id {
-            removed = true;
+        let key = find_key(line).ok();
+        if key.is_some() && line_id(line) == id {
+            removed = key;
             continue;
         }
-        if parse_key_line(line).is_some() {
-            keys_left += 1;
+        if let Some(key) = key {
+            let (_, verdict) = rules.judge(&key);
+            if matches!(verdict, KeyVerdict::Works | KeyVerdict::Unknown) {
+                left.push(key);
+            }
         }
         updated.extend_from_slice(line);
     }
-    if !removed {
-        KeyEdit::NotFound
-    } else if keys_left == 0 && !allow_last {
-        KeyEdit::LastKey
+    let Some(removed) = removed else {
+        return Err(NotRemoved::NotFound);
+    };
+    let last = left.is_empty();
+    let own = if left.iter().any(|key| key.blob == removed.blob) {
+        OwnKey::No
     } else {
-        KeyEdit::Write(updated)
+        own.is(&removed.blob)
+    };
+    let agreed = (!last || accepted.contains(&KeyRisk::Last))
+        && (own == OwnKey::No || accepted.contains(&KeyRisk::Own));
+    if agreed {
+        Ok(updated)
+    } else {
+        Err(NotRemoved::NeedsConsent { own, last })
     }
 }
 
-/// Проверяет действие до обращения к серверу. Возвращает текст ошибки для
-/// пользователя.
-pub(super) fn validate(action: &KeyAction<'_>) -> Result<(), String> {
-    match action {
-        KeyAction::Add { key } => {
-            if key.is_empty() || key.contains(['\n', '\r', '\0']) || key.len() > KEY_LINE_LIMIT {
-                return Err("Enter a single-line OpenSSH public key".to_string());
-            }
-            if parse_key_line(key.as_bytes()).is_none() {
-                return Err("Enter a valid OpenSSH public key".to_string());
-            }
-        }
-        KeyAction::Remove { id } => {
-            if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err("Refresh the key list and try again".to_string());
-            }
-        }
+/// Называет причину, по которой файл не записан и остался прежним. Сервер
+/// отвечает на разные беды одинаково, поэтому место и права проверяет
+/// отдельный запрос. Если не ответил и он, пропала связь: ошибка остаётся как
+/// есть.
+fn explain(client: &mut SshClient, path: &str, size: usize, detail: String) -> String {
+    if is_control_error(&detail) {
+        return detail;
     }
-    Ok(())
+    let size = size.to_string();
+    let Ok(answer) = client.exec_posix_script_bounded(PROBE_SCRIPT, &[path, &size], PROBE_LIMIT)
+    else {
+        return detail;
+    };
+    let reason = match answer.trim() {
+        "full" => KeyReason::NoSpace,
+        "closed" => KeyReason::ReadOnly,
+        _ => KeyReason::NotWritten,
+    };
+    KeyFailure::at(reason, path, &detail).into_error()
 }
 
-/// Выполняет правку на уже открытом соединении. Если файла ещё нет, создаёт
-/// `~/.ssh` с правами `700` и файл с правами `600`: иначе sshd откажется
-/// принимать ключи.
-pub(super) fn edit_authorized_keys(
-    remote: &mut SshRemote<'_>,
-    cancellation: Option<&Arc<AtomicBool>>,
-    action: &KeyAction<'_>,
-    confirm_last: bool,
-) -> Result<KeyActionResult, String> {
-    let (ssh_directory, path) = key_file(remote)?;
-    let existing = if remote.exists(&path)? {
-        Some(read_remote_bytes(
-            remote.sftp(),
+/// Подменяет файл ключей. `existing` — содержимое, из которого получено новое:
+/// если файл с тех пор изменился, ничего не пишется и ответ — `false`.
+///
+/// Если файла ещё нет, создаёт `~/.ssh` с правами `700` и файл с правами `600`:
+/// иначе sshd откажется принимать ключи.
+fn write_keys(
+    client: &mut SshClient,
+    existing: Option<&[u8]>,
+    updated: &[u8],
+) -> Result<bool, String> {
+    let mut remote = SshRemote::new(client)?;
+    let (ssh_directory, path) = key_file(&mut remote)?;
+    let shown = path.to_string_lossy().to_string();
+    let sum = sha256_hex(updated);
+    let mut write = || {
+        let expected = match existing {
+            Some(bytes) => Expected::Sha256(sha256_hex(bytes)),
+            None => {
+                if !remote.exists(&ssh_directory)? {
+                    remote
+                        .sftp()
+                        .mkdir(&ssh_directory, 0o700)
+                        .map_err(|error| format!("Could not create ~/.ssh: {error}"))?;
+                    // На права mkdir влияет umask сервера, а sshd требует 700.
+                    remote.set_mode(&ssh_directory, 0o700)?;
+                }
+                Expected::Absent
+            }
+        };
+        replace_file(
+            &mut remote,
             &path,
-            AUTHORIZED_KEYS_LIMIT,
-            cancellation,
-        )?)
-    } else {
-        None
+            &expected,
+            NewFileMode::Private,
+            Links::Follow,
+            &mut |writer| {
+                writer
+                    .write_all(updated)
+                    .map_err(|error| format!("Could not upload the key file: {error}"))?;
+                Ok(Verify::Sha256(sum.clone()))
+            },
+        )
     };
-    let file = existing.as_deref().unwrap_or_default();
-    let edit = match action {
-        KeyAction::Add { key } => add_key(file, key),
-        KeyAction::Remove { id } => remove_key(file, id, confirm_last),
+    let outcome = write();
+    drop(remote);
+    let failed = |reason, target: &str, detail: &str| {
+        Err(KeyFailure::at(reason, target, detail).into_error())
     };
-    let updated = match edit {
-        KeyEdit::Write(updated) => updated,
-        KeyEdit::AlreadyPresent => return Ok(KeyActionResult::AlreadyPresent),
-        KeyEdit::NotFound => return Ok(KeyActionResult::NotFound),
-        KeyEdit::LastKey => return Ok(KeyActionResult::LastKey),
-    };
-    let expected = match &existing {
-        Some(bytes) => Expected::Sha256(sha256_hex(bytes)),
-        None => {
-            if !remote.exists(&ssh_directory)? {
-                remote
-                    .sftp()
-                    .mkdir(&ssh_directory, 0o700)
-                    .map_err(|error| format!("Could not create ~/.ssh: {error}"))?;
-                // На права mkdir влияет umask сервера, а sshd требует 700.
-                remote.set_mode(&ssh_directory, 0o700)?;
-            }
-            Expected::Absent
-        }
-    };
-    let sum = sha256_hex(&updated);
-    let outcome = replace_file(
-        remote,
-        &path,
-        &expected,
-        NewFileMode::Private,
-        Links::Follow,
-        &mut |writer| {
-            writer
-                .write_all(&updated)
-                .map_err(|error| format!("Could not upload the key file: {error}"))?;
-            Ok(Verify::Sha256(sum.clone()))
-        },
-    )?;
     match outcome {
-        ReplaceOutcome::Written { .. } => Ok(KeyActionResult::Done),
+        Ok(ReplaceOutcome::Written { .. }) => Ok(true),
         // Кто-то другой изменил файл между чтением и подменой.
-        ReplaceOutcome::Changed { .. } | ReplaceOutcome::Exists => Ok(KeyActionResult::Changed),
-        other => Err(write_failure(&path, &other).unwrap_or_default()),
+        Ok(ReplaceOutcome::Changed { .. } | ReplaceOutcome::Exists) => Ok(false),
+        Ok(ReplaceOutcome::Restored { backup }) => failed(KeyReason::Restored, &backup, ""),
+        Ok(ReplaceOutcome::Damaged { backup }) => failed(KeyReason::Damaged, &backup, ""),
+        Ok(ReplaceOutcome::Unknown { message }) => failed(KeyReason::Unknown, &shown, &message),
+        Ok(ReplaceOutcome::Refused {
+            reason: WriteRefusal::MissingProgram,
+            message,
+        }) => failed(KeyReason::MissingTool, &shown, &message),
+        Ok(ref refused @ ReplaceOutcome::Refused { ref message, .. }) => {
+            let detail = if message.is_empty() {
+                write_failure(&path, refused).unwrap_or_default()
+            } else {
+                message.clone()
+            };
+            Err(explain(client, &shown, updated.len(), detail))
+        }
+        Err(error) => Err(explain(client, &shown, updated.len(), error)),
+    }
+}
+
+/// Добавляет ключ на уже открытом соединении.
+pub(super) fn add(client: &mut SshClient, text: &str) -> Result<KeyAddResult, String> {
+    let (line, key) = validate_key(text).map_err(KeyFailure::into_error)?;
+    let existing = read_key_file(client)?;
+    match add_key(existing.as_deref().unwrap_or_default(), &line, &key.blob) {
+        Err(AlreadyPresent { id }) => Ok(KeyAddResult::AlreadyPresent { id }),
+        Ok(updated) => Ok(if write_keys(client, existing.as_deref(), &updated)? {
+            KeyAddResult::Done {
+                id: line_id(line.as_bytes()),
+            }
+        } else {
+            KeyAddResult::Changed
+        }),
+    }
+}
+
+/// Удаляет ключ на уже открытом соединении. `accepted` — с чем пользователь
+/// согласился; если опасностей больше, ничего не пишется, и ответ называет их.
+pub(super) fn remove(
+    client: &mut SshClient,
+    id: &str,
+    accepted: &[KeyRisk],
+    settings: Option<&SshdSettings>,
+    own: &ConnectionKey,
+) -> Result<KeyRemoveResult, String> {
+    let access = super::access::read_access(client)?;
+    let rules = Rules {
+        access: &access,
+        settings,
+    };
+    let Some(existing) = read_key_file(client)? else {
+        return Ok(KeyRemoveResult::NotFound);
+    };
+    match remove_key(&existing, id, accepted, &rules, own) {
+        Err(NotRemoved::NeedsConsent { own, last }) => Ok(KeyRemoveResult::NeedsConsent {
+            own,
+            last,
+            password: settings.map(|settings| settings.password),
+        }),
+        Ok(updated) => Ok(if write_keys(client, Some(&existing), &updated)? {
+            KeyRemoveResult::Done
+        } else {
+            KeyRemoveResult::Changed
+        }),
+        Err(NotRemoved::NotFound) => Ok(KeyRemoveResult::NotFound),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::line::tests::{EC, ED, NEW, RSA};
-    use super::super::list_keys;
+    use super::super::tests::{list_keys, usual_access};
     use super::*;
 
+    /// Отказ удалить последний ключ, когда приложение вошло по паролю.
+    const LAST: Result<Vec<u8>, NotRemoved> = Err(NotRemoved::NeedsConsent {
+        own: OwnKey::No,
+        last: true,
+    });
+
     /// Содержимое файла после правки; падает, если правка ничего не пишет.
-    fn written(edit: KeyEdit) -> String {
-        match edit {
-            KeyEdit::Write(bytes) => String::from_utf8(bytes).unwrap(),
-            other => panic!("expected a write, got {other:?}"),
-        }
+    fn written<E: std::fmt::Debug>(edit: Result<Vec<u8>, E>) -> String {
+        String::from_utf8(edit.unwrap()).unwrap()
+    }
+
+    /// Добавляет строку так же, как это делает команда.
+    fn added(file: &[u8], line: &str) -> Result<Vec<u8>, AlreadyPresent> {
+        let (line, key) = validate_key(line).unwrap();
+        add_key(file, &line, &key.blob)
+    }
+
+    /// Удаляет ключ на обычном сервере, когда приложение вошло по паролю.
+    fn removed(file: &[u8], id: &str, allow_last: bool) -> Result<Vec<u8>, NotRemoved> {
+        let accepted: &[KeyRisk] = if allow_last { &[KeyRisk::Last] } else { &[] };
+        removed_by(file, id, accepted, &ConnectionKey::None)
+    }
+
+    /// Удаляет ключ на обычном сервере, когда приложение вошло так.
+    fn removed_by(
+        file: &[u8],
+        id: &str,
+        accepted: &[KeyRisk],
+        own: &ConnectionKey,
+    ) -> Result<Vec<u8>, NotRemoved> {
+        let access = usual_access();
+        let rules = Rules {
+            access: &access,
+            settings: None,
+        };
+        remove_key(file, id, accepted, &rules, own)
     }
 
     /// Идентификатор строки с таким текстом.
@@ -190,47 +332,73 @@ mod tests {
     fn a_new_key_gets_its_own_line_when_the_file_has_no_final_newline() {
         let file = format!("{ED}\n{RSA}");
         assert_eq!(
-            written(add_key(file.as_bytes(), NEW)),
+            written(added(file.as_bytes(), NEW)),
             format!("{ED}\n{RSA}\n{NEW}\n")
         );
         assert_eq!(
-            written(add_key(format!("{ED}\n").as_bytes(), NEW)),
+            written(added(format!("{ED}\n").as_bytes(), NEW)),
             format!("{ED}\n{NEW}\n")
         );
-        assert_eq!(written(add_key(b"", NEW)), format!("{NEW}\n"));
+        assert_eq!(written(added(b"", NEW)), format!("{NEW}\n"));
     }
 
-    /// Ключ, который уже есть в файле, второй раз не добавляется.
+    /// Ключ, который уже есть в файле, второй раз не добавляется, как бы ни
+    /// была записана его строка.
     #[test]
     fn a_key_that_is_already_there_is_not_added_twice() {
-        assert_eq!(
-            add_key(format!("{ED}\n{RSA}\n").as_bytes(), RSA),
-            KeyEdit::AlreadyPresent
-        );
-        assert_eq!(add_key(RSA.as_bytes(), RSA), KeyEdit::AlreadyPresent);
-        assert_eq!(
-            add_key(format!("{RSA}\r\n").as_bytes(), RSA),
-            KeyEdit::AlreadyPresent
-        );
+        let limited = format!("from=\"10.0.0.1\" {}", RSA.replace("bob@desk", "old name"));
+        for present in [RSA.to_string(), format!("{RSA}\r"), limited] {
+            assert_eq!(
+                added(format!("{ED}\n{present}\n").as_bytes(), RSA),
+                Err(AlreadyPresent { id: id(&present) }),
+                "{present}"
+            );
+        }
+        assert!(added(RSA.as_bytes(), RSA).is_err());
+        // Закомментированный ключ не работает, и добавить его можно.
+        assert!(added(format!("# {RSA}\n").as_bytes(), RSA).is_ok());
     }
 
-    /// Добавить можно только настоящий ключ.
+    /// У каждого негодного текста своя причина.
     #[test]
-    fn only_a_real_key_can_be_added() {
-        assert!(validate(&KeyAction::Add { key: ED }).is_ok());
-        assert!(validate(&KeyAction::Add {
-            key: &format!("from=\"10.0.0.1\" {RSA}")
-        })
-        .is_ok());
-        for key in ["", "not-a-key ssh-rsa", "ssh-rsa AAAA", "ssh-ed25519"] {
-            assert!(validate(&KeyAction::Add { key }).is_err(), "{key:?}");
+    fn every_unusable_text_has_its_reason() {
+        for (text, reason) in [
+            ("", KeyReason::NotAKey),
+            ("hello", KeyReason::NotAKey),
+            ("not-a-key ssh-rsa", KeyReason::NotAKey),
+            ("ssh-ed25519", KeyReason::Truncated),
+            (&ED[..50], KeyReason::Truncated),
+            (&format!("{ED}\n{RSA}"), KeyReason::SeveralLines),
+            (
+                &format!("{ED} {}", "x".repeat(KEY_LINE_LIMIT)),
+                KeyReason::TooLong,
+            ),
+            ("PuTTY-User-Key-File-3: ssh-ed25519", KeyReason::PrivateKey),
+            (&format!("no-pty, no-user-rc {ED}"), KeyReason::BadOptions),
+            (&format!("command=echo {ED}"), KeyReason::BadOptions),
+            (&format!("expiry-time=\"soon\" {ED}"), KeyReason::BadOptions),
+        ] {
+            assert_eq!(validate_key(text).unwrap_err().reason, reason, "{text}");
         }
-        assert!(validate(&KeyAction::Add {
-            key: &format!("{ED}\n{RSA}")
-        })
-        .is_err());
-        assert!(validate(&KeyAction::Remove { id: &id(ED) }).is_ok());
-        assert!(validate(&KeyAction::Remove { id: ED }).is_err());
+        // Пробелы, перевод строки и метка порядка байтов по краям не мешают.
+        for text in [format!(" {ED}\r\n"), format!("\u{feff}{ED}\n")] {
+            assert_eq!(validate_key(&text).unwrap().0, ED);
+        }
+        assert!(validate_key(&format!("from=\"10.0.0.1\",brand-new {RSA}")).is_ok());
+    }
+
+    /// Закрытый ключ отклоняется, и ни одна его буква в отказ не попадает.
+    #[test]
+    fn a_private_key_is_refused_without_being_repeated() {
+        for text in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nc2VjcmV0\n-----END OPENSSH PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----\nc2VjcmV0",
+            "-----BEGIN ENCRYPTED PRIVATE KEY----- c2VjcmV0",
+        ] {
+            let failure = validate_key(text).unwrap_err();
+            assert_eq!(failure, KeyFailure::new(KeyReason::PrivateKey));
+            assert!(!failure.into_error().contains("c2VjcmV0"));
+        }
     }
 
     /// Остальные строки файла сохраняются байт в байт.
@@ -238,9 +406,10 @@ mod tests {
     fn other_lines_are_kept_byte_for_byte() {
         let options = format!("from=\"10.0.0.0/8\",command=\"/usr/bin/backup  --all\" {RSA}");
         let file = format!("# team keys\n\n{options}\n   # indented comment\n{ED}\nк\n");
-        let after_add = written(add_key(file.as_bytes(), NEW));
+        let after_add = written(added(file.as_bytes(), NEW));
         assert_eq!(after_add, format!("{file}{NEW}\n"));
-        let after_remove = written(remove_key(file.as_bytes(), &id(ED), false));
+        // Ключ с `command=` обычным входом не пускает: нужно согласие.
+        let after_remove = written(removed(file.as_bytes(), &id(ED), true));
         assert_eq!(
             after_remove,
             format!("# team keys\n\n{options}\n   # indented comment\nк\n")
@@ -249,11 +418,11 @@ mod tests {
         // Байты не в UTF-8 в комментарии переживают обе правки.
         let mut raw = b"# \xEA\xEB\xFE\xF7\n".to_vec();
         raw.extend_from_slice(format!("{ED}\n{RSA}\n").as_bytes());
-        let KeyEdit::Write(removed) = remove_key(&raw, &id(ED), false) else {
+        let Ok(removed) = removed(&raw, &id(ED), false) else {
             panic!("expected a write")
         };
         assert!(removed.starts_with(b"# \xEA\xEB\xFE\xF7\n"));
-        let KeyEdit::Write(added) = add_key(&raw, NEW) else {
+        let Ok(added) = added(&raw, NEW) else {
             panic!("expected a write")
         };
         assert!(added.starts_with(&raw));
@@ -265,17 +434,17 @@ mod tests {
         let with_options = format!("no-pty {ED}");
         let file = format!("{ED}\n{with_options}\n{RSA}\n");
         assert_eq!(
-            written(remove_key(file.as_bytes(), &id(ED), false)),
+            written(removed(file.as_bytes(), &id(ED), false)),
             format!("{with_options}\n{RSA}\n")
         );
         assert_eq!(
-            written(remove_key(file.as_bytes(), &id(&with_options), false)),
+            written(removed(file.as_bytes(), &id(&with_options), false)),
             format!("{ED}\n{RSA}\n")
         );
         // Последнюю строку без перевода строки тоже можно удалить.
         let file = format!("{ED}\n{RSA}");
         assert_eq!(
-            written(remove_key(file.as_bytes(), &id(RSA), false)),
+            written(removed(file.as_bytes(), &id(RSA), false)),
             format!("{ED}\n")
         );
     }
@@ -295,7 +464,7 @@ mod tests {
         let keys = list_keys(&file);
         assert_eq!(keys.len(), 3);
         for key in &keys {
-            let KeyEdit::Write(updated) = remove_key(&file, &key.id, false) else {
+            let Ok(updated) = removed(&file, &key.id, false) else {
                 panic!("{} was not removed", key.fingerprint);
             };
             let left = list_keys(&updated);
@@ -303,7 +472,7 @@ mod tests {
             assert!(left.iter().all(|other| other.id != key.id));
         }
         // Остальные строки не меняются ни на байт.
-        let KeyEdit::Write(updated) = remove_key(&file, &keys[0].id, false) else {
+        let Ok(updated) = removed(&file, &keys[0].id, false) else {
             panic!("expected a write")
         };
         assert_eq!(updated, file[format!("{ED} \n").len()..]);
@@ -313,28 +482,25 @@ mod tests {
     #[test]
     fn a_key_that_is_gone_is_reported_and_nothing_is_written() {
         assert_eq!(
-            remove_key(format!("{ED}\n").as_bytes(), &id(RSA), false),
-            KeyEdit::NotFound
+            removed(format!("{ED}\n").as_bytes(), &id(RSA), false),
+            Err(NotRemoved::NotFound)
         );
-        assert_eq!(remove_key(b"", &id(RSA), true), KeyEdit::NotFound);
+        assert_eq!(removed(b"", &id(RSA), true), Err(NotRemoved::NotFound));
     }
 
     /// Удаление последнего ключа требует отдельного подтверждения.
     #[test]
     fn the_last_key_needs_its_own_confirmation() {
         let file = format!("# only one\n\n{ED}\n");
+        assert_eq!(removed(file.as_bytes(), &id(ED), false), LAST);
         assert_eq!(
-            remove_key(file.as_bytes(), &id(ED), false),
-            KeyEdit::LastKey
-        );
-        assert_eq!(
-            written(remove_key(file.as_bytes(), &id(ED), true)),
+            written(removed(file.as_bytes(), &id(ED), true)),
             "# only one\n\n"
         );
         // На сервере два ключа: удаление одного из них обычное.
         let file = format!("{ED}\n{RSA}\n");
         assert_eq!(
-            written(remove_key(file.as_bytes(), &id(ED), false)),
+            written(removed(file.as_bytes(), &id(ED), false)),
             format!("{RSA}\n")
         );
     }
@@ -344,10 +510,7 @@ mod tests {
     fn text_that_is_not_a_key_does_not_count_as_one_more_key() {
         // Рядом с единственным ключом лежит обрывок строки и случайный текст.
         let file = format!("{ED}\nXe6Q4XSlt+2TPTsK4Tl== bob@desk\nrandom text\n");
-        assert_eq!(
-            remove_key(file.as_bytes(), &id(ED), false),
-            KeyEdit::LastKey
-        );
+        assert_eq!(removed(file.as_bytes(), &id(ED), false), LAST);
     }
 
     /// Последний ли ключ, решает файл на сервере, а не список на экране.
@@ -355,15 +518,66 @@ mod tests {
     fn the_file_decides_what_the_last_key_is_not_the_list_on_screen() {
         // На экране ещё два ключа, но RSA уже удалён на сервере.
         let on_server = format!("{ED}\n");
-        assert_eq!(
-            remove_key(on_server.as_bytes(), &id(ED), false),
-            KeyEdit::LastKey
-        );
+        assert_eq!(removed(on_server.as_bytes(), &id(ED), false), LAST);
         // Один и тот же ключ дважды остаётся одним ключом.
         let duplicated = format!("{ED}\n{ED}\n");
+        assert_eq!(removed(duplicated.as_bytes(), &id(ED), false), LAST);
+    }
+
+    /// Ключи, по которым обычным входом не пустят, оставшимися не считаются.
+    #[test]
+    fn keys_that_let_nobody_in_do_not_count_as_left() {
+        for useless in [
+            format!("expiry-time=\"20200101\" {RSA}"),
+            format!("command=\"backup\" {RSA}"),
+            format!("cert-authority {RSA}"),
+            format!("no-pty, no-user-rc {RSA}"),
+        ] {
+            let file = format!("{ED}\n{useless}\n");
+            assert_eq!(removed(file.as_bytes(), &id(ED), false), LAST, "{useless}");
+        }
+        // О незнакомом параметре судить нельзя: такой ключ считается.
+        let file = format!("{ED}\nbrand-new {RSA}\n");
+        assert!(removed(file.as_bytes(), &id(ED), false).is_ok());
+    }
+
+    /// Ключ, которым вошло приложение, удаляется только с согласия.
+    #[test]
+    fn the_key_of_the_connection_needs_consent() {
+        let own = ConnectionKey::Known(find_key(ED.as_bytes()).unwrap().blob);
+        let file = format!("{ED}\n{RSA}\n");
+        let asks = |own, last| Err(NotRemoved::NeedsConsent { own, last });
+        let ask = |file: &str, accepted: &[KeyRisk], own: &ConnectionKey| {
+            removed_by(file.as_bytes(), &id(ED), accepted, own)
+        };
+        assert_eq!(ask(&file, &[], &own), asks(OwnKey::Yes, false));
+        assert_eq!(ask(&file, &[KeyRisk::Last], &own), asks(OwnKey::Yes, false));
+        assert!(ask(&file, &[KeyRisk::Own], &own).is_ok());
+        assert!(removed_by(file.as_bytes(), &id(RSA), &[], &own).is_ok());
+        // Не узнанный ключ может оказаться тем самым.
         assert_eq!(
-            remove_key(duplicated.as_bytes(), &id(ED), false),
-            KeyEdit::LastKey
+            ask(&file, &[], &ConnectionKey::Unknown),
+            asks(OwnKey::Unknown, false)
+        );
+        // Он же и последний: нужны оба согласия.
+        let alone = format!("{ED}\n");
+        assert_eq!(ask(&alone, &[KeyRisk::Own], &own), asks(OwnKey::Yes, true));
+        assert!(ask(&alone, &[KeyRisk::Own, KeyRisk::Last], &own).is_ok());
+        // Тот же ключ остаётся в другой строке, и доступ сохраняется…
+        let twice = format!("{ED}\n{}\n", ED.replace("alice", "again"));
+        assert!(ask(&twice, &[], &own).is_ok());
+        // …но не тогда, когда та строка не пускает.
+        let useless = format!("{ED}\ncommand=\"x\" {ED}\n{RSA}\n");
+        assert_eq!(ask(&useless, &[], &own), asks(OwnKey::Yes, false));
+    }
+
+    /// Строку, которая ключом не является, по идентификатору не удалить.
+    #[test]
+    fn a_line_that_is_not_a_key_cannot_be_removed() {
+        let file = format!("{ED}\n{RSA}\n# note\n");
+        assert_eq!(
+            removed(file.as_bytes(), &id("# note"), true),
+            Err(NotRemoved::NotFound)
         );
     }
 }

@@ -15,7 +15,7 @@ trap 'rm -r "$logs"' EXIT
 
 # run IMAGE SCENARIOS LOG: один файл сценариев на одном образе
 run() {
-  docker run --rm --init --network none \
+  docker run --rm --init --network none --tmpfs /small:size=64k,mode=1777 \
     -v "$root/src-tauri/src/scripts:/scripts:ro" \
     -v "$root/scripts/access/$2-scenarios.sh:/scenarios.sh:ro" \
     "$1" sh /scenarios.sh >"$3" 2>&1
