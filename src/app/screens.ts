@@ -8,11 +8,13 @@
  * занимается: к моменту показа сеанс сервера уже открыт.
  */
 import type { Component } from "vue";
+import FilesScreen from "@/features/files/FilesScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import type { SectionId } from "@/shared/sections";
 
 const screens: Partial<Record<SectionId, Component>> = {
   overview: OverviewScreen,
+  files: FilesScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

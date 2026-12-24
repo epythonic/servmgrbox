@@ -213,6 +213,11 @@ export const useFiles = defineStore("files", () => {
     stop(serverId);
   }
 
+  /** Показана ли сейчас на странице эта папка этого сервера. */
+  function shows(serverId: string, path: string): boolean {
+    return watched.has(serverId) && isConnected(serverId) && stateOf(serverId).path === path;
+  }
+
   /**
    * Перечитывает папку после действия, если на неё смотрят. Действие ждёт
    * своей очереди и ответа сервера, и за это время экран могли закрыть: тогда
@@ -246,5 +251,5 @@ export const useFiles = defineStore("files", () => {
     { flush: "sync" },
   );
 
-  return { stateOf, read, enter, leave, refresh, open, prepare, sortBy, setHidden, search, more, toggle, selectAll, setNotice, stop };
+  return { stateOf, read, enter, leave, refresh, shows, open, prepare, sortBy, setHidden, search, more, toggle, selectAll, setNotice, stop };
 });

@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { shallowRef } from "vue";
 import { errorText } from "../lib/error-text";
+import { whileAsking } from "../lib/open-questions";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
 import { createQuestionGate, type Prompts } from "../lib/question-gate";
 import type { TransferProgress } from "./models";
@@ -28,9 +29,9 @@ function asking(): Prompts {
 }
 
 const gate = createQuestionGate({
-  unlock: (error) => asking().unlock(error),
-  trustHostKey: (question, serverId) => asking().trustHostKey(question, serverId),
-  replaceHostKey: (question, serverId) => asking().replaceHostKey(question, serverId),
+  unlock: (error) => whileAsking(() => asking().unlock(error)),
+  trustHostKey: (question, serverId) => whileAsking(() => asking().trustHostKey(question, serverId)),
+  replaceHostKey: (question, serverId) => whileAsking(() => asking().replaceHostKey(question, serverId)),
   acceptHostKey: (serverId, { host, port, fingerprint }) => invoke("accept_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: fingerprint }),
   replaceKnownHostKey: (serverId, { host, port, newFingerprint }) => invoke("replace_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: newFingerprint }),
 });

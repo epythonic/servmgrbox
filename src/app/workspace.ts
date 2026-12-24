@@ -8,7 +8,8 @@
  */
 import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
-import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/bridge";
+import { useFiles } from "@/features/files/store";
+import { legacy, onConnectionClosed, onOpenFolder, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
 import { navigationHeld } from "@/shared/lib/navigation-lock";
@@ -262,6 +263,12 @@ export const useWorkspace = defineStore("workspace", () => {
     onConnectionClosed((serverId) => {
       setOpened(serverId, false);
       dropQueuedOperations(serverId);
+    });
+    // Старый экран просит показать папку: хранилище запоминает её, а читает экран, когда появится.
+    onOpenFolder((serverId, path) => {
+      if (locked()) return;
+      useFiles().prepare(serverId, path);
+      go(serverId, "files");
     });
     // Прочитанное состояние не нужно тут же записывать обратно.
     await nextTick();

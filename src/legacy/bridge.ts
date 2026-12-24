@@ -60,6 +60,9 @@ export type ServerSavedHandler = (server: SavedServer) => void;
 /** Что каркас делает, когда подключение сервера закрыто не по его просьбе. */
 export type ConnectionClosedHandler = (serverId: string) => void;
 
+/** Что каркас делает, когда старый экран просит показать папку сервера. */
+export type OpenFolderHandler = (serverId: string, path: string) => void;
+
 /** Состояние старого кода; каркас только читает его. */
 export const legacy = shallowRef<LegacyState>({
   ready: false,
@@ -72,6 +75,7 @@ export const legacy = shallowRef<LegacyState>({
 let commands: LegacyCommands | null = null;
 let serverSaved: ServerSavedHandler = () => undefined;
 let connectionClosed: ConnectionClosedHandler = () => undefined;
+let openFolder: OpenFolderHandler = () => undefined;
 
 /** Старый код сообщает своё состояние. Вызывается из него после каждой перерисовки. */
 export function publish(state: LegacyState): void {
@@ -106,6 +110,19 @@ export function reportConnectionClosed(serverId: string): void {
 /** Каркас узнаёт о подключениях, закрытых старым кодом. */
 export function onConnectionClosed(handler: ConnectionClosedHandler): void {
   connectionClosed = handler;
+}
+
+/**
+ * Старый экран просит показать папку сервера в разделе «Файлы», который
+ * рисует каркас: так «Место на диске» открывает найденную папку.
+ */
+export function reportOpenFolder(serverId: string, path: string): void {
+  openFolder(serverId, path);
+}
+
+/** Каркас узнаёт о просьбах показать папку. */
+export function onOpenFolder(handler: OpenFolderHandler): void {
+  openFolder = handler;
 }
 
 /**

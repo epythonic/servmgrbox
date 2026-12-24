@@ -2,7 +2,8 @@
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
+import { connectLegacy, legacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
+import { useFiles } from "@/features/files/store";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
@@ -151,6 +152,22 @@ describe("workspace", () => {
     release();
     workspace.activate("b");
     expect(workspace.active?.serverId).toBe("b");
+  });
+
+  it("shows the folder an old screen asked for in the files screen of the shell", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("a");
+    await openSession("a");
+    workspace.openSection("disk");
+    reportOpenFolder("a", "/var/lib/docker");
+    expect(workspace.active).toEqual({ serverId: "a", section: "files" });
+    expect(useFiles().stateOf("a").path).toBe("/var/lib/docker");
+    // При открытом окне экрана просьба не выполняется.
+    const release = holdNavigation();
+    workspace.openSection("disk");
+    reportOpenFolder("a", "/etc");
+    expect(useFiles().stateOf("a").path).toBe("/var/lib/docker");
+    release();
   });
 
   it("changes nothing while a question is open", async () => {

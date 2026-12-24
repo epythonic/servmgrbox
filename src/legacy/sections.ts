@@ -14,7 +14,7 @@ export interface LegacyLocation {
 }
 
 /** Разделы, которые ещё показывает старый код. */
-type LegacySection = Exclude<SectionId, "overview">;
+type LegacySection = Exclude<SectionId, "overview" | "files">;
 
 const locations: Record<LegacySection, LegacyLocation> = {
   terminal: { view: "terminal" },
@@ -23,7 +23,6 @@ const locations: Record<LegacySection, LegacyLocation> = {
   cron: { view: "cron" },
   packages: { view: "packages" },
   maintenance: { view: "administration", administrationTab: "actions" },
-  files: { view: "files" },
   disk: { view: "disk" },
   containers: { view: "docker", containerPlatformTab: "runtime", dockerTab: "containers" },
   images: { view: "docker", containerPlatformTab: "runtime", dockerTab: "images" },

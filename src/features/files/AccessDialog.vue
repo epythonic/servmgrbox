@@ -83,7 +83,7 @@ async function submit(): Promise<void> {
 </script>
 
 <template>
-  <ModalDialog :label="t('files.access.title')" data-files="access-dialog" @close="close">
+  <ModalDialog v-if="!working" :label="t('files.access.title')" data-files="access-dialog" @close="close">
     <form class="form" @submit.prevent="submit">
       <h2>{{ t("files.access.title") }}</h2>
       <p class="subject">{{ entries.length === 1 ? t("files.access.one", { name: entries[0]?.name }) : t("files.access.many", { count: format.number(entries.length) }) }}</p>

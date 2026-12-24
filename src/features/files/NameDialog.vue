@@ -75,7 +75,7 @@ async function submit(): Promise<void> {
 </script>
 
 <template>
-  <ModalDialog :label="title" data-files="name-dialog" @close="close">
+  <ModalDialog v-if="!working" :label="title" data-files="name-dialog" @close="close">
     <form class="form" @submit.prevent="submit">
       <h2>{{ title }}</h2>
       <p v-if="task.kind !== 'rename'" class="where">{{ t("files.name.where", { path: task.folder }) }}</p>

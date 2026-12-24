@@ -2,15 +2,27 @@
   Окно поверх каркаса. Пока оно на экране, остальное недоступно: фокус
   удерживает сам элемент <dialog>, он же закрывается по Escape. Показано всё
   время, пока существует, поэтому снаружи им управляет `v-if`.
+
+  Исключение — вопрос операции (мастер-пароль, ключ сервера): его показывает
+  другой слой, и это окно заслонило бы его. На время вопроса окно прячется,
+  а потом возвращается с тем же содержимым.
 -->
 <script setup lang="ts">
-import { onMounted, useTemplateRef } from "vue";
+import { onMounted, useTemplateRef, watch } from "vue";
+import { questionOpen } from "../lib/open-questions";
 
 defineProps<{ label: string }>();
 const emit = defineEmits<{ close: [] }>();
 const dialog = useTemplateRef("dialog");
 
-onMounted(() => { dialog.value?.showModal(); });
+onMounted(() => {
+  if (!questionOpen.value) dialog.value?.showModal();
+});
+
+watch(questionOpen, (asking) => {
+  if (asking) dialog.value?.close();
+  else if (!dialog.value?.open) dialog.value?.showModal();
+});
 
 /** Щелчок по затемнению приходит самому <dialog>, а по содержимому — его потомкам. */
 function closeFromBackdrop(event: MouseEvent): void {

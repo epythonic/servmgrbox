@@ -9,7 +9,7 @@ import { createCommandClient, errorText, OperationCancelledError } from "./comma
 import { failureServer, isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
 import { capabilitiesOf, closeAllSessions, closeSession, disconnectSession, isConnected, openSession, sessionOf } from "../shared/api/sessions";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
-import { connectLegacy, publish, reportConnectionClosed, reportServerSaved } from "./bridge";
+import { connectLegacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved } from "./bridge";
 import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
 import { sectionOf, viewOf } from "./sections";
 import { platform } from "../shared/api/window";
@@ -708,13 +708,9 @@ async function ensureDiskVarLog(force: boolean): Promise<void> {
   }
 }
 
-async function openDiskPathInFiles(path: string): Promise<void> {
-  remotePath = parentPath(path);
-  remoteFileSearch = "";
-  remoteFiles = [];
-  filesHaveMore = false;
-  errorMessage = "";
-  await setView("files");
+/** Просит каркас показать в «Файлах» папку, в которой лежит найденный файл или каталог. */
+function openDiskPathInFiles(path: string): void {
+  if (activeServerId) reportOpenFolder(activeServerId, parentPath(path));
 }
 
 function renderDocker(): string {
@@ -1288,7 +1284,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   if (target.dataset.diskOpenPath) {
-    await openDiskPathInFiles(target.dataset.diskOpenPath);
+    openDiskPathInFiles(target.dataset.diskOpenPath);
     return;
   }
   if (target.dataset.dockerAction) {
