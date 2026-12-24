@@ -10,6 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import { shallowRef } from "vue";
 import { i18n } from "../i18n";
 import { errorText } from "../lib/error-text";
+import { describeContainerFailure } from "../lib/container-failure";
 import { describeFileFailure } from "../lib/file-failure";
 import { describeServiceFailure } from "../lib/service-failure";
 import { whileAsking } from "../lib/open-questions";
@@ -40,8 +41,8 @@ const gate = createQuestionGate({
 });
 
 /**
- * Текст ошибки для списка операций. У отказа в действии с файлом или со
- * службой сообщения нет: его причина названа кодом, и слова подставляются здесь.
+ * Текст ошибки для списка операций. У отказа в действии с файлом, со службой
+ * или с контейнером сообщения нет: его причина названа кодом, и слова подставляются здесь.
  */
 function describeError(error: unknown): string {
   const { t } = i18n.global;
@@ -50,7 +51,9 @@ function describeError(error: unknown): string {
   const file = describeFileFailure(error);
   if (file.coded) return joined(t(file.key, file.params), file.detail);
   const service = describeServiceFailure(error);
-  return service.coded ? joined(t(service.key, service.params), service.detail) : errorText(error);
+  if (service.coded) return joined(t(service.key, service.params), service.detail);
+  const container = describeContainerFailure(error);
+  return container.coded ? joined(t(container.key, container.params), container.detail) : errorText(error);
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */

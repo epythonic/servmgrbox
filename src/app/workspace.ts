@@ -20,7 +20,7 @@ import { isRemoteCommand } from "@/shared/lib/operation-queue";
 import { confirmAction } from "@/shared/ui/confirm";
 import { createLatestSaver } from "@/shared/lib/latest-saver";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
-import { defaultSection, isSectionId, type SectionId } from "@/shared/sections";
+import { defaultSection, isSectionId, type SectionId, type SectionTarget } from "@/shared/sections";
 import { screenOf } from "./screens";
 
 /**
@@ -84,9 +84,10 @@ export const useWorkspace = defineStore("workspace", () => {
 
   /**
    * Показывает вкладку и раздел. Возвращает `false`, если переход запрещён
-   * открытым вопросом: тогда не меняется ничего.
+   * открытым вопросом: тогда не меняется ничего. `inside` — что открыть внутри
+   * раздела.
    */
-  function go(serverId: string | null, section?: SectionId): boolean {
+  function go(serverId: string | null, section?: SectionId, inside?: SectionTarget): boolean {
     if (locked()) return false;
     // Причина сбоя относится к серверу, с которого уходят: над другим она вводит в заблуждение.
     if (serverId !== activeId.value && legacy.value.error) useLegacy().dismissError();
@@ -95,7 +96,7 @@ export const useWorkspace = defineStore("workspace", () => {
     const connected = serverId !== null && opened.value.has(serverId);
     // Раздел из реестра показывает каркас: старый код убирает свой экран.
     const byLegacy = connected && !screenOf(target);
-    const agreed = byLegacy ? useLegacy().show(serverId, target) : useLegacy().hide();
+    const agreed = byLegacy ? useLegacy().show(serverId, target, inside) : useLegacy().hide();
     if (!agreed) return false;
     // Старый экран открывает сеанс сам, перед чтением. Экрану каркаса его
     // открывает каркас; чем кончится подключение, видно по сеансу.
@@ -124,9 +125,12 @@ export const useWorkspace = defineStore("workspace", () => {
     if (serverId !== activeId.value) go(serverId);
   }
 
-  /** Открывает раздел на выбранной вкладке. Повторный выбор перечитывает раздел. */
-  function openSection(section: SectionId): void {
-    if (activeId.value !== null) go(activeId.value, section);
+  /**
+   * Открывает раздел на выбранной вкладке. Повторный выбор перечитывает раздел.
+   * Если переход запрещён, пропадает и цель внутри раздела.
+   */
+  function openSection(section: SectionId, inside?: SectionTarget): void {
+    if (activeId.value !== null) go(activeId.value, section, inside);
   }
 
   /** Убирает вкладку и показывает соседнюю, если убрана выбранная. */

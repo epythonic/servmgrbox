@@ -11,7 +11,7 @@ import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-c
 import { connectLegacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved } from "./bridge";
 import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
 import { sectionOf, viewOf } from "./sections";
-import type { SectionId } from "../shared/sections";
+import type { SectionId, SectionTarget } from "../shared/sections";
 import { renderErrorView, renderUnsupportedView } from "./static-views";
 import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput } from "./format";
 import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
@@ -1870,11 +1870,23 @@ function selectServer(serverId: string): void {
   activeTerminalTabId = activeTerminalTabs().find((tab) => tab.id === saved)?.id ?? activeTerminalTabs().at(-1)?.id ?? null;
 }
 
-/** Показывает раздел из дерева каркаса. `false` — открыт вопрос, экран не сменился. */
-function showSection(serverId: string, section: SectionId): boolean {
+/**
+ * Показывает раздел из дерева каркаса и цель внутри него. `false` — открыт
+ * вопрос, экран не сменился.
+ */
+function showSection(serverId: string, section: SectionId, target?: SectionTarget): boolean {
   if (modal || appDialogPrompt) return false;
   const next = viewOf(section);
   selectServer(serverId);
+  if (target?.kind === "terminal") {
+    showTerminal(target.command, target.title);
+    return true;
+  }
+  if (target?.kind === "logs") {
+    void stopLogViewer(logsViewer, "idle");
+    logsViewer = createLogViewer({ source: "container", label: target.container, container: target.container }, 300);
+    logsViewer.following = true;
+  }
   if (next.view === "docker" || next.view === "administration") {
     clearContainerLogs();
     clearCommandResults();
@@ -1884,6 +1896,21 @@ function showSection(serverId: string, section: SectionId): boolean {
   if (next.administrationTab) administrationTab = next.administrationTab;
   void setView(next.view);
   return true;
+}
+
+/** Открывает в разделе «Терминал» ещё одну вкладку с этой командой. */
+function showTerminal(command: string, title: string): void {
+  cancelCurrentOperation();
+  navigationVersion += 1;
+  if (activeView === "logs") {
+    logsViewer.following = false;
+    void stopLogViewer(logsViewer, "paused");
+  }
+  activeView = "terminal";
+  errorMessage = "";
+  clearRefreshTimer();
+  render();
+  void openNewTerminal(command, title);
 }
 
 async function setView(view: View): Promise<void> {

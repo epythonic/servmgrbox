@@ -404,6 +404,143 @@ export interface TransferProgress {
   error?: string;
 }
 
+/** Состояние контейнера. `other` — слово, которого приложение не знает; оно лежит в `stateRaw`. */
+export type ContainerState = "running" | "restarting" | "paused" | "exited" | "created" | "removing" | "dead" | "other";
+
+/** Итог проверки здоровья. */
+export type ContainerHealth = "healthy" | "unhealthy" | "starting";
+
+/** Контейнер в списке. Чего программа не сообщила, то `null`. Время — секунды Unix. */
+export interface Container {
+  /** Полный идентификатор. */
+  id: string;
+  name: string;
+  image: string;
+  state: ContainerState;
+  stateRaw: string | null;
+  health: ContainerHealth | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** Код последнего завершения; у работающего его нет. */
+  exitCode: number | null;
+  /** Порты в записи программы: `0.0.0.0:8080->80/tcp`. */
+  ports: string[];
+  restartPolicy: string | null;
+  /** Проект Compose, который создал контейнер. */
+  project: string | null;
+}
+
+/** Нагрузка одного работающего контейнера. */
+export interface ContainerLoad {
+  /** Идентификатор, обычно сокращённый: начало полного. */
+  id: string;
+  cpuPercent: number | null;
+  memoryPercent: number | null;
+  memoryUsageBytes: number | null;
+  memoryLimitBytes: number | null;
+}
+
+/** Весь список ресурсов одного вида. */
+export interface ResourceList<T> {
+  /** Программа, которая ответила: `docker` или `podman`. */
+  runtime: string;
+  items: T[];
+  /** Записей больше предела чтения, и показаны не все. */
+  truncated: boolean;
+}
+
+/** Метка образа. Образ с двумя метками занимает две записи. */
+export interface ContainerImage {
+  id: string;
+  /** Имя без метки; `null` у безымянного образа. */
+  repository: string | null;
+  tag: string | null;
+  sizeBytes: number | null;
+  createdAt: number | null;
+}
+
+/** Том. */
+export interface ContainerVolume {
+  name: string;
+  driver: string | null;
+  /** Папка тома на сервере. */
+  mountpoint: string | null;
+  /** Пользуется ли томом хоть один контейнер, в том числе остановленный. */
+  inUse: boolean;
+}
+
+/** Сеть. */
+export interface ContainerNetwork {
+  id: string;
+  name: string;
+  driver: string | null;
+  scope: string | null;
+  /** Встроенная сеть: удалить её нельзя. */
+  builtin: boolean;
+}
+
+/** Подключённая к контейнеру папка или том. */
+export interface ContainerMount {
+  source: string;
+  destination: string;
+  readOnly: boolean;
+}
+
+/** Сведения о контейнере. Значений переменных окружения бэкенд не отдаёт. */
+export interface ContainerProfile {
+  container: Container;
+  command: string | null;
+  mounts: ContainerMount[];
+  networks: string[];
+  /** Имена переменных окружения. */
+  environment: string[];
+  memoryLimitBytes: number | null;
+  cpuLimit: string | null;
+  /** Последние строки журнала; `null` — программа журнал не отдала. */
+  journal: string[] | null;
+  journalError: string | null;
+}
+
+/** Действие с контейнером. */
+export type ContainerAction = "start" | "stop" | "restart" | "pause" | "unpause" | "remove";
+
+/** Вид ресурса, у которого есть имя. */
+export type ResourceKind = "container" | "image" | "volume" | "network";
+
+/** Когда контейнер запускается снова сам. */
+export type RestartPolicy = "no" | "always" | "unlessStopped" | "onFailure";
+
+/** Новый контейнер. Пустая строка значит «не задано». */
+export interface ContainerDraft {
+  image: string;
+  name: string;
+  /** Аргументы образа одной строкой, с кавычками как в оболочке. */
+  command: string;
+  ports: string[];
+  environment: string[];
+  volumes: string[];
+  network: string;
+  restartPolicy: RestartPolicy;
+  removeOnExit: boolean;
+  memory: string;
+  cpus: string;
+}
+
+/** Почему действие с контейнером, образом, томом или сетью не выполнено. */
+export type ContainerReason = "notFound" | "inUse" | "nameTaken" | "invalidInput" | "unavailable" | "notRunning" | "noShell" | "sudoPassword" | "failed";
+
+/** Отказ в действии с ресурсом. */
+export interface ContainerFailure {
+  kind: "containerFailed";
+  reason: ContainerReason;
+  /** Имя ресурса или недопустимое значение. */
+  target: string;
+  /** Сообщение Docker или Podman как есть; пусто, если его нет. */
+  detail: string;
+  /** Состояние контейнера после неудачи; у создания — созданный, но не запущенный. */
+  container: Container | null;
+}
+
 export interface ContainerInfo {
   id: string;
   name: string;
