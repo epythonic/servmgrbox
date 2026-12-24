@@ -41,7 +41,7 @@ import type {
   FirewallActionResult,
   FirewallEnablePlan,
   FirewallSnapshot,
-  AuthorizedKey,
+  LegacyAuthorizedKey as AuthorizedKey,
   SecuritySnapshot,
   SavedCommand,
   TunnelConfig,

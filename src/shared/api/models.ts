@@ -902,6 +902,133 @@ export interface FirewallEnablePlan {
   /** Через сколько секунд сервер сам выключит файрвол, если доступ не подтвердится. */
   rollbackSeconds: number;
 }
+/** Программа, которая принимает SSH-соединения сервера. */
+export type SshProgram = "openssh" | "dropbear" | "other";
+
+/** Пустит ли sshd обладателя ключа. */
+export type KeyVerdict =
+  | { kind: "works" }
+  /** Пустит, но выполнит только команду из параметров. */
+  | { kind: "commandOnly" }
+  /** Центр сертификации: пускают подписанные им сертификаты, а не он сам. */
+  | { kind: "authority" }
+  | { kind: "expired" }
+  /** Параметры или срок записаны так, что sshd пропустит строку. */
+  | { kind: "badOptions" }
+  | { kind: "badExpiry" }
+  | { kind: "tooShort"; required: number }
+  /** Настройки sshd не принимают ключи такого вида. */
+  | { kind: "algorithm" }
+  | { kind: "unknown" };
+
+/** Что мешает sshd принять любой ключ из файла. */
+export type KeyObstacle =
+  | { kind: "writable"; path: string }
+  | { kind: "owner"; path: string }
+  | { kind: "otherFile"; files: string[] }
+  | { kind: "pubkeyOff" };
+
+/** Ограничения из параметров ключа. */
+export interface KeyLimits {
+  from: string | null;
+  command: string | null;
+  /** Срок без пояса; `utc` — по UTC, иначе по часам сервера. */
+  expires: { at: string; utc: boolean } | null;
+  authority: boolean;
+  restricted: boolean;
+}
+
+/** Открытый ключ: то, что видно из него самого. */
+export interface KeyPreview {
+  /** Вид, как записан: `ssh-ed25519`. */
+  kind: string;
+  /** Размер; `null` для вида, незнакомого приложению. */
+  bits: number | null;
+  /** Одинаков у строк с одним и тем же ключом. */
+  fingerprint: string;
+  comment: string;
+  /** Параметры, как записаны. */
+  options: string;
+  limits: KeyLimits;
+  /** Параметры, которых приложение не знает. */
+  unknownOptions: string[];
+}
+
+/** Ключ ли это, которым подключено приложение; `unknown` — узнать не удалось. */
+export type OwnKey = "yes" | "no" | "unknown";
+
+/** Ключ из `~/.ssh/authorized_keys`. */
+export interface AuthorizedKey extends KeyPreview {
+  id: string;
+  verdict: KeyVerdict;
+  own: OwnKey;
+}
+
+/** Файл ключей пользователя и то, как его поймёт sshd. */
+export interface KeyList {
+  keys: AuthorizedKey[];
+  program: SshProgram;
+  obstacle: KeyObstacle | null;
+  /** Строки, в которых что-то написано, но ключа нет. */
+  otherLines: number;
+  /** Ключи сверх показанных. */
+  hidden: number;
+  /** Файла ключей ещё нет. */
+  missing: boolean;
+}
+
+/**
+ * Настройки sshd, какими они действуют для пользователя. Возвращаются бэкенду
+ * без изменений вместе с чтением и правкой ключей.
+ */
+export interface SshdSettings {
+  keyFiles: string[];
+  /** Ключи выдаёт ещё и программа сервера. */
+  keyCommand: boolean;
+  pubkey: boolean;
+  /** Одного ключа хватает для входа. */
+  keyAlone: boolean;
+  /** Этот пользователь может войти по паролю. */
+  password: boolean;
+  strictModes: boolean;
+  requiredRsaSize: number;
+  algorithms: string[];
+}
+
+/** Ответ на чтение настроек sshd. */
+export type KeySettings =
+  | { status: "read"; settings: SshdSettings }
+  | { status: "unknown"; reason: "needsRoot" | "notOpenSsh" | "failed"; detail: string };
+
+/** Опасность удаления, с которой пользователь соглашается отдельно. */
+export type KeyRisk = "own" | "last";
+
+/** Результат добавления ключа; `changed` — файл изменился, и ничего не записано. */
+export type KeyAddResult = { status: "done"; id: string } | { status: "alreadyPresent"; id: string } | { status: "changed" };
+
+/** Результат удаления ключа; записано что-то только при `done`. */
+export type KeyRemoveResult =
+  | { status: "done" }
+  | { status: "notFound" }
+  | { status: "changed" }
+  /** `password` — пустят ли после этого по паролю; `null`, если неизвестно. */
+  | { status: "needsConsent"; own: OwnKey; last: boolean; password: boolean | null };
+
+/** Почему ключи не прочитаны или не изменены. */
+export type KeyReason =
+  | "notAKey" | "truncated" | "severalLines" | "tooLong" | "privateKey" | "certificate" | "badOptions" | "unreadable"
+  | "tooLarge" | "noSpace" | "readOnly" | "missingTool" | "notWritten" | "restored" | "damaged" | "unknown";
+
+/** Отказ в чтении или изменении файла ключей. */
+export interface KeyFailure {
+  kind: "keyFailed";
+  reason: KeyReason;
+  /** Путь на сервере, на который указывает причина; пусто, если его нет. */
+  target: string;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
+}
+
 /** Результат действия с файрволом. */
 export type FirewallActionResult =
   | { status: "done" }
@@ -913,7 +1040,7 @@ export type FirewallActionResult =
   | { status: "rolledBack"; reason: string }
   /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
   | { status: "unverified"; reason: string; rollbackSeconds: number };
-export interface AuthorizedKey { id: string; kind: string; fingerprint: string; comment: string; key: string; }
+export interface LegacyAuthorizedKey { id: string; kind: string; fingerprint: string; comment: string; key: string; }
 export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
 export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }
 export interface TunnelConfig { id: string; serverId: string; name: string; kind: "local" | "remote" | "socks"; bindHost: string; bindPort: number; targetHost: string; targetPort: number; }

@@ -14,6 +14,7 @@ import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
 import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
+import { describeKeyFailure } from "../lib/key-failure";
 import { describeServiceFailure } from "../lib/service-failure";
 import { whileAsking } from "../lib/open-questions";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
@@ -44,8 +45,8 @@ const gate = createQuestionGate({
 
 /**
  * Текст ошибки для списка операций. У отказа с кодом (файл, служба, контейнер,
- * проект Compose, crontab) сообщения нет, и слова подставляются здесь. Новый
- * вид отказа без строки здесь показался бы как `[object Object]`.
+ * проект Compose, crontab, SSH-ключи) сообщения нет, и слова подставляются
+ * здесь. Новый вид отказа без строки здесь показался бы как `[object Object]`.
  */
 function describeError(error: unknown): string {
   const { t } = i18n.global;
@@ -60,7 +61,9 @@ function describeError(error: unknown): string {
   const compose = describeComposeFailure(error);
   if (compose.coded) return joined(t(compose.key, compose.params), compose.detail);
   const cron = describeCronFailure(error);
-  return cron.coded ? joined(cronFailureWords(cron, t).join(" "), cron.detail) : errorText(error);
+  if (cron.coded) return joined(cronFailureWords(cron, t).join(" "), cron.detail);
+  const key = describeKeyFailure(error);
+  return key.coded ? joined(t(key.key, key.params), key.detail) : errorText(error);
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */
