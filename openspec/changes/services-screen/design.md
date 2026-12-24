@@ -32,7 +32,7 @@
 
 ### 1. Список целиком одним запросом
 
-`service_list.sh` теряет аргументы страницы и печатает три части, разделённые строкой-меткой, которую бэкенд передаёт аргументом (случайная, чтобы вывод systemd не мог её подделать):
+Новый `service_units.sh` (прежний `service_list.sh` удаляется со старым экраном) печатает три части, разделённые строкой-меткой, которую бэкенд передаёт аргументом (случайная, чтобы вывод systemd не мог её подделать):
 
 1. `systemctl list-units --type=service --all --plain --no-legend --no-pager` с прежним отбором (упавшие первыми, отсутствующие — только упавшие);
 2. `systemctl list-unit-files --type=service --no-legend --no-pager` — состояние автозапуска всех служб одной командой вместо `is-enabled` на каждую;
@@ -71,14 +71,14 @@ Autostart     enabled | disabled | unmanaged | masked | runtime | other
 Новый `scripts/service_details.sh NAME MARK`: `systemctl show -- NAME` с перечнем свойств (`Id`, `Description`, `LoadState`, `ActiveState`, `SubState`, `UnitFileState`, `FragmentPath`, `MainPID`, `MemoryCurrent`, `TasksCurrent`, `ExecStart`, `Result`, `ExecMainStatus`, `CanReload`, `ActiveEnterTimestamp`, `InactiveEnterTimestamp`), метка, затем `journalctl -u NAME -n 60 --no-pager -o short-iso`. Время спрашивается с `--timestamp=unix`; старый systemd этого не умеет, тогда свойства читаются без него, а «с какого времени» — «нет данных».
 
 ```
-ServiceDetails { unit: ServiceUnit, since?, mainPid?, memoryBytes?, tasks?, command?, unitFile?, result?, exitStatus?, canReload, journal?: string[] }
+ServiceProfile { unit: ServiceUnit, since?, mainPid?, memoryBytes?, tasks?, command?, unitFile?, result?, exitStatus?, canReload, journal?: string[] }
 ```
 
 `MainPID=0`, `[not set]` и наибольшее 64-битное число означают «не сообщено». `journal` отсутствует, если `journalctl` нет; пустой массив — журнал есть, строк нет. `LoadState=not-found` — причина отказа `notFound`, а не пустое окно.
 
 ### 5. Действие
 
-`ServiceAction` — перечисление (`start`, `stop`, `restart`, `reload`, `enable`, `disable`), команда `service_action(serverId, service, action, accessLossAccepted)` возвращает `ServiceDetails` после действия. Порядок на одном соединении для долгой работы (`with_long_work_client`):
+`ServiceAction` — перечисление (`start`, `stop`, `restart`, `reload`, `enable`, `disable`), команда `run_service_action(serverId, service, action, accessLossAccepted)` возвращает `ServiceProfile` после действия. Список и сведения — команды `list_services` и `read_service`. Порядок на одном соединении для долгой работы (`with_long_work_client`):
 
 1. проверка имени (решение 7), до сервера;
 2. проба без изменений: `systemctl show` — служба существует, не замаскирована; для `stop` и `disable` — не служба доступа без отметки;
@@ -91,7 +91,7 @@ ServiceDetails { unit: ServiceUnit, since?, mainPid?, memoryBytes?, tasks?, comm
 
 ### 6. Причина отказа
 
-`ServiceFailure { reason, unit, detail }` в `services.rs`, причины: `notFound`, `masked`, `failed`, `accessUnit`, `invalidName`, `noSystemd`, `other`. Передаётся служебной пометкой `SERVICE_FAILED:` с JSON, как `FILE_FAILED:`; пометка добавляется в `CONTROL_MARKERS`, в `lib.rs` — вариант `AppError::ServiceFailed`. Причина назначается только по пробе и коду выхода, никогда по тексту сервера. Отказ sudo и закрытое хранилище паролей приходят прежними ошибками, на которые отвечают ворота вопросов.
+`ServiceFailure { reason, unit, detail, profile? }` в `services.rs`, причины: `notFound`, `masked`, `failed`, `accessUnit`, `invalidName`, `noSystemd`. У `failed` в `profile` лежит состояние службы после действия. Передаётся служебной пометкой `SERVICE_FAILED:` с JSON, как `FILE_FAILED:`; пометка добавляется в `CONTROL_MARKERS`, в `lib.rs` — вариант `AppError::ServiceFailed`. Причина назначается только по пробе и коду выхода, никогда по тексту сервера. Отказ sudo и закрытое хранилище паролей приходят прежними ошибками, на которые отвечают ворота вопросов.
 
 Слова по коду — `shared/lib/service-failure.ts` и ключи `services.failure.*`; `describeError` в `shared/api/operations.ts` учится называть и эту причину, чтобы в списке операций не появился «[object Object]».
 
@@ -144,9 +144,9 @@ src/features/services/
 
 ## План миграции
 
-1. Бэкенд: модель, скрипты, разбор, действие, причина отказа, строгая проверка имени. Команды пока отвечают в прежней форме: старый экран ещё работает.
+1. Бэкенд: модель, скрипты, разбор, действие, причина отказа, строгая проверка имени. Новые команды стоят рядом с прежними: старый экран ещё работает.
 2. Общее в интерфейсе: `danger` у вопроса, слова причины отказа.
-3. Экран, включение в `screens.ts`, удаление старого экрана и смена формы команд — одним шагом, чтобы приложение работало после каждого коммита.
+3. Экран и включение в `screens.ts`; затем удаление старого экрана вместе с прежними командами.
 4. Документы и приёмка.
 
 Откат — возврат коммитов; на сервере и в базе ничего не меняется.

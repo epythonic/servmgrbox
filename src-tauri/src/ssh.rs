@@ -41,6 +41,9 @@ const CONNECTION_FAILED: &str = "CONNECTION_FAILED:";
 /// Начало ошибки об отказе в действии с файлом; дальше идёт JSON
 /// `FileFailure` из `file_failure.rs`.
 pub(crate) const FILE_FAILED: &str = "FILE_FAILED:";
+/// Начало ошибки с причиной отказа в действии со службой
+/// (`services::ServiceFailure`).
+pub(crate) const SERVICE_FAILED: &str = "SERVICE_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -807,6 +810,16 @@ fn open_session(
     Ok(session)
 }
 
+/// Служебная ли это ошибка: отмена или ошибка с пометкой, по которой
+/// интерфейс задаёт вопрос или называет причину. Такую ошибку передают дальше
+/// как есть; любая другая — текст для человека.
+pub(crate) fn is_control_error(error: &str) -> bool {
+    error == OPERATION_CANCELLED
+        || CONTROL_MARKERS
+            .iter()
+            .any(|marker| error.starts_with(marker))
+}
+
 /// Называет промежуточный сервер в его ошибке. Отмена и служебные ошибки
 /// остаются как есть: по их началу интерфейс задаёт вопрос о ключе сервера или
 /// мастер-пароле. Причина сбоя подключения остаётся причиной промежуточного
@@ -818,11 +831,7 @@ fn through_bastion(name: &str, target: &str, error: String) -> String {
         failure.message = format!("Could not connect through {name}: {}", failure.message);
         return failure.into_error();
     }
-    let is_control = error == OPERATION_CANCELLED
-        || CONTROL_MARKERS
-            .iter()
-            .any(|marker| error.starts_with(marker));
-    if is_control {
+    if is_control_error(&error) {
         error
     } else {
         format!("Could not connect through {name}: {error}")
@@ -1695,11 +1704,12 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 7] = [
+const CONTROL_MARKERS: [&str; 8] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
     FILE_FAILED,
+    SERVICE_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -1839,11 +1849,18 @@ pub fn quote_shell(value: &str) -> String {
 }
 
 /// Проверяет имя службы systemd перед подстановкой в команду.
+/// Проверяет имя юнита systemd до того, как оно попадёт в команду. Знаки —
+/// только те, из которых systemd сам составляет имена; дефис в начале
+/// запрещён, потому что systemctl и journalctl прочли бы такое имя как свой
+/// параметр.
 pub(crate) fn validate_unit_name(value: &str) -> Result<(), String> {
-    if value.trim().is_empty()
-        || value.chars().any(|character| {
-            character.is_whitespace() || character == ';' || character == '&' || character == '|'
-        })
+    let allowed = |character: char| {
+        character.is_ascii_alphanumeric() || matches!(character, ':' | '_' | '.' | '@' | '\\' | '-')
+    };
+    if value.is_empty()
+        || value.len() > 255
+        || value.starts_with('-')
+        || !value.chars().all(allowed)
     {
         return Err("Invalid systemd service name".to_string());
     }
@@ -2386,7 +2403,23 @@ mod tests {
         ] {
             assert!(validate_unit_name(name).is_ok(), "{name}");
         }
-        for name in ["", " ", "a b", "a;b", "a&b", "a|b", "a\nb"] {
+        let long = format!("{}.service", "a".repeat(250));
+        for name in [
+            "",
+            " ",
+            "a b",
+            "a;b",
+            "a&b",
+            "a|b",
+            "a\nb",
+            "-p.service",
+            "--now",
+            "a$(id).service",
+            "a'b.service",
+            "a/b.service",
+            "служба.service",
+            long.as_str(),
+        ] {
             assert!(validate_unit_name(name).is_err(), "{name:?}");
         }
     }

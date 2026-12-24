@@ -96,6 +96,8 @@ pub(crate) enum AppError {
     ConnectionFailed(Box<ssh::ConnectionFailure>),
     /// Отказ в действии с файлом сервера; причину назначило приложение.
     FileFailed(file_failure::FileFailure),
+    /// Отказ в действии со службой сервера; причину назначило приложение.
+    ServiceFailed(services::ServiceFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -136,6 +138,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = file_failure::FileFailure::parse(&value) {
             return AppError::FileFailed(failure);
+        }
+        if let Some(failure) = services::ServiceFailure::parse(&value) {
+            return AppError::ServiceFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1044,6 +1049,58 @@ fn service_action(
     )?)
 }
 
+/// Все службы systemd сервера с состоянием автозапуска, упавшие первыми.
+#[tauri::command(async)]
+fn list_services(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ServiceList, AppError> {
+    Ok(services::list_services(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Сведения об одной службе и последние строки её журнала.
+#[tauri::command(async)]
+fn read_service(
+    state: State<'_, AppState>,
+    server_id: String,
+    service: String,
+    operation_id: Option<String>,
+) -> Result<ServiceProfile, AppError> {
+    Ok(services::read_service(
+        &state.store,
+        &server_id,
+        &service,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Действие со службой от root. Возвращает её состояние после действия;
+/// остановить или выключить службу, через которую подключено приложение,
+/// можно только с `access_loss_accepted`.
+#[tauri::command(async)]
+fn run_service_action(
+    state: State<'_, AppState>,
+    server_id: String,
+    service: String,
+    action: ServiceAction,
+    access_loss_accepted: bool,
+    operation_id: Option<String>,
+) -> Result<ServiceProfile, AppError> {
+    Ok(services::run_service_action(
+        &state.store,
+        &server_id,
+        &service,
+        action,
+        access_loss_accepted,
+        operation_id.as_deref(),
+    )?)
+}
+
 #[tauri::command(async)]
 fn get_docker(
     state: State<'_, AppState>,
@@ -1853,6 +1910,9 @@ pub fn run() {
             get_services,
             get_service_details,
             service_action,
+            list_services,
+            read_service,
+            run_service_action,
             get_cron_jobs,
             save_cron_job,
             cron_action,
@@ -1932,6 +1992,22 @@ mod tests {
         let inside = format!(
             "ls: FILE_FAILED:{}",
             r#"{"reason":"exists","path":"/","detail":""}"#
+        );
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ в действии со службой доходит до интерфейса причиной, а не текстом.
+    #[test]
+    fn a_service_failure_reaches_the_interface_with_its_reason() {
+        use services::{ServiceFailure, ServiceReason};
+        let failure = ServiceFailure::new(ServiceReason::AccessUnit, "ssh.service");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(sent["kind"], "serviceFailed");
+        assert_eq!(sent["reason"], "accessUnit");
+        assert_eq!(sent["unit"], "ssh.service");
+        let inside = format!(
+            "systemctl: SERVICE_FAILED:{}",
+            r#"{"reason":"notFound","unit":"x.service","detail":"","profile":null}"#
         );
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
     }

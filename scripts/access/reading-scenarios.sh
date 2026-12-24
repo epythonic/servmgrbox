@@ -1,5 +1,5 @@
 # Сценарии скриптов, которые только читают: overview.sh, capabilities.sh,
-# container_list.sh и service_list.sh.
+# container_list.sh и скрипты служб.
 # Запускаются в одноразовом контейнере от root через scripts/test-access.sh.
 O=/scripts/overview.sh
 L=/scripts/container_list.sh
@@ -139,7 +139,135 @@ SYSTEMD_RUN_DIR=/tmp/not-booted
 expect "a server without systemd" 0 "$(units 0 100)"
 expect "has no services" "" "$(cat /tmp/out)"
 
-echo "5. what the server has"
+echo "5. every service with its autostart"
+A=/scripts/service_access.sh
+U=/scripts/service_units.sh
+D=/scripts/service_details.sh
+cat > /tmp/files <<'FILES'
+a.service                              enabled         enabled
+c-failed.service                       disabled        enabled
+e@.service                             static          -
+f.service                              masked          enabled
+x.socket                               enabled         enabled
+
+12 unit files listed.
+FILES
+cat > /usr/bin/systemctl <<'FAKE'
+#!/bin/sh
+[ ! -e /tmp/broken ] || { echo 'Failed to list units: Connection refused' >&2; exit 1; }
+case $1 in
+  list-units) cat /tmp/units ;;
+  list-unit-files) cat /tmp/files ;;
+  show)
+    echo "$*" > /tmp/asked
+    # Старый systemd не знает, как отдать время числом.
+    case "$*" in *--timestamp=unix*) [ ! -e /tmp/old ] || { echo 'unrecognized option' >&2; exit 1; } ;; esac
+    [ ! -e /tmp/noshow ] || { echo 'Failed to get properties' >&2; exit 4; }
+    printf 'Id=a.service\nDescription=MARK journal\nActiveState=active\n' ;;
+esac
+FAKE
+rm -f /tmp/broken
+export SYSTEMD_RUN_DIR=/tmp/booted
+# Дерево процессов: этот скрипт, над ним сеанс, над сеансом служба SSH.
+fake_proc() {
+  rm -rf /tmp/proc; mkdir -p /tmp/proc
+  export PROC_DIR=/tmp/proc
+}
+# process PID PARENT GROUP: процесс подставного дерева
+process() { mkdir -p "/tmp/proc/$1"; echo "$1 (sshd: root (x) y) S $2 $1 $1 0" > "/tmp/proc/$1/stat"; echo "$3" > "/tmp/proc/$1/cgroup"; }
+# listing ARGS...: выполнить скрипт списка через stdin; печатает код
+listing() { cat $A $U | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
+# section NAME: строки части вывода
+section() { awk -v name="$1" '/^MARK / { on = ($0 == "MARK " name); next } on' /tmp/out; }
+fake_proc
+expect "exit status" 0 "$(listing MARK)"
+expect "nothing in stderr" "" "$(cat /tmp/err)"
+expect "every part in order" "units files access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+expect "failed first, missing left out, nothing paged" "c-failed.service d-old.service a.service e@1.service f.service" "$(section units | awk '{ print $1 }' | paste -s -d ' ' -)"
+expect "the states of the unit files" "a.service=enabled c-failed.service=disabled e@.service=static f.service=masked" "$(section files | tr '\t' '=' | paste -s -d ' ' -)"
+expect "the access service is unknown outside a session" "" "$(section access)"
+expect "a mark must be given" 64 "$(listing '')"
+expect "and be a plain word" 64 "$(listing 'a b')"
+touch /tmp/broken
+expect "a failure is not an empty list" 1 "$(listing MARK)"
+expect "and has a reason" "Failed to list units: Connection refused" "$(cat /tmp/err)"
+expect "and prints no part" "" "$(cat /tmp/out)"
+rm /tmp/broken
+SYSTEMD_RUN_DIR=/tmp/not-booted
+expect "a server without systemd" 0 "$(listing MARK)"
+expect "prints nothing at all" "" "$(cat /tmp/out)"
+SYSTEMD_RUN_DIR=/tmp/booted
+
+echo "6. the service the connection came through"
+# who: что печатает access_unit, начав с процесса 300; обход, который не кончился, назван
+who() { { sed 's/access_pid=\$\$/access_pid=300/' $A; echo access_unit; } | timeout 5 sh 2>&1; [ $? -ne 124 ] || echo ENDLESS; }
+fake_proc
+process 300 200 '0::/user.slice/user-0.slice/session-5.scope'
+process 200 100 '0::/user.slice/user-0.slice/session-5.scope'
+process 100 1 '0::/system.slice/ssh.service'
+expect "the service of the listening sshd" ssh.service "$(who)"
+fake_proc
+process 300 100 '0::/user.slice/user-0.slice/session-5.scope'
+process 100 1 '0::/system.slice/system-sshd.slice/sshd@7-10.0.0.1:22.service'
+expect "an instance started from a socket" 'sshd@7-10.0.0.1:22.service' "$(who)"
+fake_proc
+process 300 100 '0::/user.slice/user-0.slice/session-5.scope'
+mkdir -p /tmp/proc/100; echo '100 (sshd) S 1 100 100 0' > /tmp/proc/100/stat
+printf '12:pids:/system.slice/sshd.service\n1:name=systemd:/system.slice/sshd.service\n' > /tmp/proc/100/cgroup
+expect "the first version of cgroup" sshd.service "$(who)"
+fake_proc
+process 300 100 '0::/user.slice/user-0.slice/user@0.service/app.slice/term.scope'
+process 100 1 '0::/init.scope'
+expect "no service above the session" "" "$(who)"
+fake_proc
+process 300 300 '0::/user.slice/session-1.scope'
+expect "a process that is its own parent ends the walk" "" "$(who)"
+fake_proc
+expect "a process that is gone" "" "$(who)"
+
+echo "7. one service"
+# details ARGS...: выполнить скрипт сведений через stdin; печатает код
+details() { cat $A $D | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
+cat > /usr/bin/journalctl <<'FAKE'
+#!/bin/sh
+echo "$*" > /tmp/journal-asked
+[ ! -e /tmp/nojournal ] || { echo 'No journal files were opened' >&2; exit 1; }
+echo '2026-12-24T07:39:03+0000 host systemd[1]: Started a.service.'
+FAKE
+chmod 755 /usr/bin/journalctl
+fake_proc
+expect "exit status" 0 "$(details MARK a.service)"
+expect "every part in order" "properties journal access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+expect "the name comes after the options" 1 "$(grep -c -- '-- a.service$' /tmp/asked)"
+expect "the time is asked as a number" 1 "$(grep -c -- '--timestamp=unix' /tmp/asked)"
+expect "the journal of this service" 1 "$(grep -c -- '-u a.service -n 60' /tmp/journal-asked)"
+expect "a line of the journal" 1 "$(section journal | grep -c 'Started a.service')"
+touch /tmp/old
+expect "a systemd that cannot give the time as a number" 0 "$(details MARK a.service)"
+expect "is asked without it" 0 "$(grep -c -- '--timestamp=unix' /tmp/asked)"
+expect "and still answers" 1 "$(section properties | grep -c '^Id=a.service$')"
+rm /tmp/old
+touch /tmp/nojournal
+expect "a journal that cannot be read" 0 "$(details MARK a.service)"
+expect "is an empty part, not an error" "properties journal access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+rm /tmp/nojournal /usr/bin/journalctl
+expect "a server without journalctl" 0 "$(details MARK a.service)"
+expect "has no journal part" "properties access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+touch /tmp/noshow
+expect "a failure of systemctl" 4 "$(details MARK a.service)"
+expect "has a reason" "Failed to get properties" "$(cat /tmp/err)"
+rm /tmp/noshow
+rm -f /tmp/asked
+expect "a name that looks like an option" 64 "$(details MARK -p.service)"
+expect "a name with a command" 64 "$(details MARK 'a;id.service')"
+expect "an empty name" 64 "$(details MARK '')"
+expect "never reach systemctl" 0 "$(ls /tmp/asked 2>/dev/null | wc -l | tr -d ' ')"
+SYSTEMD_RUN_DIR=/tmp/not-booted
+expect "a server without systemd" 0 "$(details MARK a.service)"
+expect "prints nothing at all" "" "$(cat /tmp/out)"
+unset PROC_DIR
+
+echo "8. what the server has"
 C=/scripts/capabilities.sh
 # has KEY: значение строки «ключ, табуляция, значение» в пробе
 has() { awk -F '\t' -v key="$1" '$1 == key { print $2; exit }' /tmp/has; }
