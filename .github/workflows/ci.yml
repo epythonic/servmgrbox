@@ -1,0 +1,89 @@
+# Проверка каждой отправки в репозиторий: линтер, тесты и сборка интерфейса, форматирование,
+# clippy без предупреждений, модульные тесты и сценарии серверных скриптов
+# (запись файлов, включение файрвола) в контейнерах. Живые тесты против SSH-серверов здесь не запускаются:
+# им нужны тестовые серверы из scripts/alpine-ssh-test-servers.sh.
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Build, lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+
+      # Системные библиотеки, без которых Tauri не собирается на Linux.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Lint the interface
+        run: npm run lint
+
+      - name: Run the interface unit tests
+        run: npm test
+
+      # Сборка интерфейса идёт до Rust: Tauri при компиляции читает dist/.
+      - name: Type-check and build the interface
+        run: npm run build
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  remote-writes:
+    name: Server write scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Скрипты записи проверяются в контейнерах Alpine (BusyBox) и Debian.
+      - name: Run the script scenarios
+        run: ./scripts/test-remote-writes.sh
+
+      # Скрипт включения файрвола проверяется с настоящим UFW; контейнеру для
+      # этого даётся право NET_ADMIN.
+      - name: Run the firewall scenarios
+        run: ./scripts/test-firewall.sh
+
+      # Удаление пользователей и смена групп; одному сценарию нужно право
+      # SYS_ADMIN, чтобы смонтировать tmpfs внутри контейнера.
+      - name: Run the account scenarios
+        run: ./scripts/test-accounts.sh
+      - name: Run the access scenarios
+        run: ./scripts/test-access.sh

@@ -1,0 +1,8 @@
+# Работает, пока её не остановят.
+[Unit]
+Description=Test service that runs
+[Service]
+ExecStart=/bin/sleep infinity
+ExecReload=/bin/true
+[Install]
+WantedBy=multi-user.target

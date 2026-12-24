@@ -1,31 +1,55 @@
+mod accounts;
+mod authorized_keys;
+mod compose;
+mod container_runtime;
+mod containers;
 mod credentials;
+mod cron_jobs;
+mod cron_schedule;
 mod disk;
+mod file_browser;
+mod file_editor;
+mod file_failure;
+mod file_transfer;
+mod firewall;
+mod known_hosts;
 mod log_stream;
+mod logs;
+mod migrations;
 mod models;
-mod providers;
+mod overview;
+mod packages;
+mod paging;
+mod ports;
+mod processes;
+mod remote_write;
+mod services;
 mod ssh;
 mod storage;
+mod sudo;
 mod terminal;
 mod tier3;
 mod tunnels;
+mod workspace;
 
 use log_stream::LogSessions;
 use models::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Runtime, State, WebviewWindow,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Runtime, State,
+    WebviewWindow,
 };
 use terminal::TerminalSessions;
 use zeroize::Zeroizing;
 
-/// Structured error payloads serialized over the Tauri IPC boundary. Control
-/// flow (credential prompts, host-key review) is expressed as a typed `kind`
-/// instead of prose prefixes the frontend has to scrape out of strings —
-/// remote output can never forge one of these variants.
+/// Ошибка, которая уходит в интерфейс через границу Tauri IPC. Управление
+/// потоком (запрос пароля, проверка ключа хоста) выражено типизированным
+/// полем `kind`, а не текстовыми префиксами, которые интерфейсу пришлось бы
+/// вылавливать из строк: вывод сервера не может подделать ни один вариант.
 #[derive(Debug, Clone, Serialize)]
 #[serde(
     tag = "kind",
@@ -62,6 +86,18 @@ pub(crate) enum AppError {
         paths: Vec<String>,
         count: usize,
     },
+    /// Операция отменена до того, как что-либо изменила на сервере.
+    Cancelled {
+        message: String,
+    },
+    /// Подключиться не удалось; шаг, на котором подключение прервалось,
+    /// назначен самим приложением. В `Box`, чтобы редкая и крупная причина
+    /// не увеличивала ответ каждой команды.
+    ConnectionFailed(Box<ssh::ConnectionFailure>),
+    /// Отказ в действии с файлом сервера; причину назначило приложение.
+    FileFailed(file_failure::FileFailure),
+    /// Отказ в действии со службой сервера; причину назначило приложение.
+    ServiceFailed(services::ServiceFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -92,6 +128,20 @@ struct UploadConflictPayload {
 
 impl From<String> for AppError {
     fn from(value: String) -> Self {
+        // Сравнение целиком: текст с сервера, в котором эти слова встречаются
+        // внутри другого сообщения, отменой не считается.
+        if value == ssh::OPERATION_CANCELLED {
+            return AppError::Cancelled { message: value };
+        }
+        if let Some(failure) = ssh::ConnectionFailure::parse(&value) {
+            return AppError::ConnectionFailed(Box::new(failure));
+        }
+        if let Some(failure) = file_failure::FileFailure::parse(&value) {
+            return AppError::FileFailed(failure);
+        }
+        if let Some(failure) = services::ServiceFailure::parse(&value) {
+            return AppError::ServiceFailed(failure);
+        }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
                 return AppError::HostKeyMismatch {
@@ -121,7 +171,9 @@ impl From<String> for AppError {
                 };
             }
         }
-        const MARKERS: [(&str, fn(String) -> AppError); 3] = [
+        /// Строит типизированную ошибку из текста после служебной отметки.
+        type FromMarker = fn(String) -> AppError;
+        const MARKERS: [(&str, FromMarker); 3] = [
             ("MASTER_PASSWORD_SETUP_REQUIRED:", |message| {
                 AppError::MasterPasswordSetupRequired { message }
             }),
@@ -155,7 +207,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn open(data_path: PathBuf) -> Result<Self, String> {
+    /// Открывает данные приложения из его папки.
+    fn open(data_path: &Path) -> Result<Self, StartupError> {
         Ok(Self {
             store: storage::Store::open(
                 &data_path.join("servmgrbox.sqlite3"),
@@ -165,6 +218,40 @@ impl AppState {
             log_streams: Arc::new(Mutex::new(HashMap::new())),
         })
     }
+}
+
+/// Ошибка, с которой приложение запустилось; `None`, если данные открылись.
+struct StartupStatus(Option<StartupError>);
+
+/// Первая команда интерфейса: можно ли работать дальше. Если вернулась ошибка,
+/// состояния приложения нет, и другие команды вызывать нельзя.
+#[tauri::command]
+fn get_startup_error(status: State<'_, StartupStatus>) -> Option<StartupError> {
+    status.0.clone()
+}
+
+/// Вкладки, открытые в прошлый раз.
+#[tauri::command(async)]
+fn get_workspace(state: State<'_, AppState>) -> Result<WorkspaceState, AppError> {
+    Ok(workspace::load(&state.store)?)
+}
+
+/// Сохраняет открытые вкладки, заменяя прежние.
+#[tauri::command(async)]
+fn save_workspace(state: State<'_, AppState>, workspace: WorkspaceState) -> Result<(), AppError> {
+    Ok(workspace::save(&state.store, &workspace)?)
+}
+
+/// Настройки вида: язык, тема, масштаб, дерево.
+#[tauri::command(async)]
+fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, AppError> {
+    Ok(workspace::load_settings(&state.store)?)
+}
+
+/// Сохраняет настройки вида, заменяя прежние.
+#[tauri::command(async)]
+fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), AppError> {
+    Ok(workspace::save_settings(&state.store, &settings)?)
 }
 
 #[tauri::command(async)]
@@ -230,12 +317,13 @@ fn save_server(
         .as_deref()
         .and_then(|id| state.store.get_server(id).ok());
     let saved = state.store.save_server(&draft)?;
-    // Connectivity changes invalidate this server and every profile routed
-    // through it. Metadata-only edits must not disturb unrelated activity.
+    // Изменение параметров подключения сбрасывает соединения этого сервера и
+    // всех профилей, идущих через него. Правка одних метаданных не должна
+    // мешать посторонней работе.
     let changed = credentials_changed
-        || !previous
+        || previous
             .as_ref()
-            .is_some_and(|old| ssh::profile_key(old) == ssh::profile_key(&saved));
+            .is_none_or(|old| ssh::profile_key(old) != ssh::profile_key(&saved));
     let invalidated_server_ids = if changed {
         let affected = affected_server_ids(&state.store, &saved.id)?;
         close_server_activity(&state, &affected)?;
@@ -305,27 +393,30 @@ fn duplicate_server(
     Ok(state.store.duplicate_server(&server_id)?)
 }
 
+/// Список задач cron подключённого пользователя и системных задач.
 #[tauri::command(async)]
 fn get_cron_jobs(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<CronJob>, AppError> {
-    Ok(providers::cron_jobs(
+    Ok(cron_jobs::cron_jobs(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// Добавляет или изменяет задачу в личном crontab пользователя. Остальные
+/// строки crontab не меняются; при расхождении с сервером ничего не пишется.
 #[tauri::command(async)]
 fn save_cron_job(
     state: State<'_, AppState>,
     server_id: String,
     input: CronJobInput,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(providers::save_cron_job(
+) -> Result<CronWriteResult, AppError> {
+    Ok(cron_jobs::save_cron_job(
         &state.store,
         &server_id,
         &input,
@@ -333,6 +424,7 @@ fn save_cron_job(
     )?)
 }
 
+/// Включает, отключает или удаляет задачу в личном crontab пользователя.
 #[tauri::command(async)]
 fn cron_action(
     state: State<'_, AppState>,
@@ -340,8 +432,8 @@ fn cron_action(
     id: String,
     action: String,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(providers::cron_action(
+) -> Result<CronWriteResult, AppError> {
+    Ok(cron_jobs::cron_action(
         &state.store,
         &server_id,
         &id,
@@ -360,7 +452,7 @@ fn get_packages(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<PackagePage, AppError> {
-    Ok(providers::packages(
+    Ok(packages::packages(
         &state.store,
         &server_id,
         &query,
@@ -378,7 +470,7 @@ fn get_package_details(
     name: String,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::package_details(
+    Ok(packages::package_details(
         &state.store,
         &server_id,
         &name,
@@ -394,7 +486,7 @@ fn package_action(
     name: Option<String>,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::package_action(
+    Ok(packages::package_action(
         &state.store,
         &server_id,
         &action,
@@ -403,19 +495,21 @@ fn package_action(
     )?)
 }
 
+/// Читает пользователей и группы сервера.
 #[tauri::command(async)]
 fn get_accounts(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<AccountSnapshot, AppError> {
-    Ok(providers::accounts(
+    Ok(accounts::accounts(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// Создаёт пользователя и, если задан, ставит ему пароль.
 #[tauri::command(async)]
 fn create_user(
     state: State<'_, AppState>,
@@ -423,7 +517,7 @@ fn create_user(
     input: UserCreateInput,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::create_user(
+    Ok(accounts::create_user(
         &state.store,
         &server_id,
         &input,
@@ -431,6 +525,65 @@ fn create_user(
     )?)
 }
 
+/// Описывает, что удалится вместе с учётной записью; ничего не меняет.
+#[tauri::command(async)]
+fn account_delete_plan(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    operation_id: Option<String>,
+) -> Result<AccountDeletePlan, AppError> {
+    Ok(accounts::delete_plan(
+        &state.store,
+        &server_id,
+        &name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет учётную запись по показанному плану; домашний каталог стирает
+/// только с `erase_home`.
+#[tauri::command(async)]
+fn delete_account(
+    state: State<'_, AppState>,
+    server_id: String,
+    plan: AccountDeletePlan,
+    erase_home: bool,
+    operation_id: Option<String>,
+) -> Result<AccountActionResult, AppError> {
+    Ok(accounts::delete_user(
+        &state.store,
+        &server_id,
+        &plan,
+        erase_home,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Заменяет дополнительные группы пользователя, если на сервере сейчас
+/// `expected`.
+#[tauri::command(async)]
+fn set_account_groups(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    expected: Vec<String>,
+    groups: Vec<String>,
+    confirm_admin_loss: Option<bool>,
+    operation_id: Option<String>,
+) -> Result<AccountActionResult, AppError> {
+    Ok(accounts::set_groups(
+        &state.store,
+        &server_id,
+        &name,
+        &expected,
+        &groups,
+        confirm_admin_loss.unwrap_or(false),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Простое действие: блокировка, оболочка входа, создание и удаление группы.
 #[tauri::command(async)]
 fn account_action(
     state: State<'_, AppState>,
@@ -439,8 +592,8 @@ fn account_action(
     name: String,
     value: Option<String>,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(providers::account_action(
+) -> Result<AccountActionResult, AppError> {
+    Ok(accounts::action(
         &state.store,
         &server_id,
         &action,
@@ -450,6 +603,7 @@ fn account_action(
     )?)
 }
 
+/// Ставит пользователю новый пароль.
 #[tauri::command(async)]
 fn reset_user_password(
     state: State<'_, AppState>,
@@ -459,7 +613,7 @@ fn reset_user_password(
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
     let password = Zeroizing::new(password);
-    Ok(providers::reset_user_password(
+    Ok(accounts::reset_user_password(
         &state.store,
         &server_id,
         &name,
@@ -474,13 +628,17 @@ fn get_compose_projects(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<ComposeProject>, AppError> {
-    Ok(tier3::compose_projects(
+    Ok(compose::compose_projects(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "параметры приходят из интерфейса по одному; структурой они станут при переходе экрана на Vue (docs/AUDIT.md, шаг 5)"
+)]
 #[tauri::command(async)]
 fn compose_action(
     state: State<'_, AppState>,
@@ -493,32 +651,57 @@ fn compose_action(
     lines: Option<u32>,
     since: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(tier3::compose_action(
+    Ok(compose::compose_action(
         &state.store,
         &server_id,
-        &path,
-        &action,
-        service.as_deref(),
-        command.as_deref(),
+        &compose::ComposeRequest {
+            path: &path,
+            action: &action,
+            service: service.as_deref(),
+            command: command.as_deref(),
+            lines,
+            since: since.as_deref(),
+        },
         operation_id.as_deref(),
-        lines,
-        since.as_deref(),
     )?)
 }
 
+/// Состояние файрвола сервера для раздела Firewall.
 #[tauri::command(async)]
 fn get_firewall(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<FirewallSnapshot, AppError> {
-    Ok(tier3::firewall(
+    Ok(firewall::snapshot(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// План включения файрвола: порт SSH и правило, которое будет добавлено.
+/// На сервере ничего не меняет.
+#[tauri::command(async)]
+fn firewall_enable_plan(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<FirewallEnablePlan, AppError> {
+    Ok(firewall::enable_plan(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Включает или выключает файрвол либо ставит правило для порта.
+/// `expected_ssh_port` — порт из плана, показанного пользователю;
+/// `confirm_ssh_port` — отдельное согласие на запрет порта SSH.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "аргументы команды Tauri приходят из интерфейса по одному и сразу собираются в firewall::Request"
+)]
 #[tauri::command(async)]
 fn firewall_action(
     state: State<'_, AppState>,
@@ -527,15 +710,22 @@ fn firewall_action(
     port: Option<u32>,
     protocol: Option<String>,
     source: Option<String>,
+    expected_ssh_port: Option<u32>,
+    confirm_ssh_port: Option<bool>,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(tier3::firewall_action(
-        &state.store,
-        &server_id,
+) -> Result<FirewallActionResult, AppError> {
+    let request = firewall::Request::parse(
         &action,
         port,
         protocol.as_deref(),
         source.as_deref(),
+        expected_ssh_port,
+        confirm_ssh_port.unwrap_or(false),
+    )?;
+    Ok(firewall::action(
+        &state.store,
+        &server_id,
+        &request,
         operation_id.as_deref(),
     )?)
 }
@@ -546,26 +736,38 @@ fn get_authorized_keys(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<AuthorizedKey>, AppError> {
-    Ok(tier3::authorized_keys(
+    Ok(authorized_keys::authorized_keys(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// Добавляет или удаляет ключ в `authorized_keys`. Для `add` передаётся
+/// текст ключа в `key`, для `remove` — идентификатор строки в `id`, как он
+/// пришёл в списке ключей. Удаление последнего ключа возвращает `LastKey` и
+/// ничего не пишет, пока вызов не повторён с `confirm_last`: интерфейс обязан
+/// спросить пользователя отдельно.
 #[tauri::command(async)]
 fn authorized_key_action(
     state: State<'_, AppState>,
     server_id: String,
     action: String,
-    key: String,
+    key: Option<String>,
+    id: Option<String>,
+    confirm_last: Option<bool>,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(tier3::authorized_key_action(
+) -> Result<KeyActionResult, AppError> {
+    let action = match (action.as_str(), key.as_deref(), id.as_deref()) {
+        ("add", Some(key), _) => authorized_keys::KeyAction::Add { key },
+        ("remove", _, Some(id)) => authorized_keys::KeyAction::Remove { id },
+        _ => return Err("Invalid SSH key action".to_string().into()),
+    };
+    Ok(authorized_keys::authorized_key_action(
         &state.store,
         &server_id,
-        &action,
-        &key,
+        action,
+        confirm_last.unwrap_or(false),
         operation_id.as_deref(),
     )?)
 }
@@ -683,7 +885,7 @@ fn connect_server(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ServerConnection, AppError> {
-    Ok(providers::connect(
+    Ok(overview::connect(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -724,13 +926,14 @@ fn accept_host_key(
     )?)
 }
 
+/// Обзор сервера одним ответом для экрана «Обзор».
 #[tauri::command(async)]
-fn get_dashboard(
+fn get_overview(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<Vec<DashboardCard>, AppError> {
-    Ok(providers::dashboard(
+) -> Result<ServerOverview, AppError> {
+    Ok(overview::overview(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -771,7 +974,7 @@ fn get_processes(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<Page<ProcessInfo>, AppError> {
-    Ok(providers::processes(
+    Ok(processes::processes(
         &state.store,
         &server_id,
         offset,
@@ -788,7 +991,7 @@ fn signal_process(
     force: bool,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::signal_process(
+    Ok(processes::signal_process(
         &state.store,
         &server_id,
         pid,
@@ -797,31 +1000,32 @@ fn signal_process(
     )?)
 }
 
+/// Все службы systemd сервера с состоянием автозапуска, упавшие первыми.
+/// `keep` — экземпляры шаблонов, которые показать, даже если systemd их выгрузил.
 #[tauri::command(async)]
-fn get_services(
+fn list_services(
     state: State<'_, AppState>,
     server_id: String,
-    offset: usize,
-    limit: usize,
+    keep: Vec<String>,
     operation_id: Option<String>,
-) -> Result<Page<ServiceInfo>, AppError> {
-    Ok(providers::services(
+) -> Result<ServiceList, AppError> {
+    Ok(services::list_services(
         &state.store,
         &server_id,
-        offset,
-        limit,
+        &keep,
         operation_id.as_deref(),
     )?)
 }
 
+/// Сведения об одной службе и последние строки её журнала.
 #[tauri::command(async)]
-fn get_service_details(
+fn read_service(
     state: State<'_, AppState>,
     server_id: String,
     service: String,
     operation_id: Option<String>,
-) -> Result<ServiceDetails, AppError> {
-    Ok(providers::service_details(
+) -> Result<ServiceProfile, AppError> {
+    Ok(services::read_service(
         &state.store,
         &server_id,
         &service,
@@ -829,19 +1033,24 @@ fn get_service_details(
     )?)
 }
 
+/// Действие со службой от root. Возвращает её состояние после действия;
+/// остановить или выключить службу, через которую подключено приложение,
+/// можно только с `access_loss_accepted`.
 #[tauri::command(async)]
-fn service_action(
+fn run_service_action(
     state: State<'_, AppState>,
     server_id: String,
     service: String,
-    action: String,
+    action: ServiceAction,
+    access_loss_accepted: bool,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(providers::service_action(
+) -> Result<ServiceProfile, AppError> {
+    Ok(services::run_service_action(
         &state.store,
         &server_id,
         &service,
-        &action,
+        action,
+        access_loss_accepted,
         operation_id.as_deref(),
     )?)
 }
@@ -855,7 +1064,7 @@ fn get_docker(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<DockerPage, AppError> {
-    Ok(providers::docker_snapshot(
+    Ok(containers::docker_snapshot(
         &state.store,
         &server_id,
         &section,
@@ -873,7 +1082,7 @@ fn docker_action(
     target: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::docker_action(
+    Ok(containers::docker_action(
         &state.store,
         &server_id,
         &action,
@@ -889,7 +1098,7 @@ fn container_exec(
     container: String,
     operation_id: Option<String>,
 ) -> Result<ContainerExec, AppError> {
-    Ok(providers::container_exec(
+    Ok(containers::container_exec(
         &state.store,
         &server_id,
         &container,
@@ -905,7 +1114,7 @@ fn docker_inspect(
     kind: String,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::docker_inspect(
+    Ok(containers::docker_inspect(
         &state.store,
         &server_id,
         &target,
@@ -921,7 +1130,7 @@ fn docker_pull(
     image: String,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::docker_pull(
+    Ok(containers::docker_pull(
         &state.store,
         &server_id,
         &image,
@@ -936,7 +1145,7 @@ fn docker_create(
     input: DockerCreateInput,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::docker_create(
+    Ok(containers::docker_create(
         &state.store,
         &server_id,
         &input,
@@ -951,7 +1160,7 @@ fn get_logs(
     request: LogsRequest,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(providers::logs(
+    Ok(logs::logs(
         &state.store,
         &server_id,
         &request,
@@ -965,7 +1174,7 @@ fn get_log_files(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<String>, AppError> {
-    Ok(providers::log_files(
+    Ok(logs::log_files(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -999,7 +1208,7 @@ fn get_ports(
     limit: usize,
     operation_id: Option<String>,
 ) -> Result<Page<PortInfo>, AppError> {
-    Ok(providers::ports(
+    Ok(ports::ports(
         &state.store,
         &server_id,
         offset,
@@ -1008,14 +1217,56 @@ fn get_ports(
     )?)
 }
 
+/// Открывает текстовый файл сервера в редакторе: текст с LF, вид переводов
+/// строки и SHA-256 прочитанной версии для последующего сохранения.
 #[tauri::command(async)]
-fn list_remote_files(
+fn read_remote_file(
     state: State<'_, AppState>,
     server_id: String,
-    request: RemotePathRequest,
+    path: String,
     operation_id: Option<String>,
-) -> Result<Page<RemoteFile>, AppError> {
-    Ok(providers::list_files(
+) -> Result<RemoteFileContent, AppError> {
+    Ok(file_editor::read_file(
+        &state.store,
+        &server_id,
+        &path,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Сохраняет файл из редактора. `expected_sha256` — версия, которую читал
+/// редактор (`None`, если файла не было): при расхождении возвращается
+/// `Changed`, и файл на сервере остаётся нетронутым.
+#[tauri::command(async)]
+fn write_remote_file(
+    state: State<'_, AppState>,
+    server_id: String,
+    path: String,
+    content: String,
+    line_ending: LineEnding,
+    expected_sha256: Option<String>,
+    operation_id: Option<String>,
+) -> Result<RemoteWriteResult, AppError> {
+    Ok(file_editor::write_file(
+        &state.store,
+        &server_id,
+        &path,
+        &content,
+        line_ending,
+        expected_sha256.as_deref(),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Страница папки сервера в запрошенном порядке, со счётом по всей папке.
+#[tauri::command(async)]
+fn list_remote_folder(
+    state: State<'_, AppState>,
+    server_id: String,
+    request: FolderRequest,
+    operation_id: Option<String>,
+) -> Result<FolderPage, AppError> {
+    Ok(file_browser::list_folder(
         &state.store,
         &server_id,
         &request,
@@ -1023,59 +1274,105 @@ fn list_remote_files(
     )?)
 }
 
+/// Создаёт папку; занятое имя — отказ, существующее не меняется.
 #[tauri::command(async)]
-fn read_remote_file(
+fn create_remote_folder(
     state: State<'_, AppState>,
     server_id: String,
     path: String,
-    operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(providers::read_file(
-        &state.store,
-        &server_id,
-        &path,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn write_remote_file(
-    state: State<'_, AppState>,
-    server_id: String,
-    path: String,
-    content: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::write_file(
+    Ok(file_browser::create_folder(
         &state.store,
         &server_id,
         &path,
-        &content,
         operation_id.as_deref(),
     )?)
 }
 
+/// Создаёт пустой файл; занятое имя — отказ, существующее не меняется.
 #[tauri::command(async)]
-fn remote_file_action(
+fn create_remote_file(
     state: State<'_, AppState>,
     server_id: String,
-    action: String,
     path: String,
-    target: Option<String>,
-    mode: Option<String>,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(providers::file_action(
+    Ok(file_browser::create_file(
         &state.store,
         &server_id,
-        &action,
         &path,
-        target,
-        mode,
         operation_id.as_deref(),
     )?)
 }
 
+/// Меняет имя записи внутри её папки; занятое имя — отказ.
+#[tauri::command(async)]
+fn rename_remote_path(
+    state: State<'_, AppState>,
+    server_id: String,
+    path: String,
+    new_name: String,
+    operation_id: Option<String>,
+) -> Result<(), AppError> {
+    Ok(file_browser::rename_path(
+        &state.store,
+        &server_id,
+        &path,
+        &new_name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет файлы и папки с содержимым. Необратимо; итог говорит, сколько
+/// удалено и на чём действие остановилось.
+#[tauri::command(async)]
+fn delete_remote_paths(
+    state: State<'_, AppState>,
+    server_id: String,
+    paths: Vec<String>,
+    operation_id: Option<String>,
+) -> Result<BatchOutcome, AppError> {
+    Ok(file_browser::delete_paths(
+        &state.store,
+        &server_id,
+        &paths,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Меняет права, владельца и группу записей; пустое значение — «не менять».
+/// Владелец меняется от root.
+#[tauri::command(async)]
+fn change_remote_access(
+    state: State<'_, AppState>,
+    server_id: String,
+    paths: Vec<String>,
+    mode: String,
+    owner: String,
+    group: String,
+    operation_id: Option<String>,
+) -> Result<BatchOutcome, AppError> {
+    Ok(file_browser::change_access(
+        &state.store,
+        &server_id,
+        &paths,
+        &mode,
+        &owner,
+        &group,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Отправляет интерфейсу сообщение о ходе передачи файлов. Сбой отправки не
+/// прерывает передачу: итог вернёт сама команда.
+fn emit_transfer_progress(app: &AppHandle, progress: &TransferProgress) {
+    let _ = app.emit("transfer-progress", progress);
+}
+
+/// Загружает локальный файл или папку в каталог сервера; папка ложится в
+/// подкаталог со своим именем. Без `overwrite` совпадающие файлы дают ошибку
+/// `uploadConflict`, и на сервер ничего не пишется.
 #[tauri::command(async)]
 fn upload_path(
     app: AppHandle,
@@ -1086,17 +1383,19 @@ fn upload_path(
     overwrite: bool,
     operation_id: Option<String>,
 ) -> Result<TransferProgress, AppError> {
-    Ok(providers::upload_path(
+    Ok(file_transfer::upload_path(
         &state.store,
         &server_id,
         &local_path,
         &remote_path,
         overwrite,
-        app,
+        &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
     )?)
 }
 
+/// Скачивает файл или папку с сервера. Существующее локальное назначение не
+/// заменяется.
 #[tauri::command(async)]
 fn download_path(
     app: AppHandle,
@@ -1106,12 +1405,12 @@ fn download_path(
     local_path: String,
     operation_id: Option<String>,
 ) -> Result<TransferProgress, AppError> {
-    Ok(providers::download_path(
+    Ok(file_transfer::download_path(
         &state.store,
         &server_id,
         &remote_path,
         &local_path,
-        app,
+        &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
     )?)
 }
@@ -1123,8 +1422,8 @@ fn cancel_operation(operation_id: String) -> Result<(), AppError> {
 
 #[tauri::command(async)]
 fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<(), AppError> {
-    // Explicit disconnect also closes independent forwarding sessions for this profile.
-    // Tunnel definitions remain saved and can be started again later.
+    // Явное отключение закрывает и отдельные сеансы проброса портов этого
+    // профиля. Описания туннелей остаются сохранёнными, их можно запустить снова.
     for tunnel in state.store.list_tunnels(&server_id)? {
         tunnels::stop(&tunnel.id)?;
     }
@@ -1355,6 +1654,105 @@ fn monitor_for_window<R: Runtime>(window: &WebviewWindow<R>) -> Option<tauri::Mo
         })
 }
 
+/// Идентификатор пункта меню «Завершить».
+#[cfg(target_os = "macos")]
+const QUIT_MENU_ITEM: &str = "quit";
+
+/// Пункт меню «Завершить»: интерфейс подписывает его на своём языке.
+#[cfg(target_os = "macos")]
+struct QuitMenuItem(tauri::menu::MenuItem<tauri::Wry>);
+
+/// Ставит меню приложения на macOS. Оно повторяет стандартное, кроме пункта
+/// «Завершить»: стандартный завершает программу сразу, не спрашивая окно, и
+/// действие, которое идёт на сервере, обрывалось бы без предупреждения. Свой
+/// пункт просит окно закрыться, и интерфейс успевает задать вопрос. Завершение
+/// из Dock и при выходе из системы по-прежнему вопроса не задаёт.
+#[cfg(target_os = "macos")]
+fn install_app_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    let handle = app.handle();
+    let name = handle.package_info().name.clone();
+    let quit = MenuItem::with_id(
+        handle,
+        QUIT_MENU_ITEM,
+        format!("Quit {name}"),
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+    let application = Submenu::with_items(
+        handle,
+        &name,
+        true,
+        &[
+            &PredefinedMenuItem::about(handle, None, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::services(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::hide(handle, None)?,
+            &PredefinedMenuItem::hide_others(handle, None)?,
+            &PredefinedMenuItem::show_all(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &quit,
+        ],
+    )?;
+    // Без меню правки в окне не работают Cmd+C, Cmd+V и Cmd+Z.
+    let edit = Submenu::with_items(
+        handle,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(handle, None)?,
+            &PredefinedMenuItem::redo(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::cut(handle, None)?,
+            &PredefinedMenuItem::copy(handle, None)?,
+            &PredefinedMenuItem::paste(handle, None)?,
+            &PredefinedMenuItem::select_all(handle, None)?,
+        ],
+    )?;
+    let window = Submenu::with_items(
+        handle,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(handle, None)?,
+            &PredefinedMenuItem::maximize(handle, None)?,
+            &PredefinedMenuItem::fullscreen(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::close_window(handle, None)?,
+        ],
+    )?;
+    app.set_menu(Menu::with_items(handle, &[&application, &edit, &window])?)?;
+    app.manage(QuitMenuItem(quit));
+    app.on_menu_event(|app, event| {
+        if event.id().as_ref() != QUIT_MENU_ITEM {
+            return;
+        }
+        match app.get_webview_window("main") {
+            // Окно получает обычный запрос закрытия и может отказать.
+            Some(window) => {
+                let _ = window.close();
+            }
+            None => app.exit(0),
+        }
+    });
+    Ok(())
+}
+
+/// Подписывает пункт меню «Завершить» на языке интерфейса. Меню приложения
+/// есть только в macOS; в остальных системах команда ничего не делает.
+#[tauri::command]
+fn set_quit_label(app: AppHandle, label: String) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    if let Some(item) = app.try_state::<QuitMenuItem>() {
+        item.0.set_text(label).map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, label);
+    Ok(())
+}
+
 fn fit_initial_window_to_work_area<R: Runtime>(window: &WebviewWindow<R>) {
     let Some(monitor) = monitor_for_window(window) else {
         return;
@@ -1420,8 +1818,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_local_data_dir()?;
-            let state = AppState::open(data_dir).map_err(std::io::Error::other)?;
-            app.manage(state);
+            // Окно открывается и без данных: в нём интерфейс объясняет, что
+            // случилось. Остальные команды он в этом случае не вызывает.
+            let startup_error = match AppState::open(&data_dir) {
+                Ok(state) => {
+                    app.manage(state);
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            app.manage(StartupStatus(startup_error));
+            #[cfg(target_os = "macos")]
+            install_app_menu(app)?;
             if let Some(window) = app.get_webview_window("main") {
                 fit_initial_window_to_work_area(&window);
                 window.show()?;
@@ -1429,6 +1837,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_startup_error,
+            set_quit_label,
+            get_workspace,
+            save_workspace,
+            get_settings,
+            save_settings,
             get_credential_status,
             unlock_credentials,
             change_master_password,
@@ -1442,14 +1856,14 @@ pub fn run() {
             connect_server,
             replace_host_key,
             accept_host_key,
-            get_dashboard,
+            get_overview,
             get_disk_snapshot,
             get_disk_varlog,
             get_processes,
             signal_process,
-            get_services,
-            get_service_details,
-            service_action,
+            list_services,
+            read_service,
+            run_service_action,
             get_cron_jobs,
             save_cron_job,
             cron_action,
@@ -1458,11 +1872,15 @@ pub fn run() {
             package_action,
             get_accounts,
             create_user,
+            account_delete_plan,
+            delete_account,
+            set_account_groups,
             account_action,
             reset_user_password,
             get_compose_projects,
             compose_action,
             get_firewall,
+            firewall_enable_plan,
             firewall_action,
             get_authorized_keys,
             authorized_key_action,
@@ -1489,10 +1907,14 @@ pub fn run() {
             start_log_stream,
             close_log_stream,
             get_ports,
-            list_remote_files,
             read_remote_file,
             write_remote_file,
-            remote_file_action,
+            list_remote_folder,
+            create_remote_folder,
+            create_remote_file,
+            rename_remote_path,
+            delete_remote_paths,
+            change_remote_access,
             upload_path,
             download_path,
             start_terminal,
@@ -1502,4 +1924,89 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running servmgrbox application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Отказ в действии с файлом доходит до интерфейса вариантом с причиной,
+    /// а пометка в середине чужого текста остаётся обычной ошибкой.
+    #[test]
+    fn a_file_failure_reaches_the_interface_with_its_reason() {
+        use file_failure::{FileFailure, FileReason};
+        let failure = FileFailure::new(FileReason::Exists, std::path::Path::new("/srv/a b"));
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(sent["kind"], "fileFailed");
+        assert_eq!(sent["reason"], "exists");
+        assert_eq!(sent["path"], "/srv/a b");
+        let inside = format!(
+            "ls: FILE_FAILED:{}",
+            r#"{"reason":"exists","path":"/","detail":""}"#
+        );
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ в действии со службой доходит до интерфейса причиной, а не текстом.
+    #[test]
+    fn a_service_failure_reaches_the_interface_with_its_reason() {
+        use services::{ServiceFailure, ServiceReason};
+        let failure = ServiceFailure::new(ServiceReason::AccessUnit, "ssh.service");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(sent["kind"], "serviceFailed");
+        assert_eq!(sent["reason"], "accessUnit");
+        assert_eq!(sent["unit"], "ssh.service");
+        let inside = format!(
+            "systemctl: SERVICE_FAILED:{}",
+            r#"{"reason":"notFound","unit":"x.service","detail":"","profile":null}"#
+        );
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отменой считается только сообщение, целиком равное служебному тексту
+    /// отмены. Текст, где те же слова пришли с сервера внутри другой ошибки,
+    /// остаётся обычной ошибкой и будет показан пользователю.
+    #[test]
+    fn only_the_exact_cancellation_message_becomes_the_cancelled_kind() {
+        assert!(matches!(
+            AppError::from(ssh::OPERATION_CANCELLED.to_string()),
+            AppError::Cancelled { .. }
+        ));
+        for text in [
+            "The server said: Operation cancelled",
+            "Operation cancelled by quota daemon",
+            "operation cancelled",
+        ] {
+            assert!(
+                matches!(AppError::from(text.to_string()), AppError::Message { .. }),
+                "{text}"
+            );
+        }
+    }
+
+    /// Сбой подключения доходит до интерфейса отдельным видом ошибки со своим
+    /// шагом; пометка не в начале текста и испорченная пометка — обычный текст.
+    #[test]
+    fn a_failed_connection_reaches_the_interface_with_its_step() {
+        let payload = serde_json::json!({
+            "step": "authentication", "server": "gate", "host": "10.0.0.1", "port": 22,
+            "detail": "HOST_KEY_UNKNOWN:{}", "target": "web", "message": "rejected",
+        });
+        let sent =
+            serde_json::to_value(AppError::from(format!("CONNECTION_FAILED:{payload}"))).unwrap();
+        assert_eq!(sent["kind"], "connectionFailed");
+        for (field, value) in payload.as_object().unwrap() {
+            assert_eq!(&sent[field], value, "{field}");
+        }
+        for text in [
+            format!("The server said: CONNECTION_FAILED:{payload}"),
+            "CONNECTION_FAILED:{\"step\":\"invented\"}".to_string(),
+            "CONNECTION_FAILED:".to_string(),
+        ] {
+            assert!(
+                matches!(AppError::from(text.clone()), AppError::Message { .. }),
+                "{text}"
+            );
+        }
+    }
 }

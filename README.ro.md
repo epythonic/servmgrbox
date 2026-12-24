@@ -18,8 +18,9 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
 ![Licență](https://img.shields.io/badge/licen%C8%9B%C4%83-MIT-FFC83D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-7-646CFF?style=flat-square&logo=vite&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
 [Funcții](#funcții) · [Cum funcționează](#cum-funcționează) · [Decizii](#decizii) · [Tehnologii](#tehnologii) · [Pornire rapidă](#pornire-rapidă) · [Dezvoltare](#dezvoltare) · [Structura](#structura) · [Foaie de parcurs](#foaie-de-parcurs) · [Licență](#licență)
@@ -57,7 +58,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Starea serverului</h3>
-      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran. Procese, servicii systemd, porturi deschise și conexiuni.
+      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese, servicii systemd, porturi deschise și conexiuni.
     </td>
     <td valign="top">
       <h3>Loguri</h3>
@@ -84,7 +85,7 @@ Aplicația detectează ce există pe server și explică ce lipsește. Este gân
 
 ```mermaid
 flowchart LR
-    U([Fereastra aplicației<br/>TypeScript, xterm.js]) -->|comenzi Tauri| B[Backend în Rust]
+    U([Fereastra aplicației<br/>Vue 3, TypeScript, xterm.js]) -->|comenzi Tauri| B[Backend în Rust]
     B -->|evenimente: terminal, loguri, transferuri| U
     B --> D[(SQLite<br/>profiluri, tuneluri, comenzi)]
     B --> V[(Fișierul cu secrete<br/>Argon2id, AES-256-GCM)]
@@ -93,7 +94,9 @@ flowchart LR
     B -->|SSH| J[Server intermediar] -->|SSH| S
 ```
 
-Interfața nu accesează direct rețeaua sau fișierele: totul trece prin comenzile backendului. Cererile obișnuite către un server folosesc o conexiune comună, iar terminalele, logurile în timp real și tunelurile își deschid propriile conexiuni.
+Interfața nu accesează direct rețeaua sau fișierele: totul trece prin comenzile backendului. Cererile obișnuite către un server folosesc o conexiune comună, iar terminalele, logurile în timp real și tunelurile își deschid propriile conexiuni. Lucrul de durată — transferul de fișiere, operațiile cu pachete, Compose, descărcarea imaginilor, comenzile salvate și cele rapide — merge pe o a doua conexiune și nu ține ecranele pe loc.
+
+Fiecare comandă trimisă unui server este o operație separată. O citire de care nu mai este nevoie se anulează singură; acțiunile și transferurile de fișiere așteaptă în coada serverului lor și nu se anulează când părăsiți ecranul. Lista operațiilor arată ce rulează, ce așteaptă și cum s-a încheiat fiecare, iar închiderea unei file sau a ferestrei în timp ce ceva rulează întreabă mai întâi.
 
 ### Conectare și drepturi
 
@@ -110,7 +113,9 @@ flowchart LR
     Z --> X
 ```
 
-Parola sudo este trimisă prin stdin și nu apare în lista de procese a serverului. Argumentele comenzilor sunt protejate prin ghilimele, iar dimensiunea răspunsului este limitată.
+Aplicația află dacă are nevoie de root înainte de a acționa, așa că o comandă care modifică ceva rulează o singură dată. Parola sudo este verificată mai întâi printr-o comandă separată; este trimisă prin stdin și nu apare în lista de procese a serverului. Argumentele comenzilor sunt protejate prin ghilimele, iar dimensiunea răspunsului este limitată.
+
+Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: ambele vin cu GNU coreutils și cu BusyBox. Shell-ul de autentificare al utilizatorului poate fi oricare, inclusiv csh. Cheile și cron nu au nevoie de programe suplimentare.
 
 ## Decizii
 
@@ -118,7 +123,7 @@ Parola sudo este trimisă prin stdin și nu apare în lista de procese a serveru
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfață în TypeScript, fără framework | Puține dependențe, compilare simplă | Fiecare schimbare redesenează tot ecranul, iar `main.ts` a crescut mult: urmează să fie împărțit |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele și serviciile sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -129,9 +134,9 @@ Parola sudo este trimisă prin stdin și nu apare în lista de procese a serveru
 | --- | --- |
 | Aplicație | Tauri 2 |
 | Backend | Rust 1.88+, `ssh2` (libssh2) |
-| Interfață | TypeScript 5.9, Vite 7, xterm.js, CSS simplu |
+| Interfață | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, CSS simplu |
 | Stocare | SQLite (`rusqlite`), fișierul cu secrete: Argon2id și AES-256-GCM |
-| Verificare | `tsc`, `cargo check`, servere de test Alpine în Docker |
+| Verificare | `tsc`, `cargo check`, `cargo test`, containere Alpine și Debian în Docker |
 
 ## Pornire rapidă
 
@@ -159,11 +164,19 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 ## Dezvoltare
 
 ```bash
-npm run check                                            # interfața și verificarea Rust
-cargo clippy --manifest-path src-tauri/Cargo.toml        # linter Rust
+npm run check                                            # linter, teste și build pentru interfață, verificarea Rust
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # linter Rust, ca în CI
+cargo test --manifest-path src-tauri/Cargo.toml          # teste unitare Rust
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe serverele SSH de test
+./scripts/test-remote-writes.sh                          # scripturile de scriere pe server, în Docker
+./scripts/test-firewall.sh                               # scriptul de firewall cu UFW, în Docker
+./scripts/test-accounts.sh                               # scripturile pentru utilizatori și grupuri, în Docker
+./scripts/test-access.sh                                 # scripturile care verifică drepturile din timp, în Docker
 ```
 
-Deocamdată aproape că nu există teste automate: `cargo test --manifest-path src-tauri/Cargo.toml` verifică doar marcajele cron. Restul verificați-l pe serverele de test.
+Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`.
+
+Carcasa, dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. Funcțiile care nu au nevoie de fereastră sunt verificate de `npm test`, iar limitele dintre straturi de `npm run lint`. Restul verificați-l pe serverele de test.
 
 Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. Serverbox, aplicația originală, își ține datele în alt dosar, așa că cele două nu se influențează.
 
@@ -174,25 +187,51 @@ Logourile sunt în `docs/brand/`, pictogramele aplicației în `src-tauri/icons/
 ```text
 servmgrbox/
 ├── src/                      # interfața
-│   ├── main.ts               # ecrane, stare, tratarea acțiunilor
-│   ├── app/                  # apelarea comenzilor, formatare, file, liste
-│   ├── types.ts              # tipurile răspunsurilor backendului
-│   └── styles.css            # stiluri, teme deschisă și întunecată
+│   ├── main.ts               # punctul de intrare
+│   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, paleta, bara operațiilor
+│   ├── features/             # secțiuni în Vue: sumarul, fișierele, serviciile, lista serverelor, setări
+│   ├── shared/               # comenzile backendului și tipurile răspunsurilor, sesiunile serverelor, coada operațiilor, componente comune, funcții, dicționare ru și en
+│   ├── styles/               # teme și stiluri de bază
+│   └── legacy/               # ecranele vechi și puntea către ele; trec la Vue pe rând
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră, import din ~/.ssh/config
-│   │   ├── ssh.rs            # conexiuni, cheile serverelor, executarea comenzilor, sudo
-│   │   ├── providers.rs      # sumar, procese, servicii, fișiere, Docker, cron, pachete, utilizatori, loguri
-│   │   ├── tier3.rs          # Compose, firewall, chei SSH, actualizări, acțiuni rapide
+│   │   ├── ssh.rs            # conexiuni, verificarea cheii serverului, executarea comenzilor
+│   │   ├── known_hosts.rs    # fișierul cu cheile serverelor, comun cu OpenSSH
+│   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
+│   │   ├── container_runtime.rs  # Docker sau Podman și drepturile necesare
+│   │   ├── remote_write.rs   # înlocuirea sigură a fișierelor pe server
+│   │   ├── scripts/          # scripturi POSIX sh care rulează pe server
+│   │   ├── file_failure.rs   # motivul pentru care o acțiune asupra unui fișier a fost refuzată
+│   │   ├── file_editor.rs    # editorul de fișiere: citirea și salvarea textului
+│   │   ├── file_transfer.rs  # încărcarea și descărcarea fișierelor și dosarelor
+│   │   ├── cron_jobs.rs      # sarcini cron
+│   │   ├── cron_schedule.rs  # verificarea programărilor cron, următoarea rulare
+│   │   ├── authorized_keys.rs # chei SSH
+│   │   ├── overview.rs       # conectarea și sumarul
+│   │   ├── processes.rs      # procese
+│   │   ├── services.rs       # servicii systemd
+│   │   ├── packages.rs       # pachete APT
+│   │   ├── containers.rs     # containere, imagini, volume și rețele Docker și Podman
+│   │   ├── logs.rs           # jurnale de sistem, containere și fișiere
+│   │   ├── ports.rs          # porturi deschise
+│   │   ├── file_browser.rs   # lista fișierelor și acțiuni asupra lor
+│   │   ├── paging.rs         # împărțirea listelor lungi în pagini
+│   │   ├── firewall.rs       # firewall: activare cu revenire automată, reguli
+│   │   ├── accounts.rs       # utilizatori și grupuri
+│   │   ├── compose.rs        # proiecte Docker Compose
+│   │   ├── tier3.rs          # actualizări, acțiuni rapide
 │   │   ├── disk.rs           # analiza spațiului pe disc
 │   │   ├── terminal.rs       # terminale
 │   │   ├── log_stream.rs     # loguri în timp real
 │   │   ├── tunnels.rs        # tuneluri și SOCKS5
 │   │   ├── credentials.rs    # secrete criptate
+│   │   ├── migrations.rs     # actualizarea schemei bazei de date, pas cu pas
+│   │   ├── workspace.rs      # filele deschise și setările de aspect
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # modele de date
 │   └── icons/                # pictogramele aplicației
-├── scripts/                  # servere SSH de test în Docker
+├── scripts/                  # servere SSH de test, verificarea scripturilor de scriere în Docker, scenarii de interfață
 └── docs/
     ├── AUDIT.md              # erorile găsite și planul de lucru (în rusă)
     ├── brand/                # logouri, simbol, imagini pentru linkuri
@@ -204,11 +243,12 @@ servmgrbox/
 - [x] Auditul codului original
 - [x] Curățenie, logo și README proprii
 - [x] Nume și identificator proprii
-- [ ] Actualizarea dependențelor cu vulnerabilități cunoscute
+- [x] Actualizarea dependențelor cu vulnerabilități cunoscute
 - [ ] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
-- [ ] SOCKS5 pe macOS: acum nu funcționează
+- [x] SOCKS5 pe macOS
 - [ ] Teste automate și CI
-- [ ] Împărțirea `main.ts` și `providers.rs` în module
+- [x] Împărțirea `providers.rs` în module
+- [ ] Mutarea interfeței pe Vue 3, ecran cu ecran
 - [ ] Programe de instalare proprii
 
 Detaliile și ordinea lucrărilor sunt în [raportul de audit](docs/AUDIT.md).

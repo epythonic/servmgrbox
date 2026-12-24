@@ -1,0 +1,102 @@
+/**
+ * Разделы сервера и дерево, в котором они показаны.
+ *
+ * Имена разделов сохраняются в базе вместе с вкладками, поэтому
+ * переименовывать их нельзя: старая вкладка откроется на «Обзоре».
+ */
+import type { ServerCapabilities } from "./api/models";
+import type { IconName } from "./ui/icon-paths";
+
+/** Чего может не быть на сервере, чтобы раздел работал. */
+export type Requirement = "systemd" | "cron" | "apt" | "containers" | "networkTool";
+
+/** Описание раздела: значок и то, без чего он не открывается. */
+interface SectionDefinition {
+  icon: IconName;
+  needs?: Requirement;
+}
+
+/** Все разделы. Порядок показа задаёт `navigation`. */
+export const sections = {
+  overview: { icon: "dashboard" },
+  terminal: { icon: "terminal" },
+  processes: { icon: "processes" },
+  services: { icon: "services", needs: "systemd" },
+  cron: { icon: "cron", needs: "cron" },
+  packages: { icon: "packages", needs: "apt" },
+  maintenance: { icon: "wrench" },
+  files: { icon: "folder" },
+  disk: { icon: "disk" },
+  containers: { icon: "docker", needs: "containers" },
+  images: { icon: "layers", needs: "containers" },
+  volumes: { icon: "drum", needs: "containers" },
+  "container-networks": { icon: "network", needs: "containers" },
+  compose: { icon: "stack", needs: "containers" },
+  sockets: { icon: "network", needs: "networkTool" },
+  firewall: { icon: "shield" },
+  tunnels: { icon: "tunnel" },
+  users: { icon: "users" },
+  "ssh-keys": { icon: "key" },
+  security: { icon: "download" },
+  logs: { icon: "logs" },
+  commands: { icon: "terminalSmall" },
+} as const satisfies Record<string, SectionDefinition>;
+
+/** Имя раздела. */
+export type SectionId = keyof typeof sections;
+
+/** Имя группы разделов. */
+export type GroupId = "system" | "storage" | "container-platform" | "network" | "access";
+
+/** Верхний уровень дерева: раздел сам по себе или группа. */
+export type NavigationItem =
+  | { kind: "section"; id: SectionId }
+  | { kind: "group"; id: GroupId; icon: IconName; children: readonly SectionId[] };
+
+/** Дерево разделов сверху вниз. */
+export const navigation: readonly NavigationItem[] = [
+  { kind: "section", id: "overview" },
+  { kind: "section", id: "terminal" },
+  { kind: "group", id: "system", icon: "cpu", children: ["processes", "services", "cron", "packages", "maintenance"] },
+  { kind: "group", id: "storage", icon: "files", children: ["files", "disk"] },
+  { kind: "group", id: "container-platform", icon: "docker", children: ["containers", "images", "volumes", "container-networks", "compose"] },
+  { kind: "group", id: "network", icon: "network", children: ["sockets", "firewall", "tunnels"] },
+  { kind: "group", id: "access", icon: "users", children: ["users", "ssh-keys", "security"] },
+  { kind: "section", id: "logs" },
+  { kind: "section", id: "commands" },
+];
+
+/** Раздел, на котором открывается новая вкладка. */
+export const defaultSection: SectionId = "overview";
+
+/** Проверяет имя раздела, прочитанное из базы: его могла записать другая версия. */
+export function isSectionId(value: string): value is SectionId {
+  return Object.hasOwn(sections, value);
+}
+
+/** Группа, в которой лежит раздел; `null` для раздела верхнего уровня. */
+export function groupOf(section: SectionId): GroupId | null {
+  for (const item of navigation) {
+    if (item.kind === "group" && item.children.includes(section)) return item.id;
+  }
+  return null;
+}
+
+/** Есть ли на сервере то, что нужно разделу. */
+const available: Record<Requirement, (capabilities: ServerCapabilities) => boolean> = {
+  systemd: (capabilities) => capabilities.systemd,
+  cron: (capabilities) => capabilities.cron,
+  apt: (capabilities) => capabilities.packageManager === "apt-get",
+  containers: (capabilities) => capabilities.docker || capabilities.podman,
+  networkTool: (capabilities) => Boolean(capabilities.networkTool),
+};
+
+/**
+ * Чего не хватает серверу, чтобы открыть раздел; `null`, если раздел доступен
+ * или возможности сервера ещё не известны.
+ */
+export function missingRequirement(section: SectionId, capabilities: ServerCapabilities | null): Requirement | null {
+  const definition: SectionDefinition = sections[section];
+  if (!capabilities || !definition.needs) return null;
+  return available[definition.needs](capabilities) ? null : definition.needs;
+}

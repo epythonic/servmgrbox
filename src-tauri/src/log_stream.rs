@@ -1,10 +1,14 @@
+//! Живые журналы: новые строки передаются в интерфейс событиями, пока
+//! пользователь не закроет просмотр.
+//!
+//! Команду чтения собирает `logs.rs`. У каждого просмотра своё соединение и
+//! свой поток.
+
+use crate::logs;
 use crate::models::{LogStreamEvent, LogStreamRequest, LogStreamStarted};
-use crate::providers;
-use crate::ssh::{
-    command_error, is_permission_error, quote_shell, sudo_password_input, validate_sudo_password,
-    SshClient, KEEPALIVE_INTERVAL_SECONDS,
-};
+use crate::ssh::{command_error, is_permission_error, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
+use crate::sudo::root_access;
 use ssh2::{ErrorCode, ExtendedData};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -13,23 +17,27 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
+/// Пауза, когда новых данных нет.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Пауза перед повтором неудачной проверки связи.
 const KEEPALIVE_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// После стольких неудач подряд связь считается потерянной.
 const MAX_KEEPALIVE_FAILURES: u8 = 3;
-const ACCESS_STATUS_MARKER: &str = "__SERVMGRBOX_LOG_ACCESS_STATUS__";
-const UID_MARKER: &str = "__SERVMGRBOX_LOG_UID__";
-const PASSWORDLESS_SUDO_MARKER: &str = "__SERVMGRBOX_LOG_PASSWORDLESS_SUDO__";
 
+/// Открытый просмотр журнала.
 #[derive(Clone)]
 pub struct LogSession {
     server_id: String,
+    /// Сообщение сюда завершает поток просмотра.
     close: mpsc::Sender<()>,
 }
 
+/// Открытые просмотры по идентификатору, который выбрал интерфейс.
 pub type LogSessions = Arc<Mutex<HashMap<String, LogSession>>>;
 
+/// Открывает просмотр журнала. Права выясняет отдельная команда, которая ничего
+/// не меняет; сама команда чтения запускается один раз, при нужде от root.
 pub fn start(
     app: AppHandle,
     store: Store,
@@ -41,51 +49,23 @@ pub fn start(
         .to_string();
     let profile = store.get_server(&request.server_id)?;
     let mut client = SshClient::connect_with_cancellation(&profile, None, &store)?;
-    let direct_command =
-        providers::log_command(&mut client, &profile, &store, &request.logs, true)?;
-    let access_command =
-        providers::log_access_command(&mut client, &profile, &store, &request.logs)?;
-    let probe_command = format!(
-        "( {access_command} ); access_status=$?; printf '\\n{ACCESS_STATUS_MARKER}\\t%s\\n' \"$access_status\"; printf '{UID_MARKER}\\t%s\\n' \"$(id -u 2>/dev/null)\"; if sudo -n true >/dev/null 2>&1; then printf '{PASSWORDLESS_SUDO_MARKER}\\ttrue\\n'; else printf '{PASSWORDLESS_SUDO_MARKER}\\tfalse\\n'; fi"
-    );
-    let access = client.exec(&probe_command)?;
-    let access_status = probe_value(&access.stdout, ACCESS_STATUS_MARKER)
-        .and_then(|value| value.parse::<i32>().ok())
-        .ok_or_else(|| "The server returned an invalid live-log access probe".to_string())?;
-    let mut sudo_password = None;
-    let command = if access_status == 0 {
-        direct_command
-    } else if is_permission_error(&access) {
-        if probe_value(&access.stdout, UID_MARKER) == Some("0") {
-            direct_command
-        } else if probe_value(&access.stdout, PASSWORDLESS_SUDO_MARKER) == Some("true") {
-            format!("sudo -n sh -c {}", quote_shell(&direct_command))
-        } else {
-            let password =
-                Zeroizing::new(store.get_secret(&profile.id, "sudo-password")?.ok_or_else(
-                    || {
-                        "Live logs need sudo. Add a sudo password to the server connection first."
-                            .to_string()
-                    },
-                )?);
-            validate_sudo_password(&mut client, &password)?;
-            sudo_password = Some(password);
-            format!(
-                "LC_ALL=C sudo -S -k -p '' sh -c {}",
-                quote_shell(&direct_command)
-            )
-        }
+    let direct_command = logs::log_command(&mut client, &profile, &store, &request.logs, true)?;
+    let access_command = logs::log_access_command(&mut client, &profile, &store, &request.logs)?;
+    let probe = client.exec(&access_command)?;
+    let (command, input) = if probe.exit_code == 0 {
+        (direct_command, None)
+    } else if is_permission_error(&probe) {
+        root_access(&mut client, &profile, &store)?.wrap(&direct_command, None)
     } else {
-        return Err(command_error(&access));
+        return Err(command_error(&probe));
     };
     let mut channel = client.open_channel()?;
     channel
         .exec(&command)
         .map_err(|error| format!("Could not start live logs: {error}"))?;
-    if let Some(password) = sudo_password.as_ref() {
-        let input = sudo_password_input(&password, &[]);
+    if let Some(input) = input {
         channel
-            .write_all(input.as_slice())
+            .write_all(&input)
             .map_err(|error| format!("Could not send the sudo password for live logs: {error}"))?;
         channel
             .send_eof()
@@ -190,12 +170,7 @@ pub fn start(
     })
 }
 
-fn probe_value<'a>(output: &'a str, marker: &str) -> Option<&'a str> {
-    output
-        .lines()
-        .find_map(|line| line.strip_prefix(marker)?.strip_prefix('\t'))
-}
-
+/// Просит закончить просмотр. Уже закрытый не считается ошибкой.
 pub fn close(sessions: &LogSessions, session_id: &str) -> Result<(), String> {
     if let Some(sender) = sessions
         .lock()
@@ -208,6 +183,7 @@ pub fn close(sessions: &LogSessions, session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Просит закончить все просмотры одного сервера.
 pub fn close_server(sessions: &LogSessions, server_id: &str) {
     let senders = sessions
         .lock()
@@ -225,6 +201,7 @@ pub fn close_server(sessions: &LogSessions, server_id: &str) {
     }
 }
 
+/// Просит закончить все просмотры.
 pub fn close_all(sessions: &LogSessions) {
     let senders = sessions
         .lock()
@@ -241,6 +218,8 @@ pub fn close_all(sessions: &LogSessions) {
     }
 }
 
+/// Отправляет интерфейсу полученный текст. Символ, пришедший не целиком, ждёт в
+/// `pending` следующей порции; неверные байты заменяются.
 fn emit_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>, data: &[u8]) {
     pending.extend_from_slice(data);
     let mut output = String::new();
@@ -278,6 +257,7 @@ fn emit_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>, data: &[u
     }
 }
 
+/// Отправляет остаток `pending` в конце просмотра.
 fn flush_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>) {
     if pending.is_empty() {
         return;

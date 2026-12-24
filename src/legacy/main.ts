@@ -1,0 +1,2948 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { Terminal, type ITheme } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { SerializeAddon } from "@xterm/addon-serialize";
+import { icon } from "./icons";
+import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
+import { failureServer, isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
+import { capabilitiesOf, closeAllSessions, closeSession, disconnectSession, isConnected, openSession, sessionOf } from "../shared/api/sessions";
+import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
+import { connectLegacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved } from "./bridge";
+import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
+import { sectionOf, viewOf } from "./sections";
+import type { SectionId } from "../shared/sections";
+import { renderErrorView, renderUnsupportedView } from "./static-views";
+import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput } from "./format";
+import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
+import type {
+  AppStateSnapshot,
+  AccountActionResult,
+  AccountDeletePlan,
+  AccountSnapshot,
+  ContainerInfo,
+  ContainerExec,
+  CronJob,
+  CredentialStatus,
+  DiskExplorerSnapshot,
+  DockerPage,
+  DockerSnapshot,
+  LargestDirectory,
+  Page,
+  PackageInfo,
+  PackagePage,
+  ProcessInfo,
+  CronWriteResult,
+  KeyActionResult,
+  ServerCapabilities,
+  ServerProfile,
+  ServerSaveResult,
+  SshConfigEntry,
+  TerminalEvent,
+  LogStreamStarted,
+  TerminalStarted,
+  TerminalTab,
+  ComposeProject,
+  FirewallActionResult,
+  FirewallEnablePlan,
+  FirewallSnapshot,
+  AuthorizedKey,
+  SecuritySnapshot,
+  SavedCommand,
+  TunnelConfig,
+  TunnelStatus,
+  CommandResult,
+} from "../shared/api/models";
+import "./styles.css";
+
+/** Узел старого кода. Каркас помещает его в свою область содержимого. */
+const root = document.createElement("div");
+root.id = "legacy";
+root.lang = "en";
+
+let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConfigEntries: [] };
+let activeServerId: string | null = null;
+// До первого показа раздела значение ничего не значит: старый код показывает
+// только то, что назвал каркас.
+let activeView: View = "processes";
+let loading = true;
+let errorMessage = "";
+let modal: ModalKind = null;
+/**
+ * Окна, которые заслонил вопрос о ключе сервера или мастер-пароле, снизу
+ * вверх. Вопрос может прийти от фоновой операции, когда открыт редактор или
+ * форма: после ответа заслонённое окно возвращается на экран.
+ */
+let modalsBehind: Exclude<ModalKind, null>[] = [];
+/**
+ * Формы, в которые пользователь что-то ввёл и ещё не отправил. Набранное в них
+ * переживает перерисовку экрана: её может вызвать и чужая фоновая операция.
+ */
+const changedForms = new Set<string>();
+/** Черновики форм, окно которых заслонено вопросом. */
+let heldDrafts: FormDraft[] = [];
+let editingServer: ServerProfile | null = null;
+let credentialStatus: CredentialStatus = { configured: false, unlocked: false };
+let masterPasswordPrompt: { mode: MasterPasswordPromptMode; error: string } | null = null;
+let masterPasswordWaiter: Promise<string | null> | null = null;
+let finishMasterPasswordWaiter: ((value: string | null) => void) | null = null;
+let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string; allowEmpty?: boolean; multiline?: boolean; choices?: string[] } | null = null;
+let finishTextInputWaiter: ((value: string | null) => void) | null = null;
+let appDialogPrompt: { title: string; message: string; kind: "info" | "warning"; confirmLabel: string; cancelLabel?: string } | null = null;
+/** Ответ на вопрос: согласие, вторая кнопка или закрытие окна крестиком и клавишей Escape. */
+type AppDialogAnswer = "accept" | "decline" | "dismiss";
+let finishAppDialogWaiter: ((value: AppDialogAnswer) => void) | null = null;
+let appToast: { message: string; kind: "success" | "info" } | null = null;
+let appToastTimer: number | undefined;
+/** Вопрос о ключе сервера. `serverId` — сервер операции, которой нужен ответ: открыт может быть другой. */
+let hostKeyPrompt: { mismatch?: HostKeyMismatch; unknown?: HostKeyUnknown; error: string; serverId: string } | null = null;
+let hostKeyWaiter: Promise<boolean> | null = null;
+let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
+let credentialSettingsError = "";
+let credentialSettingsNotice = "";
+let processes: ProcessInfo[] = [];
+let diskSnapshot: DiskExplorerSnapshot | null = null;
+let diskTab: DiskTab = "mounts";
+let diskVarLog: LargestDirectory[] | null = null;
+let diskVarLogLoading = false;
+let docker: DockerSnapshot | null = null;
+let containerPlatformTab: ContainerPlatformTab = "runtime";
+let dockerTab: DockerSection = "containers";
+let dockerLoaded: Record<DockerSection, boolean> = { containers: false, images: false, volumes: false, networks: false };
+let dockerHasMore: Record<DockerSection, boolean> = { containers: false, images: false, volumes: false, networks: false };
+let composeScaleProject: ComposeProject | null = null;
+let containerLogViewer: LogViewerState | null = null;
+let shouldScrollToContainerLogs = false;
+let inspectText = "";
+let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
+let discoveredLogFiles: string[] = [];
+let ports: import("../shared/api/models").PortInfo[] = [];
+let cronJobs: CronJob[] = [];
+let editingCron: CronJob | null = null;
+let packagePage: PackagePage | null = null;
+let packageQuery = "";
+let packageUpgradesOnly = false;
+let packageDetailsText = "";
+let accounts: AccountSnapshot | null = null;
+let accountTab: "users" | "groups" = "users";
+let administrationTab: AdministrationTab = "firewall";
+let composeProjects: ComposeProject[] = [];
+let composeProjectsServerId: string | null = null;
+let firewallSnapshot: FirewallSnapshot | null = null;
+let authorizedKeys: AuthorizedKey[] = [];
+let securitySnapshot: SecuritySnapshot | null = null;
+let savedCommands: SavedCommand[] = [];
+let editingCommand: SavedCommand | null = null;
+let tunnels: TunnelConfig[] = [];
+let tunnelStatuses: TunnelStatus[] = [];
+let editingTunnel: TunnelConfig | null = null;
+let commandResults: CommandResult[] = [];
+let shouldScrollToCommandResults = false;
+let passwordUser = "";
+let processesHasMore = false;
+let portsHaveMore = false;
+/** Причина, по которой задачу cron не удалось сохранить; показывается внутри формы. */
+let cronFormError = "";
+/** Введённое в форму cron: переживает перерисовку, пока форма открыта. */
+let cronDraft: { schedule: string; command: string; enabled: boolean } | null = null;
+let refreshTimer: number | undefined;
+let terminalTabs: TerminalTab[] = [];
+let activeTerminalTabId: string | null = null;
+const activeTerminalTabByServer = new Map<string, string>();
+let terminal: Terminal | null = null;
+let fitAddon: FitAddon | null = null;
+let serializeAddon: SerializeAddon | null = null;
+let terminalMountTabId: string | null = null;
+let terminalUnlisteners: UnlistenFn[] = [];
+const terminalInputChains = new Map<string, Promise<void>>();
+let navigationVersion = 0;
+let viewTransition: { serverId: string; view: View; version: number } | null = null;
+let renderedLocation = "";
+const viewScrollPositions = new Map<string, number>();
+
+const PROCESS_PAGE_SIZE = 100;
+const PORT_PAGE_SIZE = 150;
+const DOCKER_PAGE_SIZE = 60;
+const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
+
+function renderLogLineOptions(selected: number): string {
+  return LOG_LINE_OPTIONS.map((value) => `<option value="${value}" ${selected === value ? "selected" : ""}>${value}</option>`).join("");
+}
+
+function renderLogSinceOptions(selected: string): string {
+  return `<option value="" ${!selected ? "selected" : ""}>Any time</option><option value="1 hour ago" ${selected === "1 hour ago" ? "selected" : ""}>Last hour</option><option value="today" ${selected === "today" ? "selected" : ""}>Today</option>`;
+}
+
+const activeServer = (): ServerProfile | undefined => snapshot.servers.find((server) => server.id === activeServerId);
+const activeCapabilities = (): ServerCapabilities | null => (activeServerId ? capabilitiesOf(activeServerId) : null);
+const hasInteractiveSession = (serverId = activeServerId): boolean => Boolean(serverId) && terminalTabs.some((tab) => tab.serverId === serverId && Boolean(tab.sessionId) && !tab.closed);
+const activeTerminalTabs = (): TerminalTab[] => terminalTabs.filter((tab) => tab.serverId === activeServerId);
+const activeServerIsConnected = (): boolean => Boolean(activeServerId && (isConnected(activeServerId) || hasInteractiveSession(activeServerId)));
+
+function errorKind(error: unknown): string | null {
+  const structured = error !== null && typeof error === "object" ? (error as { kind?: unknown }) : null;
+  return structured && typeof structured.kind === "string" ? structured.kind : null;
+}
+
+/** Открывает окно вопроса поверх того, что открыто сейчас. */
+function openQuestionModal(kind: "host-key" | "master-password"): void {
+  if (modal && modal !== kind) modalsBehind.push(modal);
+  modal = kind;
+}
+
+/** Закрывает окно вопроса и возвращает на экран то, что он заслонил. */
+function closeQuestionModal(): void {
+  modal = modalsBehind.pop() ?? null;
+}
+
+/**
+ * Закрывает окно формы после её действия. Действие могло идти долго: за это
+ * время форму могли закрыть и открыть другое окно или получить вопрос от
+ * другой операции. Чужое окно остаётся на месте; закрыть вопрос значило бы
+ * оставить без ответа всех, кто его ждёт.
+ */
+function closeOwnModal(kind: Exclude<ModalKind, null>): void {
+  if (modal === kind) modal = null;
+  else modalsBehind = modalsBehind.filter((behind) => behind !== kind);
+}
+
+function requestHostKeyDecision(mismatch: HostKeyMismatch, serverId: string): Promise<boolean> {
+  if (hostKeyWaiter) return hostKeyWaiter;
+  hostKeyPrompt = { mismatch, error: "", serverId };
+  openQuestionModal("host-key");
+  errorMessage = "";
+  hostKeyWaiter = new Promise<boolean>((resolve) => { finishHostKeyWaiter = resolve; });
+  render();
+  return hostKeyWaiter;
+}
+
+function requestHostKeyTrust(unknown: HostKeyUnknown, serverId: string): Promise<boolean> {
+  if (hostKeyWaiter) return hostKeyWaiter;
+  hostKeyPrompt = { unknown, error: "", serverId };
+  openQuestionModal("host-key");
+  errorMessage = "";
+  hostKeyWaiter = new Promise<boolean>((resolve) => { finishHostKeyWaiter = resolve; });
+  render();
+  return hostKeyWaiter;
+}
+
+function finishHostKeyPrompt(trust: boolean): void {
+  const finish = finishHostKeyWaiter;
+  finishHostKeyWaiter = null;
+  hostKeyWaiter = null;
+  hostKeyPrompt = null;
+  closeQuestionModal();
+  render();
+  finish?.(trust);
+}
+
+function credentialPromptMode(error: unknown): MasterPasswordPromptMode {
+  return errorKind(error) === "masterPasswordSetupRequired" ? "setup" : "unlock";
+}
+
+function requestMasterPassword(mode: MasterPasswordPromptMode, error = ""): Promise<string | null> {
+  if (masterPasswordWaiter) return masterPasswordWaiter;
+  masterPasswordPrompt = { mode, error };
+  openQuestionModal("master-password");
+  errorMessage = "";
+  masterPasswordWaiter = new Promise<string | null>((resolve) => { finishMasterPasswordWaiter = resolve; });
+  render();
+  window.setTimeout(() => root.querySelector<HTMLInputElement>('form[data-form="master-password"] input')?.focus(), 0);
+  return masterPasswordWaiter;
+}
+
+function finishMasterPasswordPrompt(value: string | null): void {
+  const finish = finishMasterPasswordWaiter;
+  finishMasterPasswordWaiter = null;
+  masterPasswordWaiter = null;
+  masterPasswordPrompt = null;
+  closeQuestionModal();
+  render();
+  finish?.(value);
+}
+
+async function unlockForCredentialError(error: unknown): Promise<void> {
+  const mode = credentialPromptMode(error);
+  let promptError = "";
+  while (true) {
+    const password = await requestMasterPassword(mode, promptError);
+    if (password === null) throw new OperationCancelledError();
+    try {
+      credentialStatus = await invoke<CredentialStatus>("unlock_credentials", { masterPassword: password });
+      return;
+    } catch (unlockError) {
+      if (errorKind(unlockError) === "masterPasswordInvalid") {
+        promptError = "That master password did not unlock the local credential vault. Try again.";
+        continue;
+      }
+      throw unlockError;
+    }
+  }
+}
+
+const { cancelCurrentOperation, invokeCommand, screenOperation } = createCommandClient({
+  // Команда могла успеть выполниться: показанный список уже не обязан быть верным.
+  onInterrupted: (serverId) => { if (serverId === activeServerId) void loadActiveView(); },
+  render: (serverId) => { if (!serverId || serverId === activeServerId) render(); },
+});
+setPrompts({ unlock: unlockForCredentialError, trustHostKey: requestHostKeyTrust, replaceHostKey: requestHostKeyDecision });
+
+/** Чем занят показанный экран: его чтение или действие его сервера. */
+const activeOperation = (): ActiveOperation | null => screenOperation(activeServerId);
+
+/**
+ * Показывает ошибку на открытом экране. Неудача действия, начатого на другом
+ * сервере, сюда не попадает: уход с сервера действие не отменяет, и его ошибка
+ * уже стоит в списке операций под именем своего сервера.
+ */
+function setError(error: unknown): void {
+  if (error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled")) return;
+  const owner = failureServer(error);
+  if (owner !== undefined && owner !== activeServerId) return;
+  errorMessage = errorText(error);
+  render();
+}
+
+function clearRefreshTimer(): void {
+  if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
+  refreshTimer = undefined;
+}
+
+function resetPaginationState(): void {
+  processesHasMore = false;
+  portsHaveMore = false;
+  dockerLoaded = { containers: false, images: false, volumes: false, networks: false };
+  dockerHasMore = { containers: false, images: false, volumes: false, networks: false };
+}
+
+function clearContainerLogs(): void {
+  if (containerLogViewer?.streamId) void invoke("close_log_stream", { sessionId: containerLogViewer.streamId }).catch(() => undefined);
+  containerLogViewer = null;
+  shouldScrollToContainerLogs = false;
+}
+
+function createLogViewer(target: LogTarget, lines: number): LogViewerState {
+  return { target, text: "", lines, since: "", query: "", severity: "all", following: false, status: "idle" };
+}
+
+function viewRequestIsCurrent(serverId: string, view: View, version: number): boolean {
+  return activeServerId === serverId && activeView === view && navigationVersion === version;
+}
+
+function viewTransitionIsCurrent(): boolean {
+  return Boolean(viewTransition && viewRequestIsCurrent(viewTransition.serverId, viewTransition.view, viewTransition.version));
+}
+
+function shortId(value: string): string { return value.slice(0, 12); }
+
+function scrollPanelIntoView(selector: string): boolean {
+  const content = root.querySelector<HTMLElement>(".content-area");
+  const panel = root.querySelector<HTMLElement>(selector);
+  if (!content || !panel) return false;
+  const contentRect = content.getBoundingClientRect();
+  const panelRect = panel.getBoundingClientRect();
+  const targetTop = content.scrollTop + panelRect.top - contentRect.top - 18;
+  content.scrollTo({
+    top: Math.max(0, targetTop),
+    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+  });
+  return true;
+}
+
+function scrollContainerLogsIntoView(): boolean { return scrollPanelIntoView(".container-log-panel"); }
+
+function scrollCommandResultsIntoView(): boolean { return scrollPanelIntoView("[data-command-results]"); }
+
+function setCommandResults(results: CommandResult[], focus = true): void {
+  commandResults = results;
+  shouldScrollToCommandResults = focus && results.length > 0;
+}
+
+function clearCommandResults(): void {
+  commandResults = [];
+  shouldScrollToCommandResults = false;
+}
+
+function render(): void {
+  captureMountedTerminal();
+  const previousContent = root.querySelector<HTMLElement>(".content-area");
+  if (previousContent && renderedLocation) viewScrollPositions.set(renderedLocation, previousContent.scrollTop);
+  const nextLocation = activeServerId ? `${activeServerId}:${activeView}` : "";
+  const captured = captureDrafts(root, changedForms);
+  const drafts = [...captured, ...heldDrafts.filter((held) => !captured.some((draft) => draft.form === held.form))];
+  const focus = captureFocus(root);
+  root.innerHTML = `${activeServerId ? `<section class="content-area">${renderConnectedContent()}</section>` : ""}${renderOverlays()}`;
+  const kept = applyDrafts(root, drafts);
+  // Черновик формы, которой на экране нет, хранится, только пока её окно заслонено вопросом.
+  heldDrafts = modalsBehind.length ? drafts : [];
+  if (!modalsBehind.length) for (const name of changedForms) if (!kept.has(name)) changedForms.delete(name);
+  const nextContent = root.querySelector<HTMLElement>(".content-area");
+  if (nextContent) nextContent.scrollTop = viewScrollPositions.get(nextLocation) ?? 0;
+  if (shouldScrollToContainerLogs && nextContent) {
+    window.setTimeout(() => {
+      if (scrollContainerLogsIntoView()) shouldScrollToContainerLogs = false;
+    }, 0);
+  }
+  if (shouldScrollToCommandResults && nextContent) {
+    window.setTimeout(() => {
+      if (scrollCommandResultsIntoView()) shouldScrollToCommandResults = false;
+    }, 0);
+  }
+  enhanceSelects(root);
+  restoreFocus(root, focus);
+  renderedLocation = nextLocation;
+  if (activeServerId && activeView === "terminal" && !modal) window.setTimeout(() => mountTerminal(), 0);
+  publishState();
+}
+
+/** Сообщает каркасу всё, что он показывает о старом коде. */
+function publishState(): void {
+  publish({
+    ready: !loading,
+    error: activeServerId ? "" : errorMessage,
+    servers: snapshot.servers,
+    dialogOpen: Boolean(modal || appDialogPrompt),
+    location: activeServerId ? { serverId: activeServerId, section: sectionOf({ view: activeView, dockerTab, containerPlatformTab, administrationTab }) } : null,
+  });
+}
+
+/** Окна и сообщения поверх содержимого. Они видны и тогда, когда экран каркаса закрыл старый. */
+function renderOverlays(): string {
+  return `${modal ? renderModal() : ""}${appDialogPrompt ? renderAppDialog() : ""}${appToast ? renderAppToast() : ""}`;
+}
+
+function normalizedGroupName(groupName?: string): string {
+  return groupName?.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/gu, "").trim().replace(/\s+/gu, " ") ?? "";
+}
+
+/** Заголовок подраздела, который выбран в дереве каркаса; `null` для обычного раздела. */
+function subsectionTitle(): [string, string] | null {
+  if (activeView === "administration") {
+    const titles: Record<AdministrationTab, [string, string]> = {
+      firewall: ["Firewall", "Which ports this server accepts connections on."],
+      keys: ["SSH keys", "Who can sign in to this account without a password."],
+      security: ["Security updates", "Pending updates and the security posture of the server."],
+      actions: ["Maintenance", "Common actions for the whole server."],
+    };
+    return titles[administrationTab];
+  }
+  if (activeView !== "docker") return null;
+  if (containerPlatformTab === "compose") return ["Compose projects", "Applications described by Compose files."];
+  const titles: Record<DockerSection, [string, string]> = {
+    containers: ["Containers", "What is running, and what has stopped."],
+    images: ["Images", "Images stored on this server."],
+    volumes: ["Volumes", "Data that outlives containers."],
+    networks: ["Container networks", "Networks the containers are attached to."],
+  };
+  return titles[dockerTab];
+}
+
+function renderConnectedContent(): string {
+  const server = activeServer();
+  if (!server) return "";
+  const titles: Record<View, [string, string]> = {
+    terminal: ["Terminal", "A real interactive shell, one keystroke away."],
+    processes: ["Processes", "See what is using the machine right now."],
+    disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
+    docker: ["Container platform", "Runtime resources and Compose applications in one place."],
+    logs: ["System logs", "The recent story behind what is happening."],
+    network: ["Network sockets", "Listening ports and active connections."],
+    cron: ["Cron jobs", "Scheduled commands for this server."],
+    packages: ["Packages", "Installed software and pending APT upgrades."],
+    accounts: ["Users & groups", "Linux identities, access, and membership."],
+    administration: ["Administration", "Firewall, SSH access, security posture, and maintenance."],
+    commands: ["Saved commands", "Reusable commands for this server or your whole workspace."],
+    tunnels: ["SSH tunnels", "Local, remote, and SOCKS5 forwarding managed by servmgrbox."],
+  };
+  const [title, subtitle] = subsectionTitle() ?? titles[activeView];
+  return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions"><button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
+}
+
+function renderView(): string {
+  if (viewTransitionIsCurrent()) return renderViewLoading();
+  return errorMessage ? `${renderError()}${renderViewBody()}` : renderViewBody();
+}
+
+function renderViewBody(): string {
+  switch (activeView) {
+    case "terminal": return renderTerminal();
+    case "processes": return renderProcesses();
+    case "disk": return renderDisk();
+    case "docker": return renderDocker();
+    case "logs": return renderLogs();
+    case "network": return renderNetwork();
+    case "cron": return renderCron();
+    case "packages": return renderPackages();
+    case "accounts": return renderAccounts();
+    case "administration": return renderAdministration();
+    case "commands": return renderCommands();
+    case "tunnels": return renderTunnels();
+  }
+}
+
+function renderViewLoading(): string {
+  const server = activeServer();
+  const firstConnection = !activeServerIsConnected();
+  const title = activeOperation()?.label ?? (firstConnection ? "Establishing a secure connection…" : "Loading this view…");
+  const detail = firstConnection
+    ? `Connecting to ${server?.host ?? "the server"}. SSH can take a moment on the first connection.`
+    : `Reading fresh information from ${server?.host ?? "the server"}. You can switch views or cancel at any time.`;
+  return `<div class="view-loading" role="status" aria-live="polite" aria-busy="true"><div class="view-loading-card"><div class="view-loading-mark"><div class="spinner"></div>${icon("logo")}</div><div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(detail)}</p></div></div><div class="view-loading-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div></div>`;
+}
+
+function renderError(): string {
+  return renderErrorView(errorMessage);
+}
+
+function renderCollectionFooter(hasMore: boolean, loaded: number, noun: string): string {
+  if (!hasMore) return loaded ? `<div class="collection-footer"><span>All ${loaded} ${noun} loaded</span></div>` : "";
+  return `<div class="collection-footer"><span>${loaded} ${noun} loaded</span><button class="button button-quiet small-button" data-action="load-more" ${activeOperation() ? "disabled" : ""}>${activeOperation() ? "Loading…" : `Load more ${noun}`}</button></div>`;
+}
+
+function renderTerminal(): string {
+  const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
+  const tabs = activeTerminalTabs();
+  return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Container" : "SSH"} session closed` : current.command ? "Container exec · xterm" : "Interactive SSH · xterm"}</span>${current.closed ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
+}
+
+function renderProcesses(): string {
+  const rows = processes;
+  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Live process table</div><h2>${rows.length} processes loaded</h2><p>Refreshes every 5 seconds · sorted by CPU</p></div><div class="table-head-actions"><span class="status-badge status-live"><i></i>Auto refresh</span><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div></div><div class="table-scroll"><table><thead><tr><th>PID</th><th>Process / user</th><th>CPU</th><th>Memory</th><th>RSS</th><th>Runtime</th><th></th></tr></thead><tbody>${rows.length ? rows.map(renderProcessRow).join("") : `<tr><td colspan="7"><div class="empty-table">No processes were returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(processesHasMore, rows.length, "processes")}</section>`;
+}
+
+function renderProcessRow(process: ProcessInfo): string {
+  return `<tr><td><span class="mono muted-text">${process.pid}</span></td><td><div class="process-name"><strong title="${escapeHtml(process.command)}">${escapeHtml(process.command)}</strong><small>${escapeHtml(process.user)}</small></div></td><td><span class="metric-number ${process.cpuPercent > 70 ? "hot" : ""}">${process.cpuPercent.toFixed(1)}%</span></td><td><span class="metric-number">${process.memoryPercent.toFixed(1)}%</span></td><td class="muted-text">${formatBytes(process.rssBytes)}</td><td class="muted-text">${formatDuration(process.runtimeSeconds)}</td><td><div class="row-actions"><button class="row-action" data-process-action="term" data-pid="${process.pid}" title="Send SIGTERM">${icon("stop")}</button><button class="row-action danger" data-process-action="kill" data-pid="${process.pid}" title="Force kill">${icon("close")}</button></div></td></tr>`;
+}
+
+function parentPath(path: string): string { const value = path.replace(/\/$/, ""); const parent = value.slice(0, value.lastIndexOf("/")); return parent || "/"; }
+
+function diskMeterTone(percent: number): "coral" | "amber" | "sage" {
+  if (percent >= 90) return "coral";
+  if (percent >= 80) return "amber";
+  return "sage";
+}
+
+function renderDisk(): string {
+  if (!diskSnapshot) return renderViewLoading();
+  const { mounts, largestFiles, largestDirs, dockerUsage } = diskSnapshot;
+  if (diskTab === "docker" && !dockerUsage) diskTab = "mounts";
+  const tabs = [
+    ["mounts", "Mounts", `${mounts.length}`],
+    ["files", "Largest files", largestFiles.length ? `${largestFiles.length}` : "·"],
+    ["dirs", "Largest directories", largestDirs.length ? `${largestDirs.length}` : "·"],
+    ...(dockerUsage ? [["docker", "Docker disk", ""] as [DiskTab, string, string]] : []),
+    ["varlog", "/var/log", ""],
+  ] as Array<[DiskTab, string, string]>;
+  return `<section class="docker-workspace"><div class="subnav-tabs workspace-tabs container-platform-tabs">${tabs.map(([tab, label, count]) => `<button class="subnav-tab ${diskTab === tab ? "active" : ""}" data-disk-tab="${tab}">${label}${count ? ` <span>${count}</span>` : ""}</button>`).join("")}</div>${renderDiskTab()}</section>`;
+}
+
+function renderDiskTab(): string {
+  if (!diskSnapshot) return "";
+  switch (diskTab) {
+    case "mounts": return renderDiskMounts();
+    case "files": return renderDiskLargestFiles();
+    case "dirs": return renderDiskLargestDirs();
+    case "docker": return diskSnapshot.dockerUsage ? renderDockerDiskPanel(diskSnapshot.dockerUsage) : "";
+    case "varlog": return renderDiskVarLog();
+  }
+}
+
+function renderDiskMounts(): string {
+  const { mounts } = diskSnapshot!;
+  const inodeCell = (mount: (typeof mounts)[number]): string => {
+    if (mount.inodeTotal === undefined || mount.inodeUsed === undefined) return `<td class="muted-text">—</td>`;
+    const percent = mount.inodePercent ?? (mount.inodeTotal ? mount.inodeUsed / mount.inodeTotal * 100 : 0);
+    return `<td><div class="disk-inode-cell"><span class="metric-number ${percent >= 90 ? "hot" : ""}">${percent.toFixed(0)}%</span><small class="muted-text">${formatNumber(mount.inodeUsed)} / ${formatNumber(mount.inodeTotal)}</small></div></td>`;
+  };
+  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Mount overview</div><h2>${mounts.length} mounted filesystem${mounts.length === 1 ? "" : "s"}</h2><p>Sorted by how full each mount is. Inodes appear when the filesystem reports them.</p></div><span class="panel-note">snapshot</span></div>
+    ${mounts.length ? `<div class="table-scroll"><table><thead><tr><th>Mount</th><th>Filesystem</th><th>Usage</th><th>Used</th><th>Available</th><th>Inodes</th></tr></thead><tbody>${mounts.map((mount) => `<tr>
+      <td><div class="process-name wrap-anywhere"><strong title="${escapeHtml(mount.mount)}">${escapeHtml(mount.mount)}</strong><small>${diskMountKind(mount)}</small></div></td>
+      <td class="mono muted-text"><span class="file-path-text">${escapeHtml(mount.filesystem)}</span></td>
+      <td class="disk-usage-cell"><div class="disk-usage-inner">${meter(mount.percent, diskMeterTone(mount.percent))}<strong class="disk-percent ${mount.percent >= 90 ? "hot-text" : ""}">${mount.percent.toFixed(0)}%</strong></div></td>
+      <td class="muted-text">${formatBytes(mount.usedBytes)} <small>of ${formatBytes(mount.totalBytes)}</small></td>
+      <td class="muted-text">${formatBytes(mount.availableBytes)}</td>
+      ${inodeCell(mount)}
+    </tr>`).join("")}</tbody></table></div>` : `<div class="empty-table">Disk usage could not be read on this server.</div>`}
+  </section>`;
+}
+
+function renderDiskLargestFiles(): string {
+  const { largestFiles } = diskSnapshot!;
+  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Largest files</div><h2>${largestFiles.length ? `${largestFiles.length} largest files found` : "No large files reported"}</h2><p>Bounded scan of common high-consumption roots (/var, /opt, /srv, /home, /usr/local), four levels deep. Permission-restricted paths may be missed.</p></div></div>
+    ${largestFiles.length ? `<div class="table-scroll"><table><thead><tr><th>Path</th><th>Size</th><th>Modified</th><th></th></tr></thead><tbody>${largestFiles.map((file) => `<tr>
+      <td class="file-path-cell"><span class="mono file-path-text" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span></td>
+      <td><strong>${formatBytes(file.sizeBytes)}</strong></td>
+      <td class="muted-text">${file.modifiedAt ? formatDate(file.modifiedAt) : "—"}</td>
+      <td><div class="row-actions"><button class="row-action" data-disk-open-path="${escapeHtml(file.path)}" title="Open folder in Files">${icon("folder")}</button></div></td>
+    </tr>`).join("")}</tbody></table></div>` : `<div class="empty-table">No matching files were found in the scanned roots.</div>`}
+  </section>`;
+}
+
+function renderDiskLargestDirs(): string {
+  const { largestDirs } = diskSnapshot!;
+  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Largest directories</div><h2>${largestDirs.length ? `${largestDirs.length} largest directories found` : "No large directories reported"}</h2><p>Disk usage per directory tree, staying on one filesystem and three levels deep.</p></div></div>
+    ${largestDirs.length ? `<div class="table-scroll"><table><thead><tr><th>Path</th><th>Size</th><th>Depth</th><th></th></tr></thead><tbody>${largestDirs.map((dir) => `<tr>
+      <td class="file-path-cell"><span class="mono file-path-text" title="${escapeHtml(dir.path)}">${escapeHtml(dir.path)}</span></td>
+      <td><strong>${formatBytes(dir.sizeBytes)}</strong></td>
+      <td class="muted-text">${dir.depth}</td>
+      <td><div class="row-actions"><button class="row-action" data-disk-open-path="${escapeHtml(dir.path)}" title="Open folder in Files">${icon("folder")}</button></div></td>
+    </tr>`).join("")}</tbody></table></div>` : `<div class="empty-table">No directories over 10 MB were found in the scanned roots.</div>`}
+  </section>`;
+}
+
+function renderDiskVarLog(): string {
+  return `<section class="panel"><div class="panel-head compact"><div><div class="panel-kicker">Log directory</div><h2>/var/log breakdown</h2><p>On-demand view for the classic “why is /var full?” question.</p></div><button class="icon-button" data-disk-varlog title="Reload /var/log usage">${icon("refresh")}</button></div>
+    ${diskVarLogLoading ? `<div class="collection-loading" role="status"><div class="spinner"></div><span>Measuring /var/log…</span></div>` : diskVarLog?.length ? `<div class="varlog-list">${diskVarLog.map((entry) => `<div class="disk-row"><div class="disk-row-name"><span>${icon("folder")}</span><strong title="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}</strong></div><div class="disk-row-meter">${meter(Math.min(100, entry.sizeBytes / Math.max(1, diskVarLog![0].sizeBytes) * 100), "blue")}</div><strong class="disk-percent">${formatBytes(entry.sizeBytes)}</strong></div>`).join("")}</div>` : `<div class="disk-docker-body"><div class="empty-mini">/var/log could not be read or is empty.</div></div>`}
+  </section>`;
+}
+
+function diskMountKind(mount: import("../shared/api/models").DiskMount): string {
+  const fs = mount.filesystem.toLowerCase();
+  if (fs.startsWith("nfs") || fs.includes(":/") || fs.startsWith("cifs") || fs.startsWith("smb")) return "network mount";
+  if (fs.startsWith("tmpfs") || fs.startsWith("devtmpfs") || fs.startsWith("overlay") || fs.startsWith("squashfs")) return "virtual";
+  return "local";
+}
+
+function formatNumber(value: number): string {
+  return new Intl.NumberFormat().format(Math.round(value));
+}
+
+function renderDockerDiskPanel(usage: NonNullable<DiskExplorerSnapshot["dockerUsage"]>): string {
+  const rows = [
+    ["Images", usage.imagesBytes],
+    ["Containers", usage.containersBytes],
+    ["Volumes", usage.volumesBytes],
+    ["Build cache", usage.buildCacheBytes],
+    ...(usage.otherBytes > 0 ? [["Other", usage.otherBytes] as [string, number]] : []),
+  ] as Array<[string, number]>;
+  return `<section class="panel"><div class="panel-head compact"><div><div class="panel-kicker">Container runtime</div><h2>Docker disk usage</h2><p>Reported by docker system df. Reclaimable is what a prune would free.</p></div><button class="button button-quiet small-button" data-disk-open-path="/var/lib/docker" title="Open Docker data root in Files">${icon("folder")} /var/lib/docker</button></div>
+    <div class="disk-docker-body">
+      <div class="disk-stat-cards">${rows.map(([label, bytes]) => `<div class="network-stat"><span class="stat-icon amber">${icon("docker")}</span><div><strong>${formatBytes(bytes)}</strong><span>${label}</span></div></div>`).join("")}</div>
+      <div class="machine-details"><div><span>Total</span><strong>${formatBytes(usage.totalBytes)}</strong></div><div><span>Reclaimable</span><strong>${formatBytes(usage.reclaimableBytes)}</strong></div></div>
+    </div>
+  </section>`;
+}
+
+async function selectDiskTab(tab: DiskTab): Promise<void> {
+  diskTab = tab;
+  errorMessage = "";
+  render();
+  if (tab === "varlog") await ensureDiskVarLog(false);
+}
+
+/// Loads /var/log usage on demand. `force` re-measures even when cached
+/// (the tab's reload button); plain tab switches reuse the cached result.
+async function ensureDiskVarLog(force: boolean): Promise<void> {
+  const serverId = activeServerId;
+  if (!serverId || (diskVarLog && !force) || diskVarLogLoading) return;
+  diskVarLogLoading = true;
+  if (!diskVarLog || force) render();
+  try {
+    const entries = await invokeCommand<LargestDirectory[]>("get_disk_varlog", { serverId });
+    if (activeServerId !== serverId) return;
+    diskVarLog = entries;
+  } catch (error) {
+    setError(error);
+  } finally {
+    diskVarLogLoading = false;
+    if (activeServerId === serverId && activeView === "disk") render();
+  }
+}
+
+/** Просит каркас показать в «Файлах» папку, в которой лежит найденный файл или каталог. */
+function openDiskPathInFiles(path: string): void {
+  if (activeServerId) reportOpenFolder(activeServerId, parentPath(path));
+}
+
+function renderDocker(): string {
+  const cap = activeCapabilities();
+  if (cap && !cap.docker && !cap.podman) return renderUnsupported("No container runtime is available", "The SSH endpoint is not a Docker or Podman host. Install Docker or Podman on that server and reconnect; servmgrbox will detect it automatically.");
+  return `<section class="docker-workspace">${containerPlatformTab === "compose" ? renderComposeProjects() : renderRuntimeResources()}${containerLogBelongsToActiveTab() ? renderContainerLogs() : ""}</section>`;
+}
+
+function renderRuntimeResources(): string {
+  if (!docker) return renderViewLoading();
+  const currentDocker = docker;
+  return `<div class="docker-summary"><div class="docker-runtime"><span class="docker-mark">${icon("docker")}</span><div><div class="panel-kicker">Container runtime</div><h2>${escapeHtml(currentDocker.runtime)}</h2><p>Each resource type loads independently in manageable pages.</p></div></div><div class="docker-summary-stats">${(["containers", "images", "volumes", "networks"] as const).map((section) => `<div><strong>${dockerLoaded[section] ? currentDocker[section].length : "—"}${dockerHasMore[section] ? "+" : ""}</strong><span>${section} loaded</span></div>`).join("")}</div></div><div class="subnav-tabs"><span class="subnav-spacer"></span><button class="button button-quiet" data-action="docker-pull">${icon("download")} Pull image</button><button class="button button-primary" data-action="docker-create">${icon("plus")} Create container</button></div>${!dockerLoaded[dockerTab] ? `<div class="collection-loading" role="status"><div class="spinner"></div><span>Loading ${dockerTab}…</span></div>` : dockerTab === "containers" ? renderContainers() : dockerTab === "images" ? renderImages() : dockerTab === "volumes" ? renderVolumes() : renderNetworks()}`;
+}
+
+function renderComposeProjects(): string {
+  return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">Docker Compose</div><h2>${composeProjects.length} Compose ${composeProjects.length === 1 ? "project" : "projects"} found</h2><p>Scans common deployment locations for Compose configuration files.</p></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="tier3-grid">${composeProjects.length ? composeProjects.map((project) => {
+    const actions = ["up", "down", "restart", "pull", "rebuild", "logs", "exec", "scale"];
+    return `<article class="tier3-card"><div class="tier3-card-head"><span class="stat-icon blue">${icon("docker")}</span><span class="status-badge ${project.running ? "status-good" : ""}"><i></i>${project.running} running</span></div><h3>${escapeHtml(project.name)}</h3><code>${escapeHtml(project.path)}</code><p>${project.services.length ? project.services.map((service) => `<span class="tag-chip">${escapeHtml(service)}</span>`).join(" ") : "No services returned"}</p>${project.topology.length ? `<div class="compose-meta"><strong>Topology</strong><span>${project.topology.map(escapeHtml).join(" · ")}</span></div>` : ""}${project.environment.length ? `<details class="compose-environment"><summary>Environment keys (${project.environment.length})</summary><span>${project.environment.map(escapeHtml).join(" · ")}</span></details>` : ""}<div class="tier3-card-actions">${actions.map((action) => {
+      const execUnavailable = action === "exec" && project.running === 0;
+      return `<button class="button button-quiet small-button" data-compose-action="${action}" data-compose-path="${escapeHtml(project.path)}" ${execUnavailable ? "disabled title=\"Start a Compose service before running a command\"" : ""}>${action}</button>`;
+    }).join("")}</div></article>`;
+  }).join("") : `<div class="empty-state compact-empty"><h2>No Compose projects found</h2><p>Projects under the remote home, /opt, /srv, and /var/www appear here.</p></div>`}</div>${renderCommandResults()}</section>`;
+}
+
+function renderContainerLogs(): string {
+  if (!containerLogViewer) return "";
+  const project = containerLogViewer.target.source === "compose"
+    ? composeProjects.find((item) => item.path === containerLogViewer?.target.composePath)
+    : undefined;
+  const targetField = project?.services.length
+    ? `<label class="field compact-field"><span>Service</span><select data-field="log-service" data-log-scope="container"><option value="" ${!containerLogViewer.target.service ? "selected" : ""}>All services</option>${project.services.map((service) => `<option value="${escapeHtml(service)}" ${containerLogViewer?.target.service === service ? "selected" : ""}>${escapeHtml(service)}</option>`).join("")}</select></label>`
+    : "";
+  return renderLogViewer(containerLogViewer, "container", "", targetField, true);
+}
+
+function renderContainers(): string {
+  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">All containers</div><h2>${docker?.containers.length ?? 0} containers loaded</h2></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="container-grid">${docker?.containers.length ? docker.containers.map(renderContainerCard).join("") : `<div class="empty-state compact-empty"><div class="empty-art">${icon("docker")}</div><h2>No containers yet</h2><p>Create the first one from an image.</p></div>`}</div>${renderCollectionFooter(dockerHasMore.containers, docker?.containers.length ?? 0, "containers")}</section>`;
+}
+
+function renderContainerCard(container: ContainerInfo): string {
+  const state = container.state.trim().toLowerCase();
+  const paused = state === "paused";
+  const running = state === "running" || paused;
+  const canExec = state === "running";
+  const execState = canExec ? "" : "disabled title=\"Start the container before opening an exec shell\"";
+  return `<article class="container-card"><div class="container-card-head"><span class="container-status ${running ? "running" : "stopped"}"><i></i>${escapeHtml(container.state || "unknown")}</span><button class="icon-button small" data-docker-inspect="${escapeHtml(container.id)}" data-docker-kind="container">${icon("more")}</button></div><h3>${escapeHtml(container.name || shortId(container.id))}</h3><p class="container-image">${escapeHtml(container.image)}</p><div class="container-metrics"><div><span>CPU</span><strong>${container.cpuPercent?.toFixed(1) ?? "—"}%</strong>${meter(container.cpuPercent ?? 0, "coral")}</div><div><span>Memory</span><strong>${container.memoryPercent?.toFixed(1) ?? "—"}%</strong>${meter(container.memoryPercent ?? 0, "sage")}</div></div>${container.ports ? `<div class="container-ports">${icon("network")} ${escapeHtml(container.ports)}</div>` : ""}<div class="container-card-foot"><span>${escapeHtml(container.status || "No status")}</span><div class="row-actions">${running ? `<button class="row-action" data-docker-action="restart" data-docker-target="${escapeHtml(container.id)}" title="Restart">${icon("restart")}</button><button class="row-action" data-docker-action="stop" data-docker-target="${escapeHtml(container.id)}" title="Stop">${icon("stop")}</button><button class="row-action" data-docker-action="${paused ? "unpause" : "pause"}" data-docker-target="${escapeHtml(container.id)}" title="${paused ? "Unpause" : "Pause"}">${icon("pause")}</button>` : `<button class="row-action" data-docker-action="start" data-docker-target="${escapeHtml(container.id)}" title="Start">${icon("play")}</button>`}<button class="row-action" data-docker-logs="${escapeHtml(container.id)}" title="View logs">${icon("logs")}</button><button class="row-action" data-docker-exec="${escapeHtml(container.id)}" ${execState}>${icon("terminalSmall")}</button><button class="row-action danger" data-docker-action="rm" data-docker-target="${escapeHtml(container.id)}" title="Remove">${icon("trash")}</button></div></div></article>`;
+}
+
+function renderImages(): string {
+  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Image cache</div><h2>${docker?.images.length ?? 0} images loaded</h2></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="table-scroll"><table><thead><tr><th>Repository</th><th>Tag</th><th>Image ID</th><th>Size</th><th>Created</th><th></th></tr></thead><tbody>${docker?.images.length ? docker.images.map((image) => `<tr><td><strong>${escapeHtml(image.repository)}</strong></td><td><span class="tag-chip">${escapeHtml(image.tag)}</span></td><td class="mono muted-text">${escapeHtml(image.id)}</td><td class="muted-text">${escapeHtml(image.size)}</td><td class="muted-text">${escapeHtml(image.created)}</td><td><div class="row-actions"><button class="row-action" data-docker-inspect="${escapeHtml(image.id)}" data-docker-kind="image">${icon("info")}</button><button class="row-action danger" data-docker-action="rmi" data-docker-target="${escapeHtml(image.id)}">${icon("trash")}</button></div></td></tr>`).join("") : `<tr><td colspan="6"><div class="empty-table">No images returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(dockerHasMore.images, docker?.images.length ?? 0, "images")}</section>`;
+}
+
+function renderVolumes(): string {
+  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Persistent data</div><h2>${docker?.volumes.length ?? 0} volumes loaded</h2></div><div class="table-head-actions"><button class="button button-quiet small-button" data-action="docker-create-volume">${icon("plus")} Volume</button><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div></div><div class="table-scroll"><table><thead><tr><th>Name</th><th>Driver</th><th>Mountpoint</th><th></th></tr></thead><tbody>${docker?.volumes.length ? docker.volumes.map((volume) => `<tr><td><strong>${escapeHtml(volume.name)}</strong></td><td><span class="tag-chip">${escapeHtml(volume.driver)}</span></td><td class="mono muted-text">${escapeHtml(volume.mountpoint || "—")}</td><td><div class="row-actions"><button class="row-action" data-docker-inspect="${escapeHtml(volume.name)}" data-docker-kind="volume">${icon("info")}</button><button class="row-action danger" data-docker-action="volume-rm" data-docker-target="${escapeHtml(volume.name)}">${icon("trash")}</button></div></td></tr>`).join("") : `<tr><td colspan="4"><div class="empty-table">No volumes returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(dockerHasMore.volumes, docker?.volumes.length ?? 0, "volumes")}</section>`;
+}
+
+function renderNetworks(): string {
+  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Container networking</div><h2>${docker?.networks.length ?? 0} networks loaded</h2></div><div class="table-head-actions"><button class="button button-quiet small-button" data-action="docker-create-network">${icon("plus")} Network</button><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div></div><div class="table-scroll"><table><thead><tr><th>Name</th><th>Driver</th><th>Scope</th><th>ID</th><th></th></tr></thead><tbody>${docker?.networks.length ? docker.networks.map((network) => `<tr><td><strong>${escapeHtml(network.name)}</strong></td><td><span class="tag-chip">${escapeHtml(network.driver)}</span></td><td class="muted-text">${escapeHtml(network.scope)}</td><td class="mono muted-text">${escapeHtml(network.id)}</td><td><div class="row-actions"><button class="row-action" data-docker-inspect="${escapeHtml(network.name)}" data-docker-kind="network">${icon("info")}</button><button class="row-action danger" data-docker-action="network-rm" data-docker-target="${escapeHtml(network.name)}">${icon("trash")}</button></div></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No networks returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(dockerHasMore.networks, docker?.networks.length ?? 0, "networks")}</section>`;
+}
+
+function renderLogs(): string {
+  const cap = activeCapabilities();
+  const systemLogLabel = cap?.journalctl ? "System journal" : cap?.logread ? "Syslog buffer" : "System logs";
+  const source = logsViewer.target.source;
+  const sourceControl = `<div class="logs-control-group"><span class="control-label">Source</span><div class="segmented-control"><button class="${source === "system" ? "active" : ""}" data-logs-source="system">${icon("services")} ${systemLogLabel}</button><button class="${source === "container" ? "active" : ""}" data-logs-source="container" ${cap && !cap.docker && !cap.podman ? "disabled" : ""}>${icon("docker")} Container</button><button class="${source === "file" ? "active" : ""}" data-logs-source="file">${icon("folder")} File</button></div></div>`;
+  let sourceFields = "";
+  if (source === "system") {
+    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" data-log-scope="workspace" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="nginx.service" ${cap?.journalctl ? "" : "disabled"}/></label>`;
+  } else if (source === "container") {
+    sourceFields = `<label class="field compact-field"><span>Container</span><select data-field="log-container" data-log-scope="workspace"><option value="">Choose a container…</option>${docker?.containers.map((container) => `<option value="${escapeHtml(container.name || container.id)}" ${logsViewer.target.container === (container.name || container.id) ? "selected" : ""}>${escapeHtml(container.name || container.id)}</option>`).join("") ?? ""}</select></label>`;
+  } else if (source === "file") {
+    sourceFields = `<label class="field compact-field log-location-field"><span>Location</span><select data-field="log-file-container" data-log-scope="workspace"><option value="" ${!logsViewer.target.container ? "selected" : ""}>Server filesystem</option>${docker?.containers.map((container) => `<option value="${escapeHtml(container.name || container.id)}" ${logsViewer.target.container === (container.name || container.id) ? "selected" : ""}>${escapeHtml(container.name || container.id)}</option>`).join("") ?? ""}</select></label><label class="field compact-field log-path-field"><span>Absolute path</span><input data-field="log-file-path" data-log-scope="workspace" list="servmgrbox-log-files" value="${escapeHtml(logsViewer.target.filePath ?? "")}" placeholder="/var/log/nginx/error.log"/><datalist id="servmgrbox-log-files">${discoveredLogFiles.map((path) => `<option value="${escapeHtml(path)}"></option>`).join("")}</datalist></label>`;
+  }
+  return renderLogViewer(logsViewer, "workspace", sourceControl, sourceFields, false);
+}
+
+function renderLogViewer(viewer: LogViewerState, scope: "workspace" | "container", sourceControl: string, sourceFields: string, embedded: boolean): string {
+  const cap = activeCapabilities();
+  const sinceDisabled = viewer.target.source === "file" || (viewer.target.source === "system" && !cap?.journalctl);
+  const lineCount = countLogLines(viewer.text);
+  const statusLabel = viewer.status === "live" ? "Live" : viewer.status === "polling" ? "Live · polling" : viewer.status === "paused" ? "Paused" : viewer.status === "loading" ? "Catching up" : viewer.status === "stopped" ? "Stopped" : "Ready";
+  const followLabel = viewer.following ? "Pause" : viewer.status === "paused" ? "Resume" : "Follow";
+  const controls = `<div class="logs-controls panel">${sourceControl}${sourceFields}<label class="field compact-field"><span>Since</span><select data-field="log-since" data-log-scope="${scope}" ${sinceDisabled ? "disabled" : ""}>${renderLogSinceOptions(viewer.since)}</select></label><label class="field compact-field log-lines-field"><span>Lines</span><select data-field="log-lines" data-log-scope="${scope}">${renderLogLineOptions(viewer.lines)}</select></label><button class="button button-primary logs-run" data-action="load-log-viewer" data-log-scope="${scope}" ${activeOperation() ? "disabled" : ""}>${icon("refresh")} Load logs</button><label class="follow-toggle" title="${followLabel} live output"><input type="checkbox" data-field="log-follow" data-log-scope="${scope}" ${viewer.following ? "checked" : ""}/><span></span>${followLabel}</label><span class="log-live-state ${viewer.status}"><i></i>${statusLabel}</span></div>`;
+  const panel = `<div class="panel log-panel ${embedded ? "container-log-panel" : ""}"><div class="log-head"><div><div class="panel-kicker">${escapeHtml(logKicker(viewer.target))}</div><h2>${escapeHtml(viewer.target.label)}</h2><small class="log-line-count" data-log-count="${scope}">${lineCount} ${lineCount === 1 ? "line" : "lines"}</small></div><div class="log-actions"><label class="log-search"><span>${icon("search")}</span><input data-field="log-query" data-log-scope="${scope}" value="${escapeHtml(viewer.query)}" placeholder="Search output…"/><select data-field="log-severity" data-log-scope="${scope}"><option value="all" ${viewer.severity === "all" ? "selected" : ""}>All levels</option><option value="error" ${viewer.severity === "error" ? "selected" : ""}>Errors</option><option value="warn" ${viewer.severity === "warn" ? "selected" : ""}>Warnings</option></select></label><button class="icon-button" data-action="copy-log-viewer" data-log-scope="${scope}" title="Copy logs">${icon("copy")}</button><button class="icon-button" data-action="clear-log-viewer" data-log-scope="${scope}" title="Clear logs">${icon("trash")}</button></div></div><pre class="log-output" data-log-output="${scope}">${escapeHtml(filteredLogs(viewer))}</pre></div>`;
+  return `<section class="logs-workspace ${embedded ? "embedded-log-workspace" : ""}">${controls}${panel}</section>`;
+}
+
+function logKicker(target: LogTarget): string {
+  if (target.source === "system") return activeCapabilities()?.journalctl ? "system journal" : "syslog buffer";
+  if (target.source === "compose") return "Compose output";
+  if (target.source === "file") return target.container ? "container file" : "server file";
+  return "container output";
+}
+
+function filteredLogs(viewer: LogViewerState): string {
+  if (!viewer.text) return "Load a log source to begin.";
+  const query = viewer.query.trim().toLowerCase();
+  return viewer.text.split("\n").filter((line) => {
+    const lower = line.toLowerCase();
+    const queryMatch = !query || lower.includes(query);
+    const severityMatch = viewer.severity === "all" || (viewer.severity === "error" ? /error|fail|fatal|crit/.test(lower) : /warn|notice/.test(lower));
+    return queryMatch && severityMatch;
+  }).join("\n") || "No log lines match the current filter.";
+}
+
+function countLogLines(value: string): number {
+  return value ? value.replace(/\n$/, "").split("\n").length : 0;
+}
+
+function renderNetwork(): string {
+  const listening = ports.filter((port) => port.state.toLowerCase().includes("listen"));
+  const active = ports.filter((port) => !port.state.toLowerCase().includes("listen"));
+  const networkTool = activeCapabilities()?.networkTool ?? "network";
+  return `<section class="network-workspace"><div class="network-cards"><div class="network-stat"><span class="stat-icon coral">${icon("network")}</span><div><strong>${listening.length}</strong><span>listening sockets loaded</span></div></div><div class="network-stat"><span class="stat-icon sage">${icon("network")}</span><div><strong>${active.length}</strong><span>active connections loaded</span></div></div><div class="network-stat"><span class="stat-icon blue">${icon("shield")}</span><div><strong>${new Set(ports.map((port) => port.protocol)).size}</strong><span>protocols loaded</span></div></div></div><section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(networkTool)} network sockets</div><h2>${ports.length} ports & connections loaded</h2><p>Process mapping depends on the remote user's permissions.</p></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="table-scroll"><table><thead><tr><th>Protocol</th><th>State</th><th>Local address</th><th>Remote address</th><th>Process</th></tr></thead><tbody>${ports.length ? ports.map((port) => `<tr><td><span class="protocol-chip">${escapeHtml(port.protocol)}</span></td><td><span class="state-label ${port.state.toLowerCase().includes("listen") ? "good" : "muted"}">${escapeHtml(port.state)}</span></td><td class="mono">${escapeHtml(port.localAddress)}</td><td class="mono muted-text">${escapeHtml(port.remoteAddress)}</td><td><span class="process-inline">${escapeHtml(port.process || "—")}</span></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No sockets returned. Refresh after connecting.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(portsHaveMore, ports.length, "connections")}</section></section>`;
+}
+
+function renderCron(): string {
+  if (activeCapabilities()?.cron === false) return renderUnsupported("Cron is unavailable", "Install a crontab implementation on this server to manage scheduled commands.");
+  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">crontab & system schedules</div><h2>${cronJobs.length} scheduled jobs</h2><p>User jobs are editable; system cron files are shown read-only.</p></div><button class="button button-primary" data-action="new-cron">${icon("plus")} Add job</button></div><div class="table-scroll"><table><thead><tr><th>Status</th><th>Schedule</th><th>Command</th><th>User / source</th><th>Next run</th><th></th></tr></thead><tbody>${cronJobs.length ? cronJobs.map((job) => `<tr><td><span class="state-label ${job.enabled ? "good" : "muted"}">${job.enabled ? "Enabled" : "Disabled"}</span></td><td><strong>${escapeHtml(job.humanSchedule)}</strong><small class="row-subtitle mono">${escapeHtml(job.schedule)}</small></td><td><span class="command-cell mono">${escapeHtml(job.command)}</span></td><td>${escapeHtml(job.user)}<small class="row-subtitle">${escapeHtml(job.source)}</small></td><td class="muted-text">${job.nextRun ? formatDate(job.nextRun) : "—"}</td><td><div class="row-actions">${job.editable ? `<button class="row-action" data-cron-edit="${escapeHtml(job.id)}" title="Edit">${icon("edit")}</button><button class="row-action" data-cron-action="${job.enabled ? "disable" : "enable"}" data-cron-id="${escapeHtml(job.id)}" title="${job.enabled ? "Disable" : "Enable"}">${job.enabled ? icon("pause") : icon("play")}</button><button class="row-action danger" data-cron-action="delete" data-cron-id="${escapeHtml(job.id)}" title="Delete">${icon("trash")}</button>` : `<span class="tag-chip">read-only</span>`}</div></td></tr>`).join("") : `<tr><td colspan="6"><div class="empty-table">No cron jobs found.</div></td></tr>`}</tbody></table></div></section>`;
+}
+
+function renderPackages(): string {
+  if (activeCapabilities()?.packageManager && activeCapabilities()?.packageManager !== "apt-get") return renderUnsupported("APT is required", "Tier-2 package management currently targets Debian and Ubuntu servers using APT.");
+  const items = packagePage?.packages.items ?? [];
+  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(packagePage?.manager ?? "APT")}</div><h2>${packagePage?.pendingUpgrades ?? 0} pending upgrades</h2><p>Search available packages or browse software installed on this machine.</p></div><div class="table-head-actions"><button class="button button-quiet" data-package-action="update">apt update</button><button class="button button-primary" data-package-action="upgrade-all" ${(packagePage?.pendingUpgrades ?? 0) ? "" : "disabled"}>Upgrade all</button></div></div><div class="management-toolbar"><label class="toolbar-search inline-search"><span>${icon("search")}</span><input data-field="package-query" value="${escapeHtml(packageQuery)}" placeholder="Search packages…"/></label><button class="button button-quiet" data-action="search-packages">Search</button><label class="toggle-control"><input type="checkbox" data-field="package-upgrades" ${packageUpgradesOnly ? "checked" : ""}/><span></span>Upgrades only</label></div><div class="table-scroll"><table><thead><tr><th>Package</th><th>Version</th><th>Architecture</th><th>Description</th><th></th></tr></thead><tbody>${items.length ? items.map((pkg) => `<tr><td><strong>${escapeHtml(pkg.name)}</strong>${pkg.upgradeVersion ? `<small class="row-subtitle upgrade-label">${escapeHtml(pkg.upgradeVersion)} available</small>` : ""}</td><td class="mono muted-text">${escapeHtml(pkg.version || "available")}</td><td>${escapeHtml(pkg.architecture || "—")}</td><td class="muted-text package-description">${escapeHtml(pkg.description)}</td><td><div class="row-actions"><button class="row-action" data-package-details="${escapeHtml(pkg.name)}" title="Details">${icon("info")}</button>${pkg.installed ? `${pkg.upgradeVersion ? `<button class="row-action" data-package-action="upgrade" data-package-name="${escapeHtml(pkg.name)}" title="Upgrade">${icon("refresh")}</button>` : ""}<button class="row-action danger" data-package-action="remove" data-package-name="${escapeHtml(pkg.name)}" title="Remove">${icon("trash")}</button>` : `<button class="row-action" data-package-action="install" data-package-name="${escapeHtml(pkg.name)}" title="Install">${icon("download")}</button>`}</div></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No packages match this view.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(packagePage?.packages.hasMore ?? false, items.length, "packages")}</section>`;
+}
+
+function renderAccounts(): string {
+  const users = accounts?.users ?? [];
+  const groups = accounts?.groups ?? [];
+  const userRows = users.map((user) => {
+    const protectedAccount = user.uid === 0 || user.name === activeServer()?.username;
+    return `<tr><td><strong>${escapeHtml(user.name)}</strong><small class="row-subtitle">${user.locked ? "Locked" : (user.lastLogin ?? "Login allowed")}</small></td><td class="mono">${user.uid} / ${user.gid}</td><td class="mono muted-text">${escapeHtml(user.home)}</td><td class="mono muted-text">${escapeHtml(user.shell)}</td><td><span class="command-cell">${escapeHtml(user.groups.join(", ") || "—")}</span></td><td><div class="row-actions"><button class="row-action" data-user-action="shell" data-user-name="${escapeHtml(user.name)}" title="Change shell">${icon("terminalSmall")}</button><button class="row-action" data-user-action="groups" data-user-name="${escapeHtml(user.name)}" title="Set groups">${icon("users")}</button><button class="row-action" data-user-action="password" data-user-name="${escapeHtml(user.name)}" title="Reset password">${icon("key")}</button><button class="row-action" data-user-action="${user.locked ? "unlock" : "lock"}" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : user.locked ? "Unlock" : "Lock"}" ${protectedAccount ? "disabled" : ""}>${user.locked ? icon("play") : icon("pause")}</button><button class="row-action danger" data-user-action="delete-user" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : user.system ? "System account: remove the package that created it" : "Delete"}" ${protectedAccount || user.system ? "disabled" : ""}>${icon("trash")}</button></div></td></tr>`;
+  }).join("");
+  const groupRows = groups.map((group) => `<tr><td><strong>${escapeHtml(group.name)}</strong></td><td class="mono">${group.gid}</td><td class="muted-text">${escapeHtml(group.members.join(", ") || "—")}</td><td><button class="row-action danger" data-group-delete="${escapeHtml(group.name)}" title="Delete group">${icon("trash")}</button></td></tr>`).join("");
+  const table = accountTab === "users"
+    ? `<thead><tr><th>User</th><th>UID / GID</th><th>Home</th><th>Shell</th><th>Groups</th><th></th></tr></thead><tbody>${userRows}</tbody>`
+    : `<thead><tr><th>Group</th><th>GID</th><th>Members</th><th></th></tr></thead><tbody>${groupRows}</tbody>`;
+  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Linux identities</div><h2>${users.length} users · ${groups.length} groups</h2><p>Protected changes use the connection's configured sudo path.</p></div><button class="button button-primary" data-action="${accountTab === "users" ? "new-user" : "new-group"}">${icon("plus")} New ${accountTab === "users" ? "user" : "group"}</button></div><div class="subnav-tabs management-tabs"><button class="subnav-tab ${accountTab === "users" ? "active" : ""}" data-account-tab="users">Users <span>${users.length}</span></button><button class="subnav-tab ${accountTab === "groups" ? "active" : ""}" data-account-tab="groups">Groups <span>${groups.length}</span></button></div><div class="table-scroll"><table>${table}</table></div></section>`;
+}
+
+function renderAdministration(): string {
+  return `<section class="administration-workspace">${renderServerTool()}</section>`;
+}
+
+function renderServerTool(tab: ServerToolTab = administrationTab): string {
+  if (tab === "firewall") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(firewallSnapshot?.provider ?? "Firewall")}</div><h2>${firewallSnapshot?.provider ? (firewallSnapshot.enabled ? "Firewall enabled" : "Firewall disabled") : "No supported firewall detected"}</h2><p>UFW and firewalld rules. Enabling keeps the port of your SSH connection open and is undone if access is lost.</p></div>${firewallSnapshot?.provider ? `<button class="button ${firewallSnapshot.enabled ? "button-danger" : "button-primary"}" data-firewall-action="${firewallSnapshot.enabled ? "disable" : "enable"}">${firewallSnapshot.enabled ? "Disable" : "Enable"}</button>` : ""}</div><div class="lockout-warning">${icon("shield")} Firewall changes can lock you out. Keep the current SSH port allowed and an existing session open while testing.</div><form class="inline-tier3-form" data-form="firewall"><input name="port" type="number" min="1" max="65535" required placeholder="Port"/><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select><input name="source" placeholder="Source IP/CIDR (optional)"/><button class="button button-primary" name="effect" value="allow">Allow</button><button class="button button-danger" name="effect" value="deny">Deny</button></form><pre class="tier3-output">${escapeHtml(firewallSnapshot?.rules.join("\n") || "No rules returned.")}</pre></section>`;
+  if (tab === "keys") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">~/.ssh/authorized_keys</div><h2>${authorizedKeys.length} authorized keys</h2><p>Fingerprints are calculated remotely with ssh-keygen.</p></div><button class="button button-primary" data-action="add-authorized-key">${icon("plus")} Add public key</button></div><div class="table-scroll"><table><thead><tr><th>Type</th><th>Fingerprint</th><th>Comment</th><th></th></tr></thead><tbody>${authorizedKeys.length ? authorizedKeys.map((key) => `<tr><td><span class="tag-chip">${escapeHtml(key.kind)}</span></td><td class="mono">${escapeHtml(key.fingerprint)}</td><td>${escapeHtml(key.comment || "—")}</td><td><button class="row-action danger" data-key-remove="${escapeHtml(key.id)}" title="Remove key">${icon("trash")}</button></td></tr>`).join("") : `<tr><td colspan="4"><div class="empty-table">No authorized keys found.</div></td></tr>`}</tbody></table></div></section>`;
+  if (tab === "security") return `<div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div>`;
+  if (tab === "actions") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
+  if (tab === "commands") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Favorites & saved commands</div><h2>${savedCommands.length} reusable actions</h2><p>Global commands are available on every server; server commands stay with this profile.</p></div><button class="button button-primary" data-action="new-command">${icon("plus")} Save command</button></div><div class="command-list">${savedCommands.length ? savedCommands.map((item) => `<article class="command-row"><div><strong>${escapeHtml(item.name)}</strong><code>${escapeHtml(item.command)}</code><small>${item.serverId ? "This server" : "All servers"}</small></div><div class="row-actions"><button class="row-action" data-command-run="${escapeHtml(item.id)}" title="Run">${icon("play")}</button><button class="row-action" data-command-edit="${escapeHtml(item.id)}" title="Edit">${icon("edit")}</button><button class="row-action danger" data-command-delete="${escapeHtml(item.id)}" title="Delete">${icon("trash")}</button></div></article>`).join("") : `<div class="empty-table">No saved commands yet.</div>`}</div>${renderCommandResults()}</section>`;
+  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">SSH tunnels</div><h2>${tunnels.length} saved tunnels</h2><p>Local forwarding, remote forwarding, and SOCKS5 proxies run inside servmgrbox.</p></div><button class="button button-primary" data-action="new-tunnel">${icon("plus")} Add tunnel</button></div><div class="table-scroll"><table><thead><tr><th>Name</th><th>Type</th><th>Bind</th><th>Target</th><th>Status</th><th></th></tr></thead><tbody>${tunnels.length ? tunnels.map((tunnel) => { const status = tunnelStatuses.find((item) => item.id === tunnel.id); return `<tr><td><strong>${escapeHtml(tunnel.name)}</strong></td><td><span class="tag-chip">${escapeHtml(tunnel.kind)}</span></td><td class="mono">${escapeHtml(tunnel.bindHost)}:${tunnel.bindPort}</td><td class="mono">${tunnel.kind === "socks" ? "Dynamic SOCKS5" : `${escapeHtml(tunnel.targetHost)}:${tunnel.targetPort}`}</td><td><span class="state-label ${status?.running ? "good" : status?.error ? "bad" : "muted"}">${status?.running ? "Running" : status?.error ? "Failed" : "Stopped"}</span>${status?.error ? `<small class="row-subtitle">${escapeHtml(status.error)}</small>` : ""}</td><td><div class="row-actions"><button class="row-action" data-tunnel-toggle="${escapeHtml(tunnel.id)}" data-tunnel-running="${status?.running ? "true" : "false"}" title="${status?.running ? "Stop" : "Start"}">${icon(status?.running ? "stop" : "play")}</button><button class="row-action" data-tunnel-edit="${escapeHtml(tunnel.id)}">${icon("edit")}</button><button class="row-action danger" data-tunnel-delete="${escapeHtml(tunnel.id)}">${icon("trash")}</button></div></td></tr>`; }).join("") : `<tr><td colspan="6"><div class="empty-table">No tunnels saved.</div></td></tr>`}</tbody></table></div></section>`;
+}
+
+function renderCommands(): string {
+  return renderServerTool("commands");
+}
+
+function renderTunnels(): string {
+  return renderServerTool("tunnels");
+}
+
+function renderCommandResults(): string {
+  if (!commandResults.length) return "";
+  return `<div class="command-results" data-command-results><div class="panel-kicker">Latest output</div>${commandResults.map((result) => `<details open><summary><strong>${escapeHtml(result.serverName)}</strong><span class="state-label ${result.exitCode === 0 ? "good" : "bad"}">${result.error ? "failed" : `exit ${result.exitCode}`}</span></summary><pre>${escapeHtml(result.error || [result.stdout, result.stderr].filter(Boolean).join("\n") || "Command completed without output.")}</pre></details>`).join("")}</div>`;
+}
+
+function renderUnsupported(title: string, copy: string): string {
+  return renderUnsupportedView(title, copy);
+}
+
+function renderAppToast(): string {
+  if (!appToast) return "";
+  return `<div class="app-toast ${appToast.kind}" role="status" aria-live="polite"><span>${icon(appToast.kind === "success" ? "check" : "info")}</span><strong>${escapeHtml(appToast.message)}</strong><button data-action="dismiss-toast" aria-label="Dismiss notification">${icon("close")}</button></div>`;
+}
+
+function showToast(message: string, kind: "success" | "info" = "success"): void {
+  appToast = { message, kind };
+  if (appToastTimer !== undefined) window.clearTimeout(appToastTimer);
+  root.querySelector<HTMLElement>(".app-toast")?.remove();
+  root.insertAdjacentHTML("beforeend", renderAppToast());
+  appToastTimer = window.setTimeout(() => dismissToast(), 2600);
+}
+
+function dismissToast(): void {
+  if (appToastTimer !== undefined) window.clearTimeout(appToastTimer);
+  appToastTimer = undefined;
+  appToast = null;
+  root.querySelector<HTMLElement>(".app-toast")?.remove();
+}
+
+function renderAppDialog(): string {
+  const prompt = appDialogPrompt;
+  if (!prompt) return "";
+  const iconName = prompt.kind === "warning" ? "shield" : "info";
+  return `<div class="backdrop app-dialog-backdrop" data-app-dialog><div class="modal modal-small app-dialog" role="alertdialog" aria-modal="true"><div class="modal-head"><div><div class="eyebrow">servmgrbox</div><h2>${escapeHtml(prompt.title)}</h2></div><button class="close-button" data-action="dismiss-app-dialog" aria-label="Close dialog">${icon("close")}</button></div><div class="modal-body form-stack"><div class="app-dialog-message ${prompt.kind}">${icon(iconName)}<p>${escapeHtml(prompt.message)}</p></div><div class="modal-actions"><span></span><div class="modal-actions-right">${prompt.cancelLabel ? `<button class="button button-quiet" data-action="cancel-app-dialog">${escapeHtml(prompt.cancelLabel)}</button>` : ""}<button class="button ${prompt.kind === "warning" ? "button-danger" : "button-primary"}" data-action="accept-app-dialog">${escapeHtml(prompt.confirmLabel)}</button></div></div></div></div></div>`;
+}
+
+/** Подписи и вид вопроса в окне приложения. */
+interface AppDialogOptions { title?: string; kind?: string; confirmLabel?: string; cancelLabel?: string }
+
+/**
+ * Задаёт вопрос в окне приложения. Закрытие окна отличается от второй кнопки:
+ * это важно там, где вторая кнопка тоже что-то делает. Вопрос относится к
+ * экрану, открытому в момент вызова: после ответа вызывающий обязан проверить,
+ * что сервер не сменился.
+ */
+function ask(messageText: string, options: AppDialogOptions = {}): Promise<AppDialogAnswer> {
+  if (finishAppDialogWaiter) return Promise.resolve("dismiss");
+  appDialogPrompt = { title: options.title ?? "Confirm action", message: messageText, kind: options.kind === "warning" ? "warning" : "info", confirmLabel: options.confirmLabel ?? "Continue", cancelLabel: options.cancelLabel ?? "Cancel" };
+  const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
+  root.insertAdjacentHTML("beforeend", renderAppDialog());
+  publishState();
+  window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
+  return waiter;
+}
+
+/** Спрашивает согласие: всё, кроме согласия, — отказ. Правила те же, что у `ask`. */
+async function confirm(messageText: string, options: AppDialogOptions = {}): Promise<boolean> {
+  return await ask(messageText, options) === "accept";
+}
+
+/** Показывает сообщение в окне приложения и ждёт, пока его закроют. */
+async function message(messageText: string, options: { title?: string } = {}): Promise<void> {
+  if (finishAppDialogWaiter) return;
+  appDialogPrompt = { title: options.title ?? "servmgrbox", message: messageText, kind: "info", confirmLabel: "Close" };
+  const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
+  root.insertAdjacentHTML("beforeend", renderAppDialog());
+  publishState();
+  window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
+  await waiter;
+}
+
+/** Закрывает окно вопроса и передаёт ответ тому, кто спрашивал. */
+function finishAppDialog(value: AppDialogAnswer): void {
+  const finish = finishAppDialogWaiter;
+  finishAppDialogWaiter = null;
+  appDialogPrompt = null;
+  root.querySelector<HTMLElement>("[data-app-dialog]")?.remove();
+  publishState();
+  finish?.(value);
+}
+
+function renderModal(): string {
+  if (modal === "server") return renderServerModal();
+  if (modal === "docker") return renderDockerModal();
+  if (modal === "input-prompt") return renderTextInputModal();
+  if (modal === "compose-scale") return renderComposeScaleModal();
+  if (modal === "security") return renderSecurityModal();
+  if (modal === "master-password") return renderMasterPasswordModal();
+  if (modal === "host-key") return renderHostKeyModal();
+  if (modal === "change-password") return renderChangePasswordModal();
+  if (modal === "reset-credentials") return renderResetCredentialsModal();
+  if (modal === "cron") return renderCronModal();
+  if (modal === "user") return renderUserModal();
+  if (modal === "user-password") return renderUserPasswordModal();
+  if (modal === "package-details") return renderPackageDetailsModal();
+  if (modal === "command") return renderCommandModal();
+  if (modal === "tunnel") return renderTunnelModal();
+  return renderInspectModal();
+}
+
+function renderModalShell(title: string, subtitle: string, body: string, size = ""): string {
+  return `<div class="backdrop" data-backdrop><div class="modal ${size}" role="dialog" aria-modal="true"><div class="modal-head"><div><div class="eyebrow">servmgrbox</div><h2>${title}</h2><p>${subtitle}</p></div><button class="close-button" data-action="close-modal">${icon("close")}</button></div>${body}</div></div>`;
+}
+
+function renderTextInputModal(): string {
+  const prompt = textInputPrompt;
+  if (!prompt) return "";
+  const required = prompt.allowEmpty ? "" : "required";
+  const control = prompt.choices
+    ? `<select name="value" ${required} autofocus>${prompt.allowEmpty ? `<option value="">All services</option>` : ""}${prompt.choices.map((choice) => `<option value="${escapeHtml(choice)}" ${choice === prompt.defaultValue ? "selected" : ""}>${escapeHtml(choice)}</option>`).join("")}</select>`
+    : prompt.multiline
+      ? `<textarea name="value" rows="5" ${required} autofocus placeholder="${escapeHtml(prompt.placeholder ?? "")}">${escapeHtml(prompt.defaultValue)}</textarea>`
+      : `<input name="value" ${required} autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
+  return renderModalShell(escapeHtml(prompt.title), "Enter the value below to continue.", `<form class="modal-body form-stack" data-form="input-prompt"><label class="field"><span>${escapeHtml(prompt.label)}</span>${control}</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Continue</button></div></form>`, "modal-small");
+}
+
+function requestTextInput(prompt: NonNullable<typeof textInputPrompt>): Promise<string | null> {
+  if (finishTextInputWaiter) return Promise.resolve(null);
+  textInputPrompt = prompt;
+  modal = "input-prompt";
+  const waiter = new Promise<string | null>((resolve) => { finishTextInputWaiter = resolve; });
+  render();
+  return waiter;
+}
+
+function finishTextInput(value: string | null): void {
+  const finish = finishTextInputWaiter;
+  finishTextInputWaiter = null;
+  textInputPrompt = null;
+  modal = null;
+  render();
+  finish?.(value);
+}
+
+function renderHostKeyModal(): string {
+  const prompt = hostKeyPrompt;
+  if (!prompt) return "";
+  // Вопрос мог понадобиться операции другого сервера, а не того, что открыт.
+  const profile = snapshot.servers.find((server) => server.id === prompt.serverId);
+  const neededBy = profile ? `Needed to reach <strong data-host-key-server>${escapeHtml(profile.name)}</strong>: ` : "";
+  if (prompt.unknown) {
+    const unknown = prompt.unknown;
+    return renderModalShell(
+      "First connection to this server",
+      `${neededBy}${escapeHtml(unknown.host)}:${unknown.port} is not yet saved in <code>~/.ssh/known_hosts</code>.`,
+      `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Review the server's fingerprint before trusting it.</strong><p>servmgrbox never trusts a first-contact host key silently. Verify this fingerprint through a trusted channel before it is added to your known hosts.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Key type</span><code>${escapeHtml(unknown.keyType)}</code></div><div><span>Fingerprint</span><code>${escapeHtml(unknown.fingerprint)}</code></div></div><p class="security-footnote">Trusting adds this key to <code>~/.ssh/known_hosts</code>; future changes will be flagged.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust key &amp; connect</button></div></div>`,
+      "modal-security",
+    );
+  }
+  const mismatch = prompt.mismatch;
+  if (!mismatch) return "";
+  const oldKeys = mismatch.oldFingerprints.length
+    ? mismatch.oldFingerprints.map((fingerprint) => `<code>${escapeHtml(fingerprint)}</code>`).join("")
+    : `<code>Unavailable</code>`;
+  return renderModalShell(
+    "SSH host identity changed",
+    `${neededBy}${escapeHtml(mismatch.host)}:${mismatch.port} presented a different ${escapeHtml(mismatch.keyType)} host key.`,
+    `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Verify this change before continuing.</strong><p>A changed host key can be expected after a server rebuild, but it can also indicate that another machine is intercepting the connection.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Previously trusted</span>${oldKeys}</div><div><span>Presented now</span><code>${escapeHtml(mismatch.newFingerprint)}</code></div></div><p class="security-footnote">Confirm the new fingerprint through a trusted channel before replacing the saved entry in <code>~/.ssh/known_hosts</code>.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust new key & connect</button></div></div>`,
+    "modal-security",
+  );
+}
+
+function renderCronModal(): string {
+  const job = editingCron;
+  // После отказа форма показывает то, что ввёл пользователь, а не исходные значения задачи.
+  const schedule = cronDraft?.schedule ?? job?.schedule ?? "0 * * * *";
+  const command = cronDraft?.command ?? job?.command ?? "";
+  const enabled = cronDraft?.enabled ?? job?.enabled !== false;
+  return renderModalShell(job ? "Edit cron job" : "Add cron job", "Use a five-field cron expression. Jobs run as the connected SSH user.", `<form class="modal-body form-stack" data-form="cron">${cronFormError ? `<div class="inline-error" role="alert">${icon("info")}<span>${escapeHtml(cronFormError)}</span></div>` : ""}<label class="field"><span>Common schedule</span><select data-field="cron-preset"><option value="">Custom expression</option><option value="*/5 * * * *">Every 5 minutes</option><option value="0 * * * *">Every hour</option><option value="0 0 * * *">Daily at midnight</option><option value="0 0 * * 0">Weekly on Sunday</option><option value="0 0 1 * *">Monthly</option></select></label><label class="field"><span>Cron expression</span><input name="schedule" value="${escapeHtml(schedule)}" required placeholder="0 * * * *"/><small class="field-hint">minute · hour · day of month · month · day of week</small></label><label class="field"><span>Command</span><textarea name="command" required rows="4" placeholder="/usr/local/bin/backup">${escapeHtml(command)}</textarea></label><label class="favorite-check"><input type="checkbox" name="enabled" ${enabled ? "checked" : ""}/><span></span>Enabled</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Save cron job</button></div></form>`, "modal-small");
+}
+
+function renderUserModal(): string {
+  return renderModalShell("Create Linux user", "The password is sent through the protected SSH channel and is never saved by servmgrbox.", `<form class="modal-body form-stack" data-form="user"><div class="credential-warning">${icon("info")}<div><strong>Password changes are immediate.</strong><p>Share credentials through a secure channel and require the user to rotate them after first login.</p></div></div><label class="field"><span>Username</span><input name="name" required pattern="[A-Za-z0-9_.+-]+"/></label><div class="form-grid"><label class="field"><span>Home directory</span><input name="home" placeholder="created automatically"/></label><label class="field"><span>Login shell <small>optional</small></span><input name="shell" placeholder="use the server default"/></label></div><label class="field"><span>Supplementary groups <small>comma separated</small></span><input name="groups" placeholder="sudo,docker"/></label><label class="field"><span>Initial password <small>optional</small></span><input name="password" type="password" autocomplete="new-password"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Create user</button></div></form>`, "modal-security");
+}
+
+function renderUserPasswordModal(): string {
+  return renderModalShell("Reset Linux password", `Set a new password for ${escapeHtml(passwordUser)}.`, `<form class="modal-body form-stack" data-form="user-password"><div class="credential-warning">${icon("info")}<div><strong>This takes effect immediately and cannot be undone.</strong><p>The password is sent through SSH stdin, is never saved locally, and should be shared securely.</p></div></div><label class="field"><span>New password</span><input name="password" type="password" required autocomplete="new-password"/></label><label class="field"><span>Confirm password</span><input name="confirmation" type="password" required autocomplete="new-password"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-danger">Reset password</button></div></form>`, "modal-security");
+}
+
+function renderPackageDetailsModal(): string {
+  return renderModalShell("Package details", "APT metadata reported by the remote server.", `<div class="modal-body"><pre class="inspect-output package-details-output">${escapeHtml(packageDetailsText || "Loading…")}</pre><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button><button class="button button-primary" data-action="copy-package-details">${icon("copy")} Copy</button></div></div>`, "modal-inspect");
+}
+
+function renderCommandModal(): string {
+  return renderModalShell(editingCommand ? "Edit saved command" : "Save a command", "Named commands can belong to this server or be available everywhere.", `<form class="modal-body form-stack" data-form="command"><label class="field"><span>Name</span><input name="name" required value="${escapeHtml(editingCommand?.name ?? "")}" placeholder="Tail API logs"/></label><label class="field"><span>Command</span><textarea name="command" required rows="6" spellcheck="false" placeholder="journalctl -u api.service -f">${escapeHtml(editingCommand?.command ?? "")}</textarea></label><label class="favorite-check"><input type="checkbox" name="global" ${editingCommand && !editingCommand.serverId ? "checked" : ""}/><span></span>Available on every server</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button class="button button-primary">Save command</button></div></form>`, "modal-small");
+}
+
+function renderTunnelModal(): string {
+  const tunnel = editingTunnel;
+  return renderModalShell(tunnel ? "Edit SSH tunnel" : "Add SSH tunnel", "Tunnels remain active while servmgrbox is running or until you stop them.", `<form class="modal-body form-stack" data-form="tunnel"><label class="field"><span>Name</span><input name="name" required value="${escapeHtml(tunnel?.name ?? "")}" placeholder="Production database"/></label><label class="field"><span>Type</span><select name="kind"><option value="local" ${tunnel?.kind === "local" ? "selected" : ""}>Local forwarding</option><option value="remote" ${tunnel?.kind === "remote" ? "selected" : ""}>Remote forwarding</option><option value="socks" ${tunnel?.kind === "socks" ? "selected" : ""}>SOCKS5 proxy</option></select></label><div class="form-grid"><label class="field"><span>Bind host</span><input name="bindHost" required value="${escapeHtml(tunnel?.bindHost ?? "127.0.0.1")}"/></label><label class="field"><span>Bind port</span><input name="bindPort" type="number" min="1" max="65535" required value="${tunnel?.bindPort ?? 5433}"/></label><label class="field"><span>Target host</span><input name="targetHost" value="${escapeHtml(tunnel?.targetHost ?? "127.0.0.1")}" placeholder="Ignored for SOCKS"/></label><label class="field"><span>Target port</span><input name="targetPort" type="number" min="1" max="65535" value="${tunnel?.targetPort ?? 5432}"/></label></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button class="button button-primary">Save tunnel</button></div></form>`, "modal-small");
+}
+
+function renderServerModal(): string {
+  const server = editingServer;
+  const isEdit = Boolean(server);
+  const bastions = snapshot.servers.filter((candidate) => candidate.id !== server?.id && !profileRouteContains(candidate, server?.id));
+  const route = `<div class="form-divider"><span>Connection route</span></div><label class="field"><span>Bastion host <small>optional</small></span><select name="jumpHostId"><option value="">Direct connection</option>${bastions.map((candidate) => `<option value="${escapeHtml(candidate.id)}" ${server?.jumpHostId === candidate.id ? "selected" : ""}>${escapeHtml(profileRouteLabel(candidate))}</option>`).join("")}</select><small class="field-hint">servmgrbox connects to this profile through the selected bastion. Bastions may use another bastion, creating a secure jump chain.</small></label>`;
+  return renderModalShell(isEdit ? "Edit connection" : "Connect a server", isEdit ? "Update the profile without losing its saved secrets." : "Credentials are encrypted locally with your master password.", `<form class="modal-body form-stack" data-form="server"><div class="form-grid"><label class="field"><span>Display name</span><input name="name" required value="${escapeHtml(server?.name ?? "")}" placeholder="Production API"/></label><label class="field"><span>Group</span><input name="groupName" value="${escapeHtml(server?.groupName ?? "")}" placeholder="Production"/></label><label class="field field-wide"><span>Host or IP</span><input name="host" required value="${escapeHtml(server?.host ?? "")}" placeholder="203.0.113.10"/></label><label class="field"><span>Port</span><input name="port" type="number" min="1" max="65535" value="${server?.port ?? 22}"/></label><label class="field"><span>Username</span><input name="username" required value="${escapeHtml(server?.username ?? "root")}" placeholder="ubuntu"/></label></div>${snapshot.sshConfigEntries.length ? `<label class="field"><span>Import from ~/.ssh/config</span><select data-field="ssh-config"><option value="">Choose a saved host alias…</option>${snapshot.sshConfigEntries.map((entry) => `<option value="${escapeHtml(entry.alias)}">${escapeHtml(entry.alias)}${entry.host ? ` · ${escapeHtml(entry.host)}` : ""}</option>`).join("")}</select></label>` : ""}${route}<div class="form-divider"><span>Authentication</span></div><div class="auth-switch"><label class="auth-option"><input type="radio" name="authMethod" value="password" ${!server || server.authMethod === "password" ? "checked" : ""}/><span>${icon("shield")}<strong>Password</strong><small>Encrypted in the local vault</small></span></label><label class="auth-option"><input type="radio" name="authMethod" value="privateKey" ${server?.authMethod === "privateKey" ? "checked" : ""}/><span>${icon("key")}<strong>Private key</strong><small>Use a key from ~/.ssh</small></span></label></div><div class="auth-fields" data-auth-fields>${renderAuthFields(server)}</div><div class="form-divider"><span>Organization & context</span></div><label class="field"><span>Tags <small>comma separated</small></span><input name="tags" value="${escapeHtml(server?.tags.join(", ") ?? "")}" placeholder="production, api, eu-west"/></label><label class="field"><span>Notes <small>stored locally and included in search</small></span><textarea name="notes" rows="5" placeholder="Purpose, provider, URLs, emergency steps…">${escapeHtml(server?.notes ?? "")}</textarea></label><label class="favorite-check"><input type="checkbox" name="favorite" ${server?.favorite ? "checked" : ""}/><span></span>Keep this server near the top</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><div class="modal-actions-right"><button type="button" class="button button-quiet" data-action="save-and-test">${icon("refresh")} Save & test</button><button type="submit" class="button button-primary">${isEdit ? "Save changes" : "Save connection"}</button></div></div></form>`, "modal-server");
+}
+
+function profileRouteContains(profile: ServerProfile, serverId?: string): boolean {
+  if (!serverId) return false;
+  const seen = new Set<string>();
+  let current: ServerProfile | undefined = profile;
+  while (current && !seen.has(current.id)) {
+    if (current.id === serverId) return true;
+    seen.add(current.id);
+    current = snapshot.servers.find((candidate) => candidate.id === current?.jumpHostId);
+  }
+  return false;
+}
+
+function profileRouteLabel(profile: ServerProfile): string {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let current: ServerProfile | undefined = profile;
+  while (current && !seen.has(current.id)) {
+    names.push(current.name);
+    seen.add(current.id);
+    current = snapshot.servers.find((candidate) => candidate.id === current?.jumpHostId);
+  }
+  return names.reverse().join(" → ");
+}
+
+function renderAuthFields(server: ServerProfile | null, auth = server?.authMethod ?? "password"): string {
+  if (auth === "privateKey") return `<label class="field"><span>Private key</span><select name="keyPath"><option value="">Choose a key…</option>${snapshot.sshKeys.map((key) => `<option value="${escapeHtml(key.path)}" ${server?.keyPath === key.path ? "selected" : ""}>${escapeHtml(key.name)} · ${escapeHtml(key.kind)}</option>`).join("")}</select>${snapshot.sshKeys.length ? "" : `<small class="field-hint">No keys detected in ~/.ssh. You can still paste a path below.</small>`}<input name="customKeyPath" value="${escapeHtml(server?.keyPath && !snapshot.sshKeys.some((key) => key.path === server.keyPath) ? server.keyPath : "")}" placeholder="/Users/you/.ssh/id_ed25519"/></label><label class="field"><span>Key passphrase <small>optional · leave blank to keep</small></span><input name="keyPassphrase" type="password" autocomplete="new-password" placeholder="Only if the key is encrypted"/></label><label class="field"><span>Sudo password <small>optional · for protected actions</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Leave blank if sudo is passwordless"/></label>`;
+  return `<label class="field"><span>Password <small>${server ? "leave blank to keep" : ""}</small></span><input name="password" type="password" autocomplete="current-password" placeholder="SSH password"/></label><label class="field"><span>Sudo password <small>optional · leave blank to use passwordless sudo</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Only needed for protected actions"/></label>`;
+}
+
+function renderDockerModal(): string {
+  return renderModalShell("Create container", "A compact form for the common Docker run options.", `<form class="modal-body form-stack" data-form="docker"><div class="form-grid"><label class="field field-wide"><span>Image</span><input name="image" required placeholder="nginx:latest"/></label><label class="field"><span>Name</span><input name="name" placeholder="web"/></label><label class="field"><span>Restart policy</span><select name="restartPolicy"><option value="no">No restart</option><option value="unless-stopped">Unless stopped</option><option value="always">Always</option><option value="on-failure">On failure</option></select></label><label class="field field-wide"><span>Command <small>optional</small></span><input name="command" placeholder="npm run start"/></label><label class="field field-wide"><span>Ports <small>one per line · host:container</small></span><textarea name="ports" rows="2" placeholder="8080:80"></textarea></label><label class="field field-wide"><span>Environment <small>one KEY=value per line</small></span><textarea name="environment" rows="2" placeholder="NODE_ENV=production"></textarea></label><label class="field field-wide"><span>Volumes <small>one per line · host:container</small></span><textarea name="volumes" rows="2" placeholder="/srv/app:/app"></textarea></label><label class="field field-wide"><span>Networks <small>one per line</small></span><input name="networks" placeholder="bridge"/></label><label class="field"><span>Memory limit <small>optional</small></span><input name="memoryLimit" placeholder="512m"/></label><label class="field"><span>CPU limit <small>optional</small></span><input name="cpuLimit" placeholder="1.5"/></label></div><div class="inline-form-options"><label class="favorite-check"><input type="checkbox" name="detached" checked/><span></span>Run detached</label><label class="favorite-check"><input type="checkbox" name="removeOnExit"/><span></span>Remove on exit</label></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Create container</button></div></form>`, "modal-docker");
+}
+
+function renderComposeScaleModal(): string {
+  const project = composeScaleProject;
+  if (!project) return "";
+  const serviceOptions = project.services.map((service) => `<option value="${escapeHtml(service)}">${escapeHtml(service)}</option>`).join("");
+  return renderModalShell("Scale Compose service", `Choose how many replicas to run in ${escapeHtml(project.name)}.`, `<form class="modal-body form-stack" data-form="compose-scale"><label class="field"><span>Service</span><select name="service" required>${serviceOptions}</select></label><label class="field"><span>Replicas</span><input name="replicas" type="number" min="0" step="1" value="2" required autofocus/><small class="field-hint">Use 0 to stop every container for this service.</small></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Scale service</button></div></form>`, "modal-small");
+}
+
+function renderInspectModal(): string {
+  return renderModalShell("Resource inspect", "Raw JSON from the remote container runtime.", `<div class="modal-body"><pre class="inspect-output">${escapeHtml(inspectText || "Loading…")}</pre><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button><button class="button button-primary" data-action="copy-inspect">${icon("copy")} Copy JSON</button></div></div>`, "modal-inspect");
+}
+
+function renderCredentialWarning(): string {
+  return `<div class="credential-warning" role="note">${icon("info")}<div><strong>Important: your master password cannot be recovered.</strong><p>Write it down somewhere safe. If you forget it, the only recovery option is a complete reset, which permanently deletes every saved SSH password, key passphrase, and sudo password.</p></div></div>`;
+}
+
+function renderSecurityModal(): string {
+  const status = !credentialStatus.configured
+    ? "Not set up yet"
+    : credentialStatus.unlocked
+      ? "Unlocked for this session"
+      : "Locked until you enter your master password";
+  return renderModalShell("Saved passwords", "Manage the credentials encrypted on this device.", `<div class="modal-body security-modal-body"><div class="credential-status-card"><span>Vault status</span><strong>${status}</strong><small>Server names and connection details remain in the local profile database; saved secrets are kept in a separate encrypted file.</small></div>${renderCredentialWarning()}${credentialSettingsNotice ? `<div class="security-notice">${icon("check")}<span>${escapeHtml(credentialSettingsNotice)}</span></div>` : ""}${credentialSettingsError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(credentialSettingsError)}</span></div>` : ""}<div class="security-actions"><button class="button button-quiet" data-action="change-master-password" ${credentialStatus.configured ? "" : "disabled"}>${icon("key")} Change master password</button><button class="button button-danger" data-action="reset-credentials" ${credentialStatus.configured ? "" : "disabled"}>${icon("trash")} Reset all saved credentials</button></div><p class="security-footnote">Resetting removes saved credentials from this device but leaves your server profiles in place. You will create a new master password the next time you save credentials.</p><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button></div></div>`, "modal-security");
+}
+
+function renderMasterPasswordModal(): string {
+  const mode = masterPasswordPrompt?.mode ?? "unlock";
+  const setup = mode === "setup";
+  const promptError = masterPasswordPrompt?.error;
+  return renderModalShell(setup ? "Create a master password" : "Unlock saved credentials", setup ? "Protect your local credential vault before continuing." : "Enter your master password to continue the pending operation.", `<form class="modal-body form-stack" data-form="master-password">${renderCredentialWarning()}${promptError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(promptError)}</span></div>` : ""}<label class="field"><span>Master password</span><input name="masterPassword" type="password" required autocomplete="${setup ? "new-password" : "current-password"}" placeholder="At least 8 characters"/></label>${setup ? `<label class="field"><span>Confirm master password</span><input name="confirmPassword" type="password" required autocomplete="new-password" placeholder="Enter it again"/></label>` : ""}<div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">${setup ? "Protect credentials" : "Unlock and continue"}</button></div></form>`, "modal-security");
+}
+
+function renderChangePasswordModal(): string {
+  return renderModalShell("Change master password", "Verify the current password, then re-encrypt every saved credential with the new one.", `<form class="modal-body form-stack" data-form="change-password">${renderCredentialWarning()}${credentialSettingsError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(credentialSettingsError)}</span></div>` : ""}<label class="field"><span>Current master password</span><input name="currentPassword" type="password" required autocomplete="current-password"/></label><div class="form-divider"><span>New password</span></div><label class="field"><span>New master password</span><input name="newPassword" type="password" required autocomplete="new-password" placeholder="At least 8 characters"/></label><label class="field"><span>Confirm new password</span><input name="confirmPassword" type="password" required autocomplete="new-password"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Re-encrypt credentials</button></div></form>`, "modal-security");
+}
+
+function renderResetCredentialsModal(): string {
+  return renderModalShell("Reset all saved credentials", "This permanently removes every saved secret from this device.", `<form class="modal-body form-stack" data-form="reset-credentials">${renderCredentialWarning()}${credentialSettingsError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(credentialSettingsError)}</span></div>` : ""}<label class="field"><span>Master password</span><input name="masterPassword" type="password" required autocomplete="current-password"/></label><label class="field"><span>Type RESET to confirm</span><input name="confirmation" required autocomplete="off" placeholder="RESET"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Keep credentials</button><button type="submit" class="button button-danger">Delete saved credentials</button></div></form>`, "modal-security");
+}
+
+function renderAuthFieldsForForm(form: HTMLFormElement): void {
+  const selected = form.querySelector<HTMLInputElement>('input[name="authMethod"]:checked')?.value ?? "password";
+  const target = form.querySelector<HTMLElement>("[data-auth-fields]");
+  if (target) {
+    target.innerHTML = renderAuthFields(editingServer, selected as "password" | "privateKey");
+    enhanceSelects(root, target);
+  }
+}
+
+async function handleClick(event: MouseEvent): Promise<void> {
+  const clickedElement = event.target as HTMLElement;
+  const customOption = clickedElement.closest<HTMLButtonElement>(".custom-select-option");
+  if (customOption) {
+    const picker = customOption.closest<HTMLElement>(".custom-select");
+    const select = picker?.querySelector<HTMLSelectElement>("select");
+    if (picker && select && !customOption.disabled) {
+      select.value = customOption.dataset.value ?? "";
+      syncCustomSelect(picker);
+      closeCustomSelects(root);
+      picker.querySelector<HTMLButtonElement>(".custom-select-trigger")?.focus();
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    return;
+  }
+  const customTrigger = clickedElement.closest<HTMLButtonElement>(".custom-select-trigger");
+  if (customTrigger) {
+    const picker = customTrigger.closest<HTMLElement>(".custom-select");
+    const options = picker?.querySelector<HTMLElement>(".custom-select-options");
+    if (picker && options) {
+      const opening = !picker.classList.contains("open");
+      closeCustomSelects(root, opening ? picker : undefined);
+      picker.classList.toggle("open", opening);
+      customTrigger.setAttribute("aria-expanded", String(opening));
+      options.hidden = !opening;
+      if (opening) picker.querySelector<HTMLButtonElement>(".custom-select-option.selected")?.focus();
+    }
+    return;
+  }
+  closeCustomSelects(root);
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  if (!target) return;
+  if (target.dataset.terminalClose) {
+    event.stopPropagation();
+    await closeTerminal(target.dataset.terminalClose);
+    return;
+  }
+  if (target.dataset.view) {
+    await setView(target.dataset.view as View);
+    return;
+  }
+  if (target.dataset.terminalTab) {
+    activeTerminalTabId = target.dataset.terminalTab;
+    if (activeServerId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
+    render();
+    return;
+  }
+  if (target.dataset.diskVarlog !== undefined) {
+    await ensureDiskVarLog(true);
+    return;
+  }
+  if (target.dataset.diskTab) {
+    await selectDiskTab(target.dataset.diskTab as DiskTab);
+    return;
+  }
+  if (target.dataset.diskOpenPath) {
+    openDiskPathInFiles(target.dataset.diskOpenPath);
+    return;
+  }
+  if (target.dataset.dockerAction) {
+    await dockerAction(target.dataset.dockerAction, target.dataset.dockerTarget ?? "");
+    return;
+  }
+  if (target.dataset.dockerLogs) {
+    await loadDockerLogs(target.dataset.dockerLogs);
+    return;
+  }
+  if (target.dataset.dockerExec) {
+    await openDockerTerminal(target.dataset.dockerExec);
+    return;
+  }
+  if (target.dataset.dockerInspect) {
+    await openInspect(target.dataset.dockerInspect, target.dataset.dockerKind ?? "container");
+    return;
+  }
+  if (target.dataset.logsSource) {
+    cancelCurrentOperation();
+    navigationVersion += 1;
+    await stopLogViewer(logsViewer, "idle");
+    const source = target.dataset.logsSource as LogSource;
+    const lines = logsViewer.lines;
+    const targetBySource: Record<"system" | "container" | "file", LogTarget> = {
+      system: { source: "system", label: "System logs" },
+      container: { source: "container", label: "Container logs" },
+      file: { source: "file", label: "Log file", filePath: "/var/log/" },
+    };
+    if (source !== "system" && source !== "container" && source !== "file") return;
+    logsViewer = createLogViewer(targetBySource[source], lines);
+    errorMessage = "";
+    clearRefreshTimer();
+    render();
+    if ((source === "container" || source === "file") && activeServerId) {
+      try {
+        if (source === "container" || (source === "file" && Boolean(activeCapabilities()?.docker || activeCapabilities()?.podman))) {
+          await ensureDockerContainersForLogs(activeServerId, navigationVersion);
+        }
+        if (source === "file") await loadLogFileChoices(activeServerId, navigationVersion);
+        render();
+      } catch (error) {
+        setError(error);
+      }
+    }
+    return;
+  }
+  if (target.dataset.processAction) {
+    const pid = Number(target.dataset.pid);
+    const force = target.dataset.processAction === "kill";
+    const proceed = await confirm(`${force ? "Force kill" : "Stop"} process ${pid}?`, { title: "Confirm process action", kind: "warning" });
+    if (proceed) await runProcessAction(pid, force);
+    return;
+  }
+  if (target.dataset.cronEdit) {
+    editingCron = cronJobs.find((job) => job.id === target.dataset.cronEdit) ?? null;
+    cronDraft = null; cronFormError = "";
+    modal = "cron"; render(); return;
+  }
+  if (target.dataset.cronAction) { await runCronAction(target.dataset.cronId ?? "", target.dataset.cronAction); return; }
+  if (target.dataset.packageDetails) { await openPackageDetails(target.dataset.packageDetails); return; }
+  if (target.dataset.packageAction) { await runPackageAction(target.dataset.packageAction, target.dataset.packageName); return; }
+  if (target.dataset.accountTab) { accountTab = target.dataset.accountTab as typeof accountTab; render(); return; }
+  if (target.dataset.userAction) { await runUserAction(target.dataset.userAction, target.dataset.userName ?? ""); return; }
+  if (target.dataset.groupDelete) { await deleteGroup(target.dataset.groupDelete); return; }
+  if (target.dataset.composeAction) { await runComposeAction(target.dataset.composePath ?? "", target.dataset.composeAction); return; }
+  if (target.dataset.firewallAction) { await runFirewallAction(target.dataset.firewallAction); return; }
+  if (target.dataset.keyRemove) { await removeAuthorizedKey(target.dataset.keyRemove); return; }
+  if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
+  if (target.dataset.commandRun) { await runSavedCommand(target.dataset.commandRun); return; }
+  if (target.dataset.commandEdit) { editingCommand = savedCommands.find((item) => item.id === target.dataset.commandEdit) ?? null; modal = "command"; render(); return; }
+  if (target.dataset.commandDelete) { await deleteSavedCommand(target.dataset.commandDelete); return; }
+  if (target.dataset.tunnelToggle) { await toggleTunnel(target.dataset.tunnelToggle, target.dataset.tunnelRunning === "true"); return; }
+  if (target.dataset.tunnelEdit) { editingTunnel = tunnels.find((item) => item.id === target.dataset.tunnelEdit) ?? null; modal = "tunnel"; render(); return; }
+  if (target.dataset.tunnelDelete) { await deleteTunnel(target.dataset.tunnelDelete); return; }
+  const action = target.dataset.action;
+  if (!action) return;
+  switch (action) {
+    case "change-master-password": credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "change-password"; render(); break;
+    case "reset-credentials": credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "reset-credentials"; render(); break;
+    case "close-modal": closeModal(); break;
+    case "accept-app-dialog": finishAppDialog("accept"); break;
+    case "cancel-app-dialog": finishAppDialog("decline"); break;
+    case "dismiss-app-dialog": finishAppDialog("dismiss"); break;
+    case "dismiss-toast": dismissToast(); break;
+    case "reject-host-key": finishHostKeyPrompt(false); break;
+    case "trust-host-key": finishHostKeyPrompt(true); break;
+    case "save-and-test": { const form = root.querySelector<HTMLFormElement>('form[data-form="server"]'); if (form) await saveServerForm(form, true); break; }
+    case "refresh": composeProjectsServerId = null; await loadActiveView(false, true); break;
+    case "load-more": await loadMoreActiveView(); break;
+    case "retry": errorMessage = ""; await loadActiveView(false, true); break;
+    case "new-terminal": await openNewTerminal(); break;
+    case "reconnect-terminal": await reconnectTerminal(); break;
+    case "clear-terminal": clearActiveTerminal(); break;
+    case "load-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await loadLogViewer(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); break; }
+    case "copy-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await copyText(viewer.text); break; }
+    case "clear-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) { viewer.text = ""; updateLogViewerDom(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); } break; }
+    case "docker-pull": await pullDockerImage(); break;
+    case "docker-create": modal = "docker"; render(); break;
+    case "docker-create-volume": await createDockerResource("volume-create", "volume"); break;
+    case "docker-create-network": await createDockerResource("network-create", "network"); break;
+    case "new-cron": editingCron = null; cronDraft = null; cronFormError = ""; modal = "cron"; render(); break;
+    case "search-packages": await loadActiveView(true); break;
+    case "new-user": modal = "user"; render(); break;
+    case "new-group": await createGroup(); break;
+    case "copy-package-details": await copyText(packageDetailsText); break;
+    case "copy-inspect": await copyText(inspectText); break;
+    case "add-authorized-key": await addAuthorizedKey(); break;
+    case "new-command": editingCommand = null; modal = "command"; render(); break;
+    case "new-tunnel": editingTunnel = null; modal = "tunnel"; render(); break;
+  }
+}
+
+function handleInput(event: Event): void {
+  const input = event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+  if (!input.dataset.field) return;
+  if (input.dataset.field === "log-service") {
+    const viewer = logViewerForScope(input.dataset.logScope);
+    if (viewer) { viewer.target.service = input.value || undefined; updateLogTargetLabel(viewer); }
+  } else if (input.dataset.field === "log-file-path") {
+    logsViewer.target.filePath = input.value;
+    updateLogTargetLabel(logsViewer);
+  } else if (input.dataset.field === "log-query") {
+    const viewer = logViewerForScope(input.dataset.logScope);
+    if (viewer) { viewer.query = input.value; updateLogViewerDom(viewer, input.dataset.logScope === "container" ? "container" : "workspace"); }
+  } else if (input.dataset.field === "package-query") {
+    packageQuery = input.value;
+  }
+}
+
+function handleChange(event: Event): void {
+  const input = event.target as HTMLInputElement | HTMLSelectElement;
+  if (input.dataset.field === "cron-preset") {
+    const schedule = input.closest<HTMLFormElement>("form")?.elements.namedItem("schedule") as HTMLInputElement | null;
+    if (schedule && input.value) schedule.value = input.value;
+    return;
+  }
+  if (input.dataset.field === "package-upgrades") {
+    packageUpgradesOnly = (input as HTMLInputElement).checked;
+    void loadActiveView(true);
+    return;
+  }
+  if (input.dataset.field === "ssh-config") {
+    const entry = snapshot.sshConfigEntries.find((item) => item.alias === input.value);
+    const form = input.closest<HTMLFormElement>('form[data-form="server"]');
+    if (entry && form) {
+      const set = (name: string, value: string) => { const field = form.elements.namedItem(name) as HTMLInputElement | null; if (field) field.value = value; };
+      set("host", entry.host ?? "");
+      set("username", entry.username ?? "");
+      set("port", String(entry.port ?? 22));
+      if (entry.keyPath) {
+        const radio = form.querySelector<HTMLInputElement>('input[name="authMethod"][value="privateKey"]');
+        if (radio) { radio.checked = true; renderAuthFieldsForForm(form); }
+        const keySelect = form.elements.namedItem("keyPath") as HTMLSelectElement | null;
+        const customKey = form.elements.namedItem("customKeyPath") as HTMLInputElement | null;
+        if (keySelect && snapshot.sshKeys.some((key) => key.path === entry.keyPath)) {
+          keySelect.value = entry.keyPath;
+          const picker = keySelect.closest<HTMLElement>(".custom-select");
+          if (picker) syncCustomSelect(picker);
+        }
+        else if (customKey) customKey.value = entry.keyPath;
+      }
+    }
+    return;
+  }
+  if (input.name === "authMethod") {
+    const form = input.closest<HTMLFormElement>("form");
+    if (form) renderAuthFieldsForForm(form);
+    return;
+  }
+  const logViewer = logViewerForScope(input.dataset.logScope);
+  const logScope = input.dataset.logScope === "container" ? "container" : "workspace";
+  if (input.dataset.field === "log-follow" && logViewer) { logViewer.following = (input as HTMLInputElement).checked; void setLogFollowing(logViewer, logScope); }
+  if (input.dataset.field === "log-container" && logViewer) { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
+  if (input.dataset.field === "log-file-container" && logViewer) { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
+  if (input.dataset.field === "log-lines" && logViewer) { logViewer.lines = Number(input.value) || 100; }
+  if (input.dataset.field === "log-since" && logViewer) { logViewer.since = input.value; }
+  if (input.dataset.field === "log-severity" && logViewer) { logViewer.severity = input.value as LogViewerState["severity"]; updateLogViewerDom(logViewer, logScope); }
+  if (logViewer && ["log-service", "log-container", "log-file-container", "log-file-path"].includes(input.dataset.field ?? "")) {
+    const targetReady = logViewer.target.source === "system"
+      || logViewer.target.source === "compose"
+      || (logViewer.target.source === "container" && Boolean(logViewer.target.container))
+      || (logViewer.target.source === "file" && Boolean(logViewer.target.filePath));
+    if (targetReady) {
+      logViewer.text = "";
+      void loadLogViewer(logViewer, logScope);
+    }
+  }
+}
+
+async function handleSubmit(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const form = event.target as HTMLFormElement;
+  const kind = form.dataset.form;
+  if (kind === "master-password") await submitMasterPasswordForm(form);
+  else if (kind === "change-password") await changeMasterPasswordForm(form);
+  else if (kind === "reset-credentials") await resetCredentialsForm(form);
+  else if (kind === "server") await saveServerForm(form, false);
+  else if (kind === "docker") await createDocker(form);
+  else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
+  else if (kind === "compose-scale") await submitComposeScaleForm(form);
+  else if (kind === "cron") await saveCronForm(form);
+  else if (kind === "user") await createUserForm(form);
+  else if (kind === "user-password") await resetUserPasswordForm(form);
+  else if (kind === "firewall") await submitFirewallForm(form, event.submitter as HTMLButtonElement | null);
+  else if (kind === "command") await saveCommandForm(form);
+  else if (kind === "tunnel") await saveTunnelForm(form);
+}
+
+async function submitMasterPasswordForm(form: HTMLFormElement): Promise<void> {
+  const prompt = masterPasswordPrompt;
+  if (!prompt || !finishMasterPasswordWaiter) return;
+  const data = new FormData(form);
+  const password = String(data.get("masterPassword") ?? "");
+  if ([...password].length < 8) {
+    prompt.error = "Choose a master password that is at least 8 characters long.";
+    render();
+    return;
+  }
+  if (prompt.mode === "setup" && password !== String(data.get("confirmPassword") ?? "")) {
+    prompt.error = "The two master passwords do not match.";
+    render();
+    return;
+  }
+  finishMasterPasswordPrompt(password);
+}
+
+async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
+  const data = new FormData(form);
+  const currentPassword = String(data.get("currentPassword") ?? "");
+  const newPassword = String(data.get("newPassword") ?? "");
+  const confirmation = String(data.get("confirmPassword") ?? "");
+  credentialSettingsError = "";
+  if ([...newPassword].length < 8) credentialSettingsError = "Choose a new master password that is at least 8 characters long.";
+  else if (newPassword !== confirmation) credentialSettingsError = "The two new master passwords do not match.";
+  if (credentialSettingsError) { render(); return; }
+  try {
+    cancelCurrentOperation();
+    clearRefreshTimer();
+    await closeInteractiveSessions();
+    credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
+    forgetAllConnections();
+    processes = [];
+    docker = null;
+    ports = [];
+    logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
+    resetPaginationState();
+    errorMessage = "";
+    credentialSettingsError = "";
+    credentialSettingsNotice = "Master password changed. All saved credentials were re-encrypted with the new password.";
+    modal = "security";
+    render();
+  } catch (error) {
+    credentialSettingsError = errorKind(error) === "masterPasswordInvalid"
+      ? "The current master password is incorrect."
+      : errorText(error);
+    render();
+  }
+}
+
+async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
+  const data = new FormData(form);
+  const password = String(data.get("masterPassword") ?? "");
+  const confirmation = String(data.get("confirmation") ?? "");
+  credentialSettingsError = "";
+  if (confirmation !== "RESET") credentialSettingsError = "Type RESET exactly to confirm this irreversible action.";
+  if (credentialSettingsError) { render(); return; }
+  try {
+    cancelCurrentOperation();
+    clearRefreshTimer();
+    await closeInteractiveSessions();
+    await invoke("reset_credentials", { masterPassword: password });
+    forgetAllConnections();
+    credentialStatus = { configured: false, unlocked: false };
+    processes = [];
+    docker = null;
+    ports = [];
+    logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
+    resetPaginationState();
+    errorMessage = "";
+    credentialSettingsError = "";
+    credentialSettingsNotice = "All saved credentials were deleted. Your server profiles are still here.";
+    modal = "security";
+    render();
+  } catch (error) {
+    credentialSettingsError = errorKind(error) === "masterPasswordInvalid"
+      ? "The master password is incorrect. Nothing was reset."
+      : errorText(error);
+    render();
+  }
+}
+
+async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promise<void> {
+  const data = new FormData(form);
+  const authMethod = String(data.get("authMethod") ?? "password") as "password" | "privateKey";
+  const customKeyPath = String(data.get("customKeyPath") ?? "").trim();
+  const selectedKeyPath = String(data.get("keyPath") ?? "").trim();
+  const password = String(data.get("password") ?? "");
+  const keyPassphrase = String(data.get("keyPassphrase") ?? "");
+  const sudoPassword = String(data.get("sudoPassword") ?? "");
+  const payload: Record<string, unknown> = {
+    id: editingServer?.id,
+    name: String(data.get("name") ?? ""),
+    host: String(data.get("host") ?? ""),
+    username: String(data.get("username") ?? ""),
+    port: Number(data.get("port") ?? 22),
+    authMethod,
+    keyPath: authMethod === "privateKey" ? customKeyPath || selectedKeyPath || undefined : undefined,
+    jumpHostId: String(data.get("jumpHostId") ?? "").trim() || undefined,
+    groupName: normalizedGroupName(String(data.get("groupName") ?? "")) || undefined,
+    tags: String(data.get("tags") ?? "").split(",").map((tag) => tag.trim()).filter(Boolean),
+    notes: String(data.get("notes") ?? ""),
+    favorite: data.get("favorite") === "on",
+  };
+  if (!editingServer || password) payload.password = password;
+  if (!editingServer || keyPassphrase) payload.keyPassphrase = keyPassphrase;
+  if (!editingServer || sudoPassword) payload.sudoPassword = sudoPassword;
+  cancelCurrentOperation();
+  errorMessage = ""; render();
+  try {
+    const result = await invokeCommand<ServerSaveResult>("save_server", { draft: payload });
+    const saved = result.server;
+    for (const invalidatedServerId of result.invalidatedServerIds) {
+      await closeInteractiveSessions(invalidatedServerId);
+      forgetConnection(invalidatedServerId);
+    }
+    await refreshSnapshot(false);
+    const created = !editingServer;
+    editingServer = null;
+    closeOwnModal("server");
+    // Данные экрана прочитаны через прежнее подключение, а его больше нет.
+    if (activeServerId && result.invalidatedServerIds.includes(activeServerId)) deselectServer();
+    render();
+    reportServerSaved({ serverId: saved.id, created, connect: testAfter });
+  } catch (error) { setError(error); }
+}
+
+async function duplicateServer(serverId: string): Promise<void> {
+  try {
+    const duplicated = await invokeCommand<ServerProfile>("duplicate_server", { serverId });
+    await refreshSnapshot(false);
+    editingServer = duplicated;
+    modal = "server";
+    render();
+  } catch (error) { setError(error); }
+}
+
+/**
+ * Сообщает исход действия, начатого на сервере, с которого пользователь уже
+ * ушёл. Экран открытого сервера не трогается: сообщение попадает в список
+ * операций каркаса вместе с именем своего сервера. Ошибку действия, которую
+ * очередь операций уже записала сама, повторять не нужно.
+ */
+function reportForOtherServer(serverId: string, outcome: unknown): void {
+  if (outcome instanceof OperationCancelledError || isRecordedFailure(outcome)) return;
+  reportOutcome({ serverId, message: typeof outcome === "string" ? outcome : errorText(outcome), failed: true });
+}
+
+/**
+ * Показывает исход действия после перечитывания списка. Пока список читался,
+ * могли открыть другой сервер: тогда исход показывается с именем своего.
+ */
+function showOutcome(serverId: string, message: string): void {
+  if (activeServerId !== serverId) { reportForOtherServer(serverId, message); return; }
+  errorMessage = message;
+  render();
+}
+
+/** Что показать, когда crontab или задача изменились на сервере и запись не состоялась. */
+function cronConflictMessage(result: CronWriteResult): string {
+  return result.status === "gone"
+    ? "That cron job is no longer in the crontab in the form shown here, so nothing was changed. The list below shows what is on the server now."
+    : "The crontab changed on the server while it was being edited, so nothing was written. The list below shows what is on the server now.";
+}
+
+/**
+ * Сохраняет задачу из формы. При ошибке ввода форма остаётся открытой с
+ * введённым текстом и причиной; закрывается она при успехе и тогда, когда
+ * crontab или задача изменились на сервере.
+ */
+async function saveCronForm(form: HTMLFormElement): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const data = new FormData(form);
+  cronDraft = { schedule: String(data.get("schedule") ?? ""), command: String(data.get("command") ?? ""), enabled: data.get("enabled") === "on" };
+  cronFormError = "";
+  try {
+    const result = await invokeCommand<CronWriteResult>("save_cron_job", { serverId, input: { id: editingCron?.id, ...cronDraft } });
+    if (activeServerId !== serverId) {
+      if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
+      return;
+    }
+    // Закрывается только форма задачи: пользователь мог успеть открыть другое окно.
+    if (modal === "cron") { modal = null; editingCron = null; cronDraft = null; }
+    if (activeView === "cron") await loadActiveView(); else render();
+    if (result.status !== "done") showOutcome(serverId, cronConflictMessage(result));
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
+    cronFormError = errorText(error);
+    if (modal === "cron") render(); else setError(error);
+  }
+}
+
+/** Включает, отключает или удаляет задачу и показывает список таким, каков он на сервере. */
+async function runCronAction(id: string, action: string): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  if (action === "delete" && !await confirm("Delete this cron job?", { title: "Delete cron job", kind: "warning" })) return;
+  if (activeServerId !== serverId) return;
+  try {
+    const result = await invokeCommand<CronWriteResult>("cron_action", { serverId, id, action });
+    if (activeServerId !== serverId) {
+      if (result.status !== "done") reportForOtherServer(serverId, cronConflictMessage(result));
+      return;
+    }
+    if (activeView === "cron") await loadActiveView();
+    if (result.status !== "done") showOutcome(serverId, cronConflictMessage(result));
+  } catch (error) {
+    // Сначала показываем, что на сервере сейчас, затем причину отказа.
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
+    if (activeView === "cron") await loadActiveView();
+    if (activeServerId === serverId) setError(error); else reportForOtherServer(serverId, error);
+  }
+}
+
+async function openPackageDetails(name: string): Promise<void> {
+  if (!activeServerId) return;
+  modal = "package-details"; packageDetailsText = ""; render();
+  try { packageDetailsText = await invokeCommand<string>("get_package_details", { serverId: activeServerId, name }); render(); } catch (error) { setError(error); }
+}
+
+async function runPackageAction(action: string, name?: string): Promise<void> {
+  if (!activeServerId) return;
+  const destructive = action === "remove" || action === "upgrade-all";
+  if (destructive && !await confirm(action === "remove" ? `Remove ${name}?` : "Install every pending upgrade?", { title: "Confirm package operation", kind: "warning" })) return;
+  try {
+    await invokeCommand<string>("package_action", { serverId: activeServerId, action, name });
+    await loadActiveView();
+  } catch (error) { setError(error); }
+}
+
+async function createUserForm(form: HTMLFormElement): Promise<void> {
+  if (!activeServerId) return;
+  const data = new FormData(form);
+  const input = { name: String(data.get("name") ?? ""), home: String(data.get("home") ?? "") || undefined, shell: String(data.get("shell") ?? "") || undefined, groups: String(data.get("groups") ?? "").split(",").map((item) => item.trim()).filter(Boolean), password: String(data.get("password") ?? "") || undefined };
+  try { await invokeCommand("create_user", { serverId: activeServerId, input }); closeOwnModal("user"); await loadActiveView(); } catch (error) { setError(error); }
+}
+
+/** Текст исхода, о котором нужно сказать отдельно; пустая строка — всё выполнено. */
+function accountOutcomeMessage(name: string, result: AccountActionResult): string {
+  switch (result.status) {
+    case "done": return "";
+    case "changed": return `${name} changed on the server after the list was read, so nothing was done. Check the refreshed list and try again.`;
+    case "adminAccessAtRisk": return "";
+    case "homeKept": return `The user ${name} was deleted, but the home folder ${result.path} stays on the server: ${result.reason}`;
+    case "partlyChanged": return `Only some of the groups were changed. ${name} is now in: ${result.groups.join(", ") || "no supplementary groups"}. (${result.reason})`;
+    case "unknown": return `The server did not report how the change of ${name} ended, so the outcome is not known. Check it on the server. (${result.reason})`;
+  }
+}
+
+/** Открыт ли раздел учётных записей этого сервера: только тогда его можно перечитывать и задавать в нём вопросы. */
+function accountsAreOpen(serverId: string): boolean {
+  return activeServerId === serverId && activeView === "accounts";
+}
+
+/**
+ * Выполняет изменение учётной записи или группы и показывает исход. Сервер
+ * запоминается вызывающим до первого вопроса, и исход относится к нему, даже
+ * если открыт уже другой. `perform` возвращает null, если пользователь
+ * отказался.
+ */
+async function changeAccount(serverId: string, name: string, done: () => string, perform: () => Promise<AccountActionResult | null>): Promise<void> {
+  try {
+    const result = await perform();
+    if (!result) return;
+    const message = accountOutcomeMessage(name, result);
+    if (activeServerId !== serverId) {
+      if (message) reportForOtherServer(serverId, message);
+      return;
+    }
+    if (accountsAreOpen(serverId)) await loadActiveView();
+    if (message) showOutcome(serverId, message);
+    else if (result.status === "done" && activeServerId === serverId) showToast(done());
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
+    setError(error);
+  }
+}
+
+/**
+ * Удаляет пользователя по плану с сервера. Согласие на удаление записи и на
+ * стирание домашнего каталога — два разных вопроса; без второго каталог
+ * остаётся. Закрытие любого из вопросов отменяет удаление целиком.
+ */
+async function deleteUser(serverId: string, name: string): Promise<void> {
+  let kept = "";
+  await changeAccount(serverId, name, () => kept ? `User ${name} deleted. The home folder stays at ${kept}` : `User ${name} deleted`, async () => {
+    const plan = await invokeCommand<AccountDeletePlan>("account_delete_plan", { serverId, name });
+    if (!accountsAreOpen(serverId)) return null;
+    const home = plan.homeKeptBecause === null
+      ? `Home folder: ${plan.home}. You will be asked about it separately.`
+      : `The home folder ${plan.home || "(none)"} will not be erased: ${plan.homeKeptBecause}.`;
+    if (!await confirm(`Delete the user "${plan.name}" (UID ${plan.uid})?\n${home}`, { title: "Delete the user?", kind: "warning", confirmLabel: "Delete user" }) || !accountsAreOpen(serverId)) return null;
+    let eraseHome = false;
+    if (plan.homeKeptBecause === null) {
+      const answer = await ask(`Also erase "${plan.home}" with everything in it? This cannot be undone.\nWith either button the user is deleted. Close this window to cancel.`, { title: "Erase the home folder?", kind: "warning", confirmLabel: "Erase folder", cancelLabel: "Keep folder" });
+      if (answer === "dismiss" || !accountsAreOpen(serverId)) return null;
+      eraseHome = answer === "accept";
+      if (!eraseHome) kept = plan.home;
+    }
+    return invokeCommand<AccountActionResult>("delete_account", { serverId, plan, eraseHome });
+  });
+}
+
+/** Меняет дополнительные группы: форма открывается с текущим составом, до записи показывается разница. */
+async function changeUserGroups(serverId: string, name: string): Promise<void> {
+  const user = accounts?.users.find((item) => item.name === name);
+  if (!user) return;
+  const expected = user.supplementaryGroups;
+  const primary = user.groups.find((group) => !expected.includes(group));
+  const value = await requestTextInput({ title: "Change supplementary groups", label: `Groups of ${name}, separated by commas${primary ? ` (the primary group ${primary} is not listed)` : ""}`, defaultValue: expected.join(","), allowEmpty: true, placeholder: "sudo,docker" });
+  if (value === null || !accountsAreOpen(serverId)) return;
+  const groups = [...new Set(value.split(",").map((item) => item.trim()).filter((group) => group && group !== primary))];
+  const added = groups.filter((group) => !expected.includes(group));
+  const removed = expected.filter((group) => !groups.includes(group));
+  if (!added.length && !removed.length) { showToast("The groups are already like that", "info"); return; }
+  const changes = [added.length ? `Add to: ${added.join(", ")}` : "", removed.length ? `Remove from: ${removed.join(", ")}` : ""].filter(Boolean).join("\n");
+  await changeAccount(serverId, name, () => `Groups of ${name} changed`, async () => {
+    if (!await confirm(`Change the groups of "${name}"?\n${changes}`, { title: "Change the groups?", kind: "warning", confirmLabel: "Change groups" }) || !accountsAreOpen(serverId)) return null;
+    const args = { serverId, name, expected, groups };
+    const result = await invokeCommand<AccountActionResult>("set_account_groups", args);
+    if (result.status !== "adminAccessAtRisk") return result;
+    if (!accountsAreOpen(serverId)) return null;
+    // О том, что это пользователь соединения, говорит сервер, а не форма.
+    const proceed = await confirm(`This connection is signed in as ${name}. Without ${result.groups.join(", ")} you can lose administrator access to this server.`, { title: "Give up administrator access?", kind: "warning", confirmLabel: "Remove anyway", cancelLabel: "Keep access" });
+    if (!proceed || !accountsAreOpen(serverId)) return null;
+    return invokeCommand<AccountActionResult>("set_account_groups", { ...args, confirmAdminLoss: true });
+  });
+}
+
+/** Выполняет действие из строки пользователя. */
+async function runUserAction(action: string, name: string): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  if (action === "password") { passwordUser = name; modal = "user-password"; render(); return; }
+  if (action === "delete-user") { await deleteUser(serverId, name); return; }
+  if (action === "groups") { await changeUserGroups(serverId, name); return; }
+  let value: string | undefined;
+  if (action === "shell") { value = (await requestTextInput({ title: "Change login shell", label: `New login shell for ${name}`, defaultValue: accounts?.users.find((user) => user.name === name)?.shell ?? "", placeholder: "/bin/sh" })) ?? undefined; if (!value) return; }
+  if (action === "lock" && !await confirm(`Lock ${name}?`, { title: "Confirm account change", kind: "warning" })) return;
+  if (!accountsAreOpen(serverId)) return;
+  await changeAccount(serverId, name, () => `${name} updated`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action, name, value }));
+}
+
+async function resetUserPasswordForm(form: HTMLFormElement): Promise<void> {
+  if (!activeServerId) return;
+  const data = new FormData(form);
+  const password = String(data.get("password") ?? "");
+  if (password !== String(data.get("confirmation") ?? "")) { errorMessage = "The passwords do not match."; render(); return; }
+  try { await invokeCommand("reset_user_password", { serverId: activeServerId, name: passwordUser, password }); closeOwnModal("user-password"); passwordUser = ""; await loadActiveView(); } catch (error) { setError(error); }
+}
+
+/** Спрашивает имя и создаёт группу. */
+async function createGroup(): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const name = (await requestTextInput({ title: "Create group", label: "Group name", defaultValue: "" }))?.trim();
+  if (!name || !accountsAreOpen(serverId)) return;
+  await changeAccount(serverId, name, () => `Group ${name} created`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action: "create-group", name }));
+}
+
+/** Удаляет группу; вопрос называет её участников. */
+async function deleteGroup(name: string): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const members = accounts?.groups.find((group) => group.name === name)?.members ?? [];
+  const who = members.length ? `Its members lose it: ${members.join(", ")}.` : "It has no listed members.";
+  if (!await confirm(`Delete the group "${name}"?\n${who}`, { title: "Delete group", kind: "warning", confirmLabel: "Delete group" }) || !accountsAreOpen(serverId)) return;
+  await changeAccount(serverId, name, () => `Group ${name} deleted`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action: "delete-group", name }));
+}
+
+async function deleteServer(serverId: string): Promise<void> {
+  const server = snapshot.servers.find((item) => item.id === serverId);
+  if (!server) return;
+  const dependents = snapshot.servers.filter((item) => item.jumpHostId === server.id);
+  const routeWarning = dependents.length
+    ? ` ${dependents.length} profile${dependents.length === 1 ? "" : "s"} (${dependents.map((item) => item.name).join(", ")}) will switch to direct connections.`
+    : "";
+  const proceed = await confirm(`Remove “${server.name}” and its encrypted saved credentials?${routeWarning}`, { title: "Remove connection", kind: "warning" });
+  if (!proceed) return;
+  try {
+    cancelCurrentOperation();
+    const currentActive = activeServer();
+    const affectedActiveRoute = Boolean(currentActive && profileRouteContains(currentActive, server.id));
+    const affectedServerIds = snapshot.servers.filter((profile) => profileRouteContains(profile, server.id)).map((profile) => profile.id);
+    for (const affectedServerId of affectedServerIds) {
+      await closeInteractiveSessions(affectedServerId);
+      forgetConnection(affectedServerId);
+    }
+    await invokeCommand("delete_server", { serverId: server.id });
+    await refreshSnapshot(false);
+    // Подключение текущего сервера шло через удалённый или было им самим.
+    if (affectedActiveRoute) deselectServer();
+    editingServer = null;
+    closeOwnModal("server");
+    render();
+  } catch (error) { setError(error); }
+}
+
+/**
+ * Забывает подключение сервера, которое закрыл бэкенд, и сообщает об этом
+ * каркасу: без просьбы пользователя к серверу больше не подключаются.
+ */
+function forgetConnection(serverId: string): void {
+  closeSession(serverId);
+  reportConnectionClosed(serverId);
+}
+
+/** То же для всех серверов: сменили мастер-пароль или стёрли сохранённые пароли. */
+function forgetAllConnections(): void {
+  closeAllSessions();
+  for (const server of snapshot.servers) reportConnectionClosed(server.id);
+}
+
+/** Закрывает терминалы и подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
+async function disconnectServer(serverId: string): Promise<void> {
+  if (activeServerId === serverId) deselectServer();
+  // Сеанс закрывается сразу и один раз: пока закрываются терминалы, пользователь
+  // может подключиться снова, и второе закрытие оборвало бы уже новый сеанс.
+  const disconnected = disconnectSession(serverId).catch((error: unknown) => { setError(error); });
+  await closeInteractiveSessions(serverId);
+  await disconnected;
+  render();
+}
+
+async function closeInteractiveSessions(serverId?: string): Promise<void> {
+  const closingTabs = serverId ? terminalTabs.filter((tab) => tab.serverId === serverId) : terminalTabs;
+  for (const tab of closingTabs) {
+    if (tab.sessionId) await invoke("close_terminal", { sessionId: tab.sessionId }).catch(() => undefined);
+  }
+  terminalTabs = serverId ? terminalTabs.filter((tab) => tab.serverId !== serverId) : [];
+  if (!serverId || activeServerId === serverId) activeTerminalTabId = null;
+  if (serverId) {
+    activeTerminalTabByServer.delete(serverId);
+  } else activeTerminalTabByServer.clear();
+  if (!serverId || activeServerId === serverId) {
+    terminalMountTabId = null;
+    terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
+  }
+  for (const tab of closingTabs) if (tab.sessionId) terminalInputChains.delete(tab.sessionId);
+}
+
+async function refreshSnapshot(loadView = true): Promise<void> {
+  snapshot = await invokeCommand<AppStateSnapshot>("get_state");
+  if (activeServerId && !activeServer()) deselectServer();
+  if (loadView && activeServerId) await loadActiveView();
+}
+
+/** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
+function clearServerData(): void {
+  processes = [];
+  docker = null;
+  composeProjects = [];
+  composeProjectsServerId = null;
+  ports = [];
+  cronJobs = [];
+  packagePage = null;
+  accounts = null;
+  discoveredLogFiles = [];
+  diskSnapshot = null;
+  diskVarLog = null;
+  firewallSnapshot = null;
+  authorizedKeys = [];
+  securitySnapshot = null;
+  savedCommands = [];
+  tunnels = [];
+  tunnelStatuses = [];
+  errorMessage = "";
+  logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
+  clearContainerLogs();
+  clearCommandResults();
+  resetPaginationState();
+  viewTransition = null;
+  clearRefreshTimer();
+}
+
+/** Уходит с сервера, оставляя его терминалы работать. */
+function leaveServer(): void {
+  cancelCurrentOperation();
+  navigationVersion += 1;
+  void stopLogViewer(logsViewer, "paused");
+  if (activeServerId && activeTerminalTabId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
+  captureMountedTerminal();
+  terminalMountTabId = null;
+  terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
+  clearServerData();
+}
+
+/** Ни один сервер не выбран: место старого экрана занял каркас. */
+function deselectServer(): void {
+  if (!activeServerId) return;
+  leaveServer();
+  activeServerId = null;
+  activeTerminalTabId = null;
+}
+
+/** Делает сервер текущим, не загружая его данных. */
+function selectServer(serverId: string): void {
+  if (activeServerId === serverId) return;
+  leaveServer();
+  activeServerId = serverId;
+  const saved = activeTerminalTabByServer.get(serverId);
+  activeTerminalTabId = activeTerminalTabs().find((tab) => tab.id === saved)?.id ?? activeTerminalTabs().at(-1)?.id ?? null;
+}
+
+/** Показывает раздел из дерева каркаса. `false` — открыт вопрос, экран не сменился. */
+function showSection(serverId: string, section: SectionId): boolean {
+  if (modal || appDialogPrompt) return false;
+  const next = viewOf(section);
+  selectServer(serverId);
+  if (next.view === "docker" || next.view === "administration") {
+    clearContainerLogs();
+    clearCommandResults();
+  }
+  if (next.dockerTab) dockerTab = next.dockerTab;
+  if (next.containerPlatformTab) containerPlatformTab = next.containerPlatformTab;
+  if (next.administrationTab) administrationTab = next.administrationTab;
+  void setView(next.view);
+  return true;
+}
+
+async function setView(view: View): Promise<void> {
+  if (!activeServerId) return;
+  cancelCurrentOperation();
+  navigationVersion += 1;
+  if (activeView !== view) clearCommandResults();
+  if (activeView === "logs" && view !== "logs") {
+    logsViewer.following = false;
+    // Без ожидания: пока поток закрывается, пользователь может уйти ещё дальше.
+    void stopLogViewer(logsViewer, "paused");
+  }
+  if (activeView === "docker" && view !== "docker") clearContainerLogs();
+  activeView = view;
+  errorMessage = "";
+  clearRefreshTimer();
+  const reuseContainerSnapshot = view === "docker" && (containerPlatformTab === "compose"
+    ? composeProjectsServerId === activeServerId
+    : dockerLoaded[dockerTab]);
+  viewTransition = view === "terminal" || reuseContainerSnapshot ? null : { serverId: activeServerId, view, version: navigationVersion };
+  render();
+  if (view === "terminal") {
+    if (!activeTerminalTabs().length) await openNewTerminal();
+    // Терминалы сервера могли пережить его сеанс (сервер изменили): сеанс
+    // нужен каркасу и дереву разделов, и открывается он по этой же просьбе.
+    else void openSession(activeServerId).catch(() => undefined);
+    return;
+  }
+  await loadActiveView(!reuseContainerSnapshot);
+}
+
+async function loadActiveView(showTransition = false, forceRefresh = false): Promise<void> {
+  if (!activeServerId || activeView === "terminal") { render(); return; }
+  const serverId = activeServerId;
+  const view = activeView;
+  const version = navigationVersion;
+  if (showTransition) viewTransition = { serverId, view, version };
+  errorMessage = ""; clearRefreshTimer(); render();
+  try {
+    // Сеанс подключается к серверу и узнаёт, что на нём есть: без этого
+    // журналы и дерево разделов не знают, что показывать.
+    await openSession(serverId);
+    if (!viewRequestIsCurrent(serverId, view, version)) return;
+    switch (view) {
+      case "processes": {
+        const nextProcesses = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: Math.max(PROCESS_PAGE_SIZE, processes.length) });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        processes = nextProcesses.items; processesHasMore = nextProcesses.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 5_000); break;
+      }
+      case "disk": {
+        const nextSnapshot = await invokeCommand<DiskExplorerSnapshot>("get_disk_snapshot", { serverId });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        diskSnapshot = nextSnapshot;
+        if (!nextSnapshot.dockerUsage && diskTab === "docker") diskTab = "mounts";
+        diskVarLog = null;
+        diskVarLogLoading = false;
+        break;
+      }
+      case "docker": {
+        if (containerPlatformTab === "compose" && (forceRefresh || composeProjectsServerId !== serverId)) {
+          composeProjects = await invokeCommand<ComposeProject[]>("get_compose_projects", { serverId });
+          composeProjectsServerId = serverId;
+        }
+        else if (containerPlatformTab === "runtime" && (forceRefresh || !dockerLoaded[dockerTab])) {
+          await loadDockerSection(false, serverId, version);
+        }
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        break;
+      }
+      case "logs": {
+        const capabilities = activeCapabilities();
+        if (logsViewer.target.source === "system" && !capabilities?.journalctl && !capabilities?.logread) {
+          logsViewer = createLogViewer({ source: "file", label: "/var/log/", filePath: "/var/log/" }, logsViewer.lines);
+        }
+        updateLogTargetLabel(logsViewer);
+        if (logsViewer.target.source === "container" || (logsViewer.target.source === "file" && Boolean(capabilities?.docker || capabilities?.podman))) {
+          await ensureDockerContainersForLogs(serverId, version);
+        }
+        if (logsViewer.target.source === "file") await loadLogFileChoices(serverId, version);
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        await loadLogViewer(logsViewer, "workspace", false);
+        break;
+      }
+      case "network": {
+        const nextPorts = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: Math.max(PORT_PAGE_SIZE, ports.length) });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        ports = nextPorts.items; portsHaveMore = nextPorts.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 8_000); break;
+      }
+      case "cron": {
+        const next = await invokeCommand<CronJob[]>("get_cron_jobs", { serverId });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        cronJobs = next; break;
+      }
+      case "packages": {
+        const next = await invokeCommand<PackagePage>("get_packages", { serverId, query: packageQuery, upgradesOnly: packageUpgradesOnly, offset: 0, limit: Math.max(100, packagePage?.packages.items.length ?? 0) });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        packagePage = next; break;
+      }
+      case "accounts": {
+        const next = await invokeCommand<AccountSnapshot>("get_accounts", { serverId });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        accounts = next; break;
+      }
+      case "administration": await loadAdministrationTab(serverId, version); break;
+      case "commands": {
+        const nextCommands = await invokeCommand<SavedCommand[]>("get_saved_commands", { serverId });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        savedCommands = nextCommands;
+        break;
+      }
+      case "tunnels": {
+        tunnels = await invokeCommand<TunnelConfig[]>("get_tunnels", { serverId });
+        tunnelStatuses = await invokeCommand<TunnelStatus[]>("get_tunnel_statuses", { serverId });
+        break;
+      }
+    }
+  } catch (error) {
+    // Причину сбоя подключения здесь не повторяют: она лежит в сеансе, и её
+    // показывает карточка сервера.
+    if (!(error instanceof OperationCancelledError) && !errorText(error).toLowerCase().includes("operation cancelled") && viewRequestIsCurrent(serverId, view, version) && sessionOf(serverId)?.state !== "failed") {
+      errorMessage = errorText(error);
+    }
+  } finally {
+    if (viewTransition?.serverId === serverId && viewTransition.view === view && viewTransition.version === version) viewTransition = null;
+    if (viewRequestIsCurrent(serverId, view, version)) {
+      // Подключиться не удалось или пользователь отказался: экран без данных
+      // бесполезен. Каркас покажет карточку сервера с кнопкой и причину.
+      if (!activeServerIsConnected()) {
+        const reason = errorMessage;
+        deselectServer();
+        errorMessage = reason;
+      }
+      render();
+    }
+  }
+}
+
+async function loadAdministrationTab(expectedServerId = activeServerId, expectedVersion = navigationVersion): Promise<void> {
+  if (!expectedServerId) return;
+  try {
+    if (administrationTab === "firewall") firewallSnapshot = await invokeCommand<FirewallSnapshot>("get_firewall", { serverId: expectedServerId });
+    else if (administrationTab === "keys") authorizedKeys = await invokeCommand<AuthorizedKey[]>("get_authorized_keys", { serverId: expectedServerId });
+    else if (administrationTab === "security") securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
+    if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) render();
+  } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
+}
+
+function mergeDockerPage(next: DockerPage): void {
+  const current = docker ?? { runtime: next.runtime, containers: [], images: [], volumes: [], networks: [] };
+  switch (next.section) {
+    case "containers": current.containers = next.containers; break;
+    case "images": current.images = next.images; break;
+    case "volumes": current.volumes = next.volumes; break;
+    case "networks": current.networks = next.networks; break;
+  }
+  current.runtime = next.runtime;
+  docker = current;
+  dockerLoaded[next.section] = true;
+  dockerHasMore[next.section] = next.hasMore;
+}
+
+async function loadDockerSection(expand: boolean, expectedServerId = activeServerId, expectedVersion = navigationVersion): Promise<void> {
+  if (!expectedServerId) return;
+  const section = dockerTab;
+  const loaded = docker?.[section].length ?? 0;
+  const limit = expand ? loaded + DOCKER_PAGE_SIZE : Math.max(DOCKER_PAGE_SIZE, loaded);
+  const next = await invokeCommand<DockerPage>("get_docker", { serverId: expectedServerId, section, offset: 0, limit });
+  if (!viewRequestIsCurrent(expectedServerId, "docker", expectedVersion) || dockerTab !== section) return;
+  mergeDockerPage(next);
+  render();
+}
+
+async function loadMoreActiveView(): Promise<void> {
+  if (!activeServerId || activeOperation()) return;
+  const serverId = activeServerId;
+  const view = activeView;
+  const version = navigationVersion;
+  try {
+    switch (view) {
+      case "processes": {
+        const next = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: processes.length + PROCESS_PAGE_SIZE });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        processes = next.items; processesHasMore = next.hasMore; break;
+      }
+      case "docker": await loadDockerSection(true, serverId, version); return;
+      case "network": {
+        const next = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        ports = next.items; portsHaveMore = next.hasMore; break;
+      }
+      case "packages": {
+        const loaded = packagePage?.packages.items.length ?? 0;
+        const next = await invokeCommand<PackagePage>("get_packages", { serverId, query: packageQuery, upgradesOnly: packageUpgradesOnly, offset: 0, limit: loaded + 100 });
+        if (!viewRequestIsCurrent(serverId, view, version)) return;
+        packagePage = next; break;
+      }
+      default: return;
+    }
+    render();
+  } catch (error) { setError(error); }
+}
+
+async function runProcessAction(pid: number, force: boolean): Promise<void> {
+  if (!activeServerId) return;
+  try { await invokeCommand("signal_process", { serverId: activeServerId, pid, force }); await loadActiveView(); } catch (error) { setError(error); }
+}
+
+async function dockerAction(action: string, target: string): Promise<void> {
+  if (!activeServerId) return;
+  if (["rm", "rmi", "volume-rm", "network-rm"].includes(action) && !await confirm(`Run ${action} on ${target}?`, { title: "Confirm container action", kind: "warning" })) return;
+  try { await invokeCommand("docker_action", { serverId: activeServerId, action, target }); await loadActiveView(false, true); } catch (error) { setError(error); }
+}
+
+async function createDockerResource(action: "volume-create" | "network-create", label: string): Promise<void> {
+  const name = await requestTextInput({ title: `Create ${label}`, label: `${label[0].toUpperCase() + label.slice(1)} name`, defaultValue: "" });
+  if (!name || !activeServerId) return;
+  try { await invokeCommand("docker_action", { serverId: activeServerId, action, target: name.trim() }); await loadActiveView(false, true); } catch (error) { setError(error); }
+}
+
+async function loadDockerLogs(container: string): Promise<void> {
+  await openContainerLogs({ source: "container", label: container, container });
+}
+
+async function openComposeLogs(path: string, label: string): Promise<void> {
+  await openContainerLogs({ source: "compose", label, composePath: path });
+}
+
+async function openContainerLogs(target: LogTarget): Promise<void> {
+  if (!activeServerId) return;
+  cancelCurrentOperation();
+  navigationVersion += 1;
+  clearRefreshTimer();
+  clearCommandResults();
+  if (containerLogViewer) await stopLogViewer(containerLogViewer, "idle");
+  containerLogViewer = createLogViewer(target, 300);
+  shouldScrollToContainerLogs = true;
+  render();
+  await loadLogViewer(containerLogViewer, "container", false);
+}
+
+function containerLogBelongsToActiveTab(): boolean {
+  return Boolean(containerLogViewer && ((containerPlatformTab === "compose" && containerLogViewer.target.source === "compose") || (containerPlatformTab === "runtime" && containerLogViewer.target.source === "container")));
+}
+
+async function ensureDockerContainersForLogs(expectedServerId: string, expectedVersion: number): Promise<void> {
+  if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
+  if (!dockerLoaded.containers || !docker) {
+    const next = await invokeCommand<DockerPage>("get_docker", { serverId: expectedServerId, section: "containers", offset: 0, limit: DOCKER_PAGE_SIZE });
+    if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
+    mergeDockerPage(next);
+  }
+  while (dockerHasMore.containers) {
+    const loaded = docker?.containers.length ?? 0;
+    const next = await invokeCommand<DockerPage>("get_docker", { serverId: expectedServerId, section: "containers", offset: loaded, limit: DOCKER_PAGE_SIZE });
+    if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
+    if (!next.containers.length) {
+      dockerHasMore.containers = false;
+      break;
+    }
+    if (docker) docker.containers = [...docker.containers, ...next.containers];
+    dockerHasMore.containers = next.hasMore;
+  }
+  if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
+  const available = docker?.containers.map((container) => container.name || container.id) ?? [];
+  if (logsViewer.target.source === "container" && !available.includes(logsViewer.target.container ?? "")) {
+    logsViewer.target.container = available[0];
+    updateLogTargetLabel(logsViewer);
+  }
+}
+
+async function openDockerTerminal(container: string): Promise<void> {
+  const runtime = docker?.runtime;
+  if (runtime !== "docker" && runtime !== "podman") {
+    setError("Could not determine the container runtime. Refresh the Containers view and try again.");
+    return;
+  }
+  const target = docker?.containers.find((item) => item.id === container || item.name === container);
+  if (target?.state.trim().toLowerCase() !== "running") {
+    showToast("Start the container before opening an exec shell.", "info");
+    return;
+  }
+  try {
+    const exec = await invokeCommand<ContainerExec>("container_exec", { serverId: activeServerId, container });
+    navigationVersion += 1;
+    activeView = "terminal";
+    clearRefreshTimer();
+    render();
+    await openNewTerminal(exec.command, `${exec.shell} · ${shortId(container)}`);
+  } catch (error) {
+    setError(error);
+  }
+}
+
+async function openInspect(target: string, kind: string): Promise<void> {
+  if (!activeServerId) return;
+  modal = "inspect"; inspectText = "Loading…"; render();
+  try { inspectText = await invokeCommand<string>("docker_inspect", { serverId: activeServerId, target, kind }); render(); } catch (error) { setError(error); }
+}
+
+async function pullDockerImage(): Promise<void> {
+  const image = await requestTextInput({ title: "Pull image", label: "Image name and tag", defaultValue: "nginx:latest" });
+  if (!image || !activeServerId) return;
+  render();
+  try { await invokeCommand("docker_pull", { serverId: activeServerId, image }); await loadActiveView(false, true); } catch (error) { setError(error); }
+}
+
+async function createDocker(form: HTMLFormElement): Promise<void> {
+  if (!activeServerId) return;
+  const data = new FormData(form);
+  const lines = (key: string) => String(data.get(key) ?? "").split("\n").map((value) => value.trim()).filter(Boolean);
+  const input = { image: String(data.get("image") ?? ""), name: String(data.get("name") ?? "") || undefined, command: String(data.get("command") ?? "") || undefined, ports: lines("ports"), environment: lines("environment"), volumes: lines("volumes"), networks: lines("networks"), restartPolicy: String(data.get("restartPolicy") ?? "no"), detached: data.get("detached") === "on", removeOnExit: data.get("removeOnExit") === "on", memoryLimit: String(data.get("memoryLimit") ?? "") || undefined, cpuLimit: String(data.get("cpuLimit") ?? "") || undefined };
+  try { await invokeCommand("docker_create", { serverId: activeServerId, input }); closeOwnModal("docker"); await loadActiveView(false, true); } catch (error) { setError(error); }
+}
+
+function logViewerForScope(scope?: string): LogViewerState | null {
+  return scope === "container" ? containerLogViewer : logsViewer;
+}
+
+function logRequest(viewer: LogViewerState): Record<string, unknown> {
+  const common = {
+    lines: viewer.lines,
+    since: viewer.since || undefined,
+    query: undefined,
+    severity: undefined,
+  };
+  switch (viewer.target.source) {
+    case "container": return { ...common, source: "container", container: viewer.target.container };
+    case "compose": return { ...common, source: "compose", composePath: viewer.target.composePath, service: viewer.target.service };
+    case "file": return { ...common, source: "file", filePath: viewer.target.filePath, container: viewer.target.container };
+    case "system": return { ...common, source: "system", service: viewer.target.service };
+  }
+}
+
+function logViewerIsCurrent(viewer: LogViewerState, scope: "workspace" | "container", serverId = activeServerId): boolean {
+  if (!serverId || activeServerId !== serverId) return false;
+  return scope === "workspace" ? activeView === "logs" && logsViewer === viewer : activeView === "docker" && containerLogViewer === viewer && containerLogBelongsToActiveTab();
+}
+
+async function loadLogViewer(viewer: LogViewerState, scope: "workspace" | "container", keepBusy = true): Promise<void> {
+  if (viewer.following) {
+    await startLogFollowing(viewer, scope);
+    return;
+  }
+  await loadLogSnapshot(viewer, scope, keepBusy);
+}
+
+async function loadLogSnapshot(viewer: LogViewerState, scope: "workspace" | "container", keepBusy = true): Promise<void> {
+  const serverId = activeServerId;
+  if (!serverId || !logViewerIsCurrent(viewer, scope, serverId)) return;
+  if (keepBusy) {
+    viewer.status = "loading";
+    errorMessage = "";
+    render();
+  }
+  try {
+    const nextLogs = await invokeCommand<string>("get_logs", { serverId, request: logRequest(viewer) });
+    if (!logViewerIsCurrent(viewer, scope, serverId)) return;
+    viewer.text = normalizeLogOutput(nextLogs);
+    viewer.status = viewer.following ? "polling" : "idle";
+    render();
+  } catch (error) {
+    if (!logViewerIsCurrent(viewer, scope, serverId)) return;
+    viewer.following = false;
+    viewer.status = "stopped";
+    setError(error);
+  }
+}
+
+function logSourceCanStream(viewer: LogViewerState): boolean {
+  return viewer.target.source !== "system" || Boolean(activeCapabilities()?.journalctl);
+}
+
+async function setLogFollowing(viewer: LogViewerState, scope: "workspace" | "container"): Promise<void> {
+  if (!viewer.following) {
+    await stopLogViewer(viewer, "paused");
+    render();
+    return;
+  }
+  await startLogFollowing(viewer, scope);
+}
+
+async function startLogFollowing(viewer: LogViewerState, scope: "workspace" | "container"): Promise<void> {
+  const serverId = activeServerId;
+  if (!serverId || !logViewerIsCurrent(viewer, scope, serverId)) return;
+  await stopLogViewer(viewer, "loading");
+  viewer.following = true;
+  viewer.status = "loading";
+  errorMessage = "";
+  render();
+  if (!logSourceCanStream(viewer)) {
+    await loadLogSnapshot(viewer, scope, false);
+    if (!viewer.following || !logViewerIsCurrent(viewer, scope, serverId)) return;
+    viewer.status = "polling";
+    render();
+    clearRefreshTimer();
+    refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadLogSnapshot(viewer, scope, false); }, 2_500);
+    return;
+  }
+  const sessionId = crypto.randomUUID();
+  viewer.streamId = sessionId;
+  try {
+    const request = { ...logRequest(viewer), lines: viewer.text ? 0 : viewer.lines };
+    await invokeCommand<LogStreamStarted>("start_log_stream", { request: { sessionId, serverId, logs: request } });
+    if (!logViewerIsCurrent(viewer, scope, serverId) || viewer.streamId !== sessionId) {
+      await invoke("close_log_stream", { sessionId }).catch(() => undefined);
+      return;
+    }
+    viewer.status = "live";
+    render();
+  } catch (error) {
+    if (viewer.streamId === sessionId) viewer.streamId = undefined;
+    viewer.following = false;
+    viewer.status = "stopped";
+    setError(error);
+  }
+}
+
+async function stopLogViewer(viewer: LogViewerState, status: LogViewerState["status"]): Promise<void> {
+  const sessionId = viewer.streamId;
+  viewer.streamId = undefined;
+  viewer.status = status;
+  if (sessionId) await invoke("close_log_stream", { sessionId }).catch(() => undefined);
+  clearRefreshTimer();
+}
+
+function updateLogTargetLabel(viewer: LogViewerState): void {
+  const target = viewer.target;
+  if (target.source === "system") target.label = target.service || (activeCapabilities()?.journalctl ? "System journal" : "Syslog buffer");
+  else if (target.source === "container") target.label = target.container || "Container logs";
+  else if (target.source === "file") target.label = target.filePath || "Log file";
+}
+
+function appendLogOutput(viewer: LogViewerState, data: string, scope: "workspace" | "container"): void {
+  viewer.text += normalizeLogOutput(data);
+  if (viewer.text.length > 1_048_576) {
+    const start = viewer.text.indexOf("\n", viewer.text.length - 1_048_576);
+    viewer.text = viewer.text.slice(start >= 0 ? start + 1 : viewer.text.length - 1_048_576);
+  }
+  updateLogViewerDom(viewer, scope, true);
+}
+
+function updateLogViewerDom(viewer: LogViewerState, scope: "workspace" | "container", preserveLiveEdge = false): void {
+  const output = root.querySelector<HTMLElement>(`[data-log-output="${scope}"]`);
+  if (output) {
+    const atLiveEdge = output.scrollHeight - output.scrollTop - output.clientHeight < 48;
+    output.textContent = filteredLogs(viewer);
+    if (preserveLiveEdge && atLiveEdge) output.scrollTop = output.scrollHeight;
+  }
+  const count = root.querySelector<HTMLElement>(`[data-log-count="${scope}"]`);
+  if (count) {
+    const lines = countLogLines(viewer.text);
+    count.textContent = `${lines} ${lines === 1 ? "line" : "lines"}`;
+  }
+}
+
+async function loadLogFileChoices(serverId: string, version: number): Promise<void> {
+  try {
+    const files = await invokeCommand<string[]>("get_log_files", { serverId });
+    if (viewRequestIsCurrent(serverId, "logs", version) && logsViewer.target.source === "file") {
+      discoveredLogFiles = files;
+      if ((!logsViewer.target.filePath || logsViewer.target.filePath.endsWith("/")) && files[0]) {
+        logsViewer.target.filePath = files[0];
+        updateLogTargetLabel(logsViewer);
+      }
+    }
+  } catch {
+    discoveredLogFiles = [];
+  }
+}
+
+async function copyText(value: string): Promise<void> {
+  if (!value) return;
+  try { await navigator.clipboard.writeText(value); showToast("Copied to the clipboard."); } catch (error) { setError(error); }
+}
+
+async function runComposeAction(path: string, action: string): Promise<void> {
+  if (!activeServerId) return;
+  const project = composeProjects.find((item) => item.path === path);
+  if (action === "logs") {
+    await openComposeLogs(path, project?.name ?? path);
+    return;
+  }
+  if (action === "scale") {
+    if (!project?.services.length) {
+      setError("No Compose services are available to scale");
+      return;
+    }
+    composeScaleProject = project;
+    modal = "compose-scale";
+    render();
+    return;
+  }
+  let service: string | undefined; let command: string | undefined;
+  if (action === "exec" && !project?.services.length) {
+    setError("No Compose services are available for exec");
+    return;
+  }
+  if (action === "exec" && (!project || project.running === 0)) {
+    showToast("Start a Compose service before running a command.", "info");
+    return;
+  }
+  if (["restart", "exec"].includes(action) && project?.services.length) {
+    const selectedService = await requestTextInput({ title: action === "exec" ? "Run command in Compose service" : "Restart Compose service", label: "Service", defaultValue: project.services[0], allowEmpty: action === "restart", choices: project.services });
+    if (selectedService === null) return;
+    service = selectedService || undefined;
+  }
+  if (action === "exec") {
+    const enteredCommand = await requestTextInput({ title: "Run command in Compose service", label: `Command for ${service}`, defaultValue: "id && pwd", multiline: true });
+    if (enteredCommand === null || !enteredCommand.trim()) return;
+    command = enteredCommand.trim();
+  }
+  if (["down", "rebuild"].includes(action) && !await confirm(`${action} ${project?.name ?? path}?`, { title: "Confirm Compose action", kind: "warning" })) return;
+  const serverId = activeServerId;
+  try {
+    const output = await invokeCommand<string>("compose_action", { serverId, path, action, service, command, lines: undefined, since: undefined });
+    if (composeProjectsServerId === serverId) composeProjectsServerId = null;
+    // Действие Compose идёт долго, и за это время могли открыть другой сервер:
+    // его экран не трогается, а итог остаётся в списке операций.
+    if (activeServerId !== serverId) return;
+    if (action === "exec") setCommandResults([{ serverId, serverName: project?.name ?? "Compose", stdout: output, stderr: "", exitCode: 0 }], false);
+    await loadActiveView();
+    if (action === "exec" && activeView === "docker" && containerPlatformTab === "compose") {
+      shouldScrollToCommandResults = true;
+      render();
+    }
+  } catch (error) {
+    if (activeServerId !== serverId) return;
+    if (action === "exec" && /(?:service|container).*not running/i.test(errorText(error))) {
+      showToast(`Start ${service ?? "the selected service"} before running a command.`, "info");
+      return;
+    }
+    if (action === "exec" && !(error instanceof OperationCancelledError) && !errorText(error).toLowerCase().includes("operation cancelled")) {
+      setCommandResults([{
+        serverId,
+        serverName: project?.name ?? "Compose",
+        stdout: "",
+        stderr: "",
+        exitCode: 1,
+        error: errorText(error),
+      }]);
+      render();
+      return;
+    }
+    setError(error);
+  }
+}
+
+async function submitComposeScaleForm(form: HTMLFormElement): Promise<void> {
+  if (!activeServerId || !composeScaleProject) return;
+  const project = composeScaleProject;
+  const data = new FormData(form);
+  const service = String(data.get("service") ?? "").trim();
+  const replicas = String(data.get("replicas") ?? "").trim();
+  if (!project.services.includes(service) || !/^\d+$/.test(replicas)) return;
+  try {
+    await invokeCommand<string>("compose_action", { serverId: activeServerId, path: project.path, action: "scale", service: undefined, command: `${service}=${replicas}`, lines: undefined, since: undefined });
+    closeOwnModal("compose-scale");
+    composeScaleProject = null;
+    composeProjectsServerId = null;
+    await loadActiveView();
+  } catch (error) { setError(error); }
+}
+
+/**
+ * Открыта ли сейчас эта вкладка раздела Administration на этом сервере.
+ * Только тогда её можно перечитывать и задавать в ней вопросы: результат
+ * записи приходит и после того, как пользователь ушёл в другой раздел, и
+ * перечитывание отменило бы загрузку, которую он начал там.
+ */
+function administrationTabIsOpen(serverId: string, tab: AdministrationTab): boolean {
+  return activeServerId === serverId && activeView === "administration" && administrationTab === tab;
+}
+
+/** Текст подтверждения перед включением файрвола: что будет сделано с портом SSH и как устроен откат. */
+function firewallEnableText(plan: FirewallEnablePlan): string {
+  const port = plan.sshPortSource === "connection"
+    ? `Port ${plan.sshPort} is the port this SSH connection arrived on.`
+    : `Port ${plan.sshPort} is taken from the connection settings: the server did not report its own port, so this is an assumption.`;
+  const rule = plan.ruleToAdd
+    ? `Before the firewall is enabled, a rule is added so that SSH stays reachable: ${plan.ruleToAdd}`
+    : `There already is a rule that allows port ${plan.sshPort}; it is left as it is.`;
+  const name = plan.provider === "ufw" ? "UFW" : plan.provider;
+  return `${name} will be enabled on this server. ${port}\n\n${rule}\n\nThen servmgrbox opens a new SSH connection to check access. If that fails, the firewall is turned off again. The server does this by itself within ${plan.rollbackSeconds} seconds even if the connection is lost.`;
+}
+
+/** Что показать после действия с файрволом, если оно закончилось не простым успехом. */
+function firewallOutcomeMessage(result: FirewallActionResult): string {
+  switch (result.status) {
+    case "rolledBack":
+      return `The firewall was enabled and then turned off again, because a new SSH connection could not be made (${result.reason}). Allow your address on the SSH port and try again.`;
+    case "unverified":
+      return `The firewall may be enabled, but access could not be confirmed (${result.reason}). The server turns it off by itself within ${result.rollbackSeconds} seconds. Wait, then refresh this view.`;
+    default:
+      return "";
+  }
+}
+
+/**
+ * Включает или выключает файрвол либо ставит правило. Включение показывает
+ * план и идёт с откатом; запрет на порт текущего SSH-соединения сервер
+ * выполняет только после отдельного подтверждения. Сервер запоминается до
+ * первого вызова: вопросы и исход относятся к нему.
+ */
+async function runFirewallAction(action: string, port?: number, protocol?: string, source?: string): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const here = (): boolean => activeServerId === serverId;
+  const onTab = (): boolean => administrationTabIsOpen(serverId, "firewall");
+  const args: Record<string, unknown> = { serverId, action, port, protocol, source: source || undefined };
+  try {
+    if (action === "enable") {
+      const plan = await invokeCommand<FirewallEnablePlan>("firewall_enable_plan", { serverId });
+      if (!here()) return;
+      if (!await confirm(firewallEnableText(plan), { title: "Enable the firewall?", kind: "warning", confirmLabel: "Enable" }) || !here()) return;
+      args.expectedSshPort = plan.sshPort;
+    } else if (action === "disable") {
+      if (!await confirm("Disabling the firewall opens every port of this server to the network. SSH access is not affected.", { title: "Disable the firewall?", kind: "warning", confirmLabel: "Disable" }) || !here()) return;
+    } else if (action === "deny") {
+      if (!await confirm(`Block incoming ${(protocol ?? "tcp").toUpperCase()} connections to port ${port}${source ? ` from ${source}` : ""}?`, { title: "Add a deny rule?", kind: "warning", confirmLabel: "Block" }) || !here()) return;
+    }
+    let result = await invokeCommand<FirewallActionResult>("firewall_action", args);
+    if (result.status === "sshPortAtRisk") {
+      // О том, что порт относится к SSH-соединению, говорит сервер, а не форма.
+      // Вопрос задаётся только в разделе, где правило ставили; ничего не изменено.
+      if (!onTab()) return;
+      const proceed = await confirm(`Port ${result.port} is the port of your current SSH connection. With this rule the server refuses new SSH connections, and you can be locked out. This rule is not rolled back automatically.`, { title: "Block the SSH port?", kind: "warning", confirmLabel: `Block port ${result.port}`, cancelLabel: "Keep it open" });
+      if (!proceed || !onTab()) return;
+      result = await invokeCommand<FirewallActionResult>("firewall_action", { ...args, confirmSshPort: true });
+    }
+    const message = firewallOutcomeMessage(result);
+    if (!here()) {
+      if (message) reportForOtherServer(serverId, message);
+      return;
+    }
+    if (onTab()) await loadAdministrationTab();
+    if (message) showOutcome(serverId, message);
+    else if (result.status === "alreadyEnabled") showToast("The firewall is already enabled", "info");
+    else if (action === "enable") showToast("Firewall enabled, SSH access confirmed");
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (!here()) { reportForOtherServer(serverId, error); return; }
+    // Сначала показываем, что на сервере сейчас, затем причину отказа.
+    if (onTab()) await loadAdministrationTab();
+    if (here()) setError(error); else reportForOtherServer(serverId, error);
+  }
+}
+
+async function submitFirewallForm(form: HTMLFormElement, submitter: HTMLButtonElement | null): Promise<void> {
+  const data = new FormData(form); await runFirewallAction(submitter?.value || "allow", Number(data.get("port")), String(data.get("protocol") ?? "tcp"), String(data.get("source") ?? "").trim());
+}
+
+/** Текст о том, что `authorized_keys` изменился на сервере за время действия и ничего не записано. */
+const keyFileChangedMessage = "The key file changed on the server while it was being edited, so nothing was written. Refresh this view, check the keys and try again.";
+/** Текст о том, что удаляемого ключа в файле на сервере уже нет. */
+const keyGoneMessage = "That key is no longer in the key file on the server. Refresh this view to see the keys that are there now.";
+
+/** Добавляет открытый ключ, который вводит пользователь, в `authorized_keys` активного сервера. */
+async function addAuthorizedKey(): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const key = await requestTextInput({ title: "Add authorized key", label: "OpenSSH public key", defaultValue: "", multiline: true, placeholder: "ssh-ed25519 AAAA…" });
+  if (!key || activeServerId !== serverId) return;
+  try {
+    const result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "add", key: key.trim() });
+    if (activeServerId !== serverId) {
+      if (result.status === "changed") reportForOtherServer(serverId, keyFileChangedMessage);
+      return;
+    }
+    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
+    if (result.status === "alreadyPresent") showToast("That key is already authorized", "info");
+    else if (result.status === "changed") showOutcome(serverId, keyFileChangedMessage);
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
+  }
+}
+
+/** Удаляет ключ после подтверждения; для последнего ключа на сервере спрашивает ещё раз. */
+async function removeAuthorizedKey(id: string): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const key = authorizedKeys.find((item) => item.id === id);
+  if (!key || !await confirm(`Remove ${key.fingerprint}? Make sure another login method works first.`, { title: "Remove authorized key", kind: "warning" })) return;
+  if (activeServerId !== serverId) return;
+  try {
+    let result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id });
+    if (result.status === "lastKey") {
+      // Вопрос о последнем ключе относится к разделу, где начато удаление: на другом экране его не задают.
+      if (!administrationTabIsOpen(serverId, "keys")) return;
+      // О том, что ключ последний, говорит сервер, а не список на экране.
+      const proceed = await confirm(`${key.fingerprint} is the last authorized key on this server. After removing it nobody can sign in with a key, and if password sign-in is off you will be locked out.`, { title: "Remove the last key?", kind: "warning", confirmLabel: "Remove the last key", cancelLabel: "Keep it" });
+      if (!administrationTabIsOpen(serverId, "keys")) return;
+      if (!proceed) { await loadAdministrationTab(); return; }
+      result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id, confirmLast: true });
+    }
+    const message = result.status === "notFound" ? keyGoneMessage : result.status === "changed" ? keyFileChangedMessage : "";
+    if (activeServerId !== serverId) {
+      if (message) reportForOtherServer(serverId, message);
+      return;
+    }
+    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
+    if (message) showOutcome(serverId, message);
+  } catch (error) {
+    if (error instanceof OperationCancelledError) return;
+    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
+  }
+}
+
+async function runQuickAction(action: string): Promise<void> {
+  if (!activeServerId) return;
+  if (["reboot", "shutdown", "restart-ssh", "clear-cache"].includes(action) && !await confirm(`Run ${action.replaceAll("-", " ")} on ${activeServer()?.name}?`, { title: "Confirm server action", kind: "warning" })) return;
+  const serverId = activeServerId;
+  const serverName = activeServer()?.name ?? "Server";
+  try {
+    const output = await invokeCommand<string>("run_quick_action", { serverId, action });
+    // Вывод относится к своему серверу; если открыт уже другой, итог остаётся в списке операций.
+    if (activeServerId !== serverId) return;
+    setCommandResults([{ serverId, serverName, stdout: output, stderr: "", exitCode: 0 }]);
+    render();
+  } catch (error) { setError(error); }
+}
+
+async function saveCommandForm(form: HTMLFormElement): Promise<void> {
+  if (!activeServerId) return; const data = new FormData(form);
+  try { await invokeCommand("save_saved_command", { input: { id: editingCommand?.id, serverId: data.get("global") === "on" ? undefined : activeServerId, name: String(data.get("name") ?? ""), command: String(data.get("command") ?? "") } }); closeOwnModal("command"); editingCommand = null; await loadActiveView(); } catch (error) { setError(error); }
+}
+
+async function runSavedCommand(id: string): Promise<void> {
+  if (!activeServerId) return; const item = savedCommands.find((command) => command.id === id); if (!item) return;
+  const serverId = activeServerId;
+  try {
+    const result = await invokeCommand<CommandResult>("run_saved_command", { serverId, command: item.command });
+    // Вывод относится к своему серверу; если открыт уже другой, итог остаётся в списке операций.
+    if (activeServerId !== serverId) return;
+    setCommandResults([result]);
+    render();
+  } catch (error) { setError(error); }
+}
+
+async function deleteSavedCommand(id: string): Promise<void> {
+  const item = savedCommands.find((command) => command.id === id); if (!item || !await confirm(`Delete “${item.name}”?`, { title: "Delete saved command", kind: "warning" })) return;
+  try { await invokeCommand("delete_saved_command", { id }); await loadActiveView(); } catch (error) { setError(error); }
+}
+
+async function saveTunnelForm(form: HTMLFormElement): Promise<void> {
+  if (!activeServerId) return; const data = new FormData(form);
+  const input = { id: editingTunnel?.id, serverId: activeServerId, name: String(data.get("name") ?? ""), kind: String(data.get("kind") ?? "local"), bindHost: String(data.get("bindHost") ?? "127.0.0.1"), bindPort: Number(data.get("bindPort")), targetHost: String(data.get("targetHost") ?? ""), targetPort: Number(data.get("targetPort") || 1) };
+  if (!["127.0.0.1", "::1", "localhost"].includes(input.bindHost) && !await confirm(`Binding to ${input.bindHost} may expose this tunnel to other machines. Continue?`, { title: "Public tunnel binding", kind: "warning" })) return;
+  try { if (editingTunnel && tunnelStatuses.find((status) => status.id === editingTunnel?.id)?.running) await invokeCommand("stop_tunnel", { id: editingTunnel.id }); await invokeCommand("save_tunnel", { input }); closeOwnModal("tunnel"); editingTunnel = null; await loadActiveView(); } catch (error) { setError(error); }
+}
+
+async function toggleTunnel(id: string, running: boolean): Promise<void> {
+  try { await invokeCommand(running ? "stop_tunnel" : "start_tunnel", { id }); await new Promise((resolve) => window.setTimeout(resolve, 120)); await loadActiveView(); } catch (error) { setError(error); }
+}
+
+async function deleteTunnel(id: string): Promise<void> {
+  if (!await confirm("Delete this saved tunnel?", { title: "Delete tunnel", kind: "warning" })) return;
+  try { await invokeCommand("stop_tunnel", { id }); await invokeCommand("delete_tunnel", { id }); await loadActiveView(); } catch (error) { setError(error); }
+}
+
+function closeModal(): void {
+  // Пока файл сохраняется, редактор остаётся на экране: иначе результат записи некому показать.
+  if (finishAppDialogWaiter) {
+    finishAppDialog("dismiss");
+    return;
+  }
+  if (modal === "master-password" && masterPasswordWaiter) {
+    finishMasterPasswordPrompt(null);
+    return;
+  }
+  if (modal === "host-key" && hostKeyWaiter) {
+    finishHostKeyPrompt(false);
+    return;
+  }
+  if (modal === "input-prompt" && finishTextInputWaiter) {
+    finishTextInput(null);
+    return;
+  }
+  modal = null;
+  cronDraft = null;
+  cronFormError = "";
+  composeScaleProject = null;
+  inspectText = "";
+  credentialSettingsError = "";
+  credentialSettingsNotice = "";
+  render();
+}
+
+async function openNewTerminal(command?: string, title?: string): Promise<void> {
+  if (!activeServerId) return;
+  const serverId = activeServerId;
+  const number = activeTerminalTabs().length + 1;
+  const cols = terminal?.cols ?? 110;
+  const rows = terminal?.rows ?? 28;
+  const tab: TerminalTab = { id: crypto.randomUUID(), serverId, title: title ?? `session ${number}`, command, buffer: "", connecting: true, cols, rows };
+  tab.sessionId = tab.id;
+  terminalTabs.push(tab); activeTerminalTabId = tab.id; activeTerminalTabByServer.set(serverId, tab.id); activeView = "terminal"; render();
+  try {
+    // Сначала сеанс, потом терминал: вход на сервер один, а не два сразу.
+    // OpenSSH 9.8 и новее штрафует адрес за каждый отклонённый вход, и два
+    // отказа на одну попытку вдвое приближали бы блокировку. Заодно дерево
+    // разделов узнаёт, что есть на сервере.
+    await openSession(serverId);
+    // Пока шло подключение, вкладку терминала могли закрыть.
+    if (!terminalTabs.includes(tab)) return;
+    const started = await invokeCommand<TerminalStarted>("start_terminal", { request: { sessionId: tab.id, serverId, cols, rows, command } });
+    tab.sessionId = started.sessionId; tab.connecting = false; render();
+  } catch (error) {
+    const cancelled = error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled");
+    const others = terminalTabs.filter((item) => item.id !== tab.id);
+    const connected = isConnected(serverId) || others.some((item) => item.serverId === serverId && !item.closed);
+    if (!cancelled && connected) {
+      tab.connecting = false; tab.closed = true; tab.buffer += `\r\n[Unable to open terminal: ${errorText(error)}]\r\n`; setError(error);
+      return;
+    }
+    terminalTabs = others;
+    if (activeTerminalTabId === tab.id) activeTerminalTabId = activeTerminalTabs().at(-1)?.id ?? null;
+    // Терминал был первой попыткой подключиться, и она не состоялась. Закрытая
+    // вкладка терминала заняла бы место новой, и повторная попытка ничего бы не
+    // открыла, а пустой экран бесполезен. Каркас покажет карточку сервера с
+    // кнопкой и причину. Если пользователь уже ушёл в другой раздел, подключение
+    // — забота того раздела.
+    if (!connected && activeServerId === serverId && activeView === "terminal") {
+      deselectServer();
+      // Причина сбоя подключения лежит в сеансе, её показывает карточка сервера.
+      if (!cancelled && sessionOf(serverId)?.state !== "failed") errorMessage = errorText(error);
+    }
+    render();
+  }
+}
+
+async function closeTerminal(tabId: string): Promise<void> {
+  const tab = terminalTabs.find((item) => item.id === tabId);
+  if (tab?.sessionId) await invokeCommand("close_terminal", { sessionId: tab.sessionId }).catch(() => undefined);
+  terminalTabs = terminalTabs.filter((item) => item.id !== tabId);
+  if (activeTerminalTabId === tabId) activeTerminalTabId = activeTerminalTabs().at(-1)?.id ?? null;
+  if (activeServerId && activeTerminalTabId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
+  if (!activeTerminalTabs().length) { terminalMountTabId = null; terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null; }
+  render();
+}
+
+function clearActiveTerminal(): void {
+  const tab = terminalTabs.find((item) => item.id === activeTerminalTabId);
+  if (!tab) return;
+  tab.buffer = "";
+  terminal?.clear();
+}
+
+function captureMountedTerminal(): void {
+  if (!terminal || !serializeAddon || !terminalMountTabId) return;
+  const tab = terminalTabs.find((item) => item.id === terminalMountTabId);
+  if (!tab) return;
+  tab.buffer = serializeAddon.serialize({ scrollback: 5000 });
+  tab.cols = terminal.cols;
+  tab.rows = terminal.rows;
+}
+
+function queueTerminalInput(sessionId: string, data: string): void {
+  const previous = terminalInputChains.get(sessionId) ?? Promise.resolve();
+  const next = previous
+    .then(() => invokeCommand("terminal_input", { sessionId, data }))
+    .then(() => undefined)
+    .catch(() => undefined);
+  terminalInputChains.set(sessionId, next);
+  void next.then(() => {
+    if (terminalInputChains.get(sessionId) === next) terminalInputChains.delete(sessionId);
+  });
+}
+
+async function reconnectTerminal(): Promise<void> {
+  const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
+  if (!current) return;
+  const command = current.command;
+  const title = current.title;
+  const previousSessionId = current.sessionId;
+  terminalTabs = terminalTabs.filter((tab) => tab.id !== current.id);
+  terminalMountTabId = null;
+  terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
+  if (previousSessionId) await invoke("close_terminal", { sessionId: previousSessionId }).catch(() => undefined);
+  await openNewTerminal(command, title);
+}
+
+/** Терминал тёмный в обеих темах: программы на сервере рассчитывают цвета на тёмный фон. */
+const terminalTheme: ITheme = { background: "#0b1f1a", foreground: "#e8f1ec", cursor: "#ffc83d", selectionBackground: "#2b5b4a" };
+
+/** Следит за местом терминала: оно меняется вместе с окном, масштабом и шириной дерева. */
+const terminalResize = new ResizeObserver(() => { fitAddon?.fit(); });
+
+function mountTerminal(): void {
+  const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
+  const surface = root.querySelector<HTMLElement>("[data-terminal-surface]");
+  if (!current || !surface) return;
+  if (terminal) { terminal.dispose(); terminal = null; fitAddon = null; serializeAddon = null; }
+  terminalMountTabId = current.id;
+  fitAddon = new FitAddon();
+  serializeAddon = new SerializeAddon();
+  terminal = new Terminal({
+    cols: current.cols,
+    rows: current.rows,
+    cursorBlink: true,
+    convertEol: false,
+    fontFamily: "'IBM Plex Mono', 'SFMono-Regular', monospace",
+    fontSize: 14,
+    theme: terminalTheme,
+    scrollback: 5000,
+  });
+  terminal.loadAddon(fitAddon);
+  terminal.loadAddon(serializeAddon);
+  terminal.open(surface);
+  terminalResize.disconnect();
+  terminalResize.observe(surface);
+  terminal.onData((data) => {
+    if (current.sessionId) queueTerminalInput(current.sessionId, data);
+  });
+  terminal.onResize(({ cols, rows }) => {
+    if (current.sessionId) void invokeCommand("terminal_resize", { request: { sessionId: current.sessionId, cols, rows } }).catch(() => undefined);
+  });
+  if (current.buffer) terminal.write(current.buffer, () => fitAddon?.fit());
+  else fitAddon.fit();
+  surface.addEventListener("click", () => terminal?.focus());
+  terminal.focus();
+}
+
+async function installEventListeners(): Promise<void> {
+  terminalUnlisteners.push(await listen<TerminalEvent>("log-stream-output", (event) => {
+    if (logsViewer.streamId === event.payload.sessionId) appendLogOutput(logsViewer, event.payload.data, "workspace");
+    else if (containerLogViewer?.streamId === event.payload.sessionId) appendLogOutput(containerLogViewer, event.payload.data, "container");
+  }));
+  terminalUnlisteners.push(await listen<TerminalEvent>("log-stream-closed", (event) => {
+    const viewer = logsViewer.streamId === event.payload.sessionId ? logsViewer : containerLogViewer?.streamId === event.payload.sessionId ? containerLogViewer : null;
+    if (!viewer) return;
+    viewer.streamId = undefined;
+    viewer.following = false;
+    viewer.status = "stopped";
+    render();
+  }));
+  terminalUnlisteners.push(await listen<TerminalEvent>("terminal-output", (event) => {
+    const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);
+    if (!tab) return;
+    tab.buffer = `${tab.buffer}${event.payload.data}`.slice(-200_000);
+    if (tab.serverId === activeServerId && tab.id === activeTerminalTabId && terminal) terminal.write(event.payload.data);
+  }));
+  terminalUnlisteners.push(await listen<TerminalEvent>("terminal-closed", (event) => {
+    const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);
+    if (tab) {
+      captureMountedTerminal();
+      tab.closed = true;
+      tab.buffer += `\r\n[${event.payload.data}]\r\n`;
+      if (tab.serverId === activeServerId && tab.id === activeTerminalTabId) {
+        terminalMountTabId = null;
+        render();
+      }
+    }
+  }));
+}
+
+function handleKeydown(event: KeyboardEvent): void {
+  const customPicker = (event.target as HTMLElement).closest<HTMLElement>(".custom-select");
+  if (customPicker) {
+    const trigger = customPicker.querySelector<HTMLButtonElement>(".custom-select-trigger");
+    const options = [...customPicker.querySelectorAll<HTMLButtonElement>(".custom-select-option:not(:disabled)")];
+    const currentIndex = options.indexOf(event.target as HTMLButtonElement);
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && event.target === trigger) {
+      event.preventDefault();
+      trigger?.click();
+      return;
+    }
+    if (currentIndex >= 0 && (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End")) {
+      event.preventDefault();
+      const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1 : (currentIndex + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+      options[nextIndex]?.focus();
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeCustomSelects(root);
+      trigger?.focus();
+      return;
+    }
+  }
+}
+
+root.addEventListener("click", (event) => { void handleClick(event); });
+root.addEventListener("input", handleInput);
+/** Имя формы, в которой произошло событие. */
+const formNameOf = (target: EventTarget | null): string | undefined => (target instanceof Element ? target.closest<HTMLFormElement>("form[data-form]")?.dataset.form : undefined);
+/** Отмечает форму как изменённую пользователем. */
+const markFormChanged = (event: Event): void => { const name = formNameOf(event.target); if (name) changedForms.add(name); };
+root.addEventListener("input", markFormChanged, { capture: true });
+root.addEventListener("change", markFormChanged, { capture: true });
+// Отправленная форма больше не черновик: что с ней будет дальше, решает её обработчик.
+root.addEventListener("submit", (event) => { const name = formNameOf(event.target); if (name) changedForms.delete(name); }, { capture: true });
+root.addEventListener("change", handleChange);
+root.addEventListener("submit", (event) => { void handleSubmit(event); });
+root.addEventListener("keydown", handleKeydown);
+root.addEventListener("click", (event) => {
+  const backdrop = (event.target as HTMLElement).closest<HTMLElement>("[data-backdrop], [data-app-dialog]");
+  if (backdrop && event.target === backdrop) closeModal();
+});
+
+window.addEventListener("keydown", (event) => {
+  // Окно каркаса (например, вопрос об отмене операции) лежит поверх окна старого
+  // экрана и закрывается своим Escape; окно под ним при этом остаётся.
+  if (event.key === "Escape" && (modal || appDialogPrompt) && !document.querySelector("dialog[open]")) closeModal();
+}, { capture: true });
+
+/**
+ * События бэкенда подключены. Без них терминалы, журналы и передача файлов
+ * молчат, поэтому список серверов без них не показывается.
+ */
+let listening = false;
+
+/** Подключает события бэкенда и читает список серверов. После ошибки каркас вызывает её снова. */
+async function loadServers(): Promise<void> {
+  errorMessage = "";
+  try {
+    if (!listening) {
+      await installEventListeners();
+      listening = true;
+    }
+    await refreshSnapshot(false);
+    credentialStatus = await invoke<CredentialStatus>("get_credential_status");
+    loading = false;
+  } catch (error) {
+    // Часть подписок могла состояться: при повторе они появились бы дважды.
+    if (!listening) for (const unlisten of terminalUnlisteners.splice(0)) unlisten();
+    errorMessage = errorText(error);
+  }
+  render();
+}
+
+/** Функции, которые каркас вызывает через мост. */
+connectLegacy({
+  show: showSection,
+  hide: () => {
+    if (!activeServerId) return true;
+    if (modal || appDialogPrompt) return false;
+    deselectServer();
+    render();
+    return true;
+  },
+  disconnect: disconnectServer,
+  addServer: () => { editingServer = null; modal = "server"; errorMessage = ""; render(); },
+  editServer: (serverId) => {
+    editingServer = snapshot.servers.find((server) => server.id === serverId) ?? null;
+    if (!editingServer) return;
+    errorMessage = "";
+    modal = "server";
+    render();
+  },
+  duplicateServer,
+  deleteServer,
+  openVault: () => { credentialSettingsError = ""; credentialSettingsNotice = ""; modal = "security"; render(); },
+  dismissError: () => { errorMessage = ""; render(); },
+  reload: loadServers,
+});
+
+/** Помещает старые экраны в узел каркаса и начинает работу. */
+export function mount(host: HTMLElement): void {
+  host.append(root);
+  void loadServers();
+}

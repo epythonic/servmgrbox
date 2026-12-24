@@ -18,8 +18,9 @@ Nothing to install on the servers: SSH is enough.
 ![License](https://img.shields.io/badge/license-MIT-FFC83D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-7-646CFF?style=flat-square&logo=vite&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
 [Features](#features) · [How it works](#how-it-works) · [Decisions](#decisions) · [Tech stack](#tech-stack) · [Quick start](#quick-start) · [Development](#development) · [Project structure](#project-structure) · [Roadmap](#roadmap) · [License](#license)
@@ -57,7 +58,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Server state</h3>
-      CPU, memory, disks, network and load on one screen. Processes, systemd services, open ports and connections.
+      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes, systemd services, open ports and connections.
     </td>
     <td valign="top">
       <h3>Logs</h3>
@@ -84,7 +85,7 @@ The app detects what each server has and explains what is missing. It is meant f
 
 ```mermaid
 flowchart LR
-    U([App window<br/>TypeScript, xterm.js]) -->|Tauri commands| B[Rust backend]
+    U([App window<br/>Vue 3, TypeScript, xterm.js]) -->|Tauri commands| B[Rust backend]
     B -->|events: terminal, logs, transfers| U
     B --> D[(SQLite<br/>profiles, tunnels, commands)]
     B --> V[(Secrets file<br/>Argon2id, AES-256-GCM)]
@@ -93,7 +94,9 @@ flowchart LR
     B -->|SSH| J[Bastion host] -->|SSH| S
 ```
 
-The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own.
+The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own. Long work — file transfers, package operations, Compose, image pulls, saved and quick commands — runs over a second connection and does not hold up the screens.
+
+Every command sent to a server is an operation of its own. A read that is no longer needed is cancelled automatically; actions and file transfers wait in their server's queue and are not cancelled when you leave the screen. The list of operations shows what is running, what is waiting and how each one ended, and closing a tab or the window while work is running asks first.
 
 ### Connection and privileges
 
@@ -110,7 +113,9 @@ flowchart LR
     Z --> X
 ```
 
-The sudo password goes over stdin, so it never shows in the server's process list. Command arguments are quoted, and the size of a reply is limited.
+The app finds out whether it needs root before it acts, so a command that changes something runs only once. The sudo password is first checked by a separate command; it goes over stdin, so it never shows in the server's process list. Command arguments are quoted, and the size of a reply is limited.
+
+Saving files needs `sha256sum` and `stat` on the server: both come with GNU coreutils and with BusyBox. The user's login shell can be anything, csh included. Keys and cron need no extra programs.
 
 ## Decisions
 
@@ -118,7 +123,7 @@ The sudo password goes over stdin, so it never shows in the server's process lis
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| TypeScript interface without a framework | Few dependencies, a simple build | Every change redraws the whole screen, and `main.ts` has grown: it is due to be split |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files and the services are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -129,9 +134,9 @@ The sudo password goes over stdin, so it never shows in the server's process lis
 | --- | --- |
 | Application | Tauri 2 |
 | Backend | Rust 1.88+, `ssh2` (libssh2) |
-| Interface | TypeScript 5.9, Vite 7, xterm.js, plain CSS |
+| Interface | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, plain CSS |
 | Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
-| Checks | `tsc`, `cargo check`, Alpine test servers in Docker |
+| Checks | `tsc`, `cargo check`, `cargo test`, Alpine and Debian containers in Docker |
 
 ## Quick start
 
@@ -159,11 +164,19 @@ In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `r
 ## Development
 
 ```bash
-npm run check                                            # frontend and Rust check
-cargo clippy --manifest-path src-tauri/Cargo.toml        # Rust linter
+npm run check                                            # interface lint, tests and build, Rust check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # Rust linter, as in CI
+cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
+./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
+./scripts/test-firewall.sh                               # the firewall script with UFW, in Docker
+./scripts/test-accounts.sh                               # the account and group scripts, in Docker
+./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
 ```
 
-There are hardly any automated tests yet: `cargo test --manifest-path src-tauri/Cargo.toml` covers only the cron marks. Try everything else on the test servers.
+Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`.
+
+The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
 
 Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
@@ -174,25 +187,51 @@ Logos are in `docs/brand/`, the app icons in `src-tauri/icons/`, and the logo sh
 ```text
 servmgrbox/
 ├── src/                      # interface
-│   ├── main.ts               # views, state, action handling
-│   ├── app/                  # command calls, formatting, tabs, selects
-│   ├── types.ts              # types of the backend's replies
-│   └── styles.css            # styles, light and dark themes
+│   ├── main.ts               # entry point
+│   ├── app/                  # shell: header, server tabs, section tree, palette, operation bar
+│   ├── features/             # sections in Vue: overview, files, services, server list, settings
+│   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
+│   ├── styles/               # themes and base styles
+│   └── legacy/               # the old views and the bridge to them; they move to Vue one at a time
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
-│   │   ├── ssh.rs            # connections, host keys, running commands, sudo
-│   │   ├── providers.rs      # overview, processes, services, files, Docker, cron, packages, users, logs
-│   │   ├── tier3.rs          # Compose, firewall, SSH keys, updates, quick actions
+│   │   ├── ssh.rs            # connections, checking the host key, running commands
+│   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
+│   │   ├── sudo.rs           # running commands as root, checking the sudo password
+│   │   ├── container_runtime.rs  # Docker or Podman and the rights they need
+│   │   ├── remote_write.rs   # safe replacement of files on a server
+│   │   ├── scripts/          # POSIX sh scripts that run on the server
+│   │   ├── file_failure.rs   # the reason an action on a file was refused
+│   │   ├── file_editor.rs    # file editor: reading and saving text files
+│   │   ├── file_transfer.rs  # uploading and downloading files and folders
+│   │   ├── cron_jobs.rs      # cron jobs
+│   │   ├── cron_schedule.rs  # validating cron schedules, the next run
+│   │   ├── authorized_keys.rs # SSH keys
+│   │   ├── overview.rs       # connecting and the overview
+│   │   ├── processes.rs      # processes
+│   │   ├── services.rs       # systemd services
+│   │   ├── packages.rs       # APT packages
+│   │   ├── containers.rs     # Docker and Podman containers, images, volumes, networks
+│   │   ├── logs.rs           # system, container and file logs
+│   │   ├── ports.rs          # open ports
+│   │   ├── file_browser.rs   # the file list and actions on files
+│   │   ├── paging.rs         # splitting long lists into pages
+│   │   ├── firewall.rs       # firewall: enabling with a rollback, rules
+│   │   ├── accounts.rs       # users and groups
+│   │   ├── compose.rs        # Docker Compose projects
+│   │   ├── tier3.rs          # updates, quick actions
 │   │   ├── disk.rs           # disk usage
 │   │   ├── terminal.rs       # terminals
 │   │   ├── log_stream.rs     # live logs
 │   │   ├── tunnels.rs        # tunnels and SOCKS5
 │   │   ├── credentials.rs    # encrypted secrets
+│   │   ├── migrations.rs     # database schema upgrades, step by step
+│   │   ├── workspace.rs      # open tabs and appearance settings
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # data models
 │   └── icons/                # app icons
-├── scripts/                  # SSH test servers in Docker
+├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios
 └── docs/
     ├── AUDIT.md              # known bugs and the work plan (in Russian)
     ├── brand/                # logos, mark, social preview images
@@ -204,11 +243,12 @@ servmgrbox/
 - [x] Audit of the original code
 - [x] Cleanup, a logo and a README of its own
 - [x] Its own name and identifier
-- [ ] Update the dependencies with known vulnerabilities
+- [x] Update the dependencies with known vulnerabilities
 - [ ] Fix the bugs that can cost access or data
-- [ ] SOCKS5 on macOS: does not work now
+- [x] SOCKS5 on macOS
 - [ ] Automated tests and CI
-- [ ] Split `main.ts` and `providers.rs` into modules
+- [x] Split `providers.rs` into modules
+- [ ] Move the interface to Vue 3, one screen at a time
 - [ ] Its own installer builds
 
 Details and the order of work are in the [audit report](docs/AUDIT.md).

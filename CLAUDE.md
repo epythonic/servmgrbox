@@ -1,0 +1,161 @@
+# servmgrbox
+
+A Tauri 2 desktop app for managing Linux servers over SSH without an agent. The backend is Rust (`src-tauri/`), the interface is TypeScript (`src/`). Based on Serverbox 1.0.7.
+
+Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it lists the known bugs and the work plan. The architecture overview is in [README.ru.md](README.ru.md).
+
+## Language
+
+- Chat replies, comments, docstrings and documentation are written in Russian.
+- Everything in code is in English: names of modules, types, functions, variables and files, localization keys, error and log texts meant for developers.
+- Commit messages are in English, in the imperative mood, as in the history (`Add ...`, `Remove ...`).
+- Interface texts are never written directly in code: only through localization keys, in Russian and English at once.
+  Exception: `src/legacy/main.ts` keeps its texts in code, in English, until its screen moves to Vue. Do not localize the old interface.
+- OpenSpec artifacts are in Russian; structural headings and the SHALL/MUST keywords stay in English.
+- The README exists in three languages (`README.md`, `README.ru.md`, `README.ro.md`): a change to one means a change to all.
+
+## Comments and docstrings
+
+A docstring in Russian is required:
+
+- for every module: `//!` at the top of a Rust file, a `/** ... */` block at the top of a TypeScript file, a comment at the top of `<script setup>` in a Vue component, a header in a shell script;
+- for every type: `struct`, `enum`, `trait`, `class`, `interface`, `type`;
+- for every function and method, private ones included, and for every Tauri command;
+- for fields and variants whose purpose is not obvious from the name.
+
+What to write:
+
+- Purpose: why it exists and when it is called. Do not restate the name and the signature.
+- What is not obvious: side effects on the server, whether root is needed, what is returned on error, what the caller must guarantee.
+- A comment inside a function body explains the reason for a decision, not the action.
+- Format: `///` and `//!` in Rust, JSDoc (`/** */`) in TypeScript and Vue.
+
+Translate old English comments into Russian in the files you change. Do not touch files in a separate commit just to translate them.
+
+## Modern code, no legacy
+
+- Use the latest stable versions of the language and of dependencies. Before adding a dependency, check its current version instead of relying on memory.
+- Rust: the target is edition 2024 (`Cargo.toml` currently says 2021; the migration is a separate task). Write new code so that it builds in both: `let ... else`, `if let` chains, `async fn` in traits, `std::sync::LazyLock` instead of `lazy_static` and `once_cell`.
+- TypeScript: `strict`, no `any` and no `as` to get around type checking; `satisfies`, discriminated unions, `unknown` at the boundaries.
+- Vue: Vue 3 only, Composition API and `<script setup lang="ts">`. Options API, mixins and a global event bus are forbidden.
+- CSS: variables, nesting, `@layer`, container queries. No preprocessors and no `!important`.
+- Do not leave commented-out code, compatibility layers, deprecated wrappers, or a `TODO` without a reference to an audit item or an OpenSpec change. When you replace something, delete the old version.
+- Do not copy the techniques from `src/legacy/`: building markup from strings, `innerHTML`, global state variables. That is legacy on its way out.
+- Replacing a major dependency or changing the approach (for example, `ssh2` to `russh`) is discussed with the user first.
+
+## Structure
+
+The interface and the backend are not mixed: the interface does not access the network or files, it only calls Tauri commands and listens to events. Business logic, SSH, secrets and the parsing of command output live in Rust.
+
+### Backend, `src-tauri/src/`
+
+Current state:
+
+| File | Contents |
+| --- | --- |
+| `lib.rs` | Tauri commands, `AppError`, the window, `~/.ssh/config` import |
+| `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`), command execution, `quote_shell` |
+| `known_hosts.rs` | the `known_hosts` file shared with OpenSSH: parsing, verdict, editing |
+| `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
+| `container_runtime.rs` | Docker or Podman and the rights they need |
+| `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
+| `file_failure.rs` | the reason an action on a file was refused (`FileFailure`), shared by the files section and the editor |
+| `overview.rs`, `processes.rs`, `services.rs`, `packages.rs`, `containers.rs`, `compose.rs`, `logs.rs`, `ports.rs`, `file_browser.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `accounts.rs`, `authorized_keys.rs`, `firewall.rs`, `disk.rs` | sections, one module each |
+| `tier3.rs` | updates, quick actions, running a command; not split yet |
+| `paging.rs` | splitting long lists into pages |
+| `cron_schedule.rs` | cron schedules: validation and the next run |
+| `terminal.rs`, `log_stream.rs`, `tunnels.rs` | long-lived sessions |
+| `credentials.rs`, `storage.rs`, `migrations.rs`, `models.rs` | secrets, SQLite, schema upgrades, models |
+| `workspace.rs` | open tabs and appearance settings |
+
+Rules:
+
+- One section is one module named after what it does (`firewall.rs`, `packages.rs`). `tier3.rs` does not grow; when you change its code substantially, move it into its own module.
+- Code that several sections need goes one layer down (`container_runtime.rs`, `ssh.rs`, `paging.rs`), not into another section.
+- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`.
+- Layers: command → section module → `container_runtime.rs` → `sudo.rs` / `remote_write.rs` → `ssh.rs`. Section modules do not depend on each other or on Tauri.
+- Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
+- Scripts that run on the server live as separate files in `scripts/` and are included with `include_str!`, not assembled in Rust strings.
+- A server has two cached connections (`ssh.rs`): one for the screens, taken with `with_client`, and one for long work, taken with `with_long_work_client`. A command that can run for long (a file transfer, packages, Compose, an image pull, a command the user wrote) uses the second, so that a read for a screen never waits behind it.
+
+### Interface, `src/`
+
+The interface is being moved to Vue 3 one screen at a time. New code is written only in the new structure:
+
+```text
+src/
+├── main.ts         # entry point
+├── app/            # shell: root component, navigation, server tabs, palette
+├── features/       # one folder per section: overview/, files/, docker/, firewall/ ...
+│   └── <feature>/  #   components, composables and types of that section
+├── shared/
+│   ├── api/        # typed wrappers around Tauri commands and events; operations.ts runs commands as operations
+│   ├── ui/         # shared components that know nothing about sections
+│   ├── lib/        # the queue of operations, the question gate, formatting and other pure functions
+│   └── i18n/       # ru and en dictionaries
+├── styles/         # theme variables and base styles
+└── legacy/         # the old screens and the bridge to them
+```
+
+- `invoke` and `listen` are called only from `shared/api/`. Components do not import them.
+- A command sent to a server runs as an operation: through `runOperation` from `shared/api/operations.ts`, never through a bare `invoke`. A new command gets its kind in the `operationKinds` table of `shared/lib/operation-queue.ts`: `read` (may be cancelled by a newer read of the same place), `action` (queued per server, never cancelled automatically) or `long` (queued, runs over the second connection). A command missing from the table is treated as an action. A new command also gets its name in the `operations.names` dictionaries.
+- A server's connection and what the server has (`ServerCapabilities`) come from `shared/api/sessions.ts`: `openSession` before the first read, `capabilitiesOf` and `isConnected` for display. A screen does not call `connect_server` itself and does not keep its own copy of either. The reason a connection failed stays in the session and is shown by the connect card (`shared/lib/connection-failure.ts`).
+- A screen moved to Vue is a folder in `features/` and one line in `src/app/screens.ts`; a section missing from that table is still shown by the old code. The shell gives the screen its `server` and opens the session before showing it; the screen asks for another section with the `open` event and never navigates itself. It reads through `runOperation` in a slot of its own server (`overview:<serverId>`), refreshes with `usePolling` from `shared/lib/polling.ts` (reads it starts itself are `background: true`, so the operation bar stays quiet), and keeps its state per server in a Pinia store that forgets a server when its session closes. A screen that refreshes itself passes every failed read to `endSessionAfter` from `shared/api/sessions.ts` (a refused question or a rejected login must not repeat every period) and drops its running read when it leaves the page. What the server did not report is shown as "no data", never as zero or a placeholder; numbers, sizes and durations go through `useFormatters` from `shared/i18n/format.ts`.
+- A screen with a dialog, an editor or unsaved text holds the navigation with `holdNavigation` from `shared/lib/navigation-lock.ts` for as long as it is open: the shell then does not switch the section or the tab, and asks before the window closes over unsaved work. A question that can come in a batch (one per file of an upload) is asked with `confirmInTurn` from `shared/ui/confirm.ts`, which also checks that the question is still wanted when its turn comes. A question whose consent can cost the access to the server is marked `danger`: the refusal is then its main button. A dialog of a screen is a `ModalDialog`: it gives way to a question of an operation and comes back after the answer (`shared/lib/open-questions.ts`).
+- The system windows that pick local files and folders, and files dropped into the window, are reached only through `shared/api/local-files.ts`. A refusal of an action on a file comes as `FileFailure` and is put into words by `shared/lib/file-failure.ts`; a refusal of an action on a service comes as `ServiceFailure` (`services.rs`, `shared/lib/service-failure.ts`).
+- A section does not import from another section; shared code moves up into `shared/`.
+- One component is one file and one job. Past 300 lines, split it.
+- State belongs to a server and a section, not to a module as a whole: data from one server must never be shown under the name of another (audit item 2.5).
+- `src/legacy/` is old code. Only minimal bug fixes are allowed there; new screens are not added to them.
+- The shell and the old screens talk only through `src/legacy/bridge.ts`. A screen moved to Vue leaves `src/legacy/` together with its styles; the bridge goes with the last one.
+- A database schema change is a new step at the end of `STEPS` in `migrations.rs`. Never edit a step that has shipped.
+- `npm run lint` guards the borders above (`eslint-rules/layers.js`). Do not silence it; move the code instead.
+- Backend response types in TypeScript must match the models in `models.rs`. Change one, change the other in the same commit.
+
+## Security and working with servers
+
+The app runs commands on other people's servers, often as root. A mistake here costs access to a server or the data on it.
+
+- Any value that ends up in a shell command goes through `quote_shell` from `ssh.rs`. Building a command by concatenating raw strings is forbidden.
+- Files on a server are replaced only through `remote_write.rs`: upload to a temporary file, then check and swap in a single script. The "delete, then rename" scheme is forbidden.
+- An action that can cut off access or erase data (firewall, `authorized_keys`, users, `sshd_config`, cron, deletion) requires confirmation and a check of preconditions before it runs.
+- A command that changes something runs at most once. Find out beforehand, with a probe that changes nothing, whether it needs root (`sudo.rs`, `container_runtime.rs`); never repeat it as root because of its output. Only reads may be repeated.
+- Do not ignore the exit code and stderr. Report success only after checking the result.
+- Server scripts are written in POSIX `sh` and must work on BusyBox (Alpine) and GNU coreutils (Debian).
+- `~/.ssh/known_hosts` belongs to the user and to OpenSSH: only `known_hosts.rs` reads or edits it, and tests use a temporary file (`Store::with_known_hosts`).
+- The sudo password is passed only through stdin. Keep secrets in `Zeroizing`; do not write them to logs, errors or events.
+- Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that. A failed connection carries its step as a code (`ConnectionFailure` in `ssh.rs`); where an error is kept as text, take it through `ssh::error_text`.
+- Backend errors are returned as `AppError`, not as a string. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.
+
+## Verification
+
+```bash
+npm run check                                       # interface lint, unit tests and build, cargo check
+npm run lint                                        # ESLint with the layer borders
+npm test                                            # interface unit tests (Vitest)
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # linter, no warnings, as in CI
+cargo test --manifest-path src-tauri/Cargo.toml     # unit tests
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # against the SSH test servers
+./scripts/test-remote-writes.sh                     # server write scripts, needs Docker
+./scripts/test-firewall.sh                          # firewall script with UFW, needs Docker
+./scripts/test-accounts.sh                          # account and group scripts, needs Docker
+./scripts/test-access.sh                            # scripts that check rights beforehand or only read, needs Docker
+npm run dev                                         # then open /scripts/ui-scenarios/ for the interface scenarios
+npm run tauri dev                                   # run the app
+```
+
+- Before calling a task done, run `npm run check`, `cargo clippy` and `cargo test`. If you changed `scripts/*.sh`, `remote_write.rs`, `file_transfer.rs`, `accounts.rs`, `firewall.rs` or `sudo.rs`, run `test-remote-writes.sh`, `test-firewall.sh`, `test-accounts.sh`, `test-access.sh` and the live tests as well; the live tests need `./scripts/alpine-ssh-test-servers.sh up`.
+- The project has few tests. New backend logic (output parsing, command building, checks) comes with unit tests in the same file.
+- A new server script gets scenarios in `scripts/remote-writes/`, `scripts/firewall/`, `scripts/accounts/` or `scripts/access/`.
+- A change to a dialog or message in the interface gets a check in `scripts/ui-scenarios/scenarios.js`. Interface logic that needs no window (search, stores, dictionaries) gets a Vitest test next to the file.
+- The scenarios run in Chromium, the app runs in the system WebView. After a change to the shell, start the built app as well; a window hidden behind other windows is not painted by WebKit, so look at it in front.
+- If something was not checked on a real server or in the app window, say so plainly.
+
+## Workflow
+
+- Notable changes go through OpenSpec (`openspec/changes/`): the proposal and tasks first, then the code.
+- The order of work is in section 6 of `docs/AUDIT.md`: urgent backend fixes → the Vue shell → the operations model (item 1.4) → screens one at a time, with the terminal and logs last.
+- When you fix an audit item, mark it in `docs/AUDIT.md`. When you change the structure, the stack or the commands, update that section in all three READMEs.
+- The app version is set in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`; change it in all three at once.
+- Commit and push only when the user asks.
+- `dist/`, `node_modules/`, `src-tauri/target/` and `src-tauri/gen/` are build output; do not edit or commit them.

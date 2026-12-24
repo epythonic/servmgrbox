@@ -1,0 +1,670 @@
+/**
+ * Типы ответов бэкенда. Повторяют `src-tauri/src/models.rs` и меняются вместе
+ * с ним в одном коммите.
+ */
+export type AuthMethod = "password" | "privateKey";
+
+export interface ServerProfile {
+  id: string;
+  name: string;
+  host: string;
+  username: string;
+  port: number;
+  authMethod: AuthMethod;
+  keyPath?: string;
+  jumpHostId?: string;
+  groupName?: string;
+  tags: string[];
+  notes: string;
+  favorite: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastConnectedAt?: string;
+}
+
+export interface ServerSaveResult {
+  server: ServerProfile;
+  invalidatedServerIds: string[];
+}
+
+export interface SshKey {
+  path: string;
+  name: string;
+  kind: string;
+  sizeBytes: number;
+}
+
+export interface SshConfigEntry {
+  alias: string;
+  host?: string;
+  username?: string;
+  port?: number;
+  keyPath?: string;
+}
+
+export interface AppStateSnapshot {
+  version: number;
+  servers: ServerProfile[];
+  sshKeys: SshKey[];
+  sshConfigEntries: SshConfigEntry[];
+}
+
+export interface CredentialStatus {
+  configured: boolean;
+  unlocked: boolean;
+}
+
+/**
+ * Что есть на сервере из того, от чего зависят разделы. Приходит при
+ * подключении; `null` значит, что сервер этого не назвал или этого на нём нет.
+ */
+export interface ServerCapabilities {
+  distro: string | null;
+  packageManager: string | null;
+  initSystem: string | null;
+  systemd: boolean;
+  docker: boolean;
+  podman: boolean;
+  sudo: boolean;
+  networkTool: string | null;
+  journalctl: boolean;
+  logread: boolean;
+  cron: boolean;
+  architecture: string | null;
+  coreutilsVariant: string;
+  root: boolean;
+}
+
+/** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
+export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "authentication" | "privateKey";
+
+/** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
+export interface ConnectionFailure {
+  kind: "connectionFailed";
+  step: ConnectionStep;
+  /** Имя сервера, на котором подключение прервалось: конечного или промежуточного. */
+  server: string;
+  host: string;
+  port: number;
+  /** Сообщение системы или сервера без изменений; пусто, если его нет. */
+  detail: string;
+  /** Конечный сервер, если подключение прервалось на промежуточном. */
+  target: string | null;
+  /** Причина одной английской строкой: для старых экранов и журналов. */
+  message: string;
+}
+
+/** Ответ на подключение: соединение открыто, и известно, что есть на сервере. */
+export interface ServerConnection {
+  serverId: string;
+  connectedAt: string;
+  capabilities: ServerCapabilities;
+}
+
+export interface MemoryStats {
+  usedBytes: number;
+  freeBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface SwapStats {
+  usedBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface DiskUsage {
+  mount: string;
+  filesystem: string;
+  usedBytes: number;
+  availableBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+/**
+ * Сетевой интерфейс в обзоре. Имени нет, когда сервер назвал только адреса.
+ */
+export interface OverviewInterface {
+  name: string | null;
+  addresses: string[];
+}
+
+/**
+ * Счётчики времени процессора с начала работы сервера. Разница между двумя
+ * чтениями даёт загрузку за этот промежуток.
+ */
+export interface CpuTicks {
+  /** Время не в простое. */
+  busy: number;
+  total: number;
+}
+
+/** Процессор в обзоре; `null` — сервер этого не сообщил. */
+export interface CpuOverview {
+  ticks: CpuTicks | null;
+  /** Загрузка за четверть секунды внутри одного чтения, в процентах. */
+  percent: number | null;
+  cores: number | null;
+  model: string | null;
+}
+
+/**
+ * Обзор сервера одним ответом. Чего сервер не сообщил, того в ответе нет:
+ * `null` или пустой список, а не ноль и не слово-заглушка.
+ */
+export interface ServerOverview {
+  serverId: string;
+  /** Когда приложение получило ответ, по своим часам (RFC 3339). */
+  collectedAt: string;
+  hostname: string | null;
+  os: string | null;
+  kernel: string | null;
+  architecture: string | null;
+  cpu: CpuOverview;
+  /** `null` — память прочитать не удалось. */
+  memory: MemoryStats | null;
+  /** `null` — сведений нет; нулевой объём — подкачка не настроена. */
+  swap: SwapStats | null;
+  disks: DiskUsage[];
+  uptimeSeconds: number | null;
+  /** Средняя нагрузка за 1, 5 и 15 минут. */
+  loadAverages: [number, number, number] | null;
+  interfaces: OverviewInterface[];
+}
+
+export interface DiskMount {
+  mount: string;
+  filesystem: string;
+  usedBytes: number;
+  availableBytes: number;
+  totalBytes: number;
+  percent: number;
+  inodeUsed?: number;
+  inodeTotal?: number;
+  inodePercent?: number;
+}
+
+export interface LargestFile {
+  path: string;
+  sizeBytes: number;
+  modifiedAt?: number;
+}
+
+export interface LargestDirectory {
+  path: string;
+  sizeBytes: number;
+  depth: number;
+}
+
+export interface DockerDiskUsage {
+  imagesBytes: number;
+  containersBytes: number;
+  volumesBytes: number;
+  buildCacheBytes: number;
+  otherBytes: number;
+  totalBytes: number;
+  reclaimableBytes: number;
+}
+
+export interface DiskExplorerSnapshot {
+  mounts: DiskMount[];
+  largestFiles: LargestFile[];
+  largestDirs: LargestDirectory[];
+  dockerUsage?: DockerDiskUsage;
+}
+
+export interface ProcessInfo {
+  pid: number;
+  user: string;
+  cpuPercent: number;
+  memoryPercent: number;
+  rssBytes: number;
+  runtimeSeconds: number;
+  command: string;
+}
+
+export interface Page<T> {
+  items: T[];
+  hasMore: boolean;
+}
+
+/** Загружен ли юнит службы и почему нет. */
+export type LoadState = "loaded" | "notFound" | "masked" | "error" | "other";
+
+/** Что служба делает сейчас. */
+export type ActiveState = "active" | "inactive" | "failed" | "activating" | "deactivating" | "reloading" | "other";
+
+/**
+ * Запускается ли служба при загрузке сервера. `unmanaged` — включить и
+ * выключить нельзя, `runtime` — включён до перезагрузки, `other` — слово,
+ * которого приложение не знает: оно лежит в `autostartRaw`.
+ */
+export type Autostart = "enabled" | "disabled" | "unmanaged" | "masked" | "runtime" | "other";
+
+/** Служба systemd в списке. Чего сервер не сообщил, то `null`. */
+export interface ServiceUnit {
+  name: string;
+  description: string | null;
+  load: LoadState;
+  active: ActiveState;
+  /** Подсостояние словом systemd (`running`, `exited`, `dead`…). */
+  sub: string;
+  autostart: Autostart | null;
+  autostartRaw: string | null;
+  /** Через эту службу приложение подключено к серверу. */
+  guardsAccess: boolean;
+}
+
+/** Все службы сервера: упавшие первыми. */
+export interface ServiceList {
+  units: ServiceUnit[];
+  /** Служб больше предела чтения: показаны не все. */
+  truncated: boolean;
+}
+
+/** Сведения об одной службе. Чего сервер не сообщил, то `null`. */
+export interface ServiceProfile {
+  unit: ServiceUnit;
+  /** С какого времени служба в нынешнем состоянии, секунды с начала эпохи. */
+  since: number | null;
+  mainPid: number | null;
+  memoryBytes: number | null;
+  tasks: number | null;
+  command: string | null;
+  unitFile: string | null;
+  /** Итог последнего запуска словом systemd (`success`, `exit-code`…). */
+  result: string | null;
+  exitStatus: number | null;
+  /** Умеет ли служба перечитывать настройки без перезапуска. */
+  canReload: boolean;
+  /** Последние строки журнала; `null`, если на сервере нет `journalctl`. */
+  journal: string[] | null;
+}
+
+/** Действие со службой. */
+export type ServiceAction = "start" | "stop" | "restart" | "reload" | "enable" | "disable";
+
+/** Почему действие со службой не выполнено или сведения не прочитаны. */
+export type ServiceReason = "notFound" | "masked" | "failed" | "accessUnit" | "invalidName" | "noSystemd";
+
+/** Отказ в действии со службой: ошибка бэкенда с `kind: "serviceFailed"`. */
+export interface ServiceFailure {
+  reason: ServiceReason;
+  unit: string;
+  /** Сообщение systemd как есть; пусто, если его нет. */
+  detail: string;
+  /** Состояние службы после неудавшегося действия, если его прочитали. */
+  profile: ServiceProfile | null;
+}
+
+/** Вид записи папки по её собственным свойствам: ссылка остаётся ссылкой. */
+export type EntryKind = "file" | "directory" | "symlink" | "other";
+
+/** Куда ведёт символическая ссылка и что лежит на том конце. */
+export interface LinkTarget {
+  /** Текст ссылки как он записан на сервере. */
+  target: string;
+  end: "directory" | "file" | "broken";
+}
+
+/** Запись папки сервера. Чего сервер не сообщил, того в записи нет. */
+export interface FolderEntry {
+  name: string;
+  path: string;
+  kind: EntryKind;
+  sizeBytes: number | null;
+  /** Время изменения, секунды Unix. */
+  modifiedAt: number | null;
+  /** Права: младшие двенадцать бит режима. */
+  mode: number | null;
+  uid: number | null;
+  gid: number | null;
+  /** Имя владельца; `null`, если сервер такого номера не знает. */
+  owner: string | null;
+  group: string | null;
+  hidden: boolean;
+  /** Есть только у ссылок. */
+  link: LinkTarget | null;
+}
+
+/** Столбец, по которому упорядочен список папки. */
+export type FolderSort = "name" | "size" | "modified";
+
+/** Какую страницу папки показать. */
+export interface FolderRequest {
+  path: string;
+  showHidden: boolean;
+  sort: FolderSort;
+  descending: boolean;
+  /** Часть имени без учёта регистра; пустая строка — все записи. */
+  filter: string;
+  offset: number;
+  limit: number;
+}
+
+/** Страница папки и счёт по всей папке. */
+export interface FolderPage {
+  items: FolderEntry[];
+  hasMore: boolean;
+  /** Сколько записей подходит под показ скрытых и поиск. */
+  total: number;
+  /** Сколько скрытых записей в папке, показаны они или нет. */
+  hiddenCount: number;
+  /** Папка больше предела чтения: показана не вся. */
+  truncated: boolean;
+}
+
+/** Почему действие с файлом не выполнено; причину назначает приложение. */
+export type FileReason =
+  | "notFound"
+  | "permissionDenied"
+  | "notDirectory"
+  | "exists"
+  | "invalidName"
+  | "invalidMode"
+  | "invalidOwner"
+  | "protectedPath"
+  | "tooLarge"
+  | "binary"
+  | "notUtf8"
+  | "mixedLineEndings"
+  | "cancelled"
+  | "other";
+
+/** Отказ в действии с файлом сервера. */
+export interface FileFailure {
+  reason: FileReason;
+  path: string;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
+}
+
+/** Чем кончилось действие над несколькими путями. */
+export interface BatchOutcome {
+  /** Над сколькими путями действие выполнено целиком. */
+  done: number;
+  total: number;
+  /** Пути, к которым действие неприменимо: права ссылки не меняются. */
+  skipped: string[];
+  /** На чём действие остановилось; `null`, если дошло до конца. */
+  stopped: FileFailure | null;
+}
+
+export interface TransferProgress {
+  transferId: string;
+  direction: "upload" | "download";
+  path: string;
+  completedBytes: number;
+  totalBytes: number;
+  completedFiles: number;
+  totalFiles: number;
+  done: boolean;
+  error?: string;
+}
+
+export interface ContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
+  cpuPercent?: number;
+  memoryUsageBytes?: number;
+  memoryLimitBytes?: number;
+  memoryPercent?: number;
+  networkRxBytes?: number;
+  networkTxBytes?: number;
+  blockReadBytes?: number;
+  blockWriteBytes?: number;
+}
+
+export interface DockerImage {
+  id: string;
+  repository: string;
+  tag: string;
+  size: string;
+  created: string;
+}
+
+export interface DockerVolume {
+  name: string;
+  driver: string;
+  mountpoint: string;
+}
+
+export interface DockerNetwork {
+  id: string;
+  name: string;
+  driver: string;
+  scope: string;
+}
+
+export interface DockerSnapshot {
+  runtime: string;
+  containers: ContainerInfo[];
+  images: DockerImage[];
+  volumes: DockerVolume[];
+  networks: DockerNetwork[];
+}
+
+export interface DockerPage extends DockerSnapshot {
+  section: "containers" | "images" | "volumes" | "networks";
+  hasMore: boolean;
+}
+
+export interface PortInfo {
+  protocol: string;
+  state: string;
+  localAddress: string;
+  remoteAddress: string;
+  process: string;
+  pid?: number;
+}
+
+export interface TerminalStarted {
+  sessionId: string;
+  serverId: string;
+}
+
+export interface TerminalEvent {
+  sessionId: string;
+  data: string;
+}
+
+export interface LogStreamStarted {
+  sessionId: string;
+  serverId: string;
+}
+
+export interface TerminalTab {
+  id: string;
+  serverId: string;
+  sessionId?: string;
+  title: string;
+  command?: string;
+  buffer: string;
+  connecting: boolean;
+  cols?: number;
+  rows?: number;
+  closed?: boolean;
+}
+
+export interface CronJob {
+  id: string;
+  source: string;
+  user: string;
+  schedule: string;
+  command: string;
+  enabled: boolean;
+  humanSchedule: string;
+  nextRun?: string;
+  editable: boolean;
+}
+
+export interface PackageInfo {
+  name: string;
+  version: string;
+  architecture: string;
+  description: string;
+  installed: boolean;
+  upgradeVersion?: string;
+}
+
+export interface PackagePage {
+  manager: string;
+  packages: Page<PackageInfo>;
+  pendingUpgrades: number;
+}
+
+export interface LinuxUser {
+  name: string;
+  uid: number;
+  gid: number;
+  home: string;
+  shell: string;
+  /** Основная группа и все дополнительные. */
+  groups: string[];
+  /** Только дополнительные группы. */
+  supplementaryGroups: string[];
+  lastLogin?: string;
+  locked: boolean;
+  /** Системная запись: из приложения не удаляется. */
+  system: boolean;
+}
+
+export interface LinuxGroup {
+  name: string;
+  gid: number;
+  members: string[];
+}
+
+export interface AccountSnapshot {
+  users: LinuxUser[];
+  groups: LinuxGroup[];
+}
+
+/** Что удалится вместе с учётной записью; возвращается бэкенду с согласием. */
+export interface AccountDeletePlan {
+  name: string;
+  uid: number;
+  home: string;
+  system: boolean;
+  /** Почему домашний каталог стирать нельзя; null, если можно. */
+  homeKeptBecause: string | null;
+}
+
+/** Результат изменения учётной записи или группы. */
+export type AccountActionResult =
+  | { status: "done" }
+  /** На сервере уже не то, что показано; ничего не изменено. */
+  | { status: "changed" }
+  /** Пользователь соединения потерял бы эти группы; ничего не изменено. */
+  | { status: "adminAccessAtRisk"; groups: string[] }
+  /** Запись удалена, домашний каталог остался. */
+  | { status: "homeKept"; path: string; reason: string }
+  /** Изменена часть групп; `groups` — то, что получилось. */
+  | { status: "partlyChanged"; groups: string[]; reason: string }
+  | { status: "unknown"; reason: string };
+
+export interface ComposeProject { name: string; path: string; services: string[]; running: number; topology: string[]; environment: string[]; }
+export interface ContainerExec { command: string; shell: string; }
+export interface FirewallSnapshot { provider?: string; enabled: boolean; rules: string[]; }
+/** Что будет сделано при включении файрвола; показывается до подтверждения. */
+export interface FirewallEnablePlan {
+  provider: string;
+  sshPort: number;
+  /** `connection`: порт, на который сервер принял соединение; `profile`: порт из профиля, предположение. */
+  sshPortSource: "connection" | "profile";
+  ruleExists: boolean;
+  /** Команда, которая добавит правило для порта SSH перед включением. */
+  ruleToAdd?: string | null;
+  /** Через сколько секунд сервер сам выключит файрвол, если доступ не подтвердится. */
+  rollbackSeconds: number;
+}
+/** Результат действия с файрволом. */
+export type FirewallActionResult =
+  | { status: "done" }
+  /** Файрвол уже был включён: ничего не сделано, доступ не проверялся. */
+  | { status: "alreadyEnabled" }
+  /** Запрет касается порта текущего SSH-соединения; ничего не изменено. */
+  | { status: "sshPortAtRisk"; port: number }
+  /** Файрвол включён и выключен снова: новое SSH-соединение не прошло. */
+  | { status: "rolledBack"; reason: string }
+  /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
+  | { status: "unverified"; reason: string; rollbackSeconds: number };
+export interface AuthorizedKey { id: string; kind: string; fingerprint: string; comment: string; key: string; }
+export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
+export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }
+export interface TunnelConfig { id: string; serverId: string; name: string; kind: "local" | "remote" | "socks"; bindHost: string; bindPort: number; targetHost: string; targetPort: number; }
+export interface TunnelStatus { id: string; running: boolean; error?: string; }
+export interface CommandResult { serverId: string; serverName: string; stdout: string; stderr: string; exitCode: number; error?: string; }
+
+/** Вид переводов строки в файле; редактор всегда работает с LF. */
+export type LineEnding = "lf" | "crlf";
+
+/** Файл с сервера, открытый в редакторе; `sha256` обозначает прочитанную версию. */
+export interface RemoteFileContent {
+  content: string;
+  sha256: string;
+  lineEnding: LineEnding;
+}
+
+/** Почему запись отклонена до того, как файл был затронут; назначается по коду выхода скрипта записи. */
+export type WriteRefusal = "missingProgram" | "uploadIncomplete" | "backupFailed" | "notWritten" | "scriptRejected";
+
+/** Что произошло с файлом, который приложение пыталось записать. */
+export type RemoteWriteResult =
+  | { status: "saved"; sha256: string; inPlace: boolean }
+  | { status: "changed"; current: string | null }
+  | { status: "refused"; reason: WriteRefusal; message: string }
+  | { status: "restored"; backup: string }
+  | { status: "damaged"; backup: string }
+  | { status: "unknown"; message: string };
+
+/** Результат изменения crontab пользователя. */
+export interface CronWriteResult {
+  /** `changed`: crontab изменился на сервере; `gone`: задачи в прежнем виде больше нет. В обоих случаях ничего не записано. */
+  status: "done" | "changed" | "gone";
+}
+
+/** Результат добавления или удаления SSH-ключа в `authorized_keys`. */
+export interface KeyActionResult {
+  status: "done" | "alreadyPresent" | "notFound" | "lastKey" | "changed";
+}
+
+/** Открытая вкладка: сервер и раздел, на котором её оставили. */
+export interface WorkspaceTab {
+  serverId: string;
+  section: string;
+}
+
+/** Открытые вкладки по порядку и та, что выбрана. */
+export interface WorkspaceState {
+  tabs: WorkspaceTab[];
+  activeServerId: string | null;
+}
+
+/** Язык интерфейса. */
+export type Language = "ru" | "en";
+
+/** Тема оформления; `system` повторяет тему операционной системы. */
+export type Theme = "light" | "dark" | "system";
+
+/** Настройки вида. `null` значит, что пользователь ничего не выбирал. */
+export interface AppSettings {
+  language: Language | null;
+  theme: Theme | null;
+  /** Масштаб окна в процентах. */
+  scale: number | null;
+  sidebarCollapsed: boolean | null;
+  /** Раскрытые группы в дереве разделов. */
+  expandedGroups: string[] | null;
+}
+
+/** Почему приложение не смогло открыть свои данные при запуске. */
+export type StartupError =
+  | { kind: "databaseTooNew"; path: string }
+  | { kind: "databaseUnreadable" | "credentialsUnreadable" | "dataFolder"; path: string; detail: string };

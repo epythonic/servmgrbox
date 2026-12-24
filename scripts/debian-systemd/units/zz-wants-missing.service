@@ -1,0 +1,9 @@
+# Упоминает службу, которой на сервере нет.
+[Unit]
+Description=Test service that mentions a missing one
+After=zz-missing.service
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+[Install]
+WantedBy=multi-user.target

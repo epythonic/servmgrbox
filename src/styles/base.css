@@ -1,0 +1,96 @@
+/* Базовые правила каркаса. Внутрь #legacy они не заходят. */
+@import "@fontsource/ibm-plex-sans/latin-400.css";
+@import "@fontsource/ibm-plex-sans/latin-500.css";
+@import "@fontsource/ibm-plex-sans/latin-600.css";
+@import "@fontsource/ibm-plex-sans/cyrillic-400.css";
+@import "@fontsource/ibm-plex-sans/cyrillic-500.css";
+@import "@fontsource/ibm-plex-sans/cyrillic-600.css";
+@import "@fontsource/ibm-plex-mono/latin-400.css";
+@import "@fontsource/ibm-plex-mono/latin-500.css";
+@import "@fontsource/ibm-plex-mono/cyrillic-400.css";
+@import "@fontsource/ibm-plex-mono/cyrillic-500.css";
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.4 var(--font);
+    font-synthesis: none;
+  }
+
+  #app {
+    height: 100%;
+  }
+
+  *,
+  ::before,
+  ::after {
+    box-sizing: border-box;
+  }
+
+  :where(h1, h2, h3, p, ul, fieldset):where(:not(#legacy *)) {
+    margin: 0;
+    padding: 0;
+  }
+
+  :where(fieldset):where(:not(#legacy *)) {
+    border: 0;
+    min-width: 0;
+  }
+
+  :where(ul):where(:not(#legacy *)) {
+    list-style: none;
+  }
+
+  :where(button, input):where(:not(#legacy *)) {
+    margin: 0;
+    font: inherit;
+    color: inherit;
+  }
+
+  :where(button):where(:not(#legacy *)) {
+    padding: 0;
+    border: 0;
+    background: none;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  :where(button:disabled):where(:not(#legacy *)) {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  :where(input)::placeholder {
+    color: var(--muted);
+    opacity: 1;
+  }
+
+  :where(button, input, a, [tabindex]):where(:not(#legacy *)):focus-visible {
+    outline: 2px solid var(--acc);
+    outline-offset: -2px;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :where(*):where(:not(#legacy *)) {
+      animation-duration: 0.01ms;
+      transition-duration: 0.01ms;
+    }
+  }
+}

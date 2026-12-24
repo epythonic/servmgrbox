@@ -1,77 +1,40 @@
 #!/usr/bin/env bash
+# Тестовые SSH-серверы в Docker: для живых тестов и для проверки приложения
+# вручную, в том числе с несколькими серверами сразу.
 #
-# =============================================================================
-# Alpine SSH Test Servers — spin up temporary Docker-based Alpine servers
-# for testing servmgrbox's multi-server features.
+# Команды:
+#   ./scripts/alpine-ssh-test-servers.sh up            # создать все серверы и проверить вход
+#   ./scripts/alpine-ssh-test-servers.sh up-firewall   # пересоздать только сервер с файрволом
+#   ./scripts/alpine-ssh-test-servers.sh up-systemd    # пересоздать только сервер с systemd
+#   ./scripts/alpine-ssh-test-servers.sh stop          # остановить, контейнеры остаются
+#   ./scripts/alpine-ssh-test-servers.sh start         # запустить остановленные
+#   ./scripts/alpine-ssh-test-servers.sh down          # остановить и удалить
+#   ./scripts/alpine-ssh-test-servers.sh status        # состояние и порты
+#   ./scripts/alpine-ssh-test-servers.sh test          # войти на первые три и выполнить команду
+#   ./scripts/alpine-ssh-test-servers.sh logs N        # журнал sshd сервера N (1, 2 или 3)
+#   ./scripts/alpine-ssh-test-servers.sh help          # эта справка
 #
-# What it does:
-#   - Creates 3 Alpine containers with OpenSSH server installed
-#   - Password authentication (keys NOT set up)
-#   - Non-standard SSH ports on the host (2221/2222/2223 → 22 in container)
-#   - Optionally verifies connectivity with a real SSH password login
+# Серверы:
+#   sbx-alpine-1, -2, -3   порты 2221, 2222, 2223. Alpine с OpenSSH.
+#   sbx-alpine-fw          порт 2224. Ещё UFW, sudo и право NET_ADMIN: тесты
+#                          включают на нём файрвол, поэтому он отдельный.
+#   sbx-debian-systemd     порт 2225. Debian с systemd, APT и журналом для тестов
+#                          служб, пакетов и журналов. Описан в
+#                          scripts/debian-systemd/. Нужен Docker, который знает
+#                          writable-cgroups (проверено на 29.10); без него
+#                          остальные серверы работают.
 #
-# -----------------------------------------------------------------------------
-# USAGE
-#   ./scripts/alpine-ssh-test-servers.sh up       # start all 3 servers (+ verify)
-#   ./scripts/alpine-ssh-test-servers.sh down     # stop and remove all 3
-#   ./scripts/alpine-ssh-test-servers.sh stop     # stop only (keeps containers)
-#   ./scripts/alpine-ssh-test-servers.sh start    # start previously stopped ones
-#   ./scripts/alpine-ssh-test-servers.sh status   # show container + port status
-#   ./scripts/alpine-ssh-test-servers.sh test     # SSH into each server, run a cmd
-#   ./scripts/alpine-ssh-test-servers.sh logs N   # show sshd logs for server N (1|2|3)
-#   ./scripts/alpine-ssh-test-servers.sh help     # this help
+# Вход: localhost, пользователь root, пароль servmgrbox123. На первых трёх есть
+# ещё cshuser с оболочкой tcsh и тем же паролем. Вручную:
+#   ssh -p 2221 root@localhost
 #
-# -----------------------------------------------------------------------------
-# CONNECTION DETAILS (all servers identical)
-#   Host:      localhost
-#   Ports:     2221, 2222, 2223   (never port 22)
-#   User:      root
-#   Password:  servmgrbox123
+# Пароль известен всем, поэтому порты открыты только для этого компьютера.
 #
-#   Connect manually:
-#     ssh -p 2221 root@localhost
-#     ssh -p 2222 root@localhost
-#     ssh -p 2223 root@localhost
-#
-#   Connect with a password flag (requires sshpass, `brew install sshpass`):
-#     sshpass -p 'servmgrbox123' ssh -p 2221 root@localhost
-#
-#   For servmgrbox: add each server as host "localhost", user "root",
-#   password "servmgrbox123", port 2221 / 2222 / 2223.
-#
-# -----------------------------------------------------------------------------
-# STOPPING / REMOVING
-#   Stop (keep for later `start`):
-#     ./scripts/alpine-ssh-test-servers.sh stop
-#     # or: docker stop sbx-alpine-1 sbx-alpine-2 sbx-alpine-3
-#
-#   Remove (stop + delete — they hold no persistent state):
-#     ./scripts/alpine-ssh-test-servers.sh down
-#     # or: docker rm -f sbx-alpine-1 sbx-alpine-2 sbx-alpine-3
-#
-#   Clean stale known_hosts entries after a recreate (if host keys change):
+# Что стоит знать:
+#   - Серверы одноразовые: `up` каждый раз создаёт их заново, и ключи хостов
+#     меняются. Если ssh об этом предупреждает:
 #     ssh-keygen -R "[localhost]:2221"
-#     ssh-keygen -R "[localhost]:2222"
-#     ssh-keygen -R "[localhost]:2223"
-#
-# -----------------------------------------------------------------------------
-# NOTES / TROUBLESHOOTING
-#   - Containers are disposable: state (files, installed pkgs) is lost on
-#     `down`. Nothing is persisted to volumes.
-#   - There is NO init system: if a container is stopped by the host,
-#     `start` will bring it back up (it re-runs the full setup command).
-#     If a container EXITS on its own, just run `up` again.
-#   - `up` always recreates fresh (safe to re-run at any time).
-#   - Password auth only: sshd is configured with
-#       PasswordAuthentication yes
-#       PermitRootLogin yes
-#     Host keys are generated at boot (ssh-keygen -A), so keys rotate on
-#     every `up` — clear known_hosts entries if SSH warns about a changed
-#     host key.
-#   - Requires: docker (running), and for the automatic `test` step:
-#     sshpass (`brew install sshpass`).
-#
-# =============================================================================
+#   - Для проверки входа без ввода пароля нужен sshpass.
 
 set -euo pipefail
 
@@ -81,25 +44,96 @@ PORTS=(2221 2222 2223)
 
 name() { echo "sbx-alpine-$1"; }
 
-# The container entrypoint: install sshd, set root password, enable password
-# auth + root login, generate host keys, run sshd in the foreground.
+# Настройка контейнера: ставит sshd, задаёт пароль root, разрешает вход по паролю
+# и создаёт ключи. Добавляет cshuser с оболочкой tcsh: приложение
+# должно работать и там, где оболочка не понимает POSIX sh. busybox-suid даёт
+# обычным пользователям `crontab`, как на настоящем сервере.
 setup_cmd() {
   cat <<EOF
-apk add --no-cache openssh-server &&
+apk add --no-cache openssh-server tcsh busybox-suid &&
 echo 'root:${PASSWORD}' | chpasswd &&
+adduser -D -s /bin/tcsh cshuser &&
+echo 'cshuser:${PASSWORD}' | chpasswd &&
 sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config &&
 sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config &&
-ssh-keygen -A &&
-/usr/sbin/sshd -D -e
+ssh-keygen -A
 EOF
+}
+
+# server_cmd SETUP: команда контейнера. Настройка выполняется один раз: после
+# `stop` и `start` пользователи и ключи уже есть. sshd становится первым
+# процессом.
+server_cmd() {
+  printf '[ -e /ready ] || { %s\ntouch /ready; } && exec /usr/sbin/sshd -D -e' "$1 &&"
 }
 
 up_one() {
   local i="$1"
   docker rm -f "$(name "$i")" >/dev/null 2>&1 || true
-  docker run -d --name "$(name "$i")" -p "${PORTS[$((i-1))]}:22" \
-    "${IMAGES[$((i-1))]}" /bin/sh -c "$(setup_cmd)" >/dev/null
+  docker run -d --name "$(name "$i")" -p "127.0.0.1:${PORTS[$((i-1))]}:22" \
+    "${IMAGES[$((i-1))]}" /bin/sh -c "$(server_cmd "$(setup_cmd)")" >/dev/null
   echo "  [ok] $(name "$i")  →  localhost:${PORTS[$((i-1))]}"
+}
+
+# Сервер с файрволом: та же настройка, UFW и право менять свой фильтр пакетов.
+FIREWALL_NAME="sbx-alpine-fw"
+FIREWALL_PORT=2224
+
+# Кроме UFW здесь есть sudo и три пользователя, чтобы скрипты запускались как на
+# настоящем сервере: fwadmin пользуется sudo без пароля, fwpass — с паролем.
+# `use_pty` включён, потому что с ним sudo при выходе обрывает фоновые процессы,
+# а у fwpass нет запомненного входа (timestamp_timeout=0): скрипт не должен на
+# него рассчитывать. fwshell без пароля может запускать только оболочку:
+# приложение должно это заметить и пароль не отправлять. Журнал sudo показывает,
+# сколько неверных паролей он видел.
+#
+# У сервера есть сертификат хоста, который не должен выглядеть сменой ключа, и
+# пересылка соединений, чтобы проверять его как промежуточный. Наказание за частые
+# подключения выключено: тесты ключей подключаются много раз без входа. Часы идут
+# по UTC+5:30: так заметен прогноз cron, посчитанный по UTC.
+firewall_setup_cmd() {
+  cat <<EOF
+apk add --no-cache ufw sudo openssh-server tzdata &&
+cp /usr/share/zoneinfo/Asia/Kolkata /etc/localtime &&
+adduser -D fwadmin && echo 'fwadmin:${PASSWORD}' | chpasswd &&
+adduser -D fwpass && echo 'fwpass:${PASSWORD}' | chpasswd &&
+adduser -D fwshell && echo 'fwshell:${PASSWORD}' | chpasswd &&
+printf 'Defaults use_pty\\nDefaults logfile=/var/log/sudo.log\\nDefaults:fwpass timestamp_timeout=0\\nfwadmin ALL=(ALL) NOPASSWD: ALL\\nfwpass ALL=(ALL) ALL\\nfwshell ALL=(ALL) ALL\\nfwshell ALL=(ALL) NOPASSWD: /bin/sh\\n' > /etc/sudoers.d/servmgrbox-test &&
+chmod 440 /etc/sudoers.d/servmgrbox-test &&
+ssh-keygen -A &&
+ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/test_ca &&
+ssh-keygen -q -s /etc/ssh/test_ca -I test-host -h /etc/ssh/ssh_host_ed25519_key.pub &&
+sed -i '/^AllowTcpForwarding/d' /etc/ssh/sshd_config &&
+printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nHostKey /etc/ssh/ssh_host_ecdsa_key\nHostKey /etc/ssh/ssh_host_rsa_key\nHostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub\nAllowTcpForwarding yes\nPerSourcePenalties no\n' >> /etc/ssh/sshd_config
+EOF
+}
+
+up_firewall() {
+  docker rm -f "$FIREWALL_NAME" >/dev/null 2>&1 || true
+  docker run -d --name "$FIREWALL_NAME" --cap-add NET_ADMIN -p "127.0.0.1:${FIREWALL_PORT}:22" \
+    alpine:latest /bin/sh -c "$(server_cmd "$(firewall_setup_cmd) && $(setup_cmd)")" >/dev/null
+  echo "  [ok] $FIREWALL_NAME  →  localhost:${FIREWALL_PORT}  (UFW, NET_ADMIN)"
+}
+
+# Сервер с systemd. Образ собирается каждый раз, но Docker хранит слои, поэтому
+# без изменений в описании это занимает около секунды.
+SYSTEMD_NAME="sbx-debian-systemd"
+SYSTEMD_PORT=2225
+SYSTEMD_IMAGE="servmgrbox-test-systemd"
+
+up_systemd() {
+  docker rm -f "$SYSTEMD_NAME" >/dev/null 2>&1 || true
+  if docker build -q -t "$SYSTEMD_IMAGE" --build-arg "PASSWORD=${PASSWORD}" \
+      "$(dirname "$0")/debian-systemd" >/dev/null &&
+    docker run -d --name "$SYSTEMD_NAME" -p "127.0.0.1:${SYSTEMD_PORT}:22" \
+      --cap-add SYS_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
+      --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$SYSTEMD_IMAGE" >/dev/null; then
+    echo "  [ok] $SYSTEMD_NAME  →  localhost:${SYSTEMD_PORT}  (systemd, APT)"
+  else
+    docker rm -f "$SYSTEMD_NAME" >/dev/null 2>&1 || true
+    echo "  [--] $SYSTEMD_NAME did not start; this Docker may not know writable-cgroups." >&2
+    echo "       The live tests of services and packages will fail, the others will not." >&2
+  fi
 }
 
 cmd_up() {
@@ -108,6 +142,8 @@ cmd_up() {
 
   echo "Creating 3 Alpine SSH servers..."
   for i in 1 2 3; do up_one "$i"; done
+  up_firewall
+  up_systemd
 
   echo "Waiting for sshd to come up..."
   sleep 8
@@ -121,17 +157,29 @@ cmd_up() {
   fi
 }
 
-cmd_down() {
-  docker rm -f sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 2>/dev/null \
-    && echo "Removed sbx-alpine-1/2/3" \
-    || echo "Nothing to remove."
+# existing: те из серверов, которые созданы
+existing() {
+  local server
+  for server in sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME"; do
+    if docker container inspect "$server" >/dev/null 2>&1; then echo "$server"; fi
+  done
 }
 
-cmd_stop() { docker stop sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 2>/dev/null || echo "Nothing to stop."; }
-cmd_start() { docker start sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 2>/dev/null || echo "Nothing to start."; }
+# for_existing COMMAND...: выполнить команду docker над всеми созданными серверами
+for_existing() {
+  local servers
+  servers="$(existing)"
+  if [[ -z "$servers" ]]; then echo "There are no test servers."; return; fi
+  # shellcheck disable=SC2086
+  docker "$@" $servers
+}
+
+cmd_down() { for_existing rm -f; }
+cmd_stop() { for_existing stop; }
+cmd_start() { for_existing start; }
 
 cmd_status() {
-  docker ps -a --filter "name=sbx-alpine" \
+  docker ps -a --filter "name=sbx-alpine" --filter "name=$SYSTEMD_NAME" \
     --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 }
 
@@ -146,7 +194,7 @@ cmd_test() {
         -o ConnectTimeout=10 -p "$port" root@localhost \
         'echo "connected: user=$(whoami) host=$(hostname)"' 2>&1 | grep -v '^Warning:' || true
     else
-      # Fallback: prompt for password interactively
+      # Без sshpass пароль вводится вручную.
       ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o ConnectTimeout=10 -p "$port" root@localhost \
         'echo "connected: user=$(whoami) host=$(hostname)"' 2>&1 | grep -v '^Warning:' || true
@@ -164,12 +212,14 @@ cmd_logs() {
 cmd="${1:-help}"
 case "$cmd" in
   up)     cmd_up ;;
+  up-firewall) up_firewall ;;
+  up-systemd) up_systemd ;;
   down)   cmd_down ;;
   stop)   cmd_stop ;;
   start)  cmd_start ;;
   status) cmd_status ;;
   test)   cmd_test ;;
   logs)   shift; cmd_logs "${1:-}" ;;
-  help|-h|--help) sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "Unknown command: $cmd (see '$0 help')" >&2; exit 1 ;;
 esac

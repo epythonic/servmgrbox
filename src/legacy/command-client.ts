@@ -1,0 +1,151 @@
+/**
+ * Вызов команд бэкенда из старых экранов. Сами операции ведёт общий клиент
+ * (`shared/api/operations.ts`); здесь только то, что нужно старому окну: одна
+ * ячейка чтений на весь экран, подписи загрузки и перерисовка.
+ */
+import { cancelRead, operations, runLocal, runOperation } from "../shared/api/operations";
+import { isRemoteCommand, OperationCancelledError, serverOf, type CommandArguments, type RemoteCommand, type RunOptions } from "../shared/lib/operation-queue";
+import type { ActiveOperation } from "./types";
+
+export { OperationCancelledError };
+
+/** Операции на сервере и их подписи на старых экранах. */
+export const remoteOperationLabels = {
+  connect_server: "Connecting securely to your server…",
+  get_overview: "Updating the overview…",
+  get_processes: "Reading the process list…",
+  signal_process: "Applying the process action…",
+  list_services: "Reading system services…",
+  read_service: "Inspecting the service…",
+  run_service_action: "Applying the service action…",
+  get_docker: "Checking the container runtime…",
+  docker_action: "Applying the Docker action…",
+  container_exec: "Preparing the container shell…",
+  docker_inspect: "Inspecting the Docker resource…",
+  docker_pull: "Pulling the image on the server…",
+  docker_create: "Creating the container…",
+  get_logs: "Fetching the latest logs…",
+  get_log_files: "Discovering log files…",
+  get_ports: "Reading network connections…",
+  list_remote_folder: "Browsing the remote folder…",
+  create_remote_folder: "Creating the folder…",
+  create_remote_file: "Creating the file…",
+  rename_remote_path: "Renaming…",
+  delete_remote_paths: "Deleting…",
+  change_remote_access: "Changing permissions and owner…",
+  read_remote_file: "Opening the remote file…",
+  write_remote_file: "Saving the remote file…",
+  upload_path: "Uploading to the server…",
+  download_path: "Downloading from the server…",
+  get_disk_snapshot: "Measuring disk usage…",
+  get_disk_varlog: "Measuring the logs…",
+  start_terminal: "Opening an interactive shell…",
+  get_cron_jobs: "Reading cron schedules…",
+  save_cron_job: "Saving the cron job…",
+  cron_action: "Updating the cron job…",
+  get_packages: "Reading APT packages…",
+  get_package_details: "Reading package details…",
+  package_action: "Running the package operation…",
+  get_accounts: "Reading users and groups…",
+  create_user: "Creating the Linux user…",
+  account_delete_plan: "Reading the account…",
+  delete_account: "Deleting the account…",
+  set_account_groups: "Changing the groups…",
+  account_action: "Updating the account…",
+  reset_user_password: "Resetting the password…",
+  get_compose_projects: "Loading Compose projects…",
+  compose_action: "Running the Compose operation…",
+  get_firewall: "Reading firewall rules…",
+  firewall_enable_plan: "Checking the firewall and the SSH port…",
+  firewall_action: "Updating the firewall…",
+  get_authorized_keys: "Reading authorized SSH keys…",
+  authorized_key_action: "Updating authorized SSH keys…",
+  get_security_snapshot: "Checking updates and security status…",
+  run_quick_action: "Running the server action…",
+  run_saved_command: "Running the saved command…",
+} as const satisfies Record<RemoteCommand, string>;
+
+/**
+ * Ячейка чтений старого окна. Экран в нём один, поэтому новое чтение значит,
+ * что результат прежнего уже некуда показать.
+ */
+const SCREEN = "legacy-screen";
+
+/** Ошибка бэкенда: `AppError` с типом в `kind` и данными, которые зависят от типа. */
+interface StructuredError {
+  kind?: string;
+  message?: string;
+}
+
+/** Читает ошибку как ответ бэкенда; `null`, если это не объект. */
+function asStructured(error: unknown): StructuredError | null {
+  return error !== null && typeof error === "object" ? (error as StructuredError) : null;
+}
+
+/** Текст ошибки для показа пользователю. */
+export function errorText(error: unknown): string {
+  const structured = asStructured(error);
+  if (structured && typeof structured.message === "string") return structured.message;
+  if (structured && typeof structured.kind === "string") {
+    return `servmgrbox received an invalid ${structured.kind} error response.`;
+  }
+  return String(error instanceof Error ? error.message : error ?? "Something went wrong");
+}
+
+/** Что старый экран даёт клиенту команд. */
+export interface CommandClientOptions {
+  /** Действие прервано и могло успеть выполниться: экран этого сервера должен перечитать данные. */
+  onInterrupted: (serverId: string) => void;
+  /**
+   * Операция началась или закончилась: заголовок загрузки и кнопки экрана
+   * зависят от неё. `serverId` — сервер операции; экрану другого сервера
+   * перерисовка не нужна, она только сбила бы то, что пользователь там делает.
+   */
+  render: (serverId?: string) => void;
+}
+
+/** Создаёт клиент команд старого окна. */
+export function createCommandClient(options: CommandClientOptions) {
+  /**
+   * Отменяет чтение экрана: его результат больше не нужен. Действий не
+   * касается. С идентификатором — только если чтение всё ещё то самое.
+   */
+  const cancelCurrentOperation = (expectedOperationId?: string): void => {
+    const reading = operations.value.active.some((operation) => operation.slot === SCREEN && (!expectedOperationId || operation.id === expectedOperationId));
+    if (!reading) return;
+    cancelRead(SCREEN, expectedOperationId);
+    options.render();
+  };
+
+  /**
+   * Чем занят показанный экран: его чтение или действие его сервера. Долгая
+   * работа экран не занимает: во время передачи файла списки можно читать.
+   */
+  const screenOperation = (serverId: string | null): ActiveOperation | null => {
+    const { active } = operations.value;
+    const found = active.find((operation) => operation.slot === SCREEN) ?? active.find((operation) => operation.kind === "action" && operation.serverId === serverId);
+    return found && isRemoteCommand(found.command) ? { id: found.id, command: found.command, label: remoteOperationLabels[found.command] } : null;
+  };
+
+  /**
+   * Вызывает команду. Команда к серверу становится операцией: чтение занимает
+   * ячейку экрана, действие встаёт в очередь своего сервера. Местная команда
+   * выполняется сразу.
+   */
+  const invokeCommand = async <T>(command: string, args?: CommandArguments, runOptions?: RunOptions): Promise<T> => {
+    if (!isRemoteCommand(command)) return runLocal<T>(command, args);
+    const serverId = serverOf(args);
+    const running = runOperation<T>(command, args, { slot: SCREEN, ...runOptions });
+    options.render(serverId);
+    try {
+      return await running;
+    } catch (error) {
+      if (serverId && error instanceof OperationCancelledError && error.outcome === "interrupted") options.onInterrupted(serverId);
+      throw error;
+    } finally {
+      options.render(serverId);
+    }
+  };
+
+  return { cancelCurrentOperation, invokeCommand, screenOperation };
+}
