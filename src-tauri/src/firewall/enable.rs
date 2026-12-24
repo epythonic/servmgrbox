@@ -22,6 +22,11 @@ pub(super) const VERIFY_ATTEMPTS: u32 = 3;
 /// Пауза между попытками нового соединения.
 pub(super) const VERIFY_PAUSE: Duration = Duration::from_secs(3);
 
+/// Позже этого новая попытка не начинается. Когда сервер молчит, одна попытка
+/// длится до полуминуты: три подряд перешли бы срок отката, и вместо причины
+/// осталось бы только «срок вышел».
+const VERIFY_BUDGET: Duration = Duration::from_secs(30);
+
 /// Проверяет, что путь из ответа скрипта похож на каталог отката. Вывод
 /// сервера — недоверенные данные, а путь вернётся в команду от root.
 pub(super) fn valid_rollback_dir(path: &str) -> bool {
@@ -153,19 +158,25 @@ pub(super) fn verify(
     undo: Undo,
 ) -> FirewallActionResult {
     let mut reason = String::new();
+    let started = host.now();
     for attempt in 0..VERIFY_ATTEMPTS {
         if attempt > 0 {
+            if host.now().duration_since(started) >= VERIFY_BUDGET {
+                break;
+            }
             host.pause(VERIFY_PAUSE);
         }
         match host.script_on_new_connection(&["confirm", dir]) {
             Ok(output) if output.exit_code == 0 && output.stdout.trim() == "confirmed" => {
                 return FirewallActionResult::Done;
             }
-            // Срок вышел раньше подтверждения: сервер уже выключил файрвол.
+            // Срок вышел раньше подтверждения: сервер уже отменил изменение.
+            // Сбой прежней попытки объясняет это лучше, чем сам срок.
             Ok(output) if output.exit_code == 10 => {
-                return FirewallActionResult::RolledBack {
-                    reason: "Access could not be confirmed before the deadline".to_string(),
-                };
+                if reason.is_empty() {
+                    reason = "Access could not be confirmed before the deadline".to_string();
+                }
+                return FirewallActionResult::RolledBack { reason };
             }
             // Соединение прошло, но скрипт ответил непонятно. Повтор ничего
             // не даст; файрвол выключается ниже.
@@ -485,5 +496,44 @@ mod tests {
             (failure.reason, failure.detail.as_str()),
             (FirewallReason::Rejected, "ERROR: busy")
         );
+    }
+
+    /// Сервер молчит: после долгой неудачной попытки изменение отменяется
+    /// сразу, до срока, и причина — сбой соединения, а не срок.
+    #[test]
+    fn a_silent_server_is_not_asked_past_the_deadline() {
+        let mut host = Fake::ufw();
+        host.slow = Duration::from_secs(31);
+        host.fresh.push_back(Err("timed out".to_string()));
+        host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
+        let result = verify(&mut host, Provider::Ufw, DIR, Undo::Rule);
+        assert_eq!(
+            result,
+            FirewallActionResult::RolledBack {
+                reason: "timed out".to_string()
+            }
+        );
+        assert_eq!(host.calls_of("fresh").len(), 1);
+    }
+
+    /// Срок всё-таки вышел: названа причина прежней попытки, если она есть.
+    #[test]
+    fn an_expired_deadline_does_not_hide_the_reason() {
+        for (before, reason) in [
+            (Some("no route"), "no route"),
+            (None, "Access could not be confirmed before the deadline"),
+        ] {
+            let mut host = Fake::ufw();
+            if let Some(error) = before {
+                host.fresh.push_back(Err(error.to_string()));
+            }
+            host.fresh.push_back(Ok(output(10, "", "")));
+            assert_eq!(
+                verify(&mut host, Provider::Ufw, DIR, Undo::Enabling),
+                FirewallActionResult::RolledBack {
+                    reason: reason.to_string()
+                }
+            );
+        }
     }
 }

@@ -10,7 +10,7 @@ use crate::sudo::{
     execute_privileged_posix_script_bounded, root_access, root_method, run_root_script, RootMethod,
     PASSWORD_MISSING, PASSWORD_REJECTED,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Скрипт, который читает состояние файрвола; тот же файл проверяют сценарии
 /// в `scripts/firewall/`.
@@ -51,6 +51,10 @@ pub(crate) trait Host {
     fn begin_commit(&mut self);
     /// Ждёт перед следующей попыткой соединения.
     fn pause(&mut self, duration: Duration);
+    /// Текущее время: по нему видно, сколько заняли попытки соединения.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Настоящий сервер: текущее соединение, профиль и хранилище секретов.
@@ -176,6 +180,10 @@ pub(crate) mod testing {
         /// Ответы на команды от root, по порядку; без заготовки — успех.
         pub(crate) runs: VecDeque<Result<ExecOutput, String>>,
         pub(crate) committed: bool,
+        /// Сколько длится одна попытка нового соединения.
+        pub(crate) slow: Duration,
+        /// Сколько времени «прошло» на подставных часах.
+        pub(crate) spent: Duration,
     }
 
     /// Отказ, которым закончилось действие; тест падает на любой другой ошибке.
@@ -262,6 +270,7 @@ pub(crate) mod testing {
 
         fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
             self.calls.push(format!("fresh {}", arguments.join(" ")));
+            self.spent += self.slow;
             self.fresh
                 .pop_front()
                 .unwrap_or_else(|| Err("connection refused".to_string()))
@@ -300,6 +309,11 @@ pub(crate) mod testing {
 
         fn pause(&mut self, _: Duration) {
             self.calls.push("pause".to_string());
+        }
+
+        fn now(&self) -> Instant {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            *START.get_or_init(Instant::now) + self.spent
         }
     }
 
