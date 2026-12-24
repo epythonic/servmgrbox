@@ -14,6 +14,7 @@ import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
 import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
+import { describeFirewallFailure } from "../lib/firewall-failure";
 import { describeKeyFailure } from "../lib/key-failure";
 import { describeServiceFailure } from "../lib/service-failure";
 import { whileAsking } from "../lib/open-questions";
@@ -45,7 +46,7 @@ const gate = createQuestionGate({
 
 /**
  * Текст ошибки для списка операций. У отказа с кодом (файл, служба, контейнер,
- * проект Compose, crontab, SSH-ключи) сообщения нет, и слова подставляются
+ * проект Compose, crontab, SSH-ключи, файрвол) сообщения нет, и слова подставляются
  * здесь. Новый вид отказа без строки здесь показался бы как `[object Object]`.
  */
 function describeError(error: unknown): string {
@@ -63,7 +64,9 @@ function describeError(error: unknown): string {
   const cron = describeCronFailure(error);
   if (cron.coded) return joined(cronFailureWords(cron, t).join(" "), cron.detail);
   const key = describeKeyFailure(error);
-  return key.coded ? joined(t(key.key, key.params), key.detail) : errorText(error);
+  if (key.coded) return joined(t(key.key, key.params), key.detail);
+  const firewall = describeFirewallFailure(error);
+  return firewall.coded ? joined(t(firewall.key, firewall.params), firewall.detail) : errorText(error);
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */

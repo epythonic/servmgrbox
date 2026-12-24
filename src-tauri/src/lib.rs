@@ -2317,6 +2317,25 @@ mod tests {
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
     }
 
+    /// Отказ файрвола приходит интерфейсу с причиной и ответом сервера.
+    #[test]
+    fn a_firewall_refusal_is_typed() {
+        use firewall_failure::{FirewallFailure, FirewallReason};
+        let failure = FirewallFailure::about(FirewallReason::Rejected, "8080", "ERROR: Bad port");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "kind": "firewallFailed",
+                "reason": "rejected",
+                "target": "8080",
+                "detail": "ERROR: Bad port"
+            })
+        );
+        let inside = "ufw: FIREWALL_FAILED:{}".to_string();
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
     /// Отказ cron приходит интерфейсу с причиной, полем и советом.
     #[test]
     fn a_cron_refusal_is_typed() {

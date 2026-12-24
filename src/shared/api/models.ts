@@ -890,9 +890,123 @@ export type AccountActionResult =
 
 export interface ContainerExec { command: string; shell: string; }
 export interface FirewallSnapshot { provider?: string; enabled: boolean; rules: string[]; }
+/** Файрвол, с которым умеет работать приложение. */
+export type FirewallProvider = "ufw" | "firewalld";
+
+/** Почему состояние файрвола неизвестно. `failed`: программа файрвола ответила ошибкой. */
+export type FirewallGap = "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Что удалось узнать о файрволе сервера. */
+export type FirewallState =
+  | { status: "read"; firewall: Firewall }
+  /** Файрвол установлен, но его состояние не прочитано. Это не значит, что он выключен. */
+  | { status: "unknown"; installed: FirewallProvider[]; reason: FirewallGap; /** Ответ сервера; пусто, если его нет. */ detail: string }
+  /** Ни UFW, ни firewalld на сервере нет. */
+  | { status: "absent" };
+
+/** Файрвол сервера и его правила. */
+export interface Firewall {
+  provider: FirewallProvider;
+  /** Установлен и второй файрвол; показан работающий. */
+  other: boolean;
+  enabled: boolean;
+  /** Что файрвол делает с входящими соединениями на порты, которых нет в правилах. */
+  unlisted: "allow" | "deny" | "unknown";
+  ssh: FirewallSshPort;
+  /** Зона firewalld, в которую попадает SSH-соединение, и остальные действующие зоны. У UFW зон нет. */
+  zone: { name: string; others: string[] } | null;
+  rules: FirewallRule[];
+}
+
+/** Порт текущего SSH-соединения и то, чем он открыт. */
+export interface FirewallSshPort {
+  port: number;
+  /** `connection`: порт, на который сервер принял соединение; `profile`: порт из профиля, предположение. */
+  source: "connection" | "profile";
+  access: SshAccess;
+}
+
+/**
+ * Открыт ли порт SSH-соединения правилами файрвола: этими правилами
+ * (`rules`), вместе со всеми портами без правил (`policy`), ничем (`closed`)
+ * или сказать нельзя, потому что не все правила разобраны (`unknown`).
+ */
+export type SshAccess = { kind: "rules"; ids: string[] } | { kind: "policy" } | { kind: "closed" } | { kind: "unknown" };
+
+/** Правило файрвола. */
+export interface FirewallRule {
+  /** Правило словами файрвола без комментария; по нему оно ищется перед удалением. */
+  id: string;
+  comment: string | null;
+  /** `limit` разрешает, но ограничивает частоту соединений. */
+  action: "allow" | "deny" | "reject" | "limit" | "other";
+  direction: "in" | "out" | "forward";
+  /** Порты назначения в записи файрвола: `22`, `80,443`, `1000:2000`. */
+  ports: string | null;
+  /** `tcp`, `udp`, `any` или другое имя протокола. */
+  protocol: string;
+  /** Профиль приложения UFW или служба firewalld и порты, которые она называет (`22/tcp`). */
+  service: { name: string; ports: string[] } | null;
+  /** Откуда: адрес или сеть; `null` — правило для всех. */
+  source: string | null;
+  /** Адрес сервера, для которого действует правило. */
+  destination: string | null;
+  interface: string | null;
+  /** В каких настройках firewalld записано правило; у UFW всегда `both`. */
+  scope: "both" | "runtime" | "permanent";
+  /** Приложение разобрало правило; иначе известен только его текст. */
+  parsed: boolean;
+  /** Приложение может удалить правило. */
+  removable: boolean;
+  /** Разрешающее входящее правило, которое называет порт SSH-соединения. */
+  opensSsh: boolean;
+}
+
+/** Правило для порта, которое просит поставить пользователь. Порт и источник проверяет бэкенд. */
+export interface NewFirewallRule {
+  effect: "allow" | "deny";
+  port: number;
+  protocol: "tcp" | "udp";
+  /** Адрес или сеть; `null` — для всех. */
+  source: string | null;
+}
+
+/** Правило, прошедшее проверку до отправки: источник так, как его запишет файрвол. */
+export interface FirewallRuleCheck { source: string | null; }
+
+/** Чем закончилось добавление или удаление правила. */
+export type FirewallRuleResult =
+  /** Изменение найдено в прочитанном заново списке. `shadowed`: разрешение добавлено, но не действует из-за запрета для всех. */
+  | { status: "done"; id: string | null; shadowed: boolean }
+  /** Такое правило уже есть; ничего не изменено. */
+  | { status: "alreadyPresent"; id: string }
+  /** Изменение касается порта текущего SSH-соединения; ничего не изменено, нужно отдельное согласие. */
+  | { status: "needsConsent"; sshPort: number }
+  /** Изменение сделано и отменено: новое SSH-соединение не прошло. */
+  | { status: "rolledBack"; reason: string }
+  /** Подтвердить доступ и отменить изменение не удалось; сервер вернёт прежние правила сам. */
+  | { status: "unverified"; reason: string; rollbackSeconds: number }
+  /** Правило firewalld действует, но в постоянные настройки не записано. */
+  | { status: "runtimeOnly"; detail: string };
+
+/** Почему действие с файрволом не выполнено. Причину назначает бэкенд. */
+export type FirewallReason =
+  | "notInstalled" | "needsRoot" | "passwordMissing" | "passwordRejected" | "badPort" | "badSource" | "sshPortChanged"
+  | "changed" | "notApplied" | "notRemovable" | "rollbackUnavailable" | "rejected" | "notStarted" | "unreadable";
+
+/** Отказ в действии с файрволом. */
+export interface FirewallFailure {
+  kind: "firewallFailed";
+  reason: FirewallReason;
+  /** Порт или правило, на которое указывает причина; пусто, если его нет. */
+  target: string;
+  /** Ответ сервера как есть; пусто, если его нет. */
+  detail: string;
+}
+
 /** Что будет сделано при включении файрвола; показывается до подтверждения. */
 export interface FirewallEnablePlan {
-  provider: string;
+  provider: FirewallProvider;
   sshPort: number;
   /** `connection`: порт, на который сервер принял соединение; `profile`: порт из профиля, предположение. */
   sshPortSource: "connection" | "profile";
