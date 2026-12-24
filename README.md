@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services and the containers with their images, volumes and networks are already in Vue 3 and in two languages, while the other section views, Compose included, are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, and Compose are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -206,6 +206,9 @@ servmgrbox/
 │   │   ├── scripts/          # POSIX sh scripts that run on the server
 │   │   ├── file_failure.rs   # the reason an action on a file was refused
 │   │   ├── container_failure.rs  # the reason an action on a container was refused
+│   │   ├── container_items.rs # reading and parsing containers, shared by containers and Compose
+│   │   ├── compose_target.rs # what a Compose project is made of and which program runs it
+│   │   ├── compose_failure.rs # the reason an action on a Compose project was refused
 │   │   ├── script_output.rs  # splitting the output of a server script into parts
 │   │   ├── file_editor.rs    # file editor: reading and saving text files
 │   │   ├── file_transfer.rs  # uploading and downloading files and folders
