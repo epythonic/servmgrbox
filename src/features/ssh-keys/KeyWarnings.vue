@@ -8,7 +8,6 @@ import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { KeyList, KeySettings } from "@/shared/api/models";
 import AppButton from "@/shared/ui/AppButton.vue";
-import { folderOf } from "./keys";
 
 const { list, settings } = defineProps<{
   list: KeyList;
@@ -17,7 +16,7 @@ const { list, settings } = defineProps<{
   /** Настройки сейчас читаются. */
   reading: boolean;
 }>();
-const emit = defineEmits<{ again: []; folder: [path: string] }>();
+const emit = defineEmits<{ again: []; /** Показать этот путь в его папке. */ folder: [path: string] }>();
 const { t } = useI18n();
 
 /** Путь, права которого мешают; `null`, если дело не в правах. */
@@ -44,7 +43,7 @@ const notes = computed(() => {
     <!-- Права мешают только при StrictModes: без настроек это предположение. -->
     <strong>{{ t(path && settings?.status !== "read" ? "keys.obstacle.titleUsual" : "keys.obstacle.title") }}</strong>
     <p>{{ obstacle }}</p>
-    <AppButton v-if="path" icon="folder" data-keys="open-folder" @click="emit('folder', folderOf(path))">{{ t("keys.obstacle.open") }}</AppButton>
+    <AppButton v-if="path" icon="folder" data-keys="open-folder" @click="emit('folder', path)">{{ t("keys.obstacle.open") }}</AppButton>
   </div>
   <p v-if="list.program !== 'openssh'" class="warning" role="status" data-keys="program">{{ t(`keys.program.${list.program}`) }}</p>
   <div v-else-if="gap" class="warning" role="status" data-keys="settings-unknown">

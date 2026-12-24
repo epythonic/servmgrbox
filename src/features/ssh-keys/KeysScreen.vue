@@ -20,7 +20,7 @@ import AddKeyDialog from "./AddKeyDialog.vue";
 import KeyDetails from "./KeyDetails.vue";
 import KeyTable from "./KeyTable.vue";
 import KeyWarnings from "./KeyWarnings.vue";
-import { refreshPeriodMs, visibleKeys } from "./keys";
+import { placeOf, refreshPeriodMs, visibleKeys } from "./keys";
 import { knownSettings, useKeys } from "./store";
 
 const { server } = defineProps<{
@@ -73,18 +73,18 @@ const foot = computed(() => {
 </script>
 
 <template>
-  <ListFrame scope="keys" :title="t('sections.ssh-keys')" :ready="list !== null" :incomplete="null" :read-at="state.readAt" :period-ms="refreshPeriodMs" :failed="state.error !== null" :error="state.error" :error-title="failure.coded ? t(failure.key, failure.params) : null" :failed-title="t('keys.failed')" :notice="state.notice" :data-keys-server="server.id" @refresh="refreshNow" @dismiss="store.setNotice(server.id, null)">
+  <ListFrame scope="keys" :title="t('sections.ssh-keys')" :ready="list !== null" :incomplete="null" :read-at="state.readAt" :period-ms="refreshPeriodMs" :failed="state.error !== null" :error="failure.detail" :error-title="failure.coded ? t(failure.key, failure.params) : null" :failed-title="t('keys.failed')" :notice="state.notice" :data-keys-server="server.id" @refresh="refreshNow" @dismiss="store.setNotice(server.id, null)">
     <template #actions>
       <AppButton variant="primary" icon="plus" data-keys="add" @click="adding = true">{{ t("keys.add") }}</AppButton>
     </template>
     <template #toolbar>
-      <SearchField v-model="query" :label="t('keys.search')" data-keys="search" />
+      <div class="toolbar"><SearchField v-model="query" :label="t('keys.search')" data-keys="search" /></div>
     </template>
 
-    <KeyWarnings v-if="list" :list="list" :settings="state.settings" :reading="state.readingSettings" @again="store.readSettings(server.id)" @folder="emit('open', 'files', { kind: 'folder', path: $event })" />
+    <KeyWarnings v-if="list" :list="list" :settings="state.settings" :reading="state.readingSettings" @again="store.readSettings(server.id)" @folder="emit('open', 'files', { kind: 'folder', ...placeOf($event) })" />
 
     <p v-if="!visible.length" class="muted" role="status" data-keys="empty">{{ keys.length ? t("keys.list.noMatches", { query: state.query.trim() }) : t("keys.list.none") }}</p>
-    <KeyTable v-else :keys="visible" :obstacle="list?.obstacle ?? null" :settings="settings" :selected="state.selected" @select="store.select(server.id, $event)" />
+    <KeyTable v-else class="table" :keys="visible" :obstacle="list?.obstacle ?? null" :settings="settings" :selected="state.selected" @select="store.select(server.id, $event)" />
     <!-- Сведения о выбранном ключе занимают место подписи: появившись, они не сдвигают строки. -->
     <div class="under">
       <KeyDetails v-if="chosen" :item="chosen" :acting="state.acting.has(chosen.id)" @remove="remove" @clear="store.select(server.id, null)" />
@@ -100,10 +100,20 @@ const foot = computed(() => {
     color: var(--muted);
   }
 
-  .under {
+  .toolbar {
     display: flex;
     flex: none;
-    align-items: flex-start;
+  }
+
+  /* Шапка и две строки видны всегда: сведения и предупреждения таблицу не вытесняют. */
+  .table {
+    flex: 0 1 auto;
+    min-height: 108px;
+  }
+
+  .under {
+    display: flex;
+    flex: 0 1 auto;
     min-height: 80px;
     container: keys-under / inline-size;
   }

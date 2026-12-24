@@ -94,9 +94,10 @@ export function limitLines({ limits }: Pick<KeyPreview, "limits">): LimitLine[] 
   return [...line("command", limits.command), ...line("from", limits.from), ...line("expires", limits.expires && expiryText(limits.expires))];
 }
 
-/** Папка, в которой лежит путь: права пути меняют из неё. */
-export function folderOf(path: string): string {
-  return path.slice(0, path.lastIndexOf("/")) || "/";
+/** Папка, в которой лежит путь, и его имя: права пути меняют из неё. */
+export function placeOf(path: string): { path: string; entry: string } {
+  const slash = path.lastIndexOf("/");
+  return { path: path.slice(0, slash) || "/", entry: path.slice(slash + 1) };
 }
 
 /** Закрытый ли это ключ: OpenSSH, PEM или PuTTY. Такой текст никуда не отправляется. */

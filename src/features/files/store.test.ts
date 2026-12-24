@@ -82,6 +82,17 @@ describe("files store", () => {
     expect(store.stateOf("b").selected.size).toBe(0);
   });
 
+  it("shows hidden entries when a hidden one is what the folder was opened for", async () => {
+    const { store, openSession } = await setup();
+    await openSession("a");
+    store.prepare("a", "/etc", "nginx");
+    expect(store.stateOf("a").showHidden).toBe(false);
+    store.prepare("a", "/root", ".ssh");
+    expect(store.stateOf("a")).toMatchObject({ path: "/root", showHidden: true });
+    store.prepare("a", "/etc");
+    expect(store.stateOf("a").showHidden).toBe(true);
+  });
+
   it("asks the backend for the order, the search and the hidden entries of the whole folder", async () => {
     const { store, openSession, operations } = await setup();
     await openSession("a");

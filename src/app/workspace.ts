@@ -111,7 +111,7 @@ export const useWorkspace = defineStore("workspace", () => {
 
   /** Готовит экран каркаса к показу цели. Цели старых разделов уходят через мост. */
   function prepareScreen(serverId: string, inside: SectionTarget): void {
-    if (inside.kind === "folder") useFiles().prepare(serverId, inside.path);
+    if (inside.kind === "folder") useFiles().prepare(serverId, inside.path, inside.entry);
     else if (inside.kind === "containers") {
       useContainers().setFilter(serverId, "all");
       useContainers().search(serverId, "containers", inside.query);

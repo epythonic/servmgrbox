@@ -50,6 +50,7 @@ const name = computed(() => keyName(item));
     flex: 1;
     flex-direction: column;
     gap: 6px;
+    align-self: stretch;
     min-width: 0;
     max-height: 40vh;
     padding: 8px 12px;

@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AuthorizedKey, KeyList, KeyObstacle, KeyVerdict, SshdSettings } from "@/shared/api/models";
 import { setLanguage } from "@/shared/i18n";
-import { dangerOf, expiryText, explanations, folderOf, keyName, kindText, limitLines, looksPrivate, removalQuestion, risksOf, verdictWords, visibleKeys } from "./keys";
+import { dangerOf, expiryText, explanations, keyName, kindText, limitLines, looksPrivate, placeOf, removalQuestion, risksOf, verdictWords, visibleKeys } from "./keys";
 
 /** Рабочий ключ с этим комментарием; отпечаток — от комментария. */
 function key(comment: string, change: Partial<AuthorizedKey> = {}): AuthorizedKey {
@@ -87,7 +87,7 @@ describe("keys in words", () => {
   });
 
   it("knows the folder of a path and a private key", () => {
-    expect([folderOf("/home/u/.ssh/authorized_keys"), folderOf("/home")]).toEqual(["/home/u/.ssh", "/"]);
+    expect([placeOf("/home/u/.ssh"), placeOf("/home")]).toEqual([{ path: "/home/u", entry: ".ssh" }, { path: "/", entry: "home" }]);
     for (const text of ["-----BEGIN OPENSSH PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "PuTTY-User-Key-File-3: ssh-ed25519"]) expect(looksPrivate(text), text).toBe(true);
     expect(looksPrivate("ssh-ed25519 AAAA my key")).toBe(false);
   });

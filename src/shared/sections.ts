@@ -58,8 +58,8 @@ export type SectionTarget =
   | { kind: "composeLogs"; project: string; service?: string }
   /** Список контейнеров, в котором уже набран поиск. */
   | { kind: "containers"; query: string }
-  /** Папка сервера в разделе «Файлы». */
-  | { kind: "folder"; path: string };
+  /** Папка сервера в разделе «Файлы»; `entry` — имя записи, которую в ней должно быть видно, даже скрытую. */
+  | { kind: "folder"; path: string; entry?: string };
 
 /** Имя группы разделов. */
 export type GroupId = "system" | "storage" | "container-platform" | "network" | "access";

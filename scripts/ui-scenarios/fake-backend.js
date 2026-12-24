@@ -49,7 +49,12 @@
     compose: { program: "docker compose", byName: true, projects: [], folders: [], roots: ["/root", "/opt", "/srv", "/var/www"], truncated: false, profiles: {} },
     /** Сведения о контейнерах сверх обычных: имя → изменённые свойства. */
     containerProfiles: {},
+    /** SSH-ключи «сервера»; чего в ключе нет, добавляет `fake.key`. */
     keys: [],
+    /** Что сказано вокруг ключей: программа, помеха, прочие строки файла. */
+    keyFacts: { program: "openssh", obstacle: null, otherLines: 0, hidden: 0, missing: false },
+    /** Ответ на чтение настроек sshd. */
+    keySettings: { status: "read", settings: { keyFiles: [".ssh/authorized_keys"], keyCommand: false, pubkey: true, keyAlone: true, password: true, strictModes: true, requiredRsaSize: 1024, algorithms: ["ssh-ed25519"] } },
     /** Задачи cron «сервера» и то, что сказано вокруг них; чего в задаче нет, добавляет `fake.cronJob`. */
     cron: { clock: "2026-12-24T12:00:00+03:00", program: "debian", daemon: "running", jobs: [], userFailure: null, unread: [], cut: [] },
     /** Сохранённые команды. */
@@ -122,6 +127,22 @@
         fake.systemJob("/etc/cron.d/broken", 2, "/one", skipped("badLine", 5)),
         fake.systemJob("/etc/cron.d/tokyo", 4, "/market/open", { run: { kind: "otherZone", zone: "Asia/Tokyo" } }),
       ];
+    },
+    /** Ключи, с которыми бывает всякое. */
+    keys: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "ssh-keys" }, { serverId: "s2", section: "ssh-keys" }], activeServerId: "s1" };
+      const limits = (change) => ({ from: null, command: null, expires: null, authority: false, restricted: false, ...change });
+      fake.keys = [
+        fake.key("anna@laptop", { own: "yes" }),
+        fake.key("backup@storage", { kind: "ssh-rsa", bits: 3072, options: 'restrict,command="/usr/bin/backup --all",from="10.0.0.0/8"', limits: limits({ from: "10.0.0.0/8", command: "/usr/bin/backup --all", restricted: true }), verdict: { kind: "commandOnly" } }),
+        fake.key("contractor", { options: 'expiry-time="20200101"', limits: limits({ expires: { at: "2020-01-01T00:00:00", utc: false } }), verdict: { kind: "expired" } }),
+        fake.key("office ca", { options: "cert-authority", limits: limits({ authority: true }), verdict: { kind: "authority" } }),
+        fake.key("typo", { options: "no-pty, no-user-rc", verdict: { kind: "badOptions" } }),
+        fake.key("old rsa", { kind: "ssh-rsa", bits: 1024, verdict: { kind: "tooShort", required: 2048 } }),
+        fake.key("future", { options: "brand-new", unknownOptions: ["brand-new"], verdict: { kind: "unknown" } }),
+        fake.key("", { kind: "sk-ssh-ed25519@openssh.com", fingerprint: "SHA256:nX0hpi5mKbTIJ10yBq5/sLQhiI1Y0RBAqN0drDdgJWs" }),
+      ];
+      fake.keyFacts.otherLines = 2;
     },
     /** Две вкладки прошлого запуска, выбрана вторая. */
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
@@ -267,6 +288,24 @@
   };
   /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
   fake.serviceFailure = (reason, unit, detail = "", profile = null) => ({ kind: "serviceFailed", reason, unit, detail, profile });
+  /** SSH-ключ в том виде, в каком его отдаёт бэкенд; строка файла — вид, отпечаток и комментарий. */
+  fake.key = (comment, change = {}) => {
+    const fingerprint = change.fingerprint ?? `SHA256:${comment}`;
+    return {
+      id: `line of ${comment || fingerprint}`, kind: "ssh-ed25519", bits: 256, fingerprint, comment, options: "",
+      limits: { from: null, command: null, expires: null, authority: false, restricted: false }, unknownOptions: [], verdict: { kind: "works" }, own: "no", ...change,
+    };
+  };
+  /** Отказ по ключам в том виде, в каком его отдаёт бэкенд. */
+  fake.keyFailure = (reason, change = {}) => ({ kind: "keyFailed", reason, target: "", detail: "", ...change });
+  /** Разбирает «вид данные комментарий»; данными служит слово, а отпечатком — оно же. */
+  fake.parseKey = (text) => {
+    const found = /^(?:(\S+) )?(ssh-ed25519|ssh-rsa) (\S+)(?: (.*))?$/u.exec(text.trim());
+    if (!found) throw fake.keyFailure("notAKey");
+    const [, options = "", kind, data, comment = ""] = found;
+    if (data === "CUT") throw fake.keyFailure("truncated");
+    return { ...fake.key(comment, { kind, options, fingerprint: `SHA256:${data}` }), id: `line of ${text.trim()}` };
+  };
   /** Задача cron пользователя в том виде, в каком её отдаёт бэкенд; идентификатор — содержимое строки. */
   fake.cronJob = (command, schedule = "0 2 * * *", change = {}) => ({ id: `user:${schedule} ${command}${change.enabled === false ? ":off" : ""}`, origin: { kind: "user" }, user: "root", schedule, summary: { kind: "daily", times: [120] }, command, enabled: true, run: { kind: "next", at: "2026-12-25T02:00:00+03:00" }, ...change });
   /** Задача системного файла. */
@@ -397,17 +436,28 @@
       fake.files[path] = { content, sha, lineEnding: "lf" };
       return { status: "saved", sha256: sha, inPlace: false };
     },
-    get_authorized_keys: () => fake.keys.map((key) => ({ ...key })),
-    authorized_key_action: ({ action, key, id, confirmLast }) => {
-      if (action === "add") {
-        if (fake.keys.some((item) => item.key === key)) return { status: "alreadyPresent" };
-        fake.keys.push({ id: `k${fake.keys.length + 100}`, kind: key.split(" ")[0], fingerprint: "SHA256:NEW", comment: "", key });
-        return { status: "done" };
-      }
-      const index = fake.keys.findIndex((item) => item.id === id);
-      if (index < 0) return { status: "notFound" };
-      if (fake.keys.length === 1 && !confirmLast) return { status: "lastKey" };
-      fake.keys.splice(index, 1);
+    list_authorized_keys: () => structuredClone({ ...fake.keyFacts, keys: fake.keys }),
+    read_key_settings: () => structuredClone(fake.keySettings),
+    inspect_public_key: ({ text }) => {
+      const { kind, bits, fingerprint, comment, options, limits, unknownOptions } = fake.parseKey(text);
+      return { kind, bits, fingerprint, comment, options, limits, unknownOptions };
+    },
+    add_authorized_key: ({ key }) => {
+      const added = fake.parseKey(key);
+      const present = fake.keys.find((item) => item.fingerprint === added.fingerprint);
+      if (present) return { status: "alreadyPresent", id: present.id };
+      fake.keys.push(added);
+      return { status: "done", id: added.id };
+    },
+    // Как настоящий бэкенд: опасность считается по файлу, а не по списку на экране.
+    remove_authorized_key: ({ id, accepted, settings }) => {
+      const key = fake.keys.find((item) => item.id === id);
+      if (!key) return { status: "notFound" };
+      const left = fake.keys.filter((item) => item !== key && ["works", "unknown"].includes(item.verdict.kind));
+      const own = left.some((item) => item.fingerprint === key.fingerprint) ? "no" : key.own;
+      const last = left.length === 0;
+      if ((last && !accepted.includes("last")) || (own !== "no" && !accepted.includes("own"))) return { status: "needsConsent", own, last, password: settings?.password ?? null };
+      fake.keys.splice(fake.keys.indexOf(key), 1);
       return { status: "done" };
     },
     // Как настоящий бэкенд: упавшие первыми.

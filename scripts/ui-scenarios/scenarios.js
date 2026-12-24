@@ -274,55 +274,76 @@
     await click('[data-files="dismiss-notice"]');
   }
 
-  const sampleKeys = () => [
-    { id: "a".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:AAAA", comment: "alice", key: "ssh-ed25519 AAAA alice " },
-    { id: "b".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:BBBB", comment: "bob", key: "ssh-ed25519 BBBB bob" },
-  ];
-  const showKeys = async () => { await openSection("ssh-keys"); };
-  const removeKey = (id) => click(`[data-key-remove="${id}"]`);
-  const lastKeyCall = () => fake.argsOf("authorized_key_action").at(-1);
+  const sampleKeys = () => [fake.key("alice"), fake.key("bob")];
+  /** Строка ключа на общей странице. */
+  const keyRow = (comment) => `[data-keys-row="${comment}"]`;
+  /** Открывает «SSH-ключи» и ждёт, пока список прочитан заново. */
+  const showKeys = async () => {
+    await openSection("ssh-keys");
+    await until(() => $('[data-keys="refresh"]') && idle(), "the keys screen");
+    await click('[data-keys="refresh"]');
+    await until(() => count("[data-keys-row]") === fake.keys.length && idle(), "the keys");
+  };
+  /** Выбирает ключ и просит его удалить: дальше идёт вопрос. */
+  const removeKey = async (comment) => {
+    if (text('[data-keys="selected"]') !== comment) await click(keyRow(comment));
+    await click('[data-keys="remove"]');
+    await until(() => $('[data-shell="confirm"]'), "the question before removing");
+  };
+  const keyRemovals = () => fake.argsOf("remove_authorized_key");
+  const keysNotice = () => text('[data-keys="notice"]');
+  const questionTitle = () => text('[data-shell="confirm"] h2');
 
+  /** Ключи на общей странице: чем кончается удаление и добавление. */
   async function keyScenarios() {
     fake.keys = sampleKeys();
     const [first, second] = fake.keys.map((key) => key.id);
     await showKeys();
-    check("keys: two keys listed", count("[data-key-remove]") === 2);
+    check("keys: two keys listed", count("[data-keys-row]") === 2);
 
-    await removeKey(first);
-    check("keys: first confirmation shown", text("[data-app-dialog] h2").includes("Remove authorized key"));
-    await acceptDialog();
-    check("keys: removed after one confirmation", !$("[data-app-dialog]") && count("[data-key-remove]") === 1);
-    check("keys: the key is named by the id of its line, not by its text", lastKeyCall().id === first && lastKeyCall().key === undefined, JSON.stringify(lastKeyCall()));
+    await removeKey("alice");
+    check("keys: first confirmation shown", questionTitle().includes("Remove the key?") && keyRemovals().length === 0, questionTitle());
+    await confirmYes();
+    await until(() => count("[data-keys-row]") === 1 && idle(), "the key to go");
+    check("keys: removed after one confirmation", !$('[data-shell="confirm"]') && fake.keys.length === 1);
+    check("keys: the key is named by the id of its line, not by its text", keyRemovals().at(-1).id === first && keyRemovals().at(-1).key === undefined, JSON.stringify(keyRemovals().at(-1)));
 
-    await removeKey(second);
-    await acceptDialog();
-    check("keys: second confirmation for the last key", text("[data-app-dialog] h2").includes("Remove the last key?"), text("[data-app-dialog] h2"));
-    await declineDialog();
-    check("keys: declining keeps the key and sends no confirmed removal", fake.keys.length === 1 && count("[data-key-remove]") === 1 && !fake.argsOf("authorized_key_action").some((args) => args.confirmLast));
+    await removeKey("bob");
+    check("keys: the last key has a question of its own", questionTitle().includes("last key"), questionTitle());
+    const removals = keyRemovals().length;
+    await confirmNo();
+    check("keys: declining keeps the key and sends nothing", fake.keys.length === 1 && count("[data-keys-row]") === 1 && keyRemovals().length === removals);
 
-    await removeKey(second);
-    await acceptDialog();
-    await acceptDialog();
-    check("keys: last key removed after two confirmations", fake.keys.length === 0 && lastKeyCall().confirmLast === true);
+    await removeKey("bob");
+    await confirmYes();
+    await until(() => count("[data-keys-row]") === 0 && idle(), "the last key to go");
+    check("keys: the last key is removed with the consent named", fake.keys.length === 0 && keyRemovals().at(-1).accepted.join() === "last" && keyRemovals().at(-1).id === second);
 
     fake.keys = sampleKeys();
-    await openSection("ssh-keys");
+    await showKeys();
     fake.keys = fake.keys.filter((key) => key.id !== first);
-    await removeKey(first);
-    await acceptDialog();
-    check("keys: 'no longer in the key file' is reported", text(".error-state").includes("no longer in the key file"), text(".error-state"));
-    check("keys: list refreshed to what the server has", count("[data-key-remove]") === 1);
+    await removeKey("alice");
+    await confirmYes();
+    await until(() => keysNotice(), "the notice");
+    check("keys: 'no longer in the key file' is reported", keysNotice().includes("no longer in the file"), keysNotice());
+    check("keys: list refreshed to what the server has", count("[data-keys-row]") === 1);
 
-    fake.next.authorized_key_action = () => ({ status: "changed" });
-    await removeKey(second);
-    await acceptDialog();
-    check("keys: 'key file changed' is reported", text(".error-state").includes("key file changed on the server"), text(".error-state"));
+    fake.keys = sampleKeys();
+    await showKeys();
+    fake.next.remove_authorized_key = () => ({ status: "changed" });
+    await removeKey("bob");
+    await confirmYes();
+    await until(() => keysNotice().includes("changed"), "the notice");
+    check("keys: 'key file changed' is reported", keysNotice().includes("Nothing was written"), keysNotice());
 
-    await click('[data-action="add-authorized-key"]');
-    await fill('form[data-form="input-prompt"] textarea, form[data-form="input-prompt"] input', fake.keys[0].key);
-    await submit('form[data-form="input-prompt"]');
-    check("keys: duplicate key is reported, not added", text(".app-toast").includes("already authorized") && fake.keys.length === 1, text(".app-toast"));
-    check("keys: adding sends the text of the key", lastKeyCall().action === "add" && typeof lastKeyCall().key === "string");
+    await click('[data-keys="add"]');
+    await fill('[data-keys="form-text"]', "ssh-ed25519 bob other-name");
+    await until(() => $('[data-keys="preview"]') && idle(), "the parsed key");
+    await click('[data-keys="submit"]');
+    await until(() => !$('[data-keys="form-text"]') && idle(), "the form to close");
+    check("keys: duplicate key is reported, not added", keysNotice().includes("already in the file") && fake.keys.length === 2 && text('[data-keys="selected"]') === "bob", keysNotice());
+    check("keys: adding sends the text of the key", fake.argsOf("add_authorized_key").at(-1).key === "ssh-ed25519 bob other-name");
+    await click('[data-keys="dismiss-notice"]');
   }
 
   /** Строка задачи cron в таблице и её действия на общей странице. */
@@ -786,31 +807,35 @@
 
     // Ключи: вопрос о последнем ключе не задаётся на другом сервере.
     await switchTo("s1");
-    fake.keys = sampleKeys().slice(0, 1);
+    fake.keys = sampleKeys();
     await showKeys();
-    const keyCalls = fake.argsOf("authorized_key_action").length;
-    await removeKey(fake.keys[0].id);
-    fake.hold("authorized_key_action");
-    await acceptDialog();
+    const keyCalls = keyRemovals().length;
+    fake.hold("remove_authorized_key");
+    await removeKey("alice");
+    // Пока спрашивали, второй ключ удалили на сервере: оставшийся стал последним.
+    fake.keys = fake.keys.slice(0, 1);
+    await confirmYes();
     await switchTo("s2");
-    fake.release("authorized_key_action");
+    fake.release("remove_authorized_key");
     await pause(200);
-    check("keys: the last-key question is not asked on another server", !$("[data-app-dialog]"), text("[data-app-dialog] h2"));
-    check("keys: no confirmed removal is sent after the server changed", fake.argsOf("authorized_key_action").length === keyCalls + 1 && fake.keys.length === 1);
-    if ($("[data-app-dialog]")) await declineDialog();
+    check("keys: the last-key question is not asked on another server", !$('[data-shell="confirm"]'), questionTitle());
+    check("keys: no confirmed removal is sent after the server changed", keyRemovals().length === keyCalls + 1 && fake.keys.length === 1);
+    const keptOutcome = await outcomeWith("riskier than the list showed");
+    check("keys: the key that was not removed is told about, with its server", keptOutcome.includes("Test"), keptOutcome);
+    await clearOutcomes();
 
     await switchTo("s1");
     fake.keys = sampleKeys();
     await showKeys();
-    fake.hold("authorized_key_action");
-    fake.next.authorized_key_action = () => ({ status: "changed" });
-    await removeKey(fake.keys[0].id);
-    await acceptDialog();
+    fake.hold("remove_authorized_key");
+    fake.next.remove_authorized_key = () => ({ status: "changed" });
+    await removeKey("alice");
+    await confirmYes();
     await switchTo("s2");
-    fake.release("authorized_key_action");
+    fake.release("remove_authorized_key");
     await pause(200);
     const keyOutcome = await outcomeWith("key file changed on the server");
-    check("keys: 'key file changed' on another server names the server", keyOutcome.includes("Test") && !notice().includes("key file changed on the server"), keyOutcome);
+    check("keys: 'key file changed' on another server names the server", keyOutcome.includes("Test") && keysNotice() === "", keyOutcome);
     await clearOutcomes();
   }
 
@@ -1146,16 +1171,15 @@
     await clearOutcomes();
 
     // Вопрос старого экрана закрывает список, но список можно открыть снова.
-    fake.keys = sampleKeys();
     await showFiles();
     fake.hold("upload_path");
     await drop("/local/one.bin");
     await drop("/local/two.bin");
-    await openSection("ssh-keys");
-    await until(() => $("[data-key-remove]"), "the keys");
+    await openSection("maintenance");
+    await until(() => $('[data-quick-action="reboot"]'), "the maintenance actions");
     await showOperations();
-    await click("[data-key-remove]");
-    await until(() => $("[data-app-dialog]"), "the delete question");
+    await click('[data-quick-action="reboot"]');
+    await until(() => $("[data-app-dialog]"), "the question before the restart");
     check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
     await click('[data-shell="operations"]');
     check("operations: the list can be opened and an operation cancelled while a question is open", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')));
@@ -2896,8 +2920,188 @@
     page.close();
   }
 
+  /** «SSH-ключи»: пустит ли каждый ключ, помехи для всех, опасные удаления и форма. */
+  async function keysScenarios() {
+    const page = await openFrame("keys", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-keys="${name}"]`;
+    const row = (name) => `[data-keys-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const shown = () => page.texts(`[data-keys-row] ${at("name")} .text`);
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const title = () => page.text('[data-shell="confirm"] h2');
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const answer = async (agreed) => { await page.click(`[data-shell="confirm-${agreed ? "yes" : "no"}"]`); await calm(); };
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const remove = async (name) => { await pick(name); await page.click(at("remove")); await until(() => page.count('[data-shell="confirm"]') === 1, "the question"); };
+    const formOpen = () => page.count(at("form-text")) === 1;
+    const type = async (value) => { await page.fill(at("form-text"), value); await calm(); };
+    const submitForm = async () => { await page.click(at("submit")); await calm(); };
+    const removals = () => server.argsOf("remove_authorized_key");
+    const pristine = structuredClone(server.keySettings);
+
+    // Прочитанные настройки сами перечитывают список: до проверки они придержаны.
+    server.hold("read_key_settings");
+    server.next.list_authorized_keys = () => { throw server.keyFailure("unreadable", { target: "/home/u/.ssh/authorized_keys", detail: "<b>permission</b> denied" }); };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("keys: a file that cannot be read is not an empty one", page.text(at("failed")).includes("did not give the key file: /home/u/.ssh/authorized_keys") && page.text(at("failed")).includes("<b>permission</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    server.release("read_key_settings");
+    await until(() => page.count(at("table")) === 1, "the list");
+    await calm();
+
+    // Список: порядок файла, вид, пустит ли.
+    check("keys: every key is listed in the order of the file", shown().length === 8 && shown()[0] === "anna@laptop" && shown()[7].startsWith("SHA256:nX0h"), shown().join(" | "));
+    const verdicts = ["anna@laptop", "backup@storage", "contractor", "office ca", "typo", "old rsa", "future"].map((name) => cell(name, "verdict")).join(" | ");
+    check("keys: each says whether it lets its owner in", verdicts === "yes | one command only | expired | with a certificate | error in the options | too short | not known", verdicts);
+    check("keys: the type is shown with its size", cell("backup@storage", "kind") === "RSA 3072" && cell("anna@laptop", "kind") === "Ed25519", cell("backup@storage", "kind"));
+    check("keys: only the key of this connection is marked", page.count(at("own")) === 1 && page.count(`${row("anna@laptop")} ${at("own")}`) === 1);
+    check("keys: lines that are not keys are counted", page.text(at("foot")).includes("2 more lines of the file are not keys"), page.text(at("foot")));
+    check("keys: nothing is said when nothing is wrong", ["obstacle", "program", "settings-unknown", "settings-note", "own-unknown"].every((name) => page.count(at(name)) === 0));
+    check("keys: the list is read again with the settings", server.argsOf("list_authorized_keys").at(-1).settings?.requiredRsaSize === 1024);
+    await page.click(row("backup@storage"));
+    check("keys: the limits are put into words and shown as written", ["only the command", "10.0.0.0/8", "/usr/bin/backup --all", "port forwarding are turned off"].every((part) => page.text(at("selection")).includes(part)) && page.text(at("options")) === 'restrict,command="/usr/bin/backup --all",from="10.0.0.0/8"', page.text(at("selection")));
+    for (const [name, words] of [["contractor", "has expired"], ["office ca", "certificate authority"], ["typo", "space after a comma"], ["old rsa", "at least 2048 bits"], ["future", "does not know these options: brand-new"]]) {
+      await page.click(row(name));
+      check(`keys: the reason is explained: ${name}`, page.text(at("note")).includes(words), page.text(at("note")));
+    }
+    check("keys: the expiry time is shown", (await page.click(row("contractor")), page.text(at("facts")).includes("Jan 1, 2020") && page.text(at("facts")).includes("by the clock of the server")), page.text(at("facts")));
+    await page.click(at("clear"));
+
+    // Поиск сервер не спрашивает.
+    const reads = server.argsOf("list_authorized_keys").length;
+    await page.fill(at("search"), "rsa 3072");
+    const found = shown().join();
+    await page.fill(at("search"), "zzz");
+    check("keys: a search looks at the type too, and an empty one names the query", found === "backup@storage" && page.text(at("empty")).includes("“zzz”") && server.argsOf("list_authorized_keys").length === reads, found);
+    await page.fill(at("search"), "");
+
+    // Помеха для всех ключей и настройки, которых не узнать.
+    server.keyFacts.obstacle = { kind: "writable", path: "/home/u/.ssh" };
+    await refresh();
+    check("keys: an obstacle for every key is named above the list", page.text(at("obstacle")).includes("No key from this file works right now") && page.text(at("obstacle")).includes("/home/u/.ssh"), page.text(at("obstacle")));
+    check("keys: then no key is said to let anyone in", cell("anna@laptop", "verdict") === "all keys are blocked" && cell("contractor", "verdict") === "expired", cell("anna@laptop", "verdict"));
+    check("keys: keys can still be added and removed", page.attr(at("add"), "disabled") === null);
+    server.keySettings = { status: "unknown", reason: "needsRoot", detail: "sudo: a password is required" };
+    await refresh();
+    check("keys: settings that could not be read are called unknown", page.text(at("settings-unknown")).includes("Only root can see the sshd settings") && page.text(at("settings-unknown")).includes("sudo: a password"), page.text(at("settings-unknown")));
+    check("keys: without them the obstacle is an assumption", page.text(at("obstacle")).includes("With the usual settings"), page.text(at("obstacle")));
+    const asked = server.argsOf("read_key_settings").length;
+    server.keySettings = structuredClone(pristine);
+    server.keySettings.settings.keyAlone = false;
+    server.keyFacts.obstacle = null;
+    await page.click(at("settings-again"));
+    await calm();
+    check("keys: the settings are read again on request", server.argsOf("read_key_settings").length === asked + 1 && page.count(at("settings-unknown")) === 0 && page.count(at("obstacle")) === 0);
+    check("keys: a second required method is told about", page.text(at("settings-note")).includes("one more method") && cell("anna@laptop", "verdict") === "a key is not enough", page.text(at("settings-note")));
+    for (const [obstacle, words] of [[{ kind: "pubkeyOff" }, "PubkeyAuthentication no"], [{ kind: "otherFile", files: ["/etc/keys/%u"] }, "/etc/keys/%u"], [{ kind: "owner", path: "/home/u" }, "/home/u belongs neither"]]) {
+      server.keyFacts.obstacle = obstacle;
+      await refresh();
+      check(`keys: the obstacle is named: ${obstacle.kind}`, page.text(at("obstacle")).includes(words) && page.count(at("open-folder")) === ("path" in obstacle ? 1 : 0), page.text(at("obstacle")));
+    }
+    server.keySettings = { status: "unknown", reason: "notOpenSsh", detail: "" };
+    Object.assign(server.keyFacts, { obstacle: null, program: "dropbear" });
+    await refresh();
+    check("keys: for Dropbear it is said why there are no verdicts", page.text(at("program")).includes("Dropbear") && page.count(at("settings-unknown")) === 0, page.text(at("program")));
+    Object.assign(server.keyFacts, { program: "openssh" });
+    server.keySettings = structuredClone(pristine);
+    await refresh();
+
+    // Неудачное чтение показанного не стирает, а новый ключ виден сам.
+    server.hold("read_key_settings");
+    server.next.list_authorized_keys = () => { throw { kind: "message", message: "Remote command timed out" }; };
+    await page.click(at("refresh"));
+    await until(() => page.count(at("stale")) === 1, "the stale note");
+    check("keys: a failed reading keeps the list", shown().length === 8 && page.text(at("stale")).includes("timed out"), page.text(at("stale")));
+    server.release("read_key_settings");
+    await calm();
+    await refresh();
+
+    // Удаление: свой ключ, отказ, вопрос шире списка.
+    await remove("anna@laptop");
+    check("keys: the key of the connection has its own question, and staying is the main answer", title().includes("key of this connection") && question().includes("The app itself signed in") && page.attr('[data-shell="confirm-no"]', "class").includes("primary"), `${title()} ${question()}`);
+    await answer(false);
+    check("keys: refusing sends nothing", removals().length === 0 && shown().length === 8);
+    await remove("typo");
+    check("keys: an ordinary key has an ordinary question", title() === "Remove the key?" && question().includes("typo") && page.attr('[data-shell="confirm-yes"]', "class").includes("primary"), title());
+    await answer(true);
+    check("keys: and is removed", shown().length === 7 && removals().at(-1).accepted.length === 0);
+    // На сервере за это время остался один годный ключ.
+    server.keys = server.keys.filter((key) => !["future", ""].includes(key.comment));
+    server.keySettings.settings.password = false;
+    await page.click(at("refresh"));
+    await calm();
+    server.keys = [...server.keys, server.key("temporary")];
+    await refresh();
+    server.keys = server.keys.filter((key) => key.comment !== "temporary");
+    await remove("anna@laptop");
+    check("keys: the list on screen still shows another way in", title().includes("key of this connection"), title());
+    await answer(true);
+    await until(() => title().includes("last key"), "the second question");
+    check("keys: the server found more danger, and the question is asked again with it", question().includes("No key that allows an ordinary sign-in") && question().includes("may not sign in with a password") && question().includes("The app itself signed in"), question());
+    check("keys: nothing was removed yet", server.keys.some((key) => key.comment === "anna@laptop"));
+    await answer(false);
+    check("keys: refusing the wider question keeps the key", server.keys.some((key) => key.comment === "anna@laptop") && removals().at(-1).accepted.join() === "own");
+    server.next.remove_authorized_key = () => { throw server.keyFailure("noSpace", { detail: "write failed" }); };
+    await remove("old rsa");
+    await answer(true);
+    check("keys: a refusal is named and says the keys are the same", page.text(at("notice")).includes("no space left") && page.text(at("notice")).includes("write failed"), page.text(at("notice")));
+    await page.click(at("dismiss-notice"));
+
+    // Форма: проверка до отправки.
+    await page.click(at("add"));
+    check("keys: a new form starts clean and cannot be sent", formOpen() && page.value(at("form-text")) === "" && page.attr(at("submit"), "disabled") !== null);
+    await type("ssh-ed25519 CUT carol");
+    check("keys: a damaged key is named before it is sent", page.text(at("refusal")).includes("not copied whole") && page.attr(at("submit"), "disabled") !== null, page.text(at("refusal")));
+    await type("ssh-rsa carol carol@phone");
+    check("keys: the form shows what key it is", page.text(at("preview")).includes("carol@phone") && page.text(at("preview")).includes("SHA256:carol"), page.text(at("preview")));
+    const calls = server.calls.length;
+    await type("-----BEGIN OPENSSH PRIVATE KEY-----\nc2VjcmV0\n-----END OPENSSH PRIVATE KEY-----");
+    check("keys: a private key is taken out of the field and never sent", page.value(at("form-text")) === "" && server.calls.length === calls && !JSON.stringify(server.calls).includes("c2VjcmV0"), page.value(at("form-text")));
+    check("keys: and it is said what is needed instead", page.text(at("was-private")).includes(".pub") && !page.text(at("form")).includes("c2VjcmV0"), page.text(at("was-private")));
+
+    // Отказ и перемена на сервере формы не закрывают, обновление списка — тоже.
+    await type("ssh-ed25519 carol carol@phone");
+    check("keys: the note about the private key goes with new text", page.count(at("was-private")) === 0);
+    server.next.add_authorized_key = () => ({ status: "changed" });
+    await submitForm();
+    check("keys: a file changed on the server keeps the form and its text", formOpen() && page.value(at("form-text")) === "ssh-ed25519 carol carol@phone" && page.text(at("problem")).includes("Nothing was written"), page.text(at("problem")));
+    server.next.add_authorized_key = () => { throw server.keyFailure("readOnly", { target: "/home/u/.ssh/authorized_keys", detail: "read-only file system" }); };
+    await submitForm();
+    check("keys: a refusal keeps them too", page.value(at("form-text")) === "ssh-ed25519 carol carol@phone" && page.text(at("problem")).includes("can be written: /home/u") && page.text(at("problem")).includes("read-only file system"), page.text(at("problem")));
+    await page.click(at("cancel"));
+    check("keys: closing asks about the text", title().includes("Close the form?"), title());
+    await answer(false);
+    server.next.add_authorized_key = () => { server.keys.push(server.key("carol@phone", { fingerprint: "SHA256:carol" })); throw server.keyFailure("unknown", { detail: "socket closed" }); };
+    await submitForm();
+    check("keys: a write cut off by the connection is looked up, not repeated", !formOpen() && page.text(at("selected")) === "carol@phone" && server.argsOf("add_authorized_key").length === 3, `${page.text(at("selected"))} ${server.argsOf("add_authorized_key").length}`);
+    await page.click(at("add"));
+    await type("ssh-ed25519 dora dora");
+    await submitForm();
+    check("keys: the key that was added is selected", !formOpen() && page.text(at("selected")) === "dora" && server.keys.at(-1).comment === "dora");
+
+    // Две вкладки: у каждой свой поиск и своя помеха; папка открывается в «Файлах».
+    await page.fill(at("search"), "dora");
+    await page.click(tab("s2"));
+    await until(() => page.count('[data-shell="connect"]') === 1 || page.count(at("table")) === 1, "the second server");
+    if (page.count('[data-shell="connect"]')) await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-keys-server="s2"]') === 1 && page.count(at("table")) === 1, "the keys of the second server");
+    check("keys: the search and the choice stay with their server", page.value(at("search")) === "" && page.count(at("selection")) === 0);
+    await page.click(tab("s1"));
+    await until(() => page.count('[data-keys-server="s1"]') === 1, "the first server");
+    check("keys: and are there on the way back", page.value(at("search")) === "dora" && shown().join() === "dora", page.value(at("search")));
+    await page.fill(at("search"), "");
+    server.keyFacts.obstacle = { kind: "writable", path: "/etc/nginx" };
+    await refresh();
+    await page.click(at("open-folder"));
+    await until(() => page.count("[data-files-entry]") > 0, "the folder in Files");
+    check("keys: the folder with the wrong rights opens in Files", server.argsOf("list_remote_folder").at(-1).request.path === "/etc", JSON.stringify(server.argsOf("list_remote_folder").at(-1)));
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
