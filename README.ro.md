@@ -68,7 +68,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Administrare</h3>
-      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Pachete APT, utilizatori și grupuri, chei SSH, UFW și firewalld, actualizări disponibile, comenzi salvate.
+      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Chei SSH, cu răspunsul dacă serverul o acceptă pe fiecare. Pachete APT, utilizatori și grupuri, UFW și firewalld, actualizări disponibile, comenzi salvate.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose și cron sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron și cheile SSH sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -215,7 +215,8 @@ servmgrbox/
 │   │   ├── cron_jobs.rs      # sarcini cron: lista, modificarea crontab, ce fișiere sare cron
 │   │   ├── cron_failure.rs   # motivul pentru care citirea sau modificarea crontab a fost refuzată
 │   │   ├── cron_schedule.rs  # verificarea programărilor cron, descrierea lor și următoarele rulări
-│   │   ├── authorized_keys.rs # chei SSH
+│   │   ├── authorized_keys.rs # chei SSH: lista, dacă o cheie este acceptată, adăugarea și ștergerea
+│   │   ├── key_failure.rs    # motivul pentru care citirea sau modificarea cheilor SSH a fost refuzată
 │   │   ├── overview.rs       # conectarea și sumarul
 │   │   ├── processes.rs      # procese
 │   │   ├── services.rs       # servicii systemd
