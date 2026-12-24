@@ -5,7 +5,7 @@ use super::host::Host;
 use super::state::current;
 use super::Provider;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
-use crate::models::{FirewallActionResult, FirewallEnablePlan, SshPortSource};
+use crate::models::{FirewallActionResult, FirewallEnablePlan};
 use std::time::Duration;
 
 /// Скрипт включения с откатом; тот же файл проверяют сценарии в
@@ -22,17 +22,6 @@ pub(super) const VERIFY_ATTEMPTS: u32 = 3;
 /// Пауза между попытками нового соединения.
 pub(super) const VERIFY_PAUSE: Duration = Duration::from_secs(3);
 
-/// Порт, на который сервер принял соединение: четвёртое поле переменной
-/// `SSH_CONNECTION` («адрес клиента, порт клиента, адрес сервера, порт
-/// сервера»). Любой другой вид строки порта не даёт.
-pub(super) fn ssh_port(ssh_connection: &str) -> Option<u16> {
-    let fields: Vec<&str> = ssh_connection.split_whitespace().collect();
-    let [_, _, _, port] = fields.as_slice() else {
-        return None;
-    };
-    port.parse::<u16>().ok().filter(|port| *port != 0)
-}
-
 /// Проверяет, что путь из ответа скрипта похож на каталог отката. Вывод
 /// сервера — недоверенные данные, а путь вернётся в команду от root.
 pub(super) fn valid_rollback_dir(path: &str) -> bool {
@@ -40,17 +29,6 @@ pub(super) fn valid_rollback_dir(path: &str) -> bool {
         .iter()
         .filter_map(|prefix| path.strip_prefix(prefix))
         .any(|suffix| suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
-/// Порт текущего SSH-соединения на стороне сервера. Он может отличаться от
-/// порта в профиле, если перед сервером стоит проброс. `printenv` выбран
-/// потому, что работает одинаково в любой оболочке входа.
-pub(super) fn current_ssh_port(host: &mut dyn Host) -> Result<(u16, SshPortSource), String> {
-    let output = host.exec("printenv SSH_CONNECTION")?;
-    Ok(match ssh_port(&output.stdout) {
-        Some(port) => (port, SshPortSource::Connection),
-        None => (host.profile_port(), SshPortSource::Profile),
-    })
 }
 
 /// Строит план включения: порт SSH и правило, которого не хватает. На
@@ -222,7 +200,7 @@ pub(super) fn verify(
 mod tests {
     use super::*;
     use crate::firewall::host::testing::{output, refusal, Fake};
-    use crate::models::FirewallGap;
+    use crate::models::{FirewallGap, SshPortSource};
     use crate::ssh::ExecOutput;
 
     const DIR: &str = "/run/servmgrbox-firewall-Ab12Cd";
@@ -230,20 +208,6 @@ mod tests {
     /// Ответ скрипта «включён, откат взведён».
     fn armed() -> Result<ExecOutput, String> {
         Ok(output(0, &format!("armed {DIR}\n"), ""))
-    }
-
-    /// Порт берётся из четвёртого поля `SSH_CONNECTION`, и только из строки
-    /// правильного вида.
-    #[test]
-    fn the_ssh_port_is_the_server_side_of_the_connection() {
-        assert_eq!(ssh_port("198.51.100.7 51000 192.0.2.10 2222\n"), Some(2222));
-        assert_eq!(ssh_port("2001:db8::7 51000 2001:db8::10 22"), Some(22));
-        assert_eq!(ssh_port(""), None);
-        assert_eq!(ssh_port("198.51.100.7 51000 192.0.2.10"), None);
-        assert_eq!(ssh_port("a b c d e"), None);
-        assert_eq!(ssh_port("a b c 0"), None);
-        assert_eq!(ssh_port("a b c 70000"), None);
-        assert_eq!(ssh_port("a b c ssh"), None);
     }
 
     /// Каталог отката принимается только того вида, какой создаёт скрипт.
@@ -495,5 +459,31 @@ mod tests {
             );
             assert!(host.calls_of("fresh").is_empty());
         }
+    }
+
+    /// Выключение выполняет команду своего файрвола, а отказ — это отказ с
+    /// ответом программы.
+    #[test]
+    fn disabling_runs_the_command_of_the_installed_firewall() {
+        let mut host = Fake::ufw();
+        assert_eq!(disable(&mut host).unwrap(), FirewallActionResult::Done);
+        assert_eq!(host.calls_of("run"), ["run ufw disable"]);
+        assert!(host.committed);
+        let mut host = Fake {
+            provider: "firewalld",
+            ..Fake::ufw()
+        };
+        disable(&mut host).unwrap();
+        assert_eq!(
+            host.calls_of("run"),
+            ["run systemctl disable --now firewalld"]
+        );
+        let mut host = Fake::ufw();
+        host.runs.push_back(Ok(output(1, "", "ERROR: busy")));
+        let failure = refusal(disable(&mut host));
+        assert_eq!(
+            (failure.reason, failure.detail.as_str()),
+            (FirewallReason::Rejected, "ERROR: busy")
+        );
     }
 }

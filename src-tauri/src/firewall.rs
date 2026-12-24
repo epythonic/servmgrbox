@@ -7,6 +7,11 @@
 //! новое SSH-соединение и по нему отменяет откат; если соединение не прошло,
 //! файрвол выключается снова.
 //!
+//! Так же проверяется правило, которое сужает доступ: запрет и удаление
+//! разрешения (`change.rs`). Если новое соединение не прошло, возвращаются
+//! прежние правила, а файрвол остаётся включённым. Успех объявляется, только
+//! когда изменение найдено в прочитанном заново состоянии (`state.rs`).
+//!
 //! Разбор вывода сервера написан чистыми функциями от строки, общение с
 //! сервером спрятано за трейтом `Host`, чтобы исходы проверялись без SSH.
 
@@ -18,23 +23,18 @@ mod state;
 
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::models::{
-    FirewallActionResult, FirewallEnablePlan, FirewallRuleCheck, FirewallRuleResult,
-    FirewallSnapshot, FirewallState, NewFirewallRule,
+    FirewallActionResult, FirewallEnablePlan, FirewallRuleCheck, FirewallRuleResult, FirewallState,
+    NewFirewallRule,
 };
-use crate::ssh::{command_error, quote_shell, with_client};
+use crate::ssh::with_client;
 use crate::storage::Store;
-use enable::{current_ssh_port, enable, plan};
-use host::{Host, SshHost};
-use std::net::IpAddr;
+use enable::{enable, plan};
+use host::SshHost;
 use std::time::Duration;
 
 /// Сколько ждать молчащий скрипт включения: `systemctl enable --now` и
 /// загрузка правил могут занять заметное время.
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Определяет установленный файрвол. `sbin` добавлен в `PATH`: у обычного
-/// пользователя его там может не быть, а `ufw` лежит именно в нём.
-const DETECT: &str = "PATH=$PATH:/usr/sbin:/sbin; if command -v ufw >/dev/null 2>&1; then echo ufw; elif command -v firewall-cmd >/dev/null 2>&1; then echo firewalld; fi";
 
 /// Поддерживаемый файрвол: под этим именем его знает весь модуль.
 pub(crate) use crate::models::FirewallProvider as Provider;
@@ -45,15 +45,6 @@ impl Provider {
         match self {
             Self::Ufw => "ufw",
             Self::Firewalld => "firewalld",
-        }
-    }
-
-    /// Разбирает ответ команды определения файрвола.
-    fn parse(text: &str) -> Option<Self> {
-        match text.trim() {
-            "ufw" => Some(Self::Ufw),
-            "firewalld" => Some(Self::Firewalld),
-            _ => None,
         }
     }
 
@@ -73,318 +64,6 @@ impl Provider {
             Self::Firewalld => "systemctl disable --now firewalld",
         }
     }
-}
-
-/// Действие правила.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Effect {
-    Allow,
-    Deny,
-}
-
-/// Протокол правила.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Protocol {
-    Tcp,
-    Udp,
-}
-
-impl Protocol {
-    /// Имя протокола в командах файрвола.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-        }
-    }
-}
-
-/// Адрес источника правила: один адрес или сеть с длиной префикса.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Source {
-    address: IpAddr,
-    prefix: Option<u8>,
-}
-
-impl Source {
-    /// Разбирает `203.0.113.5`, `10.0.0.0/8`, `2001:db8::/32`. Адрес проходит
-    /// настоящий разбор, а не проверку набора символов: в команду попадает
-    /// только то, что получилось после разбора.
-    fn parse(text: &str) -> Result<Self, String> {
-        let invalid = || "Source must be an IP address or CIDR".to_string();
-        let (address, prefix) = match text.trim().split_once('/') {
-            Some((address, prefix)) => (address, Some(prefix)),
-            None => (text.trim(), None),
-        };
-        let address: IpAddr = address.parse().map_err(|_| invalid())?;
-        let limit = if address.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-                Some(
-                    digits
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|bits| *bits <= limit)
-                        .ok_or_else(invalid)?,
-                )
-            }
-            Some(_) => return Err(invalid()),
-            None => None,
-        };
-        Ok(Self { address, prefix })
-    }
-
-    /// Адрес в том виде, в каком он идёт в команду.
-    fn text(&self) -> String {
-        match self.prefix {
-            Some(prefix) => format!("{}/{prefix}", self.address),
-            None => self.address.to_string(),
-        }
-    }
-
-    /// Семейство адреса для правила firewalld: без него правило с адресом
-    /// источника отклоняется.
-    fn family(&self) -> &'static str {
-        if self.address.is_ipv4() {
-            "ipv4"
-        } else {
-            "ipv6"
-        }
-    }
-}
-
-/// Правило для порта, которое просит поставить пользователь.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Rule {
-    effect: Effect,
-    port: u16,
-    protocol: Protocol,
-    source: Option<Source>,
-    /// Пользователь отдельно подтвердил запрет на порт своего SSH-соединения.
-    confirm_ssh_port: bool,
-}
-
-/// Разобранный запрос команды `firewall_action`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Request {
-    /// Включить. `expected_ssh_port` — порт из плана, который видел
-    /// пользователь: если порт соединения стал другим, включение отменяется.
-    Enable {
-        expected_ssh_port: Option<u16>,
-    },
-    Disable,
-    Rule(Rule),
-}
-
-impl Request {
-    /// Проверяет аргументы команды Tauri и собирает из них запрос. Ничего не
-    /// выполняет: ошибка ввода возвращается до обращения к серверу.
-    pub(crate) fn parse(
-        action: &str,
-        port: Option<u32>,
-        protocol: Option<&str>,
-        source: Option<&str>,
-        expected_ssh_port: Option<u32>,
-        confirm_ssh_port: bool,
-    ) -> Result<Self, String> {
-        let effect = match action {
-            "enable" => {
-                let expected_ssh_port = match expected_ssh_port {
-                    Some(port) => Some(valid_port(port)?),
-                    None => None,
-                };
-                return Ok(Self::Enable { expected_ssh_port });
-            }
-            "disable" => return Ok(Self::Disable),
-            "allow" => Effect::Allow,
-            "deny" => Effect::Deny,
-            _ => return Err("Unsupported firewall action".to_string()),
-        };
-        let port = valid_port(port.unwrap_or(0))?;
-        let protocol = match protocol.unwrap_or("tcp") {
-            "tcp" => Protocol::Tcp,
-            "udp" => Protocol::Udp,
-            _ => return Err("Protocol must be TCP or UDP".to_string()),
-        };
-        let source = match source.map(str::trim).filter(|text| !text.is_empty()) {
-            Some(text) => Some(Source::parse(text)?),
-            None => None,
-        };
-        Ok(Self::Rule(Rule {
-            effect,
-            port,
-            protocol,
-            source,
-            confirm_ssh_port,
-        }))
-    }
-}
-
-/// Проверяет, что число — номер порта.
-fn valid_port(port: u32) -> Result<u16, String> {
-    u16::try_from(port)
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| "Port must be between 1 and 65535".to_string())
-}
-
-/// Разбирает `ufw status`: включён ли файрвол и строки его правил.
-fn ufw_state(status: &str) -> (bool, Vec<String>) {
-    let mut lines = status.lines();
-    let enabled = lines
-        .next()
-        .is_some_and(|line| line.trim().eq_ignore_ascii_case("Status: active"));
-    (enabled, rule_lines(lines))
-}
-
-/// Разбирает `firewall-cmd --state` и `--list-all`, напечатанные подряд.
-fn firewalld_state(output: &str) -> (bool, Vec<String>) {
-    let mut lines = output.lines();
-    let enabled = lines.next().is_some_and(|line| line.trim() == "running");
-    (enabled, rule_lines(lines))
-}
-
-/// Непустые строки вывода без пробелов по краям.
-fn rule_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
-    lines
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Строит команду, которая ставит правило. Все значения к этому моменту
-/// разобраны в числа и адреса; адрес всё равно идёт через `quote_shell`.
-fn rule_command(provider: Provider, rule: &Rule) -> String {
-    let port = rule.port;
-    let protocol = rule.protocol.name();
-    match (provider, &rule.source) {
-        (Provider::Ufw, source) => {
-            let effect = match rule.effect {
-                Effect::Allow => "allow",
-                Effect::Deny => "deny",
-            };
-            match source {
-                Some(source) => format!(
-                    "ufw {effect} from {} to any port {port} proto {protocol}",
-                    quote_shell(&source.text())
-                ),
-                None => format!("ufw {effect} {port}/{protocol}"),
-            }
-        }
-        (Provider::Firewalld, Some(source)) => {
-            let verdict = match rule.effect {
-                Effect::Allow => "accept",
-                Effect::Deny => "drop",
-            };
-            let rich = format!(
-                "rule family=\"{}\" source address=\"{}\" port port=\"{port}\" protocol=\"{protocol}\" {verdict}",
-                source.family(),
-                source.text()
-            );
-            format!(
-                "firewall-cmd --permanent --add-rich-rule={} && firewall-cmd --reload",
-                quote_shell(&rich)
-            )
-        }
-        (Provider::Firewalld, None) => {
-            // Без адреса источника firewalld не запрещает порт, а перестаёт
-            // его разрешать: зона по умолчанию отклоняет всё неразрешённое.
-            let verb = match rule.effect {
-                Effect::Allow => "add",
-                Effect::Deny => "remove",
-            };
-            format!(
-                "firewall-cmd --permanent --{verb}-port={port}/{protocol} && firewall-cmd --reload"
-            )
-        }
-    }
-}
-
-/// Узнаёт, какой файрвол установлен. Команда обёрнута в `sh -c`: оболочка
-/// входа пользователя может не понимать синтаксис POSIX.
-fn detect(host: &mut dyn Host) -> Result<Option<Provider>, String> {
-    let output = host.exec(&format!("sh -c {}", quote_shell(DETECT)))?;
-    if output.exit_code != 0 {
-        return Err(command_error(&output));
-    }
-    Ok(Provider::parse(&output.stdout))
-}
-
-/// Как `detect`, но отсутствие файрвола — ошибка.
-fn require_provider(host: &mut dyn Host) -> Result<Provider, String> {
-    detect(host)?.ok_or_else(|| "Neither UFW nor firewalld is installed".to_string())
-}
-
-/// Читает состояние файрвола для экрана.
-fn read_snapshot(host: &mut dyn Host) -> Result<FirewallSnapshot, String> {
-    let Some(provider) = detect(host)? else {
-        return Ok(FirewallSnapshot {
-            provider: None,
-            enabled: false,
-            rules: vec![],
-        });
-    };
-    let (enabled, rules) =
-        match provider {
-            Provider::Ufw => ufw_state(&host.root("LC_ALL=C ufw status numbered")?),
-            // От имени обычного пользователя firewalld может не ответить вовсе, и
-            // работающий файрвол выглядел бы выключенным. `true` в конце нужен
-            // потому, что у остановленного firewalld код выхода ненулевой.
-            Provider::Firewalld => firewalld_state(&host.root(
-                "firewall-cmd --state 2>/dev/null; firewall-cmd --list-all 2>/dev/null; true",
-            )?),
-        };
-    Ok(FirewallSnapshot {
-        provider: Some(provider.name().to_string()),
-        enabled,
-        rules,
-    })
-}
-
-/// Ставит правило для порта. Запрет на порт текущего SSH-соединения без
-/// отдельного подтверждения не выполняется.
-fn apply_rule(host: &mut dyn Host, rule: &Rule) -> Result<FirewallActionResult, String> {
-    let provider = require_provider(host)?;
-    if rule.effect == Effect::Deny && rule.protocol == Protocol::Tcp && !rule.confirm_ssh_port {
-        let (ssh_port, _) = current_ssh_port(host)?;
-        if rule.port == ssh_port {
-            return Ok(FirewallActionResult::SshPortAtRisk { port: ssh_port });
-        }
-    }
-    host.begin_commit();
-    host.change(&rule_command(provider, rule))?;
-    Ok(FirewallActionResult::Done)
-}
-
-/// Выполняет разобранный запрос.
-fn act(host: &mut dyn Host, request: &Request) -> Result<FirewallActionResult, String> {
-    match request {
-        Request::Enable { expected_ssh_port } => enable(host, *expected_ssh_port),
-        Request::Disable => {
-            let provider = require_provider(host)?;
-            host.begin_commit();
-            host.change(provider.disable_command())?;
-            Ok(FirewallActionResult::Done)
-        }
-        Request::Rule(rule) => apply_rule(host, rule),
-    }
-}
-
-/// Состояние файрвола сервера: какой установлен, включён ли, его правила.
-/// Для UFW нужен root.
-pub fn snapshot(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<FirewallSnapshot, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        read_snapshot(&mut SshHost {
-            client,
-            profile,
-            store,
-        })
-    })
 }
 
 /// Файрвол сервера для экрана: какой установлен, включён ли, его правила и
@@ -532,33 +211,10 @@ pub fn enable_plan(
     })
 }
 
-/// Включает или выключает файрвол либо ставит правило. Нужен root.
-///
-/// Включение взводит на сервере откат по сроку и подтверждает доступ новым
-/// SSH-соединением; исход может быть «выключен снова» или «не подтверждён».
-/// После начала изменения отмена операции результат не скрывает.
-pub fn action(
-    store: &Store,
-    server_id: &str,
-    request: &Request,
-    operation_id: Option<&str>,
-) -> Result<FirewallActionResult, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        act(
-            &mut SshHost {
-                client,
-                profile,
-                store,
-            },
-            request,
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::firewall::host::testing::{Fake, LiveHost, LIVE_ADDRESS};
+    use crate::firewall::host::testing::{LiveHost, LIVE_ADDRESS};
     use crate::models::{
         Firewall, FirewallGap, RuleAction, RuleEffect, RuleProtocol, RuleScope, ServerProfile,
         SshAccess, SshPort, SshPortSource, UnlistedPorts,
@@ -567,216 +223,9 @@ mod tests {
     use crate::sudo::run_root_script;
     use enable::{valid_rollback_dir, ENABLE_SCRIPT};
 
-    /// Состояние UFW читается по первой строке, правила — по остальным.
-    #[test]
-    fn ufw_status_gives_the_state_and_the_rules() {
-        let active = "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere\n";
-        let (enabled, rules) = ufw_state(active);
-        assert!(enabled);
-        assert_eq!(rules.len(), 3);
-        assert_eq!(
-            rules[2],
-            "[ 1] 22/tcp                     ALLOW IN    Anywhere"
-        );
-        assert_eq!(ufw_state("Status: inactive\n"), (false, vec![]));
-        assert_eq!(ufw_state(""), (false, vec![]));
-        assert!(!ufw_state("ERROR: You need to be root\n").0);
-    }
-
-    /// firewalld включён, только если первая строка — `running`.
-    #[test]
-    fn firewalld_state_needs_the_word_running() {
-        let (enabled, rules) = firewalld_state("running\npublic (active)\n  services: ssh\n");
-        assert!(enabled);
-        assert_eq!(rules, ["public (active)", "services: ssh"]);
-        assert!(!firewalld_state("not running\n").0);
-        assert!(!firewalld_state("").0);
-    }
-
-    /// Адрес источника проходит настоящий разбор; всё остальное отклоняется.
-    #[test]
-    fn a_source_is_an_address_or_a_network() {
-        assert_eq!(
-            Source::parse(" 203.0.113.5 ").unwrap().text(),
-            "203.0.113.5"
-        );
-        assert_eq!(Source::parse("10.0.0.0/8").unwrap().text(), "10.0.0.0/8");
-        assert_eq!(
-            Source::parse("2001:DB8::/32").unwrap().text(),
-            "2001:db8::/32"
-        );
-        assert_eq!(Source::parse("2001:db8::1").unwrap().family(), "ipv6");
-        assert_eq!(Source::parse("10.0.0.1").unwrap().family(), "ipv4");
-        for bad in [
-            "",
-            "10.0.0.0/33",
-            "2001:db8::/129",
-            "10.0.0.0/",
-            "10.0.0.0/8/8",
-            "10.0.0/8",
-            "abc",
-            "10.0.0.1; reboot",
-            "10.0.0.1/+8",
-            "1.2.3.4' accept",
-        ] {
-            assert!(Source::parse(bad).is_err(), "{bad}");
-        }
-    }
-
-    /// Правило для порта без адреса источника.
-    fn rule(effect: Effect, port: u16, protocol: Protocol) -> Rule {
-        Rule {
-            effect,
-            port,
-            protocol,
-            source: None,
-            confirm_ssh_port: false,
-        }
-    }
-
-    /// Команды правил для UFW и firewalld; правило firewalld с адресом
-    /// источника называет семейство адреса.
-    #[test]
-    fn rule_commands_are_built_from_parsed_values() {
-        let plain = rule(Effect::Allow, 8080, Protocol::Tcp);
-        let v4 = Rule {
-            source: Some(Source::parse("203.0.113.0/24").unwrap()),
-            ..rule(Effect::Deny, 53, Protocol::Udp)
-        };
-        let v6 = Rule {
-            source: Some(Source::parse("2001:db8::1").unwrap()),
-            ..rule(Effect::Allow, 443, Protocol::Tcp)
-        };
-        assert_eq!(rule_command(Provider::Ufw, &plain), "ufw allow 8080/tcp");
-        assert_eq!(
-            rule_command(Provider::Ufw, &v4),
-            "ufw deny from '203.0.113.0/24' to any port 53 proto udp"
-        );
-        assert_eq!(
-            rule_command(Provider::Firewalld, &plain),
-            "firewall-cmd --permanent --add-port=8080/tcp && firewall-cmd --reload"
-        );
-        assert_eq!(
-            rule_command(
-                Provider::Firewalld,
-                &rule(Effect::Deny, 8080, Protocol::Tcp)
-            ),
-            "firewall-cmd --permanent --remove-port=8080/tcp && firewall-cmd --reload"
-        );
-        assert_eq!(
-            rule_command(Provider::Firewalld, &v4),
-            "firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"203.0.113.0/24\" port port=\"53\" protocol=\"udp\" drop' && firewall-cmd --reload"
-        );
-        assert_eq!(
-            rule_command(Provider::Firewalld, &v6),
-            "firewall-cmd --permanent --add-rich-rule='rule family=\"ipv6\" source address=\"2001:db8::1\" port port=\"443\" protocol=\"tcp\" accept' && firewall-cmd --reload"
-        );
-    }
-
-    /// Аргументы команды проверяются до обращения к серверу.
-    #[test]
-    fn a_request_is_checked_before_anything_is_sent() {
-        let parse = |action, port, protocol, source| {
-            Request::parse(action, port, protocol, source, None, false)
-        };
-        assert_eq!(parse("disable", None, None, None), Ok(Request::Disable));
-        assert_eq!(
-            Request::parse("enable", None, None, None, Some(2222), false),
-            Ok(Request::Enable {
-                expected_ssh_port: Some(2222)
-            })
-        );
-        assert_eq!(
-            parse("allow", Some(80), None, Some("  ")),
-            Ok(Request::Rule(rule(Effect::Allow, 80, Protocol::Tcp)))
-        );
-        assert_eq!(
-            parse("deny", Some(53), Some("udp"), None),
-            Ok(Request::Rule(rule(Effect::Deny, 53, Protocol::Udp)))
-        );
-        assert!(parse("reload", None, None, None).is_err());
-        assert!(parse("allow", None, None, None).is_err());
-        assert!(parse("allow", Some(0), None, None).is_err());
-        assert!(parse("allow", Some(65536), None, None).is_err());
-        assert!(parse("allow", Some(80), Some("icmp"), None).is_err());
-        assert!(parse("allow", Some(80), None, Some("example.com")).is_err());
-        assert!(Request::parse("enable", None, None, None, Some(0), false).is_err());
-    }
-
-    /// Запрет на порт текущего соединения без отдельного подтверждения не
-    /// выполняется; с подтверждением и для других портов — выполняется.
-    #[test]
-    fn denying_the_ssh_port_needs_its_own_confirmation() {
-        let mut host = Fake::ufw();
-        let at_risk = rule(Effect::Deny, 2222, Protocol::Tcp);
-        assert_eq!(
-            apply_rule(&mut host, &at_risk).unwrap(),
-            FirewallActionResult::SshPortAtRisk { port: 2222 }
-        );
-        assert!(host.calls_of("change").is_empty());
-        assert!(!host.committed);
-
-        let confirmed = Rule {
-            confirm_ssh_port: true,
-            ..at_risk.clone()
-        };
-        assert_eq!(
-            apply_rule(&mut host, &confirmed).unwrap(),
-            FirewallActionResult::Done
-        );
-        assert_eq!(host.calls_of("change"), ["change ufw deny 2222/tcp"]);
-
-        for other in [
-            rule(Effect::Deny, 22, Protocol::Tcp),
-            rule(Effect::Deny, 2222, Protocol::Udp),
-            rule(Effect::Allow, 2222, Protocol::Tcp),
-        ] {
-            let mut host = Fake::ufw();
-            assert_eq!(
-                apply_rule(&mut host, &other).unwrap(),
-                FirewallActionResult::Done
-            );
-        }
-    }
-
-    /// Отказ сервера выполнить команду — ошибка, а не успех.
-    #[test]
-    fn a_command_the_server_refuses_is_an_error() {
-        let mut host = Fake {
-            root_error: Some("ERROR: Bad port"),
-            ..Fake::ufw()
-        };
-        let allow = Request::Rule(rule(Effect::Allow, 80, Protocol::Tcp));
-        assert_eq!(act(&mut host, &allow).unwrap_err(), "ERROR: Bad port");
-        assert_eq!(
-            act(&mut host, &Request::Disable).unwrap_err(),
-            "ERROR: Bad port"
-        );
-    }
-
-    /// Выключение выполняет команду своего файрвола.
-    #[test]
-    fn disabling_runs_the_command_of_the_installed_firewall() {
-        let mut host = Fake::ufw();
-        assert_eq!(
-            act(&mut host, &Request::Disable).unwrap(),
-            FirewallActionResult::Done
-        );
-        assert_eq!(host.calls_of("change"), ["change ufw disable"]);
-        let mut host = Fake {
-            provider: "firewalld",
-            ..Fake::ufw()
-        };
-        act(&mut host, &Request::Disable).unwrap();
-        assert_eq!(
-            host.calls_of("change"),
-            ["change systemctl disable --now firewalld"]
-        );
-    }
-
     /// На сервере: включение UFW оставляет SSH доступным и подтверждается
     /// новым соединением; если новое соединение файрвол не пропускает,
-    /// включение откатывается; запрет на порт SSH требует подтверждения.
+    /// включение откатывается.
     /// Всё в одном тесте: шаги меняют один и тот же файрвол.
     #[test]
     #[ignore = "needs the SSH test servers"]
@@ -794,68 +243,33 @@ mod tests {
         assert_eq!(first.ssh_port, 22);
         assert_eq!(first.ssh_port_source, SshPortSource::Connection);
         assert_eq!(first.rule_to_add.as_deref(), Some("ufw allow 22/tcp"));
-        assert!(!read_snapshot(&mut host).unwrap().enabled);
+        assert!(!state::current(&mut host).unwrap().enabled);
 
-        let enabled = act(
-            &mut host,
-            &Request::Enable {
-                expected_ssh_port: Some(22),
-            },
-        )
-        .unwrap();
+        let enabled = enable(&mut host, Some(22)).unwrap();
         assert_eq!(enabled, FirewallActionResult::Done);
-        assert!(read_snapshot(&mut host).unwrap().enabled);
+        assert!(state::current(&mut host).unwrap().enabled);
         assert!(host.sh("ufw show added").contains("ufw allow 22/tcp"));
         assert_eq!(host.sh(leftovers), "0");
         SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123")
             .expect("a new connection works while the firewall is on");
 
-        // Запрет на порт соединения без подтверждения не ставится.
-        let deny = Request::parse("deny", Some(22), Some("tcp"), None, None, false).unwrap();
         assert_eq!(
-            act(&mut host, &deny).unwrap(),
-            FirewallActionResult::SshPortAtRisk { port: 22 }
-        );
-        assert!(!host.sh("ufw show added").contains("deny"));
-
-        // Правило с адресом источника доходит до сервера.
-        let allow = Request::parse(
-            "allow",
-            Some(8080),
-            Some("tcp"),
-            Some("203.0.113.0/24"),
-            None,
-            false,
-        )
-        .unwrap();
-        assert_eq!(act(&mut host, &allow).unwrap(), FirewallActionResult::Done);
-        assert!(host
-            .sh("ufw show added")
-            .contains("ufw allow from 203.0.113.0/24 to any port 8080 proto tcp"));
-
-        assert_eq!(
-            act(&mut host, &Request::Disable).unwrap(),
+            enable::disable(&mut host).unwrap(),
             FirewallActionResult::Done
         );
-        assert!(!read_snapshot(&mut host).unwrap().enabled);
+        assert!(!state::current(&mut host).unwrap().enabled);
 
         // SSH разрешён только чужому адресу: правило для порта есть, поэтому
         // общее не добавляется, а новое соединение файрвол не пропустит.
         host.sh("ufw --force reset >/dev/null 2>&1; ufw allow from 203.0.113.5 to any port 22 proto tcp");
         let (_, second) = plan(&mut host).unwrap();
         assert!(second.rule_exists);
-        let blocked = act(
-            &mut host,
-            &Request::Enable {
-                expected_ssh_port: Some(22),
-            },
-        )
-        .unwrap();
+        let blocked = enable(&mut host, Some(22)).unwrap();
         assert!(
             matches!(blocked, FirewallActionResult::RolledBack { .. }),
             "{blocked:?}"
         );
-        assert!(!read_snapshot(&mut host).unwrap().enabled);
+        assert!(!state::current(&mut host).unwrap().enabled);
         assert!(!host.sh("ufw show added").contains("ufw allow 22/tcp"));
         assert_eq!(host.sh(leftovers), "0");
         SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123")

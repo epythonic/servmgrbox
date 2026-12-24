@@ -889,7 +889,6 @@ export type AccountActionResult =
   | { status: "unknown"; reason: string };
 
 export interface ContainerExec { command: string; shell: string; }
-export interface FirewallSnapshot { provider?: string; enabled: boolean; rules: string[]; }
 /** Файрвол, с которым умеет работать приложение. */
 export type FirewallProvider = "ufw" | "firewalld";
 
@@ -1148,13 +1147,11 @@ export interface KeyFailure {
   detail: string;
 }
 
-/** Результат действия с файрволом. */
+/** Результат включения или выключения файрвола. */
 export type FirewallActionResult =
   | { status: "done" }
   /** Файрвол уже был включён: ничего не сделано, доступ не проверялся. */
   | { status: "alreadyEnabled" }
-  /** Запрет касается порта текущего SSH-соединения; ничего не изменено. */
-  | { status: "sshPortAtRisk"; port: number }
   /** Файрвол включён и выключен снова: новое SSH-соединение не прошло. */
   | { status: "rolledBack"; reason: string }
   /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */

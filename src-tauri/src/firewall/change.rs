@@ -372,7 +372,7 @@ fn run_guarded(host: &mut dyn Host, provider: Provider, step: &Step) -> Result<A
         FirewallActionResult::RolledBack { reason } => return Ok(Applied::RolledBack(reason)),
         FirewallActionResult::Unverified { reason, .. } => return Ok(Applied::Unverified(reason)),
         // Проверка соединением других ответов не даёт.
-        FirewallActionResult::AlreadyEnabled | FirewallActionResult::SshPortAtRisk { .. } => {}
+        FirewallActionResult::AlreadyEnabled => {}
     }
     // Доступ подтверждён: правило firewalld записывается в постоянные
     // настройки. Работающие уже изменены, и это не отменяется.

@@ -3,7 +3,7 @@ import type { RemoteCommand } from "../shared/lib/operation-queue";
 
 export type View = "terminal" | "processes" | "disk" | "logs" | "network" | "packages" | "accounts" | "administration" | "commands" | "tunnels";
 export type DiskTab = "mounts" | "files" | "dirs" | "docker" | "varlog";
-export type AdministrationTab = "firewall" | "security" | "actions";
+export type AdministrationTab = "security" | "actions";
 export type ServerToolTab = AdministrationTab | "commands" | "tunnels";
 export type ModalKind = "server" | "input-prompt" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "user" | "user-password" | "package-details" | "command" | "tunnel" | null;
 export type MasterPasswordPromptMode = "setup" | "unlock";

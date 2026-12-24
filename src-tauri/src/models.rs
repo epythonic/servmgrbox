@@ -1260,14 +1260,6 @@ pub enum ComposeOutcome {
     Unknown { detail: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FirewallSnapshot {
-    pub provider: Option<String>,
-    pub enabled: bool,
-    pub rules: Vec<String>,
-}
-
 /// Откуда взят порт SSH, который должен остаться открытым.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1295,7 +1287,7 @@ pub struct FirewallEnablePlan {
     pub rollback_seconds: u32,
 }
 
-/// Результат действия с файрволом.
+/// Результат включения или выключения файрвола.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "status",
@@ -1307,9 +1299,6 @@ pub enum FirewallActionResult {
     Done,
     /// Файрвол уже был включён: ничего не сделано и доступ не проверялся.
     AlreadyEnabled,
-    /// Запрет касается порта текущего SSH-соединения. Ничего не изменено,
-    /// нужно отдельное подтверждение.
-    SshPortAtRisk { port: u16 },
     /// Файрвол был включён и снова выключен: новое SSH-соединение не прошло.
     RolledBack { reason: String },
     /// Файрвол включён, но подтвердить доступ и откатить включение не
