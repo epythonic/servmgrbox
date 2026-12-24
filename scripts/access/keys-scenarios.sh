@@ -64,6 +64,12 @@ expect "a group with one more member is shared" "$gid shared" "$(of groups)"
 sed "s/^\(keys:[^:]*:$gid:\).*/\1keys/" /etc/group >/tmp/group && cat /tmp/group >/etc/group; ask >/dev/null
 expect "a group that lists only the user is private" "$gid private" "$(of groups)"
 
+fresh; chgrp 54321 $H/.ssh; chmod 770 $H/.ssh; ask >/dev/null
+expect "a group that does not exist is not private" "54321 shared" "$(of groups)"
+echo 'nobody-here:x:54322:' >>/etc/group
+fresh; chgrp 54322 $H/.ssh; chmod 770 $H/.ssh; ask >/dev/null
+expect "nor is a group without members" "54322 shared" "$(of groups)"
+
 echo "4. links and missing files"
 fresh; mv $H/.ssh/authorized_keys $H/real; ln -s $H/real $H/.ssh/authorized_keys; ask >/dev/null
 expect "a link inside the home" "600 $H/real|755 $H" "$(modes)"

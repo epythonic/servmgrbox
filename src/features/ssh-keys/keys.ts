@@ -57,6 +57,8 @@ export function verdictWords({ verdict }: AuthorizedKey, obstacle: KeyObstacle |
   if (refused.has(verdict.kind)) return { text: t(`keys.verdict.${verdict.kind}`), tone: "bad" };
   if (obstacle) return { text: t("keys.verdict.blocked"), tone: "bad" };
   if (verdict.kind === "works" && settings?.keyAlone === false) return { text: t("keys.verdict.notAlone"), tone: "muted" };
+  // Без настроек известно только, что сам ключ годится.
+  if (verdict.kind === "works" && !settings) return { text: t("keys.verdict.likely"), tone: "good" };
   return { text: t(`keys.verdict.${verdict.kind}`), tone: verdict.kind === "works" ? "good" : "muted" };
 }
 

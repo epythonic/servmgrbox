@@ -35,6 +35,9 @@ const VALUED: [&str; 8] = [
     "tunnel",
 ];
 
+/// Наибольший номер устройства `tun`, который принимает sshd.
+const LAST_TUNNEL: u32 = 0x7fff_fffd;
+
 /// Срок действия ключа.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Expiry {
@@ -104,7 +107,9 @@ fn parse_expiry(text: &str) -> Option<Expiry> {
     let day = part(6, 8).filter(|day| (1..=31).contains(day))?;
     let date = NaiveDate::from_ymd_opt(i32::try_from(part(0, 4)?).ok()?, part(4, 6)?, 1)?
         .checked_add_days(Days::new(u64::from(day) - 1))?;
-    let time = NaiveTime::from_hms_opt(part(8, 10)?, part(10, 12)?, part(12, 14)?)?;
+    // Високосную секунду sshd принимает; для сравнения она не важна.
+    let second = part(12, 14).filter(|second| *second <= 60)?.min(59);
+    let time = NaiveTime::from_hms_opt(part(8, 10)?, part(10, 12)?, second)?;
     let at = date.and_time(time);
     // Начало отсчёта времени sshd считает ошибкой, а не сроком.
     (at > DateTime::UNIX_EPOCH.naive_utc()).then_some(Expiry {
@@ -134,6 +139,17 @@ fn has_a_loose_mask(from: &str) -> bool {
     })
 }
 
+/// Порт из записи «узел:порт» так, как его находит sshd: узел кончается первым
+/// двоеточием или косой чертой, а IPv6 пишется в квадратных скобках. `None` —
+/// порта в записи нет. Пустой узел sshd принимает.
+fn port_of(place: &str) -> Option<&str> {
+    let rest = match place.strip_prefix('[') {
+        Some(inside) => inside.split_once(']')?.1,
+        None => &place[place.find([':', '/'])?..],
+    };
+    rest.strip_prefix([':', '/'])
+}
+
 /// Что sshd скажет о порте в `permitopen` и `permitlisten`: `Some(true)` —
 /// примет, `Some(false)` — ошибка, `None` — зависит от имён служб сервера.
 fn port_is_valid(port: &str) -> Option<bool> {
@@ -143,7 +159,8 @@ fn port_is_valid(port: &str) -> Option<bool> {
     if port.bytes().all(|byte| byte.is_ascii_digit()) {
         return Some(port.parse::<u16>().is_ok_and(|port| port > 0));
     }
-    None
+    // Имя службы не содержит разделителей узла и порта.
+    port.contains([':', '/']).then_some(false)
 }
 
 /// Добавляет параметр со значением. Повтор, для которого sshd знает только
@@ -155,7 +172,8 @@ fn apply(options: &mut KeyOptions, name: &str, value: String, seen_principals: &
     match name {
         "command" => once(&mut options.command, &mut options.broken, value),
         "from" => {
-            options.broken |= has_a_loose_mask(&value);
+            // Пустой список не подходит никому.
+            options.broken |= value.is_empty() || has_a_loose_mask(&value);
             once(&mut options.from, &mut options.broken, value);
         }
         "principals" => {
@@ -176,10 +194,10 @@ fn apply(options: &mut KeyOptions, name: &str, value: String, seen_principals: &
             options.broken |= !named;
         }
         "permitopen" | "permitlisten" => {
-            let port = match value.rsplit_once(':') {
-                Some((host, port)) if !host.is_empty() => port,
-                None if name == "permitlisten" => value.as_str(),
-                _ => "0",
+            let port = if name == "permitlisten" && !value.contains(':') {
+                value.as_str()
+            } else {
+                port_of(&value).unwrap_or("0")
             };
             match port_is_valid(port) {
                 Some(valid) => options.broken |= !valid,
@@ -187,7 +205,12 @@ fn apply(options: &mut KeyOptions, name: &str, value: String, seen_principals: &
             }
         }
         // Остаётся `tunnel`: номер устройства или `any`.
-        _ => options.broken |= value != "any" && value.parse::<u32>().is_err(),
+        _ => {
+            options.broken |= !value.eq_ignore_ascii_case("any")
+                && !value
+                    .parse::<u32>()
+                    .is_ok_and(|number| number <= LAST_TUNNEL);
+        }
     }
 }
 
@@ -284,6 +307,8 @@ mod tests {
             "environment=\"A=b\"",
             "permitopen=\"h:*\"",
             "permitopen=\"[::1]:80\"",
+            "permitopen=\":80\"",
+            "expiry-time=\"20990101235960\"",
             "permitlisten=\"8080\"",
             "tunnel=\"1\"",
             "cert-authority,principals=\"a\"",
@@ -314,6 +339,11 @@ mod tests {
             "permitopen=\"nonsense\"",
             "permitopen=\"h:0\"",
             "tunnel=\"x\"",
+            "tunnel=\"4294967295\"",
+            "permitopen=\"::1/80\"",
+            "permitopen=\"[::1]\"",
+            "permitlisten=\"99999\"",
+            "from=\"\"",
             "principals=\"a\"",
             "from=\"127.0.0.1/8\"",
             "from=\"10.0.0.0/33\"",

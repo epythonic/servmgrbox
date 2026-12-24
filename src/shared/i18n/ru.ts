@@ -1077,6 +1077,7 @@ export const ru = {
     },
     verdict: {
       works: "пустит",
+      likely: "должен пустить",
       commandOnly: "только одна команда",
       authority: "пустит по сертификату",
       expired: "срок прошёл",

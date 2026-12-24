@@ -2986,6 +2986,11 @@
     server.keySettings = { status: "unknown", reason: "needsRoot", detail: "sudo: a password is required" };
     await refresh();
     check("keys: settings that could not be read are called unknown", page.text(at("settings-unknown")).includes("Only root can see the sshd settings") && page.text(at("settings-unknown")).includes("sudo: a password"), page.text(at("settings-unknown")));
+    server.keyFacts.obstacle = null;
+    await refresh();
+    check("keys: and no entry is promised", cell("anna@laptop", "verdict") === "should", cell("anna@laptop", "verdict"));
+    server.keyFacts.obstacle = { kind: "writable", path: "/home/u/.ssh" };
+    await refresh();
     check("keys: without them the obstacle is an assumption", page.text(at("obstacle")).includes("With the usual settings"), page.text(at("obstacle")));
     const asked = server.argsOf("read_key_settings").length;
     server.keySettings = structuredClone(pristine);

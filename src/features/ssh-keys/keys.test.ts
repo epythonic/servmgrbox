@@ -67,7 +67,8 @@ describe("keys in words", () => {
     // Собственная ошибка ключа за помехой не прячется.
     expect(verdictWords(key("a", { verdict: { kind: "expired" } }), obstacle, settings).text).toBe("срок прошёл");
     expect(verdictWords(key("a"), null, { ...settings, keyAlone: false })).toEqual({ text: "одного ключа мало", tone: "muted" });
-    expect(verdictWords(key("a"), null, null).tone).toBe("good");
+    // Настройки неизвестны: обещать вход нельзя.
+    expect(verdictWords(key("a"), null, null)).toEqual({ text: "должен пустить", tone: "good" });
     expect(verdictWords(key("a", { verdict: { kind: "unknown" } }), null, null).tone).toBe("muted");
   });
 

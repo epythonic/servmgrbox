@@ -13,6 +13,9 @@ use chrono::NaiveDateTime;
 /// Короче этого ключ RSA не прочтёт ни один sshd, что бы ни стояло в настройках.
 const SMALLEST_RSA: u32 = 1024;
 
+/// Подписи ключом RSA, которые делает любой современный клиент.
+const RSA_SHA2: [&str; 2] = ["rsa-sha2-512", "rsa-sha2-256"];
+
 /// Сервер SSH, каким он назвал себя в приветствии.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SshServer {
@@ -142,6 +145,13 @@ pub(super) fn key_verdict(
     let undecided = !options.unknown.is_empty()
         || key.bits.is_none()
         || (clock.is_none() && !options.expires.is_empty())
+        // Подпись SHA-1 принимает не всякий sshd, где она названа, и делает не
+        // всякий клиент.
+        || (key.kind == "ssh-rsa"
+            && !algorithms.is_empty()
+            && !RSA_SHA2
+                .iter()
+                .any(|name| algorithm_is_accepted(name, algorithms)))
         // DSA новые sshd не принимают, но узнать это можно только из настроек.
         || (key.kind == "ssh-dss" && algorithms.is_empty());
     if undecided {
@@ -358,7 +368,7 @@ mod tests {
         for (line, algorithms, wanted) in [
             (ED, &["rsa-sha2-512"][..], KeyVerdict::Algorithm),
             (RSA, &["rsa-sha2-256"], KeyVerdict::Works),
-            (RSA, &["ssh-rsa"], KeyVerdict::Works),
+            (RSA, &["ssh-rsa"], KeyVerdict::Unknown),
             (EC, &["ecdsa-*"], KeyVerdict::Works),
             (EC, &["*", "!ecdsa-*"], KeyVerdict::Algorithm),
             // Список не прочитан: судить не по чему.

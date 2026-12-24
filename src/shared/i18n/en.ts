@@ -1072,6 +1072,7 @@ export const en: Messages = {
     },
     verdict: {
       works: "yes",
+      likely: "should",
       commandOnly: "one command only",
       authority: "with a certificate",
       expired: "expired",

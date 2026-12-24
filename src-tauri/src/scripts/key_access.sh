@@ -16,7 +16,8 @@
 #               пути и каждого каталога над ним: до домашнего, а если файл
 #               лежит в стороне — до корня. Так же проверяет путь сам sshd;
 #   groups      «группа private» или «группа shared» для групп, которым на этом
-#               пути разрешена запись.
+#               пути разрешена запись. Личная — та, в которой есть пользователь
+#               и нет никого другого; группа без записи о ней личной не считается.
 #
 # Скрипт сообщает только факты, а решает приложение (authorized_keys/verdict.rs).
 # Ничего не меняет. Рассчитан на POSIX sh.
@@ -69,11 +70,15 @@ part groups
 # table NAME: учётные записи или группы, в том числе из каталога LDAP
 table() { getent "$1" 2>/dev/null || cat "/etc/$1"; }
 for group in $shared; do
-  others=$(
-    table passwd | awk -F: -v group="$group" -v me="$me" '$4 == group && $3 != me { print "x"; exit }'
-    table group | awk -F: -v group="$group" -v name="$name" \
-      '$3 == group && $4 != "" && $4 != name { print "x"; exit }'
+  members=$(
+    table passwd | awk -F: -v group="$group" '$4 == group { print $3 }'
+    # Пользователь, названный один, — это он сам; любой другой список чужой.
+    table group | awk -F: -v group="$group" -v name="$name" -v me="$me" \
+      '$3 == group { print "exists"; if ($4 == name) print me; else if ($4 != "") print "other" }'
   )
-  if [ -z "$others" ]; then echo "$group private"; else echo "$group shared"; fi
+  case $(printf '%s\n' "$members" | sort -u | paste -s -d ' ' -) in
+    "$me exists") echo "$group private" ;;
+    *) echo "$group shared" ;;
+  esac
 done
 exit 0
