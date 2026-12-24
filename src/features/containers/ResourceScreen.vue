@@ -9,13 +9,13 @@ import { useI18n } from "vue-i18n";
 import { useFormatters } from "@/shared/i18n/format";
 import { usePolling } from "@/shared/lib/polling";
 import AppButton from "@/shared/ui/AppButton.vue";
+import ListFrame from "@/shared/ui/ListFrame.vue";
+import RecordTable, { type RecordColumn } from "@/shared/ui/RecordTable.vue";
 import SearchField from "@/shared/ui/SearchField.vue";
-import { kinds, removeResource, type PlainSection } from "./actions";
+import { kinds, readFailure, removeResource, type PlainSection } from "./actions";
 import { refreshPeriodMs } from "./containers";
 import DescriptionDialog from "./DescriptionDialog.vue";
-import ListFrame from "./ListFrame.vue";
 import NameDialog from "./NameDialog.vue";
-import RecordTable, { type RecordColumn } from "./RecordTable.vue";
 import { useContainers } from "./store";
 
 /** Строка таблицы: всё в ней уже слова. */
@@ -45,6 +45,7 @@ const format = useFormatters();
 const store = useContainers();
 
 const list = computed(() => store.stateOf(serverId).lists[section]);
+const failure = computed(() => readFailure(list.value.error));
 const total = computed(() => list.value.items?.length ?? 0);
 const shown = computed(() => rows.slice(0, list.value.shown));
 const chosen = computed(() => rows.find((row) => row.key === list.value.selected) ?? null);
@@ -72,7 +73,7 @@ function describe(key: string): void {
 </script>
 
 <template>
-  <ListFrame :title="title" :ready="list.items !== null" :total="total" :truncated="list.truncated" :read-at="list.readAt" :error="list.error" :notice="list.notice" :data-containers-server="serverId" @refresh="refreshNow" @dismiss="store.setNotice(serverId, section, null)">
+  <ListFrame scope="containers" :title="title" :ready="list.items !== null" :incomplete="list.truncated ? t('containers.truncated', { count: format.number(total) }) : null" :read-at="list.readAt" :period-ms="refreshPeriodMs" :failed="list.error !== null" :error="failure.error" :error-title="failure.title" :failed-title="t('containers.failed')" :notice="list.notice" :data-containers-server="serverId" @refresh="refreshNow" @dismiss="store.setNotice(serverId, section, null)">
     <template #actions>
       <AppButton variant="primary" :icon="section === 'images' ? 'download' : 'plus'" data-containers="create" @click="naming = true">{{ createLabel }}</AppButton>
     </template>
@@ -81,7 +82,7 @@ function describe(key: string): void {
     </template>
 
     <p v-if="!shown.length" class="muted" role="status" data-containers="empty">{{ list.query.trim() ? t("containers.list.noMatches", { query: list.query.trim() }) : t("containers.list.none") }}</p>
-    <RecordTable v-else :columns="columns" :rows="shown" :key-of="(row) => row.key" :name-of="(row) => row.label ?? row.key" :selected="list.selected" :has-more="rows.length > shown.length" @select="store.select(serverId, section, $event)" @details="describe" @more="store.more(serverId, section)">
+    <RecordTable v-else scope="containers" :name-label="t('containers.columns.name')" :columns="columns" :rows="shown" :key-of="(row) => row.key" :name-of="(row) => row.label ?? row.key" :selected="list.selected" :has-more="rows.length > shown.length" @select="store.select(serverId, section, $event)" @details="describe" @more="store.more(serverId, section)">
       <template #cell="{ row, column }">
         <span class="muted" :title="row.cells[column] ?? undefined">{{ row.cells[column] ?? t("containers.noData") }}</span>
       </template>

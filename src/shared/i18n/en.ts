@@ -387,14 +387,17 @@ export const en: Messages = {
       detail: "Message of the server",
     },
   },
-  containers: {
-    refresh: "Refresh",
+  list: {
     updated: "Updated at {time}",
-    reading: "Reading…",
-    failed: "This could not be read",
+    refresh: "Refresh",
     retry: "Try again",
+    reading: "Reading…",
     stale: "The update failed. This is what was read at {time}; the next try is in {seconds} s.",
     staleReason: "Reason of the last failure",
+    more: "Show more",
+  },
+  containers: {
+    failed: "This could not be read",
     truncated: "The server has too many of them: the first {count} are shown, and the search and the counts cover only them.",
     noData: "no data",
     list: {
@@ -402,7 +405,6 @@ export const en: Messages = {
       noMatches: "Nothing matches “{query}”.",
       noneOfKind: "There are no such containers.",
       shown: "{shown} of {total} shown",
-      more: "Show more",
     },
     toolbar: {
       search: "Name, image or project",

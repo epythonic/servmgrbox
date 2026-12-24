@@ -56,7 +56,7 @@ async function copy(): Promise<void> {
       <h2>{{ t("containers.description.title", { name }) }}</h2>
       <p class="muted">{{ t("containers.description.note") }}</p>
       <div v-if="problem.length" class="problem" role="alert"><p v-for="line in problem" :key="line">{{ line }}</p></div>
-      <p v-else-if="text === null" class="muted" role="status">{{ t("containers.reading") }}</p>
+      <p v-else-if="text === null" class="muted" role="status">{{ t("list.reading") }}</p>
       <pre v-if="text !== null" tabindex="0" data-containers="description-text">{{ text }}</pre>
       <div class="actions">
         <AppButton icon="copy" :disabled="text === null" data-containers="copy" @click="copy">{{ t(copied ? "containers.description.copied" : "containers.description.copy") }}</AppButton>

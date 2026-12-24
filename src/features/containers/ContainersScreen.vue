@@ -11,7 +11,8 @@ import { useFormatters } from "@/shared/i18n/format";
 import { usePolling } from "@/shared/lib/polling";
 import type { SectionId, SectionTarget } from "@/shared/sections";
 import AppButton from "@/shared/ui/AppButton.vue";
-import { prepareTerminal, runAction } from "./actions";
+import ListFrame from "@/shared/ui/ListFrame.vue";
+import { prepareTerminal, readFailure, runAction } from "./actions";
 import ContainerActions from "./ContainerActions.vue";
 import ContainerDetails from "./ContainerDetails.vue";
 import { countContainers, refreshPeriodMs, visibleContainers } from "./containers";
@@ -19,7 +20,6 @@ import ContainersToolbar from "./ContainersToolbar.vue";
 import ContainerTable from "./ContainerTable.vue";
 import CreateContainerDialog from "./CreateContainerDialog.vue";
 import DescriptionDialog from "./DescriptionDialog.vue";
-import ListFrame from "./ListFrame.vue";
 import { useContainers } from "./store";
 
 const { server } = defineProps<{
@@ -34,6 +34,7 @@ const store = useContainers();
 const state = computed(() => store.stateOf(server.id));
 const list = computed(() => state.value.lists.containers);
 const items = computed(() => list.value.items ?? []);
+const failure = computed(() => readFailure(list.value.error));
 const visible = computed(() => visibleContainers(items.value, list.value.query, state.value.filter));
 const rows = computed(() => visible.value.slice(0, list.value.shown));
 const chosen = computed(() => items.value.find((item) => item.id === list.value.selected) ?? null);
@@ -82,7 +83,7 @@ const emptyText = computed(() => {
 </script>
 
 <template>
-  <ListFrame :title="t('sections.containers')" :ready="list.items !== null" :total="items.length" :truncated="list.truncated" :read-at="list.readAt" :error="list.error" :notice="list.notice" :data-containers-server="server.id" @refresh="refreshNow" @dismiss="store.setNotice(server.id, 'containers', null)">
+  <ListFrame scope="containers" :title="t('sections.containers')" :ready="list.items !== null" :incomplete="list.truncated ? t('containers.truncated', { count: format.number(items.length) }) : null" :read-at="list.readAt" :period-ms="refreshPeriodMs" :failed="list.error !== null" :error="failure.error" :error-title="failure.title" :failed-title="t('containers.failed')" :notice="list.notice" :data-containers-server="server.id" @refresh="refreshNow" @dismiss="store.setNotice(server.id, 'containers', null)">
     <template #actions>
       <AppButton variant="primary" icon="plus" data-containers="create" @click="creating = true">{{ t("containers.actions.create") }}</AppButton>
     </template>
@@ -140,7 +141,7 @@ const emptyText = computed(() => {
   }
 
   /* Список под сведениями не виден и недоступен клавиатуре, но место прокрутки помнит. */
-  @container containers-screen (width < 860px) {
+  @container list-screen (width < 860px) {
     .covered .list {
       visibility: hidden;
     }

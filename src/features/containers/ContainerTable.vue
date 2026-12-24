@@ -4,9 +4,9 @@ import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { Container, ContainerLoad } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
-import { stateText } from "./actions";
-import { inTrouble, isAlive, keyOf, loadOf } from "./containers";
-import RecordTable from "./RecordTable.vue";
+import { inTrouble, isAlive, stateText } from "@/shared/lib/container-state";
+import RecordTable from "@/shared/ui/RecordTable.vue";
+import { keyOf, loadOf } from "./containers";
 
 const { load } = defineProps<{
   containers: readonly Container[];
@@ -42,7 +42,7 @@ function loadText(container: Container): string {
 </script>
 
 <template>
-  <RecordTable :columns="columns" :rows="containers" :key-of="keyOf.containers" :name-of="(item) => item.name" :selected="selected" :has-more="hasMore" @select="emit('select', $event)" @details="emit('details', $event)" @more="emit('more')">
+  <RecordTable scope="containers" :name-label="t('containers.columns.name')" :columns="columns" :rows="containers" :key-of="keyOf.containers" :name-of="(item) => item.name" :selected="selected" :has-more="hasMore" @select="emit('select', $event)" @details="emit('details', $event)" @more="emit('more')">
     <template #name="{ row }">
       <span v-if="row.project" class="project" :title="t('containers.project', { name: row.project })" data-containers="project">{{ row.project }}</span>
     </template>

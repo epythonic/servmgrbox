@@ -3,6 +3,7 @@
  * действия, применимые к контейнеру.
  */
 import type { Container, ContainerAction, ContainerImage, ContainerLoad, ContainerNetwork, ContainerVolume } from "@/shared/api/models";
+import { inTrouble, isAlive } from "@/shared/lib/container-state";
 
 /** Период, через который экран перечитывает список сам. */
 export const refreshPeriodMs = 10_000;
@@ -42,28 +43,6 @@ export type ContainerFilter = "all" | "trouble" | "running" | "stopped";
 
 /** Порядок кнопок отбора. */
 export const containerFilters: readonly ContainerFilter[] = ["all", "trouble", "running", "stopped"];
-
-/**
- * Коды, которыми кончается контейнер, остановленный снаружи: Ctrl+C, SIGKILL
- * и SIGTERM. Ошибкой программы они не считаются.
- */
-const stoppedFromOutside: ReadonlySet<number> = new Set([130, 137, 143]);
-
-/** Завершился ли контейнер с ошибкой. При нехватке памяти система шлёт тот же SIGKILL, но это не остановка. */
-export function endedBadly(container: Container): boolean {
-  if (container.outOfMemory) return true;
-  return container.state === "exited" && container.exitCode !== null && container.exitCode !== 0 && !stoppedFromOutside.has(container.exitCode);
-}
-
-/** Требует ли контейнер внимания. */
-export function inTrouble(container: Container): boolean {
-  return container.state === "restarting" || container.state === "dead" || container.health === "unhealthy" || endedBadly(container);
-}
-
-/** Есть ли у контейнера что остановить. */
-export function isAlive(container: Container): boolean {
-  return container.state === "running" || container.state === "restarting" || container.state === "paused";
-}
 
 /** Подходит ли контейнер под отбор. */
 function fits(container: Container, filter: ContainerFilter): boolean {

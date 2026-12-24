@@ -11,15 +11,10 @@ import { cancelRead, runOperation } from "@/shared/api/operations";
 import { endSessionAfter, isConnected, sessionOf } from "@/shared/api/sessions";
 import { i18n } from "@/shared/i18n";
 import { isContainerFailure } from "@/shared/lib/container-failure";
+import type { Notice } from "@/shared/lib/notice";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { keyOf, loadPeriodMs, pageSize, type ContainerFilter, type ItemOf, type ResourceSection } from "./containers";
 import type { Creation } from "./creation";
-
-/** Сообщение на экране: итог действия абзацами. */
-export interface Notice {
-  text: readonly string[];
-  failed: boolean;
-}
 
 /** Один список сервера. Объект каждый раз новый. */
 export interface ListState<T> {
