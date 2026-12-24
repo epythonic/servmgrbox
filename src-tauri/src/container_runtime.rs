@@ -188,13 +188,6 @@ fn first_shell(
     Ok(None)
 }
 
-/// Как `first_shell`, но отсутствие оболочки — ошибка с текстом.
-pub(crate) fn find_shell(
-    probe: impl FnMut(&str) -> Result<ExecOutput, String>,
-) -> Result<&'static str, String> {
-    first_shell(probe)?.ok_or_else(|| NO_SHELL.to_string())
-}
-
 /// Ищет оболочку в контейнере по имени или идентификатору; её отсутствие —
 /// ошибка с текстом.
 pub(crate) fn container_shell(
@@ -318,14 +311,6 @@ pub(crate) fn run_container_log_command(
     }
 }
 
-/// Команда Compose для проекта через ту программу, которая есть на сервере.
-pub(crate) fn compose_command(path: &str, args: &str) -> String {
-    let path = quote_shell(path);
-    format!(
-        "if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then docker compose -f {path} {args}; elif command -v docker-compose >/dev/null 2>&1; then docker-compose -f {path} {args}; elif command -v podman-compose >/dev/null 2>&1; then podman-compose -f {path} {args}; else echo 'Docker Compose is unavailable' >&2; exit 127; fi"
-    )
-}
-
 /// Фильтр времени в записи, понятной Docker. `None`, если он не задан.
 fn docker_since_argument(since: Option<&str>) -> Result<Option<String>, String> {
     let Some(value) = since.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -393,20 +378,18 @@ mod tests {
     #[test]
     fn the_first_working_shell_is_used() {
         let mut tried = Vec::new();
-        let found = find_shell(|shell| {
+        let found = first_shell(|shell| {
             tried.push(shell.to_string());
             Ok(output(
                 if shell == "/bin/ash" { 0 } else { 126 },
                 "permission denied",
             ))
         });
-        assert_eq!(found, Ok("/bin/ash"));
+        assert_eq!(found, Ok(Some("/bin/ash")));
         assert_eq!(tried, ["/bin/sh", "/bin/bash", "/bin/ash"]);
-        assert!(find_shell(|_| Ok(output(127, "")))
-            .unwrap_err()
-            .contains("distroless"));
+        assert_eq!(first_shell(|_| Ok(output(127, ""))), Ok(None));
         assert_eq!(
-            find_shell(|_| Ok(output(1, "no such container"))),
+            first_shell(|_| Ok(output(1, "no such container"))),
             Err("no such container".to_string())
         );
     }
@@ -437,7 +420,8 @@ pub(crate) mod live_tests {
     use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
 
     /// Записывает каждый вызов с именем пользователя. Режимы: `open` —
-    /// доступен всем, `closed` — только root, `stopped` — служба не отвечает.
+    /// доступен всем, `closed` — только root, `stopped` — служба не отвечает,
+    /// `hidden` — как `closed`, и Compose есть только у root.
     /// Команды в контейнере пишут «Permission denied» и завершаются с кодом 1.
     /// Ответы `ps` и `stats` берутся из одноимённых файлов рядом с журналом.
     const PROGRAM: &str = r#"#!/bin/sh
@@ -446,7 +430,7 @@ echo "$(id -un) $*" >> $dir/log
 daemon() {
   case $(cat $dir/mode) in
     stopped) echo 'failed to connect to the docker API' >&2; exit 1 ;;
-    closed) [ "$(id -u)" = 0 ] || { echo 'permission denied while trying to connect to the docker API' >&2; exit 1; } ;;
+    closed|hidden) [ "$(id -u)" = 0 ] || { echo 'permission denied while trying to connect to the docker API' >&2; exit 1; } ;;
   esac
 }
 denied() { echo 'sh: /data: Permission denied' >&2; exit 1; }
@@ -457,13 +441,19 @@ if [ "$1" != compose ]; then
   case "$*" in *' -c exit') exit 0 ;; inspect*) echo true ;; run*|exec*) denied ;; 'ps -a'*|stats*) cat "$dir/$1" 2>/dev/null ;; esac
   exit 0
 fi
+if [ "$(cat $dir/mode)" = hidden ] && [ "$(id -u)" != 0 ]; then echo "docker: 'compose' is not a docker command" >&2; exit 1; fi
 [ "$2" != version ] || exit 0
-file=$3
-shift 3
+shift
+file=compose.yml
+while :; do case $1 in
+  -f) file=$2; shift 2 ;;
+  -p|--project-directory|--env-file) shift 2 ;;
+  *) break ;;
+esac; done
 cat "$file" >/dev/null || exit 1
 [ "$1" != config ] || exit 0
 daemon
-case "$*" in *' -c exit') ;; ps*) echo id ;; *) denied ;; esac
+denied
 "#;
 
     /// Установленный подставной Docker; удаляется вместе со значением.

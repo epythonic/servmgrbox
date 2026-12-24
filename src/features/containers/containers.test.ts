@@ -1,7 +1,8 @@
 /** Проверки чистых правил экранов контейнеров: порядок, поиск, отбор, действия и форма создания. */
 import { describe, expect, it } from "vitest";
 import type { Container, ContainerDraft, ContainerImage, ContainerState } from "@/shared/api/models";
-import { actionsFor, countContainers, imageName, inTrouble, loadOf, visibleContainers, visibleImages } from "./containers";
+import { actionsFor, countContainers, imageName, loadOf, visibleContainers, visibleImages } from "./containers";
+import { inTrouble } from "@/shared/lib/container-state";
 import { draftOf, emptyForm, isTouched, problemOf, type CreationForm } from "./creation";
 
 /** Контейнер, изменённый по `change`. */

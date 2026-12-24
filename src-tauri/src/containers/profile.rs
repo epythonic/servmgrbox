@@ -1,8 +1,9 @@
 //! Сведения об одном контейнере и полное описание ресурса.
 
 use super::actions::{check_existing, check_name, noun, Session};
-use super::lists::{json_text, runtime_of};
+use super::lists::runtime_of;
 use crate::container_failure::{ContainerFailure, ContainerReason};
+use crate::container_items::json_text;
 use crate::container_runtime::{self, run_container_log_command};
 use crate::models::*;
 use crate::ssh::{command_error, error_text, quote_shell, with_client, COMMAND_TIMEOUT};

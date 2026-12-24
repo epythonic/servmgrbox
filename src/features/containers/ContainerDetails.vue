@@ -8,8 +8,9 @@ import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ContainerProfile } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
+import { stateText } from "@/shared/lib/container-state";
 import AppButton from "@/shared/ui/AppButton.vue";
-import { failureLines, stateText } from "./actions";
+import { failureLines } from "./actions";
 
 const { profile } = defineProps<{
   name: string;
@@ -89,7 +90,7 @@ const rows = computed(() => {
     <div v-if="error" class="failed" role="alert" data-containers="details-failed">
       <strong>{{ t("containers.details.failed") }}</strong>
       <p v-for="line in failureLines(error)" :key="line">{{ line }}</p>
-      <AppButton icon="refresh" data-containers="details-retry" @click="emit('retry')">{{ t("containers.retry") }}</AppButton>
+      <AppButton icon="refresh" data-containers="details-retry" @click="emit('retry')">{{ t("list.retry") }}</AppButton>
     </div>
     <p v-else-if="!profile" class="muted" role="status">{{ t("containers.details.reading") }}</p>
 
@@ -215,7 +216,7 @@ const rows = computed(() => {
     white-space: pre;
   }
 
-  @container containers-screen (width < 1000px) {
+  @container list-screen (width < 1000px) {
     .details {
       flex-basis: 350px;
     }
@@ -226,7 +227,7 @@ const rows = computed(() => {
   }
 
   /* Рядом со списком места нет: сведения ложатся поверх него. */
-  @container containers-screen (width < 860px) {
+  @container list-screen (width < 860px) {
     .details {
       position: absolute;
       inset: 0;

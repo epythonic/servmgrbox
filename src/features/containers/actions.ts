@@ -7,12 +7,14 @@ import type { Container, ContainerAction, ContainerExec, ContainerOutcome } from
 import { runOperation } from "@/shared/api/operations";
 import { i18n } from "@/shared/i18n";
 import { describeContainerFailure, isContainerFailure } from "@/shared/lib/container-failure";
+import { stateText } from "@/shared/lib/container-state";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
+import type { Notice } from "@/shared/lib/notice";
 import type { SectionTarget } from "@/shared/sections";
 import { confirmAction, type ConfirmRequest } from "@/shared/ui/confirm";
 import type { ResourceSection } from "./containers";
 import { draftOf, type CreationForm } from "./creation";
-import { useContainers, type Notice } from "./store";
+import { useContainers } from "./store";
 
 /** Ресурс, у которого, кроме создания и удаления, действий нет. */
 export type PlainSection = Exclude<ResourceSection, "containers">;
@@ -32,13 +34,6 @@ export function questionFor(container: Container, action: ContainerAction): Conf
   };
 }
 
-/** Состояние контейнера словами вместе с кодом завершения и нехваткой памяти. */
-export function stateText(container: Container): string {
-  const { t } = i18n.global;
-  const state = container.state === "other" ? container.stateRaw ?? t("containers.state.other") : t(`containers.state.${container.state}`);
-  return [state, ...(container.exitCode === null ? [] : [t("containers.code", { code: container.exitCode })]), ...(container.outOfMemory ? [t("containers.outOfMemory")] : [])].join(", ");
-}
-
 /** Абзацы объяснения ошибки: причина по коду, состояние контейнера и сообщение программы как есть. */
 export function failureLines(error: unknown): string[] {
   const { t } = i18n.global;
@@ -56,6 +51,13 @@ export function failureLines(error: unknown): string[] {
 function unreadNotice(name: string, detail: string): Notice {
   const { t } = i18n.global;
   return { text: [t("containers.outcome.unread", { name }), ...(detail ? [`${t("operations.serverMessage")}: ${detail}`] : [])], failed: false };
+}
+
+/** Ошибка чтения списка для рамки экрана: причина с кодом уходит в заголовок, а от отказа остаётся сообщение программы. */
+export function readFailure(error: unknown): { title: string | null; error: unknown } {
+  const failure = describeContainerFailure(error);
+  if (!failure.coded) return { title: null, error };
+  return { title: i18n.global.t(failure.key, failure.params), error: failure.detail };
 }
 
 /**

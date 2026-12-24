@@ -3,6 +3,7 @@
 //! Живую передачу новых строк ведёт `log_stream.rs`; команду для неё собирает этот
 //! модуль.
 
+use crate::compose_target;
 use crate::container_runtime;
 use crate::container_runtime::{docker_since_shell_argument, run_container_log_command};
 use crate::models::*;
@@ -28,6 +29,9 @@ pub fn logs(
         if reads_container(request) {
             let runtime = container_runtime::detect(client)?;
             run_container_log_command(client, profile, store, &runtime, &command)
+        } else if needs_root(client, request)? {
+            execute_privileged_bounded(client, profile, store, &command, MAX_LOG_OUTPUT_BYTES)
+                .map(bounded_output)
         } else {
             run_log_command(client, profile, store, &command)
         }
@@ -63,13 +67,6 @@ pub(crate) fn log_command(
             Ok(command)
         }
         "compose" => {
-            let path = required_log_value(
-                request.compose_path.as_deref(),
-                "Choose a Compose project first",
-            )?;
-            if path.contains(['\n', '\r', '\0']) {
-                return Err("Choose a valid Compose file".to_string());
-            }
             let mut args = format!("logs --tail {lines}");
             if follow {
                 args.push_str(" --follow");
@@ -86,7 +83,7 @@ pub(crate) fn log_command(
                 validate_simple_log_name(service, "Compose service")?;
                 args.push_str(&format!(" {}", quote_shell(service)));
             }
-            Ok(container_runtime::compose_command(path, &args))
+            compose_log_command(client, profile, store, request, &args)
         }
         "file" => {
             let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
@@ -169,6 +166,21 @@ pub(crate) fn log_command(
     }
 }
 
+/// Команда Compose для проекта, который назван в запросе.
+fn compose_log_command(
+    client: &mut crate::ssh::SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    request: &LogsRequest,
+    args: &str,
+) -> Result<String, String> {
+    let name = required_log_value(
+        request.compose_project.as_deref(),
+        "Choose a Compose project first",
+    )?;
+    compose_target::project_log_command(client, profile, store, name, args)
+}
+
 /// Команда, которая ничего не меняет и показывает, хватает ли пользователю прав
 /// на этот журнал. Нужна живым логам: их команду нельзя повторить от root.
 pub(crate) fn log_access_command(
@@ -189,14 +201,8 @@ pub(crate) fn log_access_command(
             ))
         }
         "compose" => {
-            let path = required_log_value(
-                request.compose_path.as_deref(),
-                "Choose a Compose project first",
-            )?;
-            Ok(format!(
-                "{} >/dev/null",
-                container_runtime::compose_command(path, "ps")
-            ))
+            let command = compose_log_command(client, profile, store, request, "ps")?;
+            Ok(format!("{command} >/dev/null"))
         }
         "file" => {
             let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
@@ -232,6 +238,16 @@ pub(crate) fn log_access_command(
     }
 }
 
+/// Идёт ли журнал сразу от root. Так читается журнал проекта Compose, если root
+/// нужен самой среде: программу искали с его правами, и у пользователя
+/// соединения её может не быть.
+pub(crate) fn needs_root(
+    client: &mut crate::ssh::SshClient,
+    request: &LogsRequest,
+) -> Result<bool, String> {
+    Ok(resolved_log_source(request) == "compose" && container_runtime::detect(client)?.as_root)
+}
+
 /// Берётся ли журнал через Docker или Podman: сам журнал контейнера либо файл
 /// внутри него.
 fn reads_container(request: &LogsRequest) -> bool {
@@ -254,7 +270,7 @@ fn resolved_log_source(request: &LogsRequest) -> &str {
     {
         "file"
     } else if request
-        .compose_path
+        .compose_project
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty())
     {
@@ -428,12 +444,12 @@ mod tests {
             (serde_json::json!({ "container": " " }), "system", false),
             (serde_json::json!({ "container": "web" }), "container", true),
             (
-                serde_json::json!({ "container": "web", "composePath": "/a.yml" }),
+                serde_json::json!({ "container": "web", "composeProject": "shop" }),
                 "compose",
                 false,
             ),
             (
-                serde_json::json!({ "composePath": "/a.yml", "filePath": "/b.log" }),
+                serde_json::json!({ "composeProject": "shop", "filePath": "/b.log" }),
                 "file",
                 false,
             ),

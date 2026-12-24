@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectLegacy, legacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
+import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
@@ -183,6 +184,21 @@ describe("workspace", () => {
     reportOpenFolder("a", "/etc");
     expect(useFiles().stateOf("a").path).toBe("/var/lib/docker");
     release();
+  });
+
+  it("prepares a screen of the shell for what it was asked to show, and not when it may not leave", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("a");
+    await openSession("a");
+    useContainers().setFilter("a", "stopped");
+    workspace.openSection("containers", { kind: "containers", query: "shop" });
+    expect(useContainers().stateOf("a")).toMatchObject({ filter: "all", lists: { containers: { query: "shop" } } });
+    workspace.openSection("files", { kind: "folder", path: "/srv/shop" });
+    expect(useFiles().stateOf("a").path).toBe("/srv/shop");
+    const release = holdNavigation();
+    workspace.openSection("containers", { kind: "containers", query: "other" });
+    release();
+    expect(useContainers().stateOf("a").lists.containers.query).toBe("shop");
   });
 
   it("changes nothing while a question is open", async () => {

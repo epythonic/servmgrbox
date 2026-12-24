@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts" generic="T">
 import { useI18n } from "vue-i18n";
-import AppButton from "@/shared/ui/AppButton.vue";
+import AppButton from "./AppButton.vue";
 
 /** Столбец после имени. */
 export interface RecordColumn {
@@ -15,7 +15,11 @@ export interface RecordColumn {
   spare?: 1 | 2 | 3;
 }
 
-defineProps<{
+const { scope } = defineProps<{
+  /** Раздел в пометках `data-…`, по которым строки и ячейки находят проверки. */
+  scope: string;
+  /** Подпись столбца имени. */
+  nameLabel: string;
   columns: readonly RecordColumn[];
   rows: readonly T[];
   keyOf: (row: T) => string;
@@ -26,34 +30,41 @@ defineProps<{
 const emit = defineEmits<{ select: [key: string]; details: [key: string]; more: [] }>();
 defineSlots<{ cell: (props: { row: T; column: string }) => unknown; name?: (props: { row: T }) => unknown }>();
 const { t } = useI18n();
+/** Пометка строки: в ней имя записи. */
+const rowMark = `data-${scope}-row`;
+
+/** Пометка части таблицы для проверок интерфейса. */
+function mark(part: string): Record<string, string> {
+  return { [`data-${scope}`]: part };
+}
 </script>
 
 <template>
   <div class="scroll">
-    <table class="records" data-containers="table">
+    <table class="records" v-bind="mark('table')">
       <thead>
         <tr>
-          <th scope="col">{{ t("containers.columns.name") }}</th>
+          <th scope="col">{{ nameLabel }}</th>
           <th v-for="column in columns" :key="column.key" scope="col" :class="column.spare && `spare-${column.spare}`">{{ column.label }}</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="keyOf(row)" :class="{ selected: keyOf(row) === selected }" :data-containers-row="nameOf(row)" @click="emit('select', keyOf(row))" @dblclick="emit('details', keyOf(row))">
+        <tr v-for="row in rows" :key="keyOf(row)" :class="{ selected: keyOf(row) === selected }" :[rowMark]="nameOf(row)" @click="emit('select', keyOf(row))" @dblclick="emit('details', keyOf(row))">
           <th scope="row" class="name">
             <!-- Щелчок обрабатывает строка: кнопка нужна клавиатуре и экранному диктору. -->
-            <button type="button" class="pick" :title="nameOf(row)" :aria-pressed="keyOf(row) === selected" data-containers="name">
+            <button type="button" class="pick" :title="nameOf(row)" :aria-pressed="keyOf(row) === selected" v-bind="mark('name')">
               <span class="text">{{ nameOf(row) }}</span>
               <slot name="name" :row="row" />
             </button>
           </th>
-          <td v-for="column in columns" :key="column.key" :class="column.spare && `spare-${column.spare}`" :data-containers="column.key">
+          <td v-for="column in columns" :key="column.key" :class="column.spare && `spare-${column.spare}`" v-bind="mark(column.key)">
             <slot name="cell" :row="row" :column="column.key" />
           </td>
         </tr>
       </tbody>
     </table>
     <div v-if="hasMore" class="more">
-      <AppButton data-containers="more" @click="emit('more')">{{ t("containers.list.more") }}</AppButton>
+      <AppButton v-bind="mark('more')" @click="emit('more')">{{ t("list.more") }}</AppButton>
     </div>
   </div>
 </template>
@@ -66,7 +77,7 @@ const { t } = useI18n();
     border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--panel);
-    container: containers-table / inline-size;
+    container: records-table / inline-size;
   }
 
   .records {
@@ -145,19 +156,19 @@ const { t } = useI18n();
     border-top: 1px solid var(--line);
   }
 
-  @container containers-table (width < 1000px) {
+  @container records-table (width < 1000px) {
     .spare-3 {
       display: none;
     }
   }
 
-  @container containers-table (width < 780px) {
+  @container records-table (width < 780px) {
     .spare-2 {
       display: none;
     }
   }
 
-  @container containers-table (width < 600px) {
+  @container records-table (width < 600px) {
     .spare-1 {
       display: none;
     }
