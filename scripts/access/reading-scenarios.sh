@@ -1,5 +1,5 @@
 # Сценарии скриптов, которые только читают: overview.sh, capabilities.sh,
-# container_list.sh и скрипты служб.
+# container_list.sh, container_items.sh и скрипты служб.
 # Запускаются в одноразовом контейнере от root через scripts/test-access.sh.
 O=/scripts/overview.sh
 L=/scripts/container_list.sh
@@ -99,6 +99,61 @@ touch /tmp/podman3
 expect "networks of Podman 3" 0 "$(list fakepod networks 0 5)"
 expect "come without a driver" '{"ID":"2f259bab93aa","Name":"podman"}' "$(items)"
 expect "and without a message" "" "$(cat /tmp/err)"
+
+echo "3a. whole lists of containers, images, volumes and networks"
+I=/scripts/container_items.sh
+cat > /usr/bin/fakeall <<'FAKE'
+#!/bin/sh
+echo "$*" >> /tmp/asked
+case "$*" in
+  *'{{json .}}'*) echo 'the size of every container would be counted' >&2; exit 1 ;;
+  "ps -a"*) [ ! -e /tmp/closed ] || { echo 'permission denied' >&2; exit 1; }
+    echo '{"ID":"aa","Names":"web","Image":"MARK end","Ports":""}'; echo '{"ID":"bb","Names":"webby","Image":"x","Ports":""}'; echo '{"ID":"cc","Names":"gone","Image":"x","Ports":""}' ;;
+  "container inspect"*) echo '{"ID":"aa","State":{"Status":"running"}}'; echo 'no such container: cc' >&2; exit 1 ;;
+  "volume ls -q"*) echo old ;;
+  "volume ls"*) echo '{"Name":"db","Driver":"local"}'; echo '{"Name":"old","Driver":"local"}' ;;
+  "network ls"*.Scope*) echo "can't evaluate field Scope" >&2; exit 125 ;;
+  "network ls"*.Driver*) [ ! -e /tmp/podman3 ] || { echo "can't evaluate field Driver" >&2; exit 125; }; echo '{"ID":"1","Name":"podman","Driver":"bridge"}' ;;
+  "network ls"*) echo '{"ID":"1","Name":"podman"}' ;;
+esac
+FAKE
+chmod 755 /usr/bin/fakeall
+rm -f /tmp/podman3
+# all ARGS...: выполнить скрипт через stdin, как приложение; печатает код
+all() { : > /tmp/asked; sh -s -- fakeall "$@" <$I >/tmp/out 2>/tmp/err; echo $?; }
+# of NAME: строки одной части
+of() { awk -v name="$1" '/^M1 / { on = ($2 == name); next } on' /tmp/out; }
+expect "exit status" 0 "$(all M1 containers 10)"
+expect "every container" "web webby gone" "$(of items | sed 's/.*Names":"\([^"]*\).*/\1/' | paste -s -d ' ' -)"
+expect "a vanished one spoils nothing" 1 "$(of states | grep -c running)"
+expect "all states at once" 1 "$(grep -c '^container inspect .* aa bb cc$' /tmp/asked)"
+expect "the end is marked" "M1 end" "$(tail -1 /tmp/out)"
+expect "nothing in stderr" "" "$(cat /tmp/err)"
+expect "not more than the limit" 0 "$(all M1 containers 2)"
+expect "two" 2 "$(of items | wc -l | tr -d ' ')"
+expect "one by its name" 0 "$(all M1 containers 10 web)"
+expect "and not by a part of it" 1 "$(of items | wc -l | tr -d ' ')"
+expect "one by its id" 0 "$(all M1 containers 10 bb)"
+expect "the right one" 1 "$(of items | grep -c webby)"
+expect "none of that name" 0 "$(all M1 containers 10 nobody)"
+expect "is an empty list" "" "$(of items)$(of states)"
+expect "volumes" 0 "$(all M1 volumes 10)"
+expect "the unused one" old "$(of unused)"
+expect "networks of Podman" 0 "$(all M1 networks 10)"
+expect "with a driver" 1 "$(of items | grep -c bridge)"
+touch /tmp/podman3
+expect "networks of Podman 3" 0 "$(all M1 networks 10)"
+expect "without it" '{"ID":"1","Name":"podman"}' "$(of items)"
+rm /tmp/podman3
+touch /tmp/closed
+expect "a failure keeps its status" 1 "$(all M1 containers 10)"
+expect "and its reason" "permission denied" "$(cat /tmp/err)"
+expect "and prints no list" "" "$(cat /tmp/out)"
+rm /tmp/closed
+expect "a wrong mark" 64 "$(all 'M 1' containers 10)"
+expect "a wrong limit" 64 "$(all M1 containers '1;id')"
+expect "a wrong name" 64 "$(all M1 containers 10 'a b')"
+expect "a wrong section" 64 "$(all M1 pods 10)"
 
 echo "4. every service with its autostart"
 # Строки systemd 252 и знаки, которые ставят другие версии. Одна служба упала,

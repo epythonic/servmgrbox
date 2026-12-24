@@ -2,6 +2,12 @@
 //!
 //! Программу и нужные ей права определяет `container_runtime.rs`.
 
+pub mod actions;
+pub mod create;
+pub mod lists;
+pub mod profile;
+
+use self::lists::{json_text, json_text_any, parse_pair_sizes, parse_percent};
 use crate::container_runtime;
 use crate::container_runtime::run_container_log_command;
 use crate::models::*;
@@ -160,9 +166,7 @@ pub fn container_exec(
     container: &str,
     operation_id: Option<&str>,
 ) -> Result<ContainerExec, String> {
-    if container.trim().is_empty() {
-        return Err("Choose a container first".to_string());
-    }
+    actions::check_name(container)?;
     with_client(store, server_id, operation_id, |client, profile| {
         let (command, shell) =
             container_runtime::terminal_command(client, profile, store, container)?;
@@ -491,66 +495,6 @@ fn parse_docker_networks(output: &str) -> Vec<DockerNetwork> {
         .collect()
 }
 
-/// Строковое поле; пустая строка, если его нет.
-fn json_text(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// Первое найденное поле: Docker и Podman называют их по-разному.
-fn json_text_any(value: &Value, keys: &[&str]) -> String {
-    keys.iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// Число из записи вида `1.5%`.
-fn parse_percent(value: &str) -> Option<f64> {
-    value.trim().trim_end_matches('%').parse().ok()
-}
-
-/// Два размера из записи вида `1.2MB / 3GB`.
-fn parse_pair_sizes(value: &str) -> (Option<u64>, Option<u64>) {
-    let values: Vec<Option<u64>> = value.split('/').take(2).map(parse_human_size).collect();
-    (
-        values.first().copied().flatten(),
-        values.get(1).copied().flatten(),
-    )
-}
-
-/// Размер в байтах из записи с двоичной или десятичной приставкой.
-fn parse_human_size(value: &str) -> Option<u64> {
-    let value = value.trim().replace(' ', "");
-    let lower = value.to_ascii_lowercase();
-    let suffixes = [
-        ("tib", 1024_f64.powi(4)),
-        ("tb", 1000_f64.powi(4)),
-        ("gib", 1024_f64.powi(3)),
-        ("gb", 1000_f64.powi(3)),
-        ("mib", 1024_f64.powi(2)),
-        ("mb", 1000_f64.powi(2)),
-        ("kib", 1024_f64),
-        ("kb", 1000_f64),
-        ("b", 1_f64),
-    ];
-    let (number, multiplier) = suffixes
-        .iter()
-        .find_map(|(suffix, multiplier)| {
-            lower
-                .strip_suffix(suffix)
-                .map(|number| (number, *multiplier))
-        })
-        .unwrap_or((lower.as_str(), 1_f64));
-    number
-        .parse::<f64>()
-        .ok()
-        .map(|number| (number * multiplier) as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,24 +580,6 @@ mod tests {
             ("bridge", "local")
         );
     }
-
-    /// Размеры с двоичными и десятичными приставками.
-    #[test]
-    fn sizes_are_read_with_their_units() {
-        for (text, bytes) in [
-            ("0B", 0),
-            ("512", 512),
-            ("1.5kB", 1500),
-            ("2KiB", 2048),
-            ("1 MB", 1_000_000),
-            ("1GiB", 1_073_741_824),
-        ] {
-            assert_eq!(parse_human_size(text), Some(bytes), "{text}");
-        }
-        assert_eq!(parse_human_size("--"), None);
-        assert_eq!(parse_pair_sizes("1kB / --"), (Some(1000), None));
-        assert_eq!(parse_pair_sizes(""), (None, None));
-    }
 }
 
 /// Сквозные тесты на настоящем sshd; серверы и запуск описаны в
@@ -661,9 +587,10 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use crate::container_failure::{ContainerFailure, ContainerReason};
     use crate::container_runtime::live_tests::FakeDocker;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
-    use crate::ssh::live_tests::fw_server;
+    use crate::ssh::live_tests::{docker_server, fw_server};
     use crate::sudo::live_tests::{LiveAccount, PASSWORD};
 
     /// Контейнер создаётся один раз с нужными правами, даже если программа в
@@ -739,5 +666,262 @@ echo '{"ID":"id2","Name":"web2","CPUPerc":"2.5%"}' > stats"#,
         assert_eq!(text.trim(), "true");
         docker_action(&live.store, &id, "volume-rm", "my data", None).unwrap();
         assert_eq!(docker.calls(" volume rm "), ["root volume rm my data"]);
+    }
+
+    /// Выполняет команду на сервере с Docker и возвращает её вывод.
+    fn on(live: &crate::ssh::live_tests::Live, id: &str, command: &str) -> String {
+        with_client(&live.store, id, None, |client, _| client.exec_ok(command))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// Причина отказа.
+    fn refused<T: std::fmt::Debug>(result: Result<T, String>) -> ContainerFailure {
+        let error = result.unwrap_err();
+        ContainerFailure::parse(&error).unwrap_or_else(|| panic!("{error}"))
+    }
+
+    /// Состояния, порядок действий и их итоги на настоящем Docker.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_actions_tell_how_they_ended() {
+        let Some((live, id, _turn)) = docker_server() else {
+            return;
+        };
+        let act = |name: &str, action| {
+            actions::run_container_action(&live.store, &id, name, action, None)
+        };
+        on(&live, &id, "docker run -d --name loop --restart always alpine:3 sh -c 'exit 3'; docker run -d --name slow --stop-timeout 40 alpine:3 sh -c 'trap : TERM; while :; do sleep 1; done'; docker create --name brief alpine:3 sh -c 'exit 7'; docker run -d --name sick --health-cmd 'exit 1' --health-interval 1s --health-retries 1 --label com.docker.compose.project=shop alpine:3 sleep 600; sleep 4");
+        let list = lists::list_containers(&live.store, &id, None).unwrap();
+        assert_eq!((list.runtime.as_str(), list.truncated), ("docker", false));
+        let find = |name: &str| list.items.iter().find(|item| item.name == name).unwrap();
+        assert_eq!(
+            (find("loop").state, find("loop").exit_code),
+            (ContainerState::Restarting, Some(3))
+        );
+        assert_eq!(find("brief").state, ContainerState::Created);
+        assert_eq!(find("sick").health, Some(ContainerHealth::Unhealthy));
+        assert_eq!(find("sick").project.as_deref(), Some("shop"));
+        assert!(find("sick").started_at.is_some());
+
+        // Падающий по кругу останавливается, а сразу завершившийся назван с кодом.
+        let stopped = act("loop", ContainerAction::Stop).unwrap().unwrap();
+        assert_eq!(stopped.state, ContainerState::Exited);
+        let brief = act("brief", ContainerAction::Start).unwrap().unwrap();
+        assert_eq!(
+            (brief.state, brief.exit_code),
+            (ContainerState::Exited, Some(7))
+        );
+        let sick = find("sick").id.clone();
+        let paused = act(&sick, ContainerAction::Pause).unwrap().unwrap();
+        assert_eq!(paused.state, ContainerState::Paused);
+        let resumed = act(&sick, ContainerAction::Unpause).unwrap().unwrap();
+        assert_eq!(resumed.state, ContainerState::Running);
+
+        // Работающий не удаляется, остановленный исчезает, второго раза нет.
+        let busy = refused(act("sick", ContainerAction::Remove));
+        assert_eq!(busy.reason, ContainerReason::InUse);
+        assert_eq!(busy.container.unwrap().state, ContainerState::Running);
+        assert_eq!(act("brief", ContainerAction::Remove), Ok(None));
+        let gone = refused(act("brief", ContainerAction::Start));
+        assert_eq!(gone.reason, ContainerReason::NotFound);
+
+        // Остановка молчит 40 секунд, дольше обычного срока команды, а чтения
+        // экранов тем временем идут.
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| act("slow", ContainerAction::Stop));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let started = std::time::Instant::now();
+            lists::list_containers(&live.store, &id, None).unwrap();
+            assert!(started.elapsed().as_secs() < 10);
+            assert!(!stop.is_finished());
+            let slow = stop.join().unwrap().unwrap().unwrap();
+            assert_eq!(slow.state, ContainerState::Exited);
+        });
+    }
+
+    /// Создание: точка входа получает команду как есть, образ без запуска
+    /// оставляет контейнер, занятое имя названо, секретов в сведениях нет, а
+    /// строки stderr в журнале есть.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_containers_are_created_and_described() {
+        let Some((live, id, _turn)) = docker_server() else {
+            return;
+        };
+        on(
+            &live,
+            &id,
+            "printf 'FROM alpine:3\nENTRYPOINT [\"echo\",\"app\"]\n' | docker build -q -t app:1 -",
+        );
+        let draft = |change: &dyn Fn(&mut ContainerDraft)| {
+            let mut draft = ContainerDraft {
+                image: "alpine:3".to_string(),
+                ..ContainerDraft::default()
+            };
+            change(&mut draft);
+            create::create_container(&live.store, &id, &draft, None)
+        };
+        let echo = draft(&|it| {
+            it.image = "app:1".to_string();
+            it.name = "echo".to_string();
+            it.command = "--port '80 81'".to_string();
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (echo.state, echo.exit_code),
+            (ContainerState::Exited, Some(0))
+        );
+        let read = |name: &str| profile::read_container(&live.store, &id, name, None);
+        assert_eq!(read("echo").unwrap().journal.unwrap(), ["app --port 80 81"]);
+
+        let web = draft(&|it| {
+            it.name = "web".to_string();
+            it.command = "sh -c 'echo out; echo err >&2; sleep 600'".to_string();
+            it.ports = vec!["127.0.0.1:9000:80".to_string()];
+            it.environment = vec!["SECRET=hunter2".to_string()];
+            it.volumes = vec!["data:/data".to_string()];
+            it.restart_policy = RestartPolicy::UnlessStopped;
+            it.memory = "64m".to_string();
+            it.cpus = "0.5".to_string();
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(web.state, ContainerState::Running);
+        assert_eq!(web.ports, ["127.0.0.1:9000->80/tcp"]);
+        assert_eq!(web.restart_policy.as_deref(), Some("unless-stopped"));
+        let details = read("web").unwrap();
+        let journal = details.journal.clone().unwrap();
+        assert!(journal.contains(&"out".to_string()) && journal.contains(&"err".to_string()));
+        assert_eq!(details.environment, ["PATH", "SECRET"]);
+        assert!(!serde_json::to_string(&details).unwrap().contains("hunter2"));
+        assert_eq!(
+            (details.memory_limit_bytes, details.cpu_limit.as_deref()),
+            (Some(67_108_864), Some("0.5"))
+        );
+        assert_eq!(details.mounts[0].source, "data");
+        let request = serde_json::from_value(serde_json::json!({
+            "source": "container", "container": "web", "lines": 10,
+        }))
+        .unwrap();
+        let logs = crate::logs::logs(&live.store, &id, &request, None).unwrap();
+        assert!(logs.contains("err"), "{logs}");
+        let whole =
+            profile::inspect_resource(&live.store, &id, ResourceKind::Container, "web", None)
+                .unwrap();
+        assert!(whole.contains("hunter2"));
+        let load = lists::read_load(&live.store, &id, None).unwrap();
+        assert_eq!(load.len(), 1);
+        assert!(web.id.starts_with(&load[0].id) && load[0].memory_usage_bytes.is_some());
+
+        let taken = refused(draft(&|it| it.name = "web".to_string()));
+        assert_eq!(taken.reason, ContainerReason::NameTaken);
+        // Порт занят: программа создала контейнер, но не запустила.
+        let clash = refused(draft(&|it| {
+            it.name = "clash".to_string();
+            it.ports = vec!["127.0.0.1:9000:80".to_string()];
+        }));
+        assert_eq!(clash.reason, ContainerReason::Failed);
+        assert!(clash.detail.contains("9000"), "{}", clash.detail);
+        assert_eq!(clash.container.unwrap().state, ContainerState::Created);
+        // Разовая задача удаляет себя сама.
+        assert_eq!(
+            draft(&|it| {
+                it.command = "true".to_string();
+                it.remove_on_exit = true;
+            }),
+            Ok(None)
+        );
+    }
+
+    /// Образы, тома и сети: одна метка из двух, занятое имя, используемый и
+    /// исчезнувший ресурс.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_resources_are_created_and_removed() {
+        let Some((live, id, _turn)) = docker_server() else {
+            return;
+        };
+        on(
+            &live,
+            &id,
+            "printf 'FROM alpine:3\nLABEL a=1\n' | docker build -q -t two:1 -t two:2 -",
+        );
+        let remove =
+            |kind, name: &str| actions::remove_resource(&live.store, &id, kind, name, None);
+        let create =
+            |kind, name: &str| actions::create_resource(&live.store, &id, kind, name, None);
+        remove(ResourceKind::Image, "two:1").unwrap();
+        let images = lists::list_images(&live.store, &id, None).unwrap().items;
+        let tags = images
+            .iter()
+            .filter(|image| image.repository.as_deref() == Some("two"))
+            .map(|image| image.tag.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(tags, [Some("2")]);
+        assert!(images
+            .iter()
+            .all(|image| image.size_bytes.is_some() && image.created_at.is_some()));
+        assert_eq!(
+            refused(remove(ResourceKind::Image, "two:1")).reason,
+            ContainerReason::NotFound
+        );
+
+        for kind in [ResourceKind::Volume, ResourceKind::Network] {
+            create(kind, "shop").unwrap();
+            assert_eq!(
+                refused(create(kind, "shop")).reason,
+                ContainerReason::NameTaken
+            );
+        }
+        on(
+            &live,
+            &id,
+            "docker run -d --name user -v shop:/data --network shop alpine:3 sleep 600",
+        );
+        let volumes = lists::list_volumes(&live.store, &id, None).unwrap().items;
+        assert!(volumes[0].in_use && volumes[0].mountpoint.is_some());
+        for kind in [ResourceKind::Volume, ResourceKind::Network] {
+            let failure = refused(remove(kind, "shop"));
+            assert_eq!(failure.reason, ContainerReason::InUse);
+            assert!(!failure.detail.is_empty());
+        }
+        on(&live, &id, "docker rm -f user");
+        let volumes = lists::list_volumes(&live.store, &id, None).unwrap().items;
+        assert!(!volumes[0].in_use);
+        for kind in [ResourceKind::Volume, ResourceKind::Network] {
+            remove(kind, "shop").unwrap();
+            assert_eq!(
+                refused(remove(kind, "shop")).reason,
+                ContainerReason::NotFound
+            );
+        }
+        let networks = lists::list_networks(&live.store, &id, None).unwrap().items;
+        assert_eq!(networks.len(), 3);
+        assert!(networks.iter().all(|network| network.builtin));
+        // Реестра под этим адресом нет: отказ программы с её сообщением.
+        let failure = refused(actions::pull_image(
+            &live.store,
+            &id,
+            "127.0.0.1:1/none:1",
+            None,
+        ));
+        assert_eq!(failure.reason, ContainerReason::Failed);
+        assert!(!failure.detail.is_empty());
+    }
+
+    /// Нет Docker и Podman — отказ с кодом, а не текст.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_server_without_containers_says_so() {
+        let _turn = firewall_server_turn();
+        let (live, id) = fw_server();
+        let failure = refused(lists::list_containers(&live.store, &id, None).map(|_| ()));
+        assert_eq!(
+            (failure.reason, failure.detail.as_str()),
+            (ContainerReason::Unavailable, "")
+        );
     }
 }

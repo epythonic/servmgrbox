@@ -42,13 +42,25 @@ fn classify(output: &ExecOutput) -> Probe {
     }
 }
 
+/// Находит среду контейнеров или возвращает текст ошибки, что её нет.
+pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+    find(client)?.map_err(|reasons| {
+        if reasons.is_empty() {
+            "Docker or Podman is not installed on this server".to_string()
+        } else {
+            format!("No usable container runtime is available. {reasons}")
+        }
+    })
+}
+
 /// Находит среду контейнеров и права для неё. Ответ помнит соединение.
 ///
 /// Среда, доступная пользователю напрямую, предпочитается той, что требует
-/// root, даже если та стоит первой.
-pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+/// root, даже если та стоит первой. Внутренняя ошибка — среды нет или она не
+/// отвечает: в ней ответы программ, а пустая строка значит, что программ нет.
+pub(crate) fn find(client: &mut SshClient) -> Result<Result<ContainerRuntime, String>, String> {
     if let Some(runtime) = client.container_runtime() {
-        return Ok(runtime.clone());
+        return Ok(Ok(runtime.clone()));
     }
     let capabilities = detect_capabilities(client)?;
     let mut needs_root = None;
@@ -76,7 +88,7 @@ pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String>
         match probe {
             Probe::Usable => {
                 client.remember_container_runtime(Some(runtime(false)));
-                return Ok(runtime(false));
+                return Ok(Ok(runtime(false)));
             }
             Probe::NeedsRoot => {
                 needs_root.get_or_insert(runtime(true));
@@ -86,16 +98,9 @@ pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String>
     }
     if let Some(runtime) = needs_root {
         client.remember_container_runtime(Some(runtime.clone()));
-        return Ok(runtime);
+        return Ok(Ok(runtime));
     }
-    if diagnostics.is_empty() {
-        Err("Docker or Podman is not installed on this server".to_string())
-    } else {
-        Err(format!(
-            "No usable container runtime is available. {}",
-            diagnostics.join("; ")
-        ))
-    }
+    Ok(Err(diagnostics.join("; ")))
 }
 
 /// Выполняет команду среды один раз с найденными правами. Код выхода не

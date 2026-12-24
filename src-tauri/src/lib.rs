@@ -1,6 +1,7 @@
 mod accounts;
 mod authorized_keys;
 mod compose;
+mod container_failure;
 mod container_runtime;
 mod containers;
 mod credentials;
@@ -23,6 +24,7 @@ mod paging;
 mod ports;
 mod processes;
 mod remote_write;
+mod script_output;
 mod services;
 mod ssh;
 mod storage;
@@ -98,6 +100,9 @@ pub(crate) enum AppError {
     FileFailed(file_failure::FileFailure),
     /// Отказ в действии со службой сервера; причину назначило приложение.
     ServiceFailed(services::ServiceFailure),
+    /// Отказ в действии с контейнером, образом, томом или сетью; причину
+    /// назначило приложение.
+    ContainerFailed(container_failure::ContainerFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -141,6 +146,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = services::ServiceFailure::parse(&value) {
             return AppError::ServiceFailed(failure);
+        }
+        if let Some(failure) = container_failure::ContainerFailure::parse(&value) {
+            return AppError::ContainerFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1055,6 +1063,201 @@ fn run_service_action(
     )?)
 }
 
+/// Все контейнеры сервера с их состоянием.
+#[tauri::command(async)]
+fn list_containers(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ResourceList<Container>, AppError> {
+    let operation_id = operation_id.as_deref();
+    Ok(containers::lists::list_containers(
+        &state.store,
+        &server_id,
+        operation_id,
+    )?)
+}
+
+/// Нагрузка работающих контейнеров.
+#[tauri::command(async)]
+fn read_container_load(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<Vec<ContainerLoad>, AppError> {
+    let operation_id = operation_id.as_deref();
+    Ok(containers::lists::read_load(
+        &state.store,
+        &server_id,
+        operation_id,
+    )?)
+}
+
+/// Все образы сервера.
+#[tauri::command(async)]
+fn list_images(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ResourceList<ContainerImage>, AppError> {
+    let operation_id = operation_id.as_deref();
+    Ok(containers::lists::list_images(
+        &state.store,
+        &server_id,
+        operation_id,
+    )?)
+}
+
+/// Все тома сервера.
+#[tauri::command(async)]
+fn list_volumes(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ResourceList<ContainerVolume>, AppError> {
+    let operation_id = operation_id.as_deref();
+    Ok(containers::lists::list_volumes(
+        &state.store,
+        &server_id,
+        operation_id,
+    )?)
+}
+
+/// Все сети контейнеров.
+#[tauri::command(async)]
+fn list_networks(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ResourceList<ContainerNetwork>, AppError> {
+    let operation_id = operation_id.as_deref();
+    Ok(containers::lists::list_networks(
+        &state.store,
+        &server_id,
+        operation_id,
+    )?)
+}
+
+/// Сведения о контейнере и последние строки его журнала.
+#[tauri::command(async)]
+fn read_container(
+    state: State<'_, AppState>,
+    server_id: String,
+    container: String,
+    operation_id: Option<String>,
+) -> Result<ContainerProfile, AppError> {
+    Ok(containers::profile::read_container(
+        &state.store,
+        &server_id,
+        &container,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Полное описание ресурса, со значениями переменных окружения.
+#[tauri::command(async)]
+fn inspect_resource(
+    state: State<'_, AppState>,
+    server_id: String,
+    kind: ResourceKind,
+    name: String,
+    operation_id: Option<String>,
+) -> Result<String, AppError> {
+    Ok(containers::profile::inspect_resource(
+        &state.store,
+        &server_id,
+        kind,
+        &name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Действие с контейнером; возвращает его состояние после.
+#[tauri::command(async)]
+fn run_container_action(
+    state: State<'_, AppState>,
+    server_id: String,
+    container: String,
+    action: ContainerAction,
+    operation_id: Option<String>,
+) -> Result<Option<Container>, AppError> {
+    Ok(containers::actions::run_container_action(
+        &state.store,
+        &server_id,
+        &container,
+        action,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Создаёт и запускает контейнер; возвращает его состояние.
+#[tauri::command(async)]
+fn create_container(
+    state: State<'_, AppState>,
+    server_id: String,
+    draft: ContainerDraft,
+    operation_id: Option<String>,
+) -> Result<Option<Container>, AppError> {
+    Ok(containers::create::create_container(
+        &state.store,
+        &server_id,
+        &draft,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Скачивает образ.
+#[tauri::command(async)]
+fn pull_image(
+    state: State<'_, AppState>,
+    server_id: String,
+    image: String,
+    operation_id: Option<String>,
+) -> Result<(), AppError> {
+    Ok(containers::actions::pull_image(
+        &state.store,
+        &server_id,
+        &image,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Создаёт том или сеть.
+#[tauri::command(async)]
+fn create_container_resource(
+    state: State<'_, AppState>,
+    server_id: String,
+    kind: ResourceKind,
+    name: String,
+    operation_id: Option<String>,
+) -> Result<(), AppError> {
+    Ok(containers::actions::create_resource(
+        &state.store,
+        &server_id,
+        kind,
+        &name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет образ, том или сеть.
+#[tauri::command(async)]
+fn remove_container_resource(
+    state: State<'_, AppState>,
+    server_id: String,
+    kind: ResourceKind,
+    name: String,
+    operation_id: Option<String>,
+) -> Result<(), AppError> {
+    Ok(containers::actions::remove_resource(
+        &state.store,
+        &server_id,
+        kind,
+        &name,
+        operation_id.as_deref(),
+    )?)
+}
+
 #[tauri::command(async)]
 fn get_docker(
     state: State<'_, AppState>,
@@ -1896,6 +2099,18 @@ pub fn run() {
             get_tunnel_statuses,
             start_tunnel,
             stop_tunnel,
+            list_containers,
+            read_container_load,
+            list_images,
+            list_volumes,
+            list_networks,
+            read_container,
+            inspect_resource,
+            run_container_action,
+            create_container,
+            pull_image,
+            create_container_resource,
+            remove_container_resource,
             get_docker,
             docker_action,
             container_exec,
@@ -1959,6 +2174,23 @@ mod tests {
         let inside = format!(
             "systemctl: SERVICE_FAILED:{}",
             r#"{"reason":"notFound","unit":"x.service","detail":"","profile":null}"#
+        );
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ в действии с контейнером доходит до интерфейса причиной, а не
+    /// текстом.
+    #[test]
+    fn a_container_failure_reaches_the_interface_with_its_reason() {
+        use container_failure::{ContainerFailure, ContainerReason};
+        let failure = ContainerFailure::new(ContainerReason::NameTaken, "web");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(sent["kind"], "containerFailed");
+        assert_eq!(sent["reason"], "nameTaken");
+        assert_eq!(sent["target"], "web");
+        let inside = format!(
+            "docker: CONTAINER_FAILED:{}",
+            r#"{"reason":"notFound","target":"x","detail":"","container":null}"#
         );
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
     }

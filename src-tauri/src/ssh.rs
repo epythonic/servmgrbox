@@ -44,6 +44,9 @@ pub(crate) const FILE_FAILED: &str = "FILE_FAILED:";
 /// Начало ошибки с причиной отказа в действии со службой
 /// (`services::ServiceFailure`).
 pub(crate) const SERVICE_FAILED: &str = "SERVICE_FAILED:";
+/// Начало ошибки с причиной отказа в действии с контейнером, образом, томом или
+/// сетью (`container_failure::ContainerFailure`).
+pub(crate) const CONTAINER_FAILED: &str = "CONTAINER_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -1704,12 +1707,13 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 8] = [
+const CONTROL_MARKERS: [&str; 9] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
     FILE_FAILED,
     SERVICE_FAILED,
+    CONTAINER_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -2466,6 +2470,32 @@ pub(crate) mod live_tests {
         (live, server.id, turn)
     }
 
+    /// Очередь к `sbx-docker`: тесты создают на нём контейнеры и удаляют их.
+    static DOCKER_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Сервер с настоящим Docker, чистый от прошлых тестов. `None` — сервера нет:
+    /// он запускается отдельной командой, потому что требует `--privileged`.
+    pub(crate) fn docker_server() -> Option<(Live, String, std::sync::MutexGuard<'static, ()>)> {
+        if TcpStream::connect(("127.0.0.1", 2226)).is_err() {
+            eprintln!(
+                "SKIPPED: start sbx-docker with ./scripts/alpine-ssh-test-servers.sh up-docker"
+            );
+            return None;
+        }
+        let turn = DOCKER_SERVER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = Live::new();
+        let server = live.trusted_server(2226);
+        with_client(&live.store, &server.id, None, |client, _| {
+            client.exec_ok(
+                "docker ps -aq | xargs -r docker rm -f; docker volume ls -q | xargs -r docker volume rm; docker network prune -f; docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -v '^alpine:3$' | xargs -r docker image rm; true",
+            )
+        })
+        .unwrap();
+        Some((live, server.id, turn))
+    }
+
     /// Хранилище с профилем `sbx-alpine-fw` и его идентификатор.
     pub(crate) fn fw_server() -> (Live, String) {
         let live = Live::new();
@@ -2530,15 +2560,29 @@ pub(crate) mod live_tests {
             std::fs::write(&self.known_hosts, lines.join("\n")).unwrap();
         }
 
-        /// Строка с настоящим ключом сервера этого типа.
+        /// Строка с настоящим ключом сервера этого типа. Ключ читается один раз
+        /// за прогон: соединения без входа OpenSSH тоже штрафует, и десяток
+        /// тестов сразу запирал бы сервер для остальных.
         fn real_line(&self, names: &str, port: u16, algorithm: &str) -> String {
+            type Keys = std::collections::HashMap<(u16, String), Vec<u8>>;
+            static KEYS: std::sync::LazyLock<std::sync::Mutex<Keys>> =
+                std::sync::LazyLock::new(Default::default);
+            let mut keys = KEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let key = keys
+                .entry((port, algorithm.to_string()))
+                .or_insert_with(|| Self::read_host_key(port, algorithm));
+            line(names, key)
+        }
+
+        /// Ключ сервера этого типа; вход не выполняется.
+        fn read_host_key(port: u16, algorithm: &str) -> Vec<u8> {
             let stream = TcpStream::connect(("127.0.0.1", port))
                 .expect("start the test servers: ./scripts/alpine-ssh-test-servers.sh up");
             let mut session = Session::new().unwrap();
             session.set_tcp_stream(stream);
             session.method_pref(MethodType::HostKey, algorithm).unwrap();
             session.handshake().unwrap();
-            line(names, session.host_key().unwrap().0)
+            session.host_key().unwrap().0.to_vec()
         }
     }
 

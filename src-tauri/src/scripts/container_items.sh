@@ -1,0 +1,64 @@
+# Контейнеры, образы, тома или сети Docker либо Podman строками JSON.
+#
+#   PROGRAM MARK SECTION LIMIT [ONLY]
+#
+# SECTION — containers, images, volumes или networks. LIMIT — сколько записей
+# напечатать не больше. ONLY — имя или полный идентификатор одного контейнера.
+# MARK — случайное слово из букв и цифр: им начинаются строки, которые делят
+# вывод на части, и текст программы подделать их не может.
+#
+#   MARK items    записи списка
+#   MARK states   для контейнеров: состояние каждого из `container inspect`
+#   MARK unused   для томов: имена тех, которыми не пользуется ни один контейнер
+#   MARK end
+#
+# Поля спрашиваются поимённо. На `{{json .}}` Podman отвечает в каждой версии
+# по-своему, а Docker считает размер каждого контейнера на диске.
+#
+# Коды выхода: 64 неверные аргументы, остальное — код программы, причина в
+# stderr. Ничего не меняет. Скрипт рассчитан на POSIX sh.
+runtime=$1
+mark=$2
+section=$3
+limit=$4
+only=${5-}
+case "$mark" in ''|*[!A-Za-z0-9]*) echo 'Invalid mark' >&2; exit 64 ;; esac
+case "$limit" in ''|*[!0-9]*) echo 'Invalid limit' >&2; exit 64 ;; esac
+case "$only" in *[!A-Za-z0-9_.-]*) echo 'Invalid container name' >&2; exit 64 ;; esac
+
+case "$section" in
+  containers)
+    items=$("$runtime" ps -a --no-trunc --format '{"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},"Ports":{{json .Ports}}}') || exit $?
+    if [ -n "$only" ]; then
+      items=$(printf '%s\n' "$items" | grep -F -e "\"ID\":\"$only\"" -e "\"Names\":\"$only\"")
+    fi
+    ;;
+  images)
+    items=$("$runtime" image ls --format '{"ID":{{json .ID}},"Repository":{{json .Repository}},"Tag":{{json .Tag}},"Size":{{json .Size}},"CreatedAt":{{json .CreatedAt}}}') || exit $?
+    ;;
+  volumes)
+    items=$("$runtime" volume ls --format '{"Name":{{json .Name}},"Driver":{{json .Driver}},"Mountpoint":{{json .Mountpoint}}}') || exit $?
+    ;;
+  networks)
+    # У сетей Podman нет области, а у Podman 3 и драйвера.
+    items=$("$runtime" network ls --format '{"ID":{{json .ID}},"Name":{{json .Name}},"Driver":{{json .Driver}},"Scope":{{json .Scope}}}' 2>/dev/null) ||
+      items=$("$runtime" network ls --format '{"ID":{{json .ID}},"Name":{{json .Name}},"Driver":{{json .Driver}}}' 2>/dev/null) ||
+      items=$("$runtime" network ls --format '{"ID":{{json .ID}},"Name":{{json .Name}}}') || exit $?
+    ;;
+  *) echo 'Unknown container resource section' >&2; exit 64 ;;
+esac
+items=$(printf '%s\n' "$items" | sed -n "1,${limit}p")
+
+printf '%s items\n%s\n' "$mark" "$items"
+if [ "$section" = containers ]; then
+  printf '%s states\n' "$mark"
+  # В идентификаторах только шестнадцатеричные цифры, поэтому без кавычек они
+  # безопасно расходятся на отдельные аргументы.
+  ids=$(printf '%s\n' "$items" | sed -n 's/^{"ID":"\([0-9a-f]*\)".*/\1/p')
+  # Контейнер мог исчезнуть после чтения списка: остальных это не касается.
+  [ -z "$ids" ] || "$runtime" container inspect --format '{"ID":{{json .Id}},"State":{{json .State}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"Project":{{json (index .Config.Labels "com.docker.compose.project")}}}' $ids 2>/dev/null || true
+elif [ "$section" = volumes ]; then
+  printf '%s unused\n' "$mark"
+  "$runtime" volume ls -q --filter dangling=true 2>/dev/null || true
+fi
+printf '%s end\n' "$mark"

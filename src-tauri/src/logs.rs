@@ -324,8 +324,18 @@ fn docker_logs_command(
     if let Some(since) = docker_since_shell_argument(since)? {
         command.push_str(&format!(" --since {since}"));
     }
-    command.push_str(&format!(" {}", quote_shell(container)));
+    // Строки, которые программа в контейнере написала в stderr, отдаются тоже
+    // через stderr: без перенаправления они пропали бы.
+    command.push_str(&format!(" {} 2>&1", quote_shell(container)));
     Ok(command)
+}
+
+/// Команда, которая читает последние строки журнала контейнера.
+pub(crate) fn container_log_command(runtime: &str, container: &str, lines: u32) -> String {
+    format!(
+        "{runtime} logs --tail {lines} {} 2>&1",
+        quote_shell(container)
+    )
 }
 
 /// Читает журнал сначала от пользователя соединения, при отказе — от root.
@@ -440,16 +450,16 @@ mod tests {
     }
 
     /// Команда журнала контейнера: число строк ограничено, значения
-    /// экранированы.
+    /// экранированы, stderr программы не теряется.
     #[test]
     fn container_logs_are_requested_with_limits() {
         assert_eq!(
             docker_logs_command("docker", "web", 0, None).unwrap(),
-            "docker logs --tail 1 'web'"
+            "docker logs --tail 1 'web' 2>&1"
         );
         assert_eq!(
             docker_logs_command("podman", "a b", 9000, Some("1 hour ago")).unwrap(),
-            "podman logs --tail 5000 --since '1h' 'a b'"
+            "podman logs --tail 5000 --since '1h' 'a b' 2>&1"
         );
         assert!(docker_logs_command("docker", "web", 5, Some("a\nb")).is_err());
     }
