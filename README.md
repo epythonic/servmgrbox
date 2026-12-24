@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files and the services are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services and the containers with their images, volumes and networks are already in Vue 3 and in two languages, while the other section views, Compose included, are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -159,6 +159,8 @@ To try things out, there are three disposable Alpine servers in Docker:
 
 In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `servmgrbox123`. The same command with `down` removes the servers.
 
+A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password.
+
 `npm run tauri build` makes an installer for the current system.
 
 ## Development
@@ -174,7 +176,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests agai
 ./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
 ```
 
-Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`.
+Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`; without `up-docker` the container tests are skipped and say so.
 
 The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
 
@@ -189,7 +191,7 @@ servmgrbox/
 ├── src/                      # interface
 │   ├── main.ts               # entry point
 │   ├── app/                  # shell: header, server tabs, section tree, palette, operation bar
-│   ├── features/             # sections in Vue: overview, files, services, server list, settings
+│   ├── features/             # sections in Vue: overview, files, services, containers, server list, settings
 │   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
 │   ├── styles/               # themes and base styles
 │   └── legacy/               # the old views and the bridge to them; they move to Vue one at a time
@@ -203,6 +205,8 @@ servmgrbox/
 │   │   ├── remote_write.rs   # safe replacement of files on a server
 │   │   ├── scripts/          # POSIX sh scripts that run on the server
 │   │   ├── file_failure.rs   # the reason an action on a file was refused
+│   │   ├── container_failure.rs  # the reason an action on a container was refused
+│   │   ├── script_output.rs  # splitting the output of a server script into parts
 │   │   ├── file_editor.rs    # file editor: reading and saving text files
 │   │   ├── file_transfer.rs  # uploading and downloading files and folders
 │   │   ├── cron_jobs.rs      # cron jobs
