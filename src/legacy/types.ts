@@ -1,13 +1,11 @@
 /** Состояние навигации и показа старых экранов. Бэкенд об этих типах не знает. */
 import type { RemoteCommand } from "../shared/lib/operation-queue";
 
-export type View = "terminal" | "processes" | "disk" | "docker" | "logs" | "network" | "cron" | "packages" | "accounts" | "administration" | "commands" | "tunnels";
+export type View = "terminal" | "processes" | "disk" | "compose" | "logs" | "network" | "cron" | "packages" | "accounts" | "administration" | "commands" | "tunnels";
 export type DiskTab = "mounts" | "files" | "dirs" | "docker" | "varlog";
-export type DockerSection = "containers" | "images" | "volumes" | "networks";
-export type ContainerPlatformTab = "runtime" | "compose";
 export type AdministrationTab = "firewall" | "keys" | "security" | "actions";
 export type ServerToolTab = AdministrationTab | "commands" | "tunnels";
-export type ModalKind = "server" | "docker" | "inspect" | "input-prompt" | "compose-scale" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "cron" | "user" | "user-password" | "package-details" | "command" | "tunnel" | null;
+export type ModalKind = "server" | "input-prompt" | "compose-scale" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "cron" | "user" | "user-password" | "package-details" | "command" | "tunnel" | null;
 export type MasterPasswordPromptMode = "setup" | "unlock";
 
 export type { HostKeyMismatch, HostKeyUnknown } from "../shared/lib/question-gate";

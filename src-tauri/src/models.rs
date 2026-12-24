@@ -731,90 +731,9 @@ pub struct ContainerDraft {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContainerInfo {
-    pub id: String,
-    pub name: String,
-    pub image: String,
-    pub state: String,
-    pub status: String,
-    pub ports: String,
-    pub cpu_percent: Option<f64>,
-    pub memory_usage_bytes: Option<u64>,
-    pub memory_limit_bytes: Option<u64>,
-    pub memory_percent: Option<f64>,
-    pub network_rx_bytes: Option<u64>,
-    pub network_tx_bytes: Option<u64>,
-    pub block_read_bytes: Option<u64>,
-    pub block_write_bytes: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerImage {
-    pub id: String,
-    pub repository: String,
-    pub tag: String,
-    pub size: String,
-    pub created: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerVolume {
-    pub name: String,
-    pub driver: String,
-    pub mountpoint: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerNetwork {
-    pub id: String,
-    pub name: String,
-    pub driver: String,
-    pub scope: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerPage {
-    pub runtime: String,
-    pub section: String,
-    pub containers: Vec<ContainerInfo>,
-    pub images: Vec<DockerImage>,
-    pub volumes: Vec<DockerVolume>,
-    pub networks: Vec<DockerNetwork>,
-    pub has_more: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ContainerExec {
     pub command: String,
     pub shell: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerCreateInput {
-    pub image: String,
-    pub name: Option<String>,
-    pub command: Option<String>,
-    #[serde(default)]
-    pub ports: Vec<String>,
-    #[serde(default)]
-    pub environment: Vec<String>,
-    #[serde(default)]
-    pub volumes: Vec<String>,
-    #[serde(default)]
-    pub networks: Vec<String>,
-    pub restart_policy: Option<String>,
-    #[serde(default)]
-    pub detached: bool,
-    #[serde(default)]
-    pub remove_on_exit: bool,
-    pub memory_limit: Option<String>,
-    pub cpu_limit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

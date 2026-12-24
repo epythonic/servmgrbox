@@ -404,14 +404,6 @@ pub(super) fn json_text(value: &Value, key: &str) -> String {
         .to_string()
 }
 
-/// Первое найденное поле: Docker и Podman называют их по-разному.
-pub(super) fn json_text_any(value: &Value, keys: &[&str]) -> String {
-    keys.iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_string()
-}
-
 /// Число из записи вида `1.5%`.
 pub(super) fn parse_percent(value: &str) -> Option<f64> {
     value.trim().trim_end_matches('%').parse().ok()

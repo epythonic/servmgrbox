@@ -44,7 +44,7 @@ describe("operations", () => {
     let fail: (error: unknown) => void = () => undefined;
     tauri.invoke.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
     tauri.invoke.mockResolvedValue(null);
-    const restart = runOperation("docker_action", { serverId: "a" });
+    const restart = runOperation("signal_process", { serverId: "a" });
     const id = operations.value.active[0]?.id ?? "";
     expect(workOf("a").length).toBe(1);
     expect(workOf("b")).toEqual([]);
@@ -52,7 +52,7 @@ describe("operations", () => {
     expect(tauri.invoke).toHaveBeenCalledWith("cancel_operation", { operationId: id });
     fail({ kind: "cancelled", message: "Operation cancelled" });
     await expect(restart).rejects.toThrow("Operation cancelled");
-    expect(operations.value.results).toMatchObject([{ command: "docker_action", outcome: "interrupted", serverId: "a" }]);
+    expect(operations.value.results).toMatchObject([{ command: "signal_process", outcome: "interrupted", serverId: "a" }]);
   });
 
   it("puts the progress of a transfer on its operation", async () => {

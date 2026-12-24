@@ -35,6 +35,15 @@
     units: [],
     /** Сведения о службах сверх обычных: имя → изменённые свойства. */
     profiles: {},
+    /** Контейнеры, образы, тома и сети «сервера»; чего в записи нет, добавляет `fake.container`. */
+    containers: [],
+    images: [],
+    volumes: [],
+    networks: [],
+    /** Нагрузка работающих контейнеров: идентификатор → [процессор, байты памяти]. */
+    load: {},
+    /** Сведения о контейнерах сверх обычных: имя → изменённые свойства. */
+    containerProfiles: {},
     keys: [],
     cron: [],
     /** Сохранённые команды. */
@@ -121,6 +130,29 @@
         { name: "silent.service", active: "inactive", sub: "dead", autostart: null },
       ];
     },
+    /** Две вкладки на «Контейнерах» и контейнер в каждом состоянии. */
+    containers: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }, { serverId: "s2", section: "containers" }], activeServerId: "s1" };
+      const started = Math.floor(Date.now() / 1000) - 3 * 3600;
+      fake.containers = [
+        { name: "web", image: "nginx:1.27", startedAt: started, ports: ["0.0.0.0:8080->80/tcp"], health: "healthy", project: "shop", restartPolicy: "unless-stopped" },
+        { name: "db", image: "postgres:17", startedAt: started, health: "unhealthy", project: "shop" },
+        { name: "loop", image: "broken:1", state: "restarting", exitCode: 3, restartPolicy: "always" },
+        { name: "job", image: "backup:1", state: "exited", exitCode: 7 },
+        { name: "old", image: "nginx:1.20", state: "exited", exitCode: 143 },
+        { name: "idle", image: "redis:7", state: "paused", startedAt: started },
+        { name: "fresh", image: "redis:7", state: "created" },
+        { name: "odd", image: "odd:1", state: "other", stateRaw: "hibernating" },
+      ];
+      fake.load = { web: [1.5, 40 * 1024 ** 2] };
+      fake.images = [
+        { id: "aaa111", repository: "nginx", tag: "1.27", sizeBytes: 190_000_000, createdAt: 1700000000 },
+        { id: "aaa111", repository: "nginx", tag: "stable", sizeBytes: 190_000_000, createdAt: 1700000000 },
+        { id: "bbb222", repository: null, tag: null, sizeBytes: null, createdAt: null },
+      ];
+      fake.volumes = [{ name: "pgdata", driver: "local", mountpoint: "/var/lib/docker/volumes/pgdata/_data", inUse: true }, { name: "stale", driver: "local", mountpoint: null, inUse: false }];
+      fake.networks = [{ id: "0123456789abcdef", name: "bridge", driver: "bridge", scope: "local", builtin: true }, { id: "fedcba9876543210", name: "shop_default", driver: "bridge", scope: "local", builtin: false }];
+    },
     /** Две вкладки на «Файлах» и папка /srv со всем, что бывает в папке: скрытое, ссылки, чужой владелец, закрытая папка. */
     files: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "files" }, { serverId: "s2", section: "files" }], activeServerId: "s1" };
@@ -136,6 +168,7 @@
       fake.files["/srv/.profile"] = { content: "", sha: "sha-p", lineEnding: "lf" };
       fake.folderFailures["/srv/locked"] = "permissionDenied";
     },
+    bareContainers: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }], activeServerId: "s1" }; },
     bareFiles: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "files" }], activeServerId: "s1" }; },
   };
   seeds[new URLSearchParams(location.search).get("seed")]?.();
@@ -193,6 +226,16 @@
   };
   /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
   fake.serviceFailure = (reason, unit, detail = "", profile = null) => ({ kind: "serviceFailed", reason, unit, detail, profile });
+  /** Контейнер «сервера» в том виде, в каком его отдаёт бэкенд; идентификатор — имя, дополненное нулями. */
+  fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, ports: [], restartPolicy: null, project: null, ...given });
+  /** Ищет контейнер по имени или идентификатору; чего нет, на то отказ. */
+  fake.findContainer = (target) => {
+    const found = fake.containers.find((item) => item.name === target || fake.container(item).id === target);
+    if (!found) throw fake.containerFailure("notFound", target);
+    return found;
+  };
+  /** Отказ в действии с ресурсом в том виде, в каком его отдаёт бэкенд. */
+  fake.containerFailure = (reason, target, detail = "", container = null) => ({ kind: "containerFailed", reason, target, detail, container });
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
 
@@ -308,11 +351,60 @@
       if (action === "disable") unit.autostart = "disabled";
       return fake.profile(service);
     },
+    list_containers: () => ({ runtime: "docker", items: fake.containers.map(fake.container), truncated: false }),
+    list_images: () => ({ runtime: "docker", items: structuredClone(fake.images), truncated: false }),
+    list_volumes: () => ({ runtime: "docker", items: structuredClone(fake.volumes), truncated: false }),
+    list_networks: () => ({ runtime: "docker", items: structuredClone(fake.networks), truncated: false }),
+    read_container_load: () => Object.entries(fake.load).map(([name, [cpuPercent, memoryUsageBytes]]) => ({ id: name.padEnd(12, "0"), cpuPercent, memoryUsageBytes, memoryPercent: null, memoryLimitBytes: null })),
+    read_container: ({ container }) => {
+      const found = fake.container(fake.findContainer(container));
+      return {
+        container: found, command: "nginx -g 'daemon off;'", mounts: [{ source: "pgdata", destination: "/data", readOnly: false }, { source: "/srv", destination: "/srv", readOnly: true }], networks: ["shop_default"],
+        environment: ["PATH", "SECRET"], memoryLimitBytes: null, cpuLimit: "0.5", journal: ["started", "[error] written to stderr"], journalError: null, ...fake.containerProfiles[found.name],
+      };
+    },
+    inspect_resource: ({ kind, name }) => JSON.stringify([{ kind, name, Env: ["SECRET=hunter2"] }], null, 2),
+    run_container_action: ({ container, action }) => {
+      const found = fake.findContainer(container);
+      if (action === "remove") {
+        fake.containers = fake.containers.filter((item) => item !== found);
+        return null;
+      }
+      if (action === "stop") Object.assign(found, { state: "exited", exitCode: 143, health: null });
+      else if (action === "pause") found.state = "paused";
+      else Object.assign(found, { state: "running", exitCode: null, startedAt: Math.floor(Date.now() / 1000) });
+      return fake.container(found);
+    },
+    create_container: ({ draft }) => {
+      if (fake.containers.some((item) => item.name === draft.name)) throw fake.containerFailure("nameTaken", draft.name);
+      const created = { name: draft.name || "eager_bell", image: draft.image, ports: draft.ports };
+      fake.containers.push(created);
+      return fake.container(created);
+    },
+    pull_image: ({ image }) => { const [repository, tag = "latest"] = image.split(":"); fake.images.push({ id: "ccc333", repository, tag, sizeBytes: 1000, createdAt: 1700000000 }); return null; },
+    create_container_resource: ({ kind, name }) => {
+      const list = kind === "volume" ? fake.volumes : fake.networks;
+      if (list.some((item) => item.name === name)) throw fake.containerFailure("nameTaken", name);
+      list.push(kind === "volume" ? { name, driver: "local", mountpoint: null, inUse: false } : { id: "1".repeat(64), name, driver: "bridge", scope: "local", builtin: false });
+      return null;
+    },
+    // Как настоящий бэкенд: том, которым пользуются, остаётся, а образ удаляется по имени с меткой.
+    remove_container_resource: ({ kind, name }) => {
+      if (kind === "volume" && fake.volumes.find((item) => item.name === name)?.inUse) throw fake.containerFailure("inUse", name, `remove ${name}: volume is in use`);
+      if (kind === "image") fake.images = fake.images.filter((item) => (item.repository ? `${item.repository}:${item.tag}` : item.id) !== name);
+      if (kind === "volume") fake.volumes = fake.volumes.filter((item) => item.name !== name);
+      if (kind === "network") fake.networks = fake.networks.filter((item) => item.name !== name);
+      return null;
+    },
+    container_exec: ({ container }) => ({ command: `exec docker exec -it '${fake.findContainer(container).name}' '/bin/sh'`, shell: "/bin/sh" }),
+    get_compose_projects: () => [{ name: "shop", path: "/srv/shop/compose.yml", services: ["web", "db"], running: 2, topology: [], environment: [] }],
     get_saved_commands: () => structuredClone(fake.commands),
     run_saved_command: ({ serverId, command }) => ({ serverId, serverName: fake.servers.find((server) => server.id === serverId)?.name ?? "", stdout: `output of ${command} on ${serverId}`, stderr: "", exitCode: 0 }),
     get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,
+    start_log_stream: ({ request }) => ({ sessionId: request.sessionId }),
+    close_log_stream: () => null,
     terminal_input: () => null,
     terminal_resize: () => null,
     get_cron_jobs: () => fake.cron.map((job) => ({ ...job })),

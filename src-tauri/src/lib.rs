@@ -1259,42 +1259,6 @@ fn remove_container_resource(
 }
 
 #[tauri::command(async)]
-fn get_docker(
-    state: State<'_, AppState>,
-    server_id: String,
-    section: String,
-    offset: usize,
-    limit: usize,
-    operation_id: Option<String>,
-) -> Result<DockerPage, AppError> {
-    Ok(containers::docker_snapshot(
-        &state.store,
-        &server_id,
-        &section,
-        offset,
-        limit,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn docker_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    action: String,
-    target: String,
-    operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(containers::docker_action(
-        &state.store,
-        &server_id,
-        &action,
-        &target,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
 fn container_exec(
     state: State<'_, AppState>,
     server_id: String,
@@ -1305,53 +1269,6 @@ fn container_exec(
         &state.store,
         &server_id,
         &container,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn docker_inspect(
-    state: State<'_, AppState>,
-    server_id: String,
-    target: String,
-    kind: String,
-    operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(containers::docker_inspect(
-        &state.store,
-        &server_id,
-        &target,
-        &kind,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn docker_pull(
-    state: State<'_, AppState>,
-    server_id: String,
-    image: String,
-    operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(containers::docker_pull(
-        &state.store,
-        &server_id,
-        &image,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn docker_create(
-    state: State<'_, AppState>,
-    server_id: String,
-    input: DockerCreateInput,
-    operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(containers::docker_create(
-        &state.store,
-        &server_id,
-        &input,
         operation_id.as_deref(),
     )?)
 }
@@ -2111,12 +2028,7 @@ pub fn run() {
             pull_image,
             create_container_resource,
             remove_container_resource,
-            get_docker,
-            docker_action,
             container_exec,
-            docker_inspect,
-            docker_pull,
-            docker_create,
             get_logs,
             get_log_files,
             start_log_stream,

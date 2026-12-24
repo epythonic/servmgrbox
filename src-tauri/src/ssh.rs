@@ -2545,6 +2545,7 @@ pub(crate) mod live_tests {
             let draft = serde_json::from_value(json!({
                 "name": format!("{username} on port {port}"), "host": "127.0.0.1",
                 "username": username, "port": port, "password": "servmgrbox123",
+                "sudoPassword": "servmgrbox123",
             }))
             .unwrap();
             self.store.save_server(&draft).unwrap()

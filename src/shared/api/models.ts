@@ -541,57 +541,6 @@ export interface ContainerFailure {
   container: Container | null;
 }
 
-export interface ContainerInfo {
-  id: string;
-  name: string;
-  image: string;
-  state: string;
-  status: string;
-  ports: string;
-  cpuPercent?: number;
-  memoryUsageBytes?: number;
-  memoryLimitBytes?: number;
-  memoryPercent?: number;
-  networkRxBytes?: number;
-  networkTxBytes?: number;
-  blockReadBytes?: number;
-  blockWriteBytes?: number;
-}
-
-export interface DockerImage {
-  id: string;
-  repository: string;
-  tag: string;
-  size: string;
-  created: string;
-}
-
-export interface DockerVolume {
-  name: string;
-  driver: string;
-  mountpoint: string;
-}
-
-export interface DockerNetwork {
-  id: string;
-  name: string;
-  driver: string;
-  scope: string;
-}
-
-export interface DockerSnapshot {
-  runtime: string;
-  containers: ContainerInfo[];
-  images: DockerImage[];
-  volumes: DockerVolume[];
-  networks: DockerNetwork[];
-}
-
-export interface DockerPage extends DockerSnapshot {
-  section: "containers" | "images" | "volumes" | "networks";
-  hasMore: boolean;
-}
-
 export interface PortInfo {
   protocol: string;
   state: string;

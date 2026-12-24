@@ -3,18 +3,16 @@
  * Разделов, которые уже показывает каркас (`src/app/screens.ts`), здесь нет.
  */
 import type { SectionId } from "../shared/sections";
-import type { AdministrationTab, ContainerPlatformTab, DockerSection, View } from "./types";
+import type { AdministrationTab, View } from "./types";
 
 /** Старый экран и вкладки внутри него. */
 export interface LegacyLocation {
   view: View;
-  dockerTab?: DockerSection;
-  containerPlatformTab?: ContainerPlatformTab;
   administrationTab?: AdministrationTab;
 }
 
 /** Разделы, которые ещё показывает старый код. */
-type LegacySection = Exclude<SectionId, "overview" | "files" | "services">;
+type LegacySection = Exclude<SectionId, "overview" | "files" | "services" | "containers" | "images" | "volumes" | "container-networks">;
 
 const locations: Record<LegacySection, LegacyLocation> = {
   terminal: { view: "terminal" },
@@ -23,11 +21,7 @@ const locations: Record<LegacySection, LegacyLocation> = {
   packages: { view: "packages" },
   maintenance: { view: "administration", administrationTab: "actions" },
   disk: { view: "disk" },
-  containers: { view: "docker", containerPlatformTab: "runtime", dockerTab: "containers" },
-  images: { view: "docker", containerPlatformTab: "runtime", dockerTab: "images" },
-  volumes: { view: "docker", containerPlatformTab: "runtime", dockerTab: "volumes" },
-  "container-networks": { view: "docker", containerPlatformTab: "runtime", dockerTab: "networks" },
-  compose: { view: "docker", containerPlatformTab: "compose" },
+  compose: { view: "compose" },
   sockets: { view: "network" },
   firewall: { view: "administration", administrationTab: "firewall" },
   tunnels: { view: "tunnels" },
@@ -55,8 +49,6 @@ export function sectionOf(current: Required<LegacyLocation>): SectionId {
     const location = locations[id];
     if (location.view !== current.view) continue;
     if (location.administrationTab && location.administrationTab !== current.administrationTab) continue;
-    if (location.containerPlatformTab && location.containerPlatformTab !== current.containerPlatformTab) continue;
-    if (location.dockerTab && location.dockerTab !== current.dockerTab) continue;
     return id;
   }
   throw new Error(`No section shows the old screen ${current.view}`);

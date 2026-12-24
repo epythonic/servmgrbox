@@ -103,15 +103,15 @@ describe("reads", () => {
     const { queue } = setup();
     void queue.run("get_overview", { serverId: "a" }, { slot: "overview:a", background: true }).catch(() => undefined);
     void queue.run("list_services", { serverId: "a" }, { slot: "screen" }).catch(() => undefined);
-    void queue.run("docker_action", { serverId: "a" }, { background: true }).catch(() => undefined);
+    void queue.run("signal_process", { serverId: "a" }, { background: true }).catch(() => undefined);
     expect(queue.view().active.map((operation) => operation.background ?? false)).toEqual([true, false, false]);
   });
 
   it("does not touch an action, and an action does not touch a read", async () => {
     const { queue, cancelled, calls } = setup();
-    const action = queue.run("docker_action", { serverId: "a" });
+    const action = queue.run("signal_process", { serverId: "a" });
     const read = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
-    void queue.run("docker_action", { serverId: "b" });
+    void queue.run("signal_process", { serverId: "b" });
     expect(cancelled).toEqual([]);
     calls[1]?.answer(["nginx"]);
     calls[0]?.answer("restarted");
@@ -165,35 +165,35 @@ describe("reads", () => {
 describe("actions", () => {
   it("run one at a time on a server, in the order they were started", async () => {
     const { queue, calls, sent, states } = setup();
-    const stop = queue.run("docker_action", { serverId: "a", action: "stop" });
-    const remove = queue.run("docker_action", { serverId: "a", action: "remove" });
-    expect(states()).toEqual(["docker_action:running", "docker_action:queued"]);
-    expect(sent("docker_action").length).toBe(1);
+    const stop = queue.run("signal_process", { serverId: "a", action: "stop" });
+    const remove = queue.run("signal_process", { serverId: "a", action: "remove" });
+    expect(states()).toEqual(["signal_process:running", "signal_process:queued"]);
+    expect(sent("signal_process").length).toBe(1);
 
     calls[0]?.answer("stopped");
     await stop;
-    expect(sent("docker_action").map((call) => call.args.action)).toEqual(["stop", "remove"]);
+    expect(sent("signal_process").map((call) => call.args.action)).toEqual(["stop", "remove"]);
     calls[1]?.answer("removed");
     await expect(remove).resolves.toBe("removed");
   });
 
   it("do not wait for another server or for long work", () => {
     const { queue, calls } = setup();
-    void queue.run("docker_action", { serverId: "a" });
-    void queue.run("docker_action", { serverId: "b" });
+    void queue.run("signal_process", { serverId: "a" });
+    void queue.run("signal_process", { serverId: "b" });
     void queue.run("package_action", { serverId: "a" });
-    expect(calls.map((call) => call.command)).toEqual(["docker_action", "docker_action", "package_action"]);
+    expect(calls.map((call) => call.command)).toEqual(["signal_process", "signal_process", "package_action"]);
   });
 
   it("go on after an earlier one failed, and the failure stays in the results", async () => {
     const { queue, calls, outcomes } = setup();
-    const first = queue.run("docker_action", { serverId: "a" });
-    const second = queue.run("docker_action", { serverId: "a" });
+    const first = queue.run("signal_process", { serverId: "a" });
+    const second = queue.run("signal_process", { serverId: "a" });
     calls[0]?.fail(new Error("unit not found"));
     await expect(first).rejects.toThrow("unit not found");
     calls[1]?.answer("ok");
     await expect(second).resolves.toBe("ok");
-    expect(outcomes()).toEqual(["docker_action:done", "docker_action:failed"]);
+    expect(outcomes()).toEqual(["signal_process:done", "signal_process:failed"]);
     expect(queue.recorded(await first.catch((error: unknown) => error))).toBe(true);
     expect(queue.recorded(new Error("unit not found"))).toBe(false);
     expect(queue.recordedServer(await first.catch((error: unknown) => error))).toBe("a");
@@ -203,7 +203,7 @@ describe("actions", () => {
 
   it("get the operation id the backend cancels by", () => {
     const { queue, calls } = setup();
-    void queue.run("docker_action", { serverId: "a" });
+    void queue.run("signal_process", { serverId: "a" });
     expect(calls[0]?.args).toEqual({ serverId: "a", operationId: "op-1" });
   });
 
@@ -222,7 +222,7 @@ describe("actions", () => {
 
   it("are called interrupted when the backend only says it stopped the command", async () => {
     const { queue, cancelled, calls, outcomes } = setup();
-    const restart = queue.run("docker_action", { serverId: "a" });
+    const restart = queue.run("signal_process", { serverId: "a" });
     queue.cancel("op-1");
     queue.cancel("op-1");
     expect(cancelled).toEqual(["op-1"]);
@@ -231,7 +231,7 @@ describe("actions", () => {
     calls[0]?.fail(backendCancelled);
     await expect(restart).rejects.toBeInstanceOf(OperationCancelledError);
     await expect(restart).rejects.toMatchObject({ outcome: "interrupted" });
-    expect(outcomes()).toEqual(["docker_action:interrupted"]);
+    expect(outcomes()).toEqual(["signal_process:interrupted"]);
     expect(queue.view().results[0]?.seen).toBe(false);
   });
 
@@ -285,11 +285,11 @@ describe("the queue of a server", () => {
 describe("results", () => {
   it("keep every failure and only the latest quiet outcomes", async () => {
     const { queue, calls } = setup();
-    const failed = queue.run("docker_action", { serverId: "a" });
+    const failed = queue.run("signal_process", { serverId: "a" });
     calls[0]?.fail(new Error("boom"));
     await failed.catch(() => undefined);
     for (let index = 0; index < keptQuietResults + 5; index += 1) {
-      const done = queue.run("docker_action", { serverId: "a" });
+      const done = queue.run("signal_process", { serverId: "a" });
       calls.at(-1)?.answer("ok");
       await done;
     }
@@ -300,7 +300,7 @@ describe("results", () => {
 
   it("are marked seen, dismissed one by one or all at once", async () => {
     const { queue, calls } = setup();
-    const failed = queue.run("docker_action", { serverId: "a" });
+    const failed = queue.run("signal_process", { serverId: "a" });
     calls[0]?.fail(new Error("boom"));
     await failed.catch(() => undefined);
     queue.report({ serverId: "b", message: "The key file changed on the server.", failed: true });
