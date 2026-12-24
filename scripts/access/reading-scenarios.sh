@@ -34,9 +34,12 @@ cat > /usr/bin/fakeall <<'FAKE'
 echo "$*" >> /tmp/asked
 case "$*" in
   *'{{json .}}'*) echo 'the size of every container would be counted' >&2; exit 1 ;;
+  "ps -aq"*) printf 'aa\nbb\n' ;;
   "ps -a"*) [ ! -e /tmp/closed ] || { echo 'permission denied' >&2; exit 1; }
     echo '{"ID":"aa","Names":"web","Image":"MARK end","Ports":""}'; echo '{"ID":"bb","Names":"webby","Image":"x","Ports":""}'; echo '{"ID":"cc","Names":"gone","Image":"x","Ports":""}' ;;
-  "container inspect"*) echo '{"ID":"aa","State":{"Status":"running"}}'; echo 'no such container: cc' >&2; exit 1 ;;
+  "container inspect"*) [ ! -e /tmp/broken ] || { echo '{"ID":'; echo "can't evaluate field Id" >&2; exit 125; }
+    for id; do case $id in aa|bb) echo "{\"ID\":\"$id\",\"State\":{\"Status\":\"running\"}}" ;; cc) missing=1 ;; esac; done
+    [ -z "$missing" ] || { echo 'no such container: cc' >&2; exit 1; } ;;
   "volume ls -q"*) echo old ;;
   "volume ls"*) echo '{"Name":"db","Driver":"local"}'; echo '{"Name":"old","Driver":"local"}' ;;
   "network ls"*.Scope*) echo "can't evaluate field Scope" >&2; exit 125 ;;
@@ -52,7 +55,7 @@ all() { : > /tmp/asked; sh -s -- fakeall "$@" <$I >/tmp/out 2>/tmp/err; echo $?;
 of() { awk -v name="$1" '/^M1 / { on = ($2 == name); next } on' /tmp/out; }
 expect "exit status" 0 "$(all M1 containers 10)"
 expect "every container" "web webby gone" "$(of items | sed 's/.*Names":"\([^"]*\).*/\1/' | paste -s -d ' ' -)"
-expect "a vanished one spoils nothing" 1 "$(of states | grep -c running)"
+expect "a vanished one spoils nothing" 2 "$(of states | grep -c running)"
 expect "all states at once" 1 "$(grep -c '^container inspect .* aa bb cc$' /tmp/asked)"
 expect "the end is marked" "M1 end" "$(tail -1 /tmp/out)"
 expect "nothing in stderr" "" "$(cat /tmp/err)"
@@ -72,6 +75,11 @@ touch /tmp/podman3
 expect "networks of Podman 3" 0 "$(all M1 networks 10)"
 expect "without it" '{"ID":"1","Name":"podman"}' "$(of items)"
 rm /tmp/podman3
+touch /tmp/broken
+expect "states that cannot be read are a failure" 125 "$(all M1 containers 10)"
+expect "with its reason" 1 "$(grep -c "can't evaluate" /tmp/err)"
+expect "and not an empty list" "" "$(cat /tmp/out)"
+rm /tmp/broken
 touch /tmp/closed
 expect "a failure keeps its status" 1 "$(all M1 containers 10)"
 expect "and its reason" "permission denied" "$(cat /tmp/err)"

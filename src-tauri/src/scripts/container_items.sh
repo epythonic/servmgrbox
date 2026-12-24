@@ -26,6 +26,11 @@ case "$mark" in ''|*[!A-Za-z0-9]*) echo 'Invalid mark' >&2; exit 64 ;; esac
 case "$limit" in ''|*[!0-9]*) echo 'Invalid limit' >&2; exit 64 ;; esac
 case "$only" in *[!A-Za-z0-9_.-]*) echo 'Invalid container name' >&2; exit 64 ;; esac
 
+# inspect_states ID...: состояние каждого контейнера строкой JSON
+inspect_states() {
+  "$runtime" container inspect --format '{"ID":{{json .ID}},"State":{{json .State}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"Project":{{json (index .Config.Labels "com.docker.compose.project")}}}' "$@"
+}
+
 case "$section" in
   containers)
     items=$("$runtime" ps -a --no-trunc --format '{"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},"Ports":{{json .Ports}}}') || exit $?
@@ -49,14 +54,30 @@ case "$section" in
 esac
 items=$(printf '%s\n' "$items" | sed -n "1,${limit}p")
 
-printf '%s items\n%s\n' "$mark" "$items"
 if [ "$section" = containers ]; then
-  printf '%s states\n' "$mark"
   # В идентификаторах только шестнадцатеричные цифры, поэтому без кавычек они
   # безопасно расходятся на отдельные аргументы.
   ids=$(printf '%s\n' "$items" | sed -n 's/^{"ID":"\([0-9a-f]*\)".*/\1/p')
-  # Контейнер мог исчезнуть после чтения списка: остальных это не касается.
-  [ -z "$ids" ] || "$runtime" container inspect --format '{"ID":{{json .Id}},"State":{{json .State}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"Project":{{json (index .Config.Labels "com.docker.compose.project")}}}' $ids 2>/dev/null || true
+  states=
+  if [ -n "$ids" ]; then
+    # `.ID`, а не `.Id`: второго имени Podman не знает.
+    states=$(inspect_states $ids 2>/dev/null) || {
+      # Контейнер мог исчезнуть после чтения списка: остальных это не касается,
+      # их состояния напечатаны. Любая другая ошибка — сбой чтения, и пустым
+      # списком он выглядеть не должен.
+      present=$("$runtime" ps -aq --no-trunc) || exit $?
+      for id in $ids; do
+        case "$states" in *"\"ID\":\"$id\""*) continue ;; esac
+        case "$present" in *"$id"*) inspect_states "$id" >/dev/null || exit $? ;; esac
+      done
+    }
+  fi
+fi
+
+printf '%s items\n%s\n' "$mark" "$items"
+if [ "$section" = containers ]; then
+  printf '%s states\n' "$mark"
+  printf '%s\n' "$states"
 elif [ "$section" = volumes ]; then
   printf '%s unused\n' "$mark"
   "$runtime" volume ls -q --filter dangling=true 2>/dev/null || true
