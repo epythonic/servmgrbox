@@ -3,14 +3,19 @@
 use super::actions::{check_existing, check_name, noun, Session};
 use super::lists::{json_text, runtime_of};
 use crate::container_failure::{ContainerFailure, ContainerReason};
-use crate::container_runtime::run_container_log_command;
+use crate::container_runtime::{self, run_container_log_command};
 use crate::models::*;
-use crate::ssh::{error_text, quote_shell, with_client};
+use crate::ssh::{command_error, error_text, quote_shell, with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
 use serde_json::Value;
 
 /// Сколько последних строк журнала показывают сведения.
 const JOURNAL_LINES: u32 = 200;
+/// Предел чтения журнала. Docker делит записи по 16 КБ, и двести таких сюда
+/// помещаются: иначе пропал бы конец, ради которого журнал и открывают.
+const JOURNAL_READ_BYTES: usize = 4 * 1024 * 1024;
+/// Сколько байт журнала, считая с конца, уходит в интерфейс.
+const JOURNAL_SHOWN_BYTES: usize = 1024 * 1024;
 
 /// Сведения о контейнере и последние строки его журнала. Ничего не меняет.
 ///
@@ -29,18 +34,29 @@ pub fn read_container(
             ContainerFailure::new(ContainerReason::NotFound, container).into_error()
         })?;
         let program = session.runtime.program.clone();
-        let mut read = |command: String| {
-            run_container_log_command(session.client, profile, store, &session.runtime, &command)
-        };
-        let description = read(format!(
-            "{program} container inspect -- {}",
-            quote_shell(container)
-        ))?;
-        let journal = read(crate::logs::container_log_command(
-            &program,
-            container,
-            JOURNAL_LINES,
-        ));
+        let description = run_container_log_command(
+            session.client,
+            profile,
+            store,
+            &session.runtime,
+            &format!("{program} container inspect -- {}", quote_shell(container)),
+        )?;
+        let journal = container_runtime::run(
+            session.client,
+            profile,
+            store,
+            &session.runtime,
+            &crate::logs::container_log_command(&program, container, JOURNAL_LINES),
+            Some(JOURNAL_READ_BYTES),
+            COMMAND_TIMEOUT,
+        )
+        .and_then(|output| {
+            if output.exit_code == 0 {
+                Ok(output.stdout)
+            } else {
+                Err(command_error(&output))
+            }
+        });
         session.client.check_cancelled()?;
         let mut result = parse_profile(found, &description).ok_or_else(|| {
             let detail = "The description of the container could not be read".to_string();
@@ -48,11 +64,28 @@ pub fn read_container(
             ContainerFailure { detail, ..failure }.into_error()
         })?;
         match journal {
-            Ok(text) => result.journal = Some(text.lines().map(str::to_string).collect()),
+            Ok(text) => result.journal = Some(last_lines(&text, JOURNAL_SHOWN_BYTES)),
             Err(error) => result.journal_error = Some(error_text(&error)),
         }
         Ok(result)
     })
+}
+
+/// Последние строки текста, которые вместе не длиннее `limit` байт. Самая
+/// последняя есть всегда, хотя бы своим концом.
+fn last_lines(text: &str, limit: usize) -> Vec<String> {
+    let mut start = text.len().saturating_sub(limit);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
+    let whole = start == 0 || text[..start].ends_with('\n');
+    // Первая строка разрезана; если она не единственная, она не нужна.
+    let kept = match tail.trim_end_matches('\n').split_once('\n') {
+        Some((_, rest)) if !whole => rest,
+        _ => tail,
+    };
+    kept.lines().map(str::to_string).collect()
 }
 
 /// Полное описание ресурса в том виде, в каком его печатает программа. В нём
@@ -182,7 +215,9 @@ mod tests {
             health: None,
             started_at: None,
             finished_at: None,
+            running_seconds: None,
             exit_code: None,
+            out_of_memory: false,
             ports: Vec::new(),
             restart_policy: None,
             project: None,
@@ -247,6 +282,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(podman.command.as_deref(), Some("/entry x"));
+    }
+
+    /// Длинный журнал теряет начало, а не конец; буквы не разрезаются.
+    #[test]
+    fn a_long_journal_keeps_its_end() {
+        assert_eq!(last_lines("a\nb\n", 100), ["a", "b"]);
+        assert_eq!(last_lines("first\nsecond\nlast\n", 11), ["last"]);
+        assert_eq!(last_lines("first\nsecond\nlast\n", 12), ["second", "last"]);
+        assert_eq!(last_lines("ошибка", 5), ["ка"]);
+        assert!(last_lines("", 5).is_empty());
     }
 
     /// Предел, заданный квотой, — тоже предел.

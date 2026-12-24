@@ -3,7 +3,7 @@
  * одно выполнение на сервере и итог словами. Сервер и ресурс запоминаются в
  * момент нажатия: что бы ни открыли потом, действие относится к ним.
  */
-import type { Container, ContainerAction, ContainerDraft, ContainerExec } from "@/shared/api/models";
+import type { Container, ContainerAction, ContainerExec, ContainerOutcome } from "@/shared/api/models";
 import { runOperation } from "@/shared/api/operations";
 import { i18n } from "@/shared/i18n";
 import { describeContainerFailure, isContainerFailure } from "@/shared/lib/container-failure";
@@ -11,6 +11,7 @@ import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import type { SectionTarget } from "@/shared/sections";
 import { confirmAction, type ConfirmRequest } from "@/shared/ui/confirm";
 import type { ResourceSection } from "./containers";
+import { draftOf, type CreationForm } from "./creation";
 import { useContainers, type Notice } from "./store";
 
 /** Ресурс, у которого, кроме создания и удаления, действий нет. */
@@ -31,11 +32,11 @@ export function questionFor(container: Container, action: ContainerAction): Conf
   };
 }
 
-/** Состояние контейнера словами вместе с кодом завершения. */
+/** Состояние контейнера словами вместе с кодом завершения и нехваткой памяти. */
 export function stateText(container: Container): string {
   const { t } = i18n.global;
   const state = container.state === "other" ? container.stateRaw ?? t("containers.state.other") : t(`containers.state.${container.state}`);
-  return container.exitCode === null ? state : `${state}, ${t("containers.code", { code: container.exitCode })}`;
+  return [state, ...(container.exitCode === null ? [] : [t("containers.code", { code: container.exitCode })]), ...(container.outOfMemory ? [t("containers.outOfMemory")] : [])].join(", ");
 }
 
 /** Абзацы объяснения ошибки: причина по коду, состояние контейнера и сообщение программы как есть. */
@@ -51,14 +52,22 @@ export function failureLines(error: unknown): string[] {
   ];
 }
 
+/** Что сказать о действии, после которого состояние не прочиталось: оно выполнено, и повторять его нельзя. */
+function unreadNotice(name: string, detail: string): Notice {
+  const { t } = i18n.global;
+  return { text: [t("containers.outcome.unread", { name }), ...(detail ? [`${t("operations.serverMessage")}: ${detail}`] : [])], failed: false };
+}
+
 /**
  * Что сказать о контейнере, который только что запустили; `null` — он
  * работает, и говорить не о чем. Контейнера уже нет, если он удаляет себя сам.
  */
-export function startNotice(container: Container | null, name: string): Notice | null {
+export function startNotice(outcome: ContainerOutcome, name: string): Notice | null {
   const { t } = i18n.global;
-  if (!container) return { text: [t("containers.outcome.gone", { name })], failed: false };
-  const code = t("containers.code", { code: container.exitCode ?? "?" });
+  if (outcome.kind === "unknown") return unreadNotice(name, outcome.detail);
+  if (outcome.kind === "gone") return { text: [t("containers.outcome.gone", { name })], failed: false };
+  const { container } = outcome;
+  const code = [t("containers.code", { code: container.exitCode ?? "?" }), ...(container.outOfMemory ? [t("containers.outOfMemory")] : [])].join(", ");
   if (container.state === "restarting") return { text: [t("containers.outcome.looping", { name, code })], failed: true };
   if (container.state !== "exited" && container.state !== "dead") return null;
   if (container.exitCode === 0) return { text: [t("containers.outcome.done", { name })], failed: false };
@@ -85,10 +94,11 @@ export async function runAction(serverId: string, container: Container, action: 
   store.setActing(serverId, id, true);
   store.setNotice(serverId, "containers", null);
   try {
-    const after = await runOperation<Container | null>("run_container_action", { serverId, container: id, action }, { subject: name });
-    if (after) store.adopt(serverId, after);
-    else store.drop(serverId, "containers", id);
+    const after = await runOperation<ContainerOutcome>("run_container_action", { serverId, container: id, action }, { subject: name });
+    if (after.kind === "present") store.adopt(serverId, after.container);
+    else if (after.kind === "gone") store.drop(serverId, "containers", id);
     if (action === "start" || action === "restart") store.setNotice(serverId, "containers", startNotice(after, name));
+    else if (after.kind === "unknown") store.setNotice(serverId, "containers", unreadNotice(name, after.detail));
   } catch (error) {
     if (isContainerFailure(error)) {
       if (error.container) store.adopt(serverId, error.container);
@@ -103,32 +113,36 @@ export async function runAction(serverId: string, container: Container, action: 
 }
 
 /**
- * Создаёт и запускает контейнер. `null` — удалось; иначе абзацы, которые форма
- * показывает рядом с введённым. Те же слова остаются на экране: пока образ
- * скачивался, форму могли закрыть.
+ * Создаёт и запускает контейнер. Что с созданием сейчас, видно в хранилище:
+ * пока образ скачивается, окно могут закрыть и открыть снова, и второй раз то
+ * же самое не отправляется. Причина отказа остаётся и на экране, и рядом с
+ * введённым.
  */
-export async function createContainer(serverId: string, draft: ContainerDraft): Promise<readonly string[] | null> {
+export async function createContainer(serverId: string, form: CreationForm): Promise<void> {
   const store = useContainers();
+  if (store.stateOf(serverId).creation?.running) return;
+  const draft = draftOf(form);
   const name = draft.name || draft.image;
-  let problem: readonly string[] | null = null;
+  store.setCreation(serverId, { form, running: true, problem: [] });
+  store.setNotice(serverId, "containers", null);
   try {
-    const created = await runOperation<Container | null>("create_container", { serverId, draft }, { subject: name });
-    if (created) store.adopt(serverId, created);
-    store.keepForm(serverId, null);
-    store.setNotice(serverId, "containers", startNotice(created, created?.name ?? name));
+    const created = await runOperation<ContainerOutcome>("create_container", { serverId, draft }, { subject: name });
+    const known = created.kind === "present" ? created.container : null;
+    if (known) store.adopt(serverId, known);
+    store.setNotice(serverId, "containers", startNotice(created, known?.name ?? name));
+    store.setCreation(serverId, null);
   } catch (error) {
     showFailure(serverId, "containers", name, error);
+    let problem: readonly string[] = [];
     if (!(error instanceof OperationCancelledError)) {
       const left = isContainerFailure(error) ? error.container : null;
       if (left) store.adopt(serverId, left);
       problem = [...failureLines(error), ...(left ? [i18n.global.t("containers.outcome.left", { name: left.name })] : [])];
       store.setNotice(serverId, "containers", { text: problem, failed: true });
-    } else {
-      problem = [];
     }
+    store.setCreation(serverId, { form, running: false, problem });
   }
   await store.refresh(serverId, "containers");
-  return problem;
 }
 
 /** Удаляет образ, том или сеть после подтверждения. */
@@ -157,11 +171,23 @@ export async function removeResource(serverId: string, section: PlainSection, na
   await store.refresh(serverId, section);
 }
 
-/** Создаёт том или сеть. Ошибку бросает: её показывает окно, в котором набрано имя. */
-export async function createResource(serverId: string, section: "volumes" | "networks", name: string): Promise<void> {
+/**
+ * Создаёт том или сеть. `null` — удалось; иначе абзацы для окна, в котором
+ * набрано имя. Те же слова остаются на экране: действие ждёт в очереди за
+ * долгой работой, и окно к этому времени могли закрыть.
+ */
+export async function createResource(serverId: string, section: "volumes" | "networks", name: string): Promise<readonly string[] | null> {
   const store = useContainers();
-  await runOperation("create_container_resource", { serverId, kind: kinds[section], name }, { subject: name });
+  let problem: readonly string[] | null = null;
+  store.setNotice(serverId, section, null);
+  try {
+    await runOperation("create_container_resource", { serverId, kind: kinds[section], name }, { subject: name });
+  } catch (error) {
+    showFailure(serverId, section, name, error);
+    problem = error instanceof OperationCancelledError ? [] : failureLines(error);
+  }
   await store.refresh(serverId, section);
+  return problem;
 }
 
 /** Скачивает образ. Окно к этому времени закрыто, поэтому итог остаётся на экране образов. */

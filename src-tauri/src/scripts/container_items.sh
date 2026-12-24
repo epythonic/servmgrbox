@@ -1,15 +1,20 @@
 # Контейнеры, образы, тома или сети Docker либо Podman строками JSON.
 #
-#   PROGRAM MARK SECTION LIMIT [ONLY]
+#   PROGRAM MARK SECTION LIMIT ROOM [ONLY]
 #
 # SECTION — containers, images, volumes или networks. LIMIT — сколько записей
-# напечатать не больше. ONLY — имя или полный идентификатор одного контейнера.
+# напечатать не больше. ROOM — сколько байт отдать состояниям: вывод длиннее
+# своего предела приложение отбросило бы целиком. ONLY — имя или полный
+# идентификатор одного контейнера.
 # MARK — случайное слово из букв и цифр: им начинаются строки, которые делят
 # вывод на части, и текст программы подделать их не может.
 #
 #   MARK items    записи списка
 #   MARK states   для контейнеров: состояние каждого из `container inspect`
-#   MARK unused   для томов: имена тех, которыми не пользуется ни один контейнер
+#   MARK cut      состояния не поместились, и часть контейнеров пропущена
+#   MARK now      для контейнеров: время сервера, секунды Unix
+#   MARK unused   для томов: имена тех, которыми не пользуется ни один контейнер;
+#                 части нет, если программа на этот вопрос не ответила
 #   MARK end
 #
 # Поля спрашиваются поимённо. На `{{json .}}` Podman отвечает в каждой версии
@@ -21,9 +26,11 @@ runtime=$1
 mark=$2
 section=$3
 limit=$4
-only=${5-}
+room=$5
+only=${6-}
 case "$mark" in ''|*[!A-Za-z0-9]*) echo 'Invalid mark' >&2; exit 64 ;; esac
 case "$limit" in ''|*[!0-9]*) echo 'Invalid limit' >&2; exit 64 ;; esac
+case "$room" in ''|*[!0-9]*) echo 'Invalid room' >&2; exit 64 ;; esac
 case "$only" in *[!A-Za-z0-9_.-]*) echo 'Invalid container name' >&2; exit 64 ;; esac
 
 # inspect_states ID...: состояние каждого контейнера строкой JSON
@@ -77,9 +84,15 @@ fi
 printf '%s items\n%s\n' "$mark" "$items"
 if [ "$section" = containers ]; then
   printf '%s states\n' "$mark"
-  printf '%s\n' "$states"
+  printf '%s\n' "$states" | LC_ALL=C awk -v room="$room" -v mark="$mark" '
+    { room -= length($0) + 1 }
+    room < 0 { print mark " cut"; exit }
+    { print }'
+  printf '%s now\n' "$mark"
+  date +%s
 elif [ "$section" = volumes ]; then
-  printf '%s unused\n' "$mark"
-  "$runtime" volume ls -q --filter dangling=true 2>/dev/null || true
+  if unused=$("$runtime" volume ls -q --filter dangling=true 2>/dev/null); then
+    printf '%s unused\n%s\n' "$mark" "$unused"
+  fi
 fi
 printf '%s end\n' "$mark"

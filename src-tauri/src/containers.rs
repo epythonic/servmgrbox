@@ -100,6 +100,14 @@ mod live_tests {
         ContainerFailure::parse(&error).unwrap_or_else(|| panic!("{error}"))
     }
 
+    /// Контейнер после удавшегося действия.
+    fn present(result: Result<ContainerOutcome, String>) -> Container {
+        match result {
+            Ok(ContainerOutcome::Present { container }) => *container,
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Состояния, порядок действий и их итоги на настоящем Docker.
     #[test]
     #[ignore = "needs the SSH test servers"]
@@ -124,24 +132,27 @@ mod live_tests {
         assert!(find("sick").started_at.is_some());
 
         // Падающий по кругу останавливается, а сразу завершившийся назван с кодом.
-        let stopped = act("loop", ContainerAction::Stop).unwrap().unwrap();
+        let stopped = present(act("loop", ContainerAction::Stop));
         assert_eq!(stopped.state, ContainerState::Exited);
-        let brief = act("brief", ContainerAction::Start).unwrap().unwrap();
+        let brief = present(act("brief", ContainerAction::Start));
         assert_eq!(
             (brief.state, brief.exit_code),
             (ContainerState::Exited, Some(7))
         );
         let sick = find("sick").id.clone();
-        let paused = act(&sick, ContainerAction::Pause).unwrap().unwrap();
+        let paused = present(act(&sick, ContainerAction::Pause));
         assert_eq!(paused.state, ContainerState::Paused);
-        let resumed = act(&sick, ContainerAction::Unpause).unwrap().unwrap();
+        let resumed = present(act(&sick, ContainerAction::Unpause));
         assert_eq!(resumed.state, ContainerState::Running);
 
         // Работающий не удаляется, остановленный исчезает, второго раза нет.
         let busy = refused(act("sick", ContainerAction::Remove));
         assert_eq!(busy.reason, ContainerReason::InUse);
         assert_eq!(busy.container.unwrap().state, ContainerState::Running);
-        assert_eq!(act("brief", ContainerAction::Remove), Ok(None));
+        assert_eq!(
+            act("brief", ContainerAction::Remove),
+            Ok(ContainerOutcome::Gone)
+        );
         let gone = refused(act("brief", ContainerAction::Start));
         assert_eq!(gone.reason, ContainerReason::NotFound);
 
@@ -154,7 +165,7 @@ mod live_tests {
             lists::list_containers(&live.store, &id, None).unwrap();
             assert!(started.elapsed().as_secs() < 10);
             assert!(!stop.is_finished());
-            let slow = stop.join().unwrap().unwrap().unwrap();
+            let slow = present(stop.join().unwrap());
             assert_eq!(slow.state, ContainerState::Exited);
         });
     }
@@ -181,13 +192,11 @@ mod live_tests {
             change(&mut draft);
             create::create_container(&live.store, &id, &draft, None)
         };
-        let echo = draft(&|it| {
+        let echo = present(draft(&|it| {
             it.image = "app:1".to_string();
             it.name = "echo".to_string();
             it.command = "--port '80 81'".to_string();
-        })
-        .unwrap()
-        .unwrap();
+        }));
         assert_eq!(
             (echo.state, echo.exit_code),
             (ContainerState::Exited, Some(0))
@@ -195,7 +204,7 @@ mod live_tests {
         let read = |name: &str| profile::read_container(&live.store, &id, name, None);
         assert_eq!(read("echo").unwrap().journal.unwrap(), ["app --port 80 81"]);
 
-        let web = draft(&|it| {
+        let web = present(draft(&|it| {
             it.name = "web".to_string();
             it.command = "sh -c 'echo out; echo err >&2; sleep 600'".to_string();
             it.ports = vec!["127.0.0.1:9000:80".to_string()];
@@ -204,9 +213,7 @@ mod live_tests {
             it.restart_policy = RestartPolicy::UnlessStopped;
             it.memory = "64m".to_string();
             it.cpus = "0.5".to_string();
-        })
-        .unwrap()
-        .unwrap();
+        }));
         assert_eq!(web.state, ContainerState::Running);
         assert_eq!(web.ports, ["127.0.0.1:9000->80/tcp"]);
         assert_eq!(web.restart_policy.as_deref(), Some("unless-stopped"));
@@ -250,8 +257,51 @@ mod live_tests {
                 it.command = "true".to_string();
                 it.remove_on_exit = true;
             }),
-            Ok(None)
+            Ok(ContainerOutcome::Gone)
         );
+
+        // Длинный журнал приходит концом, а нехватка памяти названа.
+        let chatty = present(draft(&|it| {
+            it.name = "chatty".to_string();
+            it.command = "sh -c 'i=0; while [ $i -lt 200 ]; do head -c 12000 /dev/zero | tr \\\\0 x; echo; i=$((i+1)); done; echo the-last-line'".to_string();
+        }));
+        assert_eq!(chatty.exit_code, Some(0));
+        let journal = read("chatty").unwrap().journal.unwrap();
+        assert_eq!(journal.last().map(String::as_str), Some("the-last-line"));
+        let greedy = present(draft(&|it| {
+            it.command = "tail /dev/zero".to_string();
+            it.memory = "12m".to_string();
+        }));
+        assert_eq!((greedy.exit_code, greedy.out_of_memory), (Some(137), true));
+    }
+
+    /// Программа всё сделала, а состояние после неё не прочиталось: это не
+    /// отказ, иначе пользователь создал бы второй контейнер.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_a_lost_state_is_not_a_failed_action() {
+        let Some((live, id, _turn)) = docker_server() else {
+            return;
+        };
+        // Подмена стоит в PATH раньше настоящей программы и перестаёт отвечать
+        // на `ps` после создания.
+        on(&live, &id, "rm -f /tmp/deaf; printf '#!/bin/sh\\n[ \"$1\" != ps ] || [ ! -e /tmp/deaf ] || { echo \"daemon is busy\" >&2; exit 1; }\\n/usr/local/bin/docker \"$@\"; code=$?\\n[ \"$1\" != run ] || touch /tmp/deaf\\nexit $code\\n' > /usr/local/sbin/docker; chmod 755 /usr/local/sbin/docker; command -v docker");
+        let draft = ContainerDraft {
+            image: "alpine:3".to_string(),
+            command: "sleep 600".to_string(),
+            ..ContainerDraft::default()
+        };
+        let created = create::create_container(&live.store, &id, &draft, None);
+        let count = on(
+            &live,
+            &id,
+            "rm -f /usr/local/sbin/docker /tmp/deaf; /usr/local/bin/docker ps -q | wc -l",
+        );
+        assert!(
+            matches!(&created, Ok(ContainerOutcome::Unknown { detail }) if detail.contains("daemon is busy")),
+            "{created:?}"
+        );
+        assert_eq!(count, "1");
     }
 
     /// Образы, тома и сети: одна метка из двух, занятое имя, используемый и
@@ -301,7 +351,7 @@ mod live_tests {
             "docker run -d --name user -v shop:/data --network shop alpine:3 sleep 600",
         );
         let volumes = lists::list_volumes(&live.store, &id, None).unwrap().items;
-        assert!(volumes[0].in_use && volumes[0].mountpoint.is_some());
+        assert!(volumes[0].in_use == Some(true) && volumes[0].mountpoint.is_some());
         for kind in [ResourceKind::Volume, ResourceKind::Network] {
             let failure = refused(remove(kind, "shop"));
             assert_eq!(failure.reason, ContainerReason::InUse);
@@ -309,7 +359,7 @@ mod live_tests {
         }
         on(&live, &id, "docker rm -f user");
         let volumes = lists::list_volumes(&live.store, &id, None).unwrap().items;
-        assert!(!volumes[0].in_use);
+        assert_eq!(volumes[0].in_use, Some(false));
         for kind in [ResourceKind::Volume, ResourceKind::Network] {
             remove(kind, "shop").unwrap();
             assert_eq!(

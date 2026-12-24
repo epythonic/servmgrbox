@@ -37,8 +37,13 @@ const items = computed(() => list.value.items ?? []);
 const visible = computed(() => visibleContainers(items.value, list.value.query, state.value.filter));
 const rows = computed(() => visible.value.slice(0, list.value.shown));
 const chosen = computed(() => items.value.find((item) => item.id === list.value.selected) ?? null);
-/** Открытое окно: новый контейнер или полное описание выбранного. */
-const dialog = ref<"create" | "describe" | null>(null);
+/** Открыто ли окно нового контейнера. */
+const creating = ref(false);
+/**
+ * Имя контейнера, чьё описание открыто. В описании лежат пароли, поэтому оно
+ * принадлежит тому, о чём спросили, а не тому, что выбрано сейчас.
+ */
+const described = ref<string | null>(null);
 let onPage = false;
 
 usePolling(() => store.poll(server.id, "containers", true), refreshPeriodMs);
@@ -79,7 +84,7 @@ const emptyText = computed(() => {
 <template>
   <ListFrame :title="t('sections.containers')" :ready="list.items !== null" :total="items.length" :truncated="list.truncated" :read-at="list.readAt" :error="list.error" :notice="list.notice" :data-containers-server="server.id" @refresh="refreshNow" @dismiss="store.setNotice(server.id, 'containers', null)">
     <template #actions>
-      <AppButton variant="primary" icon="plus" data-containers="create" @click="dialog = 'create'">{{ t("containers.actions.create") }}</AppButton>
+      <AppButton variant="primary" icon="plus" data-containers="create" @click="creating = true">{{ t("containers.actions.create") }}</AppButton>
     </template>
     <template #toolbar>
       <ContainersToolbar :query="list.query" :filter="state.filter" :counts="countContainers(items)" @search="store.search(server.id, 'containers', $event)" @filter="store.setFilter(server.id, $event)" />
@@ -88,18 +93,18 @@ const emptyText = computed(() => {
     <div :class="['body', { covered: state.detailsOpen && chosen }]">
       <div class="list">
         <p v-if="!rows.length" class="muted" role="status" data-containers="empty">{{ emptyText }}</p>
-        <ContainerTable v-else :containers="rows" :load="state.load" :read-at="list.readAt ?? 0" :selected="list.selected" :has-more="visible.length > rows.length" @select="store.select(server.id, 'containers', $event)" @details="openDetails" @more="store.more(server.id, 'containers')" />
+        <ContainerTable v-else :containers="rows" :load="state.load" :selected="list.selected" :has-more="visible.length > rows.length" @select="store.select(server.id, 'containers', $event)" @details="openDetails" @more="store.more(server.id, 'containers')" />
         <!-- Действия занимают место подписи под таблицей и той же высоты: появившись, они не сдвигают строки. -->
         <div class="under">
           <ContainerActions v-if="chosen" :container="chosen" :acting="state.acting.has(chosen.id)" @run="act" @terminal="openTerminal" @logs="emit('open', 'logs', { kind: 'logs', container: chosen.name })" @details="openDetails(chosen.id)" @clear="store.select(server.id, 'containers', null)" />
           <p v-else class="muted" data-containers="foot">{{ t("containers.list.shown", { shown: format.number(rows.length), total: format.number(items.length) }) }}</p>
         </div>
       </div>
-      <ContainerDetails v-if="state.detailsOpen && chosen" :name="chosen.name" :profile="state.profile" :error="state.profileError" @close="store.showDetails(server.id, false)" @retry="store.readProfile(server.id)" @describe="dialog = 'describe'" />
+      <ContainerDetails v-if="state.detailsOpen && chosen" :name="chosen.name" :profile="state.profile" :error="state.profileError" @close="store.showDetails(server.id, false)" @retry="store.readProfile(server.id)" @describe="described = chosen.name" />
     </div>
 
-    <CreateContainerDialog v-if="dialog === 'create'" :server-id="server.id" @close="dialog = null" />
-    <DescriptionDialog v-if="dialog === 'describe' && chosen" :server-id="server.id" kind="container" :name="chosen.name" @close="dialog = null" />
+    <CreateContainerDialog v-if="creating" :server-id="server.id" @close="creating = false" />
+    <DescriptionDialog v-if="described !== null" :server-id="server.id" kind="container" :name="described" @close="described = null" />
   </ListFrame>
 </template>
 

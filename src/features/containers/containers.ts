@@ -49,8 +49,9 @@ export const containerFilters: readonly ContainerFilter[] = ["all", "trouble", "
  */
 const stoppedFromOutside: ReadonlySet<number> = new Set([130, 137, 143]);
 
-/** Завершился ли контейнер с ошибкой. */
+/** Завершился ли контейнер с ошибкой. При нехватке памяти система шлёт тот же SIGKILL, но это не остановка. */
 export function endedBadly(container: Container): boolean {
+  if (container.outOfMemory) return true;
   return container.state === "exited" && container.exitCode !== null && container.exitCode !== 0 && !stoppedFromOutside.has(container.exitCode);
 }
 

@@ -1172,7 +1172,7 @@ fn inspect_resource(
     )?)
 }
 
-/// Действие с контейнером; возвращает его состояние после.
+/// Действие с контейнером; возвращает, чем оно кончилось.
 #[tauri::command(async)]
 fn run_container_action(
     state: State<'_, AppState>,
@@ -1180,7 +1180,7 @@ fn run_container_action(
     container: String,
     action: ContainerAction,
     operation_id: Option<String>,
-) -> Result<Option<Container>, AppError> {
+) -> Result<ContainerOutcome, AppError> {
     Ok(containers::actions::run_container_action(
         &state.store,
         &server_id,
@@ -1197,7 +1197,7 @@ fn create_container(
     server_id: String,
     draft: ContainerDraft,
     operation_id: Option<String>,
-) -> Result<Option<Container>, AppError> {
+) -> Result<ContainerOutcome, AppError> {
     Ok(containers::create::create_container(
         &state.store,
         &server_id,
@@ -1258,6 +1258,7 @@ fn remove_container_resource(
     )?)
 }
 
+/// Готовит терминал внутри контейнера: ищет в нём оболочку. Ничего не меняет.
 #[tauri::command(async)]
 fn container_exec(
     state: State<'_, AppState>,

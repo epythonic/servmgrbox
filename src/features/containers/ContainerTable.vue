@@ -8,11 +8,9 @@ import { stateText } from "./actions";
 import { inTrouble, isAlive, keyOf, loadOf } from "./containers";
 import RecordTable from "./RecordTable.vue";
 
-const { load, readAt } = defineProps<{
+const { load } = defineProps<{
   containers: readonly Container[];
   load: readonly ContainerLoad[];
-  /** Когда список прочитан: от этого времени считается, сколько контейнер работает. */
-  readAt: number;
   selected: string | null;
   hasMore: boolean;
 }>();
@@ -27,10 +25,9 @@ const columns = computed(() => [
   { key: "ports", label: t("containers.columns.ports"), spare: 3 },
 ] as const);
 
-/** Сколько контейнер работает; часы сервера могут спешить, поэтому не меньше нуля. */
+/** Сколько контейнер работает. Считает сервер: часы этого компьютера могут с ним расходиться. */
 function uptime(container: Container): string | null {
-  if (container.state !== "running" || container.startedAt === null) return null;
-  return format.duration(Math.max(0, readAt / 1000 - container.startedAt));
+  return container.runningSeconds === null ? null : format.duration(container.runningSeconds);
 }
 
 /** Нагрузка словами; у неработающего контейнера её не бывает. */
@@ -51,7 +48,7 @@ function loadText(container: Container): string {
     </template>
     <template #cell="{ row, column }">
       <template v-if="column === 'state'">
-        <span :class="['state', row.state, { trouble: inTrouble(row) }]"><span class="dot" aria-hidden="true" />{{ stateText(row) }}</span>
+        <span :class="['state', row.state, { trouble: inTrouble(row) }]" :title="stateText(row)"><span class="dot" aria-hidden="true" />{{ stateText(row) }}</span>
         <span v-if="row.health && row.health !== 'healthy'" :class="['sub', { trouble: row.health === 'unhealthy' }]" data-containers="health">{{ t(`containers.health.${row.health}`) }}</span>
         <span v-if="uptime(row)" class="sub">{{ uptime(row) }}</span>
       </template>

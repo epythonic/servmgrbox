@@ -40,7 +40,7 @@ case "$*" in
   "container inspect"*) [ ! -e /tmp/broken ] || { echo '{"ID":'; echo "can't evaluate field Id" >&2; exit 125; }
     for id; do case $id in aa|bb) echo "{\"ID\":\"$id\",\"State\":{\"Status\":\"running\"}}" ;; cc) missing=1 ;; esac; done
     [ -z "$missing" ] || { echo 'no such container: cc' >&2; exit 1; } ;;
-  "volume ls -q"*) echo old ;;
+  "volume ls -q"*) [ ! -e /tmp/nofilter ] || { echo 'invalid filter' >&2; exit 1; }; echo old ;;
   "volume ls"*) echo '{"Name":"db","Driver":"local"}'; echo '{"Name":"old","Driver":"local"}' ;;
   "network ls"*.Scope*) echo "can't evaluate field Scope" >&2; exit 125 ;;
   "network ls"*.Driver*) [ ! -e /tmp/podman3 ] || { echo "can't evaluate field Driver" >&2; exit 125; }; echo '{"ID":"1","Name":"podman","Driver":"bridge"}' ;;
@@ -53,42 +53,55 @@ rm -f /tmp/podman3
 all() { : > /tmp/asked; sh -s -- fakeall "$@" <$I >/tmp/out 2>/tmp/err; echo $?; }
 # of NAME: строки одной части
 of() { awk -v name="$1" '/^M1 / { on = ($2 == name); next } on' /tmp/out; }
-expect "exit status" 0 "$(all M1 containers 10)"
+expect "exit status" 0 "$(all M1 containers 10 9999)"
 expect "every container" "web webby gone" "$(of items | sed 's/.*Names":"\([^"]*\).*/\1/' | paste -s -d ' ' -)"
 expect "a vanished one spoils nothing" 2 "$(of states | grep -c running)"
 expect "all states at once" 1 "$(grep -c '^container inspect .* aa bb cc$' /tmp/asked)"
+expect "the clock of the server" 1 "$(of now | grep -Ec '^[0-9]{10}$')"
+expect "nothing is cut" 0 "$(grep -c '^M1 cut$' /tmp/out)"
 expect "the end is marked" "M1 end" "$(tail -1 /tmp/out)"
 expect "nothing in stderr" "" "$(cat /tmp/err)"
-expect "not more than the limit" 0 "$(all M1 containers 2)"
+# Строка состояния занимает 41 байт: во второй раз места уже нет.
+expect "states that do not fit" 0 "$(all M1 containers 10 60)"
+expect "are cut by whole lines" 1 "$(of states | grep -c running)"
+expect "and it is said" 1 "$(grep -c '^M1 cut$' /tmp/out)"
+expect "with the end in its place" "M1 end" "$(tail -1 /tmp/out)"
+expect "not more than the limit" 0 "$(all M1 containers 2 9999)"
 expect "two" 2 "$(of items | wc -l | tr -d ' ')"
-expect "one by its name" 0 "$(all M1 containers 10 web)"
+expect "one by its name" 0 "$(all M1 containers 10 9999 web)"
 expect "and not by a part of it" 1 "$(of items | wc -l | tr -d ' ')"
-expect "one by its id" 0 "$(all M1 containers 10 bb)"
+expect "one by its id" 0 "$(all M1 containers 10 9999 bb)"
 expect "the right one" 1 "$(of items | grep -c webby)"
-expect "none of that name" 0 "$(all M1 containers 10 nobody)"
+expect "none of that name" 0 "$(all M1 containers 10 9999 nobody)"
 expect "is an empty list" "" "$(of items)$(of states)"
-expect "volumes" 0 "$(all M1 volumes 10)"
+expect "volumes" 0 "$(all M1 volumes 10 9999)"
 expect "the unused one" old "$(of unused)"
-expect "networks of Podman" 0 "$(all M1 networks 10)"
+touch /tmp/nofilter
+expect "volumes without the answer who uses them" 0 "$(all M1 volumes 10 9999)"
+expect "are still listed" 2 "$(of items | wc -l | tr -d ' ')"
+expect "and not called used" 0 "$(grep -c '^M1 unused$' /tmp/out)"
+rm /tmp/nofilter
+expect "networks of Podman" 0 "$(all M1 networks 10 9999)"
 expect "with a driver" 1 "$(of items | grep -c bridge)"
 touch /tmp/podman3
-expect "networks of Podman 3" 0 "$(all M1 networks 10)"
+expect "networks of Podman 3" 0 "$(all M1 networks 10 9999)"
 expect "without it" '{"ID":"1","Name":"podman"}' "$(of items)"
 rm /tmp/podman3
 touch /tmp/broken
-expect "states that cannot be read are a failure" 125 "$(all M1 containers 10)"
+expect "states that cannot be read are a failure" 125 "$(all M1 containers 10 9999)"
 expect "with its reason" 1 "$(grep -c "can't evaluate" /tmp/err)"
 expect "and not an empty list" "" "$(cat /tmp/out)"
 rm /tmp/broken
 touch /tmp/closed
-expect "a failure keeps its status" 1 "$(all M1 containers 10)"
+expect "a failure keeps its status" 1 "$(all M1 containers 10 9999)"
 expect "and its reason" "permission denied" "$(cat /tmp/err)"
 expect "and prints no list" "" "$(cat /tmp/out)"
 rm /tmp/closed
-expect "a wrong mark" 64 "$(all 'M 1' containers 10)"
-expect "a wrong limit" 64 "$(all M1 containers '1;id')"
-expect "a wrong name" 64 "$(all M1 containers 10 'a b')"
-expect "a wrong section" 64 "$(all M1 pods 10)"
+expect "a wrong mark" 64 "$(all 'M 1' containers 10 9999)"
+expect "a wrong limit" 64 "$(all M1 containers '1;id' 9999)"
+expect "a wrong room" 64 "$(all M1 containers 10 much)"
+expect "a wrong name" 64 "$(all M1 containers 10 9999 'a b')"
+expect "a wrong section" 64 "$(all M1 pods 10 9999)"
 
 echo "3. every service with its autostart"
 # Строки systemd 252 и знаки, которые ставят другие версии. Одна служба упала,

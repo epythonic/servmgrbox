@@ -421,14 +421,27 @@ export interface Container {
   health: ContainerHealth | null;
   startedAt: number | null;
   finishedAt: number | null;
+  /** Сколько секунд работает, по часам сервера; у неработающего этого нет. */
+  runningSeconds: number | null;
   /** Код последнего завершения; у работающего его нет. */
   exitCode: number | null;
+  /** Завершился с ошибкой, и системе при этом не хватило отведённой ему памяти. */
+  outOfMemory: boolean;
   /** Порты в записи программы: `0.0.0.0:8080->80/tcp`. */
   ports: string[];
   restartPolicy: string | null;
   /** Проект Compose, который создал контейнер. */
   project: string | null;
 }
+
+/**
+ * Чем кончилось действие, которое программа выполнила без ошибки. `unknown` —
+ * выполнено, но состояние после него прочитать не удалось.
+ */
+export type ContainerOutcome =
+  | { kind: "present"; container: Container }
+  | { kind: "gone" }
+  | { kind: "unknown"; detail: string };
 
 /** Нагрузка одного работающего контейнера. */
 export interface ContainerLoad {
@@ -465,8 +478,8 @@ export interface ContainerVolume {
   driver: string | null;
   /** Папка тома на сервере. */
   mountpoint: string | null;
-  /** Пользуется ли томом хоть один контейнер, в том числе остановленный. */
-  inUse: boolean;
+  /** Пользуется ли томом хоть один контейнер, в том числе остановленный; `null` — программа не сообщила. */
+  inUse: boolean | null;
 }
 
 /** Сеть. */

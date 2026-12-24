@@ -1,21 +1,23 @@
 <!--
   Окно с одним полем: какой образ скачать или как назвать новый том или сеть.
   Скачивание идёт минутами, поэтому окно закрывается сразу, а итог остаётся на
-  экране образов. Отказ создать том или сеть показан в окне, рядом с именем.
+  экране образов. Отказ создать том или сеть показан в окне, рядом с именем; если
+  действие ждёт в очереди, окно можно убрать, и отказ останется на экране.
 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from "vue";
 import { useI18n } from "vue-i18n";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
-import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import AppButton from "@/shared/ui/AppButton.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
-import { createResource, failureLines, pullImage, type PlainSection } from "./actions";
+import { createResource, pullImage, type PlainSection } from "./actions";
 import { emptyForm, problemOf, draftOf } from "./creation";
+import { useContainers } from "./store";
 
 const { serverId, section } = defineProps<{ serverId: string; section: PlainSection }>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
+const store = useContainers();
 
 const name = ref("");
 const working = ref(false);
@@ -25,16 +27,12 @@ const title = computed(() => t({ images: "containers.actions.pull", volumes: "co
 const label = computed(() => t({ images: "containers.name.pull", volumes: "containers.name.volume", networks: "containers.name.network" }[section]));
 
 let release: (() => void) | undefined;
+let alive = true;
 onMounted(() => {
   release = holdNavigation();
   field.value?.focus();
 });
-onBeforeUnmount(() => { release?.(); });
-
-/** Закрывает окно, если действие не идёт: иначе его отказ некому было бы показать. */
-function close(): void {
-  if (!working.value) emit("close");
-}
+onBeforeUnmount(() => { alive = false; release?.(); });
 
 /** Годится ли набранное. Правила те же, что у полей нового контейнера. */
 function check(typed: string): string | null {
@@ -59,19 +57,21 @@ async function submit(): Promise<void> {
   }
   working.value = true;
   problem.value = [];
-  try {
-    await createResource(serverId, section, typed);
-    working.value = false;
+  const refused = await createResource(serverId, section, typed);
+  if (!alive) return;
+  working.value = false;
+  if (!refused) {
     emit("close");
-  } catch (error) {
-    working.value = false;
-    if (!(error instanceof OperationCancelledError)) problem.value = failureLines(error);
+    return;
   }
+  problem.value = refused;
+  // То же самое уже сказано в окне: второй раз под ним это не нужно.
+  if (refused.length) store.setNotice(serverId, section, null);
 }
 </script>
 
 <template>
-  <ModalDialog :label="title" data-containers="name-dialog" @close="close">
+  <ModalDialog :label="title" data-containers="name-dialog" @close="emit('close')">
     <form class="form" @submit.prevent="submit">
       <h2>{{ title }}</h2>
       <label class="field">
@@ -80,7 +80,7 @@ async function submit(): Promise<void> {
       </label>
       <div v-if="problem.length" class="problem" role="alert" data-containers="name-problem"><p v-for="line in problem" :key="line">{{ line }}</p></div>
       <div class="actions">
-        <AppButton :disabled="working" data-containers="name-cancel" @click="close">{{ t("containers.name.cancel") }}</AppButton>
+        <AppButton data-containers="name-cancel" @click="emit('close')">{{ t(working ? "containers.create.background" : "containers.name.cancel") }}</AppButton>
         <AppButton variant="primary" type="submit" :disabled="working || !name.trim()" data-containers="name-submit">
           {{ t(working ? "containers.name.working" : section === "images" ? "containers.name.submitPull" : "containers.name.submitCreate") }}
         </AppButton>

@@ -13,7 +13,7 @@ import { i18n } from "@/shared/i18n";
 import { isContainerFailure } from "@/shared/lib/container-failure";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { keyOf, loadPeriodMs, pageSize, type ContainerFilter, type ItemOf, type ResourceSection } from "./containers";
-import type { CreationForm } from "./creation";
+import type { Creation } from "./creation";
 
 /** Сообщение на экране: итог действия абзацами. */
 export interface Notice {
@@ -53,14 +53,14 @@ export interface ContainersState {
   detailsOpen: boolean;
   /** Записи, действие с которыми ещё не кончилось: ключи всех списков. */
   acting: ReadonlySet<string>;
-  /** Форма нового контейнера, закрытая на время создания. После удачи её нет. */
-  form: CreationForm | null;
+  /** Последнее создание контейнера; после удачи и после отказа пользователя его нет. */
+  creation: Creation | null;
 }
 
 const emptyList = { items: null, truncated: false, readAt: null, error: null, reading: 0, query: "", shown: pageSize, selected: null, notice: null };
 const empty: ContainersState = {
   lists: { containers: emptyList, images: emptyList, volumes: emptyList, networks: emptyList },
-  filter: "all", load: [], loadAt: null, profile: null, profileError: null, detailsOpen: false, acting: new Set(), form: null,
+  filter: "all", load: [], loadAt: null, profile: null, profileError: null, detailsOpen: false, acting: new Set(), creation: null,
 };
 
 /** Команда, которая читает список. */
@@ -120,9 +120,10 @@ export const useContainers = defineStore("containers", () => {
     try {
       const answer = await runOperation<ResourceList<ItemOf[S]>>(listCommands[section], { serverId }, { slot: slotOf(serverId, section), background });
       if (!current()) return;
-      patchList(serverId, section, { items: answer.items, truncated: answer.truncated, readAt: Date.now(), error: null, reading: list().reading - 1 });
       const { selected } = list();
+      // Имя исчезнувшего есть только в прежнем списке, поэтому выбор снимается до его замены.
       if (selected !== null && !answer.items.some((item) => keyOf[section](item) === selected)) lose(serverId, section, selected);
+      patchList(serverId, section, { items: answer.items, truncated: answer.truncated, readAt: Date.now(), error: null, reading: list().reading - 1 });
     } catch (error) {
       if (!current() || endSessionAfter(serverId, error)) return;
       patchList(serverId, section, error instanceof OperationCancelledError ? { reading: list().reading - 1 } : { error, reading: list().reading - 1 });
@@ -131,8 +132,9 @@ export const useContainers = defineStore("containers", () => {
 
   /** Выбранной записи больше нет: выбор снимается, а о контейнере, который был открыт, сказано. */
   function lose(serverId: string, section: ResourceSection, key: string): void {
-    const name = stateOf(serverId).profile?.container.name ?? key.slice(0, 12);
-    const expected = stateOf(serverId).acting.has(key);
+    const { acting, lists } = stateOf(serverId);
+    const name = lists.containers.items?.find((item) => item.id === key)?.name ?? key.slice(0, 12);
+    const expected = acting.has(key);
     select(serverId, section, null);
     if (section === "containers" && !expected) setNotice(serverId, section, { text: [i18n.global.t("containers.outcome.vanished", { name })], failed: false });
   }
@@ -241,9 +243,9 @@ export const useContainers = defineStore("containers", () => {
     patch(serverId, { acting: next });
   }
 
-  /** Запоминает форму нового контейнера или забывает её. */
-  function keepForm(serverId: string, form: CreationForm | null): void {
-    if (isConnected(serverId)) patch(serverId, { form });
+  /** Запоминает, что стало с созданием контейнера, или забывает о нём. */
+  function setCreation(serverId: string, creation: Creation | null): void {
+    if (isConnected(serverId)) patch(serverId, { creation });
   }
 
   /** Раздел сервера на странице. */
@@ -288,5 +290,5 @@ export const useContainers = defineStore("containers", () => {
     { flush: "sync" },
   );
 
-  return { stateOf, read, readLoad, readProfile, adopt, drop, select, showDetails, search, setFilter, more, setNotice, setActing, keepForm, enter, leave, poll, refresh };
+  return { stateOf, read, readLoad, readProfile, adopt, drop, select, showDetails, search, setFilter, more, setNotice, setActing, setCreation, enter, leave, poll, refresh };
 });

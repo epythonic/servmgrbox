@@ -15,6 +15,9 @@ const ITEMS_SCRIPT: &str = include_str!("../scripts/container_items.sh");
 /// Предел вывода скрипта. Состояние одного контейнера занимает до 20 КБ: в нём
 /// лежит журнал проверок здоровья.
 const ITEMS_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Сколько байт из этого предела отдано состояниям; остальное — записям списка.
+/// Что не поместилось, скрипт не печатает и говорит об этом.
+const STATES_LIMIT_BYTES: usize = 13 * 1024 * 1024;
 /// Предел вывода нагрузки.
 const LOAD_LIMIT_BYTES: usize = 1024 * 1024;
 /// Сколько записей уходит в интерфейс; сверх этого список помечен неполным.
@@ -45,13 +48,14 @@ fn read_items(
 ) -> Result<(String, String), String> {
     let mark = new_mark();
     let limit = (ITEM_LIMIT + 1).to_string();
+    let room = STATES_LIMIT_BYTES.to_string();
     let output = container_runtime::run_script(
         client,
         profile,
         store,
         runtime,
         ITEMS_SCRIPT,
-        &[&runtime.program, &mark, section, &limit, only],
+        &[&runtime.program, &mark, section, &limit, &room, only],
         ITEMS_LIMIT_BYTES,
     )?;
     if !sections(&output, &mark).contains_key("end") {
@@ -71,8 +75,9 @@ fn list<T>(
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = runtime_of(client)?;
         let (output, mark) = read_items(client, profile, store, &runtime, section, "")?;
-        let mut items = parse(&sections(&output, &mark));
-        let truncated = items.len() > ITEM_LIMIT;
+        let parts = sections(&output, &mark);
+        let mut items = parse(&parts);
+        let truncated = items.len() > ITEM_LIMIT || parts.contains_key("cut");
         items.truncate(ITEM_LIMIT);
         Ok(ResourceList {
             runtime: runtime.program,
@@ -269,9 +274,12 @@ fn health(state: &Value) -> Option<ContainerHealth> {
     }
 }
 
-/// Контейнеры из частей `items` и `states`. Контейнер, который исчез между
-/// двумя чтениями, пропущен.
+/// Контейнеры из частей `items`, `states` и `now`. Контейнер, который исчез
+/// между двумя чтениями, пропущен.
 fn parse_containers(parts: &HashMap<&str, Vec<&str>>) -> Vec<Container> {
+    let now = parts
+        .get("now")
+        .and_then(|lines| lines.first()?.parse::<i64>().ok());
     let states = records(parts, "states")
         .into_iter()
         .map(|value| (json_text(&value, "ID"), value))
@@ -288,19 +296,30 @@ fn parse_containers(parts: &HashMap<&str, Vec<&str>>) -> Vec<Container> {
                 kind,
                 ContainerState::Exited | ContainerState::Dead | ContainerState::Restarting
             );
+            let started_at = moment(&json_text(state, "StartedAt"));
+            let exit_code = state
+                .get("ExitCode")
+                .and_then(Value::as_i64)
+                .filter(|_| ended)
+                .and_then(|code| i32::try_from(code).ok());
+            // Пометка о памяти остаётся и у того, кто потерял один из своих
+            // процессов, но доработал до конца: это не сбой.
+            let out_of_memory =
+                exit_code.is_some_and(|code| code != 0) && state["OOMKilled"] == Value::Bool(true);
             Some(Container {
                 name: own_name(&json_text(item, "Names")),
                 image: json_text(item, "Image"),
                 state: kind,
                 state_raw: (kind == ContainerState::Other).then_some(word),
                 health: health(state),
-                started_at: moment(&json_text(state, "StartedAt")),
+                started_at,
+                running_seconds: started_at
+                    .zip(now)
+                    .filter(|_| kind == ContainerState::Running)
+                    .map(|(started, now)| (now - started).max(0)),
                 finished_at: moment(&json_text(state, "FinishedAt")),
-                exit_code: state
-                    .get("ExitCode")
-                    .and_then(Value::as_i64)
-                    .filter(|_| ended)
-                    .and_then(|code| i32::try_from(code).ok()),
+                exit_code,
+                out_of_memory,
                 ports: json_text(item, "Ports")
                     .split(", ")
                     .filter(|port| !port.is_empty())
@@ -338,12 +357,12 @@ fn parse_images(parts: &HashMap<&str, Vec<&str>>) -> Vec<ContainerImage> {
         .collect()
 }
 
-/// Тома из частей `items` и `unused`.
+/// Тома из частей `items` и `unused`. Второй нет, если программа не ответила,
+/// какие тома свободны.
 fn parse_volumes(parts: &HashMap<&str, Vec<&str>>) -> Vec<ContainerVolume> {
     let unused = parts
         .get("unused")
-        .map(|names| names.iter().copied().collect::<HashSet<_>>())
-        .unwrap_or_default();
+        .map(|names| names.iter().copied().collect::<HashSet<_>>());
     records(parts, "items")
         .iter()
         .map(|item| {
@@ -351,7 +370,7 @@ fn parse_volumes(parts: &HashMap<&str, Vec<&str>>) -> Vec<ContainerVolume> {
             ContainerVolume {
                 driver: reported(item, "Driver"),
                 mountpoint: reported(item, "Mountpoint"),
-                in_use: !unused.contains(name.as_str()),
+                in_use: unused.as_ref().map(|names| !names.contains(name.as_str())),
                 name,
             }
         })
@@ -459,10 +478,12 @@ mod tests {
 {"ID":"dd","Names":"gone","Image":"gone","Ports":""}
 {"ID":"ee","Names":"odd","Image":"odd","Ports":""}
 M states
-{"ID":"aa","State":{"Status":"running","ExitCode":0,"StartedAt":"2026-12-24T12:22:18.597011792Z","FinishedAt":"0001-01-01T00:00:00Z","Health":{"Status":"unhealthy"}},"Restart":"unless-stopped","Project":"shop"}
-{"ID":"bb","State":{"Status":"exited","ExitCode":7,"StartedAt":"2026-12-24T12:22:18Z","FinishedAt":"2026-12-24T15:22:19.5+03:00"},"Restart":"no","Project":""}
+{"ID":"aa","State":{"Status":"running","OOMKilled":true,"ExitCode":0,"StartedAt":"2026-12-24T12:22:18.597011792Z","FinishedAt":"0001-01-01T00:00:00Z","Health":{"Status":"unhealthy"}},"Restart":"unless-stopped","Project":"shop"}
+{"ID":"bb","State":{"Status":"exited","OOMKilled":true,"ExitCode":7,"StartedAt":"2026-12-24T12:22:18Z","FinishedAt":"2026-12-24T15:22:19.5+03:00"},"Restart":"no","Project":""}
 {"ID":"cc","State":{"Status":"restarting","ExitCode":3},"Restart":"always","Project":null}
 {"ID":"ee","State":{"Status":"hibernating","Healthcheck":{"Status":""}},"Restart":"","Project":""}
+M now
+1798114998
 M end
 "#;
 
@@ -503,8 +524,24 @@ M end
             (items[2].state, items[2].exit_code),
             (ContainerState::Restarting, Some(3))
         );
+        // Время работы — по часам сервера; память виновата, только если сбой был.
+        assert_eq!((web.running_seconds, web.out_of_memory), (Some(60), false));
+        assert_eq!((job.running_seconds, job.out_of_memory), (None, true));
+        assert!(!items[2].out_of_memory);
         assert_eq!(items[3].state_raw.as_deref(), Some("hibernating"));
         assert_eq!(items[3].health, None);
+    }
+
+    /// Без часов сервера время работы не выдумывается, а от спешащих оно не
+    /// становится отрицательным.
+    #[test]
+    fn the_running_time_needs_the_clock_of_the_server() {
+        let silent = CONTAINERS.replace("M now\n1798114998\n", "");
+        let ahead = CONTAINERS.replace("1798114998", "1");
+        for (text, seconds) in [(silent, None), (ahead, Some(0))] {
+            let items = parse_containers(&sections(&text, "M"));
+            assert_eq!(items[0].running_seconds, seconds);
+        }
     }
 
     /// Слова Podman значат то же, что слова Docker.
@@ -551,8 +588,11 @@ M end
                 .iter()
                 .map(|item| (item.name.as_str(), item.in_use))
                 .collect::<Vec<_>>(),
-            [("db", true), ("old", false)]
+            [("db", Some(true)), ("old", Some(false))]
         );
+        // Программа не сказала, какие тома свободны: занятыми они не считаются.
+        let silent = parse_volumes(&sections(&output.replace("M unused\nold\n", ""), "M"));
+        assert!(silent.iter().all(|item| item.in_use.is_none()));
         assert_eq!(volumes[0].mountpoint.as_deref(), Some("/v/db"));
         assert_eq!(volumes[1].mountpoint, None);
         let output = "M items\n{\"ID\":\"1\",\"Name\":\"none\",\"Driver\":\"null\",\"Scope\":\"local\"}\n{\"ID\":\"2\",\"Name\":\"shop\"}\nM end\n";

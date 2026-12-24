@@ -6,7 +6,7 @@ import { draftOf, emptyForm, isTouched, problemOf, type CreationForm } from "./c
 
 /** Контейнер, изменённый по `change`. */
 function container(name: string, change: Partial<Container> = {}): Container {
-  return { id: `${name}0000000000000000`, name, image: `${name}:1`, state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, ports: [], restartPolicy: null, project: null, ...change };
+  return { id: `${name}0000000000000000`, name, image: `${name}:1`, state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...change };
 }
 
 /** Имена по порядку показа. */
@@ -31,6 +31,8 @@ describe("containers", () => {
     for (const code of [130, 137, 143]) expect(inTrouble(container("a", { state: "exited", exitCode: code })), String(code)).toBe(false);
     expect(inTrouble(container("a", { state: "exited", exitCode: 1 }))).toBe(true);
     expect(inTrouble(container("a", { state: "created" }))).toBe(false);
+    // Тот же код 137, но контейнер не останавливали: ему не хватило памяти.
+    expect(inTrouble(container("a", { state: "exited", exitCode: 137, outOfMemory: true }))).toBe(true);
   });
 
   it("are searched by name, image, project and id, whatever the filter", () => {

@@ -578,13 +578,34 @@ pub struct Container {
     /// Когда запущен в последний раз, секунды Unix.
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    /// Сколько секунд работает, по часам сервера; у неработающего этого нет.
+    pub running_seconds: Option<i64>,
     /// Код последнего завершения; у работающего его нет.
     pub exit_code: Option<i32>,
+    /// Завершился с ошибкой, и системе при этом не хватило отведённой ему памяти.
+    pub out_of_memory: bool,
     /// Порты в записи программы: `0.0.0.0:8080->80/tcp`.
     pub ports: Vec<String>,
     pub restart_policy: Option<String>,
     /// Проект Compose, который создал контейнер.
     pub project: Option<String>,
+}
+
+/// Чем кончилось действие, которое программа выполнила без ошибки.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum ContainerOutcome {
+    /// Контейнер на месте, и вот его состояние.
+    Present { container: Box<Container> },
+    /// Контейнера больше нет: его удалили или он удалил себя сам.
+    Gone,
+    /// Действие выполнено, но состояние после него прочитать не удалось.
+    /// Повторять его нельзя, поэтому это не ошибка.
+    Unknown { detail: String },
 }
 
 /// Нагрузка одного работающего контейнера.
@@ -631,8 +652,9 @@ pub struct ContainerVolume {
     pub driver: Option<String>,
     /// Папка тома на сервере.
     pub mountpoint: Option<String>,
-    /// Пользуется ли томом хоть один контейнер, в том числе остановленный.
-    pub in_use: bool,
+    /// Пользуется ли томом хоть один контейнер, в том числе остановленный;
+    /// `None` — программа этого не сообщила.
+    pub in_use: Option<bool>,
 }
 
 /// Сеть.
@@ -729,10 +751,12 @@ pub struct ContainerDraft {
     pub cpus: String,
 }
 
+/// Чем открыть терминал внутри контейнера: команда для сеанса на сервере.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerExec {
     pub command: String,
+    /// Оболочка, которая нашлась в контейнере.
     pub shell: String,
 }
 

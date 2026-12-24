@@ -138,7 +138,7 @@
         { name: "web", image: "nginx:1.27", startedAt: started, ports: ["0.0.0.0:8080->80/tcp"], health: "healthy", project: "shop", restartPolicy: "unless-stopped" },
         { name: "db", image: "postgres:17", startedAt: started, health: "unhealthy", project: "shop" },
         { name: "loop", image: "broken:1", state: "restarting", exitCode: 3, restartPolicy: "always" },
-        { name: "job", image: "backup:1", state: "exited", exitCode: 7 },
+        { name: "job", image: "backup:1", state: "exited", exitCode: 7, outOfMemory: true },
         { name: "old", image: "nginx:1.20", state: "exited", exitCode: 143 },
         { name: "idle", image: "redis:7", state: "paused", startedAt: started },
         { name: "fresh", image: "redis:7", state: "created" },
@@ -227,7 +227,11 @@
   /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
   fake.serviceFailure = (reason, unit, detail = "", profile = null) => ({ kind: "serviceFailed", reason, unit, detail, profile });
   /** Контейнер «сервера» в том виде, в каком его отдаёт бэкенд; идентификатор — имя, дополненное нулями. */
-  fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, ports: [], restartPolicy: null, project: null, ...given });
+  fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...given,
+    // Время работы считает сервер по своим часам.
+    runningSeconds: (given.state ?? "running") === "running" && given.startedAt ? Math.floor(Date.now() / 1000) - given.startedAt : null });
+  /** Итог удавшегося действия в том виде, в каком его отдаёт бэкенд. */
+  fake.outcome = (container) => (container ? { kind: "present", container: fake.container(container) } : { kind: "gone" });
   /** Ищет контейнер по имени или идентификатору; чего нет, на то отказ. */
   fake.findContainer = (target) => {
     const found = fake.containers.find((item) => item.name === target || fake.container(item).id === target);
@@ -368,18 +372,18 @@
       const found = fake.findContainer(container);
       if (action === "remove") {
         fake.containers = fake.containers.filter((item) => item !== found);
-        return null;
+        return fake.outcome(null);
       }
       if (action === "stop") Object.assign(found, { state: "exited", exitCode: 143, health: null });
       else if (action === "pause") found.state = "paused";
       else Object.assign(found, { state: "running", exitCode: null, startedAt: Math.floor(Date.now() / 1000) });
-      return fake.container(found);
+      return fake.outcome(found);
     },
     create_container: ({ draft }) => {
       if (fake.containers.some((item) => item.name === draft.name)) throw fake.containerFailure("nameTaken", draft.name);
       const created = { name: draft.name || "eager_bell", image: draft.image, ports: draft.ports };
       fake.containers.push(created);
-      return fake.container(created);
+      return fake.outcome(created);
     },
     pull_image: ({ image }) => { const [repository, tag = "latest"] = image.split(":"); fake.images.push({ id: "ccc333", repository, tag, sizeBytes: 1000, createdAt: 1700000000 }); return null; },
     create_container_resource: ({ kind, name }) => {

@@ -87,7 +87,7 @@ const { t } = useI18n();
   }
 
   td {
-    max-width: 280px;
+    max-width: 340px;
     overflow: hidden;
     text-overflow: ellipsis;
   }

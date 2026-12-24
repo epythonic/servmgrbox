@@ -50,7 +50,10 @@ const shown = computed(() => rows.slice(0, list.value.shown));
 const chosen = computed(() => rows.find((row) => row.key === list.value.selected) ?? null);
 const acting = computed(() => chosen.value !== null && store.stateOf(serverId).acting.has(chosen.value.key));
 const query = computed({ get: () => list.value.query, set: (value) => { store.search(serverId, section, value); } });
-const dialog = ref<"create" | "describe" | null>(null);
+/** Открыто ли окно, в котором набирают имя. */
+const naming = ref(false);
+/** Ключ записи, чьё описание открыто: оно не переходит к другой, если эта исчезла. */
+const described = ref<string | null>(null);
 
 usePolling(() => store.poll(serverId, section, true), refreshPeriodMs);
 onMounted(() => { store.enter(serverId, section); });
@@ -64,14 +67,14 @@ function refreshNow(): void {
 /** Выбирает запись и открывает её описание. */
 function describe(key: string): void {
   store.select(serverId, section, key);
-  dialog.value = "describe";
+  described.value = key;
 }
 </script>
 
 <template>
   <ListFrame :title="title" :ready="list.items !== null" :total="total" :truncated="list.truncated" :read-at="list.readAt" :error="list.error" :notice="list.notice" :data-containers-server="serverId" @refresh="refreshNow" @dismiss="store.setNotice(serverId, section, null)">
     <template #actions>
-      <AppButton variant="primary" :icon="section === 'images' ? 'download' : 'plus'" data-containers="create" @click="dialog = 'create'">{{ createLabel }}</AppButton>
+      <AppButton variant="primary" :icon="section === 'images' ? 'download' : 'plus'" data-containers="create" @click="naming = true">{{ createLabel }}</AppButton>
     </template>
     <template #toolbar>
       <div class="toolbar"><SearchField v-model="query" :label="t('containers.toolbar.searchAny')" data-containers="search" /></div>
@@ -87,14 +90,14 @@ function describe(key: string): void {
       <div v-if="chosen" class="actions" role="toolbar" :aria-label="t('containers.actions.selected', { name: chosen.label ?? chosen.key })" data-containers="actions">
         <span class="selected" :title="chosen.key" data-containers="selected">{{ chosen.label ?? chosen.key }}</span>
         <AppButton v-if="chosen.removable" icon="trash" :disabled="acting" data-containers-action="remove" @click="removeResource(serverId, section, chosen.key)">{{ t("containers.actions.remove") }}</AppButton>
-        <AppButton icon="info" data-containers="describe" @click="dialog = 'describe'">{{ t("containers.actions.describe") }}</AppButton>
+        <AppButton icon="info" data-containers="describe" @click="described = chosen.key">{{ t("containers.actions.describe") }}</AppButton>
         <AppButton variant="quiet" icon="close" :label="t('containers.actions.clear')" data-containers="clear" @click="store.select(serverId, section, null)" />
       </div>
       <p v-else class="muted" data-containers="foot">{{ t("containers.list.shown", { shown: format.number(shown.length), total: format.number(total) }) }}</p>
     </div>
 
-    <NameDialog v-if="dialog === 'create'" :server-id="serverId" :section="section" @close="dialog = null" />
-    <DescriptionDialog v-if="dialog === 'describe' && chosen" :server-id="serverId" :kind="kinds[section]" :name="chosen.key" @close="dialog = null" />
+    <NameDialog v-if="naming" :server-id="serverId" :section="section" @close="naming = false" />
+    <DescriptionDialog v-if="described !== null" :server-id="serverId" :kind="kinds[section]" :name="described" @close="described = null" />
   </ListFrame>
 </template>
 

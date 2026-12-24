@@ -1,10 +1,11 @@
 <!--
   Форма нового контейнера. Ошибка в поле названа до отправки, отказ сервера
   показан в окне, и введённое остаётся на месте. Образ может качаться долго,
-  поэтому во время создания окно можно убрать: форма запоминается до удачи.
+  поэтому во время создания окно можно убрать. Открытое снова, оно показывает то
+  же создание и второго не начинает.
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import AppButton from "@/shared/ui/AppButton.vue";
@@ -19,10 +20,13 @@ const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
 const store = useContainers();
 
-/** Форма, оставленная прошлым созданием, которое не удалось или ещё идёт. */
-const form = reactive({ ...(store.stateOf(serverId).form ?? emptyForm()) });
-const working = ref(false);
-const problem = ref<readonly string[]>([]);
+/** Создание, которое ещё идёт или не удалось: его форма и причина отказа. */
+const creation = computed(() => store.stateOf(serverId).creation);
+const form = reactive({ ...(creation.value?.form ?? emptyForm()) });
+const working = computed(() => creation.value?.running ?? false);
+/** Ошибка в поле, найденная до отправки. */
+const wrongField = ref<string | null>(null);
+const problem = computed(() => (wrongField.value === null ? creation.value?.problem ?? [] : [wrongField.value]));
 const image = useTemplateRef("image");
 const canSubmit = computed(() => !working.value && form.image.trim() !== "");
 
@@ -32,44 +36,34 @@ const listFields = ["ports", "environment", "volumes"] as const;
 const shortFields = ["network", "memory", "cpus"] as const;
 
 let release: (() => void) | undefined;
-let alive = true;
 onMounted(() => {
   release = holdNavigation(() => !working.value && isTouched(form));
   image.value?.focus();
 });
-onBeforeUnmount(() => { alive = false; release?.(); });
+onBeforeUnmount(() => { release?.(); });
+
+// Создание кончилось при открытом окне: удача его закрывает, а отказ виден в нём, и повторять его под окном незачем.
+watch(working, (now) => {
+  if (now) return;
+  if (!creation.value) emit("close");
+  else if (creation.value.problem.length) store.setNotice(serverId, "containers", null);
+});
 
 /**
  * Закрывает окно. Во время создания форма уже запомнена, и действие идёт
  * дальше; иначе пользователь от неё отказался, и она забывается.
  */
 function close(): void {
-  if (!working.value) store.keepForm(serverId, null);
+  if (!working.value) store.setCreation(serverId, null);
   emit("close");
 }
 
 /** Проверяет поля и создаёт контейнер. */
-async function submit(): Promise<void> {
+function submit(): void {
   if (!canSubmit.value) return;
-  const draft = draftOf(form);
-  const wrong = problemOf(draft);
-  if (wrong) {
-    problem.value = [t(`containers.create.problem.${wrong.field}`, { value: wrong.value })];
-    return;
-  }
-  working.value = true;
-  problem.value = [];
-  store.keepForm(serverId, { ...form });
-  const refused = await createContainer(serverId, draft);
-  if (!alive) return;
-  working.value = false;
-  if (!refused) {
-    emit("close");
-    return;
-  }
-  problem.value = refused;
-  // То же самое уже сказано в окне: второй раз под ним это не нужно.
-  if (refused.length) store.setNotice(serverId, "containers", null);
+  const wrong = problemOf(draftOf(form));
+  wrongField.value = wrong && t(`containers.create.problem.${wrong.field}`, { value: wrong.value });
+  if (!wrong) void createContainer(serverId, { ...form });
 }
 </script>
 

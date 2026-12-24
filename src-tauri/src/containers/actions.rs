@@ -9,8 +9,8 @@ use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::container_runtime;
 use crate::models::*;
 use crate::ssh::{
-    command_error, quote_shell, with_long_work_client, ContainerRuntime, ExecOutput, SshClient,
-    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
+    command_error, error_text, quote_shell, with_long_work_client, ContainerRuntime, ExecOutput,
+    SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use std::time::Duration;
@@ -127,10 +127,24 @@ impl<'a> Session<'a> {
         container_on(self.client, self.profile, self.store, &self.runtime, target)
     }
 
-    /// Состояние контейнера после запуска. Даёт программе в нём время упасть.
-    pub(super) fn settled(&mut self, target: &str) -> Result<Option<Container>, String> {
+    /// Чем кончилось выполненное действие. Сбой этого чтения — не сбой
+    /// действия: названное неудачей, его выполнили бы второй раз.
+    fn outcome(&mut self, target: &str) -> ContainerOutcome {
+        match self.container(target) {
+            Ok(Some(container)) => ContainerOutcome::Present {
+                container: Box::new(container),
+            },
+            Ok(None) => ContainerOutcome::Gone,
+            Err(error) => ContainerOutcome::Unknown {
+                detail: error_text(&error),
+            },
+        }
+    }
+
+    /// То же после запуска: даёт программе в контейнере время упасть.
+    pub(super) fn settled(&mut self, target: &str) -> ContainerOutcome {
         std::thread::sleep(SETTLE);
-        self.container(target)
+        self.outcome(target)
     }
 
     /// Есть ли ресурс с таким именем.
@@ -166,9 +180,8 @@ fn is_alive(container: &Container) -> bool {
     )
 }
 
-/// Выполняет действие с контейнером, один раз, и возвращает его состояние
-/// после. `None` — контейнера больше нет: его удалили этим действием, или он
-/// удаляет себя сам после завершения.
+/// Выполняет действие с контейнером, один раз, и возвращает, чем оно
+/// кончилось.
 ///
 /// Идёт по соединению для долгой работы. Запущенный контейнер, который сразу
 /// завершился, — не ошибка: так кончается разовая задача. Интерфейс видит это
@@ -179,7 +192,7 @@ pub fn run_container_action(
     container: &str,
     action: ContainerAction,
     operation_id: Option<&str>,
-) -> Result<Option<Container>, String> {
+) -> Result<ContainerOutcome, String> {
     check_name(container)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
@@ -196,10 +209,10 @@ pub fn run_container_action(
         };
         let output = session.run(&format!("{verb} -- {}", quote_shell(container)))?;
         if output.exit_code == 0 {
-            return match action {
+            return Ok(match action {
                 ContainerAction::Start | ContainerAction::Restart => session.settled(container),
-                _ => session.container(container),
-            };
+                _ => session.outcome(container),
+            });
         }
         let after = session.container(container);
         let reason = match &after {

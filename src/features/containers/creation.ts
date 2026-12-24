@@ -20,6 +20,15 @@ export interface CreationForm {
   cpus: string;
 }
 
+/** Создание контейнера, которое идёт или не удалось. */
+export interface Creation {
+  /** Введённое: с ним окно открывается снова. */
+  form: CreationForm;
+  running: boolean;
+  /** Почему не удалось, абзацами; пусто, пока создание идёт. */
+  problem: readonly string[];
+}
+
 /** Поле, в котором нашлась ошибка. */
 export type CreationField = "image" | "name" | "command" | "ports" | "environment" | "volumes" | "network" | "memory" | "cpus" | "restart";
 

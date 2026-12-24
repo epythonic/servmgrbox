@@ -176,15 +176,14 @@ fn run_arguments(draft: &ContainerDraft) -> Result<String, String> {
 /// которого на сервере нет, она скачивает сама, поэтому идёт по соединению для
 /// долгой работы.
 ///
-/// Возвращает состояние после запуска; `None` — контейнер уже завершился и
-/// удалил себя. Контейнер, который программа создала, но не запустила (занят
-/// порт), лежит в отказе.
+/// Возвращает состояние после запуска. Контейнер, который программа создала, но
+/// не запустила (занят порт), лежит в отказе.
 pub fn create_container(
     store: &Store,
     server_id: &str,
     draft: &ContainerDraft,
     operation_id: Option<&str>,
-) -> Result<Option<Container>, String> {
+) -> Result<ContainerOutcome, String> {
     let arguments = run_arguments(draft)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
@@ -204,10 +203,12 @@ pub fn create_container(
             .filter(|line| check_name(line).is_ok())
             .map(str::to_string);
         if output.exit_code == 0 {
-            return match id {
+            return Ok(match id {
                 Some(id) => session.settled(&id),
-                None => Ok(None),
-            };
+                None => ContainerOutcome::Unknown {
+                    detail: String::new(),
+                },
+            });
         }
         let left = id.and_then(|id| session.container(&id).ok().flatten());
         Err(ContainerFailure {

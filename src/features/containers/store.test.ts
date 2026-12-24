@@ -4,7 +4,7 @@
  */
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Container, ContainerProfile, ContainerReason } from "@/shared/api/models";
+import type { Container, ContainerOutcome, ContainerProfile, ContainerReason } from "@/shared/api/models";
 import { emptyForm } from "./creation";
 
 const tauri = vi.hoisted(() => ({
@@ -28,12 +28,17 @@ let logins = 0;
 
 /** Контейнер, изменённый по `change`; идентификатор — его имя. */
 function container(name: string, change: Partial<Container> = {}): Container {
-  return { id: name, name, image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, ports: [], restartPolicy: null, project: null, ...change };
+  return { id: name, name, image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...change };
 }
 
 /** Сведения о контейнере. */
 function profile(of: Container): ContainerProfile {
   return { container: of, command: null, mounts: [], networks: [], environment: [], memoryLimitBytes: null, cpuLimit: null, journal: [], journalError: null };
+}
+
+/** Итог удавшегося действия: контейнер на месте или его больше нет. */
+function outcome(after: Container | null): ContainerOutcome {
+  return after ? { kind: "present", container: after } : { kind: "gone" };
 }
 
 /** Отказ бэкенда. */
@@ -187,6 +192,14 @@ describe("containers store", () => {
     expect(list()).toMatchObject({ selected: null, notice: { failed: false } });
     expect(list().notice?.text[0]).toContain("web");
   });
+
+  it("calls a vanished container by its name even when its details were not open", async () => {
+    const { store, list } = await withList(container("web", { id: "3f2a9c1b7d4e5566" }));
+    store.select("a", "containers", "3f2a9c1b7d4e5566");
+    void store.read("a", "containers", true);
+    await answer("list_containers", listing());
+    expect(list().notice?.text[0]).toContain("web");
+  });
 });
 
 describe("container actions", () => {
@@ -206,7 +219,7 @@ describe("container actions", () => {
     await settle();
     expect(store.stateOf("a").acting.has("web")).toBe(true);
     void runAction("a", container("web"), "stop");
-    const args = await answer("run_container_action", container("web", { state: "exited", exitCode: 143 }));
+    const args = await answer("run_container_action", outcome(container("web", { state: "exited", exitCode: 143 })));
     expect(args).toMatchObject({ container: "web", action: "stop" });
     expect(list()).toMatchObject({ items: [{ state: "exited" }], notice: null });
     expect(store.stateOf("a").acting.size).toBe(0);
@@ -224,7 +237,7 @@ describe("container actions", () => {
     for (const [after, failed, words] of outcomes) {
       void runAction("a", container("job", { state: "exited" }), "start");
       await settle();
-      await answer("run_container_action", after);
+      await answer("run_container_action", outcome(after));
       expect(list().notice, words).toMatchObject({ failed });
       expect(list().notice?.text.join(" ")).toContain(words);
       await answer("list_containers", listing(container("job", { state: "exited" })));
@@ -237,7 +250,7 @@ describe("container actions", () => {
     void runAction("a", container("old", { state: "exited" }), "remove");
     openConfirm.value?.answer(true);
     await settle();
-    await answer("run_container_action", null);
+    await answer("run_container_action", outcome(null));
     await answer("list_containers", listing(container("web")));
     expect(list()).toMatchObject({ items: [{ name: "web" }], selected: null, notice: null });
   });
@@ -263,33 +276,48 @@ describe("container actions", () => {
 });
 
 describe("creating a container", () => {
-  const draft = { image: "nginx:1", name: "web", command: "", ports: [], environment: [], volumes: [], network: "", restartPolicy: "no" as const, removeOnExit: false, memory: "", cpus: "" };
+  const form = { ...emptyForm(), image: "nginx:1", name: "web" };
 
   it("keeps the form until it succeeds", async () => {
     const { store, createContainer } = await withList();
-    store.keepForm("a", { ...emptyForm(), image: "nginx:1" });
-    const refused = createContainer("a", draft);
+    void createContainer("a", form);
     await settle();
     await refuse("create_container", failure("nameTaken", "web"));
     await answer("list_containers", listing());
-    expect((await refused)?.join(" ")).toContain("Имя уже занято: web");
-    expect(store.stateOf("a").form).toMatchObject({ image: "nginx:1" });
-    const created = createContainer("a", draft);
+    expect(store.stateOf("a").creation).toMatchObject({ form: { image: "nginx:1" }, running: false });
+    expect(store.stateOf("a").creation?.problem.join(" ")).toContain("Имя уже занято: web");
+    void createContainer("a", form);
     await settle();
-    await answer("create_container", container("web"));
-    await answer("list_containers", listing(container("web")));
-    expect(await created).toBeNull();
-    expect(store.stateOf("a").form).toBeNull();
+    expect(store.stateOf("a").creation).toMatchObject({ running: true, problem: [] });
+    await answer("create_container", outcome(container("web")));
+    expect(store.stateOf("a").creation).toBeNull();
+  });
+
+  it("is sent once, however often it is asked for", async () => {
+    const { createContainer } = await withList();
+    void createContainer("a", form);
+    void createContainer("a", form);
+    await settle();
+    expect(sent("create_container")).toBe(1);
+  });
+
+  it("is not called a failure when only the state could not be read", async () => {
+    const { store, createContainer, list } = await withList();
+    void createContainer("a", form);
+    await settle();
+    await answer("create_container", { kind: "unknown", detail: "daemon is busy" });
+    expect(store.stateOf("a").creation).toBeNull();
+    expect(list().notice).toMatchObject({ failed: false });
+    expect(list().notice?.text.join(" ")).toMatch(/web.*выполнено.*daemon is busy/);
   });
 
   it("tells about a container that was created but not started", async () => {
-    const { createContainer, list } = await withList();
-    const refused = createContainer("a", draft);
+    const { store, createContainer, list } = await withList();
+    void createContainer("a", form);
     await settle();
     await refuse("create_container", failure("failed", "nginx:1", { detail: "port is already allocated", container: container("web", { state: "created" }) }));
     expect(list().items).toMatchObject([{ name: "web", state: "created" }]);
-    await answer("list_containers", listing(container("web", { state: "created" })));
-    expect((await refused)?.join(" ")).toContain("web создан, но не запущен");
+    expect(store.stateOf("a").creation?.problem.join(" ")).toContain("web создан, но не запущен");
   });
 });
 
@@ -317,6 +345,15 @@ describe("images, volumes and networks", () => {
     await settle();
     await refuse("remove_container_resource", failure("inUse", "shop", { detail: "has active endpoints" }));
     expect(store.stateOf("a").lists.networks).toMatchObject({ items: [{ name: "shop" }], notice: { failed: true } });
+  });
+
+  it("tell on the screen why one was not created", async () => {
+    const { store, createResource } = await setup();
+    const refused = createResource("a", "volumes", "data");
+    await settle();
+    await refuse("create_container_resource", failure("nameTaken", "data"));
+    expect((await refused)?.join(" ")).toContain("Имя уже занято: data");
+    expect(store.stateOf("a").lists.volumes.notice).toMatchObject({ failed: true });
   });
 
   it("pull an image and tell about it on their own screen", async () => {

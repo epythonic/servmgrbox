@@ -2232,7 +2232,7 @@
     await calm();
     check("containers: the load comes later, and nothing is measured as nothing", cell("web", "load") === "1.5% · 40 MB" && cell("db", "load") === "no data", `${cell("web", "load")} | ${cell("db", "load")}`);
     const states = ["web", "db", "loop", "job", "idle", "fresh", "odd"].map((name) => cell(name, "state")).join("|");
-    check("containers: every state is named, with the time or the code", states === "running3 hours|runningunhealthy3 hours|restarting, code 3|stopped, code 7|paused|created|hibernating", states);
+    check("containers: every state is named, with the time or the code", states === "running3 hours|runningunhealthy3 hours|restarting, code 3|stopped, code 7, out of memory|paused|created|hibernating", states);
     const counts = page.texts("[data-containers-filter]").join(" ");
     check("containers: the counts cover every container", counts === "All8 In trouble3 Running4 Stopped4", counts);
 
@@ -2280,20 +2280,26 @@
 
     // Запустился и сразу завершился.
     await pick("job");
-    server.next.run_container_action = () => server.container(server.containers.find((item) => item.name === "job"));
+    server.next.run_container_action = () => server.outcome(server.containers.find((item) => item.name === "job"));
     await press("start");
     await until(() => page.count(at("notice")) === 1, "the notice");
-    check("containers: one that ended at once is not called started", noticeText().includes("started and ended at once, code 7") && page.attr(at("notice"), "role") === "alert", noticeText());
+    check("containers: one that ended at once is not called started", noticeText().includes("started and ended at once, code 7, out of memory") && page.attr(at("notice"), "role") === "alert", noticeText());
     await calm();
     server.next.run_container_action = () => { throw server.containerFailure("failed", "job", "driver failed <img src=x onerror=alert(1)>", server.container(server.containers.find((item) => item.name === "job"))); };
     await press("start");
     await until(() => noticeText().includes("The action failed"), "the failure");
     await calm();
-    check("containers: the message of the runtime is shown as text", noticeText().includes("<img src=x onerror=alert(1)>") && page.count(`${at("notice")} img`) === 0 && noticeText().includes("The container now: stopped, code 7."), noticeText());
+    check("containers: the message of the runtime is shown as text", noticeText().includes("<img src=x onerror=alert(1)>") && page.count(`${at("notice")} img`) === 0 && noticeText().includes("The container now: stopped, code 7, out of memory."), noticeText());
     await page.click('[data-shell="operations"]');
     check("containers: the list of operations names the reason in words", page.texts("[data-result]").some((line) => line.includes("The action failed: job")) && !page.texts("[data-result]").join(" ").includes("[object"), page.texts("[data-result]").join(" | "));
     await page.click('[data-shell="clear-results"]');
     if (page.count('[data-shell="close-operations"]')) await page.click('[data-shell="close-operations"]');
+    await page.click(at("dismiss-notice"));
+    server.next.run_container_action = () => ({ kind: "unknown", detail: "daemon is busy" });
+    await press("start");
+    await until(() => page.count(at("notice")) === 1, "the unread state");
+    check("containers: an action whose state could not be read is not called a failure", noticeText().includes("carried out") && noticeText().includes("daemon is busy") && page.attr(at("notice"), "role") !== "alert", noticeText());
+    await calm();
     await page.click(at("dismiss-notice"));
     await pick("old");
     await press("remove");
@@ -2329,6 +2335,30 @@
     await page.click(at("refresh"));
     await calm();
 
+    // В описании лежат пароли: от исчезнувшего контейнера оно не переходит к следующему выбранному.
+    server.containers.push({ name: "temp" });
+    await page.click(at("refresh"));
+    await calm();
+    await pick("temp");
+    await page.click(at("open-details"));
+    await until(() => page.count(at("describe")) === 1, "the details of the short-lived one");
+    await page.click(at("describe"));
+    await until(() => page.count(at("description-text")) === 1, "its description");
+    server.containers = server.containers.filter((item) => item.name !== "temp");
+    const alone = reads();
+    await until(() => reads() > alone, "a scheduled read", 15000);
+    await calm();
+    const kept = page.count(at("description-text"));
+    if (kept) await page.click(at("close-description"));
+    const vanished = noticeText();
+    await pick("web");
+    await pause(100);
+    check("containers: a description never moves to another container", kept === 1 && page.count(at("description")) === 0 && !server.argsOf("inspect_resource").some((args) => args.name === "web"), `${kept} ${page.count(at("description"))}`);
+    if (page.count(at("description"))) await page.click(at("close-description"));
+    check("containers: the one that vanished is called by its name", vanished.includes("no container temp"), vanished);
+    if (page.count(at("dismiss-notice"))) await page.click(at("dismiss-notice"));
+    await pick("db");
+
     // Создание: ошибка поля до отправки, занятое имя оставляет введённое, долгое создание уходит в фон.
     await page.click(at("create"));
     await page.fill(field("image"), "nginx:1.27");
@@ -2352,6 +2382,9 @@
     await pause(40);
     await page.click(at("create-cancel"));
     check("containers: a long creation goes on in the background", page.count(at("create-dialog")) === 0 && server.argsOf("create_container").length === 2 && page.count(row("web2")) === 0);
+    await page.click(at("create"));
+    check("containers: a running creation is shown and cannot be sent again", page.attr(at("create-submit"), "disabled") !== null && page.value(field("name")) === "web2" && page.text(at("create-cancel")).includes("background"), page.text(at("create-cancel")));
+    await page.click(at("create-cancel"));
     server.release("create_container");
     await until(() => page.count(row("web2")) === 1, "the created container");
     await calm();
@@ -2404,7 +2437,16 @@
     await page.click(at("name-submit"));
     await until(() => page.count(at("name-problem")) === 1, "the taken volume name");
     check("containers: a taken volume name is told in the window", page.text(at("name-problem")).includes("already taken: stale"), page.text(at("name-problem")));
+    // Том ждёт в очереди за долгой работой: окно можно убрать, а отказ остаётся на экране.
+    server.hold("create_container_resource");
+    await page.click(at("name-submit"));
+    await pause(40);
     await page.click(at("name-cancel"));
+    const freed = page.count(at("name-dialog")) === 0;
+    server.release("create_container_resource");
+    await calm();
+    check("containers: a volume that waits does not lock the app", freed && noticeText().includes("already taken: stale"), `${freed} ${noticeText()}`);
+    if (page.count(at("name-dialog"))) await page.click(at("name-cancel"));
     await go("container-networks");
     await pick("bridge (built in)");
     const builtin = actions();
@@ -2417,6 +2459,10 @@
     await page.click('dialog[open] input[name="language"][value="ru"]');
     await page.click('[data-shell="close-settings"]');
     check("containers: the language changes on the open screen", page.text(".screen-header h1") === "Контейнеры" && cell("loop", "state") === "перезапускается, код 3" && page.texts("[data-containers-filter]")[1].startsWith("С ошибкой"), cell("loop", "state"));
+
+    const longest = page.rect(`${row("job")} .state`);
+    const room = page.rect(`${row("job")} ${at("state")}`);
+    check("containers: the longest state is not cut", cell("job", "state") === "остановлен, код 7, не хватило памяти" && longest.right <= room.right, `${longest.right} ${room.right}`);
 
     // Слежение за журналом и терминал открываются в старых разделах; Compose работает.
     await pick("db");

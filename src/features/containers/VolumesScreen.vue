@@ -20,7 +20,7 @@ const rows = computed(() => {
   const { items, query } = store.stateOf(server.id).lists.volumes;
   return visibleNamed(items ?? [], query).map((volume) => ({
     key: volume.name,
-    cells: { usage: t(volume.inUse ? "containers.yes" : "containers.no"), driver: volume.driver, mountpoint: volume.mountpoint },
+    cells: { usage: volume.inUse === null ? null : t(volume.inUse ? "containers.yes" : "containers.no"), driver: volume.driver, mountpoint: volume.mountpoint },
     removable: true,
   }));
 });
