@@ -1,6 +1,7 @@
 //! Проект, с которым идёт работа: из чего он собран, какой программой и с
 //! какими правами. Всё выясняется до действия и ничего не меняет.
 
+use super::profile::parse_config;
 use super::projects::{read_project, read_projects, runtime_of, RunningProject};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::{
@@ -8,8 +9,8 @@ use crate::compose_target::{
 };
 use crate::models::{ComposeTarget, ServerProfile};
 use crate::ssh::{
-    command_error, is_permission_error, posix_script_command, ContainerRuntime, ExecOutput,
-    SshClient, COMMAND_TIMEOUT,
+    command_error, is_permission_error, posix_script_command, quote_shell, ContainerRuntime,
+    ExecOutput, SshClient, COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::sudo::run_as;
@@ -50,6 +51,28 @@ pub(super) fn program_message(output: &ExecOutput) -> String {
         return message;
     }
     lines[lines.len().saturating_sub(DETAIL_LINES)..].join("\n")
+}
+
+/// Имя, которое даст проекту программа: заданное в `.env`, а без него — имя
+/// папки. Прописные буквы становятся строчными, лишние знаки выпадают.
+fn default_name(environment: &str, directory: &str) -> String {
+    let given = environment
+        .lines()
+        .next_back()
+        .map(|line| line.trim().trim_matches(['"', '\'']))
+        .filter(|name| !name.is_empty());
+    given
+        .unwrap_or_else(|| {
+            directory
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+        })
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || "_-".contains(*ch))
+        .collect()
 }
 
 /// Соединение и среда контейнеров, с которыми идёт работа.
@@ -173,7 +196,11 @@ impl<'a> Session<'a> {
 
     /// Программа Compose с этими правами; её отсутствие — отказ `NoCompose`.
     fn program(&mut self, as_root: bool) -> Result<ComposeProgram, String> {
-        find_program(self.client, self.profile, self.store, as_root)?
+        let runtime = ContainerRuntime {
+            as_root,
+            ..self.runtime.clone()
+        };
+        find_program(self.client, self.profile, self.store, &runtime)?
             .ok_or_else(|| ComposeFailure::new(ComposeReason::NoCompose, "").into_error())
     }
 
@@ -201,6 +228,9 @@ impl<'a> Session<'a> {
             let command = compose_command(program, &source, config);
             let output = self.run(as_root, &command, COMMAND_TIMEOUT)?;
             if output.exit_code == 0 {
+                if found.running.is_none() {
+                    self.refuse_a_taken_name(as_root, &source, &output.stdout)?;
+                }
                 return Ok(Prepared {
                     call: Call {
                         program,
@@ -220,6 +250,35 @@ impl<'a> Session<'a> {
                 .into_error());
             }
             as_root = true;
+        }
+    }
+
+    /// Отказывает новому проекту, имя которого уже носит запущенный из другой
+    /// папки. Программа различает проекты только по имени и пересоздала бы его
+    /// контейнеры по чужому файлу.
+    fn refuse_a_taken_name(
+        &mut self,
+        as_root: bool,
+        source: &ComposeSource,
+        config: &str,
+    ) -> Result<(), String> {
+        let name = match parse_config(config).and_then(|(name, _)| name) {
+            Some(name) => name,
+            // docker-compose и podman-compose имени не печатают: они берут его
+            // из `.env` или у папки.
+            None => {
+                let path = format!("{}/.env", source.directory.trim_end_matches('/'));
+                let command = format!(
+                    "sed -n 's/^COMPOSE_PROJECT_NAME=//p' -- {}",
+                    quote_shell(&path)
+                );
+                let output = self.run(as_root, &command, COMMAND_TIMEOUT)?;
+                default_name(&output.stdout, &source.directory)
+            }
+        };
+        match self.project(&name)? {
+            Some(_) => Err(ComposeFailure::new(ComposeReason::Occupied, &name).into_error()),
+            None => Ok(()),
         }
     }
 
@@ -260,6 +319,19 @@ impl<'a> Session<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Имя берётся так же, как это делают программы, которые его не печатают.
+    #[test]
+    fn a_project_is_named_by_its_environment_or_folder() {
+        for (environment, directory, name) in [
+            ("", "/srv/My.Shop 2/", "myshop2"),
+            ("shop\n", "/srv/app", "shop"),
+            ("old\n\"new-one\"\r\n", "/srv/app", "new-one"),
+            ("\n", "/srv/app", "app"),
+        ] {
+            assert_eq!(default_name(environment, directory), name);
+        }
+    }
 
     /// Причина остаётся целиком, путь по коду программы и начало длинного
     /// вывода — нет.

@@ -340,4 +340,30 @@ slow=
 expect "a wrong limit" 64 "$(files M1 'x' 20)"
 expect "a wrong mark" 64 "$(files 'M 1' 10 20)"
 
+echo "8. the program and the images of Compose projects"
+mkdir -p /tmp/tools
+# tool NAME BODY: подставная программа
+tool() { printf '#!/bin/sh\n%s\n' "$2" >"/tmp/tools/$1"; chmod 755 "/tmp/tools/$1"; }
+program() { PATH=/tmp/tools:$PATH sh -s -- "$1" </scripts/compose_program.sh; }
+images() { PATH=/tmp/tools:$PATH sh -s -- "$@" </scripts/compose_images.sh >/tmp/out 2>/tmp/err; echo $?; }
+expect "nothing is installed" "" "$(program docker)"
+tool docker 'case "$*" in --version) echo "Docker version 29" ;; "compose version") exit 0 ;; esac'
+tool podman-compose ''
+expect "the plugin of Docker" plugin "$(program docker)"
+expect "containers of Podman are not managed through Docker" podman "$(program podman)"
+tool docker '[ "$1" != compose ] || exit 1; echo "Docker version 20"'
+expect "podman-compose does not manage Docker" "" "$(program docker)"
+tool docker-compose ''
+expect "the separate program" standalone "$(program docker)"
+tool docker 'echo "podman version 5"'
+expect "Podman under the name of docker" podman "$(program docker)"
+rm /tmp/tools/podman-compose
+expect "nor is Docker used for Podman" "" "$(program podman)"
+tool docker 'case "$1 $6" in "image nginx:1") echo sha256:aaa ;; "image "*) echo "No such image" >&2; exit 1 ;; esac'
+expect "images are read" 0 "$(images docker gone:1 nginx:1)"
+expect "a missing one leaves its line empty" "|sha256:aaa" "$(paste -s -d '|' /tmp/out)"
+tool docker 'echo "cannot connect" >&2; exit 1'
+expect "a daemon that does not answer is not a missing image" 1 "$(images docker nginx:1)"
+expect "and its message is kept" "cannot connect" "$(cat /tmp/err)"
+
 exit $failed

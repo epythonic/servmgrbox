@@ -191,7 +191,11 @@ fn choose_call(
             };
         }
     };
-    if matches!(request.action, ComposeAction::Up | ComposeAction::Scale) {
+    // Пересборка применяет файлы так же, как `up`.
+    if matches!(
+        request.action,
+        ComposeAction::Up | ComposeAction::Rebuild | ComposeAction::Scale
+    ) {
         check_consent(session, request, found, &prepared)?;
     }
     Ok(prepared.call)
@@ -214,7 +218,7 @@ fn check_consent(
     }
     let (_, services) = definitions(prepared)?;
     let changes = changes(session, prepared, &services, replicas)?;
-    if unexpected(&changes, request).is_empty() {
+    if is_agreed(&changes, request) {
         return Ok(());
     }
     let name = prepared.call.source.name.clone().unwrap_or_default();
@@ -225,13 +229,19 @@ fn check_consent(
     .into_error())
 }
 
+/// Относится ли согласие к этим изменениям. Показанный список нельзя сверить,
+/// если теперь его не получить: согласия на неизвестное не было.
+fn is_agreed(changes: &ComposeChanges, request: &ComposeActionRequest) -> bool {
+    (changes.predictable || !request.foretold) && unexpected(changes, request).is_empty()
+}
+
 /// Службы, которые действие заденет без согласия. Смена числа копий относится
 /// к одной службе, и число копий пользователь назвал сам.
 fn unexpected<'a>(changes: &'a ComposeChanges, request: &ComposeActionRequest) -> Vec<&'a str> {
     let reduced = changes
         .reduced
         .iter()
-        .filter(|_| request.action == ComposeAction::Up);
+        .filter(|_| request.action != ComposeAction::Scale);
     changes
         .recreated
         .iter()
@@ -314,6 +324,7 @@ mod tests {
             service: service.map(str::to_string),
             replicas: None,
             agreed: Vec::new(),
+            foretold: false,
         }
     }
 
@@ -390,6 +401,19 @@ mod tests {
         assert_eq!(unexpected(&changes, &scale), ["web"]);
         let other = request(ComposeAction::Scale, Some("cache"));
         assert!(unexpected(&changes, &other).is_empty());
+        let rebuild = request(ComposeAction::Rebuild, None);
+        assert_eq!(unexpected(&changes, &rebuild), ["db", "web", "cache"]);
+    }
+
+    /// Согласие на точный список не годится, если список теперь не получить, а
+    /// согласие на предупреждение — годится.
+    #[test]
+    fn a_consent_to_a_list_needs_the_list() {
+        let unknown = ComposeChanges::default();
+        let mut up = request(ComposeAction::Up, None);
+        assert!(is_agreed(&unknown, &up));
+        up.foretold = true;
+        assert!(!is_agreed(&unknown, &up));
     }
 
     /// Причина стоит в конце сообщения и не теряется, а чужая пометка внутри

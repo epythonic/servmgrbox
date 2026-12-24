@@ -4,11 +4,17 @@ use super::projects::Replica;
 use super::session::{Prepared, Session};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::{compose_command, ComposeProgram};
+use crate::container_runtime;
 use crate::models::{ComposeChanges, ComposeDefinition, ComposeProfile, ComposeTarget};
-use crate::ssh::{quote_shell, with_client, COMMAND_TIMEOUT};
+use crate::ssh::{with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
+
+/// Скрипт, который узнаёт, на что указывают имена образов.
+const IMAGES_SCRIPT: &str = include_str!("../scripts/compose_images.sh");
+/// Предел его вывода: по строке на образ.
+const IMAGES_LIMIT_BYTES: usize = 1024 * 1024;
 
 /// Сведения о проекте: службы из файлов и что изменит применение. Ничего не
 /// меняет. Проект, файлы которого программа не приняла, — отказ с её
@@ -71,7 +77,8 @@ pub(super) fn changes(
 }
 
 /// На что сейчас указывают имена образов, из которых созданы контейнеры.
-/// Имени, которого больше нет, нет и здесь.
+/// Имени, которого больше нет, нет и здесь. Среда, которая не ответила, —
+/// ошибка: иначе все службы были бы названы пересоздаваемыми.
 fn current_images(
     session: &mut Session<'_>,
     replicas: &[Replica],
@@ -84,16 +91,21 @@ fn current_images(
     if names.is_empty() {
         return Ok(HashMap::new());
     }
-    let quoted = names.iter().copied().map(quote_shell).collect::<Vec<_>>();
-    let command = format!(
-        "for name in {}; do id=$({} image inspect --format '{{{{.Id}}}}' -- \"$name\" 2>/dev/null) || id=; printf '%s\\n' \"$id\"; done",
-        quoted.join(" "),
-        session.runtime.program
-    );
-    let output = session.run(session.runtime.as_root, &command, COMMAND_TIMEOUT)?;
+    let mut arguments = vec![session.runtime.program.clone()];
+    arguments.extend(names.iter().map(|name| (*name).to_string()));
+    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = container_runtime::run_script(
+        session.client,
+        session.profile,
+        session.store,
+        &session.runtime,
+        IMAGES_SCRIPT,
+        &arguments,
+        IMAGES_LIMIT_BYTES,
+    )?;
     Ok(names
         .into_iter()
-        .zip(output.stdout.lines())
+        .zip(output.lines())
         .filter(|(_, id)| !id.is_empty())
         .map(|(name, id)| (name.to_string(), id.to_string()))
         .collect())
@@ -175,7 +187,7 @@ fn names(value: &Value) -> Vec<String> {
 }
 
 /// Разбирает итоговую конфигурацию, JSON или YAML. `None` — это не она.
-fn parse_config(text: &str) -> Option<(Option<String>, Vec<ComposeDefinition>)> {
+pub(super) fn parse_config(text: &str) -> Option<(Option<String>, Vec<ComposeDefinition>)> {
     let value = serde_json::from_str::<Value>(text)
         .ok()
         .or_else(|| serde_yaml::from_str::<Value>(text).ok())?;

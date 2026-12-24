@@ -469,7 +469,7 @@
       const found = fake.findProject(target);
       const profile = fake.compose.profiles[target.name ?? target.path];
       const { changes } = profile;
-      if (action === "up" && found && [...changes.recreated, ...changes.reduced].some((name) => !agreed.includes(name))) throw fake.composeFailure("changed", found.name, { changes: structuredClone(changes) });
+      if (["up", "rebuild"].includes(action) && found && [...changes.recreated, ...changes.reduced].some((name) => !agreed.includes(name))) throw fake.composeFailure("changed", found.name, { changes: structuredClone(changes) });
       if (action === "down") { fake.compose.projects = fake.compose.projects.filter((item) => item !== found); return { kind: "gone" }; }
       const name = found?.name ?? target.path.split("/").at(-2);
       const project = found ?? fake.composeProject(name, {}, { directory: `/opt/${name}`, files: [target.path] });

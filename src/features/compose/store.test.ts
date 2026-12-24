@@ -194,6 +194,17 @@ describe("compose store", () => {
     expect(state().open).toBeNull();
     expect(state().notice?.text).toEqual(["Проекта shop на сервере больше нет."]);
   });
+
+  it("does not pass from a project to another one of the same folder", async () => {
+    const { store, state } = await withOpen(project("shop"));
+    const other = { ...project("shop"), name: "shop-test" };
+    void store.read("a", true);
+    await answer("list_compose_projects", listing(project("shop"), other));
+    void store.read("a", true);
+    await answer("list_compose_projects", listing(other));
+    expect(state().open).toBeNull();
+    expect(state().notice?.text).toEqual(["Проекта shop на сервере больше нет."]);
+  });
 });
 
 describe("compose actions", () => {
@@ -219,7 +230,7 @@ describe("compose actions", () => {
     openConfirm.value?.answer(true);
     await settle();
     const first = waiting("run_compose_action");
-    expect(first.args.request).toEqual({ target: { kind: "known", name: "shop" }, action: "up", agreed: ["web", "db"] });
+    expect(first.args.request).toEqual({ target: { kind: "known", name: "shop" }, action: "up", agreed: ["web", "db"], foretold: true });
     first.fail(failure("changed", { changes: changes({ recreated: ["db", "web"] }) }));
     await settle();
     expect(openConfirm.value?.text.join(" ")).toContain("db, web");
@@ -231,13 +242,27 @@ describe("compose actions", () => {
     expect(state().notice).toEqual({ text: ["shop: файлы применены."], failed: false });
   });
 
-  it("send nothing when there is nothing to apply", async () => {
-    const { row, runProjectAction, openConfirm, state } = await withOpen(project("shop"));
+  it("ask even when no service changes: networks are not compared", async () => {
+    const { row, runProjectAction, openConfirm } = await withOpen(project("shop"));
     void runProjectAction("a", row, "up");
     await answer("read_compose_project", profile());
-    expect(openConfirm.value).toBeNull();
-    expect(state().notice?.text).toEqual(["shop: файлы уже применены, менять нечего."]);
-    expect(sent("run_compose_action")).toBe(0);
+    expect(openConfirm.value?.text).toEqual([expect.stringContaining("Сети и тома заранее не сравниваются")]);
+    openConfirm.value?.answer(true);
+    await settle();
+    const args = await answer("run_compose_action", { kind: "present", project: project("shop") });
+    expect(args.request).toMatchObject({ action: "up", agreed: [], foretold: true });
+  });
+
+  it("rebuild only after naming what else is recreated", async () => {
+    const { row, runProjectAction, openConfirm } = await withOpen(project("shop"));
+    void runProjectAction("a", row, "rebuild");
+    const built = { ...profile({ recreated: ["db"] }), services: [{ name: "web", image: null, built: true, dependsOn: [], environment: [], replicas: null }] };
+    await answer("read_compose_project", built);
+    expect(openConfirm.value?.text).toEqual([expect.stringContaining("собраны заново: web."), expect.stringContaining("пересозданы: db.")]);
+    openConfirm.value?.answer(true);
+    await settle();
+    const args = await answer("run_compose_action", { kind: "present", project: project("shop") });
+    expect(args.request).toMatchObject({ action: "rebuild", agreed: ["db"], foretold: true });
   });
 
   it("say so when the program cannot tell what will change", async () => {
@@ -337,7 +362,7 @@ describe("compose actions", () => {
   it("show the reason, the message of the program and the state that is left", async () => {
     const { row, runProjectAction, openConfirm, state } = await withOpen(project("shop"));
     void runProjectAction("a", row, "rebuild");
-    await settle();
+    await answer("read_compose_project", profile());
     openConfirm.value?.answer(true);
     await settle();
     await refuse("run_compose_action", failure("failed", { detail: "failed to solve", project: project("shop", { web: {} }) }));
@@ -351,7 +376,7 @@ describe("compose actions", () => {
     await answer("read_compose_project", profile({ recreated: ["db"], created: ["new"] }));
     expect(openConfirm.value).toBeNull();
     const args = await answer("run_compose_action", { kind: "present", project: project("shop") });
-    expect(args.request).toEqual({ target: { kind: "known", name: "shop" }, action: "scale", service: "web", replicas: 2, agreed: [] });
+    expect(args.request).toEqual({ target: { kind: "known", name: "shop" }, action: "scale", service: "web", replicas: 2, agreed: [], foretold: true });
   });
 
   it("ask nothing on another screen", async () => {

@@ -13,12 +13,12 @@ import type { Notice } from "@/shared/lib/notice";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import type { SectionTarget } from "@/shared/sections";
 import { confirmAction, type ConfirmRequest } from "@/shared/ui/confirm";
-import { containersOf, type ProjectRow, type ServiceAction, type ServiceRow } from "./projects";
+import { type ProjectRow, type ServiceAction, type ServiceRow } from "./projects";
 import { useCompose } from "./store";
 
 /** Действие, перед которым показано, что изменят файлы проекта. */
 interface Application {
-  action: "up" | "scale";
+  action: "up" | "rebuild" | "scale";
   service?: string;
   replicas?: number;
 }
@@ -58,31 +58,50 @@ export function changeLines(changes: ComposeChanges, started: boolean): string[]
 
 /** Изменения, которые относятся к этому действию: смена числа копий задевает только свою службу, и о числе пользователь сказал сам. */
 function relevant(changes: ComposeChanges, { action, service }: Application): ComposeChanges {
-  if (action === "up") return changes;
+  if (action !== "scale") return changes;
   return { predictable: changes.predictable, recreated: changes.recreated.filter((name) => name === service), created: [], reduced: [], unlisted: [] };
 }
 
-/** Вопрос перед применением файлов; `null`, если ничего не создаётся и не пересоздаётся. */
-export function applicationQuestion(row: ProjectRow, application: Application, changes: ComposeChanges): ConfirmRequest | null {
+/**
+ * Вопрос перед применением файлов. `null` — только у числа копий, если сама
+ * служба не пересоздаётся. Всему проекту вопрос задаётся и без видимых
+ * изменений: сетей и томов программа заранее не сравнивает, а сеть с другими
+ * настройками она пересоздаёт, останавливая службы. `built` — службы, образ
+ * которых собирается.
+ */
+export function applicationQuestion(row: ProjectRow, application: Application, changes: ComposeChanges, built: readonly string[]): ConfirmRequest | null {
   const { t } = i18n.global;
+  const { action, service } = application;
   const own = relevant(changes, application);
   const started = row.running !== null;
-  if (started && own.predictable && !own.created.length && !own.recreated.length && !own.reduced.length) return null;
-  const name = application.service ?? row.name;
-  const title = application.action === "scale" ? "compose.confirm.scaleTitle" : started ? "compose.confirm.upTitle" : "compose.confirm.upNewTitle";
+  if (action === "scale" && started && own.predictable && !own.recreated.length) return null;
+  const name = service ?? row.name;
+  const lines = changeLines(own, started);
+  const same = started && action === "up" && own.predictable && !own.created.length && !own.recreated.length && !own.reduced.length;
+  const words = {
+    up: started ? ["compose.confirm.upTitle", "compose.actions.up"] : ["compose.confirm.upNewTitle", "compose.actions.upNew"],
+    rebuild: ["compose.confirm.rebuildTitle", "compose.actions.rebuild"],
+    scale: ["compose.confirm.scaleTitle", "compose.scale.submit"],
+  } as const;
+  const [title, confirmLabel] = words[action];
   return {
     title: t(title, { name }),
-    text: [...changeLines(own, started), ...(own.created.length ? [t("compose.confirm.images")] : [])],
-    confirmLabel: t(application.action === "scale" ? "compose.scale.submit" : started ? "compose.actions.up" : "compose.actions.upNew"),
+    text: [
+      ...(action === "rebuild" ? [t("compose.confirm.rebuildText", { names: built.join(", ") })] : []),
+      ...lines,
+      ...(same ? [t("compose.confirm.sameText")] : []),
+      ...(own.created.length ? [t("compose.confirm.images")] : []),
+    ],
+    confirmLabel: t(confirmLabel),
     cancelLabel: t("compose.confirm.cancel"),
   };
 }
 
 /** Вопрос перед остальными действиями; `null`, если подтверждения не нужно. */
-export function questionFor(row: ProjectRow, action: ComposeAction, built: readonly string[]): ConfirmRequest | null {
-  if (action !== "stop" && action !== "restart" && action !== "down" && action !== "rebuild") return null;
+export function questionFor(row: ProjectRow, action: ComposeAction): ConfirmRequest | null {
+  if (action !== "stop" && action !== "restart" && action !== "down") return null;
   const { t } = i18n.global;
-  const params = { name: row.name, names: built.join(", ") };
+  const params = { name: row.name };
   return {
     title: t(`compose.confirm.${action}Title`, params),
     text: [t(`compose.confirm.${action}Text`, params)],
@@ -190,10 +209,12 @@ async function applyFiles(serverId: string, row: ProjectRow, application: Applic
   const store = useCompose();
   store.setNotice(serverId, null);
   let changes: ComposeChanges;
+  let built: string[];
   try {
     const profile = await runOperation<ComposeProfile>("read_compose_project", { serverId, target: row.target }, { slot: `compose-check:${serverId}`, subject: row.name });
     store.setProfile(serverId, row.key, profile, null);
     ({ changes } = profile);
+    built = profile.services.filter((service) => service.built).map((service) => service.name);
   } catch (error) {
     // Причину показывает страница проекта, если она ещё открыта; второй раз над ней она не нужна.
     const onPage = store.stateOf(serverId).open?.key === row.key && !(error instanceof OperationCancelledError);
@@ -203,16 +224,11 @@ async function applyFiles(serverId: string, row: ProjectRow, application: Applic
   }
   // Пока файлы читались, могли уйти на другой экран: вопрос там был бы не к месту.
   while (store.isWatched(serverId)) {
-    const question = applicationQuestion(row, application, changes);
-    const waiting = containersOf(row.running).some((item) => item.state === "exited" || item.state === "created");
-    if (!question && application.action === "up" && !waiting) {
-      store.setNotice(serverId, { text: [i18n.global.t("compose.outcome.nothing", { name: row.name })], failed: false });
-      return;
-    }
+    const question = applicationQuestion(row, application, changes, built);
     if (question && !(await confirmAction(question))) return;
     const own = relevant(changes, application);
     const agreed = [...own.recreated, ...own.reduced];
-    const next = await send(serverId, row, { target: row.target, ...application, agreed });
+    const next = await send(serverId, row, { target: row.target, ...application, agreed, foretold: changes.predictable });
     if (!next) return;
     changes = next;
   }
@@ -221,11 +237,10 @@ async function applyFiles(serverId: string, row: ProjectRow, application: Applic
 /** Выполняет действие со всем проектом. Отказ на вопрос ничего не отправляет. */
 export function runProjectAction(serverId: string, row: ProjectRow, action: Exclude<ComposeAction, "scale">): Promise<void> {
   return act(serverId, row, async () => {
-    if (action === "up") return applyFiles(serverId, row, { action });
-    const built = useCompose().stateOf(serverId).profile?.services.filter((service) => service.built).map((service) => service.name) ?? [];
-    const question = questionFor(row, action, built);
+    if (action === "up" || action === "rebuild") return applyFiles(serverId, row, { action });
+    const question = questionFor(row, action);
     if (question && !(await confirmAction(question))) return;
-    await send(serverId, row, { target: row.target, action, agreed: [] });
+    await send(serverId, row, { target: row.target, action, agreed: [], foretold: false });
   });
 }
 
@@ -239,7 +254,7 @@ export function runServiceAction(serverId: string, row: ProjectRow, service: str
       confirmLabel: t(`compose.actions.${action}`),
       cancelLabel: t("compose.confirm.cancel"),
     });
-    if (agreed) await send(serverId, row, { target: row.target, action, service, agreed: [] });
+    if (agreed) await send(serverId, row, { target: row.target, action, service, agreed: [], foretold: false });
   });
 }
 

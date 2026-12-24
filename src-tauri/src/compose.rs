@@ -43,6 +43,7 @@ mod live_tests {
                 service: None,
                 replicas: None,
                 agreed: Vec::new(),
+                foretold: true,
             };
             actions::perform(&mut live.client, &live.profile, &live.store, &request)
                 .map_err(refusal)
@@ -91,6 +92,91 @@ mod live_tests {
         let failure = act(&mut live, ComposeAction::Up);
         assert_eq!(failure.reason, ComposeReason::Unavailable, "{failure:?}");
         assert!(docker.calls(" up ").is_empty());
+    }
+
+    /// Журнал проекта читается с правами среды: у пользователя соединения самой
+    /// программы Compose может не быть.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_compose_log_is_read_with_the_rights_of_the_runtime() {
+        let _turn = firewall_server_turn();
+        let mut docker = FakeDocker::install();
+        docker.mode("hidden");
+        let live = crate::ssh::live_tests::Live::new();
+        let id = live.trusted_server_as(2224, "fwpass").id;
+        let request = serde_json::from_value(
+            serde_json::json!({ "source": "compose", "composeProject": "shop", "lines": 5 }),
+        )
+        .unwrap();
+        // Подставная программа журнала не печатает: важно, кто её вызвал.
+        let _ = crate::logs::logs(&live.store, &id, &request, None);
+        assert_eq!(
+            docker.calls(" logs "),
+            ["root compose -p shop logs --tail 5"]
+        );
+    }
+
+    /// Проекты Podman не управляются программой, которая работает с Docker.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_compose_program_belongs_to_the_shown_runtime() {
+        let _turn = firewall_server_turn();
+        let mut docker = FakeDocker::install();
+        docker.mode("closed");
+        sh(
+            &mut docker.root,
+            "printf '#!/bin/sh\nexit 0\n' > /usr/bin/podman; chmod 755 /usr/bin/podman",
+        );
+        let live = crate::ssh::live_tests::Live::new();
+        let id = live.trusted_server_as(2224, "fwpass").id;
+        let list = projects::list_projects(&live.store, &id, None);
+        sh(&mut docker.root, "rm /usr/bin/podman");
+        assert_eq!(list.unwrap().program, None);
+        assert!(docker.calls(" compose ").is_empty());
+    }
+
+    /// Проект из другой папки с именем запущенного не трогает его контейнеры, а
+    /// смена сети, которой в хеше службы не видно, применяется.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_compose_names_and_networks_are_respected() {
+        let Some(shop) = Shop::open() else { return };
+        let file = |subnet: &str| {
+            shop.write(
+                "compose.yml",
+                &format!("services:\n{WEB}    networks: [n]\nnetworks:\n  n:\n    ipam:\n      config:\n        - subnet: {subnet}\n"),
+            );
+        };
+        file("10.77.1.0/24");
+        shop.on("cd /srv/sbx-shop && docker compose up -d");
+        let web = || shop.on("docker inspect sbx-shop-web-1 --format '{{.Id}}'");
+        let first = web();
+        shop.on(&format!(
+            "printf %s {} > /data/sbx-far/compose.yml",
+            quote_shell(&format!("name: sbx-shop\nservices:\n{DB}{WEB}"))
+        ));
+        let other = ComposeTarget::File {
+            path: "/data/sbx-far/compose.yml".to_string(),
+        };
+        for action in [ComposeAction::Up, ComposeAction::Rebuild] {
+            let refused = shop.act(&other, action, None, |_| {}).unwrap_err();
+            assert_eq!(
+                (refused.reason, refused.target.as_str()),
+                (ComposeReason::Occupied, "sbx-shop")
+            );
+        }
+        assert_eq!(
+            shop.read(&other).unwrap_err().reason,
+            ComposeReason::Occupied
+        );
+        assert_eq!(web(), first);
+
+        file("10.77.2.0/24");
+        let target = known("sbx-shop");
+        assert!(shop.read(&target).unwrap().changes.recreated.is_empty());
+        present(shop.act(&target, ComposeAction::Up, None, |_| {}));
+        let subnet = "docker network inspect sbx-shop_n -f '{{(index .IPAM.Config 0).Subnet}}'";
+        assert_eq!(shop.on(subnet), "10.77.2.0/24");
     }
 
     /// Действие не теряет настройки из дополнительного файла, а соседний файл
@@ -192,6 +278,7 @@ mod live_tests {
                 service: service.map(str::to_string),
                 replicas: None,
                 agreed: Vec::new(),
+                foretold: true,
             };
             change(&mut request);
             actions::run_action(&self.live.store, &self.id, &request, None).map_err(refusal)
@@ -341,6 +428,8 @@ mod live_tests {
             .unwrap_err();
         assert_eq!(refused.reason, ComposeReason::Changed);
         assert_eq!(refused.changes.unwrap().recreated, ["web"]);
+        let rebuilt = shop.act(&target, ComposeAction::Rebuild, None, |_| {});
+        assert_eq!(rebuilt.unwrap_err().reason, ComposeReason::Changed);
         assert_eq!(shop.on("docker inspect -f '{{.Id}}' sbx-shop-web-1"), id);
 
         // Новый образ под прежним именем.

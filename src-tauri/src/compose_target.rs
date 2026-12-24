@@ -8,9 +8,8 @@ use crate::container_items::{json_text, read_items, records};
 use crate::container_runtime;
 use crate::models::ServerProfile;
 use crate::script_output::sections;
-use crate::ssh::{quote_shell, ContainerRuntime, SshClient, COMMAND_TIMEOUT};
+use crate::ssh::{quote_shell, ContainerRuntime, SshClient};
 use crate::storage::Store;
-use crate::sudo::run_as;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -24,8 +23,10 @@ pub(crate) const DEFAULT_FILES: [&str; 4] = [
     "docker-compose.yml",
     "docker-compose.yaml",
 ];
-/// Печатает, какой программой Compose пользоваться; порядок — по новизне.
-const FIND_PROGRAM: &str = "if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then echo plugin; elif command -v docker-compose >/dev/null 2>&1; then echo standalone; elif command -v podman-compose >/dev/null 2>&1; then echo podman; fi";
+/// Скрипт, который находит программу Compose для среды контейнеров.
+const PROGRAM_SCRIPT: &str = include_str!("scripts/compose_program.sh");
+/// Предел его вывода: это одно слово.
+const PROGRAM_LIMIT_BYTES: usize = 4 * 1024;
 
 /// Программа Compose на сервере.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,25 +56,25 @@ impl ComposeProgram {
     }
 }
 
-/// Находит программу Compose; `None` — на сервере её нет. Ищет с теми же
-/// правами, с которыми пойдёт действие: дополнение Docker может стоять в
-/// домашней папке, и root его не увидит.
+/// Находит программу Compose для этой среды; `None` — на сервере её нет. Ищет с
+/// правами среды, с которыми пойдёт и действие: дополнение Docker может стоять
+/// в домашней папке, и другой пользователь его не увидит.
 pub(crate) fn find_program(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-    as_root: bool,
+    runtime: &ContainerRuntime,
 ) -> Result<Option<ComposeProgram>, String> {
-    let output = run_as(
+    let found = container_runtime::run_script(
         client,
         profile,
         store,
-        as_root,
-        FIND_PROGRAM,
-        None,
-        COMMAND_TIMEOUT,
+        runtime,
+        PROGRAM_SCRIPT,
+        &[&runtime.program],
+        PROGRAM_LIMIT_BYTES,
     )?;
-    Ok(match output.stdout.trim() {
+    Ok(match found.trim() {
         "plugin" => Some(ComposeProgram::Plugin),
         "standalone" => Some(ComposeProgram::Standalone),
         "podman" => Some(ComposeProgram::Podman),
@@ -261,11 +262,11 @@ pub(crate) fn project_log_command(
     if !is_project_name(name) {
         return Err("Choose a valid Compose project".to_string());
     }
-    let program = find_program(client, profile, store, false)?.ok_or(NO_COMPOSE)?;
+    let runtime = container_runtime::detect(client)?;
+    let program = find_program(client, profile, store, &runtime)?.ok_or(NO_COMPOSE)?;
     let source = if program.works_by_name() {
         ComposeSource::by_name(name)
     } else {
-        let runtime = container_runtime::detect(client)?;
         running_sources(client, profile, store, &runtime)?
             .into_iter()
             .find(|source| source.name.as_deref() == Some(name))

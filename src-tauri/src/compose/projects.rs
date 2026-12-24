@@ -170,7 +170,7 @@ pub fn list_projects(
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = runtime_of(client)?;
         let (projects, truncated) = read_projects(client, profile, store, &runtime)?;
-        let program = find_program(client, profile, store, runtime.as_root)?;
+        let program = find_program(client, profile, store, &runtime)?;
         Ok(ComposeList {
             program: program.map(|program| program.call().to_string()),
             by_name: program.is_some_and(|program| program.works_by_name()),

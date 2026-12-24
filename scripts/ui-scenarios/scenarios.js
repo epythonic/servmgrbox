@@ -2625,10 +2625,10 @@
     await yes();
     check("compose: starting names what will be created", starting.includes("created: app, cache.") && starting.includes("downloaded"), starting);
     check("compose: the started project stays open under its own name", flat(at("project-state")) === "running" && services() === "app cache" && noticeText().includes("the files are applied"), `${flat(at("project-state"))} ${services()}`);
-    const known = sent().length;
     await press("up");
-    await calm();
-    check("compose: files that match change nothing, and nothing is sent", noticeText().includes("already applied") && sent().length === known, noticeText());
+    const unchanged = await asked();
+    await no();
+    check("compose: files that match are applied only after a warning about the networks", unchanged.includes("Networks and volumes are not compared") && !unchanged.includes("Will be"), unchanged);
     await back();
 
     // Файл с ошибкой: проект на месте, причина и сообщение программы видны.

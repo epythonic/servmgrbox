@@ -29,6 +29,9 @@ pub fn logs(
         if reads_container(request) {
             let runtime = container_runtime::detect(client)?;
             run_container_log_command(client, profile, store, &runtime, &command)
+        } else if needs_root(client, request)? {
+            execute_privileged_bounded(client, profile, store, &command, MAX_LOG_OUTPUT_BYTES)
+                .map(bounded_output)
         } else {
             run_log_command(client, profile, store, &command)
         }
@@ -199,7 +202,7 @@ pub(crate) fn log_access_command(
         }
         "compose" => {
             let command = compose_log_command(client, profile, store, request, "ps")?;
-            Ok(format!("{{ {command}; }} >/dev/null"))
+            Ok(format!("{command} >/dev/null"))
         }
         "file" => {
             let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
@@ -233,6 +236,16 @@ pub(crate) fn log_access_command(
         }
         _ => Err("Unsupported log source".to_string()),
     }
+}
+
+/// Идёт ли журнал сразу от root. Так читается журнал проекта Compose, если root
+/// нужен самой среде: программу искали с его правами, и у пользователя
+/// соединения её может не быть.
+pub(crate) fn needs_root(
+    client: &mut crate::ssh::SshClient,
+    request: &LogsRequest,
+) -> Result<bool, String> {
+    Ok(resolved_log_source(request) == "compose" && container_runtime::detect(client)?.as_root)
 }
 
 /// Берётся ли журнал через Docker или Podman: сам журнал контейнера либо файл

@@ -50,14 +50,19 @@ pub fn start(
     let profile = store.get_server(&request.server_id)?;
     let mut client = SshClient::connect_with_cancellation(&profile, None, &store)?;
     let direct_command = logs::log_command(&mut client, &profile, &store, &request.logs, true)?;
-    let access_command = logs::log_access_command(&mut client, &profile, &store, &request.logs)?;
-    let probe = client.exec(&access_command)?;
-    let (command, input) = if probe.exit_code == 0 {
-        (direct_command, None)
-    } else if is_permission_error(&probe) {
+    let as_root = logs::needs_root(&mut client, &request.logs)? || {
+        let access_command =
+            logs::log_access_command(&mut client, &profile, &store, &request.logs)?;
+        let probe = client.exec(&access_command)?;
+        if probe.exit_code != 0 && !is_permission_error(&probe) {
+            return Err(command_error(&probe));
+        }
+        probe.exit_code != 0
+    };
+    let (command, input) = if as_root {
         root_access(&mut client, &profile, &store)?.wrap(&direct_command, None)
     } else {
-        return Err(command_error(&probe));
+        (direct_command, None)
     };
     let mut channel = client.open_channel()?;
     channel

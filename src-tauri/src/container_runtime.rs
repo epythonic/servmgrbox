@@ -420,7 +420,8 @@ pub(crate) mod live_tests {
     use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
 
     /// Записывает каждый вызов с именем пользователя. Режимы: `open` —
-    /// доступен всем, `closed` — только root, `stopped` — служба не отвечает.
+    /// доступен всем, `closed` — только root, `stopped` — служба не отвечает,
+    /// `hidden` — как `closed`, и Compose есть только у root.
     /// Команды в контейнере пишут «Permission denied» и завершаются с кодом 1.
     /// Ответы `ps` и `stats` берутся из одноимённых файлов рядом с журналом.
     const PROGRAM: &str = r#"#!/bin/sh
@@ -429,7 +430,7 @@ echo "$(id -un) $*" >> $dir/log
 daemon() {
   case $(cat $dir/mode) in
     stopped) echo 'failed to connect to the docker API' >&2; exit 1 ;;
-    closed) [ "$(id -u)" = 0 ] || { echo 'permission denied while trying to connect to the docker API' >&2; exit 1; } ;;
+    closed|hidden) [ "$(id -u)" = 0 ] || { echo 'permission denied while trying to connect to the docker API' >&2; exit 1; } ;;
   esac
 }
 denied() { echo 'sh: /data: Permission denied' >&2; exit 1; }
@@ -440,6 +441,7 @@ if [ "$1" != compose ]; then
   case "$*" in *' -c exit') exit 0 ;; inspect*) echo true ;; run*|exec*) denied ;; 'ps -a'*|stats*) cat "$dir/$1" 2>/dev/null ;; esac
   exit 0
 fi
+if [ "$(cat $dir/mode)" = hidden ] && [ "$(id -u)" != 0 ]; then echo "docker: 'compose' is not a docker command" >&2; exit 1; fi
 [ "$2" != version ] || exit 0
 shift
 file=compose.yml

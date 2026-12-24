@@ -19,6 +19,9 @@ export interface OpenProject {
   key: string;
   name: string;
   directory: string | null;
+  /** Его основной файл; `null` — неизвестен. */
+  file: string | null;
+  running: boolean;
 }
 
 /** Всё о проектах одного сервера. Объект каждый раз новый. */
@@ -169,7 +172,10 @@ export const useCompose = defineStore("compose", () => {
     if (!open) return;
     const rows = rowsOf(serverId);
     if (rows.some((row) => row.key === open.key)) return;
-    const next = open.directory === null ? undefined : rows.find((row) => row.directory === open.directory);
+    // В одной папке бывают разные проекты: продолжением считается только запущенный из того же файла или сам этот файл.
+    const next = open.directory === null ? undefined : rows.find((row) => row.directory === open.directory
+      && (row.running !== null) !== open.running
+      && (open.file === null || !row.files.length || row.files.includes(open.file)));
     const expected = acting.has(open.key);
     show(serverId, next ?? null);
     if (!next && !expected && !notice) setNotice(serverId, { text: [i18n.global.t("compose.outcome.vanished", { name: open.name })], failed: false });
@@ -178,7 +184,7 @@ export const useCompose = defineStore("compose", () => {
   /** Открывает страницу проекта; `null` возвращает к списку. */
   function show(serverId: string, row: ProjectRow | null): void {
     cancelRead(profileSlotOf(serverId));
-    patch(serverId, { open: row && { key: row.key, name: row.name, directory: row.directory }, profile: null, profileError: null, service: null });
+    patch(serverId, { open: row && { key: row.key, name: row.name, directory: row.directory, file: row.files[0] ?? null, running: row.running !== null }, profile: null, profileError: null, service: null });
     if (row) void readProfile(serverId);
   }
 
