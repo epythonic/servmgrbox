@@ -68,7 +68,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Administration</h3>
-      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT packages, users and groups, UFW and firewalld, pending updates, saved commands.
+      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT packages, users and groups, UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron and the SSH keys are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys and the firewall are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -159,7 +159,7 @@ To try things out, there are three disposable Alpine servers in Docker:
 
 In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `servmgrbox123`. The same command with `down` removes the servers.
 
-A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password.
+A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password. `up` also starts a server with UFW (port `2224`) and one with systemd and firewalld (port `2227`).
 
 `npm run tauri build` makes an installer for the current system.
 
@@ -171,7 +171,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings  
 cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
 ./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
-./scripts/test-firewall.sh                               # the firewall script with UFW, in Docker
+./scripts/test-firewall.sh                               # the firewall scripts and the effect of rules, in Docker
 ./scripts/test-accounts.sh                               # the account and group scripts, in Docker
 ./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
 ```
@@ -226,7 +226,8 @@ servmgrbox/
 │   │   ├── ports.rs          # open ports
 │   │   ├── file_browser.rs   # the file list and actions on files
 │   │   ├── paging.rs         # splitting long lists into pages
-│   │   ├── firewall.rs       # firewall: enabling with a rollback, rules
+│   │   ├── firewall.rs       # firewall: the state, rules, changes with a rollback
+│   │   ├── firewall_failure.rs # the reason reading or changing the firewall was refused
 │   │   ├── accounts.rs       # users and groups
 │   │   ├── compose.rs        # Docker Compose projects
 │   │   ├── tier3.rs          # updates, quick actions
