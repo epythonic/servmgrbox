@@ -21,6 +21,16 @@
     /** Команды, для которых нет обработчика: сценарий считает это ошибкой. */
     unmocked: [],
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
+    /**
+     * Записи папок «сервера», кроме файлов из `files`: путь → свойства записи
+     * (`kind`, `sizeBytes`, `mode`, `owner`, `link`…). Файлы из `files` — обычные
+     * файлы root с правами 644.
+     */
+    entries: { "/etc": { kind: "directory" } },
+    /** Причины, по которым папку нельзя прочитать: путь → код причины. */
+    folderFailures: {},
+    /** Что вернёт окно «сохранить как»; `null` — пользователь закрыл окно. */
+    saveTarget: null,
     keys: [],
     cron: [],
     /** Сохранённые команды. */
@@ -69,7 +79,7 @@
     ticks: {},
     next: {},
     held: {},
-    /** Обработчики событий Tauri, на которые подписался интерфейс. */
+    /** Подписчики на события Tauri: событие → номер подписки → обработчик. */
     listeners: {},
   };
   window.__fake = fake;
@@ -92,6 +102,21 @@
     /** Две вкладки прошлого запуска стоят на обзоре. */
     overview: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" }; },
     /** Тот же сервер, а вкладка прошлого запуска стоит не на обзоре. */
+    /** Две вкладки на «Файлах» и папка /srv со всем, что бывает в папке: скрытое, ссылки, чужой владелец, закрытая папка. */
+    files: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "files" }, { serverId: "s2", section: "files" }], activeServerId: "s1" };
+      Object.assign(fake.entries, {
+        "/srv": { kind: "directory" }, "/srv/alpha": { kind: "directory" }, "/srv/Beta": { kind: "directory" }, "/srv/.cache": { kind: "directory" },
+        "/srv/empty": { kind: "directory" }, "/srv/locked": { kind: "directory" }, "/srv/veiled": { kind: "directory" }, "/srv/veiled/.secret": {},
+        "/srv/zeta.log": { sizeBytes: 5000, modifiedAt: 1700000300 },
+        "/srv/big.bin": { sizeBytes: 9_000_000, modifiedAt: null, owner: null, group: null, uid: 1001, gid: 1001, mode: null },
+        "/srv/current": { kind: "symlink", link: { target: "alpha", end: "directory" } },
+        "/srv/dead": { kind: "symlink", link: { target: "/nowhere", end: "broken" } },
+      });
+      fake.files["/srv/notes.txt"] = { content: "hello\n", sha: "sha-n", lineEnding: "lf" };
+      fake.files["/srv/.profile"] = { content: "", sha: "sha-p", lineEnding: "lf" };
+      fake.folderFailures["/srv/locked"] = "permissionDenied";
+    },
     bareFiles: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "files" }], activeServerId: "s1" }; },
   };
   seeds[new URLSearchParams(location.search).get("seed")]?.();
@@ -109,7 +134,7 @@
     held?.open();
   };
   /** Посылает интерфейсу событие так, как это сделал бы Tauri (например, перетаскивание файла в окно). */
-  fake.emit = (event, payload) => fake.listeners[event]?.({ event, id: 1, payload });
+  fake.emit = (event, payload) => { for (const handler of [...(fake.listeners[event]?.values() ?? [])]) handler({ event, id: 1, payload }); };
   /** Сколько команд выполняется. Ноль значит, что интерфейс дождался всех ответов, кроме задержанных сценарием. */
   fake.busy = () => fake.running;
   /**
@@ -119,6 +144,21 @@
   fake.connectionFailure = (step, serverId, detail, target = null) => {
     const server = fake.servers.find((item) => item.id === serverId);
     return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
+  };
+  /** Отказ в действии с файлом в том виде, в каком его отдаёт бэкенд. */
+  fake.fileFailure = (reason, path, detail = "") => ({ kind: "fileFailed", reason, path, detail });
+  /** Есть ли на «сервере» запись с таким путём. */
+  fake.exists = (path) => path in fake.files || path in fake.entries;
+  /** Записи папки «сервера» в том виде, в каком их отдаёт бэкенд. */
+  fake.folder = (folder) => {
+    const prefix = folder === "/" ? "/" : `${folder}/`;
+    const paths = [...new Set([...Object.keys(fake.entries), ...Object.keys(fake.files)])].filter((path) => path.startsWith(prefix) && path !== folder && !path.slice(prefix.length).includes("/"));
+    return paths.map((path) => {
+      const name = path.slice(prefix.length);
+      const file = fake.files[path];
+      const given = fake.entries[path] ?? {};
+      return { name, path, kind: "file", sizeBytes: file ? file.content.length : given.kind === "directory" ? null : 0, modifiedAt: 1700000000, mode: given.kind === "directory" ? 0o755 : 0o644, uid: 0, gid: 0, owner: "root", group: "root", hidden: name.startsWith("."), link: null, ...given };
+    });
   };
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
@@ -152,6 +192,47 @@
       const overview = structuredClone({ ...fake.overview, ...(fake.overviewOf[serverId] ?? {}) });
       return { serverId, collectedAt: now, hostname: `host-${serverId}`, ...overview, cpu: overview.cpu && { ticks: { ...ticks }, ...overview.cpu } };
     },
+    // Как настоящий бэкенд: порядок, поиск и счёт относятся ко всей папке.
+    list_remote_folder: ({ request }) => {
+      const reason = fake.folderFailures[request.path];
+      if (reason) throw fake.fileFailure(reason, request.path, reason === "permissionDenied" ? "Permission denied" : "");
+      const all = fake.folder(request.path);
+      const needle = request.filter.toLowerCase();
+      const shown = all.filter((entry) => (request.showHidden || !entry.hidden) && entry.name.toLowerCase().includes(needle));
+      const value = (entry) => ({ name: entry.name.toLowerCase(), size: entry.sizeBytes ?? -1, modified: entry.modifiedAt ?? -1 })[request.sort];
+      shown.sort((left, right) => {
+        const folders = (left.kind !== "directory") - (right.kind !== "directory");
+        if (folders) return folders;
+        const [a, b] = request.descending ? [value(right), value(left)] : [value(left), value(right)];
+        return a < b ? -1 : a > b ? 1 : left.name.localeCompare(right.name);
+      });
+      const items = shown.slice(request.offset, request.offset + request.limit);
+      return { items, hasMore: request.offset + items.length < shown.length, total: shown.length, hiddenCount: all.filter((entry) => entry.hidden).length, truncated: false };
+    },
+    create_remote_folder: ({ path }) => { if (fake.exists(path)) throw fake.fileFailure("exists", path); fake.entries[path] = { kind: "directory" }; return null; },
+    create_remote_file: ({ path }) => { if (fake.exists(path)) throw fake.fileFailure("exists", path); fake.files[path] = { content: "", sha: `sha-${++shaCounter}`, lineEnding: "lf" }; return null; },
+    rename_remote_path: ({ path, newName }) => {
+      const target = `${path.slice(0, path.lastIndexOf("/"))}/${newName}`;
+      if (fake.exists(target)) throw fake.fileFailure("exists", target);
+      for (const store of [fake.files, fake.entries]) if (store[path]) { store[target] = store[path]; delete store[path]; }
+      return null;
+    },
+    delete_remote_paths: ({ paths }) => {
+      for (const path of paths) for (const store of [fake.files, fake.entries]) for (const key of Object.keys(store)) if (key === path || key.startsWith(`${path}/`)) delete store[key];
+      return { done: paths.length, total: paths.length, skipped: [], stopped: null };
+    },
+    change_remote_access: ({ paths, mode, owner, group }) => {
+      const skipped = [];
+      for (const path of paths) {
+        const entry = (fake.entries[path] ??= { kind: "file" });
+        if (mode && entry.kind === "symlink") skipped.push(path);
+        else if (mode) entry.mode = Number.parseInt(mode, 8);
+        if (owner) entry.owner = owner;
+        if (group) entry.group = group;
+      }
+      return { done: paths.length - skipped.length, total: paths.length, skipped, stopped: null };
+    },
+    download_path: ({ remotePath }) => ({ transferId: "t2", direction: "download", path: remotePath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
     list_remote_files: () => ({ hasMore: false, items: Object.keys(fake.files).map((path) => ({ name: path.split("/").pop(), path, kind: "file", sizeBytes: fake.files[path].content.length, hidden: false, permissions: "rw-r--r--" })) }),
     read_remote_file: ({ path }) => { const file = fake.files[path]; return { content: file.content, sha256: file.sha, lineEnding: file.lineEnding }; },
     write_remote_file: ({ path, content, expectedSha256 }) => {
@@ -186,7 +267,12 @@
     save_cron_job: () => ({ status: "done" }),
     cron_action: () => ({ status: "done" }),
     remote_file_action: ({ action, path }) => { if (action === "delete") delete fake.files[path]; return null; },
-    upload_path: ({ localPath }) => ({ transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
+    // Как настоящий бэкенд: занятое имя не заменяется, пока об этом не попросили.
+    upload_path: ({ localPath, remotePath, overwrite }) => {
+      const target = `${remotePath === "/" ? "" : remotePath}/${localPath.split(/[\\/]/).pop()}`;
+      if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
+      return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
+    },
     get_accounts: () => structuredClone({ users: fake.accounts.users, groups: fake.accounts.groups }),
     account_delete_plan: ({ name }) => { const user = fake.accounts.users.find((item) => item.name === name); return { name, uid: user.uid, home: user.home, system: user.system, homeKeptBecause: user.kept ?? null }; },
     delete_account: ({ plan }) => { fake.accounts.users = fake.accounts.users.filter((user) => user.name !== plan.name); return { status: "done" }; },
@@ -218,9 +304,12 @@
     invoke: async (command, args) => {
       fake.calls.push({ command, args });
       if (command === "plugin:event|listen" && fake.failListen === args.event) { fake.failListen = null; throw "event.listen not allowed"; }
-      if (command === "plugin:event|listen") { fake.listeners[args.event] = window[`_${args.handler}`]; return args.handler; }
+      // Как в Tauri: у события сколько угодно подписчиков, и отписавшийся его больше не получает.
+      if (command === "plugin:event|listen") { (fake.listeners[args.event] ??= new Map()).set(args.handler, window[`_${args.handler}`]); return args.handler; }
+      if (command === "plugin:event|unlisten") { fake.listeners[args.event]?.delete(args.eventId); return null; }
       // Окно выбора файлов: сценарий заранее говорит, что «выбрал пользователь».
       if (command === "plugin:dialog|open" && fake.picked) return fake.picked;
+      if (command === "plugin:dialog|save") return fake.saveTarget;
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;
       // Ответ приходит не в том же тике, что и вызов: так сценарий видит операцию в строке, как при настоящем бэкенде.

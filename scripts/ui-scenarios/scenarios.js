@@ -56,10 +56,26 @@
   const acceptDialog = () => click('[data-action="accept-app-dialog"]');
   const declineDialog = () => click('[data-app-dialog] .modal-actions [data-action="cancel-app-dialog"]');
 
-  const editorForm = 'form[data-form="editor"]';
-  const editorArea = `${editorForm} textarea`;
+  const editorArea = '[data-files="editor-text"]';
+  const editorNotice = '[data-files="editor-notice"]';
+  const editorConflict = '[data-files="editor-conflict"]';
   const editorText = () => $(editorArea)?.value;
-  const openEditor = async () => { await click("[data-file-edit]"); await until(() => $(editorArea), "the editor"); };
+  /** Строка записи в списке файлов. */
+  const fileRow = (name) => `[data-files-entry="${name}"]`;
+  /** Открывает файл в редакторе двойным щелчком по имени. */
+  const openEditor = async (name = "app.conf") => {
+    const button = await until(() => $(`${fileRow(name)} [data-files="name"]`), `the file ${name}`);
+    button.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await until(() => $(editorArea), "the editor");
+  };
+  const saveEditor = () => click('[data-files="editor-save"]');
+  /** Ответ на вопрос каркаса. */
+  const confirmYes = () => click('[data-shell="confirm-yes"]');
+  const confirmNo = () => click('[data-shell="confirm-no"]');
+  /** Выбирает запись списка файлов или снимает с неё выбор. */
+  const pickFile = (name) => click(`${fileRow(name)} input[type="checkbox"]`);
+  /** Сообщение экрана «Файлы» о том, чем кончилось действие. */
+  const filesNotice = () => text('[data-files="notice"]');
   const tab = (id) => `[data-tab="${id}"]`;
   /** Интерфейс дождался всех ответов. Задержанные сценарием команды не считаются: они и должны ждать. */
   const idle = () => fake.busy() === 0;
@@ -92,12 +108,27 @@
     await until(() => $(`${tab(id)}.active .status-dot.connected`) && idle(), `server ${id} to connect`, 10000);
     await pause();
   };
-  const showFiles = () => openSection("files");
+  /** Список файлов прочитан: показаны записи, пустая папка или причина, по которой её не прочитать. */
+  const folderShown = () => ($('[data-files="table"]') || $('[data-files="empty"]') || $('[data-files="problem"]')) && idle();
+  /** Открывает папку списка файлов по её имени. */
+  const openFolder = async (name) => {
+    await click(`${fileRow(name)} [data-files="name"]`);
+    await until(folderShown, `the folder ${name}`);
+  };
+  /** Открывает «Файлы» в папке /etc, где лежит файл сценариев. */
+  const showFiles = async () => {
+    await openSection("files");
+    await until(folderShown, "the folder");
+    if ($('[data-files-part="/etc"]')) return;
+    if (!$(fileRow("etc"))) { await click('[data-files-part="/"]'); await until(() => $(fileRow("etc")) && idle(), "the root folder"); }
+    await openFolder("etc");
+  };
   /** Закрывает редактор, соглашаясь бросить несохранённый текст, если спросят. */
   const closeEditor = async () => {
     if (!$(editorArea)) return;
-    await click('[data-action="close-editor"]');
-    if ($("[data-app-dialog]")) await acceptDialog();
+    await click('[data-files="editor-close"]');
+    if ($('[data-shell="confirm"]')) await confirmYes();
+    await until(() => !$(editorArea), "the editor to close");
   };
   const setFile = (content, sha, lineEnding = "lf") => { fake.files["/etc/app.conf"] = { content, sha, lineEnding }; };
   const lastWrite = () => fake.argsOf("write_remote_file").at(-1);
@@ -107,45 +138,53 @@
     await showFiles();
     await openEditor();
     check("editor: empty first line is kept in the textarea", editorText() === "\nport=80\n", JSON.stringify(editorText()));
+    check("editor: the status names the line ending and that nothing changed", text('[data-files="editor-status"]').includes("CRLF") && text('[data-files="editor-status"]').includes("saved") && $('[data-files="editor-save"]').disabled, text('[data-files="editor-status"]'));
+    check("editor: the path is shown as it is", text('[data-files="editor-path"]') === "/etc/app.conf", text('[data-files="editor-path"]'));
 
     await fill(editorArea, "\nport=8080\n");
+    check("editor: typing marks the text as changed", text('[data-files="editor-status"]').includes("changed") && !$('[data-files="editor-save"]').disabled, text('[data-files="editor-status"]'));
     setFile("port=81\n", "sha-ext");
-    await submit(editorForm);
-    check("editor: conflict banner appears", text(".editor-conflict").includes("changed on the server"), text(".editor-conflict"));
+    // Ctrl+S сохраняет так же, как кнопка.
+    $(editorArea).dispatchEvent(new KeyboardEvent("keydown", { key: "s", code: "KeyS", ctrlKey: true, bubbles: true }));
+    await until(() => $(editorConflict), "the conflict");
+    check("editor: conflict banner appears", text(editorConflict).includes("changed on the server"), text(editorConflict));
     check("editor: typed text stays after the conflict", editorText() === "\nport=8080\n", JSON.stringify(editorText()));
     check("editor: server file untouched by the refused save", fake.files["/etc/app.conf"].content === "port=81\n");
     check("editor: save sent the line ending it was opened with", lastWrite().lineEnding === "crlf");
-    check("editor: both choices offered", count('[data-action="editor-reload"]') === 1 && count('[data-action="editor-overwrite"]') === 1);
+    check("editor: both choices offered", count('[data-files="editor-reload"]') === 1 && count('[data-files="editor-overwrite"]') === 1);
 
-    await click('[data-action="editor-overwrite"]');
+    await click('[data-files="editor-overwrite"]');
+    await until(() => !$(editorArea), "the editor to close after the overwrite");
     check("editor: overwrite sends the conflict's sha", lastWrite().expectedSha256 === "sha-ext");
     check("editor: overwrite saved my text and closed the editor", fake.files["/etc/app.conf"].content === "\nport=8080\n" && !$(editorArea));
 
     await openEditor();
     await fill(editorArea, "mine\n");
     setFile("theirs\n", "sha-ext2");
-    await submit(editorForm);
-    await click('[data-action="editor-reload"]');
-    check("editor: reload asks before discarding what was typed", text("[data-app-dialog] h2").includes("Discard your changes?"), text("[data-app-dialog] h2"));
-    await declineDialog();
-    check("editor: declining keeps the typed text", editorText() === "mine\n" && count(".editor-conflict") === 1, JSON.stringify(editorText()));
-    await click('[data-action="editor-reload"]');
-    await acceptDialog();
-    check("editor: reload shows the server version and clears the conflict", editorText() === "theirs\n" && count(".editor-conflict") === 0, JSON.stringify(editorText()));
+    await saveEditor();
+    await click('[data-files="editor-reload"]');
+    check("editor: reload asks before discarding what was typed", text('[data-shell="confirm"] h2').includes("Discard your changes?"), text('[data-shell="confirm"] h2'));
+    await confirmNo();
+    check("editor: declining keeps the typed text", editorText() === "mine\n" && count(editorConflict) === 1, JSON.stringify(editorText()));
+    await click('[data-files="editor-reload"]');
+    await confirmYes();
+    await until(() => editorText() === "theirs\n", "the version of the server");
+    check("editor: reload shows the server version and clears the conflict", editorText() === "theirs\n" && count(editorConflict) === 0, JSON.stringify(editorText()));
 
     await fill(editorArea, "again\n");
     delete fake.files["/etc/app.conf"];
-    await submit(editorForm);
-    check("editor: deleted file -> 'Create it again', no reload", text(".editor-conflict").includes("deleted on the server") && count('[data-action="editor-reload"]') === 0 && text('[data-action="editor-overwrite"]').includes("Create it again"), text(".editor-conflict"));
-    await click('[data-action="editor-overwrite"]');
+    await saveEditor();
+    check("editor: deleted file -> 'Create the file again', no reload", text(editorConflict).includes("deleted on the server") && count('[data-files="editor-reload"]') === 0 && text('[data-files="editor-overwrite"]').includes("Create the file again"), text(editorConflict));
+    await click('[data-files="editor-overwrite"]');
+    await until(() => !$(editorArea), "the editor to close after the file was created again");
     check("editor: create again sends 'must not exist'", lastWrite().expectedSha256 === null);
     check("editor: file recreated", fake.files["/etc/app.conf"]?.content === "again\n");
 
     const copy = "/etc/.servmgrbox-1/backup.servmgrbox";
     const outcomes = [
-      [{ status: "refused", message: "disk full" }, "Not saved: disk full"],
+      [{ status: "refused", reason: "notWritten", message: "disk full" }, "The server refused to write this file. Message of the server: disk full"],
       [{ status: "restored", backup: copy }, copy],
-      [{ status: "damaged", backup: copy }, `survives only in ${copy}`],
+      [{ status: "damaged", backup: copy }, `survives only in the copy ${copy}`],
       [{ status: "unknown", message: `closed. If the file was being rewritten in place, a copy of its previous content may be at ${copy}` }, `may be at ${copy}`],
     ];
     for (const [outcome, expected] of outcomes) {
@@ -153,8 +192,8 @@
       await openEditor();
       await fill(editorArea, `typed for ${outcome.status}\n`);
       fake.next.write_remote_file = () => outcome;
-      await submit(editorForm);
-      const notice = text(`${editorForm} .inline-error`);
+      await saveEditor();
+      const notice = [...document.querySelectorAll(`${editorNotice} p`)].map((line) => line.textContent).join(" ");
       check(`editor: '${outcome.status}' is reported and the text stays`, notice.includes(expected) && editorText() === `typed for ${outcome.status}\n`, notice);
       await closeEditor();
     }
@@ -165,17 +204,18 @@
     await fill(editorArea, "slow save\n");
     fake.hold("write_remote_file");
     fake.next.write_remote_file = () => ({ status: "damaged", backup: copy });
-    await submit(editorForm);
-    check("editor: the button shows that saving is under way", text(`${editorForm} button[type="submit"]`).includes("Saving"), text(`${editorForm} button[type="submit"]`));
+    await saveEditor();
+    check("editor: the button shows that saving is under way", text('[data-files="editor-save"]').includes("Saving"), text('[data-files="editor-save"]'));
     check("editor: the text cannot be changed while it is being saved", $(editorArea)?.readOnly === true);
-    await pressEscape();
-    check("editor: Escape during the save does not close the editor", Boolean($(editorArea)));
-    $('[data-action="close-editor"]')?.click();
+    $(editorArea).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await pause();
-    check("editor: Cancel during the save does not close the editor", Boolean($(editorArea)));
+    check("editor: Escape during the save does not close the editor", Boolean($(editorArea)) && !$('[data-shell="confirm"]'));
+    $('[data-files="editor-close"]')?.click();
+    await pause();
+    check("editor: Close during the save does not close the editor", Boolean($(editorArea)));
     fake.release("write_remote_file");
-    await until(() => text(`${editorForm} .inline-error`), "the result of the slow save");
-    check("editor: the result of the save is shown with the path to the copy", text(`${editorForm} .inline-error`).includes(copy) && editorText() === "slow save\n", text(`${editorForm} .inline-error`));
+    await until(() => text(editorNotice), "the result of the slow save");
+    check("editor: the result of the save is shown with the path to the copy", text(editorNotice).includes(copy) && editorText() === "slow save\n", text(editorNotice));
     await closeEditor();
 
     // Отмена, когда замена на сервере уже идёт: результат всё равно показан.
@@ -184,44 +224,54 @@
     await openEditor();
     await fill(editorArea, "cancelled late\n");
     fake.hold("write_remote_file");
-    await submit(editorForm);
+    await saveEditor();
     const cancelButton = $('[data-shell="cancel-operation"]');
     check("editor: the operation offers Cancel while saving", Boolean(cancelButton));
     cancelButton?.click();
     await until(() => $('[data-shell="confirm"]'), "the question before interrupting a running action");
     check("editor: interrupting a save asks first", fake.argsOf("cancel_operation").every((args) => args.operationId !== lastWrite().operationId));
-    await click('[data-shell="confirm-yes"]');
+    await confirmYes();
     check("editor: Cancel asked the backend to stop", fake.argsOf("cancel_operation").some((args) => args.operationId === lastWrite().operationId));
     fake.release("write_remote_file");
     await until(() => !$(editorArea), "the editor to close after the late cancel");
     check("editor: a save that finished after Cancel is treated as saved", fake.files["/etc/app.conf"].content === "cancelled late\n");
+    await until(folderShown, "the folder after the save");
     await openEditor();
     await fill(editorArea, "next edit\n");
-    await submit(editorForm);
+    await saveEditor();
     await until(() => !$(editorArea), "the next save");
-    check("editor: the save after that does not report a foreign change", fake.files["/etc/app.conf"].content === "next edit\n" && count(".error-state") === 0, text(".error-state"));
+    check("editor: the save after that does not report a foreign change", fake.files["/etc/app.conf"].content === "next edit\n" && !filesNotice(), filesNotice());
 
     // Бэкенд сам ответил «отменено»: ничего не записано, редактор остаётся как был.
+    await until(folderShown, "the folder after the save");
     await openEditor();
     await fill(editorArea, "cancelled early\n");
     fake.next.write_remote_file = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
-    await submit(editorForm);
-    check("editor: a save cancelled before the swap keeps the editor and the text", editorText() === "cancelled early\n" && count(`${editorForm} .inline-error`) === 0);
+    await saveEditor();
+    check("editor: a save cancelled before the swap keeps the editor and the text", editorText() === "cancelled early\n" && count(editorNotice) === 0);
     check("editor: the file is untouched by the cancelled save", fake.files["/etc/app.conf"].content === "next edit\n");
     check("editor: the text can be edited again after the save", $(editorArea)?.readOnly === false);
 
     // Ошибка записи, в тексте которой сервер написал «operation cancelled», отменой не считается.
     fake.next.write_remote_file = () => { throw { kind: "message", message: "/etc/app.conf was not written: the server said: operation cancelled by quota daemon" }; };
-    await submit(editorForm);
-    check("editor: a failure whose text mentions cancellation is still shown", text(`${editorForm} .inline-error`).includes("quota daemon"), text(`${editorForm} .inline-error`));
+    await saveEditor();
+    check("editor: a failure whose text mentions cancellation is still shown", text(editorNotice).includes("quota daemon"), text(editorNotice));
 
     // Файл сохранён, но папку перечитать не удалось: это не ошибка сохранения.
-    fake.next.list_remote_files = () => { throw { kind: "message", message: "connection reset" }; };
-    await submit(editorForm);
+    fake.next.list_remote_folder = () => { throw { kind: "message", message: "connection reset" }; };
+    await saveEditor();
     await until(() => !$(editorArea), "the editor to close");
-    await until(() => text(".error-state"), "the refresh error");
-    check("editor: a failed folder refresh is reported as such, not as a failed save", text(".error-state").includes("was saved, but the folder could not be refreshed") && fake.files["/etc/app.conf"].content === "cancelled early\n", text(".error-state"));
-    await click('[data-action="retry"]');
+    await until(() => $('[data-files="problem"]'), "the reason the folder was not read");
+    check("editor: a failed folder refresh is reported as such, not as a failed save", text('[data-files="problem"]').includes("The folder could not be read") && text('[data-files="problem-detail"]') === "connection reset" && fake.files["/etc/app.conf"].content === "cancelled early\n", text('[data-files="problem"]'));
+    await click('[data-files="retry"]');
+    await until(() => $(fileRow("app.conf")), "the folder after the retry");
+
+    // Файл, который редактор не сохранил бы без потерь, не открывается, и причина названа.
+    fake.next.read_remote_file = () => { throw fake.fileFailure("notUtf8", "/etc/app.conf"); };
+    $(`${fileRow("app.conf")} [data-files="name"]`).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await until(() => filesNotice(), "the reason the file was not opened");
+    check("editor: a file that is not UTF-8 is not opened, and the reason is named", !$(editorArea) && filesNotice().includes("not UTF-8"), filesNotice());
+    await click('[data-files="dismiss-notice"]');
   }
 
   const sampleKeys = () => [
@@ -443,17 +493,19 @@
     await until(() => $("[data-app-dialog]"), "the enable plan");
     fake.hold("firewall_action");
     await acceptDialog();
-    await showFiles();
-    await until(() => $("[data-file-edit]"), "the file list");
+    await openSection("services");
+    await until(idle, "the services");
     const firewallReads = fake.argsOf("get_firewall").length;
-    fake.hold("list_remote_files");
-    await openSection("files");
+    const serviceReads = fake.argsOf("get_services").length;
+    fake.hold("get_services");
+    await openSection("services");
     fake.release("firewall_action");
     await pause(200);
-    fake.release("list_remote_files");
+    const reading = fake.argsOf("get_services").at(-1);
+    fake.release("get_services");
     await pause(200);
     check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("get_firewall").length === firewallReads, String(fake.argsOf("get_firewall").length - firewallReads));
-    check("firewall: and does not break what was being loaded there", count("[data-file-edit]") >= 1 && !notice().includes("cancel"), notice());
+    check("firewall: and does not break what was being loaded there", fake.argsOf("get_services").length === serviceReads + 1 && fake.argsOf("cancel_operation").every((args) => args.operationId !== reading.operationId) && !notice().includes("cancel"), notice());
 
     // То же для cron: исход действия не перечитывает раздел, из которого ушли.
     await openSection("cron");
@@ -461,11 +513,10 @@
     fake.hold("cron_action");
     await click('[data-cron-action="disable"]');
     await showFiles();
-    await until(() => $("[data-file-edit]"), "the file list");
     const cronReads = fake.argsOf("get_cron_jobs").length;
     fake.release("cron_action");
     await pause(200);
-    check("cron: a result that arrives in another section does not reload cron", fake.argsOf("get_cron_jobs").length === cronReads && count("[data-file-edit]") >= 1);
+    check("cron: a result that arrives in another section does not reload cron", fake.argsOf("get_cron_jobs").length === cronReads && Boolean($(fileRow("app.conf"))));
 
     // Исход включения, пришедший на другом сервере, называет сервер.
     fake.firewall.enabled = false;
@@ -492,26 +543,29 @@
   async function pathScenarios() {
     await switchTo("s1");
     await showFiles();
-    fake.files["/data "] = { content: "", sha: "0", lineEnding: "lf" };
-    fake.files["/data"] = { content: "", sha: "0", lineEnding: "lf" };
-    await click('[data-action="refresh"]');
-    await click('[data-file-delete="/data "]');
-    await until(() => $("[data-app-dialog]"), "the delete dialog");
-    check("files: the delete question shows the name in quotes, with its trailing space", dialogText().includes('Delete "data "?'), dialogText());
-    await acceptDialog();
-    await until(() => fake.argsOf("remote_file_action").length > 0, "the delete call");
-    const deleted = fake.argsOf("remote_file_action").at(-1);
-    check("files: the path is sent with its trailing space", deleted.action === "delete" && deleted.path === "/data ", JSON.stringify(deleted));
-    await until(() => !$('[data-file-delete="/data "]'), "the list to be read again");
-    check("files: the neighbour without the space is still listed", Boolean($('[data-file-delete="/data"]')));
-    delete fake.files["/data"];
+    fake.files["/etc/data "] = { content: "", sha: "0", lineEnding: "lf" };
+    fake.files["/etc/data"] = { content: "", sha: "0", lineEnding: "lf" };
+    await click('[data-files="refresh"]');
+    await until(() => $(fileRow("data ")) && idle(), "the file with a trailing space");
+    await pickFile("data ");
+    await click('[data-files-action="delete"]');
+    await until(() => $('[data-shell="confirm"]'), "the delete question");
+    check("files: the delete question shows the name in quotes, with its trailing space", text('[data-shell="confirm"]').includes('To be deleted: "data ".'), text('[data-shell="confirm"]'));
+    await confirmYes();
+    await until(() => fake.argsOf("delete_remote_paths").length > 0, "the delete call");
+    const deleted = fake.argsOf("delete_remote_paths").at(-1);
+    check("files: the path is sent with its trailing space", deleted.paths.length === 1 && deleted.paths[0] === "/etc/data ", JSON.stringify(deleted));
+    await until(() => !$(fileRow("data ")) && idle(), "the list to be read again");
+    check("files: the neighbour without the space is still listed", Boolean($(fileRow("data"))));
+    delete fake.files["/etc/data"];
 
     fake.next.upload_path = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/site/index.html"], count: 1 }; };
     await drop("/local/site");
-    await until(() => $("[data-app-dialog]"), "the replace dialog for a folder");
-    check("upload: a folder conflict names the file inside the folder's own subfolder", dialogText().includes("/site/index.html"), dialogText());
-    await declineDialog();
-    await click('[data-action="refresh"]');
+    await until(() => $('[data-shell="confirm"]'), "the replace question for a folder");
+    check("upload: a folder conflict names the file inside the folder's own subfolder", text('[data-shell="confirm"]').includes("/site/index.html"), text('[data-shell="confirm"]'));
+    await confirmNo();
+    await click('[data-files="refresh"]');
+    await until(folderShown, "the folder after the refresh");
   }
 
   /**
@@ -684,7 +738,7 @@
   const drop = async (path) => { fake.emit("tauri://drag-drop", { paths: [path] }); await pause(); };
   const uploads = () => fake.argsOf("upload_path");
   const conflict = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/etc/app.conf"], count: 1 }; };
-  const notice = () => `${text(".error-state")}${text(".inline-error")}${text(".screen > .error")}`;
+  const notice = () => `${text(".error-state")}${text(".inline-error")}${text(".screen > .error")}${filesNotice()}`;
 
   /**
    * Действие начато на одном сервере, а ответ пришёл, когда открыт другой:
@@ -698,9 +752,9 @@
     let before = uploads().length;
     fake.next.upload_path = conflict;
     await drop("/local/app.conf");
-    await until(() => $("[data-app-dialog]"), "the replace dialog");
-    check("upload: an existing file asks before replacing", text("[data-app-dialog] h2").includes("Replace remote files?"));
-    await acceptDialog();
+    await until(() => $('[data-shell="confirm"]'), "the replace question");
+    check("upload: an existing file asks before replacing and names it", text('[data-shell="confirm"] h2').includes("Replace files on the server?") && text('[data-shell="confirm"]').includes("/etc/app.conf"), text('[data-shell="confirm"]'));
+    await confirmYes();
     await until(() => uploads().length === before + 2, "the second upload");
     const [first, second] = uploads().slice(-2);
     check("upload: the retry goes to the same server and folder with overwrite", second.serverId === first.serverId && second.remotePath === first.remotePath && second.overwrite === true && first.overwrite === false, JSON.stringify(second));
@@ -712,7 +766,7 @@
     await switchTo("s2");
     fake.release("upload_path");
     await pause(200);
-    check("upload: the replace question is not asked on another server", !$("[data-app-dialog]"), text("[data-app-dialog] h2"));
+    check("upload: the replace question is not asked on another server", !$('[data-shell="confirm"]'), text('[data-shell="confirm"] h2'));
     check("upload: nothing is uploaded again after the server changed", uploads().length === before + 1, String(uploads().length - before));
     const uploadOutcome = await outcomeWith("nothing was uploaded");
     check("upload: the outcome names the server it belongs to", uploadOutcome.includes("Test") && uploadOutcome.includes("app.conf") && !notice().includes("nothing was uploaded"), uploadOutcome);
@@ -722,24 +776,26 @@
     // Отмена загрузки: часть файлов могла быть записана, поэтому список перечитывается.
     await switchTo("s1");
     await showFiles();
-    const listed = fake.argsOf("list_remote_files").length;
+    const listed = fake.argsOf("list_remote_folder").length;
     fake.next.upload_path = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
     await drop("/local/folder");
-    await until(() => text(".app-toast").includes("Upload cancelled"), "the cancellation notice");
-    check("upload: a cancelled upload says that uploaded files stay", text(".app-toast").includes("already uploaded stay on the server"), text(".app-toast"));
-    await until(() => fake.argsOf("list_remote_files").length > listed, "the folder to be read again");
+    await until(() => filesNotice().includes("upload was cancelled"), "the cancellation notice");
+    check("upload: a cancelled upload says that uploaded files stay", filesNotice().includes("already transferred stay on the server"), filesNotice());
+    await until(() => fake.argsOf("list_remote_folder").length > listed && idle(), "the folder to be read again");
+    await click('[data-files="dismiss-notice"]');
     check("upload: the folder is read again after a cancelled upload", true);
 
     // Редактор: пока файл сохраняется, уйти на другой сервер нельзя, и отказ виден там, где набран текст.
     await openEditor();
     await fill(editorArea, "typed on the first server\n");
     fake.hold("write_remote_file");
-    fake.next.write_remote_file = () => ({ status: "refused", message: "the disk is full" });
-    await submit(editorForm);
-    await click(tab("s2"));
+    fake.next.write_remote_file = () => ({ status: "refused", reason: "notWritten", message: "the disk is full" });
+    await saveEditor();
+    $(tab("s2")).click();
+    await pause();
     check("editor: the server cannot be changed while the file is being saved", Boolean($(`${tab("s1")}.active`)) && Boolean($(editorArea)));
     fake.release("write_remote_file");
-    await until(() => text(".modal").includes("the disk is full"), "the refusal");
+    await until(() => text(editorNotice).includes("the disk is full"), "the refusal");
     check("editor: a refused save keeps the typed text", editorText() === "typed on the first server\n", editorText());
     await closeEditor();
 
@@ -804,6 +860,17 @@
       texts: (selector) => [...page.querySelectorAll(selector)].map((element) => element.textContent.replace(/\s+/g, " ").trim()),
       attr: (selector, name) => page.querySelector(selector)?.getAttribute(name) ?? null,
       click: async (selector) => { (await until(() => page.querySelector(selector), selector)).click(); await pause(); },
+      /** Значение поля; `undefined`, если поля нет. */
+      value: (selector) => page.querySelector(selector)?.value,
+      /** Вводит текст в поле так, как это сделал бы пользователь. */
+      fill: async (selector, value) => {
+        const element = await until(() => page.querySelector(selector), selector);
+        element.value = value;
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+        await pause(20);
+      },
+      /** Нажимает клавишу в элементе. */
+      key: async (selector, key) => { page.querySelector(selector)?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); await pause(); },
       close: () => frame.remove(),
     };
   };
@@ -826,11 +893,11 @@
 
     // Опоздавший ответ: список файлов одного сервера не должен появиться под другим.
     await switchTo("s1");
-    fake.hold("list_remote_files");
-    fake.next.list_remote_files = () => ({ hasMore: false, items: [{ name: "only-on-the-first", path: "/only-on-the-first", kind: "file", sizeBytes: 1, hidden: false, permissions: "rw-r--r--" }] });
-    await showFiles();
+    fake.hold("list_remote_folder");
+    fake.next.list_remote_folder = () => ({ items: [{ name: "only-on-the-first", path: "/etc/only-on-the-first", kind: "file", sizeBytes: 1, modifiedAt: null, mode: 0o644, uid: 0, gid: 0, owner: "root", group: "root", hidden: false, link: null }], hasMore: false, total: 1, hiddenCount: 0, truncated: false });
+    await openSection("files");
     await click(tab("s2"));
-    fake.release("list_remote_files");
+    fake.release("list_remote_folder");
     await until(idle, "the second server to load");
     await pause(200);
     check("shell: a late answer of one server is not shown on another", !document.body.textContent.includes("only-on-the-first"));
@@ -839,9 +906,12 @@
     await openSection("disk");
     await click('[data-disk-tab="files"]');
     await click("[data-disk-open-path]");
+    await until(folderShown, "the folder the old screen asked for");
     check("shell: the tree follows a move made inside a screen", section() === "files", section());
+    check("files: the old disk screen opens the folder of what it found", Boolean($('[data-files-part="/var/lib"][aria-current="location"]')) && fake.argsOf("list_remote_folder").at(-1).request.path === "/var/lib", text('[data-files="path"]'));
 
     // Открытый редактор: уйти нельзя, набранное цело.
+    await showFiles();
     await openEditor();
     await fill(editorArea, "unsaved\n");
     await openSection("cron");
@@ -903,12 +973,16 @@
     await click('[data-action="reject-host-key"]');
 
     // Папка, открытая на одном сервере, не переходит на другой.
-    fake.next.list_remote_files = () => ({ hasMore: false, items: [{ name: "srv", path: "/srv", kind: "directory", sizeBytes: 0, hidden: false, permissions: "rwxr-xr-x" }] });
+    fake.entries["/srv"] = { kind: "directory" };
     await showFiles();
-    await click('[data-file-path="/srv"]');
+    await click('[data-files-part="/"]');
+    await until(() => $(fileRow("srv")) && idle(), "the root folder");
+    await openFolder("srv");
     await switchTo("s1");
-    await showFiles();
-    check("shell: a folder opened on one server is not opened on another", fake.argsOf("list_remote_files").at(-1).request.path === "/", fake.argsOf("list_remote_files").at(-1).request.path);
+    await openSection("files");
+    await until(folderShown, "the folder of the first server");
+    const ownFolder = fake.argsOf("list_remote_folder").at(-1);
+    check("shell: a folder opened on one server is not opened on another", ownFolder.serverId === "s1" && ownFolder.request.path !== "/srv" && !$('[data-files-part="/srv"]'), ownFolder.request.path);
     await switchTo("s2");
 
     // Кнопку отпустили за пределами полосы вкладок: `pointerup` до неё не дошёл.
@@ -1059,18 +1133,20 @@
 
     // Действие, о котором сервер не говорит, началось ли оно: итог «прервано», и список перечитывается.
     await showFiles();
-    await until(() => $("[data-file-delete]") && idle(), "the file list");
-    fake.hold("remote_file_action");
-    fake.next.remote_file_action = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
-    await click("[data-file-delete]");
-    await acceptDialog();
-    const listings = fake.argsOf("list_remote_files").length;
+    fake.hold("delete_remote_paths");
+    fake.next.delete_remote_paths = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    await pickFile("app.conf");
+    await click('[data-files-action="delete"]');
+    await confirmYes();
+    const listings = fake.argsOf("list_remote_folder").length;
     await click('[data-shell="cancel-operation"]');
-    await click('[data-shell="confirm-yes"]');
-    fake.release("remote_file_action");
+    await confirmYes();
+    fake.release("delete_remote_paths");
     const interrupted = await outcomeWith("Interrupted");
     check("operations: an interrupted action says it may have run", interrupted.includes("may have run") && text('[data-shell="operations"]').trim() !== "", interrupted);
-    await until(() => fake.argsOf("list_remote_files").length > listings, "the folder to be read again");
+    await until(() => fake.argsOf("list_remote_folder").length > listings && idle(), "the folder to be read again");
+    check("files: the selection survives the reread of the folder", $(`${fileRow("app.conf")} input`).checked && text('[data-files="selected"]').includes("app.conf"), text('[data-files="selected"]'));
+    await click('[data-files-action="clear"]');
     check("operations: the screen reads its data again after an interruption", true);
     await clearOutcomes();
 
@@ -1095,8 +1171,9 @@
     fake.hold("upload_path");
     await drop("/local/one.bin");
     await drop("/local/two.bin");
+    await showCron();
     await showOperations();
-    await click("[data-file-delete]");
+    await click('[data-cron-action="delete"]');
     await until(() => $("[data-app-dialog]"), "the delete question");
     check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
     await click('[data-shell="operations"]');
@@ -1151,7 +1228,7 @@
     const cancelled = (operationId) => fake.argsOf("cancel_operation").some((args) => args.operationId === operationId);
     const quiet = async (what) => { await until(idle, what); await pause(150); };
     const screen = () => text(".content-area");
-    const filesShown = () => until(() => $("[data-file-edit]") && idle(), "the file list");
+    const filesShown = () => until(folderShown, "the file list");
     const hostKey = (fingerprint) => ({ kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint });
     const asked = () => $('[data-action="trust-host-key"]');
     fake.commands = [{ id: "c1", name: "uptime", command: "uptime", serverId: null }];
@@ -1164,7 +1241,8 @@
     const before = uploads().length;
     fake.picked = ["/local/p1.bin", "/local/p2.bin"];
     fake.hold("upload_path");
-    await click('[data-action="upload-file"]');
+    await click('[data-files="upload"] > button');
+    await click('[data-menu-item="files"]');
     await until(() => uploads().length === before + 1, "the first picked file to start");
     await showOperations();
     check("background: every picked file is queued at once", rows("running").length === 1 && rows("queued").length === 1, `${rows("running").length} running, ${rows("queued").length} waiting`);
@@ -1207,21 +1285,22 @@
     fake.next.upload_path = () => { fake.next.upload_path = conflict; conflict(); };
     await drop("/local/x.conf");
     await drop("/local/y.conf");
-    await until(() => $("[data-app-dialog]") && idle(), "the first replace question");
-    await acceptDialog();
+    await until(() => $('[data-shell="confirm"]') && idle(), "the first replace question");
+    await confirmYes();
     await pause(250);
-    const askedAgain = Boolean($("[data-app-dialog]"));
+    const askedAgain = Boolean($('[data-shell="confirm"]'));
     check("background: every file that already exists gets its own question", askedAgain);
-    if (askedAgain) await acceptDialog();
+    if (askedAgain) await confirmYes();
     await quiet("the replaced uploads");
     check("background: both files are replaced after two agreements", overwrites() === overwritesBefore + 2, `${overwrites() - overwritesBefore} replaced`);
     await clearOutcomes();
 
     // Набранное в форме переживает конец фоновой операции.
-    const folderName = 'form[data-form="folder"] input[name="name"]';
+    const folderName = '[data-files="name-input"]';
     fake.hold("upload_path");
     await drop("/local/slow.bin");
-    await click('[data-action="new-folder"]');
+    await click('[data-files="create"] > button');
+    await click('[data-menu-item="folder"]');
     await fill(folderName, "typed-name");
     $(folderName).focus();
     $(folderName).setSelectionRange(2, 4);
@@ -1229,19 +1308,23 @@
     await quiet("the background upload");
     check("background: what is typed in a form survives the end of another operation", $(folderName)?.value === "typed-name", JSON.stringify($(folderName)?.value));
     check("background: the cursor stays where it was in that form", document.activeElement === $(folderName) && $(folderName)?.selectionStart === 2 && $(folderName)?.selectionEnd === 4, `${document.activeElement?.tagName} ${$(folderName)?.selectionStart}-${$(folderName)?.selectionEnd}`);
+    await click('[data-files="name-cancel"]');
 
-    // Действие, которое кончилось, закрывает только своё окно, а не вопрос другой операции.
-    if ($(folderName)) await fill(folderName, "typed-name");
-    fake.hold("remote_file_action");
-    await submit('form[data-form="folder"]');
-    await click('[data-action="close-modal"]');
+    // Действие, которое кончилось, не закрывает вопрос другой операции.
+    fake.files["/etc/tmp.txt"] = { content: "", sha: "0", lineEnding: "lf" };
+    await click('[data-files="refresh"]');
+    await until(() => $(fileRow("tmp.txt")) && idle(), "the file to delete");
+    fake.hold("delete_remote_paths");
+    await pickFile("tmp.txt");
+    await click('[data-files-action="delete"]');
+    await confirmYes();
     fake.next.get_accounts = () => { throw hostKey("SHA256:BACKGROUND"); };
     await openSection("users");
     await until(asked, "the host key question of another operation");
-    fake.release("remote_file_action");
-    await quiet("the folder to be created");
+    fake.release("delete_remote_paths");
+    await pause(250);
     const stillAsked = Boolean(asked());
-    check("background: an action that ends does not close a question it did not ask", stillAsked);
+    check("background: an action that ends does not close a question it did not ask", stillAsked && !("/etc/tmp.txt" in fake.files));
     if (stillAsked) await click('[data-action="trust-host-key"]');
     await quiet("the answer to be used");
     check("background: the answer reaches the operation that asked", fake.argsOf("accept_host_key").some((args) => JSON.stringify(args).includes("SHA256:BACKGROUND")));
@@ -1249,10 +1332,16 @@
     // Вопрос фоновой операции не уносит с собой открытый редактор.
     await showFiles();
     await filesShown();
-    await openEditor();
-    await fill(editorArea, "unsaved text\n");
+    fake.hold("upload_path");
     fake.next.upload_path = () => { throw hostKey("SHA256:EDITOR"); };
     await drop("/local/z.bin");
+    await openEditor();
+    await fill(editorArea, "unsaved text\n");
+    // Под редактором папка не видна: перетаскивание в него ничего не загружает.
+    const droppedBefore = uploads().length;
+    await drop("/local/blind.bin");
+    check("files: a drop over the open editor uploads nothing", uploads().length === droppedBefore);
+    fake.release("upload_path");
     await until(asked, "the host key question over the editor");
     await click('[data-action="trust-host-key"]');
     await quiet("the upload after the answer");
@@ -1394,7 +1483,7 @@
     check("start: a failed subscription to backend events is reported", silent.text(".boot").includes("event.listen not allowed"), silent.text(".boot"));
     if (silent.count(".boot button")) await silent.click(".boot button");
     await pause(300);
-    check("start: trying again loads the server list", silent.count('[data-server-open="s1"]') === 1 && Boolean(silent.fake.listeners["terminal-output"]));
+    check("start: trying again loads the server list", silent.count('[data-server-open="s1"]') === 1 && silent.fake.listeners["terminal-output"]?.size > 0);
     silent.close();
   }
 
@@ -1591,6 +1680,261 @@
     document.body.append(panel);
   }
 
+  /** Экран «Файлы»: список папки, выбор, окна действий, передачи, две вкладки и язык. */
+  async function filesScenarios() {
+    const page = await openFrame("files", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-files="${name}"]`;
+    const row = (name) => `[data-files-entry="${name}"]`;
+    const names = () => page.texts('[data-files-entry] [data-files="name"] .text');
+    const reads = () => server.argsOf("list_remote_folder");
+    const settled = () => (page.count(at("table")) || page.count(at("empty")) || page.count(at("problem"))) && server.busy() === 0;
+    const here = () => page.attr('[data-files-part][aria-current="location"]', "data-files-part");
+    /** Ждёт, пока экран покажет папку с этим путём. */
+    const shown = async (path) => { await until(() => here() === path && settled(), `the folder ${path}`); await pause(40); };
+    const enter = async (name, path) => { await page.click(`${row(name)} ${at("name")}`); await shown(path); };
+    const pick = (name) => page.click(`${row(name)} input[type="checkbox"]`);
+    const clear = async () => { if (page.count('[data-files-action="clear"]')) await page.click('[data-files-action="clear"]'); };
+    const actions = () => ["edit", "download", "rename", "access", "delete"].filter((action) => page.count(`[data-files-action="${action}"]`));
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const noticeText = () => page.texts(`${at("notice")} p`).join(" ");
+    /** Ждёт, пока сервер ответит на всё, о чём его спросили. */
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+
+    await page.click('[data-shell="connect"]');
+    await shown("/");
+    await enter("srv", "/srv");
+
+    // Порядок, счёт и скрытые записи приходят от сервера и относятся ко всей папке.
+    check("files: folders come first, then files by name, hidden entries are left out", names().join(" ") === "alpha Beta empty locked veiled big.bin current dead notes.txt zeta.log", names().join(" "));
+    check("files: the foot counts the entries and the hidden ones", page.text(at("foot")).includes("10 entries") && page.text(at("hidden-count")) === "Hidden: 2", page.text(at("foot")));
+    check("files: what the server did not report is 'no data', an unnamed owner is shown by number", page.text(`${row("big.bin")} ${at("mode")}`) === "no data" && page.text(`${row("big.bin")} ${at("owner")}`) === "1001:1001" && page.text(`${row("big.bin")} td:nth-of-type(3)`) === "no data" && page.text(`${row("notes.txt")} ${at("mode")}`) === "rw-r--r--", page.text(row("big.bin")));
+    await page.click(at("hidden"));
+    await calm();
+    check("files: the hidden entries are shown on request", names().includes(".cache") && names().includes(".profile") && page.count(at("hidden-count")) === 0 && reads().at(-1).request.showHidden === true, names().join(" "));
+    await page.click(at("hidden"));
+    await calm();
+
+    await page.click('[data-files-sort="size"]');
+    await calm();
+    const bySize = reads().at(-1).request;
+    await page.click('[data-files-sort="size"]');
+    await calm();
+    const bySizeDown = reads().at(-1).request;
+    check("files: a column header asks the server for another order, a second click turns it", bySize.sort === "size" && bySize.descending === false && bySizeDown.descending === true && bySizeDown.offset === 0 && names().filter((name) => name.includes(".")).at(0) === "big.bin" && page.attr("th.size", "aria-sort") === "descending", `${JSON.stringify(bySizeDown)} ${names().join(" ")}`);
+    await page.click('[data-files-sort="name"]');
+    await calm();
+
+    await page.fill(at("search"), "ta");
+    await page.key(at("search"), "Enter");
+    await calm();
+    check("files: the search goes to the server and covers the whole folder", names().join(" ") === "Beta zeta.log" && reads().at(-1).request.filter === "ta" && page.text(at("foot")).includes("2 entries"), `${names().join(" ")} | ${page.text(at("foot"))}`);
+    await page.fill(at("search"), "qqq");
+    await page.key(at("search"), "Enter");
+    await calm();
+    check("files: a search that found nothing says so and names the query", page.text(at("empty")).includes("“qqq”") && page.count(at("table")) === 0, page.text(at("empty")));
+    await page.fill(at("search"), "");
+    await page.key(at("search"), "Enter");
+    await calm();
+
+    // Ссылки: куда ведёт, оборвана ли, и что с ними можно сделать.
+    check("files: a link shows where it points, a broken one says so", page.text(`${row("current")} ${at("link")}`).includes("→ alpha") && page.text(`${row("dead")} ${at("link")}`).includes("broken link") && !page.text(`${row("current")} ${at("link")}`).includes("broken"), page.text(`${row("dead")} ${at("link")}`));
+    await enter("current", "/srv/current");
+    check("files: a link to a folder opens as a folder", page.text(at("empty")) === "The folder is empty." && reads().at(-1).request.path === "/srv/current", page.text(at("empty")));
+    await page.click(at("up"));
+    await shown("/srv");
+    await page.click(`${row("dead")} ${at("name")}`);
+    check("files: a broken link can be deleted and renamed but not opened", here() === "/srv" && page.text(at("selected")) === "Selected: dead" && actions().join(" ") === "download rename access delete", `${page.text(at("selected"))} ${actions()}`);
+    await clear();
+
+    // Выбор и набор действий.
+    await pick("notes.txt");
+    const forFile = actions().join(" ");
+    await pick("notes.txt");
+    await pick("big.bin");
+    const forLarge = actions().join(" ");
+    await pick("alpha");
+    check("files: the actions follow the selection", forFile === "edit download rename access delete" && forLarge === "download rename access delete" && actions().join(" ") === "download access delete" && page.text(at("selected")) === "Entries selected: 2", `${forFile} | ${forLarge} | ${actions()} | ${page.text(at("selected"))}`);
+    await page.click(at("select-all"));
+    check("files: the header box selects every shown entry", page.text(at("selected")) === "Entries selected: 10", page.text(at("selected")));
+    await page.click(at("select-all"));
+    check("files: and clears the selection", page.count(at("selection")) === 0);
+
+    // Папка, которую не прочитать, пустая и «пустая» из-за скрытых.
+    await enter("locked", "/srv/locked");
+    check("files: a folder that may not be read says why, as whom it was read, and keeps the server's words apart", page.text(at("problem")).includes("user “root”") && page.text(at("problem-detail")) === "Permission denied" && page.count(at("open-terminal")) === 1 && page.count(at("table")) === 0, page.text(at("problem")));
+    server.hold("upload_path");
+    server.emit("tauri://drag-drop", { paths: ["/local/blind.bin"] });
+    await pause();
+    check("files: a drop on a folder that was not read uploads nothing", server.argsOf("upload_path").length === 0 && server.busy() === 0);
+    server.release("upload_path");
+    await page.click(at("open-terminal"));
+    await until(() => page.attr("[data-section][aria-selected=true]", "data-section") === "terminal", "the terminal section");
+    check("files: the terminal is offered where the rights end", page.count("[data-files-server]") === 0);
+    server.emit("tauri://drag-drop", { paths: ["/local/elsewhere.bin"] });
+    await pause(120);
+    check("files: a drop outside the files screen uploads nothing", server.argsOf("upload_path").length === 0);
+    await page.click('[data-section="files"]');
+    await shown("/srv/locked");
+    check("files: the screen comes back to the folder it was left in", page.count(at("problem")) === 1);
+    await page.click(at("problem-up"));
+    await shown("/srv");
+    await enter("empty", "/srv/empty");
+    const emptyText = page.text(at("empty"));
+    await page.click(at("up"));
+    await shown("/srv");
+    await enter("veiled", "/srv/veiled");
+    check("files: an empty folder and a folder of hidden entries are told apart", emptyText === "The folder is empty." && page.text(at("empty")) === "There are no visible entries.", `${emptyText} | ${page.text(at("empty"))}`);
+    await page.click(at("up"));
+    await shown("/srv");
+
+    // Создание: занятое и недопустимое имя оставляют окно и набранное.
+    await page.click(`${at("create")} > button`);
+    await page.click('[data-menu-item="folder"]');
+    await page.fill(at("name-input"), "alpha");
+    await page.click(at("name-submit"));
+    await until(() => page.count(at("name-problem")) === 1 && server.busy() === 0, "the refusal of a taken name");
+    check("files: a taken name is refused in the dialog, which keeps what was typed", page.text(at("name-problem")).includes("alpha") && page.value(at("name-input")) === "alpha" && server.argsOf("create_remote_folder").at(-1).path === "/srv/alpha", page.text(at("name-problem")));
+    const created = server.argsOf("create_remote_folder").length;
+    await page.fill(at("name-input"), "a/b");
+    await page.click(at("name-submit"));
+    await pause(120);
+    check("files: a name with a slash never reaches the server", server.argsOf("create_remote_folder").length === created && page.count(at("name-dialog")) === 1 && page.text(at("name-problem")) !== "", page.text(at("name-problem")));
+    await page.fill(at("name-input"), "gamma");
+    await page.click(at("name-submit"));
+    await until(() => page.count(row("gamma")) === 1 && server.busy() === 0, "the new folder");
+    check("files: a created folder appears in the list and the dialog closes", page.count(at("name-dialog")) === 0 && names().indexOf("gamma") === names().indexOf("empty") + 1, names().join(" "));
+    await pick("notes.txt");
+    await page.click('[data-files-action="rename"]');
+    const offered = page.value(at("name-input"));
+    await page.fill(at("name-input"), "zeta.log");
+    await page.click(at("name-submit"));
+    await until(() => page.count(at("name-problem")) === 1 && server.busy() === 0, "the refusal to rename over a file");
+    check("files: renaming offers the present name and never replaces another entry", offered === "notes.txt" && page.text(at("name-problem")).includes("zeta.log") && "/srv/notes.txt" in server.files && "/srv/zeta.log" in server.entries, `${offered} | ${page.text(at("name-problem"))}`);
+    await page.click(at("name-cancel"));
+
+    // Окно прав показывает нынешние значения; права ссылок не меняются, и об этом сказано.
+    await page.click('[data-files-action="access"]');
+    const single = [page.value(at("access-mode")), page.value(at("access-owner")), page.value(at("access-group")), page.text(at("access-symbols"))];
+    await page.click(at("access-cancel"));
+    await pick("alpha");
+    await page.click('[data-files-action="access"]');
+    const mixed = [page.value(at("access-mode")), page.value(at("access-owner")), page.count(at("access-links"))];
+    check("files: the permissions dialog starts from what the entries have now", single.slice(0, 3).join(" ") === "644 root root" && single[3].includes("rw-r--r--") && mixed.join("|") === "|root|0", `${single} / ${mixed}`);
+    check("files: with every field empty there is nothing to apply", page.attr(at("access-submit"), "disabled") !== null);
+    await page.click(at("access-cancel"));
+    await pick("alpha");
+    await pick("current");
+    await page.click('[data-files-action="access"]');
+    const warned = page.count(at("access-links"));
+    await page.fill(at("access-mode"), "999");
+    await page.click(at("access-submit"));
+    await pause(120);
+    const refusedMode = server.argsOf("change_remote_access").length === 0 && page.count(at("access-dialog")) === 1;
+    await page.fill(at("access-mode"), "600");
+    await page.click(at("access-submit"));
+    await until(() => page.count(at("notice")) === 1 && server.busy() === 0, "the outcome of the change");
+    const change = server.argsOf("change_remote_access").at(-1);
+    check("files: a mode that is not octal never reaches the server", refusedMode);
+    check("files: the permissions of a link are not changed, and the outcome says so", warned === 1 && change.mode === "600" && change.owner === "" && [...change.paths].sort().join(" ") === "/srv/current /srv/notes.txt" && noticeText().includes("/srv/current") && page.text(`${row("notes.txt")} ${at("mode")}`) === "rw-------", `${JSON.stringify(change)} | ${noticeText()}`);
+    await page.click(at("dismiss-notice"));
+    await clear();
+
+    // Удаление: вопрос называет записи, отказ ничего не трогает, неполный итог не выдаётся за успех.
+    await pick("alpha");
+    await pick("Beta");
+    await pick("dead");
+    await page.click('[data-files-action="delete"]');
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the delete question");
+    check("files: the delete question names the entries and what goes with them", ['"alpha"', '"Beta"', '"dead"', "everything in them", "what it points to stays", "cannot bring back"].every((part) => question().includes(part)), question());
+    await page.click('[data-shell="confirm-no"]');
+    await pause(120);
+    check("files: declining deletes nothing and keeps the selection", server.argsOf("delete_remote_paths").length === 0 && page.text(at("selected")) === "Entries selected: 3");
+    server.next.delete_remote_paths = ({ paths }) => { delete server.entries[paths[0]]; return { done: 1, total: 3, skipped: [], stopped: server.fileFailure("permissionDenied", "/srv/Beta", "Permission denied") }; };
+    await page.click('[data-files-action="delete"]');
+    await page.click('[data-shell="confirm-yes"]');
+    await until(() => page.count(at("notice")) === 1 && server.busy() === 0, "the outcome of the deletion");
+    check("files: a deletion that stopped says how far it got and where", noticeText().includes("1 of 3") && noticeText().includes("/srv/Beta") && noticeText().includes("may be partly deleted") && page.attr(at("notice"), "role") === "alert" && page.count(row("alpha")) === 0 && page.count(row("Beta")) === 1, noticeText());
+    check("files: what was deleted leaves the selection, the rest stays selected", page.text(at("selected")) === "Entries selected: 2", page.text(at("selected")));
+    await page.click('[data-shell="operations"]');
+    check("files: the list of operations does not call a partial deletion a success", page.texts("[data-result]").some((line) => line.includes("1 of 3")), page.texts("[data-result]").join(" | "));
+    await page.click('[data-shell="clear-results"]');
+    if (page.count('[data-shell="close-operations"]')) await page.click('[data-shell="close-operations"]');
+    await page.click(at("dismiss-notice"));
+    await clear();
+
+    // Загрузка: один файл — одна передача; три занятых имени — три вопроса по одному.
+    server.emit("tauri://drag-drop", { paths: ["/local/one.bin"] });
+    await calm();
+    const dropped = server.argsOf("upload_path");
+    check("files: one dropped file is one upload into the open folder", dropped.length === 1 && dropped[0].remotePath === "/srv" && dropped[0].localPath === "/local/one.bin" && dropped[0].overwrite === false, JSON.stringify(dropped));
+    const five = ["1", "2", "3", "4", "5"].map((name) => `/local/five-${name}.bin`);
+    server.hold("upload_path");
+    server.emit("tauri://drag-drop", { paths: five });
+    await pause(150);
+    // Пока сервер не ответил на первую, остальные ждут своей очереди, а не идут все сразу.
+    const waiting = server.argsOf("upload_path").length - 1;
+    server.release("upload_path");
+    await calm();
+    const sent = server.argsOf("upload_path").slice(1).map((args) => args.localPath);
+    check("files: five dropped files are uploaded one after another, in the order given", sent.join(" ") === five.join(" ") && waiting === 1 && page.count(at("notice")) === 0, `${sent.join(" ")} | ${waiting}`);
+    const nextQuestion = async (name) => {
+      await until(() => page.count('[data-shell="confirm"]') === 1 && question().includes(`/srv/${name}`), `the question about ${name}`);
+      return page.count('[data-shell="confirm"]');
+    };
+    for (const name of ["a.txt", "b.txt", "c.txt"]) server.entries[`/srv/${name}`] = {};
+    server.picked = ["/local/a.txt", "/local/b.txt", "/local/c.txt"];
+    await page.click(`${at("upload")} > button`);
+    await page.click('[data-menu-item="files"]');
+    const first = await nextQuestion("a.txt");
+    const firstText = question();
+    await page.click('[data-shell="confirm-yes"]');
+    const second = await nextQuestion("b.txt");
+    await page.click('[data-shell="confirm-no"]');
+    const third = await nextQuestion("c.txt");
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    const replaced = server.argsOf("upload_path").filter((args) => args.overwrite).map((args) => args.localPath);
+    check("files: three files that already exist are three questions, one at a time", first === 1 && second === 1 && third === 1 && !firstText.includes("b.txt") && page.count('[data-shell="confirm"]') === 0, firstText);
+    check("files: only the files the user agreed to are replaced", replaced.join(" ") === "/local/a.txt /local/c.txt", replaced.join(" "));
+    server.picked = null;
+
+    // Скачивание: один файл — «сохранить как», несколько записей — одна папка.
+    await pick("notes.txt");
+    await page.click('[data-files-action="download"]');
+    await calm();
+    const cancelled = server.argsOf("download_path").length;
+    server.saveTarget = "/local/saved.txt";
+    await page.click('[data-files-action="download"]');
+    await calm();
+    const one = server.argsOf("download_path");
+    await pick("Beta");
+    server.picked = "/local/dl";
+    await page.click('[data-files-action="download"]');
+    await calm();
+    const many = server.argsOf("download_path").slice(one.length).map((args) => `${args.remotePath}>${args.localPath}`).sort();
+    check("files: a closed 'save as' window downloads nothing", cancelled === 0);
+    check("files: one file is saved where the user said", one.length === 1 && one[0].remotePath === "/srv/notes.txt" && one[0].localPath === "/local/saved.txt", JSON.stringify(one));
+    check("files: several entries go into one local folder, a folder as itself", many.join(" ") === "/srv/Beta>/local/dl /srv/notes.txt>/local/dl/notes.txt", many.join(" "));
+    server.picked = null;
+
+    // Две вкладки: у каждого сервера своя папка, выбор и порядок.
+    await page.click(tab("s2"));
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-files-server="s2"]') === 1 && here() === "/" && settled(), "the files of the second server");
+    check("files: another server starts from its own folder with nothing selected", names().join(" ") === "etc srv" && page.count(at("selection")) === 0 && reads().filter(({ serverId }) => serverId === "s2").every(({ request }) => request.path === "/"), names().join(" "));
+    await page.click(tab("s1"));
+    await until(() => page.count('[data-files-server="s1"]') === 1 && here() === "/srv" && settled(), "the files of the first server");
+    check("files: coming back finds the folder and the selection of this server", page.text(at("selected")) === "Entries selected: 2" && reads().at(-1).serverId === "s1" && reads().at(-1).request.path === "/srv", page.text(at("selected")));
+
+    // Язык меняется на открытом экране.
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="ru"]');
+    await page.click('[data-shell="close-settings"]');
+    check("files: the language changes on the open screen", page.text(at("hidden-count")) === "Скрыто: 2" && page.text(at("selected")).includes("Выбрано") && page.text(at("hidden")).trim() === "Скрытые" && here() === "/srv", `${page.text(at("hidden-count"))} | ${page.text(at("selected"))}`);
+    page.close();
+  }
+
   async function run() {
     try {
       await openServer("s1");
@@ -1607,6 +1951,7 @@
       await backgroundScenarios();
       await connectionScenarios();
       await overviewScenarios();
+      await filesScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }
