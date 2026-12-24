@@ -8,7 +8,7 @@
 
 Меняется чтение. `cron_listing.sh` печатает часы, вид программы (`busybox` или `other`) и строки всех файлов подряд, не говоря, исполнит ли их cron.
 
-Что исполняют настоящие программы (опыт 24.12.2026, задачи каждую минуту):
+Что исполняют настоящие программы (опыт 24.12.2026, задачи каждую минуту; Debian 13 ведёт себя как 12):
 
 | Случай | Debian 12 | cronie 1.7 | BusyBox 1.38 |
 | --- | --- | --- | --- |
@@ -16,9 +16,12 @@
 | файл доступен на запись группе | нет | нет | — |
 | файл `/etc/cron.d` с чужим владельцем | нет | нет | — |
 | точка или пробел в имени файла | нет | да | — |
-| `x.rpmsave`, `x.rpmnew`, `x~`, `.x` | нет | нет | — |
+| ссылка, владелец которой не root | нет | да | — |
+| у файла есть жёсткая ссылка | нет | да | — |
+| негодная строка в файле | пропадает весь файл | пропадает строка | — |
+| `x.rpmsave`, `x.rpmorig`, `x.rpmnew`, `x~`, `.x`, `#x` | нет | нет | — |
 | ссылка на файл root | да | да | — |
-| последняя строка файла без перевода строки | нет | нет | в crontab — да |
+| последняя задача без перевода строки | пропадает весь файл | пропадает задача | в crontab — да |
 | `@reboot` | да | да | да |
 | неизвестное сокращение | `crontab` отклоняет | отклоняет | принимает |
 | `%` в команде | обрывает её | обрывает её | обычный знак |
@@ -49,7 +52,7 @@
 
 - часы и программу: `debian`, `cronie`, `busybox` или `other`. BusyBox узнаётся по `crontab --help`, cronie — по `crontab -V` (Debian этого ключа не знает), Debian — по `/etc/debian_version`, если это не cronie;
 - состояние программы: в `/proc/*/comm` найден `cron` или `crond` — `running`; не найден, но виден процесс 1 — `absent`; процесс 1 не виден — `hidden`;
-- о каждом системном файле: владелец не root, запись доступна группе или всем, есть ли последний перевод строки; затем его строки. Нечитаемый файл назван, а не пропущен молча.
+- о каждом системном файле: владелец его и ссылки на него, может ли писать кто-то ещё, есть ли другие имена, кончается ли он переводом строки; затем его строки. Нечитаемый файл назван, а не пропущен молча.
 
 Скрипт сообщает факты, а решает Rust: правила из таблицы — чистая функция `(программа, путь, факты) → причина или ничего`, и проверяются без сервера. Для `other` ни один файл пропущенным не называется.
 
@@ -58,14 +61,16 @@
 ### 2. Модель
 
 ```
-CronList      { clock?: string, program: CronProgram, daemon: running|absent|hidden,
-                jobs: CronJob[], userFailure?: CronFailure, unread: string[] }
-CronJob       { id, origin: { kind: "user" } | { kind: "system", path },
+CronList      { clock?, program: debian|cronie|busybox|other, daemon: running|absent|hidden,
+                jobs: CronJob[], userFailure?: CronFailure, unread: string[], cut: string[] }
+CronJob       { id, origin: { kind: "user" } | { kind: "system", path, line },
                 user, schedule, summary, command, enabled, run: CronRun }
-CronRun       next { at } | atStart | never | otherZone { zone } | unknown | disabled | skipped { reason }
-SkipReason    busybox | writable | owner | fileName | noNewline
-CronSummary   everyMinute | everyMinutes { step } | hourly { minute } | daily { times }
-              | weekly { days, times } | monthly { day, time } | yearly { month, day, time } | atStart | custom
+CronRun       next { at } | atStart | never | otherZone { zone } | disabled
+              | skipped { skip: { reason, line? } } | unknown
+CronSkip      busyBox | fileName | owner | writable | hardLinks | badLine | noNewline
+CronSummary   everyMinute | everyMinutes { step } | hourly { minute } | everyHours { step, minute }
+              | daily { times } | weekly { days, times } | monthly { day, times }
+              | yearly { month, day, times } | atStart | custom
 ```
 
 `editable` уходит: менять можно ровно задачи с `origin.kind = "user"`. Описание считает бэкенд из разобранных полей, а не из текста: он уже знает правила программы сервера, и описание не разойдётся с прогнозом. Словами его делает интерфейс.
@@ -92,7 +97,7 @@ CronSummary   everyMinute | everyMinutes { step } | hourly { minute } | daily { 
 
 ### 6. Отказы
 
-`CronFailure { reason, target, detail, field?, hint? }` в `cron_failure.rs` с пометкой `CRON_FAILED:` в `CONTROL_MARKERS`, по образцу `ServiceFailure`. Причины: `schedule`, `command`, `notText`, `unreadable`, `tooLarge`, `missingTool`, `rejected`, `restored`, `damaged`, `unknown`. У `schedule` есть поле и совет: `sundayIsZero`, `stepNeedsRange { suggestion }`, `fiveFields`, `nickname`. Коды выхода `replace_crontab.sh` уже различают остальное.
+`CronFailure { reason, target, detail, field?, hint? }` в `cron_failure.rs` с пометкой `CRON_FAILED:` в `CONTROL_MARKERS`, по образцу `ServiceFailure`. Причины: `fieldCount`, `nickname`, `field`, `command`, `notText`, `readOnly`, `noCrontab`, `unreadable`, `tooLarge`, `missingTool`, `notSent`, `rejected`, `restored`, `damaged`, `unknown`. У `field` есть имя поля и совет: `sundayIsZero` или `stepNeedsRange { suggestion }`. Коды выхода `replace_crontab.sh` уже различают остальное.
 
 Ответы `changed` и `gone` остаются ответами, а не ошибками.
 
@@ -107,7 +112,7 @@ CronSummary   everyMinute | everyMinutes { step } | hourly { minute } | daily { 
 
 Обе записи остаются в списке команд, о которых бэкенд знает, началась ли замена.
 
-`cron_jobs.rs` делится: `cron_jobs/crontab.rs` (байты crontab: разбор, одно изменение), `cron_jobs/listing.rs` (список и правила пропуска), `cron_jobs/install.rs` (запись), `cron_jobs.rs` — точка входа раздела.
+`cron_jobs.rs` делится: `cron_jobs/crontab.rs` (байты crontab: разбор, одно изменение), `cron_jobs/listing.rs` (список и время запуска), `cron_jobs/system_files.rs` (правила пропуска), `cron_jobs/install.rs` (запись), `cron_jobs.rs` — точка входа раздела.
 
 ### 8. Интерфейс
 
@@ -135,6 +140,9 @@ src/features/cron/
 - [Правила пропуска проверены на трёх программах, а версий много] → для неузнанной программы ничего не утверждается; правила cronie и Debian взяты из опыта, а не из документации, и записаны таблицей.
 - [На Debian может стоять cronie или systemd-cron] → cronie узнаётся по `-V`. systemd-cron ответит как Debian: он читает те же файлы, но таймерами, и имя процесса у него другое — экран скажет, что программа cron не найдена. Записать в аудит как ограничение.
 - [Контейнер или `hidepid` скрывает процессы] → состояние `hidden`, экран молчит.
+- [Cron из контейнера виден среди процессов сервера] → у такого процесса в `NSpid` несколько номеров, и он не считается.
+- [Файл отключён из-за пользователя, которого нет на сервере] → это не проверяется; известное ограничение.
+- [Разбор расписаний строже, чем у cron] → негодной строка называется, только если её отклонит любая программа.
 - [Описание словами может разойтись с правилами BusyBox] → описание считается из тех же полей, что прогноз; `*/2` в днях месяца остаётся `custom`.
 - [Прогноз ошибается на час после перевода часов] → известное ограничение, остаётся.
 - [Форма после `changed` повторяет запись] → запись снова сверяет crontab и строку: перезаписать чужое она не может.

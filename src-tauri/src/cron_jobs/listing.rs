@@ -1,55 +1,186 @@
-//! Что сервер сообщает о своём cron и как это показать в списке.
+//! Что сервер сообщает о своём cron, и когда запустятся задачи.
 
-use crate::cron_schedule::{CronKind, CronSchedule};
-use chrono::{DateTime, FixedOffset};
+use super::system_files::{SystemFile, SystemJob};
+use crate::cron_schedule::{CronKind, CronSummary, CronTiming};
+use crate::models::{CronDaemon, CronForecast, CronJob, CronOrigin, CronRun, CronSkip};
+use crate::script_output::sections;
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 
-/// Скрипт, который сообщает часы сервера, вид программы cron и системные файлы.
+/// Скрипт, который сообщает часы сервера, программу cron и системные файлы.
 /// Тот же файл запускают сценарии в `scripts/remote-writes/`.
 pub(super) const LISTING_SCRIPT: &str = include_str!("../scripts/cron_listing.sh");
 /// Предел вывода `LISTING_SCRIPT`.
 pub(super) const LISTING_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+/// Сколько ближайших запусков показывает форма.
+const FORECAST_RUNS: usize = 3;
 
 /// Что сервер сообщил о своём cron.
-pub(super) struct ServerCron<'a> {
+pub(super) struct ServerCron {
     /// Часы сервера. `None`, если их не удалось прочитать.
     pub(super) now: Option<DateTime<FixedOffset>>,
     pub(super) kind: CronKind,
-    /// Строки системных файлов: имя файла, табуляция, текст.
-    pub(super) files: &'a str,
+    pub(super) daemon: CronDaemon,
+    /// Задачи системных файлов вместе с путём файла.
+    pub(super) system_jobs: Vec<(String, SystemJob)>,
+    /// Файлы, которые нельзя прочитать.
+    pub(super) unread: Vec<String>,
+    /// Файлы, показанные не целиком.
+    pub(super) cut: Vec<String>,
 }
 
-/// Время следующего запуска в формате RFC 3339 по часам сервера. `None`, если
-/// часы неизвестны, расписание не понято или никогда не наступит. Только для
-/// показа: расписание исполняет сам cron.
-///
-/// Смещение пояса берётся текущее, поэтому после перевода часов прогноз может
-/// ошибиться на час.
-pub(super) fn next_cron_run(schedule: &str, server: &ServerCron<'_>) -> Option<String> {
-    let now = server.now?;
-    CronSchedule::parse(schedule, server.kind)
-        .ok()?
-        .next_after(now.naive_local())?
-        .and_local_timezone(*now.offset())
-        .single()
-        .map(|time| time.to_rfc3339())
-}
-
-/// Читает ответ `LISTING_SCRIPT`.
-pub(super) fn parse_listing(text: &str) -> ServerCron<'_> {
-    let (clock, rest) = text.split_once('\n').unwrap_or((text, ""));
-    let (kind, files) = rest.split_once('\n').unwrap_or((rest, ""));
+/// Читает ответ `LISTING_SCRIPT`. Чего в ответе нет, то неизвестно.
+pub(super) fn parse_listing(output: &str, mark: &str) -> ServerCron {
+    let parts = sections(output, mark);
+    let word = |name| {
+        parts
+            .get(name)
+            .and_then(|lines| lines.first())
+            .map_or("", |line| line.trim())
+    };
+    let kind = match word("program") {
+        "debian" => CronKind::Debian,
+        "cronie" => CronKind::Cronie,
+        "busybox" => CronKind::BusyBox,
+        _ => CronKind::Other,
+    };
+    let mut files = parts
+        .iter()
+        .filter_map(|(name, lines)| {
+            let mut words = name.strip_prefix("file ")?.splitn(3, ' ');
+            let number = words.next()?.parse::<usize>().ok()?;
+            let facts = words.next()?.split(',').collect();
+            let path = words.next()?;
+            // Скрипт дописывает к файлу перевод строки; у файла, который им
+            // кончается, получается лишняя пустая строка.
+            let lines = lines.strip_suffix(&[""]).unwrap_or(lines);
+            Some((number, SystemFile { path, facts, lines }))
+        })
+        .collect::<Vec<_>>();
+    files.sort_by_key(|(number, _)| *number);
+    let mut unread = parts
+        .keys()
+        .filter_map(|name| name.strip_prefix("unread "))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    unread.sort_unstable();
     ServerCron {
-        now: DateTime::parse_from_str(clock.trim(), "%Y-%m-%dT%H:%M:%S%z").ok(),
-        kind: if kind.trim() == "busybox" {
-            CronKind::BusyBox
-        } else {
-            CronKind::Standard
+        now: DateTime::parse_from_str(word("clock"), "%Y-%m-%dT%H:%M:%S%z").ok(),
+        kind,
+        daemon: match word("daemon") {
+            "running" => CronDaemon::Running,
+            "absent" => CronDaemon::Absent,
+            _ => CronDaemon::Hidden,
         },
-        files,
+        cut: files
+            .iter()
+            .filter(|(_, file)| file.facts.contains(&"cut"))
+            .map(|(_, file)| file.path.to_string())
+            .collect(),
+        system_jobs: files
+            .iter()
+            .flat_map(|(_, file)| {
+                file.jobs(kind)
+                    .into_iter()
+                    .map(|job| (file.path.to_string(), job))
+            })
+            .collect(),
+        unread,
     }
 }
 
-/// Словесное описание распространённых расписаний.
+/// Время следующего запуска. Только для показа: расписание исполняет сам cron.
+///
+/// Смещение пояса берётся текущее, поэтому после перевода часов прогноз может
+/// ошибиться на час.
+fn next_run(timing: &CronTiming, now: Option<DateTime<FixedOffset>>) -> CronRun {
+    let CronTiming::Clock(schedule) = timing else {
+        return CronRun::AtStart;
+    };
+    // Невозможную дату видно по любым часам.
+    let clock = now.unwrap_or_else(|| Utc::now().fixed_offset());
+    let next = schedule
+        .next_after(clock.naive_local())
+        .and_then(|time| time.and_local_timezone(*clock.offset()).single());
+    match next {
+        None => CronRun::Never,
+        Some(_) if now.is_none() => CronRun::Unknown,
+        Some(time) => CronRun::Next {
+            at: time.to_rfc3339(),
+        },
+    }
+}
+
+impl ServerCron {
+    /// Описание расписания и время запуска задачи.
+    pub(super) fn describe(
+        &self,
+        schedule: &str,
+        enabled: bool,
+        skip: Option<CronSkip>,
+        zone: Option<String>,
+    ) -> (CronSummary, CronRun) {
+        let timing = CronTiming::parse(schedule, self.kind).ok();
+        let summary = timing.map_or(CronSummary::Custom, |timing| timing.summary());
+        let zone = zone.filter(|_| self.kind == CronKind::Cronie);
+        let run = match (skip, timing, zone) {
+            _ if !enabled => CronRun::Disabled,
+            (Some(skip), _, _) => CronRun::Skipped { skip },
+            (None, None, _) => CronRun::Unknown,
+            (None, Some(CronTiming::Clock(_)), Some(zone)) => CronRun::OtherZone { zone },
+            (None, Some(timing), _) => next_run(&timing, self.now),
+        };
+        (summary, run)
+    }
+
+    /// Задачи системных файлов для показа.
+    pub(super) fn listed_system_jobs(&self) -> Vec<CronJob> {
+        self.system_jobs
+            .iter()
+            .map(|(path, job)| {
+                let (summary, run) = self.describe(&job.schedule, true, job.skip, job.zone.clone());
+                CronJob {
+                    id: format!("system:{path}:{}", job.line),
+                    origin: CronOrigin::System {
+                        path: path.clone(),
+                        line: job.line,
+                    },
+                    user: job.user.clone(),
+                    schedule: job.schedule.clone(),
+                    summary,
+                    command: job.command.clone(),
+                    enabled: true,
+                    run,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Ближайшие запуски введённого расписания по часам `clock`, с чтения которых
+/// прошло `elapsed` секунд. Сервер для этого не нужен.
+pub(super) fn forecast(timing: &CronTiming, clock: Option<&str>, elapsed: u32) -> CronForecast {
+    let now = clock
+        .and_then(|clock| DateTime::parse_from_rfc3339(clock).ok())
+        .and_then(|clock| clock.checked_add_signed(TimeDelta::seconds(elapsed.into())));
+    let run = next_run(timing, now);
+    let mut runs = Vec::new();
+    let mut last = run.clone();
+    while let CronRun::Next { at } = last {
+        let time = DateTime::parse_from_rfc3339(&at).ok();
+        runs.push(at);
+        if runs.len() == FORECAST_RUNS {
+            break;
+        }
+        last = next_run(timing, time);
+    }
+    CronForecast {
+        summary: timing.summary(),
+        run,
+        runs,
+    }
+}
+
+/// Словесное описание распространённых расписаний для прежнего экрана.
 pub(super) fn human_cron(value: &str) -> String {
     match value.trim() {
         "* * * * *" => "Every minute",
@@ -57,9 +188,6 @@ pub(super) fn human_cron(value: &str) -> String {
         "0 0 * * *" => "Every day at midnight",
         "0 0 * * 0" => "Every Sunday at midnight",
         "0 0 1 * *" => "On the first day of every month",
-        other if other.starts_with("*/") && other.ends_with(" * * * *") => {
-            "At a regular minute interval"
-        }
         _ => "Custom schedule",
     }
     .to_string()
@@ -68,26 +196,147 @@ pub(super) fn human_cron(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CronSkipReason;
+
+    /// Ответ скрипта с меткой `M`, часами и программой.
+    fn server(clock: &str, program: &str, rest: &str) -> ServerCron {
+        parse_listing(
+            &format!("M clock\n{clock}\nM program\n{program}\n{rest}"),
+            "M",
+        )
+    }
+
+    /// Время запуска включённой задачи без причин для пропуска.
+    fn run(server: &ServerCron, schedule: &str) -> CronRun {
+        server.describe(schedule, true, None, None).1
+    }
 
     /// Прогноз считается по часам сервера. Без них или без понятного
     /// расписания времени нет.
     #[test]
     fn the_forecast_uses_the_clock_of_the_server() {
-        let server = parse_listing("2026-12-23T23:30:00+0300\nother\n/etc/crontab\tline\n");
-        assert_eq!(server.files, "/etc/crontab\tline\n");
-        assert_eq!(
-            next_cron_run("0 2 * * *", &server).as_deref(),
-            Some("2026-12-24T02:00:00+03:00")
-        );
-        assert!(next_cron_run("0 0 * * 7", &server).is_some());
-        assert_eq!(next_cron_run("0 0 31 2 *", &server), None);
-        assert_eq!(next_cron_run("0 0 ? * *", &server), None);
-        let busybox = parse_listing("2026-12-23T23:30:00+0300\nbusybox\n");
-        assert_eq!((busybox.kind, busybox.files), (CronKind::BusyBox, ""));
-        assert_eq!(next_cron_run("0 0 * * 7", &busybox), None);
-        for listing in ["", "date: not found\n", "\nother\n/etc/crontab\tline"] {
-            let server = parse_listing(listing);
-            assert_eq!(next_cron_run("0 2 * * *", &server), None, "{listing:?}");
+        let debian = server("2026-12-23T23:30:00+0300", "debian", "");
+        let next = |at: &str| CronRun::Next { at: at.to_string() };
+        assert_eq!(run(&debian, "0 2 * * *"), next("2026-12-24T02:00:00+03:00"));
+        assert_eq!(run(&debian, "0 0 * * 7"), next("2026-12-27T00:00:00+03:00"));
+        assert_eq!(run(&debian, "@daily"), next("2026-12-24T00:00:00+03:00"));
+        assert_eq!(run(&debian, "@reboot"), CronRun::AtStart);
+        assert_eq!(run(&debian, "0 0 31 2 *"), CronRun::Never);
+        assert_eq!(run(&debian, "0 0 ? * *"), CronRun::Unknown);
+        let busybox = server("2026-12-23T23:30:00+0300", "busybox", "");
+        assert_eq!(busybox.kind, CronKind::BusyBox);
+        assert_eq!(run(&busybox, "0 0 * * 7"), CronRun::Unknown);
+        for output in ["", "date: not found\n", "M clock\nM program\ndebian\n"] {
+            let server = parse_listing(output, "M");
+            assert_eq!(run(&server, "0 2 * * *"), CronRun::Unknown, "{output:?}");
+            assert_eq!(run(&server, "0 0 31 2 *"), CronRun::Never);
+            assert_eq!(run(&server, "@reboot"), CronRun::AtStart);
+            assert_eq!(server.daemon, CronDaemon::Hidden);
         }
+    }
+
+    /// Время не показывается, если задача не запустится или идёт по другому
+    /// поясу; пояс учитывает только cronie.
+    #[test]
+    fn a_job_that_will_not_run_by_this_clock_has_no_time() {
+        let zone = || Some("Asia/Tokyo".to_string());
+        let skip = CronSkip {
+            reason: CronSkipReason::Owner,
+            line: None,
+        };
+        let of = |program: &str, schedule: &str, enabled, skip, zone| {
+            server("2026-12-23T23:30:00+0300", program, "")
+                .describe(schedule, enabled, skip, zone)
+                .1
+        };
+        assert_eq!(
+            of("cronie", "0 2 * * *", true, None, zone()),
+            CronRun::OtherZone {
+                zone: "Asia/Tokyo".to_string()
+            }
+        );
+        assert_eq!(
+            of("cronie", "@reboot", true, None, zone()),
+            CronRun::AtStart
+        );
+        assert!(matches!(
+            of("debian", "0 2 * * *", true, None, zone()),
+            CronRun::Next { .. }
+        ));
+        assert_eq!(
+            of("debian", "0 2 * * *", true, Some(skip), None),
+            CronRun::Skipped { skip }
+        );
+        assert_eq!(
+            of("debian", "0 2 * * *", false, None, None),
+            CronRun::Disabled
+        );
+    }
+
+    /// Файлы идут в порядке сервера, номера строк верны, а текст файла не
+    /// может выдать себя за часть ответа.
+    #[test]
+    fn files_are_read_in_the_order_of_the_server() {
+        let server = server(
+            "2026-12-23T23:30:00+0300",
+            "debian",
+            "M daemon\nrunning\nM unread /etc/cron.d/b c\nM file 1 - /etc/crontab\n# note\n\n1 2 * * * root /a   b\nN daemon\n\nM file 2 nonewline,cut /etc/cron.d/z\n3 4 * * * root /c\n5 6 * * * ro\n",
+        );
+        assert_eq!(server.daemon, CronDaemon::Running);
+        assert_eq!(server.unread, ["/etc/cron.d/b c"]);
+        assert_eq!(server.cut, ["/etc/cron.d/z"]);
+        let jobs = server.listed_system_jobs();
+        let seen = jobs
+            .iter()
+            .map(|job| (&*job.id, &*job.command))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                ("system:/etc/crontab:3", "/a   b"),
+                ("system:/etc/cron.d/z:1", "/c")
+            ]
+        );
+        // Строка `N daemon` негодна, поэтому cron из Debian бросит весь файл.
+        assert!(matches!(
+            jobs[0].run,
+            CronRun::Skipped {
+                skip: CronSkip {
+                    reason: CronSkipReason::BadLine,
+                    line: Some(4)
+                }
+            }
+        ));
+    }
+
+    /// Форма видит три запуска от нынешнего времени сервера.
+    #[test]
+    fn the_form_sees_the_next_three_runs() {
+        let of = |schedule, clock, elapsed| {
+            forecast(
+                &CronTiming::parse(schedule, CronKind::Debian).unwrap(),
+                clock,
+                elapsed,
+            )
+        };
+        let clock = Some("2026-12-23T23:30:00+03:00");
+        assert_eq!(
+            of("30 6 * * 1", clock, 0).runs,
+            [
+                "2026-12-28T06:30:00+03:00",
+                "2027-01-04T06:30:00+03:00",
+                "2027-01-11T06:30:00+03:00"
+            ]
+        );
+        assert_eq!(
+            of("31 23 * * *", clock, 60).runs[0],
+            "2026-12-24T23:31:00+03:00"
+        );
+        let never = of("0 0 31 2 *", None, 0);
+        assert_eq!((never.run, never.runs.len()), (CronRun::Never, 0));
+        let start = of("@reboot", clock, 0);
+        assert_eq!((start.run, start.runs.len()), (CronRun::AtStart, 0));
+        let blind = of("@daily", None, 0);
+        assert_eq!((blind.run, blind.runs.len()), (CronRun::Unknown, 0));
     }
 }

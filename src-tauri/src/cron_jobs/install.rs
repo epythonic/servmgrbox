@@ -4,9 +4,12 @@
 //! crontab, только если текущий остался таким, каким был прочитан.
 
 use super::crontab::EditError;
+use crate::cron_failure::{CronFailure, CronReason};
 use crate::models::CronWriteResult;
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
-use crate::ssh::{sanitize_remote_message, RawOutput, SshClient, COMMAND_TIMEOUT};
+use crate::ssh::{
+    error_text, is_control_error, sanitize_remote_message, RawOutput, SshClient, COMMAND_TIMEOUT,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -33,9 +36,9 @@ type CrontabEdit<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, EditError> + 'a;
 /// `Ok(None)` означает, что crontab у пользователя нет, и только если сервер
 /// сказал именно это. Любой другой сбой — ошибка: принять его за «пусто»
 /// значило бы стереть все задачи следующей записью.
-fn listing(output: &RawOutput) -> Result<Option<Vec<u8>>, String> {
+fn listing(output: &RawOutput) -> Result<Option<Vec<u8>>, CronFailure> {
     if output.truncated {
-        return Err("The crontab is too large to edit safely from the app".to_string());
+        return Err(CronFailure::new(CronReason::TooLarge));
     }
     if output.exit_code == 0 {
         return Ok(Some(output.stdout.clone()));
@@ -45,15 +48,15 @@ fn listing(output: &RawOutput) -> Result<Option<Vec<u8>>, String> {
     if output.stdout.is_empty() && says_no_crontab(said) {
         return Ok(None);
     }
-    let said = sanitize_remote_message(said);
-    Err(if said.is_empty() {
-        format!(
-            "Could not read the crontab: the server answered with exit status {} and no message. Nothing was changed.",
-            output.exit_code
-        )
+    let reason = if output.exit_code == 127 {
+        CronReason::NoCrontab
     } else {
-        format!("Could not read the crontab, so nothing was changed. The server said: {said}")
-    })
+        CronReason::Unreadable
+    };
+    Err(CronFailure::with_detail(
+        reason,
+        sanitize_remote_message(said),
+    ))
 }
 
 /// Узнаёт ответы, означающие «у пользователя ещё нет crontab».
@@ -73,39 +76,23 @@ fn says_no_crontab(message: &str) -> bool {
 
 /// Читает код выхода `scripts/replace_crontab.sh`. Успехом считается только
 /// код 0 вместе со словом, которое печатает скрипт.
-fn interpret_install(status: i32, stdout: &str, stderr: &str) -> Result<Install, String> {
-    let said = sanitize_remote_message(stderr.trim());
-    let with = |text: &str| {
-        if said.is_empty() {
-            text.to_string()
-        } else {
-            format!("{text} The server said: {said}")
-        }
+fn interpret_install(status: i32, stdout: &str, stderr: &str) -> Result<Install, CronFailure> {
+    let reason = match (status, stdout.trim()) {
+        (0, "written") => return Ok(Install::Written),
+        (10, _) => return Ok(Install::Changed),
+        (11, _) => CronReason::MissingTool,
+        // Два — оболочка не прочитала сам скрипт.
+        (12, _) | (2, "") => CronReason::NotSent,
+        (14, _) => CronReason::Restored,
+        (15, _) => CronReason::Damaged,
+        (16, _) => CronReason::Rejected,
+        _ => CronReason::Unknown,
     };
-    match (status, stdout.trim()) {
-        (0, "written") => Ok(Install::Written),
-        (10, _) => Ok(Install::Changed),
-        (11, _) => Err(with(
-            "The server is missing a program needed to change the crontab safely.",
-        )),
-        (12, _) => Err(with(
-            "The new crontab did not arrive whole, so nothing was changed.",
-        )),
-        (16, _) => Err(with(
-            "The server did not accept the new crontab, so nothing was changed.",
-        )),
-        (14, _) => Err(with(
-            "Installing the new crontab failed and the previous one was put back.",
-        )),
-        (15, backup) => Err(with(&format!(
-            "Installing the new crontab failed and the previous one could not be put back. A copy of it is on the server at {}.",
-            sanitize_remote_message(backup)
-        ))),
-        (2, "") => {
-            Err("The server could not run the crontab script, so nothing was changed.".to_string())
-        }
-        _ => Err(with("The connection dropped or the server gave no clear answer while the crontab was being installed, so it is not known whether it changed. Refresh the list to check.")),
+    let mut failure = CronFailure::with_detail(reason, sanitize_remote_message(stderr.trim()));
+    if reason == CronReason::Damaged {
+        failure.target = sanitize_remote_message(stdout.trim());
     }
+    Err(failure)
 }
 
 /// Мог ли скрипт с таким кодом выхода оставить на сервере файлы, которые
@@ -116,7 +103,8 @@ fn leaves_a_copy(status: i32) -> bool {
 }
 
 /// Crontab подключённого пользователя байт в байт, или `None`, если сервер
-/// сообщил, что его нет. Любой другой сбой чтения — ошибка.
+/// сообщил, что его нет. Любой другой ответ сервера — отказ `CronFailure`, а
+/// обрыв связи остаётся обычной ошибкой.
 pub(super) fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> {
     let output = client.exec_raw(
         // `env`, а не присваивание переменной: строку должна понять и
@@ -127,7 +115,7 @@ pub(super) fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>
         COMMAND_TIMEOUT,
         true,
     )?;
-    listing(&output)
+    listing(&output).map_err(CronFailure::into_error)
 }
 
 /// Временный файл, в который загружается новый crontab.
@@ -186,6 +174,16 @@ fn stage_crontab(remote: &mut SshRemote<'_>) -> Result<StagedCrontab, String> {
     }
 }
 
+/// Сбой до установки: на сервере ничего не изменено. Отмена и служебные ошибки
+/// остаются собой.
+fn not_sent(error: String) -> String {
+    if is_control_error(&error) {
+        error
+    } else {
+        CronFailure::with_detail(CronReason::NotSent, error).into_error()
+    }
+}
+
 /// Читает crontab, применяет к нему `edit` и ставит результат, если crontab
 /// не изменился на сервере за это время.
 ///
@@ -200,7 +198,7 @@ pub(super) fn change_user_crontab(
     let updated = match edit(current.as_deref().unwrap_or_default()) {
         Ok(updated) => updated,
         Err(EditError::Gone) => return Ok(CronWriteResult::Gone),
-        Err(EditError::Refused(message)) => return Err(message),
+        Err(EditError::Refused(failure)) => return Err(failure.into_error()),
     };
     let expect = match &current {
         Some(bytes) => sha256_hex(bytes),
@@ -213,18 +211,18 @@ pub(super) fn change_user_crontab(
         path: staging,
         dir: staging_dir,
         mut writer,
-    } = stage_crontab(&mut remote)?;
+    } = stage_crontab(&mut remote).map_err(not_sent)?;
     let uploaded = writer
         .write_all(&updated)
         .and_then(|()| writer.flush())
-        .map_err(|error| format!("Could not upload the new crontab: {error}"));
+        .map_err(|error| error.to_string());
     drop(writer);
     if let Err(error) = uploaded.and_then(|()| remote.check_cancelled()) {
         remote.remove(&staging);
         if let Some(dir) = &staging_dir {
             remote.remove_dir(dir);
         }
-        return Err(error);
+        return Err(not_sent(error));
     }
     let staging_argument = staging.to_string_lossy().to_string();
     // С этого места установка идёт до конца: вызывающий должен получить её
@@ -233,7 +231,7 @@ pub(super) fn change_user_crontab(
     let (status, stdout, stderr) = remote
         .run_script(INSTALL_SCRIPT, &[&staging_argument, &expect, &verify])
         .map_err(|error| {
-            format!("The connection dropped while the crontab was being installed, so it is not known whether it changed. Refresh the list to check. ({error})")
+            CronFailure::with_detail(CronReason::Unknown, error_text(&error)).into_error()
         })?;
     let installed = interpret_install(status, &stdout, &stderr);
     if !leaves_a_copy(status) {
@@ -245,7 +243,7 @@ pub(super) fn change_user_crontab(
         // Непустой каталог не удалится: в нём осталась копия прежнего crontab.
         remote.remove_dir(dir);
     }
-    Ok(match installed? {
+    Ok(match installed.map_err(CronFailure::into_error)? {
         Install::Written => CronWriteResult::Done,
         Install::Changed => CronWriteResult::Changed,
     })
@@ -296,8 +294,10 @@ mod tests {
             (1, "You (deploy) are not allowed to use this program (crontab)\n"),
             (255, "no crontab for root\nand something else\n"),
         ] {
-            let error = listing(&output(code, b"", reply)).unwrap_err();
-            assert!(error.contains("Could not read the crontab"), "{reply}: {error}");
+            let failure = listing(&output(code, b"", reply)).unwrap_err();
+            let reason = if code == 127 { CronReason::NoCrontab } else { CronReason::Unreadable };
+            assert_eq!(failure.reason, reason, "{reply}");
+            assert_eq!(failure.detail, reply.trim());
         }
         // Вывод вместе со сбоем тоже не означает «crontab нет».
         assert!(listing(&output(1, b"0 1 * * * /x\n", "no crontab for root\n")).is_err());
@@ -308,7 +308,7 @@ mod tests {
     fn a_crontab_cut_off_by_the_output_limit_is_refused() {
         let mut cut = output(0, b"0 1 * * * /backup\n", "");
         cut.truncated = true;
-        assert!(listing(&cut).unwrap_err().contains("too large"));
+        assert_eq!(listing(&cut).unwrap_err().reason, CronReason::TooLarge);
     }
 
     /// Ответ скрипта установки crontab читается строго: неизвестное не считается успехом.
@@ -316,17 +316,29 @@ mod tests {
     fn the_install_script_status_is_read_strictly() {
         assert_eq!(interpret_install(0, "written\n", ""), Ok(Install::Written));
         assert_eq!(interpret_install(10, "", ""), Ok(Install::Changed));
-        assert!(interpret_install(0, "", "")
-            .unwrap_err()
-            .contains("not known"));
-        assert!(interpret_install(16, "", "bad minute\n")
-            .unwrap_err()
-            .contains("bad minute"));
-        assert!(interpret_install(15, "/home/a/.x.cur\n", "")
-            .unwrap_err()
-            .contains("/home/a/.x.cur"));
-        assert!(interpret_install(137, "written", "")
-            .unwrap_err()
-            .contains("not known"));
+        for (status, stdout, reason) in [
+            (0, "", CronReason::Unknown),
+            (137, "written", CronReason::Unknown),
+            (2, "", CronReason::NotSent),
+            (11, "", CronReason::MissingTool),
+            (12, "", CronReason::NotSent),
+            (14, "", CronReason::Restored),
+            (16, "", CronReason::Rejected),
+        ] {
+            let failure = interpret_install(status, stdout, "bad minute\n").unwrap_err();
+            assert_eq!(failure.reason, reason, "{status}");
+            assert_eq!((&*failure.target, &*failure.detail), ("", "bad minute"));
+        }
+        // Пометка в тексте сервера причину не подменяет.
+        let failure = interpret_install(15, "/home/a/.x.cur\n", "CRON_FAILED:{}").unwrap_err();
+        assert_eq!(failure.reason, CronReason::Damaged);
+        assert_eq!(
+            (&*failure.target, &*failure.detail),
+            ("/home/a/.x.cur", "{}")
+        );
+        assert_eq!(
+            CronFailure::parse(&failure.clone().into_error()),
+            Some(failure)
+        );
     }
 }

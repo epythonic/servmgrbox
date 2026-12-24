@@ -5,7 +5,8 @@
 //! неизменной. Задача определяется содержимым своей строки, поэтому действие
 //! не может попасть в другую строку, чем та, что видел пользователь.
 
-use crate::cron_schedule::{CronKind, CronSchedule};
+use crate::cron_failure::{CronFailure, CronReason};
+use crate::cron_schedule::{CronKind, CronTiming};
 use crate::remote_write::sha256_hex;
 
 /// Ставится перед задачей, чтобы отключить её, не удаляя из файла.
@@ -26,6 +27,8 @@ pub(super) struct UserJob {
     /// UTF-8 показываются символами замены.
     pub(super) command: String,
     pub(super) enabled: bool,
+    /// Пояс из `CRON_TZ`, стоящего выше задачи. Учитывает его только cronie.
+    pub(super) zone: Option<String>,
 }
 
 /// Одно изменение crontab.
@@ -55,8 +58,8 @@ pub(super) enum Change<'a> {
 pub(super) enum EditError {
     /// Строки задачи в том виде, в каком её видел пользователь, больше нет.
     Gone,
-    /// Изменение отклонено; текст объясняет пользователю причину.
-    Refused(String),
+    /// Изменение отклонено, причина внутри.
+    Refused(CronFailure),
 }
 
 /// Строки crontab вместе с их переводами строки.
@@ -76,20 +79,35 @@ fn strip_disabled(line: &[u8]) -> Option<&[u8]> {
         .or_else(|| line.strip_prefix(LEGACY_DISABLED))
 }
 
-/// Делит строку задачи на пять полей расписания и остаток. Остаток
-/// возвращается точно как записан. `None` для комментариев, переменных и
-/// строк, которые не являются задачей из пяти полей.
+/// Имя и значение переменной, если строка её задаёт. Пробелы вокруг `=` и
+/// кавычки вокруг значения cron разрешает.
+pub(super) fn assignment(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let line = line.trim_ascii();
+    let end = line
+        .iter()
+        .position(|byte| *byte == b'=' || byte.is_ascii_whitespace())?;
+    let (name, rest) = line.split_at(end);
+    let value = rest.trim_ascii_start().strip_prefix(b"=")?.trim_ascii();
+    if name.is_empty() || name.starts_with(b"#") {
+        return None;
+    }
+    let unquoted = [b"\"", b"'"]
+        .into_iter()
+        .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote));
+    Some((name, unquoted.unwrap_or(value)))
+}
+
+/// Делит строку задачи на расписание (пять полей или сокращение на `@`) и
+/// остаток. Остаток возвращается точно как записан. `None` для комментариев,
+/// переменных и строк, в которых после расписания ничего нет.
 pub(super) fn split_job(line: &[u8]) -> Option<(String, &[u8])> {
     let mut rest = line.trim_ascii_start();
-    if rest.is_empty() || rest[0] == b'#' {
+    if rest.is_empty() || rest[0] == b'#' || assignment(rest).is_some() {
         return None;
     }
-    // `NAME=value` задаёт переменную, это не задача.
-    if rest.contains(&b'=') && !rest.iter().any(u8::is_ascii_whitespace) {
-        return None;
-    }
-    let mut fields = Vec::with_capacity(5);
-    for _ in 0..5 {
+    let count = if rest[0] == b'@' { 1 } else { 5 };
+    let mut fields = Vec::with_capacity(count);
+    for _ in 0..count {
         let end = rest.iter().position(u8::is_ascii_whitespace)?;
         fields.push(std::str::from_utf8(&rest[..end]).ok()?);
         rest = rest[end..].trim_ascii_start();
@@ -159,15 +177,20 @@ fn line_ids(crontab: &[u8]) -> Vec<String> {
 
 /// Задачи пользователя в порядке их следования в crontab.
 pub(super) fn user_jobs(crontab: &[u8]) -> Vec<UserJob> {
+    let mut zone = None;
     lines(crontab)
         .zip(line_ids(crontab))
         .filter_map(|(line, id)| {
+            if let Some((b"CRON_TZ", value)) = assignment(line) {
+                zone = (!value.is_empty()).then(|| String::from_utf8_lossy(value).to_string());
+            }
             let parsed = parse(line)?;
             Some(UserJob {
                 id,
                 schedule: parsed.schedule,
                 command: String::from_utf8_lossy(parsed.command).to_string(),
                 enabled: parsed.enabled,
+                zone: zone.clone(),
             })
         })
         .collect()
@@ -217,7 +240,7 @@ pub(super) fn apply(crontab: &[u8], change: &Change<'_>) -> Result<Vec<u8>, Edit
             Change::Delete { .. } => {}
             Change::Replace { line: new, .. } => {
                 if std::str::from_utf8(text).is_err() {
-                    return Err(EditError::Refused("This job contains bytes that are not UTF-8 text, so editing it here would damage it. It can still be enabled, disabled or deleted; edit it in the terminal with crontab -e.".to_string()));
+                    return Err(EditError::Refused(CronFailure::new(CronReason::NotText)));
                 }
                 updated.extend_from_slice(new.as_bytes());
                 updated.push(b'\n');
@@ -255,7 +278,7 @@ pub(super) fn check_schedule(
     schedule: &str,
     kind: CronKind,
 ) -> Result<(), EditError> {
-    let Err(reason) = CronSchedule::parse(schedule, kind) else {
+    let Err(reason) = CronTiming::parse(schedule, kind) else {
         return Ok(());
     };
     let is_acceptable = id.is_some_and(|id| {
@@ -267,7 +290,7 @@ pub(super) fn check_schedule(
     if is_acceptable {
         Ok(())
     } else {
-        Err(EditError::Refused(reason))
+        Err(EditError::Refused(reason.into()))
     }
 }
 
@@ -292,13 +315,16 @@ mod tests {
     /// Команда задачи показывается в точности как записана.
     #[test]
     fn jobs_are_listed_with_their_command_exactly_as_written() {
-        let crontab = b"# nightly\nMAILTO=ops@example.com\n\n0 1 * * * echo \"a   b\"  |  tee /tmp/x\n*/5  *\t* * *   /usr/bin/flock -n /run/x.lock  /opt/job\n@reboot /skipped\n";
+        let crontab = b"# nightly\nMAILTO=ops@example.com\n\n0 1 * * * echo \"a   b\"  |  tee /tmp/x\n*/5  *\t* * *   /usr/bin/flock -n /run/x.lock  /opt/job\n@reboot /x\n@daily /usr/bin/backup --full --keep 7  --quiet\nA = b c d e f\n";
         let jobs = user_jobs(crontab);
-        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs.len(), 4);
         assert_eq!(jobs[0].schedule, "0 1 * * *");
         assert_eq!(jobs[0].command, "echo \"a   b\"  |  tee /tmp/x");
         assert_eq!(jobs[1].schedule, "*/5 * * * *");
         assert_eq!(jobs[1].command, "/usr/bin/flock -n /run/x.lock  /opt/job");
+        assert_eq!((&*jobs[2].schedule, &*jobs[2].command), ("@reboot", "/x"));
+        assert_eq!(jobs[3].schedule, "@daily");
+        assert_eq!(jobs[3].command, "/usr/bin/backup --full --keep 7  --quiet");
         assert!(jobs.iter().all(|job| job.enabled));
     }
 
@@ -449,7 +475,7 @@ mod tests {
         let EditError::Refused(error) = error else {
             panic!("expected a refusal, got {error:?}");
         };
-        assert!(error.contains("not UTF-8"), "{error}");
+        assert_eq!(error.reason, CronReason::NotText);
         let disabled = apply(crontab, &Change::Disable { id: &id }).unwrap();
         assert_eq!(
             disabled,
@@ -508,7 +534,7 @@ mod tests {
     fn an_unchanged_schedule_is_not_checked() {
         let crontab = b"0 0 ? *  5-1 /odd\n0 1 * * * /plain\n";
         let odd = id_of(crontab, "/odd");
-        let check = |id, schedule| check_schedule(crontab, id, schedule, CronKind::Standard);
+        let check = |id, schedule| check_schedule(crontab, id, schedule, CronKind::Debian);
         assert_eq!(check(None, "0 0 * * 0"), Ok(()));
         assert_eq!(check(Some(odd.as_str()), " 0 0 ?  * 5-1"), Ok(()));
         assert_eq!(check(Some(&odd), "0 0 * * 7"), Ok(()));

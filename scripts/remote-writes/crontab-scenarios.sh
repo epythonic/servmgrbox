@@ -143,24 +143,65 @@ head -c 2600 $S | sh -s -- "$W/.servmgrbox-11.tmp" "$before" "sha256:$(sum "$W/.
 expect "fails" yes "$([ $rc -ne 0 ] && echo yes || echo no)"
 expect "crontab kept" "0 5 * * * /keep" "$(crontab -l)"
 
-echo "12. clock, kind of cron and system files"
+echo "12. clock, cron program and system files"
 L=/scripts/cron_listing.sh
-rm -rf /etc/crontab /etc/cron.d
+# part NAME: строки одной части ответа
+part() { P="M $1" awk 'index($0, "M ") == 1 { on = ($0 == ENVIRON["P"]); next } on' $W/listing; }
+# facts PATH: что скрипт отметил у файла
+facts() { P=$1 awk 'index($0, "M file ") == 1 { path = $0; sub(/^M file [0-9]+ [^ ]+ /, "", path); if (path == ENVIRON["P"]) print $4 }' $W/listing; }
+if [ -e /etc/crontab ] || [ -d /etc/cron.d ]; then rm -r /etc/crontab /etc/cron.d 2>/dev/null; fi
 mkdir -p /etc/cron.d/folder
-printf '# note\n\n1 2 * * * root /a   b\n' >/etc/crontab
+printf '# note\n\n1 2 * * * root /a   b\nM daemon\n' >/etc/crontab
 printf '3 4 * * * root /c' >'/etc/cron.d/odd\name x'
-sh $L files >$W/listing; rc=$?
+sh $L M files >$W/listing; rc=$?
 expect "exit status" 0 $rc
-expect "clock with an offset" 1 "$(sed -n 1p $W/listing | grep -Ec '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}[+-][0-9]{4}$')"
-if [ -e /etc/alpine-release ]; then kind=busybox; else kind=other; fi
-expect "kind of cron" $kind "$(sed -n 2p $W/listing)"
-printf '/etc/crontab\t# note\n/etc/crontab\t1 2 * * * root /a   b\n/etc/cron.d/odd\\name x\t3 4 * * * root /c\n' >$W/wanted
-expect "lines of the files" "$(cat $W/wanted)" "$(tail -n +3 $W/listing)"
-expect "without files only two lines" 2 "$(sh $L | wc -l | tr -d ' ')"
-expect "the crontab is kept" "0 5 * * * /keep" "$(crontab -l)"
+expect "clock with an offset" 1 "$(part clock | grep -Ec '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}[+-][0-9]{4}$')"
+if [ -e /etc/alpine-release ]; then program=busybox; else program=debian; fi
+expect "cron program" $program "$(part program)"
+expect "cron does not run" absent "$(sed -n '/^M daemon$/{n;p;q;}' $W/listing)"
+expect "lines of a file as they are" '3 4 * * * root /c' "$(part 'file 2 nonewline /etc/cron.d/odd\name x')"
+expect "a folder is not a file" 0 "$(grep -c folder $W/listing)"
+expect "without files only the program" "M clock M program" "$(sh $L M | grep '^M' | paste -s -d ' ' -)"
+sh $L another files >$W/other
+expect "the mark is the caller's" 1 "$(grep -c '^another file 1 - /etc/crontab$' $W/other)"
+
+echo "13. what makes cron distrust a file"
 rm -r /etc/crontab /etc/cron.d
-expect "no files at all" 2 "$(sh $L files | wc -l | tr -d ' ')"
-PATH=/nosha sh $L files >$W/listing 2>/dev/null; rc=$?
+mkdir /etc/cron.d
+f() { echo '* * * * * root /x' >"/etc/cron.d/$1"; chmod "${2:-644}" "/etc/cron.d/$1"; }
+f plain; f group 664; f other 646; f exec 755; f owner; chown 1000 /etc/cron.d/owner
+f hard; ln /etc/cron.d/hard $W/hard; f empty; : >/etc/cron.d/empty
+echo '* * * * * root /x' >$W/target; ln -s $W/target /etc/cron.d/link
+ln -s $W/target /etc/cron.d/theirs; chown -h 1000 /etc/cron.d/theirs
+f long; awk 'BEGIN { for (i = 0; i < 20000; i++) print "# 0123456789012" }' >>/etc/cron.d/long
+sh $L M files >$W/listing
+for want in plain:- group:writable other:writable exec:- owner:owner,linkowner hard:links empty:- link:- theirs:linkowner long:cut; do
+  expect "${want%%:*}" "${want#*:}" "$(facts "/etc/cron.d/${want%%:*}")"
+done
+chmod 600 /etc/cron.d/plain; chmod 755 $W; cp $L $W/listing.sh; chmod 644 $W/listing.sh
+if command -v setpriv >/dev/null && setpriv --version 2>&1 | grep -q util-linux; then as="setpriv --reuid 1000 --regid 1000 --clear-groups"; else adduser -D reader 2>/dev/null; as="su reader -s /bin/sh -c"; fi
+case $as in
+  su*) $as "sh $W/listing.sh M files" >$W/seen 2>/dev/null ;;
+  *) $as sh $W/listing.sh M files >$W/seen 2>/dev/null ;;
+esac
+expect "an unreadable file is named" 1 "$(grep -c '^M unread /etc/cron.d/plain$' $W/seen)"
+chmod 700 /etc/cron.d
+case $as in
+  su*) $as "sh $W/listing.sh M files" >$W/seen 2>/dev/null ;;
+  *) $as sh $W/listing.sh M files >$W/seen 2>/dev/null ;;
+esac
+expect "a closed folder is named" "M unread /etc/cron.d" "$(grep unread $W/seen)"
+rm $W/hard $W/target
+rm -r /etc/cron.d
+
+echo "14. whether cron runs"
+if [ -e /etc/alpine-release ]; then crond; else cron; fi
+sleep 1
+sh $L M files >$W/listing
+expect "cron runs" running "$(part daemon)"
+expect "no files at all" 0 "$(grep -c '^M file' $W/listing)"
+expect "the crontab is kept" "0 5 * * * /keep" "$(crontab -l)"
+PATH=/nosha sh $L M files >$W/listing 2>/dev/null; rc=$?
 expect "missing programs do not stop it" 0 $rc
 
 exit $failed
