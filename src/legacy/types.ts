@@ -18,6 +18,8 @@ export interface LogTarget {
   label: string;
   container?: string;
   composePath?: string;
+  /** Запущенный проект Compose, журнал которого показан. */
+  composeProject?: string;
   filePath?: string;
   service?: string;
 }

@@ -8,6 +8,7 @@
  */
 import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
+import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { legacy, onConnectionClosed, onOpenFolder, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
@@ -98,12 +99,23 @@ export const useWorkspace = defineStore("workspace", () => {
     const byLegacy = connected && !screenOf(target);
     const agreed = byLegacy ? useLegacy().show(serverId, target, inside) : useLegacy().hide();
     if (!agreed) return false;
+    // Цель запоминается до показа: экран прочитает уже её, а не то, на чём его оставили.
+    if (connected && inside) prepareScreen(serverId, inside);
     // Старый экран открывает сеанс сам, перед чтением. Экрану каркаса его
     // открывает каркас; чем кончится подключение, видно по сеансу.
     if (connected && !byLegacy) void openSession(serverId).catch(() => undefined);
     if (tab) tab.section = target;
     activeId.value = tab ? tab.serverId : null;
     return true;
+  }
+
+  /** Готовит экран каркаса к показу цели. Цели старых разделов уходят через мост. */
+  function prepareScreen(serverId: string, inside: SectionTarget): void {
+    if (inside.kind === "folder") useFiles().prepare(serverId, inside.path);
+    else if (inside.kind === "containers") {
+      useContainers().setFilter(serverId, "all");
+      useContainers().search(serverId, "containers", inside.query);
+    }
   }
 
   /** Открывает вкладку сервера, если её ещё нет, и переходит на неё без подключения. */
@@ -269,11 +281,7 @@ export const useWorkspace = defineStore("workspace", () => {
       dropQueuedOperations(serverId);
     });
     // Старый экран просит показать папку: хранилище запоминает её, а читает экран, когда появится.
-    onOpenFolder((serverId, path) => {
-      if (locked()) return;
-      useFiles().prepare(serverId, path);
-      go(serverId, "files");
-    });
+    onOpenFolder((serverId, path) => { go(serverId, "files", { kind: "folder", path }); });
     // Прочитанное состояние не нужно тут же записывать обратно.
     await nextTick();
     restored.value = true;

@@ -40,7 +40,7 @@ import type {
   LogStreamStarted,
   TerminalStarted,
   TerminalTab,
-  ComposeProject,
+  ScannedProject,
   FirewallActionResult,
   FirewallEnablePlan,
   FirewallSnapshot,
@@ -105,7 +105,7 @@ let diskVarLog: LargestDirectory[] | null = null;
 let diskVarLogLoading = false;
 /** Имена контейнеров сервера для выбора в «Журналах»; `null` — ещё не прочитаны. */
 let logContainers: string[] | null = null;
-let composeScaleProject: ComposeProject | null = null;
+let composeScaleProject: ScannedProject | null = null;
 let containerLogViewer: LogViewerState | null = null;
 let shouldScrollToContainerLogs = false;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
@@ -120,7 +120,7 @@ let packageDetailsText = "";
 let accounts: AccountSnapshot | null = null;
 let accountTab: "users" | "groups" = "users";
 let administrationTab: AdministrationTab = "firewall";
-let composeProjects: ComposeProject[] = [];
+let composeProjects: ScannedProject[] = [];
 let composeProjectsServerId: string | null = null;
 let firewallSnapshot: FirewallSnapshot | null = null;
 let authorizedKeys: AuthorizedKey[] = [];
@@ -679,6 +679,8 @@ function renderLogs(): string {
     sourceFields = `<label class="field compact-field"><span>Container</span><select data-field="log-container" data-log-scope="workspace"><option value="">Choose a container…</option>${renderLogContainerOptions()}</select></label>`;
   } else if (source === "file") {
     sourceFields = `<label class="field compact-field log-location-field"><span>Location</span><select data-field="log-file-container" data-log-scope="workspace"><option value="" ${!logsViewer.target.container ? "selected" : ""}>Server filesystem</option>${renderLogContainerOptions()}</select></label><label class="field compact-field log-path-field"><span>Absolute path</span><input data-field="log-file-path" data-log-scope="workspace" list="servmgrbox-log-files" value="${escapeHtml(logsViewer.target.filePath ?? "")}" placeholder="/var/log/nginx/error.log"/><datalist id="servmgrbox-log-files">${discoveredLogFiles.map((path) => `<option value="${escapeHtml(path)}"></option>`).join("")}</datalist></label>`;
+  } else if (source === "compose") {
+    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" data-log-scope="workspace" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="All services"/></label>`;
   }
   return renderLogViewer(logsViewer, "workspace", sourceControl, sourceFields, false);
 }
@@ -1812,6 +1814,11 @@ function showSection(serverId: string, section: SectionId, target?: SectionTarge
     // Контейнер мог появиться после того, как список был прочитан.
     logContainers = null;
   }
+  if (target?.kind === "composeLogs") {
+    void stopLogViewer(logsViewer, "idle");
+    logsViewer = createLogViewer({ source: "compose", label: target.project, composeProject: target.project, service: target.service }, 300);
+    logsViewer.following = true;
+  }
   if (next.view === "compose" || next.view === "administration") {
     clearContainerLogs();
     clearCommandResults();
@@ -1892,7 +1899,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
       }
       case "compose": {
         if (forceRefresh || composeProjectsServerId !== serverId) {
-          composeProjects = await invokeCommand<ComposeProject[]>("get_compose_projects", { serverId });
+          composeProjects = await invokeCommand<ScannedProject[]>("get_compose_projects", { serverId });
           composeProjectsServerId = serverId;
         }
         if (!viewRequestIsCurrent(serverId, view, version)) return;
@@ -2054,7 +2061,7 @@ function logRequest(viewer: LogViewerState): Record<string, unknown> {
   };
   switch (viewer.target.source) {
     case "container": return { ...common, source: "container", container: viewer.target.container };
-    case "compose": return { ...common, source: "compose", composePath: viewer.target.composePath, service: viewer.target.service };
+    case "compose": return { ...common, source: "compose", composePath: viewer.target.composePath, composeProject: viewer.target.composeProject, service: viewer.target.service };
     case "file": return { ...common, source: "file", filePath: viewer.target.filePath, container: viewer.target.container };
     case "system": return { ...common, source: "system", service: viewer.target.service };
   }

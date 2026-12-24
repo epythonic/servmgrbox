@@ -554,6 +554,134 @@ export interface ContainerFailure {
   container: Container | null;
 }
 
+/** Проект Compose, каким его называет интерфейс. */
+export type ComposeTarget =
+  /** Запущенный: у него на сервере есть контейнеры. */
+  | { kind: "known"; name: string }
+  /** Ещё не запущенный: полный путь его основного файла. */
+  | { kind: "file"; path: string };
+
+/** Служба запущенного проекта. */
+export interface ComposeService {
+  name: string;
+  /** Копии службы по номеру; есть хотя бы одна. */
+  containers: Container[];
+}
+
+/** Запущенный проект Compose: таким его записала программа, когда его запускали. */
+export interface ComposeProject {
+  name: string;
+  /** Папка проекта; `null` — метки контейнеров её не называют. */
+  directory: string | null;
+  /** Полные пути файлов по порядку слияния. */
+  files: string[];
+  /** Контейнеры проекта называют разные файлы: часть создана иначе. */
+  mixedFiles: boolean;
+  services: ComposeService[];
+}
+
+/** Запущенные проекты сервера. */
+export interface ComposeList {
+  /** Программа Compose; `null` — её на сервере нет. */
+  program: string | null;
+  /** Программа умеет останавливать и удалять проект без его файлов. */
+  byName: boolean;
+  projects: ComposeProject[];
+  /** Контейнеров больше предела чтения, и показаны не все. */
+  truncated: boolean;
+}
+
+/** Папка с файлом Compose. */
+export interface ComposeFolder {
+  directory: string;
+  /** Основной файл: по нему проект называют до запуска. */
+  path: string;
+  /** Другие файлы Compose в той же папке. */
+  others: string[];
+}
+
+/** Итог поиска файлов Compose на диске сервера. */
+export interface ComposeSearch {
+  folders: ComposeFolder[];
+  /** Папки, в которых искали. */
+  roots: string[];
+  /** Поиск прерван по сроку, или файлов больше предела. */
+  truncated: boolean;
+}
+
+/** Служба, как она описана в файлах проекта. Значений переменных сервер не присылает. */
+export interface ComposeDefinition {
+  name: string;
+  image: string | null;
+  /** Образ собирается из папки проекта. */
+  built: boolean;
+  dependsOn: string[];
+  /** Имена переменных окружения. */
+  environment: string[];
+  /** Сколько копий назначено; `null` — одна. */
+  replicas: number | null;
+}
+
+/** Что изменит применение файлов проекта. Службы названы по имени. */
+export interface ComposeChanges {
+  /** Программа позволяет узнать пересоздаваемые службы заранее. */
+  predictable: boolean;
+  created: string[];
+  recreated: string[];
+  /** Службы, у которых копий больше, чем назначено: лишние будут удалены. */
+  reduced: string[];
+  /** Службы с контейнерами, которых в файлах нет: применение их не трогает. */
+  unlisted: string[];
+}
+
+/** Сведения о проекте из его файлов. */
+export interface ComposeProfile {
+  /** Имя проекта; `null` — программа не сообщила его до запуска. */
+  name: string | null;
+  services: ComposeDefinition[];
+  changes: ComposeChanges;
+}
+
+/** Действие с проектом или с одной его службой. */
+export type ComposeAction = "up" | "start" | "stop" | "restart" | "pull" | "rebuild" | "down" | "scale";
+
+/** Просьба о действии Compose. */
+export interface ComposeActionRequest {
+  target: ComposeTarget;
+  action: ComposeAction;
+  /** Служба; без неё — весь проект. */
+  service?: string;
+  /** Число копий для `scale`. */
+  replicas?: number;
+  /** Службы, на пересоздание которых согласился пользователь. */
+  agreed: string[];
+}
+
+/** Чем кончилось действие, которое программа выполнила без ошибки. */
+export type ComposeOutcome =
+  | { kind: "present"; project: ComposeProject }
+  /** Контейнеров у проекта больше нет. */
+  | { kind: "gone" }
+  /** Действие выполнено, но состояние после него прочитать не удалось. */
+  | { kind: "unknown"; detail: string };
+
+/** Почему действие с проектом Compose не выполнено или сведения не прочитаны. */
+export type ComposeReason = "notFound" | "noFile" | "invalidFile" | "occupied" | "changed" | "invalidInput" | "unavailable" | "noCompose" | "failed";
+
+/** Отказ в действии с проектом Compose. */
+export interface ComposeFailure {
+  kind: "composeFailed";
+  reason: ComposeReason;
+  /** Имя проекта, службы, путь файла или недопустимое значение. */
+  target: string;
+  /** Сообщение программы как есть; пусто, если его нет. */
+  detail: string;
+  /** Что изменит применение файлов; есть только у `changed`. */
+  changes: ComposeChanges | null;
+  /** Состояние проекта после неудачи. */
+  project: ComposeProject | null;
+}
+
 export interface PortInfo {
   protocol: string;
   state: string;
@@ -668,7 +796,7 @@ export type AccountActionResult =
   | { status: "partlyChanged"; groups: string[]; reason: string }
   | { status: "unknown"; reason: string };
 
-export interface ComposeProject { name: string; path: string; services: string[]; running: number; topology: string[]; environment: string[]; }
+export interface ScannedProject { name: string; path: string; services: string[]; running: number; topology: string[]; environment: string[]; }
 export interface ContainerExec { command: string; shell: string; }
 export interface FirewallSnapshot { provider?: string; enabled: boolean; rules: string[]; }
 /** Что будет сделано при включении файрвола; показывается до подтверждения. */

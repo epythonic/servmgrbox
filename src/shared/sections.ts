@@ -53,7 +53,13 @@ export type SectionTarget =
   /** Новый терминал с этой командой вместо обычной оболочки. */
   | { kind: "terminal"; command: string; title: string }
   /** Слежение за журналом контейнера. */
-  | { kind: "logs"; container: string };
+  | { kind: "logs"; container: string }
+  /** Слежение за журналом проекта Compose; `service` оставляет одну его службу. */
+  | { kind: "composeLogs"; project: string; service?: string }
+  /** Список контейнеров, в котором уже набран поиск. */
+  | { kind: "containers"; query: string }
+  /** Папка сервера в разделе «Файлы». */
+  | { kind: "folder"; path: string };
 
 /** Имя группы разделов. */
 export type GroupId = "system" | "storage" | "container-platform" | "network" | "access";
