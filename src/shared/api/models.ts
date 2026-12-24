@@ -779,7 +779,7 @@ export interface CronList {
   /** Часы сервера, RFC 3339 с его смещением. */
   clock: string | null;
   program: CronProgram;
-  /** Работает ли программа cron; `hidden` — чужие процессы не видны. */
+  /** Работает ли программа cron; `hidden` — чужие процессы не видны или программа не узнана. */
   daemon: "running" | "absent" | "hidden";
   jobs: CronJob[];
   /** Почему не прочитан crontab пользователя; тогда его задач в списке нет. */

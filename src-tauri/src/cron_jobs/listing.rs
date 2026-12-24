@@ -77,7 +77,9 @@ pub(super) fn parse_listing(output: &str, mark: &str) -> ServerCron {
         kind,
         daemon: match word("daemon") {
             "running" => CronDaemon::Running,
-            "absent" => CronDaemon::Absent,
+            // У неузнанной программы (systemd-cron, fcron) и процесс может
+            // называться иначе.
+            "absent" if kind != CronKind::Other => CronDaemon::Absent,
             _ => CronDaemon::Hidden,
         },
         cut: files
@@ -267,6 +269,17 @@ mod tests {
             of("debian", "0 2 * * *", false, None, None),
             CronRun::Disabled
         );
+    }
+
+    /// Незапущенной называется только программа, имя процесса которой известно.
+    #[test]
+    fn an_unknown_program_is_not_called_stopped() {
+        let of = |program: &str| {
+            server("2026-12-23T23:30:00+0300", program, "M daemon\nabsent\n").daemon
+        };
+        assert_eq!(of("debian"), CronDaemon::Absent);
+        assert_eq!(of("busybox"), CronDaemon::Absent);
+        assert_eq!(of("other"), CronDaemon::Hidden);
     }
 
     /// Файлы идут в порядке сервера, номера строк верны, а текст файла не

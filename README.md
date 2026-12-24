@@ -68,7 +68,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Administration</h3>
-      Cron, APT packages, users and groups, SSH keys, UFW and firewalld, pending updates, saved commands.
+      Cron jobs with their next runs and the reason a job will not run. APT packages, users and groups, SSH keys, UFW and firewalld, pending updates, saved commands.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, and Compose are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose and cron are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -178,7 +178,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests agai
 
 Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`; without `up-docker` the container tests are skipped and say so.
 
-The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
+The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. An address with `#cron` or the name of another section runs only its scenarios. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
 
 Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
@@ -212,8 +212,9 @@ servmgrbox/
 │   │   ├── script_output.rs  # splitting the output of a server script into parts
 │   │   ├── file_editor.rs    # file editor: reading and saving text files
 │   │   ├── file_transfer.rs  # uploading and downloading files and folders
-│   │   ├── cron_jobs.rs      # cron jobs
-│   │   ├── cron_schedule.rs  # validating cron schedules, the next run
+│   │   ├── cron_jobs.rs      # cron jobs: the list, editing the crontab, which files cron skips
+│   │   ├── cron_failure.rs   # the reason reading or changing a crontab was refused
+│   │   ├── cron_schedule.rs  # validating cron schedules, describing them, the next runs
 │   │   ├── authorized_keys.rs # SSH keys
 │   │   ├── overview.rs       # connecting and the overview
 │   │   ├── processes.rs      # processes
