@@ -25,6 +25,33 @@ const PROBE_CLOSED_FILE: i32 = 44;
 /// Предел вывода программы, который читается в память.
 const OUTPUT_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Сколько последних строк сообщения программы уходит в отказ: перед причиной
+/// она печатает ход работы.
+const DETAIL_LINES: usize = 40;
+
+/// Сообщение программы для отказа: его конец, где стоит причина. Программы на
+/// Python печатают перед ней путь по своему коду; он убран, причину без него
+/// видно сразу.
+pub(super) fn program_message(output: &ExecOutput) -> String {
+    let message = command_error(output);
+    let mut in_traceback = false;
+    let lines = message
+        .lines()
+        .filter(|line| {
+            if line.starts_with("Traceback (most recent call last)") {
+                in_traceback = true;
+                return false;
+            }
+            in_traceback &= line.starts_with(' ') || line.is_empty();
+            !in_traceback
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return message;
+    }
+    lines[lines.len().saturating_sub(DETAIL_LINES)..].join("\n")
+}
+
 /// Соединение и среда контейнеров, с которыми идёт работа.
 pub(super) struct Session<'a> {
     pub client: &'a mut SshClient,
@@ -188,7 +215,7 @@ impl<'a> Session<'a> {
                 return Err(ComposeFailure::with_detail(
                     ComposeReason::InvalidFile,
                     name,
-                    command_error(&output),
+                    program_message(&output),
                 )
                 .into_error());
             }
@@ -227,5 +254,37 @@ impl<'a> Session<'a> {
             source: ComposeSource::by_name(name),
             as_root,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Причина остаётся целиком, путь по коду программы и начало длинного
+    /// вывода — нет.
+    #[test]
+    fn the_reason_is_kept_and_the_way_to_it_is_not() {
+        let message = |stderr: String| {
+            program_message(&ExecOutput {
+                stdout: String::new(),
+                stderr,
+                exit_code: 1,
+            })
+        };
+        let python = "Traceback (most recent call last):\n  File \"/usr/bin/podman-compose\", line 6\n    sys.exit(main())\n             ~~~~^^\nyaml.parser.ParserError: while parsing a flow node\n  in \"/srv/shop/compose.yml\", line 3";
+        assert_eq!(
+            message(python.to_string()),
+            "yaml.parser.ParserError: while parsing a flow node\n  in \"/srv/shop/compose.yml\", line 3"
+        );
+        assert_eq!(
+            message("yaml: line 3: bad\n  indent".to_string()),
+            "yaml: line 3: bad\n  indent"
+        );
+        // Причины после пути нет: показано всё, что есть.
+        let only = "Traceback (most recent call last):\n  File \"x\"";
+        assert_eq!(message(only.to_string()), only);
+        let long = (0..100).map(|line| line.to_string()).collect::<Vec<_>>();
+        assert!(message(long.join("\n")).starts_with("60\n"));
     }
 }

@@ -5,7 +5,7 @@
 
 use super::profile::{changes, definitions};
 use super::projects::RunningProject;
-use super::session::{Call, Found, Prepared, Session};
+use super::session::{program_message, Call, Found, Prepared, Session};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::compose_command;
 use crate::models::{
@@ -13,8 +13,7 @@ use crate::models::{
     ServerProfile,
 };
 use crate::ssh::{
-    command_error, error_text, quote_shell, with_long_work_client, ExecOutput, SshClient,
-    LONG_COMMAND_TIMEOUT,
+    error_text, quote_shell, with_long_work_client, ExecOutput, SshClient, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use std::time::Duration;
@@ -26,9 +25,6 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// Больше копий одной службы приложение не запускает: лишний ноль в поле не
 /// должен занять весь сервер.
 const MAX_REPLICAS: u32 = 100;
-/// Сколько последних строк сообщения программы уходит в отказ: перед причиной
-/// она печатает ход работы.
-const DETAIL_LINES: usize = 40;
 
 /// Выполняет действие и возвращает, чем оно кончилось.
 ///
@@ -283,7 +279,7 @@ fn finish(
             .ok()
             .flatten()
             .map(|running| Box::new(running.project)),
-        ..ComposeFailure::with_detail(ComposeReason::Failed, target, last_words(output))
+        ..ComposeFailure::with_detail(ComposeReason::Failed, target, program_message(output))
     }
     .into_error())
 }
@@ -302,13 +298,6 @@ fn read_after(
             session.project_in(if directory.is_empty() { "/" } else { directory })
         }
     }
-}
-
-/// Конец сообщения программы: причина стоит после хода работы.
-fn last_words(output: &ExecOutput) -> String {
-    let message = command_error(output);
-    let lines = message.lines().collect::<Vec<_>>();
-    lines[lines.len().saturating_sub(DETAIL_LINES)..].join("\n")
 }
 
 #[cfg(test)]
@@ -409,12 +398,12 @@ mod tests {
     fn the_end_of_a_long_message_is_kept() {
         let mut stderr = "step\n".repeat(200);
         stderr.push_str("COMPOSE_FAILED:{\"reason\":\"notFound\"} failed to solve");
-        let text = last_words(&ExecOutput {
+        let text = program_message(&ExecOutput {
             stdout: String::new(),
             stderr,
             exit_code: 1,
         });
-        assert_eq!(text.lines().count(), DETAIL_LINES);
+        assert_eq!(text.lines().count(), 40);
         assert!(text.ends_with("failed to solve"), "{text}");
         let error = ComposeFailure::with_detail(ComposeReason::Failed, "shop", text).into_error();
         let failure = ComposeFailure::parse(&error).unwrap();

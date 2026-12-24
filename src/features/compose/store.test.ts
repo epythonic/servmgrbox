@@ -319,6 +319,21 @@ describe("compose actions", () => {
     expect(state()).toMatchObject({ open: { key: "file:/srv/shop/compose.yml" }, notice: { failed: false } });
   });
 
+  it("name the containers that the program did not stop or remove", async () => {
+    const { row, runProjectAction, openConfirm, state } = await withOpen(project("shop"));
+    for (const [action, left, words] of [["stop", { web: {}, db: { state: "exited", exitCode: 0 } }, "Ещё работают: shop-web-1."], ["down", { db: { state: "exited", exitCode: 0 } }, "Остались контейнеры: shop-db-1."]] as const) {
+      const work = runProjectAction("a", row, action);
+      await settle();
+      openConfirm.value?.answer(true);
+      await settle();
+      await answer("run_compose_action", { kind: "present", project: project("shop", left) });
+      expect(state().notice, action).toMatchObject({ failed: true, text: [expect.stringContaining(words)] });
+      await answer("list_compose_projects", listing(project("shop")));
+      await answer("read_compose_project", profile());
+      await work;
+    }
+  });
+
   it("show the reason, the message of the program and the state that is left", async () => {
     const { row, runProjectAction, openConfirm, state } = await withOpen(project("shop"));
     void runProjectAction("a", row, "rebuild");

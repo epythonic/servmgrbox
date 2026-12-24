@@ -718,6 +718,8 @@ export const en: Messages = {
       nothing: "{name}: the files are already applied, there is nothing to change.",
       pulled: "{name}: the images are downloaded. The containers keep the old ones until the files are applied.",
       down: "{name}: the containers and networks are removed, the volumes stay.",
+      notRemoved: "{name}: the program did not remove everything. These containers are left: {names}. Remove them in Containers.",
+      notStopped: "{name}: the program did not stop everything. Still running: {names}. Stop their service on its own.",
       ended: "{name} started and ended at once, {code}. Look for the reason in its log.",
       looping: "{name} starts and fails at once, {code}. The program keeps restarting it.",
       unread: "{name}: the action is done, but the state could not be read. There is no need to repeat it, refresh the list.",

@@ -8,7 +8,7 @@ import { runOperation } from "@/shared/api/operations";
 import { i18n } from "@/shared/i18n";
 import { describeComposeFailure, isComposeFailure } from "@/shared/lib/compose-failure";
 import { describeContainerFailure } from "@/shared/lib/container-failure";
-import { inTrouble } from "@/shared/lib/container-state";
+import { inTrouble, isAlive } from "@/shared/lib/container-state";
 import type { Notice } from "@/shared/lib/notice";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import type { SectionTarget } from "@/shared/sections";
@@ -107,6 +107,19 @@ export function fallenLines(project: ComposeProject, only: string | undefined): 
   });
 }
 
+/**
+ * Контейнеры, которые остались после остановки или удаления. podman-compose
+ * знает только столько копий, сколько названо в файлах, и лишних не трогает.
+ */
+function leftBehind(outcome: ComposeOutcome, { action, service }: ComposeActionRequest): string[] {
+  if (outcome.kind !== "present" || (action !== "stop" && action !== "down")) return [];
+  return outcome.project.services
+    .filter((item) => service === undefined || item.name === service)
+    .flatMap((item) => item.containers)
+    .filter((item) => action === "down" || isAlive(item))
+    .map((item) => item.name);
+}
+
 /** Что сказать об удавшемся действии; `null` — всё видно по состоянию. */
 export function outcomeNotice(outcome: ComposeOutcome, request: ComposeActionRequest, name: string): Notice | null {
   const { t } = i18n.global;
@@ -114,6 +127,8 @@ export function outcomeNotice(outcome: ComposeOutcome, request: ComposeActionReq
     return { text: [t("compose.outcome.unread", { name }), ...(outcome.detail ? [`${t("operations.serverMessage")}: ${outcome.detail}`] : [])], failed: false };
   }
   const { action, service } = request;
+  const left = leftBehind(outcome, request).join(", ");
+  if (left) return { text: [t(action === "down" ? "compose.outcome.notRemoved" : "compose.outcome.notStopped", { name, names: left })], failed: true };
   if (action === "down") return { text: [t("compose.outcome.down", { name })], failed: false };
   if (action === "pull") return { text: [t("compose.outcome.pulled", { name })], failed: false };
   const fallen = outcome.kind === "present" && action !== "stop" ? fallenLines(outcome.project, service) : [];
