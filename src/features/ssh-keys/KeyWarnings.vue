@@ -29,7 +29,10 @@ const obstacle = computed(() => {
   return t(`keys.obstacle.${found.kind}`, { path: found.path });
 });
 /** Почему настройки неизвестны. О чужом сервере SSH сказано отдельно. */
-const gap = computed(() => (settings?.status === "unknown" && settings.reason !== "notOpenSsh" ? settings : null));
+const gap = computed(() => {
+  if (settings?.status !== "unknown" || settings.reason === "notOpenSsh") return null;
+  return { reason: settings.reason, detail: settings.detail };
+});
 /** Замечания о входе, которые следуют из прочитанных настроек. */
 const notes = computed(() => {
   if (settings?.status !== "read") return [];
@@ -47,7 +50,7 @@ const notes = computed(() => {
   </div>
   <p v-if="list.program !== 'openssh'" class="warning" role="status" data-keys="program">{{ t(`keys.program.${list.program}`) }}</p>
   <div v-else-if="gap" class="warning" role="status" data-keys="settings-unknown">
-    <p>{{ t(`keys.settings.${gap.reason === "needsRoot" ? "needsRoot" : "failed"}`) }} {{ t("keys.settings.note") }}</p>
+    <p>{{ t(`keys.settings.${gap.reason}`) }} {{ t("keys.settings.note") }}</p>
     <p v-if="gap.detail" class="detail">{{ t("operations.serverMessage") }}: {{ gap.detail }}</p>
     <AppButton icon="refresh" :disabled="reading" data-keys="settings-again" @click="emit('again')">{{ t(reading ? "keys.settings.reading" : "keys.settings.again") }}</AppButton>
   </div>

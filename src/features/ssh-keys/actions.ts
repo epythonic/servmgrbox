@@ -86,10 +86,11 @@ export async function removeKey(serverId: string, key: AuthorizedKey): Promise<v
         serverId, id: key.id, accepted: risksOf(danger), settings: knownSettings(keys.stateOf(serverId)),
       }, { subject: keyName(key) });
       if (answer.status === "needsConsent" && keys.isWatched(serverId)) {
-        danger = { own: answer.own, last: answer.last, password: answer.password };
+        danger = { own: answer.own, last: answer.last, doubtful: answer.doubtful, password: answer.password };
         // Вопрос задаётся по свежему списку: прежний и был неверным.
         await keys.refresh(serverId);
-        continue;
+        // Пока список читался, с экрана могли уйти.
+        if (keys.isWatched(serverId)) continue;
       }
       // Ушли с экрана: вопрос о ключах одного сервера не задаётся поверх другого.
       if (answer.status !== "done") keys.tell(serverId, t(`keys.outcome.${answer.status}`), true);

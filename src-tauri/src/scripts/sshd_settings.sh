@@ -6,7 +6,8 @@
 # Ответ делится на части строками «MARK, пробел, имя части» (script_output.rs):
 #
 #   settings  «слово значение» по строке, как их печатает `sshd -T`;
-#   failed    вместо настроек: что ответила программа.
+#   failed    вместо настроек: что ответила программа;
+#   password  есть ли у пользователя действующий пароль: set, none или unknown.
 #
 # Показан файл настроек. Работающий sshd мог его ещё не перечитать.
 # Код выхода 0 в обоих случаях: другой код означает, что не дали права root.
@@ -36,4 +37,14 @@ else
   part failed
   printf '%s\n' "$answer"
 fi
+
+part password
+# В поле лежит хеш пароля: наружу выходит только слово. Пустое поле и поле,
+# начатое с «!» или «*», входа по паролю не дают.
+{ getent shadow "$user" || cat /etc/shadow; } 2>/dev/null | user=$user awk -F: '
+  $1 == ENVIRON["user"] && !found {
+    found = 1
+    if ($2 == "" || $2 ~ /^[!*]/) print "none"; else print "set"
+  }
+  END { if (!found) print "unknown" }'
 exit 0

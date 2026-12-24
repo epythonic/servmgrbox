@@ -21,6 +21,12 @@ use zeroize::Zeroizing;
 /// разрешать без пароля только её, и тогда пароль отправлять нельзя.
 const PROBE: &str = r#"if [ "$(id -u)" = 0 ]; then echo root; elif sudo -n sh -c : >/dev/null 2>&1; then echo sudo; else echo password; fi"#;
 
+/// Отказ, когда sudo просит пароль, а в подключении его нет.
+pub(crate) const PASSWORD_MISSING: &str = "This action needs sudo. Add a sudo password to the server connection, or use the terminal to authenticate interactively.";
+/// Отказ, когда sudo не принял сохранённый пароль.
+pub(crate) const PASSWORD_REJECTED: &str =
+    "The stored sudo password was rejected. Update it in the server connection settings.";
+
 /// Как пользователь соединения получает root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootMethod {
@@ -154,8 +160,7 @@ fn password_refusal(output: &ExecOutput) -> String {
     .iter()
     .any(|text| message.contains(text))
     {
-        "The stored sudo password was rejected. Update it in the server connection settings."
-            .to_string()
+        PASSWORD_REJECTED.to_string()
     } else {
         command_error(output)
     }
@@ -183,9 +188,7 @@ fn access(
         .get_secret(&profile.id, "sudo-password")?
         .map(Zeroizing::new)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            "This action needs sudo. Add a sudo password to the server connection, or use the terminal to authenticate interactively.".to_string()
-        })?;
+        .ok_or_else(|| PASSWORD_MISSING.to_string())?;
     let limits = Limits {
         output: Some(64 * 1024),
         idle: COMMAND_TIMEOUT,

@@ -36,7 +36,31 @@ enum NotRemoved {
     /// Такого ключа в файле нет.
     NotFound,
     /// Удаление может закрыть доступ, а пользователь на это не соглашался.
-    NeedsConsent { own: OwnKey, last: bool },
+    NeedsConsent {
+        own: OwnKey,
+        /// Не останется ключа, который пустит отсюда наверняка.
+        last: bool,
+        /// При этом останутся ключи, о которых наверняка сказать нельзя.
+        doubtful: bool,
+    },
+}
+
+/// Закрытый ли это ключ: заголовок OpenSSH, PEM или PuTTY либо начало данных
+/// закрытого ключа OpenSSH. Сами слова «private key» бывают и в комментарии
+/// открытого ключа.
+fn is_private(text: &str) -> bool {
+    let titled = |edge: &str| {
+        text.split(edge).skip(1).any(|rest| {
+            rest.split("--")
+                .next()
+                .unwrap_or(rest)
+                .contains("PRIVATE KEY")
+        })
+    };
+    titled("BEGIN ")
+        || titled("END ")
+        || text.contains("PuTTY-User-Key-File-")
+        || text.contains("b3BlbnNzaC1rZXktdjE")
 }
 
 /// Проверяет текст, который пользователь хочет добавить, и находит в нём ключ.
@@ -45,7 +69,7 @@ enum NotRemoved {
 pub(super) fn validate_key(text: &str) -> Result<(String, KeyLine), KeyFailure> {
     let refuse = |reason| Err(KeyFailure::new(reason));
     let text = text.trim_start_matches('\u{feff}').trim();
-    if text.contains("PRIVATE KEY") || text.contains("PuTTY-User-Key-File") {
+    if is_private(text) {
         return refuse(KeyReason::PrivateKey);
     }
     if text.len() > KEY_LINE_LIMIT {
@@ -60,11 +84,9 @@ pub(super) fn validate_key(text: &str) -> Result<(String, KeyLine), KeyFailure> 
     let key = match find_key(text.as_bytes()) {
         Ok(key) => key,
         Err(NotAKey::Truncated) => return refuse(KeyReason::Truncated),
+        Err(NotAKey::Certificate) => return refuse(KeyReason::Certificate),
         Err(NotAKey::Other) => return refuse(KeyReason::NotAKey),
     };
-    if key.kind.contains("-cert-v") {
-        return refuse(KeyReason::Certificate);
-    }
     let options = super::options::parse_options(key.options.as_bytes());
     if key.split_options || options.broken || options.bad_expiry {
         return refuse(KeyReason::BadOptions);
@@ -93,9 +115,9 @@ fn add_key(file: &[u8], line: &str, blob: &[u8]) -> Result<Vec<u8>, AlreadyPrese
 /// Удаляет ключ с этим идентификатором, во всех одинаковых строках сразу.
 ///
 /// Отказывается, пока пользователь не согласился с тем, что после удаления не
-/// останется ключа, по которому пустят (`Last`), или что приложение само вошло
-/// этим ключом (`Own`). Ключ, который останется в другой годной строке, доступа
-/// не лишает.
+/// останется ключа, который пустит отсюда наверняка (`Last`), или что приложение
+/// само вошло этим ключом (`Own`). Ключ, который останется в другой надёжной
+/// строке, доступа не лишает.
 fn remove_key(
     file: &[u8],
     id: &str,
@@ -106,6 +128,7 @@ fn remove_key(
     let mut updated = Vec::with_capacity(file.len());
     let mut removed = None;
     let mut left = Vec::new();
+    let mut doubtful = false;
     for line in key_lines(file) {
         let key = find_key(line).ok();
         if key.is_some() && line_id(line) == id {
@@ -113,9 +136,11 @@ fn remove_key(
             continue;
         }
         if let Some(key) = key {
-            let (_, verdict) = rules.judge(&key);
-            if matches!(verdict, KeyVerdict::Works | KeyVerdict::Unknown) {
+            let judged = rules.judge(&key);
+            if judged.sure {
                 left.push(key);
+            } else {
+                doubtful |= matches!(judged.verdict, KeyVerdict::Works | KeyVerdict::Unknown);
             }
         }
         updated.extend_from_slice(line);
@@ -134,7 +159,11 @@ fn remove_key(
     if agreed {
         Ok(updated)
     } else {
-        Err(NotRemoved::NeedsConsent { own, last })
+        Err(NotRemoved::NeedsConsent {
+            own,
+            last,
+            doubtful: last && doubtful,
+        })
     }
 }
 
@@ -264,10 +293,15 @@ pub(super) fn remove(
         return Ok(KeyRemoveResult::NotFound);
     };
     match remove_key(&existing, id, accepted, &rules, own) {
-        Err(NotRemoved::NeedsConsent { own, last }) => Ok(KeyRemoveResult::NeedsConsent {
+        Err(NotRemoved::NeedsConsent {
             own,
             last,
-            password: settings.map(|settings| settings.password),
+            doubtful,
+        }) => Ok(KeyRemoveResult::NeedsConsent {
+            own,
+            last,
+            doubtful,
+            password: settings.and_then(|settings| settings.password),
         }),
         Ok(updated) => Ok(if write_keys(client, Some(&existing), &updated)? {
             KeyRemoveResult::Done
@@ -288,6 +322,7 @@ mod tests {
     const LAST: Result<Vec<u8>, NotRemoved> = Err(NotRemoved::NeedsConsent {
         own: OwnKey::No,
         last: true,
+        doubtful: false,
     });
 
     /// Содержимое файла после правки; падает, если правка ничего не пишет.
@@ -374,6 +409,7 @@ mod tests {
                 KeyReason::TooLong,
             ),
             ("PuTTY-User-Key-File-3: ssh-ed25519", KeyReason::PrivateKey),
+            ("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU", KeyReason::PrivateKey),
             (&format!("no-pty, no-user-rc {ED}"), KeyReason::BadOptions),
             (&format!("command=echo {ED}"), KeyReason::BadOptions),
             (&format!("expiry-time=\"soon\" {ED}"), KeyReason::BadOptions),
@@ -385,6 +421,33 @@ mod tests {
             assert_eq!(validate_key(&text).unwrap().0, ED);
         }
         assert!(validate_key(&format!("from=\"10.0.0.1\",brand-new {RSA}")).is_ok());
+        assert!(validate_key(&format!("{ED} my PRIVATE KEY laptop")).is_ok());
+    }
+
+    /// Настоящий сертификат от `ssh-keygen -s` назван сертификатом, а не
+    /// повреждённым ключом.
+    #[test]
+    fn a_certificate_is_called_a_certificate() {
+        const CERTIFICATE: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIO903A1Ela/Msk1XHJ3caDdUz353kr0Z5WrdYP7aF1BxAAAAIJ1s9VWrVcLpKKzneNeaQaeqTRmh94tWrX3aze1ij1Q5AAAAAAAAAAAAAAABAAAABWFsaWNlAAAACQAAAAVhbGljZQAAAAAAAAAA//////////8AAAAAAAAAggAAABVwZXJtaXQtWDExLWZvcndhcmRpbmcAAAAAAAAAF3Blcm1pdC1hZ2VudC1mb3J3YXJkaW5nAAAAAAAAABZwZXJtaXQtcG9ydC1mb3J3YXJkaW5nAAAAAAAAAApwZXJtaXQtcHR5AAAAAAAAAA5wZXJtaXQtdXNlci1yYwAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACB40HSHovQQSohrZKfrRVdNLu12i8ozf/ZBtYVqPnzCAwAAAFMAAAALc3NoLWVkMjU1MTkAAABA8SzO4xs6L96i4DLKdWlLRT7UfoDQqj2k/FGoFFXYHZiC/4aNeC1f9XhzMvmzYgvjTBLpUiToRmkwuGIT6fSaAw== alice";
+        assert_eq!(
+            validate_key(CERTIFICATE).unwrap_err().reason,
+            KeyReason::Certificate
+        );
+        assert_eq!(list_keys(CERTIFICATE.as_bytes()).len(), 0);
+    }
+
+    /// Ключ, который пустит не отсюда или неизвестно пустит ли, доступа не
+    /// гарантирует: ни как последний, ни как та же пара в другой строке.
+    #[test]
+    fn a_doubtful_key_does_not_replace_a_sure_one() {
+        let own = ConnectionKey::Known(find_key(ED.as_bytes()).unwrap().blob);
+        for doubtful in ["from=\"10.0.0.1\"", "no-ptyy"] {
+            let file = format!("{ED}\n{doubtful} {ED}\n");
+            assert!(
+                removed_by(file.as_bytes(), &id(ED), &[], &own).is_err(),
+                "{doubtful}"
+            );
+        }
     }
 
     /// Закрытый ключ отклоняется, и ни одна его буква в отказ не попадает.
@@ -536,8 +599,22 @@ mod tests {
             let file = format!("{ED}\n{useless}\n");
             assert_eq!(removed(file.as_bytes(), &id(ED), false), LAST, "{useless}");
         }
-        // О незнакомом параметре судить нельзя: такой ключ считается.
-        let file = format!("{ED}\nbrand-new {RSA}\n");
+        // Ключ с незнакомым параметром или для другого адреса войти, может
+        // быть, и даст, но не наверняка.
+        for doubtful in ["brand-new", "from=\"10.0.0.1\"", "from=\"*.lan\""] {
+            let file = format!("{ED}\n{doubtful} {RSA}\n");
+            assert_eq!(
+                removed(file.as_bytes(), &id(ED), false),
+                Err(NotRemoved::NeedsConsent {
+                    own: OwnKey::No,
+                    last: true,
+                    doubtful: true
+                }),
+                "{doubtful}"
+            );
+        }
+        // Адрес этого подключения подходит: замена надёжная.
+        let file = format!("{ED}\nfrom=\"192.0.2.0/24\" {RSA}\n");
         assert!(removed(file.as_bytes(), &id(ED), false).is_ok());
     }
 
@@ -546,7 +623,13 @@ mod tests {
     fn the_key_of_the_connection_needs_consent() {
         let own = ConnectionKey::Known(find_key(ED.as_bytes()).unwrap().blob);
         let file = format!("{ED}\n{RSA}\n");
-        let asks = |own, last| Err(NotRemoved::NeedsConsent { own, last });
+        let asks = |own, last| {
+            Err(NotRemoved::NeedsConsent {
+                own,
+                last,
+                doubtful: false,
+            })
+        };
         let ask = |file: &str, accepted: &[KeyRisk], own: &ConnectionKey| {
             removed_by(file.as_bytes(), &id(ED), accepted, own)
         };

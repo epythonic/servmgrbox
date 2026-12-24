@@ -961,6 +961,8 @@ export type OwnKey = "yes" | "no" | "unknown";
 export interface AuthorizedKey extends KeyPreview {
   id: string;
   verdict: KeyVerdict;
+  /** С адреса этого подключения пустит обычным входом, насколько это известно. */
+  sure: boolean;
   own: OwnKey;
 }
 
@@ -988,8 +990,8 @@ export interface SshdSettings {
   pubkey: boolean;
   /** Одного ключа хватает для входа. */
   keyAlone: boolean;
-  /** Этот пользователь может войти по паролю. */
-  password: boolean;
+  /** Этот пользователь может войти по паролю; `null`, если есть ли у него пароль, не узнать. */
+  password: boolean | null;
   strictModes: boolean;
   requiredRsaSize: number;
   algorithms: string[];
@@ -998,7 +1000,7 @@ export interface SshdSettings {
 /** Ответ на чтение настроек sshd. */
 export type KeySettings =
   | { status: "read"; settings: SshdSettings }
-  | { status: "unknown"; reason: "needsRoot" | "notOpenSsh" | "failed"; detail: string };
+  | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected" | "notOpenSsh" | "failed"; detail: string };
 
 /** Опасность удаления, с которой пользователь соглашается отдельно. */
 export type KeyRisk = "own" | "last";
@@ -1011,8 +1013,11 @@ export type KeyRemoveResult =
   | { status: "done" }
   | { status: "notFound" }
   | { status: "changed" }
-  /** `password` — пустят ли после этого по паролю; `null`, если неизвестно. */
-  | { status: "needsConsent"; own: OwnKey; last: boolean; password: boolean | null };
+  /**
+   * `doubtful` — ключи останутся, но пустят ли они отсюда, сказать нельзя;
+   * `password` — пустят ли после этого по паролю, `null`, если неизвестно.
+   */
+  | { status: "needsConsent"; own: OwnKey; last: boolean; doubtful: boolean; password: boolean | null };
 
 /** Почему ключи не прочитаны или не изменены. */
 export type KeyReason =

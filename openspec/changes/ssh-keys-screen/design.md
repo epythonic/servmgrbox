@@ -65,7 +65,9 @@
 - `group`: личная ли группа пользователя, то есть нет ли в ней кого-то ещё;
 - `debian`: прощает ли здешний sshd личную группу. Признак — `/etc/debian_version`.
 
-Настройки читает отдельный запуск от root: `sshd -T -C user=…,addr=…,host=…,laddr=…,lport=…`, адреса берутся из `SSH_CONNECTION`. Из ответа нужны `authorizedkeysfile`, `authorizedkeyscommand`, `pubkeyauthentication`, `passwordauthentication`, `kbdinteractiveauthentication`, `permitrootlogin`, `authenticationmethods`, `requiredrsasize`, `pubkeyacceptedalgorithms`, `strictmodes`.
+Настройки читает отдельный запуск от root: `sshd -T -C user=…,addr=…,host=…,laddr=…,lport=…`, адреса берутся из `SSH_CONNECTION`. Из ответа нужны `authorizedkeysfile`, `authorizedkeyscommand`, `pubkeyauthentication`, `passwordauthentication`, `kbdinteractiveauthentication`, `permitrootlogin`, `authenticationmethods`, `requiredrsasize`, `pubkeyacceptedalgorithms`, `strictmodes`. Тот же запуск сообщает частью `password`, есть ли у учётной записи пароль (`set`, `none`, `unknown`): поле из `shadow` пустое или начинается с `!` либо `*` — пароля нет. Сам хеш с сервера не уходит. Без этого «вход по паролю разрешён» говорилось бы и про запись, созданную без пароля.
+
+Нужен ли пароль sudo, выясняется до запуска (`sudo::root_access`). Не сохранённый и отвергнутый пароль — причины `passwordMissing` и `passwordRejected`, прочий отказ sudo — `needsRoot`. Сбой самого запуска остаётся ошибкой и становится `failed` уже на экране.
 
 Настройки читаются при открытии экрана и по кнопке, а не каждый период: они меняются редко, а каждое чтение — запуск sudo. Без root или при ошибке `settings` равно `null` с причиной.
 
@@ -80,11 +82,15 @@ KeyList     { keys: AuthorizedKey[], program: openssh|dropbear|other,
               obstacle: KeyObstacle | null, otherLines, hidden, missing: boolean }
 AuthorizedKey { id, kind, bits | null, fingerprint, comment, options: string,
               limits: { from, command, expires: {at, utc}, authority, restricted },
-              unknownOptions: string[], verdict: KeyVerdict, own: yes|no|unknown }
+              unknownOptions: string[], verdict: KeyVerdict, sure: boolean,
+              own: yes|no|unknown }
 KeyVerdict  works | commandOnly | authority | expired | badOptions | badExpiry
             | tooShort { required } | algorithm | unknown
 KeyObstacle writable { path } | owner { path } | otherFile { files } | pubkeyOff
-KeySettings read { settings } | unknown { reason: needsRoot|notOpenSsh|failed, detail }
+KeySettings read { settings } | unknown { reason: needsRoot|passwordMissing|passwordRejected
+              |notOpenSsh|failed, detail }
+SshdSettings.password: true | false | null — можно ли войти по паролю; null — вход
+              разрешён, но есть ли пароль у записи, узнать не удалось
 ```
 
 Настройки приходят отдельной командой, и интерфейс передаёт их в чтение списка и в удаление. Хранить их в соединении отклонено: ответ зависел бы от того, что читали раньше.
@@ -103,6 +109,8 @@ RSA, от которого сервер принимает только подп
 
 `from=` вердиктом не становится: адреса показаны словами.
 
+Отдельно от вердикта у ключа есть признак `sure`: можно ли рассчитывать, что он пустит отсюда. Это вердикт `works` и `from=`, который разрешает адрес подключения (из `SSH_CONNECTION`): точные адреса, сети, шаблоны и отрицания сверяются, как в sshd; имена узлов не разрешаются и адресу не подходят, а запрет по имени (`!gate.example`) лишает уверенности, потому что с `UseDNS yes` он может относиться и к этому адресу. Вердикт `unknown` надёжным не считается. У чужого сервера SSH вердиктов нет, там надёжен ключ без параметров. Сомнение толкуется не в пользу ключа: признак решает, спросят ли перед удалением другого.
+
 ### 3. Свой ключ
 
 Открытая половина ключа подключения берётся на этом компьютере: из заголовка закрытого ключа в формате OpenSSH, где она лежит незашифрованной, а без него — из файла `<ключ>.pub`. Он идёт вторым: `.pub` может остаться от другого ключа. Старый PEM без `.pub` даёт `own: unknown`. Сам закрытый ключ не расшифровывается, и в интерфейс уходит только признак.
@@ -111,11 +119,13 @@ RSA, от которого сервер принимает только подп
 
 ### 4. Удаление
 
-`remove_authorized_key(id, accepted)`; `accepted` — список причин, с которыми пользователь согласился: `own`, `last`. Бэкенд перечитывает файл, находит причины сам и, если какой-то нет в `accepted`, отвечает `needsConsent { own, last, password }`, ничего не записав.
+`remove_authorized_key(id, accepted)`; `accepted` — список причин, с которыми пользователь согласился: `own`, `last`. Бэкенд перечитывает файл, находит причины сам и, если какой-то нет в `accepted`, отвечает `needsConsent { own, last, doubtful, password }`, ничего не записав.
 
 Интерфейс считает те же причины по списку и сразу задаёт один вопрос вместо двух. Если ответ бэкенда шире, вопрос повторяется с новыми словами. Для `own` и `last` вопрос помечен `danger`: главная кнопка — отказ.
 
-Последним считается ключ, после удаления которого не остаётся ни одного с вердиктом `works` или `unknown`. Препятствие для всего файла счёт не меняет: права могут исправить завтра. Если такие же данные есть в другой строке, доступ сохраняется: `own` не требуется, но вопрос об этом говорит.
+Последним считается ключ, после удаления которого не остаётся ни одного надёжного (`sure`). Если при этом остаются ключи с вердиктом `works` или `unknown`, ответ несёт `doubtful`, и вопрос говорит, что останутся только ключи для других адресов или с незнакомыми параметрами. Препятствие для всего файла счёт не меняет: права могут исправить завтра. Если такие же данные есть в другой надёжной строке, доступ сохраняется: `own` не требуется, но вопрос об этом говорит.
+
+После согласия экран перечитывает список. Если за это время пользователь ушёл с этого сервера или из раздела, повторный вопрос не задаётся: итог уходит в сообщения.
 
 ### 5. Добавление
 
@@ -123,13 +133,13 @@ RSA, от которого сервер принимает только подп
 
 Проверка до отправки — местная команда `inspect_public_key(text)`: вид, размер, отпечаток, комментарий или причина отказа. Разбор один на список, форму и запись; второго разбора в TypeScript нет.
 
-Закрытый ключ узнаётся в интерфейсе раньше любой команды: в тексте есть `PRIVATE KEY` или `PuTTY-User-Key-File`. Поле очищается, `inspect_public_key` не вызывается. Бэкенд отказывает на такой текст ещё раз и в сообщение его не кладёт.
+Закрытый ключ узнаётся в интерфейсе раньше любой команды: по заголовку (`BEGIN … PRIVATE KEY`, `END … PRIVATE KEY`, `PuTTY-User-Key-File-`) или по началу данных закрытого ключа OpenSSH (`b3BlbnNzaC1rZXktdjE`). Сами слова «private key» признаком не служат: они бывают в комментарии открытого ключа. Поле очищается, `inspect_public_key` не вызывается. Бэкенд отказывает на такой текст ещё раз и в сообщение его не кладёт.
 
 ### 6. Отказы
 
 `KeyFailure { reason, target, detail }` в `key_failure.rs`, пометка `KEY_FAILED:`. Причины: `notAKey`, `truncated`, `severalLines`, `tooLong`, `privateKey`, `certificate`, `badOptions`, `unreadable`, `tooLarge`, `noSpace`, `readOnly`, `missingTool`, `notWritten`, `restored`, `damaged`, `unknown`. Исходы записи берутся из `ReplaceOutcome`, а не из текста. Место и право записи после отказа проверяет отдельный запрос (`key_write_probe.sh`): сам отказ сервера о них не говорит.
 
-Строка, которую sshd всё равно пропустит (ошибка в параметрах, сертификат), не добавляется.
+Строка, которую sshd всё равно пропустит (ошибка в параметрах, сертификат), не добавляется. Сертификат узнаётся по названию вида (`…-cert-v01@openssh.com`) раньше разбора данных, иначе он назывался бы оборванным ключом.
 
 Исход `unknown` обрабатывается как у Cron: экран перечитывает файл и ищет в нём ключ, прежде чем предлагать повтор.
 

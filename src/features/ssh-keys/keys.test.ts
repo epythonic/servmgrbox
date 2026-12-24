@@ -9,7 +9,7 @@ function key(comment: string, change: Partial<AuthorizedKey> = {}): AuthorizedKe
   return {
     id: `id-${comment}`, kind: "ssh-ed25519", bits: 256, fingerprint: `SHA256:${comment}`, comment, options: "",
     limits: { from: null, command: null, expires: null, authority: false, restricted: false },
-    unknownOptions: [], verdict: { kind: "works" }, own: "no", ...change,
+    unknownOptions: [], verdict: { kind: "works" }, sure: (change.verdict?.kind ?? "works") === "works", own: "no", ...change,
   };
 }
 
@@ -90,7 +90,10 @@ describe("keys in words", () => {
   it("knows the folder of a path and a private key", () => {
     expect([placeOf("/home/u/.ssh"), placeOf("/home")]).toEqual([{ path: "/home/u", entry: ".ssh" }, { path: "/", entry: "home" }]);
     for (const text of ["-----BEGIN OPENSSH PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "PuTTY-User-Key-File-3: ssh-ed25519"]) expect(looksPrivate(text), text).toBe(true);
-    expect(looksPrivate("ssh-ed25519 AAAA my key")).toBe(false);
+    // Слова в комментарии открытого ключа закрытым его не делают.
+    expect(looksPrivate("ssh-ed25519 AAAA my private key laptop")).toBe(false);
+    // Тело закрытого ключа узнаётся и без заголовка.
+    expect(looksPrivate("b3BlbnNzaC1rZXktdjEAAAAABG5vbmU")).toBe(true);
   });
 });
 
@@ -131,7 +134,12 @@ describe("the question before a removal", () => {
       expect(question.title).toContain("последний");
       expect(question.text).toContain(words);
     }
-    expect(ask(settings, key("a"), key("b", { verdict: { kind: "unknown" } })).risks).toEqual([]);
+    // Ключ, который пустит не отсюда или неизвестно пустит ли, доступа не обещает.
+    for (const doubtful of [key("b", { verdict: { kind: "unknown" } }), key("b", { sure: false })]) {
+      const question = ask(settings, key("a"), doubtful);
+      expect(question).toMatchObject({ risks: ["last"], red: true });
+      expect(question.text).toContain("нельзя сказать");
+    }
   });
 
   it("asks once about both dangers", () => {
@@ -146,8 +154,11 @@ describe("the question before a removal", () => {
     const question = ask(settings, key("a", { own: "yes" }), twin);
     expect(question).toMatchObject({ risks: [], red: false });
     expect(question.text).toContain("в другой строке");
-    // Просроченный близнец доступа не сохраняет.
-    expect(ask(settings, key("a", { own: "yes" }), { ...twin, verdict: { kind: "expired" } }, key("c")).risks).toEqual(["own"]);
+    // Близнец для другого адреса и просроченный доступа не сохраняют.
+    const elsewhere = ask(settings, key("a", { own: "yes" }), { ...twin, sure: false }, key("c"));
+    expect(elsewhere.risks).toEqual(["own"]);
+    expect(elsewhere.text).not.toContain("в другой строке");
+    expect(ask(settings, key("a", { own: "yes" }), { ...twin, verdict: { kind: "expired" }, sure: false }, key("c")).risks).toEqual(["own"]);
   });
 
   it("does not call a key the last one when some keys are not shown", () => {

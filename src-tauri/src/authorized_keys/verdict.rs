@@ -9,6 +9,7 @@ use super::line::KeyLine;
 use super::options::{Expiry, KeyOptions};
 use crate::models::{KeyObstacle, KeyVerdict, SshProgram, SshdSettings};
 use chrono::NaiveDateTime;
+use std::net::IpAddr;
 
 /// Короче этого ключ RSA не прочтёт ни один sshd, что бы ни стояло в настройках.
 const SMALLEST_RSA: u32 = 1024;
@@ -161,6 +162,79 @@ pub(super) fn key_verdict(
     }
 }
 
+/// Входит ли адрес в подсеть, записанную как `10.0.0.0/8`.
+fn in_subnet(client: IpAddr, subnet: &str) -> bool {
+    let Some((network, mask)) = subnet.split_once('/') else {
+        return false;
+    };
+    let (Ok(network), Ok(mask)) = (network.parse::<IpAddr>(), mask.parse::<u32>()) else {
+        return false;
+    };
+    match (client, network) {
+        (IpAddr::V4(client), IpAddr::V4(network)) if mask <= 32 => {
+            let differ = client.to_bits() ^ network.to_bits();
+            differ.checked_shr(32 - mask).unwrap_or(0) == 0
+        }
+        (IpAddr::V6(client), IpAddr::V6(network)) if mask <= 128 => {
+            let differ = client.to_bits() ^ network.to_bits();
+            differ.checked_shr(128 - mask).unwrap_or(0) == 0
+        }
+        _ => false,
+    }
+}
+
+/// Имя ли это узла, а не адрес, сеть или шаблон адреса.
+fn names_a_host(pattern: &str) -> bool {
+    !pattern.contains(':') && pattern.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
+/// Пустит ли `from=` с адреса этого подключения. Имена узлов приложению не
+/// известны, поэтому запись только с ними ничего не обещает, а запрет по имени
+/// (`!gate.example`) лишает уверенности: с `UseDNS yes` он может относиться и
+/// к этому адресу.
+fn from_allows(from: &str, client: Option<IpAddr>) -> bool {
+    let Some(client) = client else {
+        return false;
+    };
+    let shown = client.to_string();
+    let matches = |pattern: &str| {
+        in_subnet(client, pattern) || matches_pattern(shown.as_bytes(), pattern.as_bytes())
+    };
+    let mut allowed = false;
+    for pattern in from.split(',') {
+        match pattern.strip_prefix('!') {
+            Some(refused) if matches(refused) || names_a_host(refused) => return false,
+            Some(_) => {}
+            None => allowed |= matches(pattern),
+        }
+    }
+    allowed
+}
+
+/// Можно ли рассчитывать, что ключ пустит отсюда обычным входом. От этого
+/// зависит, останется ли доступ после удаления другого ключа, поэтому сомнение
+/// толкуется не в пользу ключа.
+///
+/// О чужом сервере SSH вердиктов нет вовсе; там надёжным считается ключ, у
+/// которого нет ни одного ограничения.
+pub(super) fn surely_lets_in(
+    key: &KeyLine,
+    options: &KeyOptions,
+    verdict: &KeyVerdict,
+    server: SshServer,
+    client: Option<IpAddr>,
+) -> bool {
+    let from_here = options
+        .from
+        .as_deref()
+        .is_none_or(|from| from_allows(from, client));
+    match verdict {
+        KeyVerdict::Works => from_here,
+        KeyVerdict::Unknown => server.program != SshProgram::OpenSsh && key.options.is_empty(),
+        _ => false,
+    }
+}
+
 /// Права одного места на пути к файлу ключей.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PathRights {
@@ -279,7 +353,7 @@ mod tests {
             key_command: false,
             pubkey: true,
             key_alone: true,
-            password: true,
+            password: Some(true),
             strict_modes: true,
             required_rsa_size: 1024,
             algorithms: ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512"]
@@ -388,6 +462,51 @@ mod tests {
             ),
             KeyVerdict::Algorithm
         );
+    }
+
+    /// `from=` сверяется с адресом подключения так же, как это делает sshd.
+    #[test]
+    fn the_address_of_the_connection_is_matched() {
+        let client = Some("192.0.2.7".parse().unwrap());
+        for (from, allowed) in [
+            ("192.0.2.7", true),
+            ("192.0.2.0/24", true),
+            ("0.0.0.0/0", true),
+            ("192.0.2.*", true),
+            ("192.0.2.?", true),
+            ("*", true),
+            ("10.0.0.1,192.0.2.7", true),
+            ("*,!192.0.2.7", false),
+            ("192.0.2.0/24,!192.0.2.0/28", false),
+            ("192.0.3.0/24", false),
+            ("office.example", false),
+            ("!10.0.0.1", false),
+            ("*,!10.0.0.1", true),
+            ("*,!gate.example", false),
+            ("*,!*.example", false),
+            ("::/0", false),
+        ] {
+            assert_eq!(from_allows(from, client), allowed, "{from}");
+        }
+        assert!(from_allows("fd00::/8", Some("fd00::1".parse().unwrap())));
+        assert!(from_allows("::/0", Some("fd00::1".parse().unwrap())));
+        assert!(!from_allows("*", None));
+    }
+
+    /// На чужом сервере SSH надёжен только ключ без единого параметра.
+    #[test]
+    fn a_plain_key_is_relied_on_under_another_server() {
+        let dropbear = parse_banner(Some("SSH-2.0-dropbear_2024.86"));
+        for (line, sure) in [(ED.to_string(), true), (format!("no-pty {ED}"), false)] {
+            let key = parse_key_line(line.as_bytes()).unwrap();
+            let options = parse_options(key.options.as_bytes());
+            let verdict = key_verdict(&key, &options, dropbear, None, None);
+            assert_eq!(
+                surely_lets_in(&key, &options, &verdict, dropbear, None),
+                sure,
+                "{line}"
+            );
+        }
     }
 
     /// Срок сравнивается с часами сервера, а по UTC — с его временем по UTC.

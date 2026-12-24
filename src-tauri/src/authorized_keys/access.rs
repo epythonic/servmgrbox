@@ -9,8 +9,12 @@ use crate::models::{KeySettings, ServerProfile, SettingsGap, SshProgram, SshdSet
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{is_control_error, SshClient};
 use crate::storage::Store;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_method};
+use crate::sudo::{
+    execute_privileged_posix_script_bounded, root_access, root_method, RootMethod,
+    PASSWORD_MISSING, PASSWORD_REJECTED,
+};
 use chrono::NaiveDateTime;
+use std::net::IpAddr;
 
 /// Скрипт, который сообщает факты о входе по ключу.
 const ACCESS_SCRIPT: &str = include_str!("../scripts/key_access.sh");
@@ -31,9 +35,17 @@ pub(super) struct Access {
     connection: Vec<String>,
 }
 
+impl Access {
+    /// Адрес, с которого подключилось приложение, как его видит сервер.
+    pub(super) fn client(&self) -> Option<IpAddr> {
+        self.connection.first()?.parse().ok()
+    }
+}
+
 #[cfg(test)]
 impl Access {
-    /// Сервер, у которого с правами всё в порядке, в это время.
+    /// Сервер, у которого с правами всё в порядке, в это время; приложение
+    /// подключено с адреса 192.0.2.7.
     pub(super) fn for_tests(server: SshServer, now: NaiveDateTime) -> Self {
         Self {
             server,
@@ -42,7 +54,7 @@ impl Access {
                 utc: now,
             }),
             place: KeyPlace::default(),
-            connection: Vec::new(),
+            connection: vec!["192.0.2.7".to_string()],
         }
     }
 }
@@ -119,8 +131,9 @@ pub(super) fn read_access(client: &mut SshClient) -> Result<Access, String> {
 }
 
 /// Разбирает ответ `sshd -T` для этого пользователя. `None`, если это не
-/// настройки. OpenSSH 10.6 печатает слова с прописными буквами, прежние — без.
-fn parse_settings(lines: &[&str], user: &str) -> Option<SshdSettings> {
+/// настройки. `has_password` — есть ли у учётной записи действующий пароль;
+/// `None`, если узнать не удалось. OpenSSH 10.6 печатает слова с прописными буквами, прежние — без.
+fn parse_settings(lines: &[&str], user: &str, has_password: Option<bool>) -> Option<SshdSettings> {
     let value = |name: &str| {
         lines.iter().find_map(|line| {
             let (word, value) = line.split_once(' ')?;
@@ -157,7 +170,12 @@ fn parse_settings(lines: &[&str], user: &str) -> Option<SshdSettings> {
             .is_some_and(|command| !command.is_empty() && !command.eq_ignore_ascii_case("none")),
         pubkey,
         key_alone: enough(&["publickey"]),
-        password: root_may && (typed || asked),
+        // Разрешение sshd ничего не даёт записи без пароля.
+        password: if root_may && (typed || asked) {
+            has_password
+        } else {
+            Some(false)
+        },
         strict_modes: is_on("strictmodes").unwrap_or(true),
         required_rsa_size: value("requiredrsasize")
             .and_then(|size| size.parse().ok())
@@ -181,27 +199,40 @@ pub(super) fn read_settings(
     if access.server.program != SshProgram::OpenSsh {
         return unknown(SettingsGap::NotOpenSsh, String::new());
     }
-    // Сбой связи виден уже здесь, и дальше отказ означает только sudo.
-    root_method(client)?;
+    if root_method(client)? == RootMethod::NeedsPassword {
+        match root_access(client, profile, store) {
+            Ok(_) => {}
+            Err(error) if is_control_error(&error) => return Err(error),
+            // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
+            Err(error) if error == PASSWORD_MISSING => {
+                return unknown(SettingsGap::PasswordMissing, String::new());
+            }
+            Err(error) if error == PASSWORD_REJECTED => {
+                return unknown(SettingsGap::PasswordRejected, String::new());
+            }
+            Err(error) => return unknown(SettingsGap::NeedsRoot, error),
+        }
+    }
     let mark = new_mark();
     let mut arguments = vec![mark.as_str(), access.place.name.as_str()];
     arguments.extend(access.connection.iter().map(String::as_str));
-    let output = match execute_privileged_posix_script_bounded(
+    let output = execute_privileged_posix_script_bounded(
         client,
         profile,
         store,
         SETTINGS_SCRIPT,
         &arguments,
         OUTPUT_LIMIT,
-    ) {
-        Ok(output) => output,
-        Err(error) if is_control_error(&error) => return Err(error),
-        Err(error) => return unknown(SettingsGap::NeedsRoot, error),
-    };
+    )?;
     let parts = sections(&output, &mark);
+    let has_password = match parts.get("password").and_then(|lines| lines.first()) {
+        Some(&"set") => Some(true),
+        Some(&"none") => Some(false),
+        _ => None,
+    };
     match parts
         .get("settings")
-        .and_then(|lines| parse_settings(lines, &access.place.name))
+        .and_then(|lines| parse_settings(lines, &access.place.name, has_password))
     {
         Some(settings) => Ok(KeySettings::Read { settings }),
         None => {
@@ -257,25 +288,38 @@ mod tests {
     fn settings_are_read_in_either_case() {
         let debian = "port 22\npubkeyauthentication yes\npasswordauthentication yes\nkbdinteractiveauthentication no\nstrictmodes yes\npermitrootlogin without-password\nauthorizedkeyscommand none\nauthorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2\nrequiredrsasize 1024\npubkeyacceptedalgorithms ssh-ed25519,rsa-sha2-512\nauthenticationmethods any";
         let lines = debian.lines().collect::<Vec<_>>();
-        let settings = parse_settings(&lines, "u").unwrap();
+        let settings = parse_settings(&lines, "u", Some(true)).unwrap();
         assert_eq!(
             settings.key_files,
             [".ssh/authorized_keys", ".ssh/authorized_keys2"]
         );
-        assert!(settings.pubkey && settings.key_alone && settings.password);
+        assert!(settings.pubkey && settings.key_alone);
+        assert_eq!(settings.password, Some(true));
+        // Пароля у записи нет или узнать это нельзя: разрешение sshd не обещает входа.
+        for has_password in [Some(false), None] {
+            let settings = parse_settings(&lines, "u", has_password).unwrap();
+            assert_eq!(settings.password, has_password);
+        }
         assert!(settings.strict_modes && !settings.key_command);
         assert_eq!(settings.algorithms, ["ssh-ed25519", "rsa-sha2-512"]);
         // Пользователю root пароль закрыт, хотя вход по паролю включён.
-        assert!(!parse_settings(&lines, "root").unwrap().password);
+        assert_eq!(
+            parse_settings(&lines, "root", Some(true)).unwrap().password,
+            Some(false)
+        );
 
         let alpine = "PubkeyAuthentication no\nPasswordAuthentication no\nStrictModes no\nAuthorizedKeysCommand /usr/bin/keys\nAuthorizedKeysFile /etc/keys/%u\nRequiredRSASize 2048";
-        let settings = parse_settings(&alpine.lines().collect::<Vec<_>>(), "u").unwrap();
-        assert!(!settings.pubkey && !settings.password && !settings.strict_modes);
+        let settings = parse_settings(&alpine.lines().collect::<Vec<_>>(), "u", None).unwrap();
+        assert!(!settings.pubkey && !settings.strict_modes);
+        assert_eq!(settings.password, Some(false));
         assert!(settings.key_command);
         assert_eq!(settings.required_rsa_size, 2048);
         assert!(settings.algorithms.is_empty());
 
-        assert_eq!(parse_settings(&["sshd: no hostkeys available"], "u"), None);
+        assert_eq!(
+            parse_settings(&["sshd: no hostkeys available"], "u", None),
+            None
+        );
     }
 
     /// `AuthenticationMethods` решает, хватит ли одного ключа и одного пароля.
@@ -295,10 +339,10 @@ mod tests {
                 "kbdinteractiveauthentication yes",
                 &method_line,
             ];
-            let settings = parse_settings(&lines, "u").unwrap();
+            let settings = parse_settings(&lines, "u", Some(true)).unwrap();
             assert_eq!(
                 (settings.key_alone, settings.password),
-                (key, password),
+                (key, Some(password)),
                 "{methods}"
             );
         }

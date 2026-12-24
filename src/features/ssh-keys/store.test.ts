@@ -31,7 +31,7 @@ function key(comment: string, change: Partial<AuthorizedKey> = {}): AuthorizedKe
   return {
     id: `id-${comment}`, kind: "ssh-ed25519", bits: 256, fingerprint: `SHA256:${comment}`, comment, options: "",
     limits: { from: null, command: null, expires: null, authority: false, restricted: false },
-    unknownOptions: [], verdict: { kind: "works" }, own: "no", ...change,
+    unknownOptions: [], verdict: { kind: "works" }, sure: (change.verdict?.kind ?? "works") === "works", own: "no", ...change,
   };
 }
 
@@ -151,6 +151,14 @@ describe("keys store", () => {
     expect(state().readingSettings).toBe(false);
   });
 
+  it("says that the settings are unknown when the first reading breaks", async () => {
+    const { store, state } = await setup(key("anna"));
+    void store.readSettings("a");
+    await settle();
+    await refuse("read_key_settings", { kind: "message", message: "Remote command timed out" });
+    expect(state()).toMatchObject({ readingSettings: false, settings: { status: "unknown", reason: "failed", detail: "Remote command timed out" } });
+  });
+
   it("does not forget the settings when reading them again fails", async () => {
     const { store, state } = await setup(key("anna"));
     void store.readSettings("a");
@@ -195,7 +203,7 @@ describe("removing a key", () => {
     expect(openConfirm.value?.danger).toBe(false);
     openConfirm.value?.answer(true);
     await settle();
-    expect(await answer("remove_authorized_key", { status: "needsConsent", own: "no", last: true, password: false })).toMatchObject({ accepted: [] });
+    expect(await answer("remove_authorized_key", { status: "needsConsent", own: "no", last: true, doubtful: false, password: false })).toMatchObject({ accepted: [] });
     await answer("list_authorized_keys", listing(key("anna")));
     expect(openConfirm.value?.title).toContain("последний");
     expect(openConfirm.value?.text.join(" ")).toContain("закрыт");
@@ -207,13 +215,27 @@ describe("removing a key", () => {
     expect(state().list?.keys).toEqual([]);
   });
 
+  it("does not ask when the screen is left while the list is read again", async () => {
+    const { removeKey, openConfirm, store, operations } = await setup(key("anna"), key("boris"));
+    const removal = removeKey("a", key("anna"));
+    openConfirm.value?.answer(true);
+    await settle();
+    await answer("remove_authorized_key", { status: "needsConsent", own: "no", last: true, doubtful: false, password: null });
+    store.leave("a");
+    await settle();
+    expect(openConfirm.value).toBeNull();
+    await removal;
+    expect(sent("remove_authorized_key")).toBe(1);
+    expect(JSON.stringify(operations.value.results)).toContain("Ключ не удалён");
+  });
+
   it("does not ask about one server over another", async () => {
     const { removeKey, openConfirm, store, operations } = await setup(key("anna"), key("boris"));
     const removal = removeKey("a", key("anna"));
     openConfirm.value?.answer(true);
     await settle();
     store.leave("a");
-    await answer("remove_authorized_key", { status: "needsConsent", own: "no", last: true, password: null });
+    await answer("remove_authorized_key", { status: "needsConsent", own: "no", last: true, doubtful: false, password: null });
     await removal;
     expect(openConfirm.value).toBeNull();
     expect(JSON.stringify(operations.value.results)).toContain("Ключ не удалён");

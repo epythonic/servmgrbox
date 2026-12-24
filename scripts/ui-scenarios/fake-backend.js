@@ -293,7 +293,7 @@
     const fingerprint = change.fingerprint ?? `SHA256:${comment}`;
     return {
       id: `line of ${comment || fingerprint}`, kind: "ssh-ed25519", bits: 256, fingerprint, comment, options: "",
-      limits: { from: null, command: null, expires: null, authority: false, restricted: false }, unknownOptions: [], verdict: { kind: "works" }, own: "no", ...change,
+      limits: { from: null, command: null, expires: null, authority: false, restricted: false }, unknownOptions: [], verdict: { kind: "works" }, sure: (change.verdict?.kind ?? "works") === "works", own: "no", ...change,
     };
   };
   /** Отказ по ключам в том виде, в каком его отдаёт бэкенд. */
@@ -453,10 +453,11 @@
     remove_authorized_key: ({ id, accepted, settings }) => {
       const key = fake.keys.find((item) => item.id === id);
       if (!key) return { status: "notFound" };
-      const left = fake.keys.filter((item) => item !== key && ["works", "unknown"].includes(item.verdict.kind));
+      const others = fake.keys.filter((item) => item !== key);
+      const left = others.filter((item) => item.sure);
       const own = left.some((item) => item.fingerprint === key.fingerprint) ? "no" : key.own;
       const last = left.length === 0;
-      if ((last && !accepted.includes("last")) || (own !== "no" && !accepted.includes("own"))) return { status: "needsConsent", own, last, password: settings?.password ?? null };
+      if ((last && !accepted.includes("last")) || (own !== "no" && !accepted.includes("own"))) return { status: "needsConsent", own, last, doubtful: last && others.some((item) => ["works", "unknown"].includes(item.verdict.kind)), password: settings?.password ?? null };
       fake.keys.splice(fake.keys.indexOf(key), 1);
       return { status: "done" };
     },

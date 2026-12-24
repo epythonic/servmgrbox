@@ -1432,6 +1432,9 @@ pub struct AuthorizedKey {
     /// Параметры, которых приложение не знает.
     pub unknown_options: Vec<String>,
     pub verdict: KeyVerdict,
+    /// На ключ можно рассчитывать: с адреса этого подключения он пустит обычным
+    /// входом, насколько это известно.
+    pub sure: bool,
     pub own: OwnKey,
 }
 
@@ -1462,8 +1465,9 @@ pub struct SshdSettings {
     pub pubkey: bool,
     /// Одного ключа хватает для входа (`AuthenticationMethods`).
     pub key_alone: bool,
-    /// Этот пользователь может войти по паролю.
-    pub password: bool,
+    /// Этот пользователь может войти по паролю: sshd разрешает, и пароль у него
+    /// есть. `None`, если есть ли пароль, узнать не удалось.
+    pub password: Option<bool>,
     pub strict_modes: bool,
     pub required_rsa_size: u32,
     /// Принимаемые алгоритмы; в именах бывают `*` и `?`. Пусто, если неизвестны.
@@ -1474,8 +1478,12 @@ pub struct SshdSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SettingsGap {
-    /// Их показывают только root, а получить его не удалось.
+    /// Их видит только root, а получить его не удалось.
     NeedsRoot,
+    /// То же: sudo просит пароль, а в подключении его нет.
+    PasswordMissing,
+    /// То же: sudo не принял сохранённый пароль.
+    PasswordRejected,
     /// Сервером SSH работает не OpenSSH.
     NotOpenSsh,
     /// Программа sshd не найдена или не ответила.
@@ -1515,7 +1523,7 @@ pub struct KeyPreview {
 pub enum KeyRisk {
     /// Этим ключом подключено само приложение, или узнать это не удалось.
     Own,
-    /// После удаления не останется ключа, по которому пустят обычным входом.
+    /// После удаления не останется ключа, который пустит отсюда наверняка.
     Last,
 }
 
@@ -1547,6 +1555,8 @@ pub enum KeyRemoveResult {
     NeedsConsent {
         own: OwnKey,
         last: bool,
+        /// Останутся ключи, но пустят ли они отсюда, сказать нельзя.
+        doubtful: bool,
         /// Пустят ли после этого по паролю; `None`, если настройки неизвестны.
         password: Option<bool>,
     },

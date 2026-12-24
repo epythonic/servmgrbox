@@ -122,5 +122,18 @@ printf '#!/bin/sh\necho "no hostkeys available" >&2\nexit 1\n' >/tmp/bin/sshd
 expect "a refusal is an answer too" 0 "$(settings M1 keys)"
 expect "with the words of sshd" "no hostkeys available" "$(of failed)"
 expect "and without settings" "" "$(of settings)"
+# password FIELD: что сказано о пароле, если в /etc/shadow у пользователя такое поле
+password() {
+  sed "s|^keys:[^:]*:|keys:$1:|" /etc/shadow >/tmp/shadow && cat /tmp/shadow >/etc/shadow
+  settings M1 keys >/dev/null; of password
+}
+expect "a password" set "$(password '$6$salt$secret')"
+expect "whose hash is not printed" 0 "$(grep -c secret /tmp/out)"
+expect "a locked password" none "$(password '!$6$salt$secret')"
+expect "no password was ever set" none "$(password '!')"
+expect "a service account" none "$(password '*')"
+expect "an empty password" none "$(password '')"
+settings M1 nobody-at-all >/dev/null
+expect "an account from elsewhere" unknown "$(of password)"
 
 exit $failed

@@ -102,9 +102,18 @@ export function placeOf(path: string): { path: string; entry: string } {
   return { path: path.slice(0, slash) || "/", entry: path.slice(slash + 1) };
 }
 
-/** Закрытый ли это ключ: OpenSSH, PEM или PuTTY. Такой текст никуда не отправляется. */
+/**
+ * Закрытый ли это ключ: заголовок OpenSSH, PEM или PuTTY либо начало данных
+ * закрытого ключа OpenSSH. Такой текст никуда не отправляется. Сами слова
+ * «private key» бывают и в комментарии открытого ключа.
+ */
 export function looksPrivate(text: string): boolean {
-  return /PRIVATE KEY|PuTTY-User-Key-File/iu.test(text);
+  return /\b(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File-|b3BlbnNzaC1rZXktdjE/u.test(text);
+}
+
+/** Записан ли тот же ключ в другой строке, на которую можно рассчитывать. */
+function hasSureTwin(key: AuthorizedKey, list: KeyList): boolean {
+  return list.keys.some((other) => other.id !== key.id && other.fingerprint === key.fingerprint && other.sure);
 }
 
 /** Чем грозит удаление ключа. */
@@ -115,11 +124,13 @@ export type RemovalDanger = Omit<Extract<KeyRemoveResult, { status: "needsConsen
  * бэкенда, но решает он: файл мог измениться.
  */
 export function dangerOf(key: AuthorizedKey, list: KeyList, settings: SshdSettings | null): RemovalDanger {
-  const left = list.keys.filter((other) => other.id !== key.id && (other.verdict.kind === "works" || other.verdict.kind === "unknown"));
+  const others = list.keys.filter((other) => other.id !== key.id);
+  // О ключах сверх показанных по списку судить нельзя.
+  const last = !others.some((other) => other.sure) && !list.hidden;
   return {
-    own: left.some((other) => other.fingerprint === key.fingerprint) ? "no" : key.own,
-    // О ключах сверх показанных по списку судить нельзя.
-    last: !left.length && !list.hidden,
+    own: hasSureTwin(key, list) ? "no" : key.own,
+    last,
+    doubtful: last && others.some((other) => other.verdict.kind === "works" || other.verdict.kind === "unknown"),
     password: settings && settings.password,
   };
 }
@@ -132,15 +143,15 @@ export function risksOf({ own, last }: RemovalDanger): KeyRisk[] {
 /** Вопрос перед удалением: один, со всеми опасностями сразу. */
 export function removalQuestion(key: AuthorizedKey, list: KeyList, danger: RemovalDanger): ConfirmRequest {
   const { t } = i18n.global;
-  const { own, last, password } = danger;
-  const twin = list.keys.some((other) => other.id !== key.id && other.fingerprint === key.fingerprint && (other.verdict.kind === "works" || other.verdict.kind === "unknown"));
+  const { own, last, doubtful, password } = danger;
+  const twin = hasSureTwin(key, list);
   const passwordKey = password === null ? "passwordUnknown" : password ? "passwordOn" : "passwordOff";
   return {
-    title: t(last ? "keys.confirm.lastTitle" : own === "yes" ? "keys.confirm.ownTitle" : "keys.confirm.title"),
+    title: t(last ? (doubtful ? "keys.confirm.lastSureTitle" : "keys.confirm.lastTitle") : own === "yes" ? "keys.confirm.ownTitle" : "keys.confirm.title"),
     text: [
       [key.comment, kindText(key), key.fingerprint].filter(Boolean).join(" · "),
       ...(own === "yes" ? [t("keys.confirm.own")] : own === "unknown" ? [t("keys.confirm.ownUnknown")] : []),
-      ...(last ? [t("keys.confirm.last"), t(`keys.confirm.${passwordKey}`)] : []),
+      ...(last ? [t(doubtful ? "keys.confirm.lastSure" : "keys.confirm.last"), t(`keys.confirm.${passwordKey}`)] : []),
       ...(twin ? [t("keys.confirm.twin")] : own === "no" && !last ? [t("keys.confirm.plain")] : []),
     ],
     confirmLabel: t("keys.confirm.remove"),

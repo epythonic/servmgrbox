@@ -9,6 +9,7 @@ import { shallowRef, watch } from "vue";
 import type { KeyList, KeySettings, SshdSettings } from "@/shared/api/models";
 import { cancelRead, reportOutcome, runOperation } from "@/shared/api/operations";
 import { endSessionAfter, isConnected, sessionOf } from "@/shared/api/sessions";
+import { errorText } from "@/shared/lib/error-text";
 import type { Notice } from "@/shared/lib/notice";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 
@@ -119,9 +120,12 @@ export const useKeys = defineStore("ssh-keys", () => {
       settings = await runOperation<KeySettings>("read_key_settings", { serverId }, { slot: settingsSlotOf(serverId), background: true });
     } catch (error) {
       if (!current() || endSessionAfter(serverId, error)) return;
+      // Неудача прежних настроек не стирает, но и не выдаётся за «ещё не читали».
+      if (!(error instanceof OperationCancelledError) && stateOf(serverId).settings === null) {
+        patch(serverId, { settings: { status: "unknown", reason: "failed", detail: errorText(error) } });
+      }
     }
     if (!current()) return;
-    // Оборванное чтение прежних настроек не стирает.
     patch(serverId, { readingSettings: false, ...(settings && { settings }) });
     if (settings) await refresh(serverId);
   }

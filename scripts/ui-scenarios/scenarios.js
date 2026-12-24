@@ -2983,6 +2983,9 @@
     check("keys: an obstacle for every key is named above the list", page.text(at("obstacle")).includes("No key from this file works right now") && page.text(at("obstacle")).includes("/home/u/.ssh"), page.text(at("obstacle")));
     check("keys: then no key is said to let anyone in", cell("anna@laptop", "verdict") === "all keys are blocked" && cell("contractor", "verdict") === "expired", cell("anna@laptop", "verdict"));
     check("keys: keys can still be added and removed", page.attr(at("add"), "disabled") === null);
+    server.keySettings = { status: "unknown", reason: "passwordMissing", detail: "" };
+    await refresh();
+    check("keys: a missing sudo password is named in the language of the app", page.text(at("settings-unknown")).includes("the connection has no sudo password") && !page.text(at("settings-unknown")).includes("Message of the server"), page.text(at("settings-unknown")));
     server.keySettings = { status: "unknown", reason: "needsRoot", detail: "sudo: a password is required" };
     await refresh();
     check("keys: settings that could not be read are called unknown", page.text(at("settings-unknown")).includes("Only root can see the sshd settings") && page.text(at("settings-unknown")).includes("sudo: a password"), page.text(at("settings-unknown")));
@@ -3053,6 +3056,14 @@
     await answer(true);
     check("keys: a refusal is named and says the keys are the same", page.text(at("notice")).includes("no space left") && page.text(at("notice")).includes("write failed"), page.text(at("notice")));
     await page.click(at("dismiss-notice"));
+
+    server.keys.push(server.key("elsewhere", { sure: false, options: 'from="10.9.9.9"' }));
+    await refresh();
+    await remove("anna@laptop");
+    check("keys: a key for other addresses does not replace the last sure one", title().includes("last key that is sure") && question().includes("limited to other addresses"), `${title()} ${question()}`);
+    await answer(false);
+    server.keys = server.keys.filter((key) => key.comment !== "elsewhere");
+    await refresh();
 
     // Форма: проверка до отправки.
     await page.click(at("add"));

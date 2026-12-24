@@ -41,6 +41,8 @@ pub(super) enum NotAKey {
     Other,
     /// Ключ есть, но данные повреждены: обычно скопированы не целиком.
     Truncated,
+    /// Это сертификат: из файла ключей sshd его не читает.
+    Certificate,
 }
 
 /// Строки файла вместе с их переводами строки.
@@ -207,6 +209,9 @@ pub(super) fn find_key(line: &[u8]) -> Result<KeyLine, NotAKey> {
         else {
             continue;
         };
+        if kind.ends_with("-cert-v01@openssh.com") {
+            return Err(NotAKey::Certificate);
+        }
         let Some((_, data)) = fields.get(index + 1) else {
             // Один вид без данных: скопировано только начало.
             if index == 0 {

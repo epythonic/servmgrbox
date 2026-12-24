@@ -79,7 +79,7 @@ let credentialStatus: CredentialStatus = { configured: false, unlocked: false };
 let masterPasswordPrompt: { mode: MasterPasswordPromptMode; error: string } | null = null;
 let masterPasswordWaiter: Promise<string | null> | null = null;
 let finishMasterPasswordWaiter: ((value: string | null) => void) | null = null;
-let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string; allowEmpty?: boolean; multiline?: boolean } | null = null;
+let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string; allowEmpty?: boolean } | null = null;
 let finishTextInputWaiter: ((value: string | null) => void) | null = null;
 let appDialogPrompt: { title: string; message: string; kind: "info" | "warning"; confirmLabel: string; cancelLabel?: string } | null = null;
 /** Ответ на вопрос: согласие, вторая кнопка или закрытие окна крестиком и клавишей Escape. */
@@ -807,9 +807,7 @@ function renderTextInputModal(): string {
   const prompt = textInputPrompt;
   if (!prompt) return "";
   const required = prompt.allowEmpty ? "" : "required";
-  const control = prompt.multiline
-    ? `<textarea name="value" rows="5" ${required} autofocus placeholder="${escapeHtml(prompt.placeholder ?? "")}">${escapeHtml(prompt.defaultValue)}</textarea>`
-    : `<input name="value" ${required} autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
+  const control = `<input name="value" ${required} autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
   return renderModalShell(escapeHtml(prompt.title), "Enter the value below to continue.", `<form class="modal-body form-stack" data-form="input-prompt"><label class="field"><span>${escapeHtml(prompt.label)}</span>${control}</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Continue</button></div></form>`, "modal-small");
 }
 

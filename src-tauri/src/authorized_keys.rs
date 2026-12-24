@@ -45,9 +45,17 @@ struct Rules<'a> {
     settings: Option<&'a SshdSettings>,
 }
 
+/// Всё, что решено об одном ключе.
+struct Judged {
+    options: KeyOptions,
+    verdict: KeyVerdict,
+    /// На ключ можно рассчитывать: он пустит отсюда обычным входом.
+    sure: bool,
+}
+
 impl Rules<'_> {
-    /// Параметры ключа и то, что sshd с ним сделает.
-    fn judge(&self, key: &KeyLine) -> (KeyOptions, KeyVerdict) {
+    /// Разбирает параметры ключа и решает, что sshd с ним сделает.
+    fn judge(&self, key: &KeyLine) -> Judged {
         let options = parse_options(key.options.as_bytes());
         let verdict = verdict::key_verdict(
             key,
@@ -56,7 +64,18 @@ impl Rules<'_> {
             self.access.clock.as_ref(),
             self.settings,
         );
-        (options, verdict)
+        let sure = verdict::surely_lets_in(
+            key,
+            &options,
+            &verdict,
+            self.access.server,
+            self.access.client(),
+        );
+        Judged {
+            options,
+            verdict,
+            sure,
+        }
     }
 }
 
@@ -99,7 +118,11 @@ fn describe(file: Option<&[u8]>, rules: &Rules<'_>, own: &ConnectionKey) -> KeyL
             hidden += 1;
             continue;
         }
-        let (options, verdict) = rules.judge(&key);
+        let Judged {
+            options,
+            verdict,
+            sure,
+        } = rules.judge(&key);
         keys.push(AuthorizedKey {
             id,
             own: own.is(&key.blob),
@@ -111,6 +134,7 @@ fn describe(file: Option<&[u8]>, rules: &Rules<'_>, own: &ConnectionKey) -> KeyL
             limits: limits(&options),
             unknown_options: options.unknown,
             verdict,
+            sure,
         });
     }
     KeyList {
@@ -420,6 +444,7 @@ mod live_tests {
     const LAST: KeyRemoveResult = KeyRemoveResult::NeedsConsent {
         own: OwnKey::No,
         last: true,
+        doubtful: false,
         password: None,
     };
 
@@ -458,11 +483,25 @@ mod live_tests {
             .unwrap();
         assert_eq!(printed.trim(), format!("{ED_PRINT} {RSA_PRINT} {EC_PRINT}"));
 
-        // Ключ с пробелом в конце и ключ с комментарием не в UTF-8 удаляются.
-        for index in [0, 2] {
-            let result = edit::remove(&mut user, &keys[index].id, &[], None, &ConnectionKey::None);
-            assert_eq!(result.unwrap(), KeyRemoveResult::Done, "key {index}");
-        }
+        // Ключ с пробелом в конце удаляется сразу: рядом есть обычный ключ.
+        let result = edit::remove(&mut user, &keys[0].id, &[], None, &ConnectionKey::None);
+        assert_eq!(result.unwrap(), KeyRemoveResult::Done);
+        // За ключом с комментарием не в UTF-8 останется только ключ для другого
+        // адреса: на него рассчитывать нельзя, и нужно согласие.
+        let result = edit::remove(&mut user, &keys[2].id, &[], None, &ConnectionKey::None);
+        assert_eq!(
+            result.unwrap(),
+            KeyRemoveResult::NeedsConsent {
+                own: OwnKey::No,
+                last: true,
+                doubtful: true,
+                password: None,
+            }
+        );
+        assert_eq!(listed(&mut user, None).keys.len(), 2);
+        let agreed = [KeyRisk::Last];
+        let result = edit::remove(&mut user, &keys[2].id, &agreed, None, &ConnectionKey::None);
+        assert_eq!(result.unwrap(), KeyRemoveResult::Done);
         let left = listed(&mut user, None).keys;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].fingerprint, RSA_PRINT);
@@ -547,6 +586,7 @@ mod live_tests {
             KeyRemoveResult::NeedsConsent {
                 own: OwnKey::Yes,
                 last: false,
+                doubtful: false,
                 password: None
             }
         );
@@ -626,7 +666,11 @@ mod live_tests {
             panic!("sudo without a password was not enough");
         };
         assert!(settings.pubkey && settings.strict_modes && settings.key_alone);
-        assert!(settings.password, "the tests log in by password");
+        assert_eq!(
+            settings.password,
+            Some(true),
+            "the tests log in by password"
+        );
         assert!(settings
             .key_files
             .contains(&".ssh/authorized_keys".to_string()));
@@ -642,21 +686,22 @@ mod live_tests {
         let KeySettings::Read { settings } = fwpass else {
             panic!("sudo with a password was not enough");
         };
-        assert!(!settings.pubkey && !settings.key_alone && settings.password);
+        assert!(!settings.pubkey && !settings.key_alone);
+        assert_eq!(settings.password, Some(true));
         assert!(matches!(fwadmin, KeySettings::Read { settings } if settings.pubkey));
 
         // Без верного пароля sudo настройки не выдуманы.
         assert!(matches!(
             read("fwpass", "wrong"),
             KeySettings::Unknown {
-                reason: SettingsGap::NeedsRoot,
+                reason: SettingsGap::PasswordRejected,
                 ..
             }
         ));
         assert!(matches!(
             read("fwpass", ""),
             KeySettings::Unknown {
-                reason: SettingsGap::NeedsRoot,
+                reason: SettingsGap::PasswordMissing,
                 ..
             }
         ));
