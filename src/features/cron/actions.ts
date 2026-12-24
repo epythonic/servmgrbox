@@ -6,10 +6,10 @@
 import type { CronAction, CronForecast, CronJob } from "@/shared/api/models";
 import { runLocal, runOperation } from "@/shared/api/operations";
 import { i18n } from "@/shared/i18n";
-import { describeCronFailure } from "@/shared/lib/cron-failure";
+import { cronFailureWords, describeCronFailure, isCronFailure } from "@/shared/lib/cron-failure";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { confirmAction } from "@/shared/ui/confirm";
-import { summaryText } from "./jobs";
+import { normalSchedule, summaryText } from "./jobs";
 import { ownJobs, useCron } from "./store";
 
 /** Ответ бэкенда на запись: `changed` и `gone` значат, что ничего не записано. */
@@ -26,8 +26,29 @@ export interface JobDraft {
   enabled: boolean;
 }
 
-/** Чем кончилось сохранение. */
-export type SaveOutcome = WriteAnswer | { status: "cancelled" } | { status: "failed"; error: unknown };
+/** Запись с неизвестным исходом: что отправляли и какие строки были до неё. */
+export interface UncertainSave {
+  draft: JobDraft;
+  known: ReadonlySet<string>;
+}
+
+/**
+ * Чем кончилось сохранение. `uncertain` — связь прервалась во время записи, и
+ * задача могла быть записана.
+ */
+export type SaveOutcome =
+  | WriteAnswer
+  | { status: "cancelled" }
+  | { status: "failed"; error: unknown }
+  | { status: "uncertain"; error: unknown; save: UncertainSave };
+
+/**
+ * Задача, записанная сохранением с неизвестным исходом; `null`, если в списке
+ * её нет. Это строка с тем же содержимым, которой раньше не было.
+ */
+export function landedJob(jobs: readonly CronJob[], { draft, known }: UncertainSave): CronJob | null {
+  return jobs.find((job) => !known.has(job.id) && job.enabled === draft.enabled && job.command === draft.command.trim() && job.schedule === normalSchedule(draft.schedule)) ?? null;
+}
 
 /** Абзацы объяснения ошибки: причина по коду с советом и сообщение сервера как есть. */
 export function failureLines(error: unknown): string[] {
@@ -35,8 +56,7 @@ export function failureLines(error: unknown): string[] {
   const failure = describeCronFailure(error);
   if (!failure.coded) return [failure.detail];
   return [
-    t(failure.key, { ...failure.params, field: failure.field ? t(failure.field) : "" }),
-    ...(failure.hint ? [t(failure.hint.key, failure.hint.params)] : []),
+    ...cronFailureWords(failure, t),
     ...(failure.detail ? [`${t("operations.serverMessage")}: ${failure.detail}`] : []),
   ];
 }
@@ -61,7 +81,8 @@ export function forecastSchedule(serverId: string, schedule: string): Promise<Cr
  */
 export async function saveJob(serverId: string, draft: JobDraft): Promise<SaveOutcome> {
   const cron = useCron();
-  const index = ownJobs(cron.stateOf(serverId).list).findIndex((job) => job.id === draft.id);
+  const before = ownJobs(cron.stateOf(serverId).list);
+  const index = before.findIndex((job) => job.id === draft.id);
   cron.setNotice(serverId, null);
   let outcome: SaveOutcome;
   try {
@@ -69,6 +90,7 @@ export async function saveJob(serverId: string, draft: JobDraft): Promise<SaveOu
   } catch (error) {
     // Бэкенд знает, началась ли замена, поэтому «отменено» значит «ничего не записано».
     outcome = error instanceof OperationCancelledError ? { status: "cancelled" } : { status: "failed", error };
+    if (isCronFailure(error) && error.reason === "unknown") outcome = { status: "uncertain", error, save: { draft, known: new Set(before.map((job) => job.id)) } };
   }
   await cron.refresh(serverId);
   if (outcome.status === "done") cron.follow(serverId, draft, index < 0 ? null : index);

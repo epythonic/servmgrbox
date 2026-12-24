@@ -16,7 +16,7 @@ import { failureLines, runAction } from "./actions";
 import CronActions from "./CronActions.vue";
 import CronJobDialog from "./CronJobDialog.vue";
 import CronTable from "./CronTable.vue";
-import { countJobs, jobFilters, refreshPeriodMs, serverOffset, visibleJobs } from "./jobs";
+import { countJobs, jobFilters, refreshPeriodMs, serverOffset, visibleJobs, type JobFilter } from "./jobs";
 import { useCron } from "./store";
 
 const { server } = defineProps<{
@@ -59,10 +59,16 @@ function act(action: CronAction): void {
   if (chosen.value) void runAction(server.id, chosen.value, action);
 }
 
+/** Своих задач сервер не отдал: сколько их и сколько отключено, неизвестно. */
+function incomplete(kind: JobFilter): boolean {
+  return userFailure.value !== null && (kind === "user" || kind === "disabled");
+}
+
 /** Что сказать о пустой таблице. */
 const emptyText = computed(() => {
   if (jobs.value.length && state.value.query.trim()) return t("cron.list.noMatches", { query: state.value.query.trim() });
-  if (state.value.filter === "user" || (!jobs.value.length && userFailure.value)) return t(userFailure.value ? "cron.userFailed" : "cron.list.noneOwn");
+  if (incomplete(state.value.filter) || (!jobs.value.length && userFailure.value)) return t("cron.userFailed");
+  if (state.value.filter === "user") return t("cron.list.noneOwn");
   return t(jobs.value.length ? "cron.list.noneOfKind" : "cron.list.none");
 });
 </script>
@@ -77,7 +83,7 @@ const emptyText = computed(() => {
         <SearchField v-model="query" :label="t('cron.toolbar.search')" data-cron="search" />
         <div class="toolbar" role="group" :aria-label="t('cron.toolbar.filter')">
           <AppButton v-for="kind in jobFilters" :key="kind" :pressed="state.filter === kind" :data-cron-filter="kind" @click="store.setFilter(server.id, kind)">
-            <span>{{ t(`cron.toolbar.${kind}`) }}</span><span class="muted">{{ format.number(counts[kind]) }}</span>
+            <span>{{ t(`cron.toolbar.${kind}`) }}</span><span class="muted">{{ incomplete(kind) ? t("cron.noData") : format.number(counts[kind]) }}</span>
           </AppButton>
         </div>
       </div>

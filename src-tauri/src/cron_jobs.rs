@@ -105,7 +105,10 @@ pub(crate) fn save(
     input: &CronJobInput,
     operation_id: Option<&str>,
 ) -> Result<CronWriteResult, String> {
-    if input.command.trim().is_empty() || input.command.contains(['\n', '\r', '\0']) {
+    // Края команды `job_line` обрезает, поэтому и проверяется она без них: при
+    // вставке из буфера перевод строки в конце — обычное дело.
+    let command = input.command.trim();
+    if command.is_empty() || command.contains(['\n', '\r', '\0']) {
         return Err(CronFailure::new(CronReason::Command).into_error());
     }
     if let Some(id) = &input.id {
@@ -332,6 +335,11 @@ mod live_tests {
             refusal(&input(None, "0 0 * * 7", "/never")).hint,
             Some(ScheduleHint::SundayIsZero)
         );
+        let pasted = input(Some(list().id), "0 0 * * 0", "/weekly\n");
+        assert_eq!(save(&pasted), Ok(CronWriteResult::Done));
+        assert_eq!(sh(&mut root, "crontab -l"), "0 0 * * 0 /weekly");
+        let two_lines = refusal(&input(None, "0 0 * * 0", "/a\n* * * * * /b"));
+        assert_eq!(two_lines.reason, CronReason::Command);
         let id = list().id;
         assert_eq!(act(&id, CronAction::Disable), Ok(CronWriteResult::Done));
         assert_eq!(list().run, CronRun::Disabled);

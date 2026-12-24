@@ -725,7 +725,7 @@ export interface TerminalTab {
 export type CronProgram = "debian" | "cronie" | "busybox" | "other";
 
 /** Почему cron этого сервера пропустит задачу системного файла. */
-export type CronSkipReason = "busyBox" | "fileName" | "owner" | "writable" | "executable" | "hardLinks" | "noUser" | "badLine" | "noNewline";
+export type CronSkipReason = "busyBox" | "fileName" | "owner" | "writable" | "executable" | "hardLinks" | "noUser" | "badLine" | "carriageReturn" | "noNewline";
 
 /** Пропуск задачи; `line` — строка файла, в которой дело. */
 export interface CronSkip {

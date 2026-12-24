@@ -108,4 +108,22 @@ describe("operations", () => {
     dismissResult(operations.value.results[0]?.id ?? "");
     expect(operations.value.results.length).toBe(1);
   });
+
+  it("names a refusal with a code in words, never as an object", async () => {
+    const { operations, runOperation } = await load();
+    const { setLanguage } = await import("../i18n");
+    setLanguage("en");
+    const refusals = [
+      { kind: "cronFailed", reason: "field", target: "24", detail: "", field: "hour", hint: { kind: "sundayIsZero" } },
+      { kind: "cronFailed", reason: "rejected", target: "", detail: "bad minute", field: null, hint: null },
+      { kind: "composeFailed", reason: "notFound", target: "shop", detail: "", changes: null, project: null },
+    ];
+    for (const refusal of refusals) {
+      tauri.invoke.mockImplementationOnce(() => Promise.reject(refusal));
+      await expect(runOperation("run_cron_action", { serverId: "a" })).rejects.toBeDefined();
+    }
+    const messages = operations.value.results.map((result) => JSON.stringify(result)).join(" ");
+    expect(messages).not.toContain("[object Object]");
+    for (const words of ["“hour” field is not valid: 24", "knows Sunday only as 0", "bad minute", "shop"]) expect(messages).toContain(words);
+  });
 });

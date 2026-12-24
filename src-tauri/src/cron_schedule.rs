@@ -8,7 +8,7 @@
 //! Модуль ничего не знает о сервере и часовых поясах: время он получает и
 //! возвращает по местным часам сервера.
 
-use chrono::{Datelike, Days, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Datelike, Days, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 
 /// Сколько дней искать запуск. Восьми лет хватает для 29 февраля даже через
@@ -477,11 +477,19 @@ impl CronSchedule {
             (_, [day]) if every_month && self.both_days && every_weekday => {
                 CronSummary::Monthly { day: *day, times }
             }
-            ([month], [day]) if self.both_days && every_weekday => CronSummary::Yearly {
-                month: *month,
-                day: *day,
-                times,
-            },
+            // Даты, которой не бывает, словами не назвать: 31 февраля показалось
+            // бы как 2 марта. Год взят високосный.
+            ([month], [day])
+                if self.both_days
+                    && every_weekday
+                    && NaiveDate::from_ymd_opt(2024, *month, *day).is_some() =>
+            {
+                CronSummary::Yearly {
+                    month: *month,
+                    day: *day,
+                    times,
+                }
+            }
             _ => CronSummary::Custom,
         }
     }
@@ -805,6 +813,14 @@ mod tests {
                     times: nine,
                 },
             ),
+            (
+                "0 0 29 2 *",
+                Yearly {
+                    month: 2,
+                    day: 29,
+                    times: vec![0],
+                },
+            ),
             ("@reboot", AtStart),
         ] {
             assert_eq!(of(schedule, CronKind::Debian), summary, "{schedule}");
@@ -818,6 +834,8 @@ mod tests {
             "* 9 * * *",
             "0 9 1,15 * *",
             "0 9 * 6 *",
+            "0 0 31 2 *",
+            "0 0 31 4 *",
         ] {
             assert_eq!(of(odd, CronKind::Debian), Custom, "{odd}");
             assert_eq!(of(odd, CronKind::BusyBox), Custom, "{odd}");

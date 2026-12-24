@@ -19,6 +19,7 @@
 #                   exec      файл исполняемый,
 #                   links     у файла есть другие имена,
 #                   nonewline последняя строка без перевода строки,
+#                   crN       строка N пуста, но в ней есть возврат каретки,
 #                   cut       показано только начало,
 #                   или `-`, если ничего;
 #   unread PATH     прочитать нельзя;
@@ -88,6 +89,9 @@ LS
   [ "$links" = 1 ] || facts=$facts,links
   [ -z "$(tail -c 1 "$file" 2>/dev/null)" ] || facts=$facts,nonewline
   [ -z "$(tail -c +$((limit + 1)) "$file" 2>/dev/null | head -c 1 | tr '\0\n' 'xx')" ] || facts=$facts,cut
+  # Построчно возврат каретки до приложения не доходит, а cron на нём спотыкается.
+  empty=$(awk '/^[ \t]*\r/ { print NR; exit }' "$file" 2>/dev/null)
+  [ -z "$empty" ] || facts=$facts,cr$empty
   facts=${facts#,}
   number=$((number + 1))
   part "file $number ${facts:--} $shown"

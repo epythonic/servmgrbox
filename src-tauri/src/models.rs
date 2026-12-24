@@ -887,6 +887,8 @@ pub(crate) enum CronSkipReason {
     NoUser,
     /// Строка негодна. В Debian из-за неё пропускается весь файл.
     BadLine,
+    /// Пустая на вид строка содержит возврат каретки: файл сохранён в Windows.
+    CarriageReturn,
     /// После последней строки нет перевода строки.
     NoNewline,
 }

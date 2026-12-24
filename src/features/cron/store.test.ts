@@ -237,6 +237,24 @@ describe("cron form", () => {
     expect(await cancelled).toEqual({ status: "cancelled" });
   });
 
+  it("finds out whether a write cut off by the connection went through", async () => {
+    const { saveJob, landedJob } = await setup(job("/a"), job("/a --new", "0 3 * * *", { id: "user:twin" }));
+    const cut = saveJob("a", draft);
+    await settle();
+    const error = { kind: "cronFailed", reason: "unknown", target: "", detail: "socket closed", field: null, hint: null };
+    await refuse("save_cron_job", error);
+    await answer("list_cron_jobs", listing(job("/a")));
+    const outcome = await cut;
+    if (outcome.status !== "uncertain") throw new Error(outcome.status);
+    expect(outcome.error).toEqual(error);
+    const twin = job("/a --new", "0 3 * * *", { id: "user:twin" });
+    const written = job("/a --new", "0 3 * * *", { id: "user:written" });
+    // Такая же строка, стоявшая там и раньше, записи не доказывает.
+    expect(landedJob([job("/a"), twin], outcome.save)).toBeNull();
+    expect(landedJob([twin, written], outcome.save)?.id).toBe("user:written");
+    expect(landedJob([job("/a --new", "0 3 * * *", { id: "user:off", enabled: false })], outcome.save)).toBeNull();
+  });
+
   it("asks for the next runs by the clock and the program of this server", async () => {
     const { forecastSchedule } = await setup();
     const wanted = forecastSchedule("a", "@daily");

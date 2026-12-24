@@ -11,7 +11,7 @@ import { holdNavigation } from "@/shared/lib/navigation-lock";
 import AppButton from "@/shared/ui/AppButton.vue";
 import { confirmAction } from "@/shared/ui/confirm";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
-import { failureLines, forecastSchedule, saveJob } from "./actions";
+import { failureLines, forecastSchedule, landedJob, saveJob, type UncertainSave } from "./actions";
 import { cutsAtPercent, escapePercent, normalSchedule, presets, serverOffset } from "./jobs";
 import SchedulePreview from "./SchedulePreview.vue";
 import { ownJobs, useCron } from "./store";
@@ -30,7 +30,9 @@ const list = computed(() => store.stateOf(serverId).list);
 const program = computed(() => list.value?.program ?? "other");
 
 /** Задача, какой она была при открытии: список может смениться под формой. */
-const original = { id: job?.id ?? null, schedule: job?.schedule ?? presets.hourly, command: job?.command ?? "", enabled: job?.enabled ?? true };
+const original = { schedule: job?.schedule ?? presets.hourly, command: job?.command ?? "", enabled: job?.enabled ?? true };
+/** Какую задачу заменит сохранение; `null` — добавит новую. */
+const target = ref(job?.id ?? null);
 const schedule = ref(original.schedule);
 const command = ref(original.command);
 const enabled = ref(original.enabled);
@@ -39,16 +41,20 @@ const field = useTemplateRef("field");
 const dirty = computed(() => schedule.value !== original.schedule || command.value !== original.command || enabled.value !== original.enabled);
 const saving = ref(false);
 const problem = shallowRef<readonly string[]>([]);
+/** Связь прервалась во время записи: задача могла быть записана. */
+const uncertain = shallowRef<UncertainSave | null>(null);
+/** Она записана: в списке появилась строка с отправленным содержимым. */
+const landed = computed(() => uncertain.value && landedJob(ownJobs(list.value), uncertain.value));
 /** Сервер ответил, что изменяемой строки больше нет. */
 const lost = ref(false);
 /** Изменяемой задачи нет и в свежем списке: сохранить набранное можно только новой. */
-const gone = computed(() => lost.value || (original.id !== null && !saving.value && list.value?.userFailure === null && !ownJobs(list.value).some((own) => own.id === original.id)));
+const gone = computed(() => lost.value || (target.value !== null && !saving.value && list.value?.userFailure === null && !ownJobs(list.value).some((own) => own.id === target.value)));
 
 const forecast = shallowRef<CronForecast | null>(null);
 /** Почему расписание не принято; `null`, если оно годится. */
 const refusal = shallowRef<unknown>(null);
 /** Расписание прежнее: сервер его уже принял, даже если приложение не понимает. */
-const kept = computed(() => original.id !== null && !gone.value && normalSchedule(schedule.value) === original.schedule);
+const kept = computed(() => target.value !== null && !gone.value && normalSchedule(schedule.value) === original.schedule);
 const multiline = computed(() => /[\r\n]/u.test(command.value.trim()));
 
 let release: (() => void) | undefined;
@@ -67,11 +73,37 @@ watch(schedule, async (text) => {
   }
 }, { immediate: true });
 
+// Список может перечитаться и позже, по расписанию экрана. Если текст с тех пор
+// изменили, форма остаётся и правит уже записанную задачу.
+watch(landed, (written) => {
+  if (!written || !uncertain.value) return;
+  const { draft } = uncertain.value;
+  uncertain.value = null;
+  store.select(serverId, written.id);
+  if (draft.schedule === schedule.value && draft.command === command.value && draft.enabled === enabled.value) {
+    emit("close");
+    return;
+  }
+  target.value = written.id;
+  problem.value = [];
+}, { flush: "sync" });
+
 /** Закрывает форму; набранное без спроса не пропадает. */
 async function close(): Promise<void> {
   if (saving.value) return;
   const agreed = !dirty.value || await confirmAction({ title: t("cron.confirm.closeTitle"), text: [t("cron.confirm.closeText")], confirmLabel: t("cron.confirm.close"), cancelLabel: t("cron.confirm.back") });
   if (agreed) emit("close");
+}
+
+/**
+ * Перечитывает список после записи с неизвестным исходом: повтор вслепую записал
+ * бы задачу дважды. Отвечает, можно ли отправлять ещё раз.
+ */
+async function reread(): Promise<boolean> {
+  saving.value = true;
+  await store.refresh(serverId);
+  saving.value = false;
+  return uncertain.value !== null && store.stateOf(serverId).error === null;
 }
 
 /** Отправляет набранное, если оно годится; о задаче, которая никогда не запустится, сначала спрашивает. */
@@ -87,14 +119,16 @@ async function submit(): Promise<void> {
     confirmLabel: t("cron.confirm.neverSave"),
     cancelLabel: t("cron.confirm.back"),
   }))) return;
-  const id = gone.value ? null : original.id;
+  if (uncertain.value && !(await reread())) return;
+  const id = gone.value ? null : target.value;
   saving.value = true;
   problem.value = [];
   const outcome = await saveJob(serverId, { id, schedule: schedule.value, command: command.value, enabled: enabled.value });
+  uncertain.value = outcome.status === "uncertain" ? outcome.save : null;
   saving.value = false;
   if (outcome.status === "done") emit("close");
   else if (outcome.status === "gone") lost.value = true;
-  else if (outcome.status === "failed") problem.value = failureLines(outcome.error);
+  else if (outcome.status === "failed" || outcome.status === "uncertain") problem.value = failureLines(outcome.error);
   else problem.value = [t(outcome.status === "changed" ? "cron.outcome.formChanged" : "cron.outcome.cancelled")];
 }
 </script>

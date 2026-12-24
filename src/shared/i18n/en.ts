@@ -850,6 +850,7 @@ export const en: Messages = {
     failed: "Could not read the list of jobs",
     add: "New job",
     userFailed: "Could not read your own jobs",
+    noData: "no data",
     userFailedNote: "Until the crontab is read, jobs cannot be added or changed: writing could erase what is in it.",
     notRunning: "The cron program is not running on this server: no job will run until it is started.",
     unread: "Cannot be read, so the jobs in it are not shown: {paths}",
@@ -925,6 +926,7 @@ export const en: Messages = {
       hardLinks: "hard link",
       noUser: "no such user, line {line}",
       badLine: "error in line {line}",
+      carriageReturn: "Windows line ending, line {line}",
       noNewline: "end of file",
     },
     skipText: {
@@ -936,6 +938,7 @@ export const en: Messages = {
       executable: "Cron on this server does not read executable files. Mode 644 will do: {path}",
       noUser: "Line {line} of {path} names a user that does not exist on this server. On Debian one such line stops the whole file.",
       badLine: "Cron does not understand line {line} of {path}. On Debian one such line stops the whole file.",
+      carriageReturn: "{path} was saved with Windows line endings: the empty line {line} holds a carriage return. Cron on this server stops at it and does not run the whole file.",
       noNewline: "{path} ends without a newline, and cron does not accept its last line. On Debian this stops the whole file.",
     },
     actions: {

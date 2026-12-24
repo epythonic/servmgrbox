@@ -21,6 +21,9 @@
 | исполняемый файл | да | нет | — |
 | `-` перед расписанием | пропадает весь файл | да | — |
 | пользователя нет на сервере | пропадает весь файл | пропадает строка | — |
+| строка кончается именем пользователя, без пробела и команды | пропадает весь файл | пропадает строка | — |
+| строки с CRLF | да | да | — |
+| пустая строка с возвратом каретки | пропадает весь файл | да | — |
 | негодная строка в файле | пропадает весь файл | пропадает строка | — |
 | `x.rpmsave`, `x.rpmorig`, `x.rpmnew`, `x~`, `.x`, `#x` | нет | нет | — |
 | ссылка на файл root | да | да | — |
@@ -70,7 +73,7 @@ CronJob       { id, origin: { kind: "user" } | { kind: "system", path, line },
                 user, schedule, summary, command, enabled, run: CronRun }
 CronRun       next { at } | atStart | never | otherZone { zone } | disabled
               | skipped { skip: { reason, line? } } | unknown
-CronSkip      busyBox | fileName | owner | writable | executable | hardLinks | noUser | badLine | noNewline
+CronSkip      busyBox | fileName | owner | writable | executable | hardLinks | noUser | badLine | carriageReturn | noNewline
 CronSummary   everyMinute | everyMinutes { step } | hourly { minute } | everyHours { step, minute }
               | daily { times } | weekly { days, times } | monthly { day, times }
               | yearly { month, day, times } | atStart | custom
@@ -147,6 +150,7 @@ src/features/cron/
 - [Разбор расписаний строже, чем у cron] → негодной строка называется, только если её точно отклонит программа этого сервера.
 - [Описание словами может разойтись с правилами BusyBox] → описание считается из тех же полей, что прогноз; `*/2` в днях месяца остаётся `custom`.
 - [Прогноз ошибается на час после перевода часов] → известное ограничение, остаётся.
+- [Связь прервалась во время записи] → форма ищет в списке строку, которой раньше не было, с отправленным содержимым. Нашлась — задача записана. Повторная отправка сначала перечитывает список.
 - [Форма после `changed` повторяет запись] → запись снова сверяет crontab и строку: перезаписать чужое она не может.
 
 ## План миграции

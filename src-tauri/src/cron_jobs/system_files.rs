@@ -88,6 +88,12 @@ impl SystemFile<'_> {
         if self.is("links") {
             return whole(CronSkipReason::HardLinks);
         }
+        let carriage_return = self.facts.iter().find_map(|fact| {
+            Some(CronSkip {
+                reason: CronSkipReason::CarriageReturn,
+                line: Some(fact.strip_prefix("cr")?.parse().ok()?),
+            })
+        });
         let broken = self
             .whole_lines()
             .iter()
@@ -98,7 +104,12 @@ impl SystemFile<'_> {
                     line: Some(index + 1),
                 })
             });
-        broken.or_else(|| {
+        // Называется первая из негодных строк: с неё и начнут чинить.
+        let first = broken
+            .into_iter()
+            .chain(carriage_return)
+            .min_by_key(|skip| skip.line);
+        first.or_else(|| {
             self.unfinished_line().map(|line| CronSkip {
                 reason: CronSkipReason::NoNewline,
                 line: Some(line),
@@ -109,8 +120,8 @@ impl SystemFile<'_> {
     /// Почему cron не примет эту строку; `None`, если примет или это не ясно.
     /// Cron из Debian из-за такой строки бросает весь файл, cronie — только её.
     fn fault(&self, line: &str, kind: CronKind) -> Option<CronSkipReason> {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || assignment(line.as_bytes()).is_some() {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') || assignment(text.as_bytes()).is_some() {
             return None;
         }
         // После расписания нет даже пользователя.
@@ -118,6 +129,11 @@ impl SystemFile<'_> {
             return Some(CronSkipReason::BadLine);
         };
         if is_hopeless(&schedule, kind) {
+            return Some(CronSkipReason::BadLine);
+        }
+        // Пустую команду cron принимает, но имя пользователя должно кончаться
+        // пробелом.
+        if !rest.iter().any(u8::is_ascii_whitespace) && !line.ends_with([' ', '\t']) {
             return Some(CronSkipReason::BadLine);
         }
         let user = rest.split(u8::is_ascii_whitespace).next()?;
@@ -312,7 +328,16 @@ mod tests {
         };
         let is_broken = |line| file.fault(line, CronKind::Debian).is_some();
         assert_eq!(file.fault("-* * * * * root /x", CronKind::Cronie), None);
+        // Файл из Windows: пустая строка с возвратом каретки.
+        let windows = ["* * * * * root /a", "", "* * * * * root"];
+        let returned = Some((CarriageReturn, Some(2)));
+        assert_eq!(run(CronKind::Debian, &["cr2"], &windows), [returned]);
+        assert_eq!(run(CronKind::Cronie, &["cr2"], &windows), [None]);
+        let without_command = Some((BadLine, Some(3)));
+        assert_eq!(run(CronKind::Debian, &["cr7"], &windows), [without_command]);
+
         for fine in [
+            "* * * * * root ",
             "A = b",
             "\tMAILTO=\"\"",
             "  # note",
@@ -323,6 +348,7 @@ mod tests {
         }
         for broken in [
             "* * * * *",
+            "* * * * * root",
             "@daily",
             "@fortnightly root /x",
             "-* * * * * root /x",

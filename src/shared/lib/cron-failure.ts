@@ -36,6 +36,17 @@ export type CronFailureText =
   /** Причина без кода: её текст показывается как есть. */
   | { coded: false; detail: string };
 
+/** Перевод по ключу словаря. */
+type Translate = (key: string, params: Record<string, string>) => string;
+
+/** Причина с названием поля и совет, если он есть, — предложениями. */
+export function cronFailureWords(failure: Extract<CronFailureText, { coded: true }>, t: Translate): string[] {
+  return [
+    t(failure.key, { ...failure.params, field: failure.field ? t(failure.field, {}) : "" }),
+    ...(failure.hint ? [t(failure.hint.key, failure.hint.params)] : []),
+  ];
+}
+
 /** Превращает ошибку чтения или изменения crontab в то, что показывает экран. */
 export function describeCronFailure(error: unknown): CronFailureText {
   if (!isCronFailure(error)) return { coded: false, detail: errorText(error) };

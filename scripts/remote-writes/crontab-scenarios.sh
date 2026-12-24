@@ -175,7 +175,10 @@ echo '* * * * * root /x' >$W/target; ln -s $W/target /etc/cron.d/link
 ln -s $W/target /etc/cron.d/theirs; chown -h 1000 /etc/cron.d/theirs
 f long; awk 'BEGIN { for (i = 0; i < 20000; i++) print "# 0123456789012" }' >>/etc/cron.d/long
 sh $L M files >$W/listing
-for want in plain:- group:writable other:writable exec:exec owner:owner,linkowner hard:links empty:- link:- theirs:linkowner long:cut; do
+printf '* * * * * root /x\r\n \r\n* * * * * root /y\n' >/etc/cron.d/windows
+printf 'A=b\r\n* * * * * root /x\r\n' >/etc/cron.d/crlf
+sh $L M files >$W/listing
+for want in windows:cr2 crlf:- plain:- group:writable other:writable exec:exec owner:owner,linkowner hard:links empty:- link:- theirs:linkowner long:cut; do
   expect "${want%%:*}" "${want#*:}" "$(facts "/etc/cron.d/${want%%:*}")"
 done
 printf '@daily nosuchuser /x\n* * * * * root /y\n# * * * * * noone /z\n* * * * * -u /q\n' >/etc/cron.d/users

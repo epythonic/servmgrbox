@@ -13,6 +13,7 @@ export const refreshPeriodMs = 30_000;
 
 /** Отборы в порядке показа. */
 export const jobFilters = ["all", "user", "system", "disabled"] as const;
+/** Отбор задач по виду. */
 export type JobFilter = (typeof jobFilters)[number];
 
 /** Готовые расписания формы; подписи лежат в `cron.preset`. */

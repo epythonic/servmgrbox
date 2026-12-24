@@ -543,7 +543,7 @@
         "30 6 * * 1": { summary: { kind: "weekly", days: [1], times: [390] }, runs: ["2026-12-28T06:30:00+03:00", "2027-01-04T06:30:00+03:00", "2027-01-11T06:30:00+03:00"] },
         "0 9 * * 1-5": { summary: { kind: "weekly", days: [1, 2, 3, 4, 5], times: [540] }, runs: ["2026-12-25T09:00:00+03:00", "2026-12-28T09:00:00+03:00", "2026-12-29T09:00:00+03:00"] },
         "@reboot": { summary: { kind: "atStart" }, run: { kind: "atStart" }, runs: [] },
-        "0 0 31 2 *": { summary: { kind: "yearly", month: 2, day: 31, times: [0] }, run: { kind: "never" }, runs: [] },
+        "0 0 31 2 *": { summary: { kind: "custom" }, run: { kind: "never" }, runs: [] },
       };
       if (schedule === "5/15 * * * *") throw { kind: "cronFailed", reason: "field", target: "5/15", detail: "", field: "minute", hint: { kind: "stepNeedsRange", suggestion: "5-59/15" } };
       if (schedule.trim().split(/\s+/).length !== 5 && !known[schedule]) throw { kind: "cronFailed", reason: "fieldCount", target: "", detail: "", field: null, hint: null };

@@ -2768,6 +2768,10 @@
     check("cron: a stopped program is told about", page.text(at("not-running")).includes("no job will run"), page.text(at("not-running")));
     check("cron: a file that cannot be read is named", page.text(at("unread")).includes("/etc/cron.d/secret"));
     check("cron: a crontab that cannot be read does not look empty", page.text(at("user-failed")).includes("did not give out the crontab") && page.text(at("user-failed")).includes("<b>must</b>") && page.count(`${at("user-failed")} b`) === 0 && shown().length === 4, page.text(at("user-failed")));
+    check("cron: what the server did not give out is not counted as zero", page.texts("[data-cron-filter]").join(" ") === "All4 Mineno data System4 Disabledno data", page.texts("[data-cron-filter]").join(" "));
+    await page.click('[data-cron-filter="disabled"]');
+    check("cron: and an empty filter does not claim there are none", page.text(at("empty")).includes("Could not read your own jobs"), page.text(at("empty")));
+    await page.click('[data-cron-filter="all"]');
     check("cron: and nothing can be added to it", page.attr(at("add"), "disabled") !== null);
     Object.assign(server.cron, { daemon: "hidden", unread: [], userFailure: null, jobs: own });
     await refresh();
@@ -2788,7 +2792,7 @@
     check("cron: a ready-made schedule fills the field", page.value(at("form-schedule")) === "0 9 * * 1-5" && page.attr('[data-cron-preset="workdays"]', "aria-pressed") === "true");
     await type("0 0 31 2 *");
     await submitForm();
-    check("cron: a job that will never run asks first", page.text(at("instead")).includes("never run") && question().includes("0 0 31 2 *"), question());
+    check("cron: a job that will never run asks first", page.text(at("instead")).includes("never run") && page.count(at("words")) === 0 && question().includes("0 0 31 2 *"), question());
     await page.click('[data-shell="confirm-no"]');
     check("cron: declining sends nothing and keeps the form", formOpen() && server.argsOf("save_cron_job").length === saves);
     await type("30 6 * * 1", "tar cf /b/$(date +%F).tar /srv");
@@ -2826,6 +2830,26 @@
     check("cron: a job that is gone is not overwritten, and the text stays", page.count(at("gone")) === 1 && page.value(at("form-command")) === "/usr/bin/backup --fast" && page.text(at("submit")).trim() === "Add as a new job", page.text(at("submit")));
     await submitForm();
     check("cron: it can be added as a new job", !formOpen() && lastSave().id === null && shown().includes("/usr/bin/backup --fast"), shown().join(" | "));
+
+    // Связь прервалась во время записи, а запись прошла: второй такой задачи не появится.
+    const cutOff = (input) => { server.cron.jobs.push(server.cronJob(input.command.trim(), input.schedule)); throw server.cronFailure("unknown", { detail: "socket closed" }); };
+    await page.click(at("add"));
+    await type("30 6 * * 1", "/usr/bin/once\n");
+    check("cron: a line break after the command is not a second line", page.count(at("multiline")) === 0 && page.attr(at("submit"), "disabled") === null);
+    server.next.save_cron_job = ({ input }) => cutOff(input);
+    await submitForm();
+    check("cron: a write cut off by the connection is found in the list", !formOpen() && page.text(at("selected")) === "/usr/bin/once" && shown().filter((name) => name === "/usr/bin/once").length === 1, page.text(at("problem")));
+
+    // То же, но список сразу прочитать не удалось: повтор сначала смотрит, что на сервере.
+    await page.click(at("add"));
+    await type("30 6 * * 1", "/usr/bin/twice");
+    server.next.save_cron_job = ({ input }) => cutOff(input);
+    server.next.list_cron_jobs = () => { throw { kind: "message", message: "Remote command timed out" }; };
+    await submitForm();
+    check("cron: an unknown outcome keeps the form and claims nothing", formOpen() && page.text(at("problem")).includes("not known whether the crontab changed") && page.count(at("gone")) === 0, page.text(at("problem")));
+    const sentOnce = server.argsOf("save_cron_job").length;
+    await submitForm();
+    check("cron: another try finds the job instead of writing it twice", !formOpen() && server.argsOf("save_cron_job").length === sentOnce && page.text(at("selected")) === "/usr/bin/twice", page.text(at("selected")));
 
     // Действия с задачей: выбор остаётся на ней, удаление спрашивает.
     await page.click(row("/opt/warm-up"));

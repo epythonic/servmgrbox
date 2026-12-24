@@ -49,11 +49,15 @@ pub(super) fn parse_listing(output: &str, mark: &str) -> ServerCron {
         .filter_map(|(name, lines)| {
             let mut words = name.strip_prefix("file ")?.splitn(3, ' ');
             let number = words.next()?.parse::<usize>().ok()?;
-            let facts = words.next()?.split(',').collect();
+            let facts = words.next()?.split(',').collect::<Vec<_>>();
             let path = words.next()?;
             // Скрипт дописывает к файлу перевод строки; у файла, который им
-            // кончается, получается лишняя пустая строка.
-            let lines = lines.strip_suffix(&[""]).unwrap_or(lines);
+            // кончается, получается лишняя пустая строка. У остальных последняя
+            // строка своя, даже если в ней один возврат каретки.
+            let lines = match lines.as_slice() {
+                [own @ .., ""] if !facts.contains(&"nonewline") => own,
+                all => all,
+            };
             Some((
                 number,
                 SystemFile {
@@ -316,6 +320,18 @@ mod tests {
                 }
             }
         ));
+    }
+
+    /// После задачи стоит одинокий возврат каретки без перевода строки: последняя
+    /// строка — он, а не задача.
+    #[test]
+    fn a_lone_carriage_return_is_the_last_line() {
+        let of = |program| {
+            let text = "M file 1 nonewline,cr2 /etc/crontab\n* * * * * root /a\n\r\n";
+            server("2026-12-23T23:30:00+0300", program, text).listed_system_jobs()
+        };
+        assert!(matches!(of("cronie")[0].run, CronRun::Next { .. }));
+        assert!(matches!(of("debian")[0].run, CronRun::Skipped { .. }));
     }
 
     /// Форма видит три запуска от нынешнего времени сервера.
