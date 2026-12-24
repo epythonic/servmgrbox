@@ -721,16 +721,106 @@ export interface TerminalTab {
   closed?: boolean;
 }
 
+/** Программа cron сервера; `other` — не узнана. */
+export type CronProgram = "debian" | "cronie" | "busybox" | "other";
+
+/** Почему cron этого сервера пропустит задачу системного файла. */
+export type CronSkipReason = "busyBox" | "fileName" | "owner" | "writable" | "hardLinks" | "badLine" | "noNewline";
+
+/** Пропуск задачи; `line` — строка файла, в которой дело. */
+export interface CronSkip {
+  reason: CronSkipReason;
+  line: number | null;
+}
+
+/** Описание расписания. Время суток — в минутах от полуночи, воскресенье — `0`, январь — `1`. */
+export type CronSummary =
+  | { kind: "everyMinute" }
+  | { kind: "everyMinutes"; step: number }
+  | { kind: "hourly"; minute: number }
+  | { kind: "everyHours"; step: number; minute: number }
+  | { kind: "daily"; times: number[] }
+  | { kind: "weekly"; days: number[]; times: number[] }
+  | { kind: "monthly"; day: number; times: number[] }
+  | { kind: "yearly"; month: number; day: number; times: number[] }
+  /** Вместе с программой cron. */
+  | { kind: "atStart" }
+  /** Словами не описывается. */
+  | { kind: "custom" };
+
+/** Когда задача запустится. */
+export type CronRun =
+  /** Время по часам сервера, RFC 3339 с его смещением. */
+  | { kind: "next"; at: string }
+  | { kind: "atStart" }
+  /** Такой даты не бывает. */
+  | { kind: "never" }
+  /** Задача идёт по поясу из файла, а не по часам сервера. */
+  | { kind: "otherZone"; zone: string }
+  | { kind: "disabled" }
+  | { kind: "skipped"; skip: CronSkip }
+  /** Расписание не понято или часы сервера не прочитаны. */
+  | { kind: "unknown" };
+
+/** Задача cron. Менять можно только задачи из crontab пользователя. */
 export interface CronJob {
   id: string;
-  source: string;
+  origin: { kind: "user" } | { kind: "system"; path: string; line: number };
   user: string;
   schedule: string;
+  summary: CronSummary;
   command: string;
   enabled: boolean;
-  humanSchedule: string;
-  nextRun?: string;
-  editable: boolean;
+  run: CronRun;
+}
+
+/** Список задач и всё, без чего его легко понять неверно. */
+export interface CronList {
+  /** Часы сервера, RFC 3339 с его смещением. */
+  clock: string | null;
+  program: CronProgram;
+  /** Работает ли программа cron; `hidden` — чужие процессы не видны. */
+  daemon: "running" | "absent" | "hidden";
+  jobs: CronJob[];
+  /** Почему не прочитан crontab пользователя; тогда его задач в списке нет. */
+  userFailure: Omit<CronFailure, "kind"> | null;
+  /** Системные файлы, которые нельзя прочитать. */
+  unread: string[];
+  /** Файлы, показанные не целиком. */
+  cut: string[];
+}
+
+/** Ближайшие запуски расписания, которое ещё не сохранено. */
+export interface CronForecast {
+  summary: CronSummary;
+  run: CronRun;
+  /** До трёх запусков подряд. */
+  runs: string[];
+}
+
+/** Что сделать с задачей пользователя. */
+export type CronAction = "enable" | "disable" | "delete";
+
+/** Поле расписания. */
+export type CronField = "minute" | "hour" | "dayOfMonth" | "month" | "dayOfWeek";
+
+/** Почему crontab не прочитан или не изменён. */
+export type CronReason =
+  | "fieldCount" | "nickname" | "field" | "command" | "notText" | "readOnly" | "noCrontab" | "unreadable"
+  | "tooLarge" | "missingTool" | "notSent" | "rejected" | "restored" | "damaged" | "unknown";
+
+/** Отказ в чтении или изменении crontab. */
+export interface CronFailure {
+  kind: "cronFailed";
+  reason: CronReason;
+  /** Значение, на которое указывает причина; пусто, если его нет. */
+  target: string;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
+  /** Поле расписания; есть только у `field`. */
+  field: CronField | null;
+  /** Совет к частой ошибке в поле. */
+  hint: { kind: "sundayIsZero" } | { kind: "stepNeedsRange"; suggestion: string } | null;
 }
 
 export interface PackageInfo {

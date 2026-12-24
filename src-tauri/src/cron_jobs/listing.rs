@@ -180,19 +180,6 @@ pub(super) fn forecast(timing: &CronTiming, clock: Option<&str>, elapsed: u32) -
     }
 }
 
-/// Словесное описание распространённых расписаний для прежнего экрана.
-pub(super) fn human_cron(value: &str) -> String {
-    match value.trim() {
-        "* * * * *" => "Every minute",
-        "0 * * * *" => "Every hour",
-        "0 0 * * *" => "Every day at midnight",
-        "0 0 * * 0" => "Every Sunday at midnight",
-        "0 0 1 * *" => "On the first day of every month",
-        _ => "Custom schedule",
-    }
-    .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

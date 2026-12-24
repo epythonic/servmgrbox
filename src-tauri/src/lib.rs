@@ -416,20 +416,6 @@ fn duplicate_server(
     Ok(state.store.duplicate_server(&server_id)?)
 }
 
-/// Список задач cron для прежнего экрана.
-#[tauri::command(async)]
-fn get_cron_jobs(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<Vec<LegacyCronJob>, AppError> {
-    Ok(cron_jobs::legacy_list(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
-}
-
 /// Задачи подключённого пользователя и системные задачи.
 #[tauri::command(async)]
 fn list_cron_jobs(
@@ -493,18 +479,6 @@ fn run_cron_action(
         action,
         operation_id.as_deref(),
     )?)
-}
-
-/// То же для прежнего экрана.
-#[tauri::command(async)]
-fn cron_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    id: String,
-    action: CronAction,
-    operation_id: Option<String>,
-) -> Result<CronWriteResult, AppError> {
-    run_cron_action(state, server_id, id, action, operation_id)
 }
 
 #[tauri::command(async)]
@@ -2058,12 +2032,10 @@ pub fn run() {
             list_services,
             read_service,
             run_service_action,
-            get_cron_jobs,
             list_cron_jobs,
             forecast_cron_schedule,
             save_cron_job,
             run_cron_action,
-            cron_action,
             get_packages,
             get_package_details,
             package_action,

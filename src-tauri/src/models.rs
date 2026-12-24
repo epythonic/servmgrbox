@@ -967,21 +967,6 @@ pub enum CronAction {
     Delete,
 }
 
-/// Задача в том виде, в каком её ждёт прежний экран; уходит вместе с ним.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyCronJob {
-    pub id: String,
-    pub source: String,
-    pub user: String,
-    pub schedule: String,
-    pub command: String,
-    pub enabled: bool,
-    pub human_schedule: String,
-    pub next_run: Option<String>,
-    pub editable: bool,
-}
-
 /// Новая задача (без `id`) или правка существующей.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -325,48 +325,21 @@
     check("keys: adding sends the text of the key", lastKeyCall().action === "add" && typeof lastKeyCall().key === "string");
   }
 
-  const cronForm = 'form[data-form="cron"]';
-  const cronField = (name) => $(`${cronForm} [name="${name}"]`)?.value;
-
-  async function cronScenarios() {
-    fake.cron = [{ id: "user:c1", source: "crontab", user: "root", schedule: "0 2 * * *", command: "/usr/bin/backup", enabled: true, humanSchedule: "At 02:00", editable: true }];
+  /** Строка задачи cron в таблице и её действия на общей странице. */
+  const cronRow = (command) => `[data-cron-row="${command}"]`;
+  /** Открывает «Cron» с двумя включёнными задачами. */
+  const showCron = async () => {
+    fake.cron.jobs = [fake.cronJob("/usr/bin/backup"), fake.cronJob("/usr/bin/rotate", "0 3 * * *")];
     await openSection("cron");
-    check("cron: job listed", count("[data-cron-edit]") === 1);
-
-    fake.next.cron_action = () => ({ status: "gone" });
-    fake.cron = [{ ...fake.cron[0], id: "user:c2", schedule: "0 3 * * *", humanSchedule: "At 03:00" }];
-    await click('[data-cron-action="disable"]');
-    check("cron: stale job -> reason shown", text(".error-state").includes("no longer in the crontab"), text(".error-state"));
-    check("cron: list reloaded to the server's version", count('[data-cron-edit="user:c2"]') === 1 && count('[data-cron-edit="user:c1"]') === 0);
-
-    // Ошибка ввода: форма остаётся открытой с тем, что набрано.
-    await click('[data-cron-edit="user:c2"]');
-    await fill(`${cronForm} [name="schedule"]`, "0 3 * * 0");
-    await fill(`${cronForm} [name="command"]`, "/usr/local/bin/long-command --with many --flags");
-    fake.next.save_cron_job = () => { throw { kind: "message", message: "Use 7 for Sunday in the day-of-week field" }; };
-    await submit(cronForm);
-    check("cron: a rejected schedule keeps the form open", Boolean($(cronForm)));
-    check("cron: the typed schedule and command are still there", cronField("schedule") === "0 3 * * 0" && cronField("command") === "/usr/local/bin/long-command --with many --flags", `${cronField("schedule")} | ${cronField("command")}`);
-    check("cron: the reason is shown inside the form", text(`${cronForm} .inline-error`).includes("Use 7 for Sunday"), text(`${cronForm} .inline-error`));
-
-    // Crontab изменился на сервере: форма закрывается, список перечитан.
-    fake.next.save_cron_job = () => ({ status: "changed" });
-    await submit(cronForm);
-    await until(() => !$(cronForm), "the cron form to close");
-    check("cron: 'crontab changed' closes the form and shows the reason", text(".error-state").includes("crontab changed on the server"), text(".error-state"));
-    check("cron: the form sent what was typed", fake.argsOf("save_cron_job").at(-1).input.schedule === "0 3 * * 0");
-
-    // Новая форма не наследует текст и ошибку прежней.
-    await click('[data-action="new-cron"]');
-    check("cron: a new form starts clean", cronField("command") === "" && count(`${cronForm} .inline-error`) === 0, cronField("command"));
-    await click(`${cronForm} [data-action="close-modal"]`);
-
-    const before = fake.argsOf("cron_action").length;
-    await click('[data-cron-action="delete"]');
-    check("cron: delete asks for confirmation", text("[data-app-dialog] h2").includes("Delete cron job"));
-    await declineDialog();
-    check("cron: declining sends nothing", fake.argsOf("cron_action").length === before);
-  }
+    await until(() => $('[data-cron="refresh"]') && idle(), "the cron screen");
+    await click('[data-cron="refresh"]');
+    await until(() => count("[data-cron-row]") === 2 && idle(), "the cron list");
+  };
+  /** Выбирает задачу и нажимает действие. */
+  const cronAct = async (command, action) => {
+    if (text('[data-cron="selected"]') !== command) await click(cronRow(command));
+    await click(`[data-cron-action="${action}"]`);
+  };
 
   const firewallForm = 'form[data-form="firewall"]';
   const showFirewall = async () => { await openSection("firewall"); };
@@ -493,30 +466,28 @@
     await until(() => $("[data-app-dialog]"), "the enable plan");
     fake.hold("firewall_action");
     await acceptDialog();
-    await openSection("cron");
-    await until(idle, "the cron list");
+    await showCron();
     const firewallReads = fake.argsOf("get_firewall").length;
-    const neighbourReads = fake.argsOf("get_cron_jobs").length;
-    fake.hold("get_cron_jobs");
-    await openSection("cron");
+    const neighbourReads = fake.argsOf("list_cron_jobs").length;
+    fake.hold("list_cron_jobs");
+    await click('[data-cron="refresh"]');
     fake.release("firewall_action");
     await pause(200);
-    const reading = fake.argsOf("get_cron_jobs").at(-1);
-    fake.release("get_cron_jobs");
+    const reading = fake.argsOf("list_cron_jobs").at(-1);
+    fake.release("list_cron_jobs");
     await pause(200);
     check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("get_firewall").length === firewallReads, String(fake.argsOf("get_firewall").length - firewallReads));
-    check("firewall: and does not break what was being loaded there", fake.argsOf("get_cron_jobs").length === neighbourReads + 1 && fake.argsOf("cancel_operation").every((args) => args.operationId !== reading.operationId) && !notice().includes("cancel"), notice());
+    check("firewall: and does not break what was being loaded there", fake.argsOf("list_cron_jobs").length === neighbourReads + 1 && fake.argsOf("cancel_operation").every((args) => args.operationId !== reading.operationId) && !notice().includes("cancel"), notice());
 
     // То же для cron: исход действия не перечитывает раздел, из которого ушли.
-    await openSection("cron");
-    await until(() => $("[data-cron-action]"), "the cron list");
-    fake.hold("cron_action");
-    await click('[data-cron-action="disable"]');
+    await showCron();
+    fake.hold("run_cron_action");
+    await cronAct("/usr/bin/backup", "disable");
     await showFiles();
-    const cronReads = fake.argsOf("get_cron_jobs").length;
-    fake.release("cron_action");
+    const cronReads = fake.argsOf("list_cron_jobs").length;
+    fake.release("run_cron_action");
     await pause(200);
-    check("cron: a result that arrives in another section does not reload cron", fake.argsOf("get_cron_jobs").length === cronReads && Boolean($(fileRow("app.conf"))));
+    check("cron: a result that arrives in another section does not reload cron", fake.argsOf("list_cron_jobs").length === cronReads && Boolean($(fileRow("app.conf"))));
 
     // Исход включения, пришедший на другом сервере, называет сервер.
     fake.firewall.enabled = false;
@@ -800,19 +771,18 @@
     await closeEditor();
 
     // Cron: исход действия на одном сервере не показывается как событие другого.
-    await openSection("cron");
-    await until(() => $("[data-cron-action]"), "the cron list");
-    fake.hold("cron_action");
-    fake.next.cron_action = () => ({ status: "gone" });
-    await click('[data-cron-action="disable"]');
+    await showCron();
+    fake.hold("run_cron_action");
+    fake.next.run_cron_action = () => ({ status: "gone" });
+    await cronAct("/usr/bin/backup", "disable");
     await switchTo("s2");
-    const cronReads = fake.argsOf("get_cron_jobs").length;
-    fake.release("cron_action");
+    const cronReads = fake.argsOf("list_cron_jobs").length;
+    fake.release("run_cron_action");
     await pause(200);
-    const cronOutcome = await outcomeWith("no longer in the crontab");
-    check("cron: the outcome on another server names the server", cronOutcome.includes("Test") && !notice().includes("no longer in the crontab"), cronOutcome);
+    const cronOutcome = await outcomeWith("no longer on the server");
+    check("cron: the outcome on another server names the server", cronOutcome.includes("Test") && text('[data-cron="notice"]') === "", cronOutcome);
     await clearOutcomes();
-    check("cron: the other server's view is not reloaded for it", fake.argsOf("get_cron_jobs").length === cronReads);
+    check("cron: the other server's view is not reloaded for it", fake.argsOf("list_cron_jobs").length === cronReads);
 
     // Ключи: вопрос о последнем ключе не задаётся на другом сервере.
     await switchTo("s1");
@@ -1049,10 +1019,6 @@
     const rowOf = (name) => [...document.querySelectorAll("[data-operation]")].find((row) => row.textContent.includes(name));
     const listText = () => text('[data-shell="operation-list"]');
     const cancelRequests = (operationId) => fake.argsOf("cancel_operation").filter((args) => args.operationId === operationId).length;
-    const cronJob = (id, hour) => ({ id: `user:${id}`, source: "crontab", user: "root", schedule: `0 ${hour} * * *`, command: `/usr/bin/${id}`, enabled: true, humanSchedule: `At 0${hour}:00`, editable: true });
-    const disableButtons = () => [...document.querySelectorAll('[data-cron-action="disable"]')];
-    const showCron = async () => { await openSection("cron"); await until(() => disableButtons().length === 2 && idle(), "the cron list"); };
-    fake.cron = [cronJob("backup", 2), cronJob("rotate", 3)];
     await switchTo("s1");
     await clearOutcomes();
     await showFiles();
@@ -1082,19 +1048,17 @@
     check("operations: a list is read while a transfer runs on the same server", rows("running").length === 1 && rows("queued").length === 3);
 
     // Два действия подряд на одном сервере, и уход с экрана посреди первого.
-    const actions = fake.argsOf("cron_action").length;
-    fake.hold("cron_action");
-    disableButtons()[0].click();
-    await pause();
-    disableButtons()[1].click();
-    await pause();
-    check("operations: the second action waits for the first", fake.argsOf("cron_action").length === actions + 1 && rows("queued").some((row) => row.dataset.operation === "cron_action"), `${fake.argsOf("cron_action").length - actions} sent`);
-    const firstAction = fake.argsOf("cron_action").at(-1);
+    const actions = fake.argsOf("run_cron_action").length;
+    fake.hold("run_cron_action");
+    await cronAct("/usr/bin/backup", "disable");
+    await cronAct("/usr/bin/rotate", "disable");
+    check("operations: the second action waits for the first", fake.argsOf("run_cron_action").length === actions + 1 && rows("queued").some((row) => row.dataset.operation === "run_cron_action"), `${fake.argsOf("run_cron_action").length - actions} sent`);
+    const firstAction = fake.argsOf("run_cron_action").at(-1);
     await showFiles();
     await switchTo("s2");
-    check("operations: leaving the screen and the server cancels no action", cancelRequests(firstAction.operationId) === 0 && rows("running").some((row) => row.dataset.operation === "cron_action"));
-    fake.release("cron_action");
-    await until(() => fake.argsOf("cron_action").length === actions + 2, "the second action");
+    check("operations: leaving the screen and the server cancels no action", cancelRequests(firstAction.operationId) === 0 && rows("running").some((row) => row.dataset.operation === "run_cron_action"));
+    fake.release("run_cron_action");
+    await until(() => fake.argsOf("run_cron_action").length === actions + 2, "the second action");
     check("operations: the second action starts when the first is answered", true);
 
     fake.release("upload_path");
@@ -1108,8 +1072,8 @@
     // Неудача, пока список закрыт: отметка в строке и причина в списке.
     await switchTo("s1");
     await showCron();
-    fake.next.cron_action = () => { throw { kind: "message", message: "crontab: permission denied" }; };
-    disableButtons()[0].click();
+    fake.next.run_cron_action = () => { throw { kind: "message", message: "crontab: permission denied" }; };
+    await cronAct("/usr/bin/backup", "disable");
     await until(() => text('[data-shell="operations"]').includes("Need attention: 1"), "the mark of a failure nobody has seen");
     check("operations: a failure is marked on the bar while the list is closed", !$('[data-shell="operation-list"]'));
     await showOperations();
@@ -1123,11 +1087,11 @@
 
     // Отмена идущего действия спрашивает, и итог назван честно.
     await showCron();
-    fake.hold("cron_action");
-    fake.next.cron_action = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
-    disableButtons()[0].click();
+    fake.hold("run_cron_action");
+    fake.next.run_cron_action = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    await cronAct("/usr/bin/backup", "disable");
     await pause();
-    const interruptedAction = fake.argsOf("cron_action").at(-1);
+    const interruptedAction = fake.argsOf("run_cron_action").at(-1);
     await click('[data-shell="cancel-operation"]');
     await until(() => $('[data-shell="confirm"]'), "the question before interrupting an action");
     check("operations: interrupting a running action warns about the state of the server", text('[data-shell="confirm"]').includes("intermediate state") && text('[data-shell="confirm"]').includes("Test"), text('[data-shell="confirm"]'));
@@ -1136,7 +1100,7 @@
     await click('[data-shell="cancel-operation"]');
     await click('[data-shell="confirm-yes"]');
     check("operations: agreeing asks the backend to stop that action", cancelRequests(interruptedAction.operationId) === 1);
-    fake.release("cron_action");
+    fake.release("run_cron_action");
     const unwritten = await outcomeWith("Cancelled");
     check("operations: a change the server never started is called cancelled", unwritten.includes("nothing changed on the server") && text('[data-shell="operations"]').trim() === "List of operations", unwritten);
     await clearOutcomes();
@@ -1177,18 +1141,20 @@
     check("operations: two operations ask for the master password once", count('form[data-form="master-password"]') === 1);
     await fill('form[data-form="master-password"] input', "master-password");
     await submit('form[data-form="master-password"]');
-    await until(() => !$('form[data-form="master-password"]') && idle() && disableButtons().length === 2, "both operations to go on");
+    await until(() => !$('form[data-form="master-password"]') && idle() && count("[data-cron-row]") === 2, "both operations to go on");
     check("operations: after one answer both operations go on", fake.argsOf("unlock_credentials").length === unlocks + 1 && uploads().length === lockedUploads + 2 && !$("[data-app-dialog]"), `${fake.argsOf("unlock_credentials").length - unlocks} unlocks, ${uploads().length - lockedUploads} upload calls`);
     await clearOutcomes();
 
     // Вопрос старого экрана закрывает список, но список можно открыть снова.
+    fake.keys = sampleKeys();
     await showFiles();
     fake.hold("upload_path");
     await drop("/local/one.bin");
     await drop("/local/two.bin");
-    await showCron();
+    await openSection("ssh-keys");
+    await until(() => $("[data-key-remove]"), "the keys");
     await showOperations();
-    await click('[data-cron-action="delete"]');
+    await click("[data-key-remove]");
     await until(() => $("[data-app-dialog]"), "the delete question");
     check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
     await click('[data-shell="operations"]');
@@ -1217,15 +1183,15 @@
     // Закрытие окна при идущем действии.
     const destroyed = () => fake.calls.filter((call) => call.command === "plugin:window|destroy").length;
     await showCron();
-    fake.hold("cron_action");
-    disableButtons()[0].click();
+    fake.hold("run_cron_action");
+    await cronAct("/usr/bin/backup", "disable");
     await pause();
     fake.emit("tauri://close-requested", null);
     await until(() => $('[data-shell="confirm"]'), "the question before closing the window");
     check("operations: closing the window during an action warns that its outcome will stay unknown", text('[data-shell="confirm"]').includes("stay unknown") && destroyed() === 0, text('[data-shell="confirm"]'));
     await click('[data-shell="confirm-no"]');
     check("operations: declining keeps the window", destroyed() === 0);
-    fake.release("cron_action");
+    fake.release("run_cron_action");
     await until(() => idle() && !$('[data-shell="cancel-operation"]'), "the action to finish");
     fake.emit("tauri://close-requested", null);
     await pause(150);
@@ -2739,12 +2705,187 @@
     empty.close();
   }
 
+  /** Cron: что запустится, а что нет, форма с ближайшими запусками и судьба набранного. */
+  async function cronScenarios() {
+    const page = await openFrame("cron", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-cron="${name}"]`;
+    const row = (command) => `[data-cron-row="${command}"]`;
+    const cell = (command, what) => page.text(`${row(command)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const shown = () => page.texts(`[data-cron-row] ${at("name")} .text`);
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const reads = () => server.argsOf("list_cron_jobs").length;
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const formOpen = () => page.count(at("form-schedule")) === 1;
+    const lastSave = () => server.argsOf("save_cron_job").at(-1)?.input;
+    const type = async (schedule, command) => { await page.fill(at("form-schedule"), schedule); if (command !== undefined) await page.fill(at("form-command"), command); await calm(); };
+    const submitForm = async () => { await page.click(at("submit")); await calm(); };
+
+    server.next.list_cron_jobs = () => { throw { kind: "message", message: "Remote command timed out" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("cron: a failed first reading says why and offers to try again", page.text(at("failed")).includes("Remote command timed out") && page.count(at("retry")) === 1, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the list");
+
+    // Список: слова, запись как есть и задачи, которые не запустятся.
+    check("cron: every job is listed, one's own first", shown().length === 8 && shown()[0] === "/usr/bin/backup --all", shown().join(" | "));
+    check("cron: a schedule is put into words and shown as written", cell("/usr/bin/backup --all", "schedule") === "on weekdays at 9:00 0 9 * * 1-5" && cell("tar cf /b/$(date +%F).tar /srv", "schedule") === "7,22 3-5 1 */2 mon", `${cell("/usr/bin/backup --all", "schedule")} | ${cell("tar cf /b/$(date +%F).tar /srv", "schedule")}`);
+    check("cron: the next run follows the clock of the server", cell("/usr/bin/backup --all", "run") === "Fri, Dec 25, 09:00" && page.text(at("foot")).includes("UTC+03:00"), `${cell("/usr/bin/backup --all", "run")} | ${page.text(at("foot"))}`);
+    check("cron: a job cron will skip says why and has no time", cell("/old/backup", "run") === "will not run: file name" && cell("/one", "run") === "will not run: error in line 5", `${cell("/old/backup", "run")} | ${cell("/one", "run")}`);
+    check("cron: a nickname, a time zone and a disabled job are named", cell("/opt/warm-up", "run") === "together with cron" && cell("/market/open", "run") === "by time zone Asia/Tokyo" && cell("/usr/bin/old", "run") === "disabled");
+    check("cron: only the command that cron cuts is marked", page.count(at("percent")) === 1 && page.count(`${row("tar cf /b/$(date +%F).tar /srv")} ${at("percent")}`) === 1);
+    await page.click(row("/one"));
+    check("cron: a system job is explained and cannot be changed", page.text(at("note")).includes("On Debian one such line stops the whole file") && page.count("[data-cron-action]") === 0 && page.text(at("read-only")).includes("/etc/cron.d/broken, line 2"), page.text(at("note")));
+    await page.dblclick(row("/one"));
+    check("cron: a double click does not open the form of a system job", !formOpen());
+    await page.click(at("clear"));
+
+    // Поиск и отбор сервер не спрашивают.
+    const before = reads();
+    await page.fill(at("search"), "cron.d");
+    const found = shown().length;
+    await page.fill(at("search"), "zzz");
+    check("cron: a search looks into the file too, and an empty one names the query", found === 3 && page.text(at("empty")).includes("“zzz”"), `${found} | ${page.text(at("empty"))}`);
+    await page.fill(at("search"), "");
+    await page.click('[data-cron-filter="disabled"]');
+    const disabled = shown().join();
+    await page.click('[data-cron-filter="system"]');
+    check("cron: the filters show jobs of one kind", disabled === "/usr/bin/old" && shown().length === 4 && page.texts("[data-cron-filter]").join(" ") === "All8 Mine4 System4 Disabled1", page.texts("[data-cron-filter]").join(" "));
+    await page.click('[data-cron-filter="all"]');
+    check("cron: the server is not asked for that", reads() === before);
+
+    // Состояние программы, сбой чтения своих задач, закрытый файл.
+    check("cron: nothing is said about a program that runs", page.count(at("not-running")) === 0);
+    server.cron.daemon = "absent";
+    server.cron.unread = ["/etc/cron.d/secret"];
+    server.cron.userFailure = { ...server.cronFailure("unreadable", { detail: "crontab: <b>must</b> be suid" }) };
+    delete server.cron.userFailure.kind;
+    const own = server.cron.jobs;
+    server.cron.jobs = own.filter((job) => job.origin.kind === "system");
+    await refresh();
+    check("cron: a stopped program is told about", page.text(at("not-running")).includes("no job will run"), page.text(at("not-running")));
+    check("cron: a file that cannot be read is named", page.text(at("unread")).includes("/etc/cron.d/secret"));
+    check("cron: a crontab that cannot be read does not look empty", page.text(at("user-failed")).includes("did not give out the crontab") && page.text(at("user-failed")).includes("<b>must</b>") && page.count(`${at("user-failed")} b`) === 0 && shown().length === 4, page.text(at("user-failed")));
+    check("cron: and nothing can be added to it", page.attr(at("add"), "disabled") !== null);
+    Object.assign(server.cron, { daemon: "hidden", unread: [], userFailure: null, jobs: own });
+    await refresh();
+    check("cron: hidden processes prove nothing", page.count(at("not-running")) === 0 && page.count(at("user-failed")) === 0 && shown().length === 8);
+
+    // Форма: ближайшие запуски, ошибка под полем, знак процента.
+    await page.click(at("add"));
+    check("cron: a new form starts clean", page.value(at("form-schedule")) === "0 * * * *" && page.value(at("form-command")) === "" && page.count(at("problem")) === 0 && page.attr(at("submit"), "disabled") !== null);
+    await type("30 6 * * 1", "/usr/bin/report");
+    check("cron: the form shows the next three runs", page.texts(`${at("runs")} li`).join("; ") === "Mon, Dec 28, 06:30; Mon, Jan 4, 06:30; Mon, Jan 11, 06:30" && page.text(at("words")).includes("on Mondays at 6:30"), page.text(at("preview")));
+    const saves = server.argsOf("save_cron_job").length;
+    await type("5/15 * * * *");
+    check("cron: an error in the schedule is under the field with advice", page.text(at("preview")).includes("“minute” field is not valid: 5/15") && page.text(at("preview")).includes("5-59/15"), page.text(at("preview")));
+    await submitForm();
+    check("cron: a schedule known to be wrong is not sent", formOpen() && server.argsOf("save_cron_job").length === saves);
+    await page.click('[data-cron-preset="workdays"]');
+    await calm();
+    check("cron: a ready-made schedule fills the field", page.value(at("form-schedule")) === "0 9 * * 1-5" && page.attr('[data-cron-preset="workdays"]', "aria-pressed") === "true");
+    await type("0 0 31 2 *");
+    await submitForm();
+    check("cron: a job that will never run asks first", page.text(at("instead")).includes("never run") && question().includes("0 0 31 2 *"), question());
+    await page.click('[data-shell="confirm-no"]');
+    check("cron: declining sends nothing and keeps the form", formOpen() && server.argsOf("save_cron_job").length === saves);
+    await type("30 6 * * 1", "tar cf /b/$(date +%F).tar /srv");
+    const warned = page.text(at("percent-warning"));
+    await page.click(at("escape-percent"));
+    check("cron: the percent sign is warned about and escaped on request", warned.includes("cuts the command") && page.value(at("form-command")) === "tar cf /b/$(date +\\%F).tar /srv" && page.count(at("percent-warning")) === 0, page.value(at("form-command")));
+    await type("30 6 * * 1", "one\ntwo");
+    check("cron: a command of two lines is refused at once", page.count(at("multiline")) === 1 && page.attr(at("submit"), "disabled") !== null);
+
+    // Обновление при открытой форме её не трогает; закрытие спрашивает.
+    await type("30 6 * * 1", "/usr/bin/report --new");
+    server.cron.jobs.push(server.cronJob("/from/terminal"));
+    const beforeReread = reads();
+    await until(() => reads() > beforeReread, "the list to be read by itself", 40000);
+    await calm();
+    check("cron: a refresh keeps what is typed in the form", page.value(at("form-command")) === "/usr/bin/report --new" && page.count(row("/from/terminal")) === 1);
+    await page.click(at("cancel"));
+    check("cron: closing asks about what was typed", page.text('[data-shell="confirm"]').includes("What you typed will be lost"), page.text('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-no"]');
+    server.next.save_cron_job = () => { throw server.cronFailure("rejected", { detail: "bad minute" }); };
+    await submitForm();
+    check("cron: a refusal of the server keeps the form with its text and says why", page.value(at("form-command")) === "/usr/bin/report --new" && page.text(at("problem")).includes("did not accept the new crontab") && page.text(at("problem")).includes("bad minute"), page.text(at("problem")));
+    server.next.save_cron_job = () => ({ status: "changed" });
+    await submitForm();
+    check("cron: 'crontab changed' keeps the form open for another try", page.value(at("form-command")) === "/usr/bin/report --new" && page.text(at("problem")).includes("you can save it again"), page.text(at("problem")));
+    await submitForm();
+    check("cron: the second try writes what was typed and chooses the new job", !formOpen() && lastSave().id === null && lastSave().schedule === "30 6 * * 1" && page.text(at("selected")) === "/usr/bin/report --new", page.text(at("selected")));
+
+    // Правка задачи, которой уже нет: набранное добавляется новой.
+    await page.dblclick(row("/usr/bin/backup --all"));
+    check("cron: a double click opens the form of one's own job", page.value(at("form-command")) === "/usr/bin/backup --all" && page.value(at("form-schedule")) === "0 9 * * 1-5");
+    await page.fill(at("form-command"), "/usr/bin/backup --fast");
+    server.cron.jobs.shift();
+    await submitForm();
+    check("cron: a job that is gone is not overwritten, and the text stays", page.count(at("gone")) === 1 && page.value(at("form-command")) === "/usr/bin/backup --fast" && page.text(at("submit")).trim() === "Add as a new job", page.text(at("submit")));
+    await submitForm();
+    check("cron: it can be added as a new job", !formOpen() && lastSave().id === null && shown().includes("/usr/bin/backup --fast"), shown().join(" | "));
+
+    // Действия с задачей: выбор остаётся на ней, удаление спрашивает.
+    await page.click(row("/opt/warm-up"));
+    await page.click('[data-cron-action="disable"]');
+    await calm();
+    check("cron: a disabled job stays chosen and can be enabled", page.text(at("selected")) === "/opt/warm-up" && page.count('[data-cron-action="enable"]') === 1 && cell("/opt/warm-up", "run") === "disabled");
+    const acts = server.argsOf("run_cron_action").length;
+    await page.click('[data-cron-action="delete"]');
+    check("cron: deleting asks and names the job", question().includes("/opt/warm-up") && question().includes("@reboot"), question());
+    await page.click('[data-shell="confirm-no"]');
+    check("cron: declining sends nothing", server.argsOf("run_cron_action").length === acts);
+    await page.click('[data-cron-action="delete"]');
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("cron: after agreeing the job is gone and nothing is chosen", page.count(row("/opt/warm-up")) === 0 && page.count(at("selection")) === 0);
+    await page.click(row("/usr/bin/old"));
+    server.next.run_cron_action = () => ({ status: "gone" });
+    await page.click('[data-cron-action="enable"]');
+    await calm();
+    check("cron: a stale job is reported on the screen", page.text(at("notice")).includes("no longer on the server"), page.text(at("notice")));
+
+    // Вторая вкладка: свой список, а итог действия, от которого ушли, назван с сервером.
+    server.hold("run_cron_action");
+    server.next.run_cron_action = () => ({ status: "changed" });
+    await page.click(row("/usr/bin/old"));
+    await page.click('[data-cron-action="enable"]');
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-cron-server="s2"]') === 1, "the cron of the other server");
+    await calm();
+    check("cron: another server starts with its own search and choice", page.count('[data-cron-server="s2"]') === 1 && page.count(at("selection")) === 0 && page.count(at("notice")) === 0);
+    server.release("run_cron_action");
+    await calm();
+    await page.click('[data-shell="operations"]');
+    check("cron: an outcome that arrives after leaving is in the list of operations", page.texts("[data-result]").some((line) => line.includes("changed on the server") && line.includes("Test")) && page.count(at("notice")) === 0, page.texts("[data-result]").join(" | "));
+    await page.click('[data-shell="close-operations"]');
+    await page.click('[data-tab="s1"]');
+    await calm();
+
+    // На BusyBox процент — обычный знак.
+    server.cron.program = "busybox";
+    await refresh();
+    check("cron: BusyBox does not cut the command at the percent sign", page.count(at("percent")) === 0);
+    page.close();
+  }
+
+  /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios];
+
+  /**
+   * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
+   * быстрее отлаживать. Перед сдачей нужен полный прогон.
+   */
   async function run() {
     try {
+      const only = framed.find((scenarios) => scenarios.name === `${location.hash.slice(1)}Scenarios`);
+      if (only) return await only();
       await openServer("s1");
       await editorScenarios();
       await keyScenarios();
-      await cronScenarios();
       await otherServerScenarios();
       await firewallScenarios();
       await pathScenarios();
@@ -2754,18 +2895,15 @@
       await operationScenarios();
       await backgroundScenarios();
       await connectionScenarios();
-      await overviewScenarios();
-      await filesScenarios();
-      await servicesScenarios();
-      await containersScenarios();
-      await composeScenarios();
+      for (const scenarios of framed) await scenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      report.unmocked = [...new Set(fake.unmocked)];
+      report.failed = results.filter((line) => !line.startsWith("ok")).length + report.unmocked.length;
+      report.done = true;
+      showPanel();
     }
-    report.unmocked = [...new Set(fake.unmocked)];
-    report.failed = results.filter((line) => !line.startsWith("ok")).length + report.unmocked.length;
-    report.done = true;
-    showPanel();
   }
 
   // В кадре с заданным состоянием работает только интерфейс: проверяет его внешняя страница.

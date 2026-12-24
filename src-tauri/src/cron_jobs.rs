@@ -8,15 +8,14 @@ mod system_files;
 use crate::cron_failure::{CronFailure, CronReason};
 use crate::cron_schedule::{CronKind, CronTiming};
 use crate::models::{
-    CronAction, CronForecast, CronJob, CronJobInput, CronList, CronOrigin, CronRun,
-    CronWriteResult, LegacyCronJob,
+    CronAction, CronForecast, CronJob, CronJobInput, CronList, CronOrigin, CronWriteResult,
 };
 use crate::script_output::new_mark;
 use crate::ssh::with_client;
 use crate::storage::Store;
 use crontab::{apply, check_schedule, job_line, user_jobs, Change};
 use install::{change_user_crontab, read_user_crontab};
-use listing::{human_cron, parse_listing, LISTING_LIMIT_BYTES, LISTING_SCRIPT};
+use listing::{parse_listing, LISTING_LIMIT_BYTES, LISTING_SCRIPT};
 
 /// Список задач: crontab пользователя (можно править) и системные файлы
 /// `/etc/crontab` и `/etc/cron.d/*` (только чтение).
@@ -70,36 +69,6 @@ pub(crate) fn list(
             cut: server.cut,
         })
     })
-}
-
-/// Тот же список для прежнего экрана; уходит вместе с ним.
-pub(crate) fn legacy_list(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<LegacyCronJob>, String> {
-    let list = list(store, server_id, operation_id)?;
-    Ok(list
-        .jobs
-        .into_iter()
-        .map(|job| LegacyCronJob {
-            editable: job.origin == CronOrigin::User,
-            source: match job.origin {
-                CronOrigin::User => "User crontab".to_string(),
-                CronOrigin::System { path, .. } => path,
-            },
-            human_schedule: human_cron(&job.schedule),
-            next_run: match job.run {
-                CronRun::Next { at } => Some(at),
-                _ => None,
-            },
-            id: job.id,
-            user: job.user,
-            schedule: job.schedule,
-            command: job.command,
-            enabled: job.enabled,
-        })
-        .collect())
 }
 
 /// Ближайшие запуски расписания, которое пользователь ещё набирает. К серверу
@@ -186,7 +155,7 @@ pub(crate) fn run_action(
 mod live_tests {
     use super::*;
     use crate::cron_schedule::{FieldName, ScheduleHint};
-    use crate::models::{CronDaemon, CronSkip, CronSkipReason};
+    use crate::models::{CronDaemon, CronRun, CronSkip, CronSkipReason};
     use crate::remote_write::live_tests::sh;
     use crate::ssh::SshClient;
     use chrono::DateTime;
