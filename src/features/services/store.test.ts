@@ -163,6 +163,17 @@ describe("services store", () => {
     expect(store.stateOf("a")).toMatchObject({ units: null, readAt: null });
   });
 
+  it("reads the details again when the panel is opened", async () => {
+    const { store } = await withList(unit("a.service"));
+    store.select("a", "a.service");
+    await answer("read_service", profile(unit("a.service")));
+    store.showDetails("a", true);
+    await answer("read_service", profile(unit("a.service", { active: "failed" })));
+    expect(store.stateOf("a").profile?.unit.active).toBe("failed");
+    store.showDetails("a", true);
+    expect(pending).toEqual([]);
+  });
+
   it("closes the session after a rejected login instead of trying again every period", async () => {
     const { store, isConnected } = await withList(unit("a.service"));
     void store.read("a", true);
@@ -269,6 +280,21 @@ describe("service actions", () => {
     await settle();
     expect(store.stateOf("a").units?.[0]?.active).toBe("inactive");
     expect(store.stateOf("a").profile?.unit.active).toBe("inactive");
+  });
+
+  it("keeps asking about an instance of a template it stopped, which systemd forgets", async () => {
+    const instance = unit("vpn@office.service", { autostart: "disabled" });
+    const plain = unit("web.service", { active: "inactive" });
+    const { runAction, openConfirm } = await withList(instance, plain);
+    void runAction("a", instance, "stop");
+    openConfirm.value?.answer(true);
+    await settle();
+    await answer("run_service_action", profile({ ...instance, active: "inactive" }));
+    expect((await answer("list_services", { units: [plain], truncated: false })).keep).toEqual(["vpn@office.service"]);
+    void runAction("a", plain, "start");
+    await settle();
+    await answer("run_service_action", profile(unit("web.service")));
+    expect(waiting("list_services").args.keep).toEqual(["vpn@office.service"]);
   });
 
   it("does not run the same service twice at once and does not read for a screen nobody watches", async () => {

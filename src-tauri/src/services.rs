@@ -2,11 +2,11 @@
 
 use crate::models::*;
 use crate::ssh::{
-    is_control_error, quote_shell, validate_unit_name, with_client, with_long_work_client,
-    SshClient, SERVICE_FAILED,
+    command_error, quote_shell, validate_unit_name, with_client, with_long_work_client, SshClient,
+    LONG_COMMAND_TIMEOUT, SERVICE_FAILED,
 };
 use crate::storage::Store;
-use crate::sudo::execute_privileged_long;
+use crate::sudo::run_as;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -154,11 +154,12 @@ fn autostart(word: &str) -> (Option<Autostart>, Option<String>) {
         "" => return (None, None),
         "enabled" => Autostart::Enabled,
         "disabled" => Autostart::Disabled,
-        "static" | "indirect" | "generated" | "transient" | "alias" | "linked" => {
-            Autostart::Unmanaged
-        }
+        "static" | "indirect" | "generated" | "transient" | "alias" => Autostart::Unmanaged,
+        // Файл лежит в другом месте и подключён ссылкой, но сама служба не
+        // включена.
+        "linked" | "linked-runtime" => Autostart::Disabled,
         "masked" | "masked-runtime" => Autostart::Masked,
-        "enabled-runtime" | "linked-runtime" => Autostart::Runtime,
+        "enabled-runtime" => Autostart::Runtime,
         _ => return (Some(Autostart::Other), Some(word.to_string())),
     };
     (Some(known), None)
@@ -171,11 +172,15 @@ fn template_of(name: &str) -> Option<String> {
     (instance != suffix).then(|| format!("{prefix}@{suffix}"))
 }
 
-/// Через эту ли службу пришло соединение. Когда сервер службу не назвал,
-/// защищены службы с обычными именами SSH.
+/// Через эту ли службу пришло соединение. Когда sshd запускается через сокет,
+/// у каждого соединения свой экземпляр (`sshd@….service`), а у приложения
+/// соединений два: службой доступа считается любой экземпляр того же шаблона.
+/// Когда сервер службу не назвал, защищены службы с обычными именами SSH.
 fn guards_access(name: &str, access: Option<&str>) -> bool {
     match access {
-        Some(access) => name == access,
+        Some(access) => {
+            name == access || template_of(name).is_some_and(|own| template_of(access) == Some(own))
+        }
         None => FALLBACK_ACCESS_UNITS.contains(&name),
     }
 }
@@ -210,11 +215,7 @@ fn parse_list(output: &str, mark: &str) -> Option<ServiceList> {
             let [name, load, active, sub, description @ ..] = fields.as_slice() else {
                 return None;
             };
-            let state = files
-                .get(name)
-                .copied()
-                .or_else(|| files.get(template_of(name)?.as_str()).copied())
-                .unwrap_or_default();
+            let state = files.get(name).copied().unwrap_or_default();
             let (autostart, autostart_raw) = autostart(state);
             Some(ServiceUnit {
                 name: name.to_string(),
@@ -255,7 +256,8 @@ fn unix_time(value: Option<&&str>) -> Option<i64> {
 /// Команда запуска из свойства `ExecStart`: то, что стоит в `argv[]`.
 fn start_command(value: Option<&&str>) -> Option<String> {
     let (_, rest) = value?.split_once("argv[]=")?;
-    let command = rest.split(" ; ").next()?.trim();
+    // Точка с запятой бывает и в самой команде: `sh -c 'cd /srv ; ./run'`.
+    let command = rest.split(" ; ignore_errors=").next()?.trim();
     (!command.is_empty()).then(|| command.to_string())
 }
 
@@ -315,16 +317,26 @@ fn parse_profile(output: &str, mark: &str, service: &str) -> Option<ServiceProfi
 
 /// Все службы сервера с состоянием автозапуска, упавшие первыми. Ничего не
 /// меняет и root не требует. На сервере без systemd — отказ `NoSystemd`.
+///
+/// `keep` — экземпляры шаблонов, которые показать, даже если systemd их
+/// выгрузил: остановленный экземпляр иначе пропал бы из списка, и запустить его
+/// снова было бы нельзя.
 pub fn list_services(
     store: &Store,
     server_id: &str,
+    keep: &[String],
     operation_id: Option<&str>,
 ) -> Result<ServiceList, String> {
+    for name in keep {
+        check_service_name(name)?;
+    }
     with_client(store, server_id, operation_id, |client, _| {
         let mark = new_mark();
+        let mut arguments = vec![mark.as_str()];
+        arguments.extend(keep.iter().map(String::as_str));
         let output = client.exec_posix_script_bounded(
             &format!("{ACCESS_SCRIPT}\n{UNITS_SCRIPT}"),
-            &[&mark],
+            &arguments,
             SERVICE_LIST_LIMIT_BYTES,
         )?;
         parse_list(&output, &mark)
@@ -333,7 +345,8 @@ pub fn list_services(
 }
 
 /// Читает сведения о службе на уже взятом соединении. Службы, которой нет, —
-/// отказ `NotFound`.
+/// отказ `NotFound`. Упавшая служба без файла — не «нет»: systemd её помнит, и
+/// её журнал объясняет, что случилось.
 fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, String> {
     let mark = new_mark();
     let output = client.exec_posix_script_bounded(
@@ -343,7 +356,7 @@ fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, S
     )?;
     let profile = parse_profile(&output, &mark, service)
         .ok_or_else(|| ServiceFailure::new(ServiceReason::NoSystemd, service).into_error())?;
-    if profile.unit.load == LoadState::NotFound {
+    if profile.unit.load == LoadState::NotFound && profile.unit.active != ActiveState::Failed {
         return Err(ServiceFailure::new(ServiceReason::NotFound, service).into_error());
     }
     Ok(profile)
@@ -390,7 +403,9 @@ fn refusal(
         ServiceAction::Start | ServiceAction::Restart | ServiceAction::Enable
     );
     let cuts_access = matches!(action, ServiceAction::Stop | ServiceAction::Disable);
-    if masked && wakes {
+    if before.unit.load == LoadState::NotFound {
+        Some(ServiceReason::NotFound)
+    } else if masked && wakes {
         Some(ServiceReason::Masked)
     } else if cuts_access && before.unit.guards_access && !access_loss_accepted {
         Some(ServiceReason::AccessUnit)
@@ -405,9 +420,10 @@ fn refusal(
 /// До действия проба выясняет, что служба есть, не замаскирована и что это не
 /// служба доступа без согласия `access_loss_accepted`. Идёт по соединению для
 /// долгой работы и ждёт службу, которая останавливается дольше обычного срока
-/// команды. Успех — systemctl ответил нулём, и служба после этого не упала;
-/// иначе отказ `Failed` с сообщением systemctl и прочитанным состоянием.
-/// Прерванное действие могло выполниться: systemd доводит начатое до конца.
+/// команды. Успех — systemctl ответил нулём, а после запуска, перезапуска и
+/// перечитывания служба ещё и не упала; иначе отказ `Failed` с сообщением
+/// systemctl и прочитанным состоянием. Ошибка, которая не от systemctl (нет
+/// пароля sudo, обрыв связи), возвращается как есть. Прерванное действие могло выполниться: systemd доводит начатое до конца.
 pub fn run_service_action(
     store: &Store,
     server_id: &str,
@@ -423,30 +439,45 @@ pub fn run_service_action(
             return Err(ServiceFailure::new(reason, service).into_error());
         }
         client.check_cancelled()?;
-        let command = format!("systemctl {} -- {}", verb(action), quote_shell(service));
-        let ran = execute_privileged_long(client, profile, store, &command);
-        match ran {
-            // Вопрос о пароле и отмена идут дальше как есть: на них отвечают
-            // ворота вопросов и очередь операций.
-            Err(error) if is_control_error(&error) => Err(error),
-            ran => {
-                let after = profile_on(client, service);
-                let failed = |detail: String, after: Option<ServiceProfile>| ServiceFailure {
-                    reason: ServiceReason::Failed,
-                    unit: service.to_string(),
-                    detail,
-                    profile: after.map(Box::new),
-                };
-                match (ran, after) {
-                    (Ok(_), Ok(after)) if after.unit.active != ActiveState::Failed => Ok(after),
-                    (Ok(_), Ok(after)) => Err(failed(String::new(), Some(after)).into_error()),
-                    // Действие выполнено, а состояние прочитать не удалось:
-                    // это ошибка чтения, а не действия.
-                    (Ok(_), Err(error)) => Err(error),
-                    (Err(error), after) => Err(failed(error, after.ok()).into_error()),
-                }
-            }
+        // Автозапуск до перезагрузки обычный `disable` не трогает и всё равно
+        // отвечает нулём.
+        let scope = match (action, before.unit.autostart) {
+            (ServiceAction::Disable, Some(Autostart::Runtime)) => " --runtime",
+            _ => "",
+        };
+        let command = format!(
+            "systemctl {}{scope} -- {}",
+            verb(action),
+            quote_shell(service)
+        );
+        let output = run_as(
+            client,
+            profile,
+            store,
+            true,
+            &command,
+            None,
+            LONG_COMMAND_TIMEOUT,
+        )?;
+        let after = profile_on(client, service);
+        let must_run = matches!(
+            action,
+            ServiceAction::Start | ServiceAction::Restart | ServiceAction::Reload
+        );
+        let fell = |after: &ServiceProfile| must_run && after.unit.active == ActiveState::Failed;
+        let detail = match &after {
+            _ if output.exit_code != 0 => command_error(&output),
+            Ok(after) if fell(after) => String::new(),
+            // Действие выполнено. Если состояние прочитать не удалось, это
+            // ошибка чтения, а не действия.
+            _ => return after,
+        };
+        Err(ServiceFailure {
+            detail,
+            profile: after.ok().map(Box::new),
+            ..ServiceFailure::new(ServiceReason::Failed, service)
         }
+        .into_error())
     })
 }
 
@@ -465,7 +496,8 @@ mod tests {
         MARK files\n\
         zz-failed.service\tenabled\n\
         ssh.service\tenabled\n\
-        getty@.service\tstatic\n\
+        getty@.service\tindirect\n\
+        getty@tty1.service\tenabled\n\
         empty.service\tenabled-runtime\n\
         odd.service\tbrand-new-state\n\
         hidden.service\tmasked\n\
@@ -478,8 +510,8 @@ mod tests {
         list.units.iter().find(|unit| unit.name == name).unwrap()
     }
 
-    /// Состояния приходят перечислениями, автозапуск экземпляра берётся у
-    /// шаблона, незнакомое слово остаётся словом.
+    /// Состояния приходят перечислениями, автозапуск экземпляра — его
+    /// собственный, а не шаблона, незнакомое слово остаётся словом.
     #[test]
     fn the_listing_is_read_into_typed_states() {
         let list = parse_list(LISTING, "MARK").unwrap();
@@ -497,7 +529,7 @@ mod tests {
         );
         assert_eq!(
             unit(&list, "getty@tty1.service").autostart,
-            Some(Autostart::Unmanaged)
+            Some(Autostart::Enabled)
         );
         let empty = unit(&list, "empty.service");
         assert_eq!(
@@ -706,6 +738,8 @@ mod tests {
             );
         }
         assert_eq!(refusal(&masked, Stop, false), None);
+        let gone = profile(LoadState::NotFound, None, false);
+        assert_eq!(refusal(&gone, Start, false), Some(ServiceReason::NotFound));
         for action in [Stop, Disable] {
             assert_eq!(
                 refusal(&access, action, false),
@@ -715,6 +749,30 @@ mod tests {
             assert_eq!(refusal(&access, action, true), None, "{action:?}");
         }
         assert_eq!(refusal(&access, Restart, false), None);
+    }
+
+    /// Файл, подключённый ссылкой, — не включённая служба, а команда с точкой
+    /// с запятой показана целиком.
+    #[test]
+    fn linked_files_and_compound_commands_are_read_as_they_are() {
+        for word in ["linked", "linked-runtime"] {
+            assert_eq!(autostart(word), (Some(Autostart::Disabled), None), "{word}");
+        }
+        let value = "{ path=/bin/sh ; argv[]=/bin/sh -c cd / ; exec sleep infinity ; ignore_errors=no ; start_time=[n/a] }";
+        assert_eq!(
+            start_command(Some(&value)).as_deref(),
+            Some("/bin/sh -c cd / ; exec sleep infinity")
+        );
+    }
+
+    /// Служба доступа через сокет — любой экземпляр того же шаблона.
+    #[test]
+    fn every_connection_of_a_socket_guards_the_access() {
+        let access = Some("sshd@7-10.0.0.1:22.service");
+        assert!(guards_access("sshd@8-10.0.0.1:22.service", access));
+        assert!(!guards_access("getty@tty1.service", access));
+        assert!(!guards_access("sshd.service", access));
+        assert!(!guards_access("web.service", Some("ssh.service")));
     }
 
     /// Имя службы — имя юнита с окончанием `.service`.
@@ -786,7 +844,7 @@ mod live_tests {
             let mut client = shell();
             for name in self.0 {
                 let _ = client.exec(&format!(
-                    "systemctl kill -s KILL {name} 2>/dev/null; systemctl unmask {name} 2>/dev/null; systemctl disable {name} 2>/dev/null; rm -f /etc/systemd/system/{name} /run/systemd/system/{name}; systemctl reset-failed {name} 2>/dev/null"
+                    "systemctl kill -s KILL {name} 2>/dev/null; systemctl unmask {name} 2>/dev/null; systemctl disable {name} 2>/dev/null; systemctl disable --runtime {name} 2>/dev/null; rm -f /etc/systemd/system/{name} /run/systemd/system/{name}; systemctl reset-failed {name} 2>/dev/null"
                 ));
             }
             let _ = client.exec("systemctl daemon-reload");
@@ -799,7 +857,7 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_the_list_has_every_service_with_its_autostart() {
         let (live, id, _turn) = systemd_server();
-        let list = list_services(&live.store, &id, None).unwrap();
+        let list = list_services(&live.store, &id, &[], None).unwrap();
         assert!(!list.truncated);
         let unit = |name: &str| list.units.iter().find(|unit| unit.name == name);
         assert_eq!(list.units[0].name, "zz-failed.service");
@@ -838,7 +896,7 @@ mod live_tests {
         // На сервере без systemd это названо причиной, а не пустым списком.
         let alpine = live.trusted_server(2221).id;
         assert_eq!(
-            reason(list_services(&live.store, &alpine, None)).reason,
+            reason(list_services(&live.store, &alpine, &[], None)).reason,
             ServiceReason::NoSystemd
         );
     }
@@ -929,7 +987,7 @@ mod live_tests {
         // списка, хотя systemd выгружает её из памяти.
         act(unit, ServiceAction::Disable).unwrap();
         act(unit, ServiceAction::Stop).unwrap();
-        let listed = list_services(&live.store, &id, None).unwrap().units;
+        let listed = list_services(&live.store, &id, &[], None).unwrap().units;
         let idle = listed.iter().find(|known| known.name == unit).unwrap();
         assert_eq!(
             (idle.active, idle.autostart, idle.description.as_deref()),
@@ -1003,6 +1061,131 @@ mod live_tests {
                 .unwrap()
                 .trim(),
             "inactive"
+        );
+    }
+
+    /// Находки ревью: автозапуск упавшей службы и до перезагрузки, экземпляры
+    /// шаблона, упавшая служба без файла.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_autostart_instances_and_leftovers_are_told_as_they_are() {
+        let (live, id, _turn) = systemd_server();
+        let _scratch = Scratch(&[
+            "zz-fell.service",
+            "zz-brief.service",
+            "zz-many@a.service",
+            "zz-many@b.service",
+            "zz-many@.service",
+        ]);
+        let mut client = shell();
+        client
+            .exec_ok(
+                "cd /etc/systemd/system \
+                 && printf '[Service]\\nType=oneshot\\nExecStart=/bin/false\\n[Install]\\nWantedBy=multi-user.target\\n' > zz-fell.service \
+                 && printf '[Service]\\nExecStart=/bin/sleep infinity\\n[Install]\\nWantedBy=multi-user.target\\n' | tee zz-brief.service > zz-many@.service \
+                 && systemctl daemon-reload && systemctl enable -q zz-fell.service zz-many@a.service && systemctl enable -q --runtime zz-brief.service \
+                 && systemctl start zz-many@a.service zz-many@b.service; systemctl start zz-fell.service 2>/dev/null; true",
+            )
+            .unwrap();
+        let act =
+            |name: &str, action| run_service_action(&live.store, &id, name, action, false, None);
+        let listed = |keep: &[String]| list_services(&live.store, &id, keep, None).unwrap().units;
+        let find = |units: &[ServiceUnit], name: &str| {
+            units.iter().find(|unit| unit.name == name).cloned()
+        };
+
+        // systemctl выполнил выключение; то, что служба упала раньше, ему не мешает.
+        let quiet = act("zz-fell.service", ServiceAction::Disable).unwrap();
+        assert_eq!(
+            (quiet.unit.active, quiet.unit.autostart),
+            (ActiveState::Failed, Some(Autostart::Disabled))
+        );
+        let brief = "zz-brief.service";
+        assert_eq!(
+            read_service(&live.store, &id, brief, None)
+                .unwrap()
+                .unit
+                .autostart,
+            Some(Autostart::Runtime)
+        );
+        assert_eq!(
+            act(brief, ServiceAction::Disable).unwrap().unit.autostart,
+            Some(Autostart::Disabled)
+        );
+
+        // Автозапуск у каждого экземпляра свой, и список согласен со сведениями.
+        let units = listed(&[]);
+        for (name, state) in [
+            ("zz-many@a.service", Autostart::Enabled),
+            ("zz-many@b.service", Autostart::Disabled),
+        ] {
+            assert_eq!(find(&units, name).unwrap().autostart, Some(state), "{name}");
+            let details = read_service(&live.store, &id, name, None).unwrap();
+            assert_eq!(details.unit.autostart, Some(state), "{name}");
+        }
+        assert!(find(&units, "zz-many@.service").is_none());
+        // Остановленный экземпляр systemd выгружает; его видно, если о нём спросить.
+        act("zz-many@b.service", ServiceAction::Stop).unwrap();
+        assert!(find(&listed(&[]), "zz-many@b.service").is_none());
+        let kept = [
+            "zz-many@b.service".to_string(),
+            "zz-nowhere@x.service".to_string(),
+        ];
+        let units = listed(&kept);
+        assert_eq!(
+            find(&units, "zz-many@b.service").unwrap().active,
+            ActiveState::Inactive
+        );
+        assert!(find(&units, "zz-nowhere@x.service").is_none());
+        assert_eq!(
+            reason(list_services(
+                &live.store,
+                &id,
+                &["-p.service".to_string()],
+                None
+            ))
+            .reason,
+            ServiceReason::InvalidName
+        );
+
+        // Ошибка получения root — не отказ systemd: она приходит как есть.
+        client
+            .exec_ok("id zzplain >/dev/null 2>&1 || useradd -m zzplain; echo zzplain:servmgrbox123 | chpasswd")
+            .unwrap();
+        let plain = live.trusted_server_as(2225, "zzplain").id;
+        let refused = run_service_action(
+            &live.store,
+            &plain,
+            brief,
+            ServiceAction::Start,
+            false,
+            None,
+        );
+        client
+            .exec_ok("pkill -KILL -u zzplain; sleep 0.3; userdel -rf zzplain 2>/dev/null; ! id zzplain 2>/dev/null")
+            .unwrap();
+        let error = refused.unwrap_err();
+        assert_eq!(ServiceFailure::parse(&error), None, "{error}");
+        assert_eq!(
+            read_service(&live.store, &id, brief, None)
+                .unwrap()
+                .unit
+                .active,
+            ActiveState::Inactive
+        );
+
+        // Файл удалили, а упавшая служба осталась: сведения есть, запустить нельзя.
+        client
+            .exec_ok("rm /etc/systemd/system/zz-fell.service && systemctl daemon-reload")
+            .unwrap();
+        let left = read_service(&live.store, &id, "zz-fell.service", None).unwrap();
+        assert_eq!(
+            (left.unit.load, left.unit.active),
+            (LoadState::NotFound, ActiveState::Failed)
+        );
+        assert_eq!(
+            reason(act("zz-fell.service", ServiceAction::Start)).reason,
+            ServiceReason::NotFound
         );
     }
 

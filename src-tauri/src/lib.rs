@@ -1001,15 +1001,18 @@ fn signal_process(
 }
 
 /// Все службы systemd сервера с состоянием автозапуска, упавшие первыми.
+/// `keep` — экземпляры шаблонов, которые показать, даже если systemd их выгрузил.
 #[tauri::command(async)]
 fn list_services(
     state: State<'_, AppState>,
     server_id: String,
+    keep: Vec<String>,
     operation_id: Option<String>,
 ) -> Result<ServiceList, AppError> {
     Ok(services::list_services(
         &state.store,
         &server_id,
+        &keep,
         operation_id.as_deref(),
     )?)
 }

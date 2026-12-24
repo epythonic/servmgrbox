@@ -133,10 +133,19 @@ case $1 in
   list-units) cat /tmp/units ;;
   list-unit-files) cat /tmp/files ;;
   show)
+    # Автозапуск экземпляров спрашивают отдельно от остального.
+    case "$*" in *LoadState*) ;; *)
+      echo "$*" > /tmp/asked-states
+      printf 'Id=e@1.service\nUnitFileState=enabled\n\nUnitFileState=disabled\nId=vpn@x.service\n'
+      exit 0 ;;
+    esac
     echo "$*" > /tmp/asked
     case "$*" in *idle.service*)
       printf 'Description=Runs = at night\nId=idle.service\nLoadState=loaded\nSubState=dead\nActiveState=inactive\n\n'
       printf 'Id=odd\\x2dname.service\nDescription=\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n'
+      case "$*" in *vpn@x.service*)
+        printf '\nId=vpn@x.service\nDescription=VPN\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n\nId=gone@x.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n' ;;
+      esac
       exit 0 ;;
     esac
     # Старый systemd не знает, как отдать время числом.
@@ -165,7 +174,14 @@ expect "every part in order" "units idle files access end" "$(sed -n 's/^MARK //
 expect "failed first, missing left out, nothing paged" "c-failed.service d-old.service a.service e@1.service f.service" "$(section units | awk '{ print $1 }' | paste -s -d ' ' -)"
 expect "only the installed ones that are not loaded are asked about" '--no-pager -p Id -p Description -p LoadState -p ActiveState -p SubState -- idle.service odd\x2dname.service' "$(sed 's/^show //' /tmp/asked)"
 expect "and are listed like the loaded ones" 'idle.service loaded inactive dead Runs = at night|odd\x2dname.service loaded inactive dead ' "$(section idle | paste -s -d '|' -)"
-expect "the states of the unit files" 'a.service=enabled c-failed.service=disabled e@.service=static f.service=masked idle.service=disabled odd\x2dname.service=disabled other-name.service=alias' "$(section files | tr '\t' '=' | paste -s -d ' ' -)"
+expect "the states of the unit files" 'a.service=enabled c-failed.service=disabled e@.service=static f.service=masked idle.service=disabled odd\x2dname.service=disabled other-name.service=alias e@1.service=enabled vpn@x.service=disabled' "$(section files | tr '\t' '=' | paste -s -d ' ' -)"
+expect "an instance is asked about its own autostart" '--no-pager -p Id -p UnitFileState -- e@1.service' "$(sed 's/^show //' /tmp/asked-states)"
+expect "an unloaded instance may be asked about" 0 "$(listing MARK vpn@x.service gone@x.service e@1.service)"
+expect "a loaded one is not asked twice" '-- idle.service odd\x2dname.service vpn@x.service gone@x.service' "$(sed 's/.*SubState //' /tmp/asked)"
+expect "it is listed, and the one that does not exist is not" 'idle.service odd\x2dname.service vpn@x.service' "$(section idle | awk '{ print $1 }' | paste -s -d ' ' -)"
+expect "a name that looks like an option" 64 "$(listing MARK -p.service)"
+expect "a name with a command" 64 "$(listing MARK 'a@$(id).service')"
+expect "the listing again" 0 "$(listing MARK)"
 expect "the access service is unknown outside a session" "" "$(section access)"
 expect "a mark must be given" 64 "$(listing '')"
 expect "and be a plain word" 64 "$(listing 'a b')"

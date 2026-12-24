@@ -288,8 +288,9 @@
       return { status: "done" };
     },
     // Как настоящий бэкенд: упавшие первыми.
-    list_services: () => {
-      const units = fake.units.map(fake.unit);
+    list_services: ({ keep }) => {
+      // Остановленный экземпляр шаблона systemd выгружает: он виден, только если о нём спросили.
+      const units = fake.units.filter((unit) => !unit.name.includes("@") || unit.active !== "inactive" || keep.includes(unit.name)).map(fake.unit);
       return { units: [...units.filter((unit) => unit.active === "failed"), ...units.filter((unit) => unit.active !== "failed")], truncated: false };
     },
     read_service: ({ service }) => {

@@ -2160,6 +2160,30 @@
     await until(() => page.count('[data-services-server="s1"]') === 1, "the first server");
     check("services: coming back finds the choice of this server", page.text(at("selected")) === "journald.service", page.text(at("selected")));
 
+    // «Обновить» работает и тогда, когда расписание занято чтением сведений.
+    await page.dblclick(row("journald"));
+    await calm();
+    server.hold("read_service");
+    const scheduled = reads();
+    await until(() => reads() > scheduled, "a scheduled read", 15000);
+    await pause(80);
+    const asked = reads();
+    await page.click(at("refresh"));
+    await pause(80);
+    check("services: the button reads the list even while the details are being read", reads() === asked + 1, String(reads() - asked));
+    server.release("read_service");
+    await calm();
+
+    // Остановленный экземпляр шаблона остаётся в списке, хотя systemd его выгрузил.
+    server.units.push({ name: "vpn@office.service", description: "Office VPN", autostart: "disabled" });
+    await page.click(at("refresh"));
+    await calm();
+    await pick("vpn@office");
+    await press("stop");
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("services: a stopped instance of a template stays and can be started again", cell("vpn@office", "state").startsWith("stopped") && page.count(at("notice")) === 0 && actions() === "start enable", `${cell("vpn@office", "state")} | ${noticeText()} | ${actions()}`);
+
     // Язык меняется на открытом экране.
     await page.click('[data-shell="settings"]');
     await page.click('dialog[open] input[name="language"][value="ru"]');

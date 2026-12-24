@@ -37,22 +37,18 @@ const rows = computed(() => visible.value.slice(0, state.value.shown));
 const chosen = computed(() => units.value.find((unit) => unit.name === state.value.selected) ?? null);
 const noSystemd = computed(() => isServiceFailure(state.value.error) && state.value.error.reason === "noSystemd");
 
-/** Следующее чтение попросил пользователь: оно показывается в строке операций как обычное. */
-let asked = false;
-const { refresh } = usePolling(() => {
-  const background = !asked;
-  asked = false;
-  return store.poll(server.id, background);
-}, refreshPeriodMs);
+usePolling(() => store.poll(server.id, true), refreshPeriodMs);
 
 onMounted(() => { store.enter(server.id); });
 onBeforeUnmount(() => { store.leave(server.id); });
 
-/** Читает список сейчас. Пока идёт чтение, просьба не нужна: его ответ и будет свежим. */
+/**
+ * Читает список сейчас, мимо расписания: оно может быть занято чтением
+ * сведений и просьбу пропустило бы. Пока идёт чтение списка, просьба не нужна:
+ * его ответ и будет свежим.
+ */
 function refreshNow(): void {
-  if (state.value.reading) return;
-  asked = true;
-  refresh();
+  if (!state.value.reading) void store.poll(server.id, false);
 }
 
 /** Выбирает службу и открывает сведения о ней. */

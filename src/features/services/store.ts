@@ -45,6 +45,12 @@ export interface ServicesState {
   detailsOpen: boolean;
   /** Службы, действие с которыми ещё не кончилось. */
   acting: ReadonlySet<string>;
+  /**
+   * Экземпляры шаблонов (`имя@что-то.service`), с которыми действовали на этом
+   * экране. Остановленный экземпляр systemd выгружает, и без отдельной просьбы
+   * он пропал бы из списка: запустить его снова было бы нельзя.
+   */
+  kept: readonly string[];
   notice: ServiceNotice | null;
 }
 
@@ -52,7 +58,7 @@ const empty: ServicesState = {
   units: null, truncated: false, readAt: null, error: null, reading: false,
   query: "", filter: "all", shown: pageSize,
   selected: null, profile: null, profileError: null, detailsOpen: false,
-  acting: new Set(), notice: null,
+  acting: new Set(), kept: [], notice: null,
 };
 
 /** Ячейки чтений сервера: список и сведения не вытесняют друг друга. */
@@ -105,7 +111,7 @@ export const useServices = defineStore("services", () => {
     if (!current) return;
     patch(serverId, { reading: count(serverId, 1) });
     try {
-      const list = await runOperation<ServiceList>("list_services", { serverId }, { slot: slotOf(serverId), background });
+      const list = await runOperation<ServiceList>("list_services", { serverId, keep: stateOf(serverId).kept }, { slot: slotOf(serverId), background });
       const reading = count(serverId, -1);
       if (!current()) return;
       patch(serverId, { units: list.units, truncated: list.truncated, readAt: Date.now(), error: null, reading });
@@ -163,9 +169,14 @@ export const useServices = defineStore("services", () => {
     if (name !== null) void readProfile(serverId);
   }
 
-  /** Открывает или закрывает панель сведений о выбранной службе. */
+  /**
+   * Открывает или закрывает панель сведений о выбранной службе. Пока панель
+   * закрыта, сведения не обновляются, поэтому при открытии они перечитываются.
+   */
   function showDetails(serverId: string, open: boolean): void {
-    patch(serverId, { detailsOpen: open && stateOf(serverId).selected !== null });
+    const { selected, detailsOpen, profile } = stateOf(serverId);
+    patch(serverId, { detailsOpen: open && selected !== null });
+    if (open && !detailsOpen && profile) void readProfile(serverId);
   }
 
   /** Меняет поиск; список уже на месте, сервер не спрашивается. */
@@ -195,11 +206,12 @@ export const useServices = defineStore("services", () => {
    */
   function setActing(serverId: string, name: string, acting: boolean): void {
     if (!isConnected(serverId)) return;
-    if (!acting && stateOf(serverId).selected === name) cancelRead(profileSlotOf(serverId));
+    const { selected, kept } = stateOf(serverId);
+    if (!acting && selected === name) cancelRead(profileSlotOf(serverId));
     const next = new Set(stateOf(serverId).acting);
     if (acting) next.add(name);
     else next.delete(name);
-    patch(serverId, { acting: next });
+    patch(serverId, { acting: next, kept: name.includes("@") && !kept.includes(name) ? [...kept, name] : kept });
   }
 
   /** Экран сервера на странице. */
