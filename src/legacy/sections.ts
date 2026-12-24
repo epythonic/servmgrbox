@@ -14,12 +14,11 @@ export interface LegacyLocation {
 }
 
 /** Разделы, которые ещё показывает старый код. */
-type LegacySection = Exclude<SectionId, "overview" | "files">;
+type LegacySection = Exclude<SectionId, "overview" | "files" | "services">;
 
 const locations: Record<LegacySection, LegacyLocation> = {
   terminal: { view: "terminal" },
   processes: { view: "processes" },
-  services: { view: "services" },
   cron: { view: "cron" },
   packages: { view: "packages" },
   maintenance: { view: "administration", administrationTab: "actions" },

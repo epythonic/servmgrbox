@@ -10,6 +10,7 @@ import { parentOf, partsOf } from "@/shared/lib/remote-path";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import PopupMenu, { type MenuItem } from "@/shared/ui/PopupMenu.vue";
+import SearchField from "@/shared/ui/SearchField.vue";
 
 /** Сколько ждать после набора, прежде чем искать: поиск читает папку на сервере. */
 const searchDelayMs = 250;
@@ -74,10 +75,7 @@ onBeforeUnmount(() => { clearTimeout(timer); });
         <button type="button" :class="['part', { last: index === parts.length - 1 }]" :aria-current="index === parts.length - 1 ? 'location' : undefined" :data-files-part="part.path" @click="emit('open', part.path)">{{ part.name }}</button>
       </template>
     </nav>
-    <label class="search">
-      <AppIcon name="search" :size="16" />
-      <input v-model="typed" type="search" :placeholder="t('files.toolbar.search')" :aria-label="t('files.toolbar.search')" data-files="search" @input="onInput" @keydown.enter="searchNow" />
-    </label>
+    <SearchField v-model="typed" :label="t('files.toolbar.search')" data-files="search" @input="onInput" @keydown.enter="searchNow" />
     <AppButton :pressed="showHidden" data-files="hidden" @click="emit('hidden', !showHidden)">{{ t("files.toolbar.hidden") }}</AppButton>
     <PopupMenu :items="createItems" :label="t('files.toolbar.create')" button-class="menu-trigger" data-files="create" @select="emit('create', $event)">
       <template #button><AppIcon name="plus" :size="16" /><span>{{ t("files.toolbar.create") }}</span></template>
@@ -126,33 +124,6 @@ onBeforeUnmount(() => { clearTimeout(timer); });
 
   .separator {
     color: var(--muted);
-  }
-
-  .search {
-    display: flex;
-    flex: 0 1 260px;
-    align-items: center;
-    gap: 8px;
-    min-height: 30px;
-    padding: 0 10px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--panel);
-    color: var(--muted);
-
-    &:focus-within {
-      outline: 2px solid var(--acc);
-      outline-offset: -2px;
-    }
-
-    & input {
-      flex: 1;
-      min-width: 0;
-      border: 0;
-      outline: 0;
-      background: none;
-      color: var(--text);
-    }
   }
 
   .toolbar :deep(.menu-trigger) {

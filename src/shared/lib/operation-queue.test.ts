@@ -54,7 +54,7 @@ describe("command kinds", () => {
   it("treats a command it does not know as an action", () => {
     expect(kindOf("brand_new_command")).toBe("action");
     expect(isRemoteCommand("brand_new_command")).toBe(false);
-    expect(kindOf("get_services")).toBe("read");
+    expect(kindOf("list_services")).toBe("read");
     expect(kindOf("package_action")).toBe("long");
   });
 
@@ -83,7 +83,7 @@ describe("command kinds", () => {
 describe("reads", () => {
   it("replaces the earlier read of the same slot and leaves other reads alone", async () => {
     const { queue, cancelled, calls, states } = setup();
-    const first = queue.run("get_services", { serverId: "a" }, { slot: "screen" });
+    const first = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
     const other = queue.run("get_ports", { serverId: "a" }, { slot: "side" });
     const free = queue.run("get_logs", { serverId: "a" });
     const second = queue.run("get_processes", { serverId: "a" }, { slot: "screen" });
@@ -102,15 +102,15 @@ describe("reads", () => {
   it("carries the mark of a background read, which an action never gets", () => {
     const { queue } = setup();
     void queue.run("get_overview", { serverId: "a" }, { slot: "overview:a", background: true }).catch(() => undefined);
-    void queue.run("get_services", { serverId: "a" }, { slot: "screen" }).catch(() => undefined);
-    void queue.run("service_action", { serverId: "a" }, { background: true }).catch(() => undefined);
+    void queue.run("list_services", { serverId: "a" }, { slot: "screen" }).catch(() => undefined);
+    void queue.run("docker_action", { serverId: "a" }, { background: true }).catch(() => undefined);
     expect(queue.view().active.map((operation) => operation.background ?? false)).toEqual([true, false, false]);
   });
 
   it("does not touch an action, and an action does not touch a read", async () => {
     const { queue, cancelled, calls } = setup();
-    const action = queue.run("service_action", { serverId: "a" });
-    const read = queue.run("get_services", { serverId: "a" }, { slot: "screen" });
+    const action = queue.run("docker_action", { serverId: "a" });
+    const read = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
     void queue.run("docker_action", { serverId: "b" });
     expect(cancelled).toEqual([]);
     calls[1]?.answer(["nginx"]);
@@ -121,7 +121,7 @@ describe("reads", () => {
 
   it("leaves no result behind, whatever the answer", async () => {
     const { queue, calls, outcomes } = setup();
-    const failed = queue.run("get_services", { serverId: "a" });
+    const failed = queue.run("list_services", { serverId: "a" });
     calls[0]?.fail(new Error("No route to host"));
     await expect(failed).rejects.toThrow("No route to host");
     expect(outcomes()).toEqual([]);
@@ -130,7 +130,7 @@ describe("reads", () => {
 
   it("disappears at once when the user cancels it", async () => {
     const { queue, cancelled, calls } = setup();
-    const read = queue.run("get_services", { serverId: "a" });
+    const read = queue.run("list_services", { serverId: "a" });
     queue.cancel("op-1");
     expect(queue.view().active).toEqual([]);
     expect(cancelled).toEqual(["op-1"]);
@@ -143,7 +143,7 @@ describe("reads", () => {
     const cancelled = queue.run("connect_server", { serverId: "a" }, { slot: "session:a" });
     queue.cancel("op-1");
     await expect(cancelled).rejects.toBeInstanceOf(OperationCancelledError);
-    const replaced = queue.run("get_services", { serverId: "a" }, { slot: "screen" });
+    const replaced = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
     const fresh = queue.run("get_ports", { serverId: "a" }, { slot: "screen" });
     await expect(replaced).rejects.toBeInstanceOf(OperationCancelledError);
     // Опоздавший ответ отменённого чтения ничего не меняет.
@@ -179,21 +179,21 @@ describe("actions", () => {
 
   it("do not wait for another server or for long work", () => {
     const { queue, calls } = setup();
-    void queue.run("service_action", { serverId: "a" });
-    void queue.run("service_action", { serverId: "b" });
+    void queue.run("docker_action", { serverId: "a" });
+    void queue.run("docker_action", { serverId: "b" });
     void queue.run("package_action", { serverId: "a" });
-    expect(calls.map((call) => call.command)).toEqual(["service_action", "service_action", "package_action"]);
+    expect(calls.map((call) => call.command)).toEqual(["docker_action", "docker_action", "package_action"]);
   });
 
   it("go on after an earlier one failed, and the failure stays in the results", async () => {
     const { queue, calls, outcomes } = setup();
-    const first = queue.run("service_action", { serverId: "a" });
-    const second = queue.run("service_action", { serverId: "a" });
+    const first = queue.run("docker_action", { serverId: "a" });
+    const second = queue.run("docker_action", { serverId: "a" });
     calls[0]?.fail(new Error("unit not found"));
     await expect(first).rejects.toThrow("unit not found");
     calls[1]?.answer("ok");
     await expect(second).resolves.toBe("ok");
-    expect(outcomes()).toEqual(["service_action:done", "service_action:failed"]);
+    expect(outcomes()).toEqual(["docker_action:done", "docker_action:failed"]);
     expect(queue.recorded(await first.catch((error: unknown) => error))).toBe(true);
     expect(queue.recorded(new Error("unit not found"))).toBe(false);
     expect(queue.recordedServer(await first.catch((error: unknown) => error))).toBe("a");
@@ -203,7 +203,7 @@ describe("actions", () => {
 
   it("get the operation id the backend cancels by", () => {
     const { queue, calls } = setup();
-    void queue.run("service_action", { serverId: "a" });
+    void queue.run("docker_action", { serverId: "a" });
     expect(calls[0]?.args).toEqual({ serverId: "a", operationId: "op-1" });
   });
 
@@ -222,7 +222,7 @@ describe("actions", () => {
 
   it("are called interrupted when the backend only says it stopped the command", async () => {
     const { queue, cancelled, calls, outcomes } = setup();
-    const restart = queue.run("service_action", { serverId: "a" });
+    const restart = queue.run("docker_action", { serverId: "a" });
     queue.cancel("op-1");
     queue.cancel("op-1");
     expect(cancelled).toEqual(["op-1"]);
@@ -231,7 +231,7 @@ describe("actions", () => {
     calls[0]?.fail(backendCancelled);
     await expect(restart).rejects.toBeInstanceOf(OperationCancelledError);
     await expect(restart).rejects.toMatchObject({ outcome: "interrupted" });
-    expect(outcomes()).toEqual(["service_action:interrupted"]);
+    expect(outcomes()).toEqual(["docker_action:interrupted"]);
     expect(queue.view().results[0]?.seen).toBe(false);
   });
 
@@ -285,11 +285,11 @@ describe("the queue of a server", () => {
 describe("results", () => {
   it("keep every failure and only the latest quiet outcomes", async () => {
     const { queue, calls } = setup();
-    const failed = queue.run("service_action", { serverId: "a" });
+    const failed = queue.run("docker_action", { serverId: "a" });
     calls[0]?.fail(new Error("boom"));
     await failed.catch(() => undefined);
     for (let index = 0; index < keptQuietResults + 5; index += 1) {
-      const done = queue.run("service_action", { serverId: "a" });
+      const done = queue.run("docker_action", { serverId: "a" });
       calls.at(-1)?.answer("ok");
       await done;
     }
@@ -300,7 +300,7 @@ describe("results", () => {
 
   it("are marked seen, dismissed one by one or all at once", async () => {
     const { queue, calls } = setup();
-    const failed = queue.run("service_action", { serverId: "a" });
+    const failed = queue.run("docker_action", { serverId: "a" });
     calls[0]?.fail(new Error("boom"));
     await failed.catch(() => undefined);
     queue.report({ serverId: "b", message: "The key file changed on the server.", failed: true });

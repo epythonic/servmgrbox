@@ -37,8 +37,6 @@ import type {
   ServerCapabilities,
   ServerProfile,
   ServerSaveResult,
-  ServiceDetails,
-  ServiceInfo,
   SshConfigEntry,
   TerminalEvent,
   LogStreamStarted,
@@ -103,8 +101,6 @@ let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
 let credentialSettingsError = "";
 let credentialSettingsNotice = "";
 let processes: ProcessInfo[] = [];
-let services: ServiceInfo[] = [];
-let serviceDetails: ServiceDetails | null = null;
 let diskSnapshot: DiskExplorerSnapshot | null = null;
 let diskTab: DiskTab = "mounts";
 let diskVarLog: LargestDirectory[] | null = null;
@@ -144,7 +140,6 @@ let commandResults: CommandResult[] = [];
 let shouldScrollToCommandResults = false;
 let passwordUser = "";
 let processesHasMore = false;
-let servicesHasMore = false;
 let portsHaveMore = false;
 /** Причина, по которой задачу cron не удалось сохранить; показывается внутри формы. */
 let cronFormError = "";
@@ -166,7 +161,6 @@ let renderedLocation = "";
 const viewScrollPositions = new Map<string, number>();
 
 const PROCESS_PAGE_SIZE = 100;
-const SERVICE_PAGE_SIZE = 100;
 const PORT_PAGE_SIZE = 150;
 const DOCKER_PAGE_SIZE = 60;
 const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
@@ -316,7 +310,6 @@ function clearRefreshTimer(): void {
 
 function resetPaginationState(): void {
   processesHasMore = false;
-  servicesHasMore = false;
   portsHaveMore = false;
   dockerLoaded = { containers: false, images: false, volumes: false, networks: false };
   dockerHasMore = { containers: false, images: false, volumes: false, networks: false };
@@ -450,7 +443,6 @@ function renderConnectedContent(): string {
   const titles: Record<View, [string, string]> = {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
     processes: ["Processes", "See what is using the machine right now."],
-    services: ["Systemd services", "Keep systemd units healthy and moving."],
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     docker: ["Container platform", "Runtime resources and Compose applications in one place."],
     logs: ["System logs", "The recent story behind what is happening."],
@@ -475,7 +467,6 @@ function renderViewBody(): string {
   switch (activeView) {
     case "terminal": return renderTerminal();
     case "processes": return renderProcesses();
-    case "services": return renderServices();
     case "disk": return renderDisk();
     case "docker": return renderDocker();
     case "logs": return renderLogs();
@@ -521,17 +512,6 @@ function renderProcesses(): string {
 
 function renderProcessRow(process: ProcessInfo): string {
   return `<tr><td><span class="mono muted-text">${process.pid}</span></td><td><div class="process-name"><strong title="${escapeHtml(process.command)}">${escapeHtml(process.command)}</strong><small>${escapeHtml(process.user)}</small></div></td><td><span class="metric-number ${process.cpuPercent > 70 ? "hot" : ""}">${process.cpuPercent.toFixed(1)}%</span></td><td><span class="metric-number">${process.memoryPercent.toFixed(1)}%</span></td><td class="muted-text">${formatBytes(process.rssBytes)}</td><td class="muted-text">${formatDuration(process.runtimeSeconds)}</td><td><div class="row-actions"><button class="row-action" data-process-action="term" data-pid="${process.pid}" title="Send SIGTERM">${icon("stop")}</button><button class="row-action danger" data-process-action="kill" data-pid="${process.pid}" title="Force kill">${icon("close")}</button></div></td></tr>`;
-}
-
-function renderServices(): string {
-  const cap = activeCapabilities();
-  if (cap && !cap.systemd) return renderUnsupported("systemd is not available on this server", "This machine did not report systemd. Systemd services are hidden until a compatible init system is detected.");
-  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">systemd service manager</div><h2>${services.length} units loaded</h2><p>Start, stop, reload, and inspect recent journal entries.</p></div><div class="table-head-actions"><span class="status-badge status-good"><i></i>systemd</span><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div></div><div class="service-filter"><span>${icon("search")}</span><input data-field="service-search" placeholder="Filter loaded services…"/><span class="service-count">${services.filter((service) => service.activeState === "active").length} active</span></div><div class="table-scroll"><table><thead><tr><th>Unit</th><th>State</th><th>Description</th><th>Enabled</th><th></th></tr></thead><tbody>${services.length ? services.map(renderServiceRow).join("") : `<tr><td colspan="5"><div class="empty-table">No services returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(servicesHasMore, services.length, "services")}</section>`;
-}
-
-function renderServiceRow(service: ServiceInfo): string {
-  const good = service.activeState === "active";
-  return `<tr data-service-row="${escapeHtml(service.name)}"><td><div class="unit-name"><span class="service-dot ${good ? "active" : service.activeState === "failed" ? "failed" : "idle"}"></span><strong>${escapeHtml(service.name)}</strong></div></td><td><span class="state-label ${good ? "good" : service.activeState === "failed" ? "bad" : "muted"}">${escapeHtml(service.activeState)} · ${escapeHtml(service.subState)}</span></td><td class="description-cell">${escapeHtml(service.description || "—")}</td><td class="muted-text">${service.enabled === undefined ? "—" : service.enabled ? "Enabled" : "Disabled"}</td><td><div class="row-actions service-actions">${good ? `<button class="row-action" data-service-action="stop" data-service="${escapeHtml(service.name)}" title="Stop">${icon("stop")}</button>` : `<button class="row-action" data-service-action="start" data-service="${escapeHtml(service.name)}" title="Start">${icon("play")}</button>`}<button class="row-action" data-service-action="restart" data-service="${escapeHtml(service.name)}" title="Restart">${icon("restart")}</button><button class="row-action" data-service-action="reload" data-service="${escapeHtml(service.name)}" title="Reload">${icon("refresh")}</button><button class="row-action" data-service-details="${escapeHtml(service.name)}" title="Details">${icon("chevron")}</button></div></td></tr>`;
 }
 
 function parentPath(path: string): string { const value = path.replace(/\/$/, ""); const parent = value.slice(0, value.lastIndexOf("/")); return parent || "/"; }
@@ -917,7 +897,6 @@ function finishAppDialog(value: AppDialogAnswer): void {
 
 function renderModal(): string {
   if (modal === "server") return renderServerModal();
-  if (modal === "service") return renderServiceModal();
   if (modal === "docker") return renderDockerModal();
   if (modal === "input-prompt") return renderTextInputModal();
   if (modal === "compose-scale") return renderComposeScaleModal();
@@ -1064,11 +1043,6 @@ function renderAuthFields(server: ServerProfile | null, auth = server?.authMetho
   return `<label class="field"><span>Password <small>${server ? "leave blank to keep" : ""}</small></span><input name="password" type="password" autocomplete="current-password" placeholder="SSH password"/></label><label class="field"><span>Sudo password <small>optional · leave blank to use passwordless sudo</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Only needed for protected actions"/></label>`;
 }
 
-function renderServiceModal(): string {
-  if (!serviceDetails) return renderModalShell("Service details", "Loading the unit profile…", `<div class="modal-body"><div class="view-loading"><div class="spinner"></div></div></div>`, "modal-service");
-  return renderModalShell(escapeHtml(serviceDetails.name), "Unit properties and its latest journal entries.", `<div class="modal-body service-details"><div class="service-properties">${serviceDetails.properties.map(([key, value]) => `<div><span>${escapeHtml(key)}</span><strong>${escapeHtml(value)}</strong></div>`).join("")}</div>${serviceDetails.unitFile ? `<div class="unit-file"><span>Unit file</span><code>${escapeHtml(serviceDetails.unitFile)}</code></div>` : ""}<div class="detail-log-label">Recent journal</div><pre class="log-output detail-log">${escapeHtml(serviceDetails.journal || "No recent journal entries.")}</pre><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button><div class="modal-actions-right"><button class="button button-quiet" data-service-action="enable" data-service="${escapeHtml(serviceDetails.name)}">Enable</button><button class="button button-primary" data-service-action="restart" data-service="${escapeHtml(serviceDetails.name)}">${icon("restart")} Restart</button></div></div></div>`, "modal-service");
-}
-
 function renderDockerModal(): string {
   return renderModalShell("Create container", "A compact form for the common Docker run options.", `<form class="modal-body form-stack" data-form="docker"><div class="form-grid"><label class="field field-wide"><span>Image</span><input name="image" required placeholder="nginx:latest"/></label><label class="field"><span>Name</span><input name="name" placeholder="web"/></label><label class="field"><span>Restart policy</span><select name="restartPolicy"><option value="no">No restart</option><option value="unless-stopped">Unless stopped</option><option value="always">Always</option><option value="on-failure">On failure</option></select></label><label class="field field-wide"><span>Command <small>optional</small></span><input name="command" placeholder="npm run start"/></label><label class="field field-wide"><span>Ports <small>one per line · host:container</small></span><textarea name="ports" rows="2" placeholder="8080:80"></textarea></label><label class="field field-wide"><span>Environment <small>one KEY=value per line</small></span><textarea name="environment" rows="2" placeholder="NODE_ENV=production"></textarea></label><label class="field field-wide"><span>Volumes <small>one per line · host:container</small></span><textarea name="volumes" rows="2" placeholder="/srv/app:/app"></textarea></label><label class="field field-wide"><span>Networks <small>one per line</small></span><input name="networks" placeholder="bridge"/></label><label class="field"><span>Memory limit <small>optional</small></span><input name="memoryLimit" placeholder="512m"/></label><label class="field"><span>CPU limit <small>optional</small></span><input name="cpuLimit" placeholder="1.5"/></label></div><div class="inline-form-options"><label class="favorite-check"><input type="checkbox" name="detached" checked/><span></span>Run detached</label><label class="favorite-check"><input type="checkbox" name="removeOnExit"/><span></span>Remove on exit</label></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Create container</button></div></form>`, "modal-docker");
 }
@@ -1151,7 +1125,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-service-action], [data-service-details], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1232,14 +1206,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     if (proceed) await runProcessAction(pid, force);
     return;
   }
-  if (target.dataset.serviceAction) {
-    await runServiceAction(target.dataset.serviceAction, target.dataset.service ?? "");
-    return;
-  }
-  if (target.dataset.serviceDetails) {
-    await openServiceDetails(target.dataset.serviceDetails);
-    return;
-  }
   if (target.dataset.cronEdit) {
     editingCron = cronJobs.find((job) => job.id === target.dataset.cronEdit) ?? null;
     cronDraft = null; cronFormError = "";
@@ -1302,10 +1268,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
 function handleInput(event: Event): void {
   const input = event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
   if (!input.dataset.field) return;
-  if (input.dataset.field === "service-search") {
-    const query = input.value.toLowerCase();
-    root.querySelectorAll<HTMLElement>("[data-service-row]").forEach((row) => { row.hidden = !row.dataset.serviceRow!.toLowerCase().includes(query); });
-  } else if (input.dataset.field === "log-service") {
+  if (input.dataset.field === "log-service") {
     const viewer = logViewerForScope(input.dataset.logScope);
     if (viewer) { viewer.target.service = input.value || undefined; updateLogTargetLabel(viewer); }
   } else if (input.dataset.field === "log-file-path") {
@@ -1432,7 +1395,6 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
     forgetAllConnections();
     processes = [];
-    services = [];
     docker = null;
     ports = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
@@ -1465,7 +1427,6 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     forgetAllConnections();
     credentialStatus = { configured: false, unlocked: false };
     processes = [];
-    services = [];
     docker = null;
     ports = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
@@ -1855,7 +1816,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 /** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
 function clearServerData(): void {
   processes = [];
-  services = [];
   docker = null;
   composeProjects = [];
   composeProjectsServerId = null;
@@ -1972,11 +1932,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         const nextProcesses = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: Math.max(PROCESS_PAGE_SIZE, processes.length) });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         processes = nextProcesses.items; processesHasMore = nextProcesses.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 5_000); break;
-      }
-      case "services": {
-        const nextServices = await invokeCommand<Page<ServiceInfo>>("get_services", { serverId, offset: 0, limit: Math.max(SERVICE_PAGE_SIZE, services.length) });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        services = nextServices.items; servicesHasMore = nextServices.hasMore; break;
       }
       case "disk": {
         const nextSnapshot = await invokeCommand<DiskExplorerSnapshot>("get_disk_snapshot", { serverId });
@@ -2113,11 +2068,6 @@ async function loadMoreActiveView(): Promise<void> {
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         processes = next.items; processesHasMore = next.hasMore; break;
       }
-      case "services": {
-        const next = await invokeCommand<Page<ServiceInfo>>("get_services", { serverId, offset: 0, limit: services.length + SERVICE_PAGE_SIZE });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        services = next.items; servicesHasMore = next.hasMore; break;
-      }
       case "docker": await loadDockerSection(true, serverId, version); return;
       case "network": {
         const next = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
@@ -2139,18 +2089,6 @@ async function loadMoreActiveView(): Promise<void> {
 async function runProcessAction(pid: number, force: boolean): Promise<void> {
   if (!activeServerId) return;
   try { await invokeCommand("signal_process", { serverId: activeServerId, pid, force }); await loadActiveView(); } catch (error) { setError(error); }
-}
-
-async function openServiceDetails(service: string): Promise<void> {
-  if (!activeServerId) return;
-  modal = "service"; serviceDetails = null; render();
-  try { serviceDetails = await invokeCommand<ServiceDetails>("get_service_details", { serverId: activeServerId, service }); render(); } catch (error) { setError(error); }
-}
-
-async function runServiceAction(action: string, service: string): Promise<void> {
-  if (!activeServerId || !service) return;
-  if (["stop", "disable"].includes(action) && !await confirm(`${action[0].toUpperCase() + action.slice(1)} ${service}?`, { title: "Confirm service action", kind: "warning" })) return;
-  try { await invokeCommand("service_action", { serverId: activeServerId, service, action }); await loadActiveView(); if (modal === "service") await openServiceDetails(service); } catch (error) { setError(error); }
 }
 
 async function dockerAction(action: string, target: string): Promise<void> {
@@ -2728,7 +2666,6 @@ function closeModal(): void {
   cronDraft = null;
   cronFormError = "";
   composeScaleProject = null;
-  serviceDetails = null;
   inspectText = "";
   credentialSettingsError = "";
   credentialSettingsNotice = "";

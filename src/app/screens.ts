@@ -10,11 +10,13 @@
 import type { Component } from "vue";
 import FilesScreen from "@/features/files/FilesScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
+import ServicesScreen from "@/features/services/ServicesScreen.vue";
 import type { SectionId } from "@/shared/sections";
 
 const screens: Partial<Record<SectionId, Component>> = {
   overview: OverviewScreen,
   files: FilesScreen,
+  services: ServicesScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

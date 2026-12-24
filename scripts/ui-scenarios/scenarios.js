@@ -493,19 +493,19 @@
     await until(() => $("[data-app-dialog]"), "the enable plan");
     fake.hold("firewall_action");
     await acceptDialog();
-    await openSection("services");
-    await until(idle, "the services");
+    await openSection("cron");
+    await until(idle, "the cron list");
     const firewallReads = fake.argsOf("get_firewall").length;
-    const serviceReads = fake.argsOf("get_services").length;
-    fake.hold("get_services");
-    await openSection("services");
+    const neighbourReads = fake.argsOf("get_cron_jobs").length;
+    fake.hold("get_cron_jobs");
+    await openSection("cron");
     fake.release("firewall_action");
     await pause(200);
-    const reading = fake.argsOf("get_services").at(-1);
-    fake.release("get_services");
+    const reading = fake.argsOf("get_cron_jobs").at(-1);
+    fake.release("get_cron_jobs");
     await pause(200);
     check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("get_firewall").length === firewallReads, String(fake.argsOf("get_firewall").length - firewallReads));
-    check("firewall: and does not break what was being loaded there", fake.argsOf("get_services").length === serviceReads + 1 && fake.argsOf("cancel_operation").every((args) => args.operationId !== reading.operationId) && !notice().includes("cancel"), notice());
+    check("firewall: and does not break what was being loaded there", fake.argsOf("get_cron_jobs").length === neighbourReads + 1 && fake.argsOf("cancel_operation").every((args) => args.operationId !== reading.operationId) && !notice().includes("cancel"), notice());
 
     // То же для cron: исход действия не перечитывает раздел, из которого ушли.
     await openSection("cron");
@@ -860,6 +860,14 @@
       texts: (selector) => [...page.querySelectorAll(selector)].map((element) => element.textContent.replace(/\s+/g, " ").trim()),
       attr: (selector, name) => page.querySelector(selector)?.getAttribute(name) ?? null,
       click: async (selector) => { (await until(() => page.querySelector(selector), selector)).click(); await pause(); },
+      /** Двойной щелчок, как его присылает браузер: два щелчка и `dblclick`. */
+      dblclick: async (selector) => {
+        const element = await until(() => page.querySelector(selector), selector);
+        element.click();
+        element.click();
+        element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+        await pause();
+      },
       /** Место элемента в окне кадра. */
       rect: (selector) => page.querySelector(selector).getBoundingClientRect(),
       /** Значение поля; `undefined`, если поля нет. */
@@ -1017,7 +1025,7 @@
     await until(() => restored.text('[data-shell="connect-failure"]').includes("No password is stored"), "the connection error");
     check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1 && restored.text('[data-shell="connect-failure"] strong') === "Подключиться не удалось" && restored.count(".screen > .error") === 0, restored.text('[data-shell="connect-failure"]'));
     await restored.click('[data-shell="connect"]');
-    await until(() => restored.fake.argsOf("get_services").length === 1, "the restored section to load");
+    await until(() => restored.fake.argsOf("list_services").length === 1, "the restored section to load");
     check("start: connecting opens the restored section", restored.fake.argsOf("connect_server")[0]?.serverId === "s1");
     restored.close();
 
@@ -1030,7 +1038,7 @@
     await bare.click('[data-server-open="s1"]');
     await until(() => bare.text('[data-section="services"]').includes("systemd"), "the capabilities");
     await bare.click('[data-section="services"]');
-    check("shell: a section the server cannot offer says why and stays closed", bare.count('[data-section="services"][aria-disabled=true]') === 1 && bare.fake.argsOf("get_services").length === 0);
+    check("shell: a section the server cannot offer says why and stays closed", bare.count('[data-section="services"][aria-disabled=true]') === 1 && bare.fake.argsOf("list_services").length === 0);
     bare.close();
   }
 
@@ -1379,15 +1387,15 @@
     await filesShown();
     fake.hold("upload_path");
     await drop("/local/r.bin");
-    const servicesBefore = fake.argsOf("get_services").length;
-    fake.hold("get_services");
+    const servicesBefore = fake.argsOf("list_services").length;
+    fake.hold("list_services");
     await openSection("services");
-    await until(() => fake.argsOf("get_services").length > servicesBefore, "the services to be read");
-    const reading = fake.argsOf("get_services").at(-1);
+    await until(() => fake.argsOf("list_services").length > servicesBefore, "the services to be read");
+    const reading = fake.argsOf("list_services").at(-1);
     fake.release("upload_path");
     await pause(300);
     check("background: the end of an upload does not cancel what another section reads", !cancelled(reading.operationId), JSON.stringify(fake.argsOf("cancel_operation").slice(-2)));
-    fake.release("get_services");
+    fake.release("list_services");
     await quiet("the services");
     await clearOutcomes();
 
@@ -1965,6 +1973,207 @@
     page.close();
   }
 
+  /** Экран «Службы»: список, поиск и отбор, действия с вопросами, сведения, обновление само, две вкладки. */
+  async function servicesScenarios() {
+    const page = await openFrame("services", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-services="${name}"]`;
+    const row = (name) => `[data-services-unit="${name}.service"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).trim();
+    const names = () => page.texts(`[data-services-unit] ${at("name")} .text`).map((name) => name.replace(".service", "")).join(" ");
+    const actions = () => ["start", "stop", "restart", "reload", "enable", "disable"].filter((action) => page.count(`[data-services-action="${action}"]`)).join(" ");
+    const press = (action) => page.click(`[data-services-action="${action}"]`);
+    const pick = async (name) => { await page.click(row(name)); await until(() => server.busy() === 0, `the details of ${name}`); await pause(40); };
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const noticeText = () => page.texts(`${at("notice")} p`).join(" ");
+    const ran = () => server.argsOf("run_service_action");
+    const reads = (id = "s1") => server.argsOf("list_services").filter((args) => args.serverId === id).length;
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const fact = (key) => page.text(`[data-services-fact="${key}"] dd`).trim();
+
+    // Первое чтение не удалось: причина и повтор.
+    server.next.list_services = () => { throw { kind: "message", message: "Remote command timed out" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("services: a failed first reading says why and offers to try again", page.text(at("failed")).includes("Remote command timed out") && page.count(at("retry")) === 1 && page.count(at("table")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the list");
+
+    check("services: the failed one comes first and every service is listed", names() === "mailer nginx ssh backup journald hidden tty odd silent", names());
+    check("services: the state is named and what systemd called it stands beside", cell("mailer", "state") === "failed" && cell("nginx", "state") === "running" && cell("tty", "state") === "runningexited" && cell("backup", "state") === "stoppeddead", `${cell("mailer", "state")} ${cell("tty", "state")}`);
+    const autostart = ["nginx", "backup", "journald", "hidden", "tty", "odd", "silent"].map((name) => cell(name, "autostart")).join("|");
+    check("services: the autostart is named exactly, never 'disabled' for what cannot be managed", autostart === "enabled|disabled|not managed|masked|enabled until reboot|brand-new|no data", autostart);
+    check("services: the service of the connection is marked", page.count(at("access")) === 1 && page.count(`${row("ssh")} ${at("access")}`) === 1 && page.attr(at("access"), "aria-label").includes("connected to the server"));
+    const counts = page.texts("[data-services-filter]").join(" ");
+    check("services: the counts cover every service", counts === "All9 Failed1 Running5 Stopped3", counts);
+
+    // Поиск и отбор не спрашивают сервер и охватывают все службы.
+    const before = reads();
+    await page.fill(at("search"), "DATABASE");
+    check("services: the search looks into the description too", names() === "backup" && page.text(at("foot")).includes("1 of 9"), `${names()} | ${page.text(at("foot"))}`);
+    await page.fill(at("search"), "zzz");
+    check("services: a search that found nothing names the query", page.text(at("empty")).includes("“zzz”") && page.count(at("table")) === 0, page.text(at("empty")));
+    await page.fill(at("search"), "");
+    await page.click('[data-services-filter="stopped"]');
+    const stopped = names();
+    await page.click('[data-services-filter="failed"]');
+    check("services: the filters show services of one kind", stopped === "backup hidden silent" && names() === "mailer", `${stopped} | ${names()}`);
+    server.units.find((unit) => unit.name === "mailer.service").active = "inactive";
+    await page.click(at("refresh"));
+    await calm();
+    check("services: no failed services is good news, not an empty list", page.text(at("empty")).trim() === "No service has failed.", page.text(at("empty")));
+    server.units.find((unit) => unit.name === "mailer.service").active = "failed";
+    await page.click('[data-services-filter="all"]');
+    await page.click(at("refresh"));
+    await calm();
+    check("services: only the button read the server again", reads() === before + 2, String(reads() - before));
+
+    // Набор действий; выбор не сдвигает строки.
+    const top = () => page.rect(row("silent")).top;
+    const strip = () => page.rect(".under").height;
+    const place = [top(), strip()];
+    await pick("nginx");
+    check("services: choosing a service moves no row", top() === place[0] && strip() === place[1], `${place} → ${top()} ${strip()}`);
+    await pick("tty");
+    const bar = page.rect(at("actions"));
+    const cross = page.rect(at("clear"));
+    check("services: the longest set of actions stays in one line", strip() === place[1] && cross.right <= bar.right && page.rect(at("selected")).width > 60, `${cross.right} ${bar.right} ${page.rect(at("selected")).width}`);
+    await pick("nginx");
+    const offered = {};
+    for (const name of ["nginx", "backup", "mailer", "journald", "hidden", "tty", "odd"]) { await pick(name); offered[name] = actions(); }
+    check("services: only the actions that can succeed are offered", offered.nginx === "stop restart reload disable" && offered.backup === "start enable" && offered.mailer === "start disable" && offered.journald === "stop restart reload" && offered.hidden === "" && offered.tty === "stop restart reload enable disable" && offered.odd === "stop restart reload", JSON.stringify(offered));
+    server.profiles["nginx.service"] = { canReload: false };
+    await pick("nginx");
+    check("services: a service that cannot reload is not asked to", actions() === "stop restart disable", actions());
+
+    // Обычная остановка: вопрос с именем, отказ ничего не отправляет.
+    await press("stop");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the stop question");
+    check("services: the question names the service", question().includes("nginx.service") && page.text('[data-shell="confirm-yes"]').trim() === "Stop", question());
+    await page.click('[data-shell="confirm-no"]');
+    await pause(80);
+    check("services: declining sends nothing", ran().length === 0 && cell("nginx", "state").startsWith("running"));
+    server.hold("run_service_action");
+    await press("stop");
+    await page.click('[data-shell="confirm-yes"]');
+    check("services: while the action runs it cannot be sent again", page.attr('[data-services-action="stop"]', "disabled") !== null && ran().length === 1, String(ran().length));
+    const during = reads();
+    await page.click(at("refresh"));
+    await until(() => reads() === during + 1 && server.busy() === 0, "a read during the action");
+    check("services: the list is read while the action runs", true);
+    server.release("run_service_action");
+    await until(() => cell("nginx", "state").startsWith("stopped"), "the stopped service");
+    await calm();
+    check("services: the row shows the new state and the actions follow it", actions() === "start disable" && ran()[0].accessLossAccepted === false && page.count(at("notice")) === 0, actions());
+
+    // Запуск принят, но служба тут же упала.
+    await pick("backup");
+    server.next.run_service_action = ({ service }) => { Object.assign(server.units.find((unit) => unit.name === service), { active: "failed", sub: "failed" }); throw server.serviceFailure("failed", service, "Job for backup.service failed. <img src=x onerror=alert(1)>", server.profile(service)); };
+    await press("start");
+    await until(() => page.count(at("notice")) === 1, "the failure");
+    await calm();
+    check("services: a service that failed at once is not called started", noticeText().includes("failed: backup.service") && noticeText().includes("The service now: failed.") && cell("backup", "state").startsWith("failed") && page.attr(at("notice"), "role") === "alert", noticeText());
+    check("services: the message of systemd is shown as text", noticeText().includes("<img src=x onerror=alert(1)>") && page.count(`${at("notice")} img`) === 0);
+    await page.click('[data-shell="operations"]');
+    check("services: the list of operations names the reason in words", page.texts("[data-result]").some((line) => line.includes("The action on the service failed: backup.service")) && !page.texts("[data-result]").join(" ").includes("[object"), page.texts("[data-result]").join(" | "));
+    await page.click('[data-shell="clear-results"]');
+    if (page.count('[data-shell="close-operations"]')) await page.click('[data-shell="close-operations"]');
+    await page.click(at("dismiss-notice"));
+
+    // Служба, через которую подключено приложение.
+    await pick("ssh");
+    const sentBefore = ran().length;
+    await press("stop");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the access question");
+    check("services: stopping the service of the connection asks about the access", question().includes("ssh.service") && question().includes("nobody can connect") && page.text('[data-shell="confirm"] h2').includes("Lose access") && page.attr('[data-shell="confirm-no"]', "class").includes("primary") && !page.attr('[data-shell="confirm-yes"]', "class").includes("primary"), question());
+    await page.click('[data-shell="confirm-no"]');
+    await pause(80);
+    const declined = ran().length === sentBefore;
+    await press("restart");
+    await until(() => question().includes("ssh.service"), "the restart question");
+    await page.click('[data-shell="confirm-no"]');
+    await pause(80);
+    check("services: a refusal leaves it running, and its restart is asked about too", declined && ran().length === sentBefore);
+    await press("disable");
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("services: the consent goes with the request", ran().at(-1).accessLossAccepted === true && ran().at(-1).action === "disable" && cell("ssh", "autostart") === "disabled", JSON.stringify(ran().at(-1)));
+
+    // Сведения.
+    await page.dblclick(row("silent"));
+    await until(() => page.count("[data-services-fact]") > 0, "the details");
+    check("services: a double click opens the details of that service", page.text(`${at("details")} h2`).trim() === "silent.service", page.text(`${at("details")} h2`));
+    check("services: what a stopped service has not is 'no data', not zero", ["pid", "memory", "tasks", "autostart"].every((key) => fact(key) === "no data"), ["pid", "memory", "tasks", "autostart"].map(fact).join("|"));
+    await pick("odd");
+    check("services: the open details follow the chosen service", page.text(`${at("details")} h2`).trim() === "odd.service" && fact("pid") === "4242" && fact("memory").includes("36") && fact("command") === "/usr/sbin/odd -D" && page.text(at("journal")).includes("Started odd.service"), page.text(at("details")));
+    server.profiles["odd.service"] = { journal: null };
+    server.profiles["tty.service"] = { journal: [], result: "exit-code", exitStatus: 3 };
+    await pick("tty");
+    const emptyJournal = page.count(at("empty-journal")) === 1 && fact("result") === "exit-code, exit code 3";
+    await pick("odd");
+    check("services: a missing journalctl and an empty journal are told apart", emptyJournal && page.count(at("no-journal")) === 1);
+    server.next.read_service = () => { throw { kind: "message", message: "LOST" }; };
+    await pick("nginx");
+    const lost = page.text(at("details-failed")).includes("LOST") && page.count(at("table")) === 1;
+    await page.click(at("details-retry"));
+    await calm();
+    check("services: details that could not be read say so and can be read again", lost && page.count(at("details-failed")) === 0 && fact("state").includes("stopped"), fact("state"));
+
+    // Обновление само: поиск, выбор и сведения на месте; неудача не стирает список.
+    await page.fill(at("search"), "ser");
+    const shownBefore = names();
+    server.units.find((unit) => unit.name === "tty.service").active = "failed";
+    const polled = reads();
+    await until(() => reads() > polled && server.busy() === 0, "the list to be read by itself", 15000);
+    await pause(80);
+    check("services: the list updates by itself and keeps the search, the choice and the details", names().split(" ").includes("tty") === shownBefore.split(" ").includes("tty") && cell("tty", "state").startsWith("failed") && page.value(at("search")) === "ser" && page.text(at("selected")) === "nginx.service" && page.count(at("details")) === 1, `${names()} | ${page.text(at("selected"))}`);
+    check("services: an update by itself leaves the operation bar quiet", page.text('[data-shell="operations"]').includes("No operations") || page.count('[data-shell="cancel-operation"]') === 0);
+    server.next.list_services = () => { throw { kind: "message", message: "Remote command timed out" }; };
+    await page.click(at("refresh"));
+    await until(() => page.count(at("stale")) === 1, "the stale notice");
+    check("services: a failed update keeps the list and says when it was read", page.count(at("table")) === 1 && page.text(at("stale")).includes("could not be updated") && page.text(at("stale")).includes("timed out"), page.text(at("stale")));
+    await page.click(at("refresh"));
+    await calm();
+    check("services: the next update clears the notice", page.count(at("stale")) === 0);
+    server.units = server.units.filter((unit) => unit.name !== "nginx.service");
+    await page.click(at("refresh"));
+    await calm();
+    check("services: a chosen service that is gone is said to be gone", noticeText().includes("no service nginx.service") && page.count(at("details")) === 0 && page.count(at("actions")) === 0, noticeText());
+
+    // Действие кончилось после ухода к другому серверу.
+    await page.fill(at("search"), "");
+    await pick("journald");
+    server.hold("run_service_action");
+    server.next.run_service_action = ({ service }) => { throw server.serviceFailure("failed", service, "LATE"); };
+    await press("restart");
+    await page.click(tab("s2"));
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-services-server="s2"]') === 1 && page.count(at("table")) === 1, "the services of the second server");
+    server.release("run_service_action");
+    await calm();
+    check("services: the outcome of another server does not touch this screen", page.count(at("notice")) === 0 && page.count(at("actions")) === 0 && page.value(at("search")) === "");
+    await page.click('[data-shell="operations"]');
+    check("services: and stands in the list of operations with the name of its server", page.texts("[data-result]").some((line) => line.includes("LATE") && line.includes("Test")), page.texts("[data-result]").join(" | "));
+    await page.click('[data-shell="clear-results"]');
+    if (page.count('[data-shell="close-operations"]')) await page.click('[data-shell="close-operations"]');
+    await page.click(tab("s1"));
+    await until(() => page.count('[data-services-server="s1"]') === 1, "the first server");
+    check("services: coming back finds the choice of this server", page.text(at("selected")) === "journald.service", page.text(at("selected")));
+
+    // Язык меняется на открытом экране.
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="ru"]');
+    await page.click('[data-shell="close-settings"]');
+    check("services: the language changes on the open screen", page.text(".screen-header h1") === "Службы" && cell("journald", "autostart") === "не управляется" && cell("backup", "state").startsWith("упала") && page.texts("[data-services-filter]")[1].startsWith("Упавшие"), page.texts("[data-services-filter]").join(" "));
+
+    // systemd на сервере не оказалось: слова, а не пустой список.
+    server.next.list_services = () => { throw server.serviceFailure("noSystemd", ""); };
+    await page.click(at("refresh"));
+    await until(() => page.count(at("no-systemd")) === 1, "the missing systemd");
+    check("services: a server without systemd is told in words", page.text(at("no-systemd")).includes("нет systemd") && page.count(at("table")) === 0, page.text(at("no-systemd")));
+    page.close();
+  }
+
   async function run() {
     try {
       await openServer("s1");
@@ -1982,6 +2191,7 @@
       await connectionScenarios();
       await overviewScenarios();
       await filesScenarios();
+      await servicesScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

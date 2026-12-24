@@ -1000,55 +1000,6 @@ fn signal_process(
     )?)
 }
 
-#[tauri::command(async)]
-fn get_services(
-    state: State<'_, AppState>,
-    server_id: String,
-    offset: usize,
-    limit: usize,
-    operation_id: Option<String>,
-) -> Result<Page<ServiceInfo>, AppError> {
-    Ok(services::services(
-        &state.store,
-        &server_id,
-        offset,
-        limit,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn get_service_details(
-    state: State<'_, AppState>,
-    server_id: String,
-    service: String,
-    operation_id: Option<String>,
-) -> Result<ServiceDetails, AppError> {
-    Ok(services::service_details(
-        &state.store,
-        &server_id,
-        &service,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn service_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    service: String,
-    action: String,
-    operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(services::service_action(
-        &state.store,
-        &server_id,
-        &service,
-        &action,
-        operation_id.as_deref(),
-    )?)
-}
-
 /// Все службы systemd сервера с состоянием автозапуска, упавшие первыми.
 #[tauri::command(async)]
 fn list_services(
@@ -1907,9 +1858,6 @@ pub fn run() {
             get_disk_varlog,
             get_processes,
             signal_process,
-            get_services,
-            get_service_details,
-            service_action,
             list_services,
             read_service,
             run_service_action,

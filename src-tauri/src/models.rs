@@ -300,26 +300,6 @@ pub struct Page<T> {
     pub has_more: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceInfo {
-    pub name: String,
-    pub load_state: String,
-    pub active_state: String,
-    pub sub_state: String,
-    pub description: String,
-    pub enabled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceDetails {
-    pub name: String,
-    pub properties: Vec<(String, String)>,
-    pub journal: String,
-    pub unit_file: Option<String>,
-}
-
 /// Загружен ли юнит службы и почему нет.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

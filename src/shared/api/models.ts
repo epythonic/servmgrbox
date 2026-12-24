@@ -230,20 +230,73 @@ export interface Page<T> {
   hasMore: boolean;
 }
 
-export interface ServiceInfo {
+/** Загружен ли юнит службы и почему нет. */
+export type LoadState = "loaded" | "notFound" | "masked" | "error" | "other";
+
+/** Что служба делает сейчас. */
+export type ActiveState = "active" | "inactive" | "failed" | "activating" | "deactivating" | "reloading" | "other";
+
+/**
+ * Запускается ли служба при загрузке сервера. `unmanaged` — включить и
+ * выключить нельзя, `runtime` — включён до перезагрузки, `other` — слово,
+ * которого приложение не знает: оно лежит в `autostartRaw`.
+ */
+export type Autostart = "enabled" | "disabled" | "unmanaged" | "masked" | "runtime" | "other";
+
+/** Служба systemd в списке. Чего сервер не сообщил, то `null`. */
+export interface ServiceUnit {
   name: string;
-  loadState: string;
-  activeState: string;
-  subState: string;
-  description: string;
-  enabled?: boolean;
+  description: string | null;
+  load: LoadState;
+  active: ActiveState;
+  /** Подсостояние словом systemd (`running`, `exited`, `dead`…). */
+  sub: string;
+  autostart: Autostart | null;
+  autostartRaw: string | null;
+  /** Через эту службу приложение подключено к серверу. */
+  guardsAccess: boolean;
 }
 
-export interface ServiceDetails {
-  name: string;
-  properties: Array<[string, string]>;
-  journal: string;
-  unitFile?: string;
+/** Все службы сервера: упавшие первыми. */
+export interface ServiceList {
+  units: ServiceUnit[];
+  /** Служб больше предела чтения: показаны не все. */
+  truncated: boolean;
+}
+
+/** Сведения об одной службе. Чего сервер не сообщил, то `null`. */
+export interface ServiceProfile {
+  unit: ServiceUnit;
+  /** С какого времени служба в нынешнем состоянии, секунды с начала эпохи. */
+  since: number | null;
+  mainPid: number | null;
+  memoryBytes: number | null;
+  tasks: number | null;
+  command: string | null;
+  unitFile: string | null;
+  /** Итог последнего запуска словом systemd (`success`, `exit-code`…). */
+  result: string | null;
+  exitStatus: number | null;
+  /** Умеет ли служба перечитывать настройки без перезапуска. */
+  canReload: boolean;
+  /** Последние строки журнала; `null`, если на сервере нет `journalctl`. */
+  journal: string[] | null;
+}
+
+/** Действие со службой. */
+export type ServiceAction = "start" | "stop" | "restart" | "reload" | "enable" | "disable";
+
+/** Почему действие со службой не выполнено или сведения не прочитаны. */
+export type ServiceReason = "notFound" | "masked" | "failed" | "accessUnit" | "invalidName" | "noSystemd";
+
+/** Отказ в действии со службой: ошибка бэкенда с `kind: "serviceFailed"`. */
+export interface ServiceFailure {
+  reason: ServiceReason;
+  unit: string;
+  /** Сообщение systemd как есть; пусто, если его нет. */
+  detail: string;
+  /** Состояние службы после неудавшегося действия, если его прочитали. */
+  profile: ServiceProfile | null;
 }
 
 /** Вид записи папки по её собственным свойствам: ссылка остаётся ссылкой. */

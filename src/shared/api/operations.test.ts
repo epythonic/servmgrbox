@@ -30,10 +30,10 @@ describe("operations", () => {
     const { operations, runOperation } = await load();
     let answer: (value: unknown) => void = () => undefined;
     tauri.invoke.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
-    const services = runOperation<string[]>("get_services", { serverId: "a" });
+    const services = runOperation<string[]>("list_services", { serverId: "a" });
     const [shown] = operations.value.active;
-    expect(shown).toMatchObject({ command: "get_services", serverId: "a", kind: "read", state: "running" });
-    expect(tauri.invoke).toHaveBeenCalledWith("get_services", { serverId: "a", operationId: shown?.id });
+    expect(shown).toMatchObject({ command: "list_services", serverId: "a", kind: "read", state: "running" });
+    expect(tauri.invoke).toHaveBeenCalledWith("list_services", { serverId: "a", operationId: shown?.id });
     answer(["nginx"]);
     await expect(services).resolves.toEqual(["nginx"]);
     expect(operations.value.active).toEqual([]);
@@ -44,7 +44,7 @@ describe("operations", () => {
     let fail: (error: unknown) => void = () => undefined;
     tauri.invoke.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
     tauri.invoke.mockResolvedValue(null);
-    const restart = runOperation("service_action", { serverId: "a" });
+    const restart = runOperation("docker_action", { serverId: "a" });
     const id = operations.value.active[0]?.id ?? "";
     expect(workOf("a").length).toBe(1);
     expect(workOf("b")).toEqual([]);
@@ -52,7 +52,7 @@ describe("operations", () => {
     expect(tauri.invoke).toHaveBeenCalledWith("cancel_operation", { operationId: id });
     fail({ kind: "cancelled", message: "Operation cancelled" });
     await expect(restart).rejects.toThrow("Operation cancelled");
-    expect(operations.value.results).toMatchObject([{ command: "service_action", outcome: "interrupted", serverId: "a" }]);
+    expect(operations.value.results).toMatchObject([{ command: "docker_action", outcome: "interrupted", serverId: "a" }]);
   });
 
   it("puts the progress of a transfer on its operation", async () => {

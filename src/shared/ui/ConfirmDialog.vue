@@ -14,8 +14,8 @@ import ModalDialog from "./ModalDialog.vue";
       <h2>{{ openConfirm.title }}</h2>
       <p v-for="paragraph in openConfirm.text" :key="paragraph">{{ paragraph }}</p>
       <div class="actions">
-        <AppButton autofocus data-shell="confirm-no" @click="openConfirm.answer(false)">{{ openConfirm.cancelLabel }}</AppButton>
-        <AppButton variant="primary" data-shell="confirm-yes" @click="openConfirm.answer(true)">{{ openConfirm.confirmLabel }}</AppButton>
+        <AppButton autofocus :variant="openConfirm.danger ? 'primary' : 'plain'" data-shell="confirm-no" @click="openConfirm.answer(false)">{{ openConfirm.cancelLabel }}</AppButton>
+        <AppButton :variant="openConfirm.danger ? 'plain' : 'primary'" :class="{ danger: openConfirm.danger }" data-shell="confirm-yes" @click="openConfirm.answer(true)">{{ openConfirm.confirmLabel }}</AppButton>
       </div>
     </div>
   </ModalDialog>
@@ -46,6 +46,11 @@ import ModalDialog from "./ModalDialog.vue";
     justify-content: flex-end;
     gap: 8px;
     margin-top: 8px;
+
+    & .danger {
+      border-color: var(--err);
+      color: var(--err);
+    }
   }
 }
 </style>

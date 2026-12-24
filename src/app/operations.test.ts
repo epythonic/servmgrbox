@@ -23,7 +23,7 @@ describe("operation summary", () => {
 
   it("counts the action next to a background read as before", () => {
     const refresh = operation("get_overview", "read", 1000, true);
-    const restart = operation("service_action", "action", 900);
+    const restart = operation("docker_action", "action", 900);
     const waiting = operation("package_action", "long");
     expect(summarize([refresh, restart, waiting], 1500)).toEqual({ main: restart, running: 1, queued: 1 });
     // Затянувшееся обновление входит в счёт, но главной остаётся действие.
@@ -31,9 +31,9 @@ describe("operation summary", () => {
   });
 
   it("treats a read the user asked for as before", () => {
-    const list = operation("get_services", "read", 1000);
+    const list = operation("list_services", "read", 1000);
     expect(summarize([list], 1000)).toEqual({ main: list, running: 1, queued: 0 });
-    const waiting = operation("service_action", "action");
+    const waiting = operation("docker_action", "action");
     expect(summarize([waiting], 0)).toEqual({ main: waiting, running: 0, queued: 1 });
   });
 });

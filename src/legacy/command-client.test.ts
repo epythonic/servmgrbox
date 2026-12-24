@@ -35,13 +35,13 @@ describe("command client of the old screens", () => {
     void invokeCommand("package_action", { serverId: "a" });
     expect(screenOperation("a")).toBeNull();
 
-    void invokeCommand("service_action", { serverId: "a" });
-    expect(screenOperation("a")).toMatchObject({ command: "service_action", label: "Applying the service action…" });
+    void invokeCommand("docker_action", { serverId: "a" });
+    expect(screenOperation("a")).toMatchObject({ command: "docker_action", label: "Applying the Docker action…" });
     expect(screenOperation("b")).toBeNull();
 
-    void invokeCommand("get_services", { serverId: "b" }).catch(() => undefined);
-    expect(screenOperation("b")).toMatchObject({ command: "get_services" });
-    expect(screenOperation("a")).toMatchObject({ command: "get_services" });
+    void invokeCommand("list_services", { serverId: "b" }).catch(() => undefined);
+    expect(screenOperation("b")).toMatchObject({ command: "list_services" });
+    expect(screenOperation("a")).toMatchObject({ command: "list_services" });
   });
 
   it("does not open the session of a server by finishing a command", async () => {
@@ -57,25 +57,25 @@ describe("command client of the old screens", () => {
 
   it("cancels only the read of the screen when the user moves on", async () => {
     const { invokeCommand, cancelCurrentOperation, screenOperation, render, OperationCancelledError } = await setup();
-    void invokeCommand("service_action", { serverId: "a" });
+    void invokeCommand("docker_action", { serverId: "a" });
     cancelCurrentOperation();
     expect(cancelled()).toBe(0);
     expect(render).toHaveBeenCalledTimes(1);
     expect(render).toHaveBeenLastCalledWith("a");
 
-    const list = invokeCommand("get_services", { serverId: "a" });
+    const list = invokeCommand("list_services", { serverId: "a" });
     cancelCurrentOperation("another-operation");
     expect(cancelled()).toBe(0);
     cancelCurrentOperation();
     expect(cancelled()).toBe(1);
-    expect(screenOperation("a")).toMatchObject({ command: "service_action" });
-    pending.find((call) => call.command === "get_services")?.answer([]);
+    expect(screenOperation("a")).toMatchObject({ command: "docker_action" });
+    pending.find((call) => call.command === "list_services")?.answer([]);
     await expect(list).rejects.toBeInstanceOf(OperationCancelledError);
   });
 
   it("reloads the screen after an interruption", async () => {
     const { invokeCommand, onInterrupted } = await setup();
-    const restart = invokeCommand("service_action", { serverId: "a" });
+    const restart = invokeCommand("docker_action", { serverId: "a" });
     pending[0]?.fail({ kind: "cancelled", message: "Operation cancelled" });
     await expect(restart).rejects.toMatchObject({ outcome: "interrupted" });
     expect(onInterrupted).toHaveBeenCalledWith("a");

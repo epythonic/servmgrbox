@@ -11,6 +11,7 @@ import { shallowRef } from "vue";
 import { i18n } from "../i18n";
 import { errorText } from "../lib/error-text";
 import { describeFileFailure } from "../lib/file-failure";
+import { describeServiceFailure } from "../lib/service-failure";
 import { whileAsking } from "../lib/open-questions";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
 import { createQuestionGate, type Prompts } from "../lib/question-gate";
@@ -39,14 +40,17 @@ const gate = createQuestionGate({
 });
 
 /**
- * Текст ошибки для списка операций. У отказа в действии с файлом сообщения
- * нет: его причина названа кодом, и слова подставляются здесь.
+ * Текст ошибки для списка операций. У отказа в действии с файлом или со
+ * службой сообщения нет: его причина названа кодом, и слова подставляются здесь.
  */
 function describeError(error: unknown): string {
-  const failure = describeFileFailure(error);
-  if (!failure.coded) return errorText(error);
   const { t } = i18n.global;
-  return [t(failure.key, failure.params), ...(failure.detail ? [`${t("files.failure.detail")}: ${failure.detail}`] : [])].join(" ");
+  /** Причина и сообщение сервера одной строкой. */
+  const joined = (title: string, detail: string): string => (detail ? `${title} ${t("operations.serverMessage")}: ${detail}` : title);
+  const file = describeFileFailure(error);
+  if (file.coded) return joined(t(file.key, file.params), file.detail);
+  const service = describeServiceFailure(error);
+  return service.coded ? joined(t(service.key, service.params), service.detail) : errorText(error);
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */

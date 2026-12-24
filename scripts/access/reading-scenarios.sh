@@ -100,8 +100,7 @@ expect "networks of Podman 3" 0 "$(list fakepod networks 0 5)"
 expect "come without a driver" '{"ID":"2f259bab93aa","Name":"podman"}' "$(items)"
 expect "and without a message" "" "$(cat /tmp/err)"
 
-echo "4. services"
-V=/scripts/service_list.sh
+echo "4. every service with its autostart"
 # Строки systemd 252 и знаки, которые ставят другие версии. Одна служба упала,
 # и файла её больше нет.
 cat > /tmp/units <<'UNITS'
@@ -112,34 +111,6 @@ cat > /tmp/units <<'UNITS'
   e@1.service        loaded    inactive dead    Fifth
   f.service          loaded    active   exited  Sixth
 UNITS
-cat > /usr/bin/systemctl <<'FAKE'
-#!/bin/sh
-[ ! -e /tmp/broken ] || { echo 'Failed to list units: Connection refused' >&2; exit 1; }
-cat /tmp/units
-FAKE
-chmod 755 /usr/bin/systemctl
-mkdir -p /tmp/booted; export SYSTEMD_RUN_DIR=/tmp/booted
-# units ARGS...: выполнить скрипт через stdin; печатает код
-units() { sh -s -- "$@" <$V >/tmp/out 2>/tmp/err; echo $?; }
-# names: имена служб одной строкой
-names() { awk '{ print $1 }' /tmp/out | paste -s -d ' ' -; }
-expect "exit status" 0 "$(units 0 100)"
-expect "failed first, missing left out" "c-failed.service d-old.service a.service e@1.service f.service" "$(names)"
-expect "the line is kept" "loaded    failed   failed  Broken - service" "$(sed -n '1s/^[^ ]* *//p' /tmp/out)"
-expect "one more than asked" 0 "$(units 0 2)"
-expect "tells there is more" "c-failed.service d-old.service a.service" "$(names)"
-expect "the last page" 0 "$(units 4 2)"
-expect "has nothing after it" f.service "$(names)"
-expect "bounds that are not numbers" 64 "$(units '0;id' 2)"
-expect "a missing bound" 64 "$(units 0 '')"
-touch /tmp/broken
-expect "a failure is not an empty list" 1 "$(units 0 100)"
-expect "and has a reason" "Failed to list units: Connection refused" "$(cat /tmp/err)"
-SYSTEMD_RUN_DIR=/tmp/not-booted
-expect "a server without systemd" 0 "$(units 0 100)"
-expect "has no services" "" "$(cat /tmp/out)"
-
-echo "5. every service with its autostart"
 A=/scripts/service_access.sh
 U=/scripts/service_units.sh
 D=/scripts/service_details.sh
@@ -166,8 +137,8 @@ case $1 in
     printf 'Id=a.service\nDescription=MARK journal\nActiveState=active\n' ;;
 esac
 FAKE
-rm -f /tmp/broken
-export SYSTEMD_RUN_DIR=/tmp/booted
+chmod 755 /usr/bin/systemctl
+mkdir -p /tmp/booted; export SYSTEMD_RUN_DIR=/tmp/booted
 # Дерево процессов: этот скрипт, над ним сеанс, над сеансом служба SSH.
 fake_proc() {
   rm -rf /tmp/proc; mkdir -p /tmp/proc
@@ -198,7 +169,7 @@ expect "a server without systemd" 0 "$(listing MARK)"
 expect "prints nothing at all" "" "$(cat /tmp/out)"
 SYSTEMD_RUN_DIR=/tmp/booted
 
-echo "6. the service the connection came through"
+echo "5. the service the connection came through"
 # who: что печатает access_unit, начав с процесса 300; обход, который не кончился, назван
 who() { { sed 's/access_pid=\$\$/access_pid=300/' $A; echo access_unit; } | timeout 5 sh 2>&1; [ $? -ne 124 ] || echo ENDLESS; }
 fake_proc
@@ -225,7 +196,7 @@ expect "a process that is its own parent ends the walk" "" "$(who)"
 fake_proc
 expect "a process that is gone" "" "$(who)"
 
-echo "7. one service"
+echo "6. one service"
 # details ARGS...: выполнить скрипт сведений через stdin; печатает код
 details() { cat $A $D | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
 cat > /usr/bin/journalctl <<'FAKE'
@@ -267,7 +238,7 @@ expect "a server without systemd" 0 "$(details MARK a.service)"
 expect "prints nothing at all" "" "$(cat /tmp/out)"
 unset PROC_DIR
 
-echo "8. what the server has"
+echo "7. what the server has"
 C=/scripts/capabilities.sh
 # has KEY: значение строки «ключ, табуляция, значение» в пробе
 has() { awk -F '\t' -v key="$1" '$1 == key { print $2; exit }' /tmp/has; }

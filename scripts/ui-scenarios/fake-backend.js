@@ -31,6 +31,10 @@
     folderFailures: {},
     /** Что вернёт окно «сохранить как»; `null` — пользователь закрыл окно. */
     saveTarget: null,
+    /** Службы «сервера»; чего сценарий не задал, то взято у обычной работающей службы. */
+    units: [],
+    /** Сведения о службах сверх обычных: имя → изменённые свойства. */
+    profiles: {},
     keys: [],
     cron: [],
     /** Сохранённые команды. */
@@ -102,6 +106,21 @@
     /** Две вкладки прошлого запуска стоят на обзоре. */
     overview: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" }; },
     /** Тот же сервер, а вкладка прошлого запуска стоит не на обзоре. */
+    /** Две вкладки на «Службах» и служба каждого вида. */
+    services: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "services" }], activeServerId: "s1" };
+      fake.units = [
+        { name: "nginx.service", description: "A high performance web server" },
+        { name: "ssh.service", description: "OpenBSD Secure Shell server", guardsAccess: true },
+        { name: "backup.service", description: "Nightly copy of the database", active: "inactive", sub: "dead", autostart: "disabled" },
+        { name: "mailer.service", description: "Sends mail", active: "failed", sub: "failed" },
+        { name: "journald.service", description: "Journal Service", autostart: "unmanaged" },
+        { name: "hidden.service", load: "masked", active: "inactive", sub: "dead", autostart: "masked" },
+        { name: "tty.service", description: "Console", autostart: "runtime", active: "active", sub: "exited" },
+        { name: "odd.service", autostart: "other", autostartRaw: "brand-new" },
+        { name: "silent.service", active: "inactive", sub: "dead", autostart: null },
+      ];
+    },
     /** Две вкладки на «Файлах» и папка /srv со всем, что бывает в папке: скрытое, ссылки, чужой владелец, закрытая папка. */
     files: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "files" }, { serverId: "s2", section: "files" }], activeServerId: "s1" };
@@ -160,6 +179,20 @@
       return { name, path, kind: "file", sizeBytes: file ? file.content.length : given.kind === "directory" ? null : 0, modifiedAt: 1700000000, mode: given.kind === "directory" ? 0o755 : 0o644, uid: 0, gid: 0, owner: "root", group: "root", hidden: name.startsWith("."), link: null, ...given };
     });
   };
+  /** Служба «сервера» в том виде, в каком её отдаёт бэкенд. */
+  fake.unit = (given) => ({ description: null, load: "loaded", active: "active", sub: "running", autostart: "enabled", autostartRaw: null, guardsAccess: false, ...given });
+  /** Сведения о службе: у работающей есть процесс и память, у остановленной их нет. */
+  fake.profile = (name) => {
+    const unit = fake.unit(fake.units.find((item) => item.name === name));
+    const running = unit.active === "active";
+    return {
+      unit, since: 1700000000, mainPid: running ? 4242 : null, memoryBytes: running ? 36 * 1024 ** 2 : null, tasks: running ? 3 : null,
+      command: `/usr/sbin/${name.replace(".service", "")} -D`, unitFile: `/lib/systemd/system/${name}`, result: "success", exitStatus: 0, canReload: true,
+      journal: [`2026-12-24T07:39:03+0000 host systemd[1]: Started ${name}.`], ...fake.profiles[name],
+    };
+  };
+  /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
+  fake.serviceFailure = (reason, unit, detail = "", profile = null) => ({ kind: "serviceFailed", reason, unit, detail, profile });
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
 
@@ -254,7 +287,26 @@
       fake.keys.splice(index, 1);
       return { status: "done" };
     },
-    get_services: () => ({ hasMore: false, items: [] }),
+    // Как настоящий бэкенд: упавшие первыми.
+    list_services: () => {
+      const units = fake.units.map(fake.unit);
+      return { units: [...units.filter((unit) => unit.active === "failed"), ...units.filter((unit) => unit.active !== "failed")], truncated: false };
+    },
+    read_service: ({ service }) => {
+      if (!fake.units.some((unit) => unit.name === service)) throw fake.serviceFailure("notFound", service);
+      return fake.profile(service);
+    },
+    // Как настоящий бэкенд: служба доступа без отметки о согласии не останавливается.
+    run_service_action: ({ service, action, accessLossAccepted }) => {
+      const unit = fake.units.find((item) => item.name === service);
+      if (!unit) throw fake.serviceFailure("notFound", service);
+      if (unit.guardsAccess && ["stop", "disable"].includes(action) && !accessLossAccepted) throw fake.serviceFailure("accessUnit", service);
+      if (action === "start" || action === "restart") Object.assign(unit, { active: "active", sub: "running" });
+      if (action === "stop") Object.assign(unit, { active: "inactive", sub: "dead" });
+      if (action === "enable") unit.autostart = "enabled";
+      if (action === "disable") unit.autostart = "disabled";
+      return fake.profile(service);
+    },
     get_saved_commands: () => structuredClone(fake.commands),
     run_saved_command: ({ serverId, command }) => ({ serverId, serverName: fake.servers.find((server) => server.id === serverId)?.name ?? "", stdout: `output of ${command} on ${serverId}`, stderr: "", exitCode: 0 }),
     get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),
