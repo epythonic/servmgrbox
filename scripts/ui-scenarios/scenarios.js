@@ -1577,7 +1577,7 @@
     await until(() => page.count('[data-action="reject-host-key"]') === 1, "the host key question over the overview");
     await page.click('[data-section="files"]');
     await page.click(tab("s2"));
-    check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count(".screen[inert]") === 1 && server.argsOf("list_remote_files").length === 0);
+    check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count(".screen[inert]") === 1 && server.argsOf("list_remote_folder").length === 0);
     await page.click('[data-action="trust-host-key"]');
     await until(() => page.count(".screen[inert]") === 0 && server.busy() === 0, "the reading after the answer");
     await pause(100);

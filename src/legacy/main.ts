@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
@@ -12,7 +11,6 @@ import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-c
 import { connectLegacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved } from "./bridge";
 import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
 import { sectionOf, viewOf } from "./sections";
-import { platform } from "../shared/api/window";
 import type { SectionId } from "../shared/sections";
 import { renderErrorView, renderUnsupportedView } from "./static-views";
 import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput } from "./format";
@@ -36,10 +34,6 @@ import type {
   ProcessInfo,
   CronWriteResult,
   KeyActionResult,
-  LineEnding,
-  RemoteFile,
-  RemoteFileContent,
-  RemoteWriteResult,
   ServerCapabilities,
   ServerProfile,
   ServerSaveResult,
@@ -50,7 +44,6 @@ import type {
   LogStreamStarted,
   TerminalStarted,
   TerminalTab,
-  TransferProgress,
   ComposeProject,
   FirewallActionResult,
   FirewallEnablePlan,
@@ -152,22 +145,7 @@ let shouldScrollToCommandResults = false;
 let passwordUser = "";
 let processesHasMore = false;
 let servicesHasMore = false;
-let filesHaveMore = false;
 let portsHaveMore = false;
-let remotePath = "/";
-let remoteFiles: RemoteFile[] = [];
-let showHidden = false;
-let remoteFileSearch = "";
-let editorPath = "";
-let editorContent = "";
-let editorDirty = false;
-let editorSha: string | null = null;
-let editorLineEnding: LineEnding = "lf";
-/** Заполнено, когда сохранение обнаружило, что файл на сервере изменён (`current`) или удалён (`null`). */
-let editorConflict: { current: string | null } | null = null;
-let editorNotice = "";
-/** Идёт сохранение файла из редактора: до результата редактор не закрывается. */
-let editorSaving = false;
 /** Причина, по которой задачу cron не удалось сохранить; показывается внутри формы. */
 let cronFormError = "";
 /** Введённое в форму cron: переживает перерисовку, пока форма открыта. */
@@ -189,7 +167,6 @@ const viewScrollPositions = new Map<string, number>();
 
 const PROCESS_PAGE_SIZE = 100;
 const SERVICE_PAGE_SIZE = 100;
-const FILE_PAGE_SIZE = 100;
 const PORT_PAGE_SIZE = 150;
 const DOCKER_PAGE_SIZE = 60;
 const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
@@ -340,7 +317,6 @@ function clearRefreshTimer(): void {
 function resetPaginationState(): void {
   processesHasMore = false;
   servicesHasMore = false;
-  filesHaveMore = false;
   portsHaveMore = false;
   dockerLoaded = { containers: false, images: false, volumes: false, networks: false };
   dockerHasMore = { containers: false, images: false, volumes: false, networks: false };
@@ -475,7 +451,6 @@ function renderConnectedContent(): string {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
     processes: ["Processes", "See what is using the machine right now."],
     services: ["Systemd services", "Keep systemd units healthy and moving."],
-    files: ["Files", "Browse, edit, and move files over SFTP."],
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     docker: ["Container platform", "Runtime resources and Compose applications in one place."],
     logs: ["System logs", "The recent story behind what is happening."],
@@ -501,7 +476,6 @@ function renderViewBody(): string {
     case "terminal": return renderTerminal();
     case "processes": return renderProcesses();
     case "services": return renderServices();
-    case "files": return renderFiles();
     case "disk": return renderDisk();
     case "docker": return renderDocker();
     case "logs": return renderLogs();
@@ -558,19 +532,6 @@ function renderServices(): string {
 function renderServiceRow(service: ServiceInfo): string {
   const good = service.activeState === "active";
   return `<tr data-service-row="${escapeHtml(service.name)}"><td><div class="unit-name"><span class="service-dot ${good ? "active" : service.activeState === "failed" ? "failed" : "idle"}"></span><strong>${escapeHtml(service.name)}</strong></div></td><td><span class="state-label ${good ? "good" : service.activeState === "failed" ? "bad" : "muted"}">${escapeHtml(service.activeState)} · ${escapeHtml(service.subState)}</span></td><td class="description-cell">${escapeHtml(service.description || "—")}</td><td class="muted-text">${service.enabled === undefined ? "—" : service.enabled ? "Enabled" : "Disabled"}</td><td><div class="row-actions service-actions">${good ? `<button class="row-action" data-service-action="stop" data-service="${escapeHtml(service.name)}" title="Stop">${icon("stop")}</button>` : `<button class="row-action" data-service-action="start" data-service="${escapeHtml(service.name)}" title="Start">${icon("play")}</button>`}<button class="row-action" data-service-action="restart" data-service="${escapeHtml(service.name)}" title="Restart">${icon("restart")}</button><button class="row-action" data-service-action="reload" data-service="${escapeHtml(service.name)}" title="Reload">${icon("refresh")}</button><button class="row-action" data-service-details="${escapeHtml(service.name)}" title="Details">${icon("chevron")}</button></div></td></tr>`;
-}
-
-function renderFiles(): string {
-  const filtered = remoteFiles.filter((file) => file.name.toLowerCase().includes(remoteFileSearch.toLowerCase()));
-  const parts = remotePath.split("/").filter(Boolean);
-  let accumulated = "";
-  const crumbs = [`<button data-file-path="/">root</button>`, ...parts.map((part) => { accumulated += `/${part}`; return `<span>/</span><button data-file-path="${escapeHtml(accumulated)}">${escapeHtml(part)}</button>`; })].join("");
-  return `<section class="files-workspace"><div class="files-toolbar"><div class="breadcrumbs">${crumbs}</div><div class="files-toolbar-actions"><label class="toggle-control"><input type="checkbox" data-field="show-hidden" ${showHidden ? "checked" : ""}/><span></span>Hidden</label><button class="button button-quiet" data-action="new-folder">${icon("folder")} New folder</button><button class="button button-quiet" data-action="upload-file">${icon("upload")} File</button><button class="button button-quiet" data-action="upload-folder">${icon("folder")} Folder</button></div></div><div class="file-drop-zone" data-file-drop>${icon("upload")} Drop files or folders here to upload</div><div class="panel table-panel file-table-panel"><div class="file-table-search"><span>${icon("search")}</span><input data-field="file-search" value="${escapeHtml(remoteFileSearch)}" placeholder="Search loaded files…"/><span class="file-location">${escapeHtml(remotePath)}</span><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="table-scroll"><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th><th>Permissions</th><th>Owner</th><th></th></tr></thead><tbody>${remotePath !== "/" ? `<tr class="parent-row"><td colspan="6"><button class="file-name-button" data-file-path="${escapeHtml(parentPath(remotePath))}">${icon("back")} ..</button></td></tr>` : ""}${filtered.length ? filtered.map(renderFileRow).join("") : `<tr><td colspan="6"><div class="empty-table">${remoteFiles.length ? "No matching files." : "This folder is empty or could not be read."}</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(filesHaveMore, remoteFiles.length, "files")}</div></section>`;
-}
-
-function renderFileRow(file: RemoteFile): string {
-  const isDir = file.kind === "directory";
-  return `<tr><td><button class="file-name-button" data-file-${isDir ? "path" : "edit"}="${escapeHtml(file.path)}">${icon(isDir ? "folder" : "file")}<strong>${escapeHtml(file.name)}</strong>${file.kind === "symlink" ? `<small>symlink</small>` : ""}</button></td><td class="muted-text">${isDir ? "—" : formatBytes(file.sizeBytes)}</td><td class="muted-text">${formatDate(file.modifiedAt)}</td><td><span class="mono muted-text">${escapeHtml(file.permissions ?? "—")}</span></td><td class="muted-text">${file.uid ?? "—"}:${file.gid ?? "—"}</td><td><div class="row-actions"><button class="row-action" data-file-download="${escapeHtml(file.path)}" title="Download">${icon("download")}</button><button class="row-action" data-file-edit="${escapeHtml(file.path)}" title="Edit">${icon("edit")}</button><button class="row-action" data-file-chmod="${escapeHtml(file.path)}" title="Change permissions">${icon("settings")}</button><button class="row-action" data-file-chown="${escapeHtml(file.path)}" title="Change owner">${icon("shield")}</button><button class="row-action danger" data-file-delete="${escapeHtml(file.path)}" title="Delete">${icon("trash")}</button></div></td></tr>`;
 }
 
 function parentPath(path: string): string { const value = path.replace(/\/$/, ""); const parent = value.slice(0, value.lastIndexOf("/")); return parent || "/"; }
@@ -952,36 +913,11 @@ function finishAppDialog(value: AppDialogAnswer): void {
   root.querySelector<HTMLElement>("[data-app-dialog]")?.remove();
   publishState();
   finish?.(value);
-  const waiting = appDialogFreeWaiters;
-  appDialogFreeWaiters = [];
-  for (const proceed of waiting) proceed();
-}
-
-/** Кто ждёт, пока закроется окно вопроса. */
-let appDialogFreeWaiters: (() => void)[] = [];
-/** Очередь вопросов, заданных через `askInTurn`. */
-let questionsInTurn: Promise<unknown> = Promise.resolve();
-
-/**
- * Задаёт вопрос, когда до него дойдёт очередь и окно вопроса будет свободно.
- * Нужен фоновым операциям: `ask` при занятом окне сразу отвечает отказом, и
- * вопрос второй загрузки пропал бы, пока открыт вопрос первой. Экран за время
- * ожидания мог смениться, поэтому `question` сама проверяет, уместен ли вопрос.
- */
-function askInTurn<T>(question: () => Promise<T>): Promise<T> {
-  const answer = questionsInTurn.then(async () => {
-    while (finishAppDialogWaiter) await new Promise<void>((resolve) => { appDialogFreeWaiters.push(resolve); });
-    return question();
-  });
-  questionsInTurn = answer.catch(() => undefined);
-  return answer;
 }
 
 function renderModal(): string {
   if (modal === "server") return renderServerModal();
   if (modal === "service") return renderServiceModal();
-  if (modal === "editor") return renderEditorModal();
-  if (modal === "folder") return renderFolderModal();
   if (modal === "docker") return renderDockerModal();
   if (modal === "input-prompt") return renderTextInputModal();
   if (modal === "compose-scale") return renderComposeScaleModal();
@@ -1133,25 +1069,6 @@ function renderServiceModal(): string {
   return renderModalShell(escapeHtml(serviceDetails.name), "Unit properties and its latest journal entries.", `<div class="modal-body service-details"><div class="service-properties">${serviceDetails.properties.map(([key, value]) => `<div><span>${escapeHtml(key)}</span><strong>${escapeHtml(value)}</strong></div>`).join("")}</div>${serviceDetails.unitFile ? `<div class="unit-file"><span>Unit file</span><code>${escapeHtml(serviceDetails.unitFile)}</code></div>` : ""}<div class="detail-log-label">Recent journal</div><pre class="log-output detail-log">${escapeHtml(serviceDetails.journal || "No recent journal entries.")}</pre><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button><div class="modal-actions-right"><button class="button button-quiet" data-service-action="enable" data-service="${escapeHtml(serviceDetails.name)}">Enable</button><button class="button button-primary" data-service-action="restart" data-service="${escapeHtml(serviceDetails.name)}">${icon("restart")} Restart</button></div></div></div>`, "modal-service");
 }
 
-/** Блок над текстом редактора: предупреждение о том, что файл на сервере изменён или удалён, с выбором действия. */
-function renderEditorConflict(): string {
-  if (!editorConflict) return "";
-  const deleted = editorConflict.current === null;
-  const text = deleted
-    ? "This file was deleted on the server after you opened it. Nothing was saved."
-    : "This file changed on the server after you opened it. Nothing was saved, and your text is still here.";
-  const reload = deleted ? "" : `<button type="button" class="button button-quiet small-button" data-action="editor-reload">Reload from server</button>`;
-  return `<div class="inline-error editor-conflict" role="alert">${icon("shield")}<span>${text}</span><div class="modal-actions-right">${reload}<button type="button" class="button button-danger small-button" data-action="editor-overwrite">${deleted ? "Create it again" : "Overwrite with my version"}</button></div></div>`;
-}
-
-function renderEditorModal(): string {
-  return renderModalShell("Edit remote file", escapeHtml(editorPath), `<form class="modal-body editor-modal-body" data-form="editor">${renderEditorConflict()}${editorNotice ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(editorNotice)}</span></div>` : ""}<textarea name="content" data-field="editor-content" spellcheck="false" ${editorSaving ? "readonly" : ""}>\n${escapeHtml(editorContent)}</textarea><div class="editor-footer"><span class="editor-status">${editorDirty ? "Unsaved changes" : "Saved"} · ${formatBytes(new Blob([editorContent]).size)}</span><div class="modal-actions-right"><button type="button" class="button button-quiet" data-action="close-editor" ${editorSaving ? "disabled" : ""}>Cancel</button><button type="submit" class="button button-primary" ${editorDirty && !editorSaving ? "" : "disabled"}>${icon("check")} ${editorSaving ? "Saving…" : "Save remotely"}</button></div></div></form>`, "modal-editor");
-}
-
-function renderFolderModal(): string {
-  return renderModalShell("Create folder", `A new folder inside ${escapeHtml(remotePath)}`, `<form class="modal-body form-stack" data-form="folder"><label class="field"><span>Folder name</span><input name="name" required autofocus placeholder="logs"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Create folder</button></div></form>`, "modal-small");
-}
-
 function renderDockerModal(): string {
   return renderModalShell("Create container", "A compact form for the common Docker run options.", `<form class="modal-body form-stack" data-form="docker"><div class="form-grid"><label class="field field-wide"><span>Image</span><input name="image" required placeholder="nginx:latest"/></label><label class="field"><span>Name</span><input name="name" placeholder="web"/></label><label class="field"><span>Restart policy</span><select name="restartPolicy"><option value="no">No restart</option><option value="unless-stopped">Unless stopped</option><option value="always">Always</option><option value="on-failure">On failure</option></select></label><label class="field field-wide"><span>Command <small>optional</small></span><input name="command" placeholder="npm run start"/></label><label class="field field-wide"><span>Ports <small>one per line · host:container</small></span><textarea name="ports" rows="2" placeholder="8080:80"></textarea></label><label class="field field-wide"><span>Environment <small>one KEY=value per line</small></span><textarea name="environment" rows="2" placeholder="NODE_ENV=production"></textarea></label><label class="field field-wide"><span>Volumes <small>one per line · host:container</small></span><textarea name="volumes" rows="2" placeholder="/srv/app:/app"></textarea></label><label class="field field-wide"><span>Networks <small>one per line</small></span><input name="networks" placeholder="bridge"/></label><label class="field"><span>Memory limit <small>optional</small></span><input name="memoryLimit" placeholder="512m"/></label><label class="field"><span>CPU limit <small>optional</small></span><input name="cpuLimit" placeholder="1.5"/></label></div><div class="inline-form-options"><label class="favorite-check"><input type="checkbox" name="detached" checked/><span></span>Run detached</label><label class="favorite-check"><input type="checkbox" name="removeOnExit"/><span></span>Remove on exit</label></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Create container</button></div></form>`, "modal-docker");
 }
@@ -1234,7 +1151,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-file-path], [data-file-edit], [data-file-download], [data-file-delete], [data-file-chmod], [data-file-chown], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-service-action], [data-service-details], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-service-action], [data-service-details], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1249,30 +1166,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     activeTerminalTabId = target.dataset.terminalTab;
     if (activeServerId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
     render();
-    return;
-  }
-  if (target.dataset.filePath) {
-    await navigateFiles(target.dataset.filePath);
-    return;
-  }
-  if (target.dataset.fileEdit) {
-    await openEditor(target.dataset.fileEdit);
-    return;
-  }
-  if (target.dataset.fileDownload) {
-    await downloadRemote(target.dataset.fileDownload);
-    return;
-  }
-  if (target.dataset.fileDelete) {
-    await deleteRemote(target.dataset.fileDelete);
-    return;
-  }
-  if (target.dataset.fileChmod) {
-    await changeRemoteMode(target.dataset.fileChmod);
-    return;
-  }
-  if (target.dataset.fileChown) {
-    await changeRemoteOwner(target.dataset.fileChown);
     return;
   }
   if (target.dataset.diskVarlog !== undefined) {
@@ -1380,13 +1273,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "dismiss-toast": dismissToast(); break;
     case "reject-host-key": finishHostKeyPrompt(false); break;
     case "trust-host-key": finishHostKeyPrompt(true); break;
-    case "close-editor": closeModal(); break;
-    case "editor-reload":
-      // Перечитывание заменяет набранный текст версией с сервера, поэтому сначала вопрос.
-      if (editorDirty && !await confirm("Reloading replaces what you typed with the version on the server.", { title: "Discard your changes?", kind: "warning", confirmLabel: "Reload and discard", cancelLabel: "Keep editing" })) break;
-      await openEditor(editorPath);
-      break;
-    case "editor-overwrite": await overwriteEditorConflict(); break;
     case "save-and-test": { const form = root.querySelector<HTMLFormElement>('form[data-form="server"]'); if (form) await saveServerForm(form, true); break; }
     case "refresh": composeProjectsServerId = null; await loadActiveView(false, true); break;
     case "load-more": await loadMoreActiveView(); break;
@@ -1394,10 +1280,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "new-terminal": await openNewTerminal(); break;
     case "reconnect-terminal": await reconnectTerminal(); break;
     case "clear-terminal": clearActiveTerminal(); break;
-    case "new-folder": modal = "folder"; render(); break;
-    case "upload-file": await uploadLocal(); break;
-    case "upload-folder": await uploadLocalFolder(); break;
-    case "download-current": await downloadRemote(remotePath); break;
     case "load-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await loadLogViewer(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); break; }
     case "copy-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await copyText(viewer.text); break; }
     case "clear-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) { viewer.text = ""; updateLogViewerDom(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); } break; }
@@ -1423,18 +1305,6 @@ function handleInput(event: Event): void {
   if (input.dataset.field === "service-search") {
     const query = input.value.toLowerCase();
     root.querySelectorAll<HTMLElement>("[data-service-row]").forEach((row) => { row.hidden = !row.dataset.serviceRow!.toLowerCase().includes(query); });
-  } else if (input.dataset.field === "file-search") {
-    remoteFileSearch = input.value;
-    render();
-    const next = root.querySelector<HTMLInputElement>('[data-field="file-search"]');
-    next?.focus(); next?.setSelectionRange(remoteFileSearch.length, remoteFileSearch.length);
-  } else if (input.dataset.field === "editor-content") {
-    editorContent = input.value;
-    editorDirty = true;
-    const saveButton = root.querySelector<HTMLButtonElement>('form[data-form="editor"] button[type="submit"]');
-    if (saveButton) saveButton.disabled = false;
-    const status = root.querySelector<HTMLElement>(".editor-status");
-    if (status) status.textContent = `Unsaved changes · ${formatBytes(new Blob([editorContent]).size)}`;
   } else if (input.dataset.field === "log-service") {
     const viewer = logViewerForScope(input.dataset.logScope);
     if (viewer) { viewer.target.service = input.value || undefined; updateLogTargetLabel(viewer); }
@@ -1489,7 +1359,6 @@ function handleChange(event: Event): void {
     if (form) renderAuthFieldsForForm(form);
     return;
   }
-  if (input.dataset.field === "show-hidden") { showHidden = (input as HTMLInputElement).checked; remoteFiles = []; filesHaveMore = false; void loadActiveView(true); }
   const logViewer = logViewerForScope(input.dataset.logScope);
   const logScope = input.dataset.logScope === "container" ? "container" : "workspace";
   if (input.dataset.field === "log-follow" && logViewer) { logViewer.following = (input as HTMLInputElement).checked; void setLogFollowing(logViewer, logScope); }
@@ -1518,8 +1387,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "change-password") await changeMasterPasswordForm(form);
   else if (kind === "reset-credentials") await resetCredentialsForm(form);
   else if (kind === "server") await saveServerForm(form, false);
-  else if (kind === "editor") await saveEditorForm(form);
-  else if (kind === "folder") await createFolder(form);
   else if (kind === "docker") await createDocker(form);
   else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
   else if (kind === "compose-scale") await submitComposeScaleForm(form);
@@ -1568,7 +1435,6 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     services = [];
     docker = null;
     ports = [];
-    remoteFiles = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     resetPaginationState();
     errorMessage = "";
@@ -1602,7 +1468,6 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     services = [];
     docker = null;
     ports = [];
-    remoteFiles = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     resetPaginationState();
     errorMessage = "";
@@ -1998,9 +1863,6 @@ function clearServerData(): void {
   cronJobs = [];
   packagePage = null;
   accounts = null;
-  remoteFiles = [];
-  remotePath = "/";
-  remoteFileSearch = "";
   discoveredLogFiles = [];
   diskSnapshot = null;
   diskVarLog = null;
@@ -2125,7 +1987,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         diskVarLogLoading = false;
         break;
       }
-      case "files": await loadFiles(serverId, version); break;
       case "docker": {
         if (containerPlatformTab === "compose" && (forceRefresh || composeProjectsServerId !== serverId)) {
           composeProjects = await invokeCommand<ComposeProject[]>("get_compose_projects", { serverId });
@@ -2215,22 +2076,6 @@ async function loadAdministrationTab(expectedServerId = activeServerId, expected
   } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
 }
 
-async function loadFiles(expectedServerId = activeServerId, expectedVersion = navigationVersion, append = false): Promise<void> {
-  if (!expectedServerId) return;
-  const offset = append ? remoteFiles.length : 0;
-  const limit = append ? FILE_PAGE_SIZE : Math.max(FILE_PAGE_SIZE, remoteFiles.length);
-  const files = await invokeCommand<Page<RemoteFile>>("list_remote_files", { serverId: expectedServerId, request: { path: remotePath, showHidden, offset, limit } });
-  if (!viewRequestIsCurrent(expectedServerId, "files", expectedVersion)) return;
-  if (append) {
-    const loadedPaths = new Set(remoteFiles.map((file) => file.path));
-    remoteFiles = [...remoteFiles, ...files.items.filter((file) => !loadedPaths.has(file.path))];
-  } else {
-    remoteFiles = files.items;
-  }
-  filesHaveMore = files.hasMore;
-  render();
-}
-
 function mergeDockerPage(next: DockerPage): void {
   const current = docker ?? { runtime: next.runtime, containers: [], images: [], volumes: [], networks: [] };
   switch (next.section) {
@@ -2273,7 +2118,6 @@ async function loadMoreActiveView(): Promise<void> {
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         services = next.items; servicesHasMore = next.hasMore; break;
       }
-      case "files": await loadFiles(serverId, version, true); return;
       case "docker": await loadDockerSection(true, serverId, version); return;
       case "network": {
         const next = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
@@ -2290,293 +2134,6 @@ async function loadMoreActiveView(): Promise<void> {
     }
     render();
   } catch (error) { setError(error); }
-}
-
-async function navigateFiles(path: string): Promise<void> {
-  remotePath = path || "/"; remoteFileSearch = ""; remoteFiles = []; filesHaveMore = false; await loadActiveView(true);
-}
-
-async function openEditor(path: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const version = navigationVersion;
-  render();
-  try {
-    const file = await invokeCommand<RemoteFileContent>("read_remote_file", { serverId, path });
-    if (activeServerId !== serverId || activeView !== "files" || navigationVersion !== version) return;
-    editorPath = path; editorContent = file.content; editorSha = file.sha256; editorLineEnding = file.lineEnding;
-    editorDirty = false; editorConflict = null; editorNotice = ""; modal = "editor"; render();
-  } catch (error) { setError(error); }
-}
-
-async function saveEditorForm(form: HTMLFormElement): Promise<void> {
-  await saveEditor(String(new FormData(form).get("content") ?? editorContent), editorSha);
-}
-
-/** Сохраняет поверх версии, о которой сервер сообщил при конфликте, а не той, что открывали сначала. */
-async function overwriteEditorConflict(): Promise<void> {
-  if (!editorConflict) return;
-  const typed = root.querySelector<HTMLTextAreaElement>('form[data-form="editor"] textarea')?.value ?? editorContent;
-  await saveEditor(typed, editorConflict.current);
-}
-
-/**
- * Сохраняет текст редактора. Пока идёт запись, редактор нельзя закрыть, а
- * результат показывается всегда: в редакторе, а если его на экране уже нет
- * (сменился сервер или раздел) — общим сообщением.
- */
-async function saveEditor(content: string, expectedSha256: string | null): Promise<void> {
-  if (!activeServerId || editorSaving) return;
-  const serverId = activeServerId;
-  const path = editorPath;
-  // Сначала текст сохраняется в состоянии: при любом исходе, кроме «сохранено», редактор остаётся открытым с ним.
-  editorContent = content; editorNotice = ""; editorSaving = true;
-  render();
-  let notice = "";
-  let saved = false;
-  try {
-    const result = await invokeCommand<RemoteWriteResult>("write_remote_file", { serverId, path, content, lineEnding: editorLineEnding, expectedSha256 });
-    switch (result.status) {
-      case "saved":
-        saved = true; editorSha = result.sha256; editorDirty = false; editorConflict = null; break;
-      case "changed":
-        editorConflict = { current: result.current };
-        notice = result.current === null ? `${path} was deleted on the server, so nothing was saved.` : `${path} changed on the server, so nothing was saved.`;
-        break;
-      case "refused":
-        notice = `Not saved: ${result.message}`; break;
-      case "restored":
-        notice = `Saving failed part-way and the previous content was put back. A copy of it was left on the server at ${result.backup}`; break;
-      case "damaged":
-        notice = `Saving failed part-way and the previous content could not be put back. It survives only in ${result.backup} on the server: copy it back before doing anything else.`; break;
-      case "unknown":
-        notice = `The connection dropped while the file was being replaced, so it is not known whether it was saved. Check ${path} on the server. (${result.message})`; break;
-    }
-  } catch (error) {
-    // «Отменено» здесь означает, что бэкенд ничего не записал: редактор остаётся как был.
-    if (!(error instanceof OperationCancelledError)) notice = errorText(error);
-  } finally {
-    editorSaving = false;
-  }
-
-  // Редактор, заслонённый вопросом другой операции, тоже открыт: он вернётся после ответа.
-  const editorOnScreen = (modal === "editor" || modalsBehind.includes("editor")) && activeServerId === serverId && editorPath === path;
-  if (!editorOnScreen) {
-    // Редактора уже нет, но человек должен узнать, что стало с файлом.
-    if (notice) {
-      // На другом сервере исход называет сервер, к которому относится.
-      if (activeServerId !== serverId) reportForOtherServer(serverId, notice);
-      else { errorMessage = notice; render(); }
-    }
-    return;
-  }
-  if (!saved) {
-    // Конфликт показывает свой блок с выбором, остальным исходам нужен текст.
-    editorNotice = editorConflict ? "" : notice;
-    render();
-    return;
-  }
-  closeOwnModal("editor");
-  render();
-  try { await loadFiles(); } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    // Файл сохранён; не удалось только перечитать папку.
-    errorMessage = `${path} was saved, but the folder could not be refreshed: ${errorText(error)}`;
-    render();
-  }
-}
-
-/**
- * Перечитывает папку после действия с файлом, если список файлов этого
- * сервера всё ещё на экране. Действие ждёт своей очереди и ответа сервера, и за
- * это время могли открыть другой раздел: чтение папки заняло бы ячейку экрана
- * и оборвало бы то, что читается там.
- */
-async function refreshFilesOf(serverId: string): Promise<void> {
-  if (activeServerId === serverId && activeView === "files") await loadFiles();
-}
-
-async function createFolder(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const name = String(new FormData(form).get("name") ?? "").trim();
-  if (!/^[^/]+$/.test(name)) { errorMessage = "Folder name cannot contain a slash."; render(); return; }
-  try {
-    const path = `${remotePath.replace(/\/$/, "")}/${name}` || `/${name}`;
-    await invokeCommand("remote_file_action", { serverId, action: "mkdir", path }); closeOwnModal("folder"); await refreshFilesOf(serverId);
-  } catch (error) { setError(error); }
-}
-
-/**
- * Удаляет файл или каталог после подтверждения. Имя в вопросе стоит в
- * кавычках: пробел на краю имени иначе не виден, а `data ` и `data` — разные
- * каталоги.
- */
-async function deleteRemote(path: string): Promise<void> {
-  if (!activeServerId) return;
-  // Сервер запоминается до вопроса: путь относится к нему, что бы ни открыли потом.
-  const serverId = activeServerId;
-  const file = remoteFiles.find((item) => item.path === path);
-  if (!await confirm(`Delete "${file?.name ?? path}"? This cannot be undone remotely.`, { title: "Delete remote item", kind: "warning" })) return;
-  try { await invokeCommand("remote_file_action", { serverId, action: "delete", path }); await refreshFilesOf(serverId); } catch (error) { setError(error); }
-}
-
-async function changeRemoteMode(path: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const mode = await requestTextInput({ title: "Change permissions", label: "Permissions in octal", defaultValue: "644" });
-  if (!mode) return;
-  try { await invokeCommand("remote_file_action", { serverId, action: "chmod", path, mode }); await refreshFilesOf(serverId); } catch (error) { setError(error); }
-}
-
-async function changeRemoteOwner(path: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const file = remoteFiles.find((item) => item.path === path);
-  const owner = await requestTextInput({ title: "Change owner", label: "Owner as uid:gid", defaultValue: `${file?.uid ?? "0"}:${file?.gid ?? "0"}` });
-  if (!owner) return;
-  try { await invokeCommand("remote_file_action", { serverId, action: "chown", path, target: owner }); await refreshFilesOf(serverId); } catch (error) { setError(error); }
-}
-
-async function uploadLocalPathFallback(kind: "file" | "folder"): Promise<string[] | null> {
-  const selected = await requestTextInput(kind === "file"
-    ? { title: "Upload a local file", label: "Absolute local file path", defaultValue: "", placeholder: platform === "windows" ? "C:\\Users\\name\\Desktop\\archive.tar.gz" : "~/Desktop/archive.tar.gz" }
-    : { title: "Upload a local folder", label: "Absolute local folder path", defaultValue: "", placeholder: platform === "windows" ? "C:\\Users\\name\\Desktop\\project" : "~/Desktop/project" });
-  if (!selected?.trim()) return null;
-  return [selected.trim()];
-}
-
-/** Куда идёт загрузка: сервер и папка, открытые в момент, когда пользователь её начал. */
-interface UploadTarget { serverId: string; remotePath: string }
-
-/** Сервер и папка, открытые сейчас. */
-function uploadTarget(): UploadTarget | null {
-  return activeServerId ? { serverId: activeServerId, remotePath } : null;
-}
-
-/**
- * Загружает выбранные файлы. Все встают в очередь сразу и с одним назначением:
- * иначе файл, до которого очередь дошла позже, ушёл бы на сервер и в папку,
- * открытые к тому времени.
- */
-async function uploadLocal(): Promise<void> {
-  const target = uploadTarget();
-  if (!target) return;
-  let selected: string[] | null = null;
-  try {
-    const picked = await open({ multiple: true, directory: false });
-    if (picked === null) return;
-    selected = Array.isArray(picked) ? picked : [picked];
-  } catch {
-    selected = await uploadLocalPathFallback("file");
-  }
-  if (!selected) return;
-  for (const path of selected) void transferUpload(path, target);
-}
-
-/** Загружает выбранную папку; назначение запоминается так же, как у файлов. */
-async function uploadLocalFolder(): Promise<void> {
-  const target = uploadTarget();
-  if (!target) return;
-  let selected: string[] | null = null;
-  try {
-    const picked = await open({ multiple: false, directory: true });
-    if (picked === null) return;
-    selected = Array.isArray(picked) ? picked : [picked];
-  } catch {
-    selected = await uploadLocalPathFallback("folder");
-  }
-  if (!selected) return;
-  for (const path of selected) void transferUpload(path, target);
-}
-
-/** Имя файла или папки без пути: так передача называется в списке операций. */
-function baseName(path: string): string {
-  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
-}
-
-/**
- * Ставит загрузку файла или папки в очередь сервера. Несколько загрузок идут
- * одна за другой; уход с экрана или с сервера их не останавливает, а ход и
- * отмена каждой — в списке операций каркаса.
- */
-async function transferUpload(localPath: string, target = uploadTarget()): Promise<void> {
-  if (!target) return;
-  const { serverId, remotePath: targetPath } = target;
-  const stillHere = (): boolean => activeServerId === serverId && remotePath === targetPath;
-  // Список перечитывается, только пока он на экране: чтение занимает ячейку экрана
-  // и оборвало бы то, что пользователь тем временем открыл в другом разделе.
-  const refresh = async (): Promise<void> => { if (stillHere() && activeView === "files") await loadFiles(); };
-  const isConflict = (error: unknown): boolean => errorKind(error) === "uploadConflict";
-  /** Вопрос «заменить?» — не неудача: пока на него не ответили, итога у загрузки нет. */
-  const upload = (overwrite: boolean): Promise<TransferProgress> => invokeCommand<TransferProgress>(
-    "upload_path",
-    { serverId, localPath, remotePath: targetPath, overwrite },
-    { subject: baseName(localPath), expects: overwrite ? undefined : isConflict },
-  );
-  /** Итог прерванной или неудачной загрузки уже в списке операций; здесь только то, что нужно этому экрану. */
-  const failed = (error: unknown): void => {
-    if (error instanceof OperationCancelledError) {
-      // Часть файлов папки могла быть уже записана; список перечитает прослойка клиента.
-      if (error.outcome === "interrupted" && stillHere()) showToast("Upload cancelled. Files that were already uploaded stay on the server.", "info");
-    } else if (activeServerId === serverId) setError(error);
-  };
-  try {
-    await upload(false);
-    await refresh();
-  } catch (error) {
-    if (!isConflict(error)) { failed(error); return; }
-    const conflict = error as { paths?: unknown; count?: unknown };
-    const paths = Array.isArray(conflict.paths) ? conflict.paths.filter((path): path is string => typeof path === "string") : [];
-    const count = typeof conflict.count === "number" ? conflict.count : paths.length;
-    const listed = paths.map((path) => `• ${path}`).join("\n");
-    const remaining = count > paths.length ? `\n…and ${count - paths.length} more.` : "";
-    // Вопрос о замене задаётся только на том сервере и в той папке, куда шла загрузка.
-    // Окно вопроса одно: следующий файл ждёт ответа о предыдущем, а не получает отказ.
-    let here = false;
-    const agreed = await askInTurn(async () => {
-      here = stillHere();
-      return here && await confirm(`${count} remote ${count === 1 ? "file already exists" : "files already exist"}. Replace ${count === 1 ? "it" : "them"}?\n${listed}${remaining}`, { title: "Replace remote files?", kind: "warning" });
-    }) && stillHere();
-    if (agreed) {
-      try {
-        await upload(true);
-        await refresh();
-      } catch (retryError) { failed(retryError); }
-    } else if (!here) {
-      reportForOtherServer(serverId, `${baseName(localPath)}: ${count} ${count === 1 ? "file already exists" : "files already exist"} in ${targetPath}, so nothing was uploaded.`);
-    }
-  }
-}
-
-async function downloadRemote(path: string): Promise<void> {
-  if (!activeServerId) return;
-  // Сервер запоминается до окна выбора: путь относится к нему, что бы ни открыли потом.
-  const serverId = activeServerId;
-  const file = remoteFiles.find((item) => item.path === path);
-  const directory = file?.kind === "directory";
-  let localPath: string | null = null;
-  try {
-    if (directory) {
-      const picked = await open({ multiple: false, directory: true });
-      if (picked === null) return;
-      localPath = Array.isArray(picked) ? picked[0] ?? null : picked;
-    } else {
-      localPath = await save({ defaultPath: file?.name ?? "download" });
-      if (localPath === null) return;
-    }
-  } catch {
-    localPath = await requestTextInput({
-      title: directory ? "Download remote folder" : "Download remote file",
-      label: directory ? "Local destination folder" : "Local destination file",
-      defaultValue: directory ? "~/Downloads" : `~/Downloads/${file?.name ?? "download"}`,
-      placeholder: platform === "windows" ? "C:\\Users\\name\\Downloads" : "~/Downloads",
-    });
-  }
-  if (!localPath?.trim()) return;
-  try {
-    await invokeCommand<TransferProgress>("download_path", { serverId, remotePath: path, localPath: localPath.trim() }, { subject: file?.name ?? baseName(path) });
-  } catch (error) { if (activeServerId === serverId) setError(error); }
 }
 
 async function runProcessAction(pid: number, force: boolean): Promise<void> {
@@ -3151,7 +2708,6 @@ async function deleteTunnel(id: string): Promise<void> {
 
 function closeModal(): void {
   // Пока файл сохраняется, редактор остаётся на экране: иначе результат записи некому показать.
-  if (modal === "editor" && editorSaving && !finishAppDialogWaiter) return;
   if (finishAppDialogWaiter) {
     finishAppDialog("dismiss");
     return;
@@ -3344,10 +2900,6 @@ async function installEventListeners(): Promise<void> {
         render();
       }
     }
-  }));
-  terminalUnlisteners.push(await listen<{ paths?: string[] }>("tauri://drag-drop", (event) => {
-    if (activeView !== "files" || !event.payload?.paths?.length) return;
-    for (const path of event.payload.paths) void transferUpload(path);
   }));
 }
 

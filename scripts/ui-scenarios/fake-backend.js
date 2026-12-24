@@ -233,7 +233,6 @@
       return { done: paths.length - skipped.length, total: paths.length, skipped, stopped: null };
     },
     download_path: ({ remotePath }) => ({ transferId: "t2", direction: "download", path: remotePath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
-    list_remote_files: () => ({ hasMore: false, items: Object.keys(fake.files).map((path) => ({ name: path.split("/").pop(), path, kind: "file", sizeBytes: fake.files[path].content.length, hidden: false, permissions: "rw-r--r--" })) }),
     read_remote_file: ({ path }) => { const file = fake.files[path]; return { content: file.content, sha256: file.sha, lineEnding: file.lineEnding }; },
     write_remote_file: ({ path, content, expectedSha256 }) => {
       const current = fake.files[path]?.sha ?? null;
@@ -266,7 +265,6 @@
     get_cron_jobs: () => fake.cron.map((job) => ({ ...job })),
     save_cron_job: () => ({ status: "done" }),
     cron_action: () => ({ status: "done" }),
-    remote_file_action: ({ action, path }) => { if (action === "delete") delete fake.files[path]; return null; },
     // Как настоящий бэкенд: занятое имя не заменяется, пока об этом не попросили.
     upload_path: ({ localPath, remotePath, overwrite }) => {
       const target = `${remotePath === "/" ? "" : remotePath}/${localPath.split(/[\\/]/).pop()}`;

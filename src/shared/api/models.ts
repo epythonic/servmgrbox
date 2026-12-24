@@ -246,18 +246,6 @@ export interface ServiceDetails {
   unitFile?: string;
 }
 
-export interface RemoteFile {
-  name: string;
-  path: string;
-  kind: "directory" | "file" | "symlink";
-  sizeBytes: number;
-  modifiedAt?: number;
-  permissions?: string;
-  uid?: number;
-  gid?: number;
-  hidden: boolean;
-}
-
 /** Вид записи папки по её собственным свойствам: ссылка остаётся ссылкой. */
 export type EntryKind = "file" | "directory" | "symlink" | "other";
 

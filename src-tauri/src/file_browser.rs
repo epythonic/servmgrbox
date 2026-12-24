@@ -4,7 +4,7 @@
 
 use crate::file_failure::{FileFailure, FileReason};
 use crate::models::*;
-use crate::paging::{page, page_limit};
+use crate::paging::page_limit;
 use crate::remote_write::{is_directory, read_remote_bytes, remote_path};
 use crate::ssh::{ensure_not_cancelled, quote_shell, with_client};
 use crate::storage::Store;
@@ -15,152 +15,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
-/// Страница содержимого каталога в порядке, в каком его отдаёт сервер.
-pub fn list_files(
-    store: &Store,
-    server_id: &str,
-    request: &RemotePathRequest,
-    operation_id: Option<&str>,
-) -> Result<Page<RemoteFile>, String> {
-    let path = remote_path(&request.path)?;
-    with_client(store, server_id, operation_id, |client, _profile| {
-        client.check_cancelled()?;
-        let sftp = client.sftp()?;
-        let mut directory = sftp
-            .opendir(&path)
-            .map_err(|error| format!("Could not list {}: {error}", path.display()))?;
-        let limit = page_limit(request.limit);
-        let mut visible_index = 0_usize;
-        let mut result = Vec::with_capacity(limit.saturating_add(1));
-        loop {
-            client.check_cancelled()?;
-            let (filename, stat) = match directory.readdir() {
-                Ok(entry) => entry,
-                // libssh2 сообщает о конце каталога кодом LIBSSH2_ERROR_FILE.
-                Err(error) if error.code() == ErrorCode::Session(-16) => break,
-                Err(error) => return Err(format!("Could not list {}: {error}", path.display())),
-            };
-            if filename == Path::new(".") || filename == Path::new("..") {
-                continue;
-            }
-            let Some(name) = filename
-                .file_name()
-                .map(|value| value.to_string_lossy().to_string())
-            else {
-                continue;
-            };
-            let hidden = name.starts_with('.');
-            if hidden && !request.show_hidden {
-                continue;
-            }
-            if visible_index < request.offset {
-                visible_index += 1;
-                continue;
-            }
-            result.push(remote_file(path.join(filename), stat, hidden));
-            visible_index += 1;
-            if result.len() > limit {
-                break;
-            }
-        }
-        Ok(page(result, limit))
-    })
-}
-
-/// Действие с файлом или каталогом. Всё, кроме смены владельца, идёт через SFTP с
-/// правами пользователя соединения; владелец меняется от root.
-pub fn file_action(
-    store: &Store,
-    server_id: &str,
-    action: &str,
-    path: &str,
-    target: Option<String>,
-    mode: Option<String>,
-    operation_id: Option<&str>,
-) -> Result<(), String> {
-    let path = remote_path(path)?;
-    if action == "delete" {
-        check_deletable(&path)?;
-    }
-    with_client(store, server_id, operation_id, |client, profile| {
-        client.check_cancelled()?;
-        let cancellation = client.cancellation_token();
-        let sftp = client.sftp()?;
-        let result = match action {
-            "mkdir" => sftp
-                .mkdir(&path, 0o755)
-                .map_err(|error| format!("Could not create folder: {error}")),
-            "touch" => {
-                let _ = sftp
-                    .create(&path)
-                    .map_err(|error| format!("Could not create file: {error}"))?;
-                Ok(())
-            }
-            "rename" => {
-                let target = target
-                    .as_deref()
-                    .ok_or_else(|| "Choose a new name".to_string())?;
-                let destination = path.parent().unwrap_or(Path::new("/")).join(target);
-                sftp.rename(&path, &destination, Some(RenameFlags::OVERWRITE))
-                    .map_err(|error| format!("Could not rename file: {error}"))
-            }
-            "delete" => delete_remote(&sftp, &path, cancellation.as_ref()).map_err(|failure| {
-                if failure.reason == FileReason::Cancelled {
-                    crate::ssh::OPERATION_CANCELLED.to_string()
-                } else {
-                    format!("Could not delete {}: {}", failure.path, failure.detail)
-                }
-            }),
-            "chmod" => {
-                let mode = mode
-                    .as_deref()
-                    .ok_or_else(|| "Enter a permission mode such as 644".to_string())?;
-                // Только права: по прежнему размеру сервер обрезал бы файл, в
-                // который сейчас пишут.
-                sftp.setstat(
-                    &path,
-                    FileStat {
-                        perm: Some(parse_mode(mode)?),
-                        size: None,
-                        uid: None,
-                        gid: None,
-                        atime: None,
-                        mtime: None,
-                    },
-                )
-                .map_err(|error| format!("Could not change permissions: {error}"))
-            }
-            "chown" => {
-                let owner = target
-                    .as_deref()
-                    .ok_or_else(|| "Enter an owner as uid:gid".to_string())?;
-                let mut fields = owner.split(':');
-                let uid = fields
-                    .next()
-                    .filter(|value| value.chars().all(|character| character.is_ascii_digit()))
-                    .ok_or_else(|| "Owner must use numeric uid:gid values".to_string())?;
-                let gid = fields
-                    .next()
-                    .filter(|value| value.chars().all(|character| character.is_ascii_digit()))
-                    .ok_or_else(|| "Owner must use numeric uid:gid values".to_string())?;
-                if fields.next().is_some() {
-                    return Err("Owner must use uid:gid".to_string());
-                }
-                execute_privileged(
-                    client,
-                    profile,
-                    store,
-                    &format!("chown {uid}:{gid} {}", quote_shell(&path.to_string_lossy())),
-                )
-                .map(|_| ())
-            }
-            _ => Err("Unsupported file action".to_string()),
-        };
-        result?;
-        ensure_not_cancelled(cancellation.as_ref())
-    })
-}
-
 /// Читает права в восьмеричной записи: `644`, `0755`, `000`.
 fn parse_mode(text: &str) -> Result<u32, String> {
     let text = text.trim();
@@ -170,48 +24,6 @@ fn parse_mode(text: &str) -> Result<u32, String> {
         .ok()
         .filter(|mode| is_octal && *mode <= 0o7777)
         .ok_or_else(|| "Permission mode must be octal, such as 644 or 755".to_string())
-}
-
-/// Описание записи каталога по её свойствам.
-fn remote_file(path: PathBuf, stat: FileStat, hidden: bool) -> RemoteFile {
-    let kind = match stat.perm.unwrap_or(0) & 0o170000 {
-        0o040000 => "directory",
-        0o120000 => "symlink",
-        _ => "file",
-    };
-    RemoteFile {
-        name: path
-            .file_name()
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string()),
-        path: path.to_string_lossy().to_string(),
-        kind: kind.to_string(),
-        size_bytes: stat.size.unwrap_or(0),
-        modified_at: stat.mtime.map(|value| value as i64),
-        permissions: stat.perm.map(permissions_string),
-        uid: stat.uid,
-        gid: stat.gid,
-        hidden,
-    }
-}
-
-/// Права в записи `rwxr-xr-x`.
-fn permissions_string(value: u32) -> String {
-    let chars = [
-        (0o400, 'r'),
-        (0o200, 'w'),
-        (0o100, 'x'),
-        (0o040, 'r'),
-        (0o020, 'w'),
-        (0o010, 'x'),
-        (0o004, 'r'),
-        (0o002, 'w'),
-        (0o001, 'x'),
-    ];
-    chars
-        .iter()
-        .map(|(bit, character)| if value & bit != 0 { *character } else { '-' })
-        .collect()
 }
 
 /// Проверяет, что путь можно отдавать на удаление. Проверка стоит в бэкенде,
@@ -797,40 +609,6 @@ mod tests {
         assert!(check_deletable(Path::new("/srv/data ")).is_ok());
     }
 
-    /// Вид записи и права берутся из режима файла.
-    #[test]
-    fn a_remote_file_is_described_by_its_mode() {
-        for (perm, kind, permissions) in [
-            (0o100644, "file", "rw-r--r--"),
-            (0o040755, "directory", "rwxr-xr-x"),
-            (0o120777, "symlink", "rwxrwxrwx"),
-            (0o100000, "file", "---------"),
-        ] {
-            let stat = FileStat {
-                size: Some(5),
-                uid: Some(1000),
-                gid: Some(100),
-                perm: Some(perm),
-                atime: None,
-                mtime: Some(7),
-            };
-            let file = remote_file(PathBuf::from("/srv/.my file"), stat, true);
-            assert_eq!(
-                (file.name.as_str(), file.path.as_str()),
-                (".my file", "/srv/.my file")
-            );
-            assert_eq!(
-                (file.kind.as_str(), file.permissions.as_deref()),
-                (kind, Some(permissions))
-            );
-            assert_eq!((file.size_bytes, file.modified_at), (5, Some(7)));
-            assert_eq!(
-                (file.uid, file.gid, file.hidden),
-                (Some(1000), Some(100), true)
-            );
-        }
-    }
-
     /// Права читаются как восьмеричное число, включая полный запрет.
     #[test]
     fn permission_modes_are_octal() {
@@ -1200,8 +978,8 @@ mod live_tests {
         let server = live.trusted_server(2221);
         let chmod = |name: &str, mode: &str| {
             let path = format!("{dir}/{name}");
-            let mode = Some(mode.to_string());
-            file_action(&live.store, &server.id, "chmod", &path, None, mode, None)
+            change_access(&live.store, &server.id, &[path], mode, "", "", None)
+                .map(|outcome| assert_eq!((outcome.done, outcome.stopped), (1, None)))
         };
         let mode_of =
             |client: &mut SshClient, name: &str| sh(client, &format!("stat -c %a '{dir}/{name}'"));
@@ -1230,63 +1008,6 @@ mod live_tests {
         assert_eq!(sh(&mut client, &gaps), "0", "lines were lost");
     }
 
-    /// Файлы: скрытые показываются по запросу, страницы не пересекаются,
-    /// каталог создаётся и удаляется.
-    #[test]
-    #[ignore = "needs the SSH test servers"]
-    fn live_files_are_listed_created_and_deleted() {
-        let mut client = connect();
-        let dir = workspace(&mut client, "browse");
-        sh(
-            &mut client,
-            &format!("cd '{dir}' && echo 12345 > a && ln -s a link && : > .hidden"),
-        );
-        let live = Live::new();
-        let id = live.trusted_server(2221).id;
-        let list = |hidden: bool, offset: usize, limit: usize| {
-            let request: RemotePathRequest = serde_json::from_value(serde_json::json!({
-                "path": dir, "showHidden": hidden, "offset": offset, "limit": limit,
-            }))
-            .unwrap();
-            let page = list_files(&live.store, &id, &request, None).unwrap();
-            let names = page
-                .items
-                .iter()
-                .map(|file| (file.name.clone(), file.kind.clone()));
-            (names.collect::<Vec<_>>(), page.has_more)
-        };
-        let act = |action: &str, name: &str, target: Option<&str>| {
-            let path = format!("{dir}/{name}");
-            let target = target.map(str::to_string);
-            file_action(&live.store, &id, action, &path, target, None, None)
-        };
-        assert_eq!(act("mkdir", "folder", None), Ok(()));
-        let (mut names, has_more) = list(false, 0, 50);
-        names.sort();
-        let entry = |name: &str, kind: &str| (name.to_string(), kind.to_string());
-        assert_eq!(
-            names,
-            [
-                entry("a", "file"),
-                entry("folder", "directory"),
-                entry("link", "symlink")
-            ]
-        );
-        assert!(!has_more);
-        assert_eq!(list(true, 0, 50).0.len(), 4);
-        let (mut pages, has_more) = list(false, 0, 2);
-        assert!(has_more);
-        pages.extend(list(false, 2, 2).0);
-        pages.sort();
-        assert_eq!(pages, names);
-
-        assert_eq!(act("chown", "a", Some("1:1")), Ok(()));
-        assert!(act("chown", "a", Some("root")).is_err());
-        assert_eq!(sh(&mut client, &format!("stat -c %u:%g '{dir}/a'")), "1:1");
-        assert_eq!(act("delete", "folder", None), Ok(()));
-        assert!(act("nothing", "a", None).is_err());
-        assert_eq!(list(false, 0, 50).0.len(), 2);
-    }
     /// Причина отказа из ошибки с пометкой.
     fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> FileReason {
         let error = result.unwrap_err();

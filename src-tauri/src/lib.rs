@@ -1206,21 +1206,6 @@ fn get_ports(
     )?)
 }
 
-#[tauri::command(async)]
-fn list_remote_files(
-    state: State<'_, AppState>,
-    server_id: String,
-    request: RemotePathRequest,
-    operation_id: Option<String>,
-) -> Result<Page<RemoteFile>, AppError> {
-    Ok(file_browser::list_files(
-        &state.store,
-        &server_id,
-        &request,
-        operation_id.as_deref(),
-    )?)
-}
-
 /// Открывает текстовый файл сервера в редакторе: текст с LF, вид переводов
 /// строки и SHA-256 прочитанной версии для последующего сохранения.
 #[tauri::command(async)]
@@ -1258,27 +1243,6 @@ fn write_remote_file(
         &content,
         line_ending,
         expected_sha256.as_deref(),
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn remote_file_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    action: String,
-    path: String,
-    target: Option<String>,
-    mode: Option<String>,
-    operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(file_browser::file_action(
-        &state.store,
-        &server_id,
-        &action,
-        &path,
-        target,
-        mode,
         operation_id.as_deref(),
     )?)
 }
@@ -1932,10 +1896,8 @@ pub fn run() {
             start_log_stream,
             close_log_stream,
             get_ports,
-            list_remote_files,
             read_remote_file,
             write_remote_file,
-            remote_file_action,
             list_remote_folder,
             create_remote_folder,
             create_remote_file,

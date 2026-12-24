@@ -320,31 +320,6 @@ pub struct ServiceDetails {
     pub unit_file: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteFile {
-    pub name: String,
-    pub path: String,
-    pub kind: String,
-    pub size_bytes: u64,
-    pub modified_at: Option<i64>,
-    pub permissions: Option<String>,
-    pub uid: Option<u32>,
-    pub gid: Option<u32>,
-    pub hidden: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemotePathRequest {
-    pub path: String,
-    #[serde(default)]
-    pub show_hidden: bool,
-    #[serde(default)]
-    pub offset: usize,
-    pub limit: usize,
-}
-
 /// Вид записи папки по её собственным свойствам: ссылка остаётся ссылкой.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
