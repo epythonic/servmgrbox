@@ -513,6 +513,7 @@ export const en: Messages = {
       memory: "memory {value}",
       cpus: "CPUs {value}",
       environment: "Variables",
+      none: "none",
       environmentNote: "Only the names are shown: the values may hold passwords. The full description has the values.",
       readOnly: "read only",
       id: "ID",

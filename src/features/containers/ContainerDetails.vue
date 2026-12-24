@@ -43,12 +43,19 @@ const limits = computed(() => {
 });
 const mounts = computed(() => profile?.mounts.map((mount) => `${mount.source} → ${mount.destination}${mount.readOnly ? ` (${t("containers.details.readOnly")})` : ""}`).join("\n") || null);
 
+/** Поля, которые программа может не сообщить. */
+const unreported: ReadonlySet<string> = new Set(["started", "finished", "command"]);
+
 /** Время в секундах Unix словами. */
 function moment(seconds: number | null): string | null {
   return seconds === null ? null : format.dateTime(seconds * 1000);
 }
 
-/** Строки сведений: ключ подписи, значение и то, что это значение — текст сервера. */
+/**
+ * Строки сведений: ключ подписи, значение и то, что это значение — текст
+ * сервера. Пустое значение здесь — ответ «этого нет», а не пропуск; чего сервер
+ * не сообщил, перечислено в `unreported`.
+ */
 const rows = computed(() => {
   if (!profile) return [];
   const { container } = profile;
@@ -90,7 +97,7 @@ const rows = computed(() => {
       <dl>
         <div v-for="row in rows" :key="row.key" :data-containers-fact="row.key">
           <dt>{{ t(`containers.details.${row.key}`) }}</dt>
-          <dd :class="{ code: row.code && row.value, muted: row.value === null }">{{ row.value ?? t("containers.noData") }}</dd>
+          <dd :class="{ code: row.code && row.value, muted: row.value === null }">{{ row.value ?? t(unreported.has(row.key) ? "containers.noData" : "containers.details.none") }}</dd>
         </div>
       </dl>
       <p v-if="profile.environment.length" class="muted note">{{ t("containers.details.environmentNote") }}</p>

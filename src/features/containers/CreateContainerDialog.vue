@@ -8,6 +8,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef } f
 import { useI18n } from "vue-i18n";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import AppButton from "@/shared/ui/AppButton.vue";
+import AppIcon from "@/shared/ui/AppIcon.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
 import { createContainer } from "./actions";
 import { draftOf, emptyForm, isTouched, problemOf, restartPolicies } from "./creation";
@@ -91,9 +92,12 @@ async function submit(): Promise<void> {
             </label>
             <label class="field">
               <span>{{ t("containers.create.restart") }}</span>
-              <select v-model="form.restartPolicy" data-containers-field="restart">
-                <option v-for="policy in restartPolicies" :key="policy" :value="policy">{{ t(`containers.restart.${policy}`) }}</option>
-              </select>
+              <span class="choice">
+                <select v-model="form.restartPolicy" data-containers-field="restart">
+                  <option v-for="policy in restartPolicies" :key="policy" :value="policy">{{ t(`containers.restart.${policy}`) }}</option>
+                </select>
+                <AppIcon name="chevron" />
+              </span>
             </label>
           </div>
           <label class="field">
@@ -187,6 +191,29 @@ async function submit(): Promise<void> {
     & textarea {
       padding-block: 6px;
       resize: vertical;
+    }
+
+    /* Системный список в WebKit ниже соседних полей и высоту не слушает. */
+    & .choice {
+      display: grid;
+      align-items: center;
+
+      & > * {
+        grid-area: 1 / 1;
+      }
+
+      & select {
+        padding-inline-end: 32px;
+        appearance: none;
+      }
+
+      & svg {
+        justify-self: end;
+        margin-inline-end: 10px;
+        color: var(--muted);
+        rotate: 90deg;
+        pointer-events: none;
+      }
     }
 
     & small {

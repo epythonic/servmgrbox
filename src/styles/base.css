@@ -49,7 +49,8 @@
     list-style: none;
   }
 
-  :where(button, input):where(:not(#legacy *)) {
+  /* WebKit сам даёт спискам и многострочным полям шрифт в 11 px. */
+  :where(button, input, select, textarea):where(:not(#legacy *)) {
     margin: 0;
     font: inherit;
     color: inherit;

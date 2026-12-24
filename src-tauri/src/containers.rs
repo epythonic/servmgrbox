@@ -286,6 +286,7 @@ mod live_tests {
             refused(remove(ResourceKind::Image, "two:1")).reason,
             ContainerReason::NotFound
         );
+        remove(ResourceKind::Image, "two:2").unwrap();
 
         for kind in [ResourceKind::Volume, ResourceKind::Network] {
             create(kind, "shop").unwrap();

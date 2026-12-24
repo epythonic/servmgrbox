@@ -42,7 +42,11 @@ pub fn read_container(
             JOURNAL_LINES,
         ));
         session.client.check_cancelled()?;
-        let mut result = parse_profile(found, &description);
+        let mut result = parse_profile(found, &description).ok_or_else(|| {
+            let detail = "The description of the container could not be read".to_string();
+            let failure = ContainerFailure::new(ContainerReason::Failed, container);
+            ContainerFailure { detail, ..failure }.into_error()
+        })?;
         match journal {
             Ok(text) => result.journal = Some(text.lines().map(str::to_string).collect()),
             Err(error) => result.journal_error = Some(error_text(&error)),
@@ -95,13 +99,26 @@ fn shown_word(word: &str) -> String {
     }
 }
 
-/// Разбирает описание `container inspect`. Чего в нём нет, того нет и в
-/// сведениях.
-fn parse_profile(container: Container, description: &str) -> ContainerProfile {
-    let document = serde_json::from_str::<Value>(description).unwrap_or_default();
-    let value = document.get(0).unwrap_or(&Value::Null);
+/// Предел процессоров: `--cpus` или отношение `--cpu-quota` к периоду, который
+/// без указания равен 0,1 с. `None` — предела нет.
+fn cpu_limit(host: &Value) -> Option<String> {
+    let number = |key: &str| host[key].as_f64().filter(|value| *value > 0.0);
+    let cpus = number("NanoCpus").map(|cpus| cpus / 1e9).or_else(|| {
+        number("CpuQuota").map(|quota| quota / number("CpuPeriod").unwrap_or(100_000.0))
+    });
+    cpus.map(|cpus| cpus.to_string())
+}
+
+/// Разбирает описание `container inspect`. `None` — это не описание: иначе
+/// экран сообщил бы, что у контейнера нет ни томов, ни ограничений.
+fn parse_profile(container: Container, description: &str) -> Option<ContainerProfile> {
+    let document = serde_json::from_str::<Value>(description).ok()?;
+    let value = document.get(0)?;
     let config = &value["Config"];
     let host = &value["HostConfig"];
+    if !config.is_object() || !host.is_object() {
+        return None;
+    }
     // Точку входа Podman 4 пишет строкой, остальные — списком.
     let mut words = match &config["Entrypoint"] {
         Value::String(text) if !text.is_empty() => vec![text.clone()],
@@ -134,7 +151,7 @@ fn parse_profile(container: Container, description: &str) -> ContainerProfile {
         .map(|entry| entry.split('=').next().unwrap_or_default().to_string())
         .collect::<Vec<_>>();
     environment.sort();
-    ContainerProfile {
+    Some(ContainerProfile {
         container,
         command: (!command.is_empty()).then(|| command.join(" ")),
         mounts,
@@ -144,13 +161,10 @@ fn parse_profile(container: Container, description: &str) -> ContainerProfile {
             .unwrap_or_default(),
         environment,
         memory_limit_bytes: host["Memory"].as_u64().filter(|bytes| *bytes > 0),
-        cpu_limit: host["NanoCpus"]
-            .as_f64()
-            .filter(|cpus| *cpus > 0.0)
-            .map(|cpus| (cpus / 1e9).to_string()),
+        cpu_limit: cpu_limit(host),
         journal: None,
         journal_error: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -185,7 +199,8 @@ mod tests {
                           {"Type":"bind","Source":"/srv","Destination":"/srv","RW":false}],
                 "Config":{"Env":["SECRET=hunter2","PATH=/bin"],"Cmd":["sh","-c","echo a; id"],"Entrypoint":["/entry"]},
                 "NetworkSettings":{"Networks":{"shop":{}}}}]"#,
-        );
+        )
+        .unwrap();
         assert_eq!(
             profile.command.as_deref(),
             Some("/entry sh -c 'echo a; id'")
@@ -210,25 +225,43 @@ mod tests {
         );
     }
 
-    /// Описание, которое не разобрать, оставляет сведения пустыми.
+    /// Описание, которое не разобрать, — не контейнер без томов и ограничений.
     #[test]
-    fn missing_details_are_not_invented() {
-        for text in [
-            "",
-            "[]",
-            "[{\"Config\":{\"Entrypoint\":null,\"Cmd\":null},\"HostConfig\":{\"Memory\":0}}]",
-        ] {
-            let profile = parse_profile(container(), text);
-            assert_eq!(
-                (&profile.command, profile.memory_limit_bytes),
-                (&None, None)
-            );
-            assert!(profile.environment.is_empty() && profile.mounts.is_empty());
+    fn an_unreadable_description_is_not_an_empty_one() {
+        for text in ["", "[]", "[{}]", "[{\"Config\":{}}]"] {
+            assert!(parse_profile(container(), text).is_none(), "{text}");
         }
+        let bare = parse_profile(
+            container(),
+            "[{\"Config\":{\"Entrypoint\":null,\"Cmd\":null},\"HostConfig\":{\"Memory\":0,\"NanoCpus\":0,\"CpuQuota\":-1}}]",
+        )
+        .unwrap();
+        assert_eq!(
+            (&bare.command, bare.memory_limit_bytes, &bare.cpu_limit),
+            (&None, None, &None)
+        );
+        assert!(bare.environment.is_empty() && bare.mounts.is_empty());
         let podman = parse_profile(
             container(),
-            "[{\"Config\":{\"Entrypoint\":\"/entry\",\"Cmd\":[\"x\"]}}]",
-        );
+            "[{\"Config\":{\"Entrypoint\":\"/entry\",\"Cmd\":[\"x\"]},\"HostConfig\":{}}]",
+        )
+        .unwrap();
         assert_eq!(podman.command.as_deref(), Some("/entry x"));
+    }
+
+    /// Предел, заданный квотой, — тоже предел.
+    #[test]
+    fn a_quota_is_a_processor_limit() {
+        let limit = |text: &str| cpu_limit(&serde_json::from_str(text).unwrap());
+        assert_eq!(limit(r#"{"NanoCpus":2000000000}"#).as_deref(), Some("2"));
+        assert_eq!(
+            limit(r#"{"NanoCpus":0,"CpuQuota":50000}"#).as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(
+            limit(r#"{"CpuQuota":30000,"CpuPeriod":20000}"#).as_deref(),
+            Some("1.5")
+        );
+        assert_eq!(limit(r#"{"NanoCpus":0,"CpuQuota":0}"#), None);
     }
 }

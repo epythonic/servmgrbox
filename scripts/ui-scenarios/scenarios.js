@@ -2305,7 +2305,7 @@
     // Сведения: журнал со stderr, имена переменных без значений.
     await page.dblclick(row("db"));
     await until(() => page.count(at("journal")) === 1, "the details");
-    check("containers: the details show the log with stderr and the variables without values", page.text(at("journal")).includes("written to stderr") && fact("environment") === "PATH, SECRET" && !page.text(at("details")).includes("hunter2") && fact("mounts").includes("/srv → /srv (read only)") && fact("limits") === "CPUs 0.5" && fact("ports") === "no data", page.text(at("details")).slice(0, 300));
+    check("containers: the details show the log with stderr and the variables without values", page.text(at("journal")).includes("written to stderr") && fact("environment") === "PATH, SECRET" && !page.text(at("details")).includes("hunter2") && fact("mounts").includes("/srv → /srv (read only)") && fact("limits") === "CPUs 0.5" && fact("ports") === "none", page.text(at("details")).slice(0, 300));
     await page.click(at("describe"));
     await until(() => page.count(at("description-text")) === 1, "the description");
     check("containers: only the full description shows the values", page.text(at("description-text")).includes("SECRET=hunter2") && page.count('[data-section="images"]') === 1);
