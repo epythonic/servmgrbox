@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 /// Ошибка, когда на сервере нет ни одной программы Compose.
 pub(crate) const NO_COMPOSE: &str = "Docker Compose is unavailable";
 /// Имена, которые программа находит в папке сама, вместе с дополнительным
-/// файлом и тем, что перечислено в `COMPOSE_FILE`.
-const DEFAULT_FILES: [&str; 4] = [
+/// файлом и тем, что перечислено в `COMPOSE_FILE`; первое найденное главнее.
+pub(crate) const DEFAULT_FILES: [&str; 4] = [
     "compose.yaml",
     "compose.yml",
     "docker-compose.yml",
@@ -40,12 +40,18 @@ pub(crate) enum ComposeProgram {
 
 impl ComposeProgram {
     /// Начало команды.
-    fn call(self) -> &'static str {
+    pub(crate) fn call(self) -> &'static str {
         match self {
             Self::Plugin => "docker compose",
             Self::Standalone => "docker-compose",
             Self::Podman => "podman-compose",
         }
+    }
+
+    /// Умеет ли останавливать, запускать и удалять проект по одному имени, без
+    /// его файлов.
+    pub(crate) fn works_by_name(self) -> bool {
+        self == Self::Plugin
     }
 }
 
@@ -143,6 +149,16 @@ impl ComposeSource {
         })
     }
 
+    /// Запущенный проект, названный одним именем: файлы испорчены или исчезли.
+    pub(crate) fn by_name(name: &str) -> Self {
+        Self {
+            name: Some(name.to_string()),
+            directory: "/".to_string(),
+            files: Vec::new(),
+            environment_files: Vec::new(),
+        }
+    }
+
     /// Незапущенный проект по его файлу. Стандартное имя программа найдёт в
     /// папке сама, и тогда же прочтёт дополнительный файл.
     pub(crate) fn from_file(path: &str) -> Result<Self, String> {
@@ -176,8 +192,11 @@ pub(crate) fn compose_command(
         command.push_str(&format!(" -p {}", quote_shell(name)));
     }
     // Из своей папки программа сама находит файлы незапущенного проекта, а у
-    // podman-compose другого способа назвать папку нет.
-    let from_directory = source.name.is_none() || program == ComposeProgram::Podman;
+    // podman-compose другого способа назвать папку нет. Проект, названный одним
+    // именем, вызывается из корня: в домашней папке программа нашла бы чужой
+    // файл.
+    let from_directory =
+        source.name.is_none() || source.files.is_empty() || program == ComposeProgram::Podman;
     if !from_directory {
         command.push_str(&format!(" --project-directory {directory}"));
     }
@@ -214,7 +233,7 @@ pub(crate) fn running_sources(
 }
 
 /// Источник каждого проекта из записей о контейнерах.
-fn newest_sources(states: &[Value]) -> Vec<ComposeSource> {
+pub(crate) fn newest_sources(states: &[Value]) -> Vec<ComposeSource> {
     let mut newest: BTreeMap<String, (String, ComposeSource)> = BTreeMap::new();
     for state in states {
         let created = json_text(state, "Created");
@@ -260,6 +279,31 @@ pub(crate) fn source_of_file(
         )),
         None => Ok(fresh),
     }
+}
+
+/// Команда, которая читает журнал запущенного проекта. Программе, которая
+/// знает проект по имени, файлы не нужны: журнал виден и у испорченного.
+pub(crate) fn project_log_command(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    name: &str,
+    args: &str,
+) -> Result<String, String> {
+    if !is_project_name(name) {
+        return Err("Choose a valid Compose project".to_string());
+    }
+    let program = find_program(client, profile, store, false)?.ok_or(NO_COMPOSE)?;
+    let source = if program.works_by_name() {
+        ComposeSource::by_name(name)
+    } else {
+        let runtime = container_runtime::detect(client)?;
+        running_sources(client, profile, store, &runtime)?
+            .into_iter()
+            .find(|source| source.name.as_deref() == Some(name))
+            .ok_or_else(|| format!("The Compose project {name} is not running"))?
+    };
+    Ok(compose_command(program, &source, args))
 }
 
 /// Команда Compose, которая читает журнал проекта, к которому относится файл.
@@ -359,6 +403,17 @@ mod tests {
         ] {
             assert_eq!(compose_command(program, &source, "up -d"), expected);
         }
+        assert_eq!(
+            compose_command(
+                ComposeProgram::Plugin,
+                &ComposeSource::by_name("shop"),
+                "stop"
+            ),
+            format!(
+                "cd -- {} && docker compose -p {name} stop",
+                quote_shell("/")
+            )
+        );
     }
 
     /// Незапущенный проект идёт из своей папки; со стандартным именем файлы

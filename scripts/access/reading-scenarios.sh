@@ -74,6 +74,10 @@ expect "one by its id" 0 "$(all M1 containers 10 9999 bb)"
 expect "the right one" 1 "$(of items | grep -c webby)"
 expect "none of that name" 0 "$(all M1 containers 10 9999 nobody)"
 expect "is an empty list" "" "$(of items)$(of states)"
+expect "containers of Compose projects" 0 "$(all M1 compose 10 9999)"
+expect "are asked by their label" 1 "$(grep -c '^ps -a .*--filter label=com.docker.compose.project ' /tmp/asked)"
+expect "with everything to name the project" 1 "$(grep -c '^container inspect .*"Labels":.*"Image":.*"ImageName":.*"Created":' /tmp/asked)"
+expect "and come in the same parts" 2 "$(of states | grep -c running)"
 expect "volumes" 0 "$(all M1 volumes 10 9999)"
 expect "the unused one" old "$(of unused)"
 touch /tmp/nofilter
@@ -302,5 +306,38 @@ expect "the kernel names the system then" "$(uname -s)" "$(has distro)"
 expect "the rest is read in spite of it" $manager "$(has packageManager)"
 printf 'exit 3\n' >/etc/os-release
 expect "an os-release that exits does not stop the probe" "0 $manager" "$(probe) $(has packageManager)"
+
+echo "7. files of Compose projects"
+F=/scripts/compose_files.sh
+mkdir -p "/srv/my shop" /srv/a/b/c/d/e/f /srv/web/node_modules/x /opt/tool "/root/closed" 2>/dev/null
+touch "/srv/my shop/compose.yml" "/srv/my shop/docker-compose.prod.yml" /srv/a/compose.yaml /srv/a/b/c/d/e/f/compose.yml /srv/web/node_modules/x/compose.yml /opt/tool/my-Compose.YML /srv/a/other.yml
+chmod 700 /root/closed; touch /root/closed/compose.yml
+files() { HOME=${home:-/root} PATH=${slow:+$slow:}$PATH sh -s -- "$@" <$F >/tmp/out 2>/tmp/err; echo $?; }
+expect "exit status" 0 "$(files M1 100 20)"
+expect "every file, without the folders of dependencies" "/opt/tool/my-Compose.YML|/root/closed/compose.yml|/srv/a/compose.yaml|/srv/my shop/compose.yml|/srv/my shop/docker-compose.prod.yml" \
+  "$(of files | sort | paste -s -d '|' -)"
+expect "the folders that were searched" "/root /opt /srv" "$(of roots | grep -v /var/www | paste -s -d ' ' -)"
+expect "the search is finished" "M1 done" "$(tail -1 /tmp/out)"
+expect "nothing in stderr" "" "$(cat /tmp/err)"
+expect "not more than the limit" 0 "$(files M1 2 20)"
+expect "two" 2 "$(of files | wc -l | tr -d ' ')"
+home=/srv
+expect "a home inside another folder" 0 "$(files M1 100 20)"
+expect "is searched once" 1 "$(of roots | grep -c '^/srv$')"
+home=
+mkdir -p /tmp/slow
+cat > /tmp/slow/timeout <<'FAKE'
+#!/bin/sh
+echo /srv/first/compose.yml
+exit 124
+FAKE
+chmod 755 /tmp/slow/timeout
+slow=/tmp/slow
+expect "a search that ran out of time" 0 "$(files M1 100 1)"
+expect "keeps what it found" /srv/first/compose.yml "$(of files)"
+expect "and does not call itself finished" 0 "$(grep -c '^M1 done$' /tmp/out)"
+slow=
+expect "a wrong limit" 64 "$(files M1 'x' 20)"
+expect "a wrong mark" 64 "$(files 'M 1' 10 20)"
 
 exit $failed

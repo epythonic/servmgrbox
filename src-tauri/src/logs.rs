@@ -64,13 +64,6 @@ pub(crate) fn log_command(
             Ok(command)
         }
         "compose" => {
-            let path = required_log_value(
-                request.compose_path.as_deref(),
-                "Choose a Compose project first",
-            )?;
-            if path.contains(['\n', '\r', '\0']) {
-                return Err("Choose a valid Compose file".to_string());
-            }
             let mut args = format!("logs --tail {lines}");
             if follow {
                 args.push_str(" --follow");
@@ -87,7 +80,7 @@ pub(crate) fn log_command(
                 validate_simple_log_name(service, "Compose service")?;
                 args.push_str(&format!(" {}", quote_shell(service)));
             }
-            compose_target::log_command(client, profile, store, path, &args)
+            compose_log_command(client, profile, store, request, &args)
         }
         "file" => {
             let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
@@ -170,6 +163,24 @@ pub(crate) fn log_command(
     }
 }
 
+/// Команда Compose для проекта, который назван в запросе.
+fn compose_log_command(
+    client: &mut crate::ssh::SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    request: &LogsRequest,
+    args: &str,
+) -> Result<String, String> {
+    if let Some(name) = request.compose_project.as_deref() {
+        return compose_target::project_log_command(client, profile, store, name, args);
+    }
+    let path = required_log_value(
+        request.compose_path.as_deref(),
+        "Choose a Compose project first",
+    )?;
+    compose_target::log_command(client, profile, store, path, args)
+}
+
 /// Команда, которая ничего не меняет и показывает, хватает ли пользователю прав
 /// на этот журнал. Нужна живым логам: их команду нельзя повторить от root.
 pub(crate) fn log_access_command(
@@ -190,11 +201,7 @@ pub(crate) fn log_access_command(
             ))
         }
         "compose" => {
-            let path = required_log_value(
-                request.compose_path.as_deref(),
-                "Choose a Compose project first",
-            )?;
-            let command = compose_target::log_command(client, profile, store, path, "ps")?;
+            let command = compose_log_command(client, profile, store, request, "ps")?;
             Ok(format!("{{ {command}; }} >/dev/null"))
         }
         "file" => {

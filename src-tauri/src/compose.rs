@@ -3,12 +3,18 @@
 //! Нужен ли root, выясняется до действия, и действие запускается не больше
 //! одного раза (`docs/AUDIT.md`, пункт 1.9).
 
+pub mod actions;
+pub mod files;
+pub mod profile;
+pub mod projects;
+mod session;
+
 use crate::compose_target::{
     compose_command, find_program, log_command, running_sources, source_of_file, ComposeProgram,
     ComposeSource, NO_COMPOSE,
 };
 use crate::container_runtime::{self, docker_since_shell_argument, find_shell};
-use crate::models::ComposeProject;
+use crate::models::ScannedProject;
 use crate::models::ServerProfile;
 use crate::ssh::{
     bounded_output, command_error, is_permission_error, posix_script_command, quote_shell,
@@ -46,7 +52,7 @@ pub fn compose_projects(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<Vec<ComposeProject>, String> {
+) -> Result<Vec<ScannedProject>, String> {
     with_client(store, server_id, operation_id, |client, _| {
         // У скрипта свой общий срок в 120 секунд и ограничения на каждый
         // проект, поэтому таймаут простоя должен быть заметно больше: иначе
@@ -332,7 +338,7 @@ enum ComposeScanSection {
 }
 
 /// Разбирает вывод обхода в список проектов.
-fn parse_compose_scan(text: &str) -> Vec<ComposeProject> {
+fn parse_compose_scan(text: &str) -> Vec<ScannedProject> {
     let mut lines = text.lines();
     let mode = lines
         .next()
@@ -399,7 +405,7 @@ fn parse_compose_scan(text: &str) -> Vec<ComposeProject> {
             .and_then(|name| name.to_str())
             .unwrap_or("compose")
             .to_string();
-        projects.push(ComposeProject {
+        projects.push(ScannedProject {
             name,
             path,
             services,
@@ -491,7 +497,9 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use crate::compose_failure::{ComposeFailure, ComposeReason};
     use crate::container_runtime::live_tests::FakeDocker;
+    use crate::models::*;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
     use crate::ssh::live_tests::docker_server;
     use crate::sudo::live_tests::{LiveAccount, PASSWORD};
@@ -622,5 +630,332 @@ mod live_tests {
         );
         act("compose.yml", "down", None).unwrap();
         assert_eq!(on("docker ps -aq; rm -r /srv/sbx-shop"), "");
+    }
+
+    /// Папка проекта на `sbx-docker` и проект, с которым работает тест.
+    struct Shop {
+        live: crate::ssh::live_tests::Live,
+        id: String,
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Shop {
+        /// Чистый сервер с пустой папкой `/srv/sbx-shop`; `None` — сервера нет.
+        fn open() -> Option<Self> {
+            let (live, id, turn) = docker_server()?;
+            let shop = Self {
+                live,
+                id,
+                _turn: turn,
+            };
+            shop.on("rm -rf /srv/sbx-shop /data/sbx-far; mkdir -p /srv/sbx-shop /data/sbx-far");
+            Some(shop)
+        }
+
+        /// Выполняет команду на сервере и возвращает её вывод.
+        fn on(&self, command: &str) -> String {
+            with_client(&self.live.store, &self.id, None, |client, _| {
+                client.exec_ok(command)
+            })
+            .unwrap()
+            .trim()
+            .to_string()
+        }
+
+        /// Пишет файл в папку проекта.
+        fn write(&self, file: &str, text: &str) {
+            self.on(&format!(
+                "printf %s {} > {}",
+                quote_shell(text),
+                quote_shell(&format!("/srv/sbx-shop/{file}"))
+            ));
+        }
+
+        /// Запущенные проекты.
+        fn list(&self) -> Vec<ComposeProject> {
+            projects::list_projects(&self.live.store, &self.id, None)
+                .unwrap()
+                .projects
+        }
+
+        /// Сведения о проекте.
+        fn read(&self, target: &ComposeTarget) -> Result<ComposeProfile, ComposeFailure> {
+            profile::read_profile(&self.live.store, &self.id, target, None).map_err(refusal)
+        }
+
+        /// Действие с проектом или службой.
+        fn act(
+            &self,
+            target: &ComposeTarget,
+            action: ComposeAction,
+            service: Option<&str>,
+            change: impl Fn(&mut ComposeActionRequest),
+        ) -> Result<ComposeOutcome, ComposeFailure> {
+            let mut request = ComposeActionRequest {
+                target: target.clone(),
+                action,
+                service: service.map(str::to_string),
+                replicas: None,
+                agreed: Vec::new(),
+            };
+            change(&mut request);
+            actions::run_action(&self.live.store, &self.id, &request, None).map_err(refusal)
+        }
+    }
+
+    impl Drop for Shop {
+        /// Убирает папки проекта; контейнеры уберёт следующий тест.
+        fn drop(&mut self) {
+            let _ = with_client(&self.live.store, &self.id, None, |client, _| {
+                client.exec("rm -rf /srv/sbx-shop /data/sbx-far")
+            });
+        }
+    }
+
+    /// Отказ с кодом.
+    fn refusal(error: String) -> ComposeFailure {
+        ComposeFailure::parse(&error).unwrap_or_else(|| panic!("{error}"))
+    }
+
+    /// Запущенный проект с этим именем.
+    fn known(name: &str) -> ComposeTarget {
+        ComposeTarget::Known {
+            name: name.to_string(),
+        }
+    }
+
+    /// Состояния служб одной строкой: `db=exited(3) web=running,running`.
+    fn states(project: &ComposeProject) -> String {
+        let services = project.services.iter().map(|service| {
+            let copies = service.containers.iter().map(|item| {
+                let state = format!("{:?}", item.state).to_lowercase();
+                item.exit_code
+                    .map_or(state.clone(), |code| format!("{state}({code})"))
+            });
+            format!("{}={}", service.name, copies.collect::<Vec<_>>().join(","))
+        });
+        services.collect::<Vec<_>>().join(" ")
+    }
+
+    /// Проект после удавшегося действия.
+    fn present(outcome: Result<ComposeOutcome, ComposeFailure>) -> ComposeProject {
+        match outcome {
+            Ok(ComposeOutcome::Present { project }) => *project,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const WEB: &str = "  web:\n    image: alpine:3\n    command: sh -c 'echo from-web; exec sleep 600'\n    stop_grace_period: 0s\n";
+    const DB: &str = "  db:\n    image: alpine:3\n    command: sh -c 'echo from-db; exit 3'\n";
+
+    /// Проект узнаётся по контейнерам: под другим именем, в необычном месте и
+    /// без разовых запусков. Первый запуск учитывает файлы из `.env`.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_compose_projects_are_found_by_their_containers() {
+        let Some(shop) = Shop::open() else { return };
+        shop.write("compose.yml", &format!("services:\n{WEB}"));
+        shop.write("extra.yml", &format!("services:\n{DB}"));
+        shop.write(".env", "COMPOSE_FILE=compose.yml:extra.yml\n");
+        let search = files::find_files(&shop.live.store, &shop.id, None).unwrap();
+        let folder = search
+            .folders
+            .iter()
+            .find(|folder| folder.directory == "/srv/sbx-shop")
+            .unwrap();
+        assert!(!search.truncated && folder.others.is_empty());
+        let file = ComposeTarget::File {
+            path: folder.path.clone(),
+        };
+        let before = shop.read(&file).unwrap();
+        assert_eq!(before.changes.created, ["db", "web"]);
+        assert_eq!(before.name.as_deref(), Some("sbx-shop"));
+        let started = present(shop.act(&file, ComposeAction::Up, None, |_| {}));
+        assert_eq!(states(&started), "db=exited(3) web=running");
+        assert_eq!(
+            started.files,
+            ["/srv/sbx-shop/compose.yml", "/srv/sbx-shop/extra.yml"]
+        );
+        let twice = shop
+            .act(&file, ComposeAction::Up, None, |_| {})
+            .unwrap_err();
+        assert_eq!(
+            (twice.reason, twice.target.as_str()),
+            (ComposeReason::Occupied, "sbx-shop")
+        );
+
+        shop.on(&format!("cd /data/sbx-far; printf %s {} > compose.yml; docker compose -p staging up -d; docker compose -p staging run -d web sleep 600", quote_shell(&format!("services:\n{WEB}"))));
+        let staging = shop
+            .list()
+            .into_iter()
+            .find(|project| project.name == "staging")
+            .unwrap();
+        assert_eq!(staging.directory.as_deref(), Some("/data/sbx-far"));
+        assert_eq!(states(&staging), "web=running");
+        let request = serde_json::from_value(
+            serde_json::json!({ "source": "compose", "composeProject": "sbx-shop", "lines": 50 }),
+        )
+        .unwrap();
+        let logs = crate::logs::logs(&shop.live.store, &shop.id, &request, None).unwrap();
+        assert!(
+            logs.contains("from-web") && logs.contains("from-db"),
+            "{logs}"
+        );
+    }
+
+    /// Изменения названы до применения и сверяются ещё раз при выполнении.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_compose_changes_are_told_beforehand() {
+        let Some(shop) = Shop::open() else { return };
+        let file = |web: &str, more: &str| {
+            shop.write(
+                "compose.yml",
+                &format!("services:\n{WEB}    environment:\n      SECRET: {web}\n  own:\n    image: sbx-own:1\n    command: sleep 600\n    stop_grace_period: 0s\n{more}"),
+            );
+        };
+        shop.on("docker tag alpine:3 sbx-own:1");
+        file("hunter2", "");
+        shop.on("cd /srv/sbx-shop && docker compose up -d");
+        let target = known("sbx-shop");
+        let same = shop.read(&target).unwrap();
+        assert!(same.changes.predictable);
+        assert_eq!(
+            same.changes,
+            ComposeChanges {
+                predictable: true,
+                ..ComposeChanges::default()
+            }
+        );
+        let web = same
+            .services
+            .iter()
+            .find(|item| item.name == "web")
+            .unwrap();
+        assert_eq!(web.environment, ["SECRET"]);
+        assert!(!format!("{same:?}").contains("hunter2"));
+
+        // Другие настройки у одной службы и новая служба.
+        file("changed", DB);
+        let changes = shop.read(&target).unwrap().changes;
+        assert_eq!(changes.recreated, ["web"]);
+        assert_eq!(changes.created, ["db"]);
+        let id = shop.on("docker inspect -f '{{.Id}}' sbx-shop-web-1");
+        let refused = shop
+            .act(&target, ComposeAction::Up, None, |_| {})
+            .unwrap_err();
+        assert_eq!(refused.reason, ComposeReason::Changed);
+        assert_eq!(refused.changes.unwrap().recreated, ["web"]);
+        assert_eq!(shop.on("docker inspect -f '{{.Id}}' sbx-shop-web-1"), id);
+
+        // Новый образ под прежним именем.
+        shop.on("printf 'FROM alpine:3\nLABEL v=2\n' | docker build -q -t sbx-own:1 -");
+        let changes = shop.read(&target).unwrap().changes;
+        assert_eq!(changes.recreated, ["own", "web"]);
+        let agreed = |request: &mut ComposeActionRequest| {
+            request.agreed = vec!["own".to_string(), "web".to_string()];
+        };
+        let after = present(shop.act(&target, ComposeAction::Up, None, agreed));
+        assert_eq!(states(&after), "db=exited(3) own=running web=running");
+        let changes = shop.read(&target).unwrap().changes;
+        assert!(changes.recreated.is_empty(), "{changes:?}");
+    }
+
+    /// Действие с одной службой не задевает остальные, а удаление проекта
+    /// оставляет тома.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_compose_services_are_managed_apart() {
+        let Some(shop) = Shop::open() else { return };
+        shop.write(
+            "compose.yml",
+            &format!("services:\n{WEB}    depends_on: [side]\n    volumes: ['data:/data']\n  side:\n    image: alpine:3\n    command: sleep 600\n    stop_grace_period: 0s\nvolumes:\n  data: {{}}\n"),
+        );
+        shop.on("cd /srv/sbx-shop && docker compose up -d");
+        let target = known("sbx-shop");
+        let act = |action, service: Option<&str>| shop.act(&target, action, service, |_| {});
+        let stopped = present(act(ComposeAction::Stop, None));
+        assert_eq!(states(&stopped), "side=exited(137) web=exited(137)");
+        // Сам Compose запустил бы вместе с `web` и `side`.
+        let web = present(act(ComposeAction::Start, Some("web")));
+        assert_eq!(states(&web), "side=exited(137) web=running");
+        let two = shop.act(&target, ComposeAction::Scale, Some("web"), |request| {
+            request.replicas = Some(2);
+        });
+        assert_eq!(
+            states(&present(two)),
+            "side=exited(137) web=running,running"
+        );
+        assert_eq!(shop.read(&target).unwrap().changes.reduced, ["web"]);
+        let reduced = act(ComposeAction::Up, None).unwrap_err();
+        assert_eq!(reduced.reason, ComposeReason::Changed);
+        let restarted = present(act(ComposeAction::Restart, Some("web")));
+        assert_eq!(states(&restarted), "side=exited(137) web=running,running");
+        let gone = act(ComposeAction::Stop, Some("nobody")).unwrap_err();
+        assert_eq!(gone.reason, ComposeReason::NotFound);
+        assert_eq!(act(ComposeAction::Down, None), Ok(ComposeOutcome::Gone));
+        assert_eq!(shop.on("docker volume ls -q"), "sbx-shop_data");
+        let gone = act(ComposeAction::Stop, None).unwrap_err();
+        assert_eq!(gone.reason, ComposeReason::NotFound);
+    }
+
+    /// Проект с испорченным или исчезнувшим файлом виден, причина названа, и
+    /// остановить его можно; неудачная сборка показывает своё сообщение.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_docker_compose_broken_projects_stay_manageable() {
+        let Some(shop) = Shop::open() else { return };
+        shop.write("compose.yml", &format!("services:\n{WEB}"));
+        shop.on("cd /srv/sbx-shop && docker compose up -d");
+        let target = known("sbx-shop");
+        shop.write("compose.yml", "services:\n  web:\n    image: [\n");
+        let broken = shop.read(&target).unwrap_err();
+        assert_eq!(broken.reason, ComposeReason::InvalidFile);
+        assert!(broken.detail.contains("yaml"), "{}", broken.detail);
+        let up = shop.act(&target, ComposeAction::Up, None, |_| {});
+        assert_eq!(up.unwrap_err().reason, ComposeReason::InvalidFile);
+        let stopped = present(shop.act(&target, ComposeAction::Stop, None, |_| {}));
+        assert_eq!(states(&stopped), "web=exited(137)");
+
+        shop.on("rm /srv/sbx-shop/compose.yml");
+        let missing = shop.read(&target).unwrap_err();
+        assert_eq!(
+            (missing.reason, missing.target.as_str()),
+            (ComposeReason::NoFile, "/srv/sbx-shop/compose.yml")
+        );
+        let started = present(shop.act(&target, ComposeAction::Start, None, |_| {}));
+        assert_eq!(states(&started), "web=running");
+        let down = shop.act(&target, ComposeAction::Down, None, |_| {});
+        assert_eq!(down, Ok(ComposeOutcome::Gone));
+
+        let file = ComposeTarget::File {
+            path: "/srv/sbx-shop/compose.yml".to_string(),
+        };
+        let no_file = shop.read(&file).unwrap_err();
+        assert_eq!(no_file.reason, ComposeReason::NoFile);
+        shop.write(
+            "compose.yml",
+            "services:\n  web:\n    image: alpine:3\n    environment:\n      P: ${SBX_NOPE:?set it}\n",
+        );
+        let unset = shop.read(&file).unwrap_err();
+        assert!(unset.detail.contains("set it"), "{}", unset.detail);
+        shop.write(
+            "Dockerfile",
+            "FROM alpine:3\nRUN echo Permission denied; false\n",
+        );
+        shop.write(
+            "compose.yml",
+            &format!("services:\n{WEB}  made:\n    build: .\n"),
+        );
+        let failed = shop
+            .act(&file, ComposeAction::Rebuild, None, |_| {})
+            .unwrap_err();
+        assert_eq!(failed.reason, ComposeReason::Failed);
+        assert!(
+            failed.detail.contains("failed to solve"),
+            "{}",
+            failed.detail
+        );
+        assert!(failed.project.is_none());
     }
 }

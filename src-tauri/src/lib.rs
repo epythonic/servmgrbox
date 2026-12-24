@@ -1,6 +1,7 @@
 mod accounts;
 mod authorized_keys;
 mod compose;
+mod compose_failure;
 mod compose_target;
 mod container_failure;
 mod container_items;
@@ -105,6 +106,8 @@ pub(crate) enum AppError {
     /// Отказ в действии с контейнером, образом, томом или сетью; причину
     /// назначило приложение.
     ContainerFailed(container_failure::ContainerFailure),
+    /// Отказ в действии с проектом Compose; причину назначило приложение.
+    ComposeFailed(compose_failure::ComposeFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -151,6 +154,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = container_failure::ContainerFailure::parse(&value) {
             return AppError::ContainerFailed(failure);
+        }
+        if let Some(failure) = compose_failure::ComposeFailure::parse(&value) {
+            return AppError::ComposeFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -632,12 +638,72 @@ fn reset_user_password(
     )?)
 }
 
+/// Запущенные проекты Compose с состоянием служб.
+#[tauri::command(async)]
+fn list_compose_projects(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ComposeList, AppError> {
+    Ok(compose::projects::list_projects(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Файлы Compose на диске сервера.
+#[tauri::command(async)]
+fn find_compose_files(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ComposeSearch, AppError> {
+    Ok(compose::files::find_files(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Службы из файлов проекта Compose и что изменит их применение.
+#[tauri::command(async)]
+fn read_compose_project(
+    state: State<'_, AppState>,
+    server_id: String,
+    target: ComposeTarget,
+    operation_id: Option<String>,
+) -> Result<ComposeProfile, AppError> {
+    Ok(compose::profile::read_profile(
+        &state.store,
+        &server_id,
+        &target,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Действие с проектом Compose или его службой; возвращает, чем оно кончилось.
+#[tauri::command(async)]
+fn run_compose_action(
+    state: State<'_, AppState>,
+    server_id: String,
+    request: ComposeActionRequest,
+    operation_id: Option<String>,
+) -> Result<ComposeOutcome, AppError> {
+    Ok(compose::actions::run_action(
+        &state.store,
+        &server_id,
+        &request,
+        operation_id.as_deref(),
+    )?)
+}
+
 #[tauri::command(async)]
 fn get_compose_projects(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<Vec<ComposeProject>, AppError> {
+) -> Result<Vec<ScannedProject>, AppError> {
     Ok(compose::compose_projects(
         &state.store,
         &server_id,
@@ -2000,6 +2066,10 @@ pub fn run() {
             set_account_groups,
             account_action,
             reset_user_password,
+            list_compose_projects,
+            find_compose_files,
+            read_compose_project,
+            run_compose_action,
             get_compose_projects,
             compose_action,
             get_firewall,
@@ -2107,6 +2177,19 @@ mod tests {
             "docker: CONTAINER_FAILED:{}",
             r#"{"reason":"notFound","target":"x","detail":"","container":null}"#
         );
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ в действии с проектом Compose доходит до интерфейса причиной.
+    #[test]
+    fn a_compose_failure_reaches_the_interface_with_its_reason() {
+        use compose_failure::{ComposeFailure, ComposeReason};
+        let failure = ComposeFailure::new(ComposeReason::Changed, "shop");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(sent["kind"], "composeFailed");
+        assert_eq!(sent["reason"], "changed");
+        assert_eq!(sent["target"], "shop");
+        let inside = "build: COMPOSE_FAILED:{}".to_string();
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
     }
 

@@ -44,7 +44,7 @@ filter=
 case "$section" in
   containers|compose)
     if [ "$section" = compose ]; then
-      more=',"Labels":{{json .Config.Labels}},"Image":{{json .Image}},"Created":{{json .Created}}'
+      more=',"Labels":{{json .Config.Labels}},"Image":{{json .Image}},"ImageName":{{json .Config.Image}},"Created":{{json .Created}}'
       filter='--filter label=com.docker.compose.project'
       section=containers
     fi

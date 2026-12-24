@@ -47,6 +47,9 @@ pub(crate) const SERVICE_FAILED: &str = "SERVICE_FAILED:";
 /// Начало ошибки с причиной отказа в действии с контейнером, образом, томом или
 /// сетью (`container_failure::ContainerFailure`).
 pub(crate) const CONTAINER_FAILED: &str = "CONTAINER_FAILED:";
+/// Начало ошибки с причиной отказа в действии с проектом Compose
+/// (`compose_failure::ComposeFailure`).
+pub(crate) const COMPOSE_FAILED: &str = "COMPOSE_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -1707,13 +1710,14 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 9] = [
+const CONTROL_MARKERS: [&str; 10] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
     FILE_FAILED,
     SERVICE_FAILED,
     CONTAINER_FAILED,
+    COMPOSE_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
