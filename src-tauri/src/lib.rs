@@ -17,6 +17,7 @@ mod file_editor;
 mod file_failure;
 mod file_transfer;
 mod firewall;
+mod firewall_failure;
 mod key_failure;
 mod known_hosts;
 mod log_stream;
@@ -115,6 +116,8 @@ pub(crate) enum AppError {
     CronFailed(Box<cron_failure::CronFailure>),
     /// Отказ в чтении или изменении SSH-ключей; причину назначило приложение.
     KeyFailed(Box<key_failure::KeyFailure>),
+    /// Отказ в чтении или изменении файрвола; причину назначило приложение.
+    FirewallFailed(Box<firewall_failure::FirewallFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -170,6 +173,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = key_failure::KeyFailure::parse(&value) {
             return AppError::KeyFailed(Box::new(failure));
+        }
+        if let Some(failure) = firewall_failure::FirewallFailure::parse(&value) {
+            return AppError::FirewallFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -765,6 +771,82 @@ fn firewall_enable_plan(
     operation_id: Option<String>,
 ) -> Result<FirewallEnablePlan, AppError> {
     Ok(firewall::enable_plan(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Проверяет правило файрвола до отправки. Местная команда: к серверу не
+/// обращается.
+#[tauri::command]
+fn check_firewall_rule(rule: NewFirewallRule) -> Result<FirewallRuleCheck, AppError> {
+    Ok(firewall::check_rule(&rule)?)
+}
+
+/// Добавляет правило файрвола для порта. `accept_ssh_risk` — отдельное
+/// согласие на запрет порта текущего SSH-соединения.
+#[tauri::command(async)]
+fn add_firewall_rule(
+    state: State<'_, AppState>,
+    server_id: String,
+    rule: NewFirewallRule,
+    accept_ssh_risk: Option<bool>,
+    operation_id: Option<String>,
+) -> Result<FirewallRuleResult, AppError> {
+    Ok(firewall::add_rule(
+        &state.store,
+        &server_id,
+        &rule,
+        accept_ssh_risk.unwrap_or(false),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет правило файрвола по его тексту. `accept_ssh_risk` — отдельное
+/// согласие на удаление правила, которое держит открытым порт SSH.
+#[tauri::command(async)]
+fn remove_firewall_rule(
+    state: State<'_, AppState>,
+    server_id: String,
+    id: String,
+    accept_ssh_risk: Option<bool>,
+    operation_id: Option<String>,
+) -> Result<FirewallRuleResult, AppError> {
+    Ok(firewall::remove_rule(
+        &state.store,
+        &server_id,
+        &id,
+        accept_ssh_risk.unwrap_or(false),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Включает файрвол с откатом по сроку. `expected_ssh_port` — порт из плана,
+/// который видел пользователь.
+#[tauri::command(async)]
+fn enable_firewall(
+    state: State<'_, AppState>,
+    server_id: String,
+    expected_ssh_port: Option<u32>,
+    operation_id: Option<String>,
+) -> Result<FirewallActionResult, AppError> {
+    Ok(firewall::enable_now(
+        &state.store,
+        &server_id,
+        expected_ssh_port,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Выключает файрвол: все порты сервера становятся открытыми.
+#[tauri::command(async)]
+fn disable_firewall(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<FirewallActionResult, AppError> {
+    Ok(firewall::disable_now(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -2107,6 +2189,11 @@ pub fn run() {
             run_compose_action,
             get_firewall,
             read_firewall,
+            check_firewall_rule,
+            add_firewall_rule,
+            remove_firewall_rule,
+            enable_firewall,
+            disable_firewall,
             firewall_enable_plan,
             firewall_action,
             list_authorized_keys,

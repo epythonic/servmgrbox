@@ -4,6 +4,7 @@
 
 use super::host::Host;
 use super::rules::{app_ports, firewalld_rules, opens, service_ports, ssh_access, ufw_rule, zone};
+use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::models::{
     Firewall, FirewallGap, FirewallProvider, FirewallRule, FirewallState, FirewallZone, RuleScope,
     SshPort, SshPortSource, UnlistedPorts,
@@ -217,6 +218,20 @@ pub(super) fn read(host: &mut dyn Host) -> Result<FirewallState, String> {
         // Программа была видна пользователю, а root её не нашёл: скрипт
         // не ответил ни одной частью.
         Reading::Absent => unknown(FirewallGap::Failed, String::new()),
+    }
+}
+
+/// Файрвол сервера для действия. Если его нет или состояние неизвестно —
+/// отказ с причиной: действовать вслепую нельзя.
+pub(super) fn current(host: &mut dyn Host) -> Result<Firewall, String> {
+    match read(host)? {
+        FirewallState::Read { firewall } => Ok(*firewall),
+        FirewallState::Unknown { reason, detail, .. } => {
+            Err(FirewallFailure::from_gap(reason, &detail).into_error())
+        }
+        FirewallState::Absent => {
+            Err(FirewallFailure::new(FirewallReason::NotInstalled).into_error())
+        }
     }
 }
 

@@ -11,6 +11,7 @@ use crate::models::{
     UnlistedPorts,
 };
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 /// Делит строку на слова; слово в одинарных кавычках остаётся целым. Так UFW
 /// печатает имена профилей с пробелом. `None`, если кавычка не закрыта.
@@ -49,6 +50,72 @@ pub(super) fn range_separator(provider: FirewallProvider) -> char {
     match provider {
         FirewallProvider::Ufw => ':',
         FirewallProvider::Firewalld => '-',
+    }
+}
+
+/// Адрес источника правила: один адрес или сеть. Хранится так, как его
+/// запишет файрвол: биты узла обнулены, а префикс на всю длину адреса опущен.
+/// Поэтому два источника равны, когда равны их правила.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Network {
+    address: IpAddr,
+    prefix: u8,
+}
+
+impl Network {
+    /// Разбирает `203.0.113.5`, `10.0.0.0/8`, `2001:db8::/32`. Адрес проходит
+    /// настоящий разбор, а не проверку набора знаков: в команду попадает
+    /// только то, что получилось после разбора.
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let (address, prefix) = match text.trim().split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (text.trim(), None),
+        };
+        let address: IpAddr = address.parse().ok()?;
+        let full: u8 = if address.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+                digits.parse::<u8>().ok().filter(|bits| *bits <= full)?
+            }
+            Some(_) => return None,
+            None => full,
+        };
+        let address = match address {
+            IpAddr::V4(address) => {
+                let mask = u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0);
+                IpAddr::from((address.to_bits() & mask).to_be_bytes())
+            }
+            IpAddr::V6(address) => {
+                let mask = u128::MAX.checked_shl(u32::from(128 - prefix)).unwrap_or(0);
+                IpAddr::from((address.to_bits() & mask).to_be_bytes())
+            }
+        };
+        Some(Self { address, prefix })
+    }
+
+    /// Все адреса: такой источник правилу не нужен.
+    pub(super) fn is_everything(&self) -> bool {
+        self.prefix == 0
+    }
+
+    /// Источник в том виде, в каком он идёт в команду и печатается файрволом.
+    pub(super) fn text(&self) -> String {
+        let full = if self.address.is_ipv4() { 32 } else { 128 };
+        if self.prefix == full {
+            self.address.to_string()
+        } else {
+            format!("{}/{}", self.address, self.prefix)
+        }
+    }
+
+    /// Семейство адреса для rich rule firewalld: без него правило с адресом
+    /// источника отклоняется.
+    pub(super) fn family(&self) -> &'static str {
+        if self.address.is_ipv4() {
+            "ipv4"
+        } else {
+            "ipv6"
+        }
     }
 }
 
@@ -548,18 +615,19 @@ enum Reach {
     No,
 }
 
-/// Относится ли правило к входящим TCP-соединениям на порт.
-fn reach(rule: &FirewallRule, port: u16, range_separator: char) -> Reach {
+/// Относится ли правило к входящим соединениям на порт по этому протоколу.
+fn reach(rule: &FirewallRule, port: u16, protocol: &str, range_separator: char) -> Reach {
     if !rule.parsed || rule.direction != RuleDirection::In {
         return Reach::No;
     }
-    if !matches!(rule.protocol.as_str(), "tcp" | "any") {
+    let fits = |named: &str| named == protocol || named == "any";
+    if !fits(&rule.protocol) {
         return Reach::No;
     }
     if let Some(service) = &rule.service {
         let named = service.ports.iter().any(|item| {
-            let (ports, protocol) = item.split_once('/').unwrap_or((item, "any"));
-            matches!(protocol, "tcp" | "any") && names_port(ports, port, range_separator)
+            let (ports, named) = item.split_once('/').unwrap_or((item, "any"));
+            fits(named) && names_port(ports, port, range_separator)
         });
         return if named { Reach::Named } else { Reach::No };
     }
@@ -574,16 +642,36 @@ fn reach(rule: &FirewallRule, port: u16, range_separator: char) -> Reach {
 /// адреса» порт не называет и правилом для SSH не считается.
 pub(super) fn opens(rule: &FirewallRule, port: u16, provider: FirewallProvider) -> bool {
     matches!(rule.action, RuleAction::Allow | RuleAction::Limit)
-        && reach(rule, port, range_separator(provider)) == Reach::Named
+        && reach(rule, port, "tcp", range_separator(provider)) == Reach::Named
 }
 
 /// Запрещает ли правило порт всем: без адреса, интерфейса и адреса сервера.
-fn closes(rule: &FirewallRule, port: u16, range_separator: char) -> bool {
+fn closes(rule: &FirewallRule, port: u16, protocol: &str, range_separator: char) -> bool {
     matches!(rule.action, RuleAction::Deny | RuleAction::Reject)
         && rule.source.is_none()
         && rule.destination.is_none()
         && rule.interface.is_none()
-        && reach(rule, port, range_separator) != Reach::No
+        && reach(rule, port, protocol, range_separator) != Reach::No
+}
+
+/// Не действует ли разрешающее правило из-за запрета для всех: в UFW — если
+/// запрет стоит выше, в firewalld — где бы он ни стоял. `rules` — правила,
+/// которые действуют, по порядку.
+pub(super) fn is_shadowed(
+    provider: FirewallProvider,
+    rules: &[&FirewallRule],
+    id: &str,
+    port: u16,
+    protocol: &str,
+) -> bool {
+    let separator = range_separator(provider);
+    let above = match provider {
+        FirewallProvider::Ufw => rules.iter().position(|rule| rule.id == id).unwrap_or(0),
+        FirewallProvider::Firewalld => rules.len(),
+    };
+    rules[..above]
+        .iter()
+        .any(|rule| rule.id != id && closes(rule, port, protocol, separator))
 }
 
 /// Открыт ли порт правилами файрвола. `rules` — правила, которые действуют
@@ -608,12 +696,16 @@ pub(super) fn ssh_access(
         return SshAccess::Unknown;
     }
     let ordered = provider == FirewallProvider::Ufw;
-    if !ordered && rules.iter().any(|rule| closes(rule, port, separator)) {
+    if !ordered
+        && rules
+            .iter()
+            .any(|rule| closes(rule, port, "tcp", separator))
+    {
         return SshAccess::Closed;
     }
     let mut ids = Vec::new();
     for rule in rules {
-        if ordered && closes(rule, port, separator) {
+        if ordered && closes(rule, port, "tcp", separator) {
             return if ids.is_empty() {
                 SshAccess::Closed
             } else {
@@ -826,6 +918,146 @@ mod tests {
         assert!(!ufw("ufw allow $(reboot)").removable);
         assert_eq!(ufw_rule("(None)", &apps()), None);
         assert_eq!(ufw_rule("", &apps()), None);
+    }
+
+    /// Источник хранится так, как его запишет файрвол.
+    #[test]
+    fn a_source_is_kept_as_the_firewall_writes_it() {
+        for (typed, written) in [
+            (" 203.0.113.5 ", "203.0.113.5"),
+            ("203.0.113.5/32", "203.0.113.5"),
+            ("10.0.0.0/8", "10.0.0.0/8"),
+            ("10.1.2.3/8", "10.0.0.0/8"),
+            ("192.0.2.77/26", "192.0.2.64/26"),
+            ("2001:DB8::/32", "2001:db8::/32"),
+            ("2001:db8:ffff::1/32", "2001:db8::/32"),
+            ("2001:db8::1/128", "2001:db8::1"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+        ] {
+            assert_eq!(Network::parse(typed).unwrap().text(), written, "{typed}");
+        }
+        assert_eq!(Network::parse("10.1.2.3/8"), Network::parse("10.0.0.0/8"));
+        assert_eq!(Network::parse("2001:db8::1").unwrap().family(), "ipv6");
+        assert_eq!(Network::parse("10.0.0.1").unwrap().family(), "ipv4");
+        assert!(Network::parse("0.0.0.0/0").unwrap().is_everything());
+        assert!(Network::parse("::/0").unwrap().is_everything());
+        assert!(!Network::parse("10.0.0.0/8").unwrap().is_everything());
+        for bad in [
+            "",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "10.0.0.0/",
+            "10.0.0.0/8/8",
+            "10.0.0/8",
+            "abc",
+            "10.0.0.1; reboot",
+            "10.0.0.1/+8",
+            "1.2.3.4' accept",
+        ] {
+            assert_eq!(Network::parse(bad), None, "{bad}");
+        }
+    }
+
+    /// На эти ответы опирается план включения: правило для порта SSH либо
+    /// есть, либо его добавят. Список перенесён из прежней проверки плана.
+    #[test]
+    fn the_rules_the_enabling_plan_relies_on() {
+        let apps = app_ports(&["[OpenSSH]", "ports=22/tcp"]);
+        let opens_port = |line: &str, port| {
+            ufw_rule(line, &apps).is_some_and(|rule| opens(&rule, port, FirewallProvider::Ufw))
+        };
+        for (line, port) in [
+            ("ufw allow 22", 22),
+            ("ufw allow 22/tcp", 22),
+            ("ufw limit 22/tcp", 22),
+            ("ufw allow in 22/tcp", 22),
+            ("ufw allow 22,80/tcp", 22),
+            ("ufw allow 2000:3000/tcp", 2222),
+            ("ufw allow OpenSSH", 22),
+            (
+                "ufw allow from 203.0.113.5 to any port 2222 proto tcp",
+                2222,
+            ),
+            ("ufw allow from 203.0.113.5 to any port 2222", 2222),
+            ("ufw limit in on eth0 to any port 22 proto tcp", 22),
+            ("ufw allow from 10.0.0.0/8 to any app OpenSSH", 22),
+            ("ufw allow 22/tcp comment 'deny everything'", 22),
+        ] {
+            assert!(opens_port(line, port), "{line}");
+        }
+        for (line, port) in [
+            ("(None)", 22),
+            ("ufw deny 22/tcp", 22),
+            ("ufw reject 22", 22),
+            ("ufw allow 22/udp", 22),
+            ("ufw allow 80/tcp", 22),
+            ("ufw allow 2222/tcp", 22),
+            ("ufw allow OpenSSH", 2222),
+            ("ufw allow out 22/tcp", 22),
+            ("ufw allow from 203.0.113.5", 22),
+            ("ufw allow from 203.0.113.5 port 22 to any", 22),
+            ("ufw allow from any to any port 22 proto udp", 22),
+            ("ufw allow proto udp to any port 22", 22),
+            ("ufw allow 80/tcp comment 'to any port 22'", 22),
+            ("ufw allow 20:21/tcp", 22),
+            ("allow 22/tcp", 22),
+        ] {
+            assert!(!opens_port(line, port), "{line}");
+        }
+    }
+
+    /// Разрешение не действует под запретом для всех: в UFW — если запрет
+    /// выше, в firewalld — всегда.
+    #[test]
+    fn an_allow_under_a_deny_for_everyone_is_shadowed() {
+        let shadowed = |lines: &[&str], id: &str, port, protocol| {
+            let rules: Vec<FirewallRule> = lines.iter().map(|line| ufw(line)).collect();
+            is_shadowed(
+                FirewallProvider::Ufw,
+                &rules.iter().collect::<Vec<_>>(),
+                id,
+                port,
+                protocol,
+            )
+        };
+        assert!(shadowed(
+            &["ufw deny 8080", "ufw allow 8080/tcp"],
+            "allow 8080/tcp",
+            8080,
+            "tcp"
+        ));
+        assert!(!shadowed(
+            &["ufw allow 8080/tcp", "ufw deny 8080"],
+            "allow 8080/tcp",
+            8080,
+            "tcp"
+        ));
+        assert!(!shadowed(
+            &[
+                "ufw deny from 203.0.113.9 to any port 8080 proto tcp",
+                "ufw deny 8080/udp",
+                "ufw deny 9090",
+                "ufw allow 8080/tcp"
+            ],
+            "allow 8080/tcp",
+            8080,
+            "tcp"
+        ));
+        assert!(shadowed(
+            &["ufw deny 5000:6000/udp", "ufw allow 5353/udp"],
+            "allow 5353/udp",
+            5353,
+            "udp"
+        ));
+        let zone = sample_zone("public\n  ports: 8081/tcp\n  rich rules: \n\trule port port=\"8081\" protocol=\"tcp\" reject\n");
+        let rules = firewalld_rules(None, &zone, &services());
+        assert!(is_shadowed(
+            FirewallProvider::Firewalld,
+            &rules.iter().collect::<Vec<_>>(),
+            "port 8081/tcp",
+            8081,
+            "tcp"
+        ));
     }
 
     /// Вывод настоящего `firewall-cmd --list-all` (firewalld 1.3.3).

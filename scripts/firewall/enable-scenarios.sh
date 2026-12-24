@@ -1,6 +1,6 @@
-# Сценарии скрипта включения файрвола с откатом (firewall_enable.sh) на UFW.
+# Сценарии скрипта включения файрвола с откатом (firewall_change.sh) на UFW.
 # Запускаются в контейнере с правом NET_ADMIN через scripts/test-firewall.sh.
-S=/scripts/firewall_enable.sh
+S=/scripts/firewall_change.sh
 failed=0
 export LC_ALL=C
 ok() { printf '  ok    %s\n' "$1"; }

@@ -74,18 +74,20 @@
 FirewallState  read { firewall } | unknown { installed, reason, detail } | absent
 Firewall     { provider: ufw|firewalld, other: boolean, enabled: boolean,
                unlisted: allow|deny|unknown,           — что с портами без правил
-               ssh: { port, source: connection|profile, openBy: id[] | null },
+               ssh: { port, source: connection|profile,
+                      access: rules { ids } | policy | closed | unknown },
                zone: { name, others: string[] } | null, rules: FirewallRule[] }
-FirewallRule { id, text, action: allow|deny|reject|limit|other,
-               direction: in|out|forward, ports: string|null, protocol: tcp|udp|any,
+FirewallRule { id, comment: string|null, action: allow|deny|reject|limit|other,
+               direction: in|out|forward, ports: string|null, protocol: string,
                service: { name, ports: string[] } | null, source: string|null,
+               destination: string|null, interface: string|null,
                scope: both|runtime|permanent, parsed: boolean, removable: boolean,
                opensSsh: boolean }
 ```
 
-`id` и `text` — правило словами файрвола: строка `ufw show added` без `ufw` и комментария, у firewalld — `port 8080/tcp`, `service ssh` или текст rich rule. По `id` правило ищется перед удалением; номеров в модели нет.
+`id` — правило словами файрвола: строка `ufw show added` без `ufw` и комментария, у firewalld — `port 8080/tcp`, `service ssh` или текст rich rule. По `id` правило ищется перед удалением; номеров в модели нет.
 
-`opensSsh` считает бэкенд: разрешающее входящее правило, под которое попадает TCP на порт соединения. Адрес источника не сверяется: хватает ли правила, покажет проверка соединением. `ssh.openBy = null` значит «не знаю»: есть неразобранные правила, или соединение пришло не на тот порт, что слушает сервер.
+`opensSsh` считает бэкенд: разрешающее входящее правило, под которое попадает TCP на порт соединения. Адрес источника не сверяется: хватает ли правила, покажет проверка соединением. `ssh.access` говорит, чем открыт порт соединения: правилами (`rules` с их `id`), политикой для портов без правил (`policy`), ничем (`closed`) или «не знаю» (`unknown`: выше разрешения стоит неразобранное входящее правило). В UFW действует первое подошедшее правило, поэтому запрет для всех закрывает разрешения под ним; в firewalld запрещающее rich rule сильнее служб и портов зоны.
 
 Неразобранное правило (`parsed: false`) показано текстом. Удалить его можно, только если текст состоит из знаков, допустимых в правилах; иначе `removable: false`, и экран советует терминал.
 
@@ -103,7 +105,11 @@ FirewallRule { id, text, action: allow|deny|reject|limit|other,
 
 В firewalld команда выполняется дважды: для работающих настроек и с `--permanent`, с `--zone=`; `--reload` не вызывается. В остановленный firewalld пишет `firewall-offline-cmd`.
 
-`ufw prepend` есть с версии 0.36 (2018). На более старом UFW запрет — отказ `tooOld`: ставить его последним значит повторить ошибку.
+`ufw prepend` есть с версии 0.36 (2018). Более старый UFW команду отклонит, и это обычный отказ `rejected` с его ответом: отдельной причины нет, а последним запрет не ставится никогда.
+
+Запрет поверх разрешения с тем же портом, протоколом и источником `ufw prepend` молча пропускает («Skipping inserting existing rule», код 0), а простой `ufw deny` заменил бы разрешение на его месте, под правилами выше. Поэтому такие разрешения сначала удаляются, затем идёт `prepend`: две или больше команд одним вызовом скрипта, под одним откатом.
+
+Разрешение, добавленное под запретом для всех на тот же порт, не действует. Оно всё равно добавляется, а исход несёт признак `shadowed`: экран говорит, что правило есть, но порт закрыт правилом выше.
 
 Убирать порт из списка (`--remove-port`) как «запрет» отклонено: это удаление разрешения, и оно теперь так и называется.
 
@@ -115,20 +121,21 @@ FirewallRule { id, text, action: allow|deny|reject|limit|other,
 
 `firewall_enable.sh` становится `firewall_change.sh` с режимом `rule`:
 
-- UFW: копии `user.rules` и `user6.rules` кладутся в каталог отката; откат возвращает их и выполняет `ufw reload`. Если файлов нет на привычном месте, откат не взводится и ничего не меняется (`rollbackUnavailable`).
+- UFW: копии `user.rules` и `user6.rules` кладутся в каталог отката; откат возвращает их и выполняет `ufw reload`. Если файлов нет на привычном месте, откат не взводится и ничего не меняется (`rollbackUnavailable`). Команд может быть несколько: они приходят группами «число слов, слова» и выполняются подряд; отказ любой возвращает файлы.
+- Пока команды идут, в каталоге отката лежит отметка `busy`. Откат по сроку ждёт, пока она исчезнет: иначе медленная команда дописала бы правило уже после возврата файлов.
 - firewalld: изменение вносится только в работающие настройки; откат — обратная команда. После подтверждения то же пишется с `--permanent`. Если эта запись не удалась, исход говорит, что правило действует до перезапуска.
 
 Правило приходит в скрипт готовыми аргументами и передаётся файрволу как `"$@"`; `eval` нет. Аргументы собирает Rust из разобранных значений, каждый проходит `quote_shell`.
 
 Обратная команда для UFW отклонена: удалённое правило пришлось бы возвращать на прежнее место, а номера у правил IPv4 и IPv6 общие. Откат через `firewall-cmd --reload` отклонён по той же причине, по какой убран `--reload`.
 
-Отдельное согласие (`needsConsent { sshPort }`) требуется, когда запрет попадает на порт соединения или удаляется правило с `opensSsh`, после которого `ssh.openBy` пуст, либо правило не разобрано. Вопрос помечен `danger` и говорит, что правило не останется, если приложение не сможет подключиться. При выключенном файрволе проверки соединением нет; вопрос говорит, что включение потом будет отменено.
+Отдельное согласие (`needsConsent { sshPort }`) требуется, когда запрет попадает на TCP-порт соединения, либо удаляется правило с `opensSsh`, без которого порт не остаётся открыт другим правилом или политикой, либо удаляемое правило не разобрано. Вопрос помечен `danger` и говорит, что правило не останется, если приложение не сможет подключиться. При выключенном файрволе проверки соединением нет; вопрос говорит, что включение потом будет отменено.
 
 Срок, число попыток и исходы (`done`, `rolledBack { reason }`, `unverified { reason, rollbackSeconds }`) — те же, что у включения.
 
 ### 5. Отказы
 
-`FirewallFailure { reason, target, detail }` в `firewall_failure.rs`, пометка `FIREWALL_FAILED:`, `AppError::FirewallFailed`. Причины: `notInstalled`, `needsRoot`, `passwordMissing`, `passwordRejected`, `badPort`, `badSource`, `sshPortChanged`, `changed`, `notApplied`, `tooOld`, `notRemovable`, `rollbackUnavailable`, `rejected` (ответ файрвола в `detail`), `notStarted`, `unknown`.
+`FirewallFailure { reason, target, detail }` в `firewall_failure.rs`, пометка `FIREWALL_FAILED:`, `AppError::FirewallFailed`. Причины: `notInstalled`, `needsRoot`, `passwordMissing`, `passwordRejected`, `badPort`, `badSource`, `sshPortChanged` (порт в `target`), `changed`, `notApplied`, `notRemovable`, `rollbackUnavailable`, `rejected` (ответ файрвола в `detail`), `notStarted` (скрипт не запустился: изменений нет), `unreadable` (состояние файрвола не прочитано). Протокол в правиле — перечисление из двух значений, отдельной причины для него нет.
 
 Порт и адрес проверяются до отправки местной командой `check_firewall_rule(rule)`: она не обращается к серверу и отвечает тем же отказом `badPort` или `badSource`, что и добавление. Ошибка названа под полем. Разбор адреса остаётся один, в Rust; второго в TypeScript нет.
 
@@ -146,7 +153,7 @@ FirewallRule { id, text, action: allow|deny|reject|limit|other,
 
 Все четыре действия отслеживаются до конца (`commitTracked`): исход изменения сообщается и после отмены.
 
-`firewall.rs` делится на `firewall/`: `state.rs` (чтение и разбор), `rules.rs` (правило, его текст и команды), `enable.rs` (план и включение, перенос без изменений), `change.rs` (изменение правил и его исходы).
+`firewall.rs` делится на `firewall/`: `state.rs` (чтение и разбор), `rules.rs` (правило, его текст и команды), `enable.rs` (план и включение; план строится по тому же прочитанному состоянию, что и экран, а не по своему разбору правил), `change.rs` (изменение правил и его исходы).
 
 ### 7. Интерфейс
 

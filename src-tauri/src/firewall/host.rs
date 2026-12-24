@@ -31,7 +31,11 @@ pub(crate) trait Host {
     /// конца: отмена операции её не прерывает, иначе интерфейс сообщил бы
     /// «ничего не изменено» о команде, которая уже сработала.
     fn change(&mut self, command: &str) -> Result<(), String>;
-    /// Запускает скрипт включения от root по текущему соединению. Скрипт
+    /// Выполняет от root команду, которая меняет файрвол, и возвращает её
+    /// вывод и код как есть: по ним вызывающий отличает отказ файрвола от
+    /// сбоя связи. Как и `change`, доводится до конца.
+    fn run(&mut self, command: &str) -> Result<ExecOutput, String>;
+    /// Запускает скрипт изменения от root по текущему соединению. Скрипт
     /// доводится до конца, отмена операции его не прерывает.
     fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
     /// Открывает новое SSH-соединение тем же путём, что и обычное
@@ -86,6 +90,17 @@ impl Host for SshHost<'_> {
         } else {
             Err(command_error(&output))
         }
+    }
+
+    fn run(&mut self, command: &str) -> Result<ExecOutput, String> {
+        run_root_script(
+            self.client,
+            self.profile,
+            self.store,
+            command,
+            &[],
+            SCRIPT_TIMEOUT,
+        )
     }
 
     fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
@@ -180,8 +195,22 @@ pub(crate) mod testing {
         /// Почему root недоступен.
         pub(crate) gap: Option<(FirewallGap, String)>,
         /// Ответ скрипта состояния; слово `MARK` заменяется меткой запуска.
+        /// Если пусто, ответ собирается из `provider` и `show_added`.
         pub(crate) state: String,
+        /// Ответы скрипта состояния по порядку чтения: до изменения и после
+        /// него. Последний остаётся для следующих чтений.
+        pub(crate) states: VecDeque<String>,
+        /// Ответы на команды от root, по порядку; без заготовки — успех.
+        pub(crate) runs: VecDeque<Result<ExecOutput, String>>,
         pub(crate) committed: bool,
+    }
+
+    /// Отказ, которым закончилось действие; тест падает на любой другой ошибке.
+    pub(crate) fn refusal<T: std::fmt::Debug>(
+        result: Result<T, String>,
+    ) -> crate::firewall_failure::FirewallFailure {
+        let error = result.expect_err("the action was expected to be refused");
+        crate::firewall_failure::FirewallFailure::parse(&error).expect(&error)
     }
 
     /// Вывод команды с заданным кодом выхода.
@@ -201,6 +230,23 @@ pub(crate) mod testing {
                 ssh_connection: "198.51.100.7 51000 192.0.2.10 2222",
                 show_added: "Added user rules (see 'ufw status' for running firewall):\n(None)\n",
                 ..Self::default()
+            }
+        }
+
+        /// Ответ скрипта состояния для выключенного файрвола с правилами из
+        /// `show_added`: у UFW это вывод `ufw show added`, у firewalld —
+        /// `--list-all` его зоны.
+        fn assembled(&self) -> String {
+            match self.provider {
+                "ufw" => format!(
+                    "MARK ufw\nversion 0.36.2\nactive no\nincoming deny\nMARK ufw-rules\n{}\nMARK ufw-apps\n[OpenSSH]\nports=22/tcp\n",
+                    self.show_added.lines().skip(1).collect::<Vec<_>>().join("\n")
+                ),
+                "firewalld" => format!(
+                    "MARK firewalld\nrunning no\nzone public\nzones\nMARK firewalld-permanent\n{}\nMARK firewalld-services\nservice ssh\n<port protocol=\"tcp\" port=\"22\"/>\n",
+                    self.show_added
+                ),
+                _ => String::new(),
             }
         }
 
@@ -244,6 +290,16 @@ pub(crate) mod testing {
             }
         }
 
+        fn run(&mut self, command: &str) -> Result<ExecOutput, String> {
+            self.calls.push(format!("run {command}"));
+            if let Some(error) = self.root_error {
+                return Err(error.to_string());
+            }
+            self.runs
+                .pop_front()
+                .unwrap_or_else(|| Ok(output(0, "", "")))
+        }
+
         fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
             self.calls.push(format!("script {}", arguments.join(" ")));
             self.scripts
@@ -269,7 +325,16 @@ pub(crate) mod testing {
             if let Some(error) = self.root_error {
                 return Err(error.to_string());
             }
-            Ok(self.state.replace("MARK", arguments[0]))
+            let text = if self.states.len() > 1 {
+                self.states.pop_front().unwrap_or_default()
+            } else if let Some(last) = self.states.front() {
+                last.clone()
+            } else if self.state.is_empty() {
+                self.assembled()
+            } else {
+                self.state.clone()
+            };
+            Ok(text.replace("MARK", arguments[0]))
         }
 
         fn profile_port(&self) -> u16 {
@@ -354,6 +419,17 @@ pub(crate) mod testing {
             } else {
                 Err(command_error(&output))
             }
+        }
+
+        fn run(&mut self, command: &str) -> Result<ExecOutput, String> {
+            run_root_script(
+                &mut self.client,
+                &self.profile,
+                &self.store,
+                command,
+                &[],
+                SCRIPT_TIMEOUT,
+            )
         }
 
         fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {

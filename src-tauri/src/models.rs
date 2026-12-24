@@ -1283,8 +1283,7 @@ pub enum SshPortSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FirewallEnablePlan {
-    /// `ufw` или `firewalld`.
-    pub provider: String,
+    pub provider: FirewallProvider,
     pub ssh_port: u16,
     pub ssh_port_source: SshPortSource,
     /// Для порта SSH уже есть разрешающее правило; оно не меняется.
@@ -1319,6 +1318,74 @@ pub enum FirewallActionResult {
         reason: String,
         rollback_seconds: u32,
     },
+}
+
+/// Правило для порта, которое просит поставить пользователь.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewFirewallRule {
+    pub effect: RuleEffect,
+    /// Номер порта; проверяет бэкенд.
+    pub port: u32,
+    pub protocol: RuleProtocol,
+    /// Адрес или сеть, для которых действует правило; без него — для всех.
+    pub source: Option<String>,
+}
+
+/// Что новое правило делает с соединением.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleEffect {
+    Allow,
+    Deny,
+}
+
+/// Протокол нового правила.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleProtocol {
+    Tcp,
+    Udp,
+}
+
+/// Правило, прошедшее проверку до отправки на сервер.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallRuleCheck {
+    /// Источник так, как его запишет файрвол: `10.1.2.3/8` станет
+    /// `10.0.0.0/8`. `None` — правило для всех адресов.
+    pub source: Option<String>,
+}
+
+/// Чем закончилось добавление или удаление правила.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum FirewallRuleResult {
+    /// Изменение сделано и найдено в прочитанном заново списке. `id` —
+    /// добавленное правило. `shadowed`: разрешение добавлено, но не
+    /// действует из-за запрета для всех.
+    Done { id: Option<String>, shadowed: bool },
+    /// Такое правило уже есть; ничего не изменено.
+    AlreadyPresent { id: String },
+    /// Изменение касается порта текущего SSH-соединения. Ничего не изменено,
+    /// нужно отдельное согласие.
+    NeedsConsent { ssh_port: u16 },
+    /// Изменение сделано и отменено: новое SSH-соединение не прошло.
+    RolledBack { reason: String },
+    /// Изменение сделано, но подтвердить доступ и отменить его не удалось.
+    /// Сервер вернёт прежние правила сам не позже чем через
+    /// `rollback_seconds`.
+    Unverified {
+        reason: String,
+        rollback_seconds: u32,
+    },
+    /// Правило firewalld действует, но в постоянные настройки не записано:
+    /// после перезапуска всё будет по-прежнему.
+    RuntimeOnly { detail: String },
 }
 
 /// Файрвол, с которым умеет работать приложение.

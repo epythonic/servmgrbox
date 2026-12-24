@@ -2,7 +2,7 @@
 //!
 //! Включение файрвола может отрезать доступ по SSH, поэтому оно идёт в три
 //! шага. Сначала строится план: порт текущего SSH-соединения и правило,
-//! которое надо добавить. Затем скрипт `scripts/firewall_enable.sh` взводит
+//! которое надо добавить. Затем скрипт `scripts/firewall_change.sh` взводит
 //! на сервере откат по сроку и включает файрвол. Наконец приложение открывает
 //! новое SSH-соединение и по нему отменяет откат; если соединение не прошло,
 //! файрвол выключается снова.
@@ -10,12 +10,17 @@
 //! Разбор вывода сервера написан чистыми функциями от строки, общение с
 //! сервером спрятано за трейтом `Host`, чтобы исходы проверялись без SSH.
 
+mod change;
 mod enable;
 mod host;
 mod rules;
 mod state;
 
-use crate::models::{FirewallActionResult, FirewallEnablePlan, FirewallSnapshot, FirewallState};
+use crate::firewall_failure::{FirewallFailure, FirewallReason};
+use crate::models::{
+    FirewallActionResult, FirewallEnablePlan, FirewallRuleCheck, FirewallRuleResult,
+    FirewallSnapshot, FirewallState, NewFirewallRule,
+};
 use crate::ssh::{command_error, quote_shell, with_client};
 use crate::storage::Store;
 use enable::{current_ssh_port, enable, plan};
@@ -399,6 +404,117 @@ pub fn read(
     })
 }
 
+/// Проверяет правило до отправки: порт и источник. К серверу не обращается.
+/// Отвечает тем, как источник запишет файрвол, или отказом `badPort` либо
+/// `badSource`.
+pub fn check_rule(rule: &NewFirewallRule) -> Result<FirewallRuleCheck, String> {
+    change::Wanted::parse(rule)
+        .map(|wanted| wanted.check())
+        .map_err(FirewallFailure::into_error)
+}
+
+/// Добавляет правило для порта. Нужен root.
+///
+/// Запрет при включённом файрволе проверяется новым SSH-соединением и
+/// отменяется, если оно не прошло. Запрет порта текущего SSH-соединения без
+/// `accept_ssh_risk` не выполняется: ответ просит согласия. После начала
+/// изменения отмена операции результат не скрывает.
+pub fn add_rule(
+    store: &Store,
+    server_id: &str,
+    rule: &NewFirewallRule,
+    accept_ssh_risk: bool,
+    operation_id: Option<&str>,
+) -> Result<FirewallRuleResult, String> {
+    with_client(store, server_id, operation_id, |client, profile| {
+        change::add(
+            &mut SshHost {
+                client,
+                profile,
+                store,
+            },
+            rule,
+            accept_ssh_risk,
+        )
+    })
+}
+
+/// Удаляет правило, показанное на экране; `id` — его текст словами
+/// файрвола. Нужен root.
+///
+/// Если правила на сервере уже нет, это отказ, и ничего не меняется.
+/// Удаление разрешения при включённом файрволе проверяется новым
+/// SSH-соединением. Без `accept_ssh_risk` не удаляется правило, без которого
+/// порт SSH-соединения перестанет быть открыт.
+pub fn remove_rule(
+    store: &Store,
+    server_id: &str,
+    id: &str,
+    accept_ssh_risk: bool,
+    operation_id: Option<&str>,
+) -> Result<FirewallRuleResult, String> {
+    with_client(store, server_id, operation_id, |client, profile| {
+        change::remove(
+            &mut SshHost {
+                client,
+                profile,
+                store,
+            },
+            id,
+            accept_ssh_risk,
+        )
+    })
+}
+
+/// Включает файрвол. `expected_ssh_port` — порт из плана, показанного
+/// пользователю: если порт соединения стал другим, включение отменяется.
+/// Нужен root.
+///
+/// На сервере взводится откат по сроку, а доступ подтверждается новым
+/// SSH-соединением; исход может быть «выключен снова» или «не подтверждён».
+pub fn enable_now(
+    store: &Store,
+    server_id: &str,
+    expected_ssh_port: Option<u32>,
+    operation_id: Option<&str>,
+) -> Result<FirewallActionResult, String> {
+    let expected = match expected_ssh_port {
+        Some(port) => Some(
+            u16::try_from(port)
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| FirewallFailure::new(FirewallReason::BadPort).into_error())?,
+        ),
+        None => None,
+    };
+    with_client(store, server_id, operation_id, |client, profile| {
+        enable(
+            &mut SshHost {
+                client,
+                profile,
+                store,
+            },
+            expected,
+        )
+    })
+}
+
+/// Выключает файрвол сейчас и при загрузке: все порты сервера становятся
+/// открытыми. Нужен root.
+pub fn disable_now(
+    store: &Store,
+    server_id: &str,
+    operation_id: Option<&str>,
+) -> Result<FirewallActionResult, String> {
+    with_client(store, server_id, operation_id, |client, profile| {
+        enable::disable(&mut SshHost {
+            client,
+            profile,
+            store,
+        })
+    })
+}
+
 /// План включения файрвола для показа пользователю. Нужен root, на сервере
 /// ничего не меняет.
 pub fn enable_plan(
@@ -444,8 +560,8 @@ mod tests {
     use super::*;
     use crate::firewall::host::testing::{Fake, LiveHost, LIVE_ADDRESS};
     use crate::models::{
-        Firewall, FirewallGap, RuleAction, RuleScope, ServerProfile, SshAccess, SshPort,
-        SshPortSource, UnlistedPorts,
+        Firewall, FirewallGap, RuleAction, RuleEffect, RuleProtocol, RuleScope, ServerProfile,
+        SshAccess, SshPort, SshPortSource, UnlistedPorts,
     };
     use crate::ssh::SshClient;
     use crate::sudo::run_root_script;
@@ -674,7 +790,7 @@ mod tests {
         // Снаружи сервер слушает 2224, но sshd принял соединение на 22:
         // разрешать надо порт, который видит сервер.
         let (_, first) = plan(&mut host).unwrap();
-        assert_eq!(first.provider, "ufw");
+        assert_eq!(first.provider, Provider::Ufw);
         assert_eq!(first.ssh_port, 22);
         assert_eq!(first.ssh_port_source, SshPortSource::Connection);
         assert_eq!(first.rule_to_add.as_deref(), Some("ufw allow 22/tcp"));
@@ -919,6 +1035,310 @@ mod tests {
             }
             other => panic!("a user without rights: {other:?}"),
         }
+        sh("systemctl stop firewalld; rm -f /etc/firewalld/zones/*; true");
+    }
+
+    /// Правило из формы.
+    fn new_rule(effect: RuleEffect, port: u32, source: Option<&str>) -> NewFirewallRule {
+        NewFirewallRule {
+            effect,
+            port,
+            protocol: RuleProtocol::Tcp,
+            source: source.map(str::to_string),
+        }
+    }
+
+    /// Правило добавлено или удалено.
+    fn is_done(result: &FirewallRuleResult) -> bool {
+        matches!(result, FirewallRuleResult::Done { .. })
+    }
+
+    /// На сервере с UFW: разрешение, повтор, запрет, который встаёт первым,
+    /// запрет поверх такого же разрешения; запрет порта SSH и удаление
+    /// правила SSH требуют согласия и откатываются, когда новое соединение
+    /// не проходит; удаление одного из двух правил SSH проходит.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_ufw_rules_are_changed_and_rolled_back() {
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
+        let (live, root) = crate::ssh::live_tests::fw_server();
+        let store = &live.store;
+        let sh = |command: &str| {
+            with_client(store, &root, None, |client, _| client.exec_ok(command))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let added = || sh("ufw show added | sed 1d | tr '\\n' ';'");
+        let leftovers =
+            "ls -d /run/servmgrbox-firewall-* /tmp/servmgrbox-firewall-* 2>/dev/null | wc -l";
+        sh("ufw --force reset >/dev/null 2>&1; rm -rf /run/servmgrbox-firewall-* /tmp/servmgrbox-firewall-*; ufw default deny incoming >/dev/null 2>&1; true");
+        assert_eq!(
+            enable_now(store, &root, Some(22), None).unwrap(),
+            FirewallActionResult::Done
+        );
+        assert_eq!(added(), "ufw allow 22/tcp;");
+
+        // Разрешение и его повтор.
+        let allow = new_rule(RuleEffect::Allow, 8080, None);
+        assert_eq!(
+            add_rule(store, &root, &allow, false, None).unwrap(),
+            FirewallRuleResult::Done {
+                id: Some("allow 8080/tcp".to_string()),
+                shadowed: false
+            }
+        );
+        assert_eq!(
+            add_rule(store, &root, &allow, false, None).unwrap(),
+            FirewallRuleResult::AlreadyPresent {
+                id: "allow 8080/tcp".to_string()
+            }
+        );
+        // Запрет для адреса встаёт выше общего разрешения.
+        let deny_one = new_rule(RuleEffect::Deny, 8080, Some("203.0.113.9"));
+        assert!(is_done(
+            &add_rule(store, &root, &deny_one, false, None).unwrap()
+        ));
+        assert_eq!(
+            added(),
+            "ufw deny from 203.0.113.9 to any port 8080 proto tcp;ufw allow 22/tcp;ufw allow 8080/tcp;"
+        );
+        // Запрет поверх такого же разрешения его заменяет и тоже стоит первым.
+        let deny = new_rule(RuleEffect::Deny, 8080, None);
+        assert!(is_done(
+            &add_rule(store, &root, &deny, false, None).unwrap()
+        ));
+        assert_eq!(
+            added(),
+            "ufw deny 8080/tcp;ufw deny from 203.0.113.9 to any port 8080 proto tcp;ufw allow 22/tcp;"
+        );
+        assert_eq!(sh(leftovers), "0");
+
+        // Запрет порта SSH: без согласия ничего не меняется, с согласием
+        // изменение отменяется, потому что новое соединение не проходит.
+        let before = added();
+        let deny_ssh = new_rule(RuleEffect::Deny, 22, None);
+        assert_eq!(
+            add_rule(store, &root, &deny_ssh, false, None).unwrap(),
+            FirewallRuleResult::NeedsConsent { ssh_port: 22 }
+        );
+        assert_eq!(added(), before);
+        let rolled = add_rule(store, &root, &deny_ssh, true, None).unwrap();
+        assert!(
+            matches!(rolled, FirewallRuleResult::RolledBack { .. }),
+            "{rolled:?}"
+        );
+        assert_eq!(added(), before, "the rules are back in their order");
+        assert_eq!(sh("ufw status | head -n 1"), "Status: active");
+        assert_eq!(sh(leftovers), "0");
+
+        // Удаление единственного правила SSH: то же самое.
+        assert_eq!(
+            remove_rule(store, &root, "allow 22/tcp", false, None).unwrap(),
+            FirewallRuleResult::NeedsConsent { ssh_port: 22 }
+        );
+        let rolled = remove_rule(store, &root, "allow 22/tcp", true, None).unwrap();
+        assert!(
+            matches!(rolled, FirewallRuleResult::RolledBack { .. }),
+            "{rolled:?}"
+        );
+        assert_eq!(added(), before);
+
+        // Порт открыт ещё одним правилом: согласия не нужно, новое
+        // соединение проходит, правило удалено.
+        sh("ufw allow 22 >/dev/null");
+        assert!(is_done(
+            &remove_rule(store, &root, "allow 22/tcp", false, None).unwrap()
+        ));
+        assert!(!added().contains("ufw allow 22/tcp;"));
+        // Правила уже нет: это отказ, а не успех.
+        let error = remove_rule(store, &root, "allow 22/tcp", true, None).unwrap_err();
+        assert_eq!(
+            FirewallFailure::parse(&error).expect(&error).reason,
+            FirewallReason::Changed
+        );
+        // Удаление запрета и запрет через sudo с паролем и без.
+        assert!(is_done(
+            &remove_rule(store, &root, "deny 8080/tcp", false, None).unwrap()
+        ));
+        for (user, password, port) in [
+            ("fwadmin", None, 9091),
+            ("fwpass", Some("servmgrbox123"), 9092),
+        ] {
+            let server = live_user(store, 2224, user, password);
+            let result = add_rule(
+                store,
+                &server,
+                &new_rule(RuleEffect::Deny, port, None),
+                false,
+                None,
+            );
+            assert!(is_done(&result.clone().unwrap()), "{user}: {result:?}");
+            assert!(
+                added().starts_with(&format!("ufw deny {port}/tcp;")),
+                "{user}"
+            );
+        }
+        assert_eq!(sh(leftovers), "0");
+
+        assert_eq!(
+            disable_now(store, &root, None).unwrap(),
+            FirewallActionResult::Done
+        );
+        assert!(!live_firewall(store, &root).enabled);
+        sh("ufw --force reset >/dev/null 2>&1; true");
+    }
+
+    /// На сервере с firewalld: включение, правило в обеих настройках без
+    /// перезагрузки, запрет порта службы отдельным правилом, откат запрета
+    /// порта SSH и удаления службы `ssh`, удаление правила там, где оно есть.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_firewalld_rules_are_changed_and_rolled_back() {
+        let Some((live, root, _turn)) = crate::ssh::live_tests::firewalld_server() else {
+            return;
+        };
+        let store = &live.store;
+        let sh = |command: &str| {
+            with_client(store, &root, None, |client, _| client.exec_ok(command))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        sh("systemctl stop firewalld; rm -f /etc/firewalld/zones/*; rm -rf /run/servmgrbox-firewall-*; true");
+
+        // Порт 22 уже открыт службой ssh: правило не добавляется.
+        let plan = enable_plan(store, &root, None).unwrap();
+        assert_eq!(
+            (plan.provider, plan.ssh_port, plan.rule_exists),
+            (Provider::Firewalld, 22, true)
+        );
+        assert_eq!(
+            enable_now(store, &root, Some(22), None).unwrap(),
+            FirewallActionResult::Done
+        );
+        assert_eq!(sh("firewall-cmd --state"), "running");
+
+        // Чужое правило только в работающих настройках переживает наши.
+        sh("firewall-cmd --add-port=9090/tcp");
+        let allow = new_rule(RuleEffect::Allow, 8080, None);
+        assert_eq!(
+            add_rule(store, &root, &allow, false, None).unwrap(),
+            FirewallRuleResult::Done {
+                id: Some("port 8080/tcp".to_string()),
+                shadowed: false
+            }
+        );
+        assert_eq!(
+            sh("firewall-cmd --list-ports | tr ' ' '\\n' | sort | tr '\\n' ' '"),
+            "8080/tcp 9090/tcp"
+        );
+        assert_eq!(sh("firewall-cmd --permanent --list-ports"), "8080/tcp");
+        assert!(matches!(
+            add_rule(store, &root, &allow, false, None).unwrap(),
+            FirewallRuleResult::AlreadyPresent { .. }
+        ));
+
+        // Разрешение для адреса — rich rule с семейством адреса.
+        let from = new_rule(RuleEffect::Allow, 5432, Some("10.1.2.3/8"));
+        let accept =
+            "rule family=\"ipv4\" source address=\"10.0.0.0/8\" port port=\"5432\" protocol=\"tcp\" accept";
+        assert_eq!(
+            add_rule(store, &root, &from, false, None).unwrap(),
+            FirewallRuleResult::Done {
+                id: Some(accept.to_string()),
+                shadowed: false
+            }
+        );
+        // Запрет открытого порта — отдельное правило в обеих настройках.
+        let drop = "rule port port=\"8080\" protocol=\"tcp\" drop";
+        assert_eq!(
+            add_rule(
+                store,
+                &root,
+                &new_rule(RuleEffect::Deny, 8080, None),
+                false,
+                None
+            )
+            .unwrap(),
+            FirewallRuleResult::Done {
+                id: Some(drop.to_string()),
+                shadowed: false
+            }
+        );
+        assert!(sh("firewall-cmd --list-rich-rules").contains(drop));
+        assert!(sh("firewall-cmd --permanent --list-rich-rules").contains(drop));
+        assert_eq!(
+            sh("firewall-cmd --list-ports | tr ' ' '\\n' | sort | tr '\\n' ' '"),
+            "8080/tcp 9090/tcp"
+        );
+
+        // Запрет порта SSH и удаление службы ssh: согласие и откат.
+        let deny_ssh = new_rule(RuleEffect::Deny, 22, None);
+        assert_eq!(
+            add_rule(store, &root, &deny_ssh, false, None).unwrap(),
+            FirewallRuleResult::NeedsConsent { ssh_port: 22 }
+        );
+        let rolled = add_rule(store, &root, &deny_ssh, true, None).unwrap();
+        assert!(
+            matches!(rolled, FirewallRuleResult::RolledBack { .. }),
+            "{rolled:?}"
+        );
+        let rich = sh("firewall-cmd --list-rich-rules; firewall-cmd --permanent --list-rich-rules");
+        assert!(!rich.contains("port=\"22\""), "{rich}");
+        assert_eq!(
+            remove_rule(store, &root, "service ssh", false, None).unwrap(),
+            FirewallRuleResult::NeedsConsent { ssh_port: 22 }
+        );
+        let rolled = remove_rule(store, &root, "service ssh", true, None).unwrap();
+        assert!(
+            matches!(rolled, FirewallRuleResult::RolledBack { .. }),
+            "{rolled:?}"
+        );
+        assert!(sh("firewall-cmd --list-services").contains("ssh"));
+        assert!(sh("firewall-cmd --permanent --list-services").contains("ssh"));
+        assert_eq!(
+            sh("ls -d /run/servmgrbox-firewall-* 2>/dev/null | wc -l"),
+            "0"
+        );
+
+        // Удаление: правило только в работающих настройках, разрешение в
+        // обеих (под откатом, соединение проходит) и запрет.
+        assert!(is_done(
+            &remove_rule(store, &root, "port 9090/tcp", false, None).unwrap()
+        ));
+        assert!(is_done(
+            &remove_rule(store, &root, "port 8080/tcp", false, None).unwrap()
+        ));
+        assert_eq!(
+            sh("firewall-cmd --list-ports; firewall-cmd --permanent --list-ports"),
+            ""
+        );
+        assert!(is_done(
+            &remove_rule(store, &root, drop, false, None).unwrap()
+        ));
+        let left = live_firewall(store, &root);
+        assert_eq!(ids(&left), ["service dhcpv6-client", "service ssh", accept]);
+        assert!(left.rules.iter().all(|rule| rule.scope == RuleScope::Both));
+
+        // Через sudo без пароля: скрипт и подтверждение новым соединением.
+        let admin = live_user(store, 2227, "fwadmin", None);
+        assert!(is_done(
+            &add_rule(
+                store,
+                &admin,
+                &new_rule(RuleEffect::Deny, 9093, None),
+                false,
+                None
+            )
+            .unwrap()
+        ));
+
+        assert_eq!(
+            disable_now(store, &root, None).unwrap(),
+            FirewallActionResult::Done
+        );
+        assert!(!live_firewall(store, &root).enabled);
         sh("systemctl stop firewalld; rm -f /etc/firewalld/zones/*; true");
     }
 
