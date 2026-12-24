@@ -2464,7 +2464,7 @@
     const room = page.rect(`${row("job")} ${at("state")}`);
     check("containers: the longest state is not cut", cell("job", "state") === "остановлен, код 7, не хватило памяти" && longest.right <= room.right, `${longest.right} ${room.right}`);
 
-    // Слежение за журналом и терминал открываются в старых разделах; Compose работает.
+    // Слежение за журналом и терминал открываются в старых разделах.
     await pick("db");
     await page.click(at("open-logs"));
     await until(() => server.argsOf("start_log_stream").length === 1, "the followed log");
@@ -2478,9 +2478,6 @@
     await page.click(at("open-terminal"));
     await until(() => server.argsOf("start_terminal").length === 1, "the terminal");
     check("containers: the terminal opens inside the container", server.argsOf("start_terminal")[0].request.command.includes("exec -it 'db'"), JSON.stringify(server.argsOf("start_terminal")[0]));
-    await go("compose");
-    await until(() => page.text("body").includes("/srv/shop/compose.yml"), "the old Compose screen");
-    check("containers: Compose still works on its old screen", page.count("[data-compose-action]") === 8);
     page.close();
 
     const bare = await openFrame("bareContainers", '[data-shell="connect"]');
@@ -2489,6 +2486,257 @@
     await until(() => bare.count(at("failed")) === 1, "the missing runtime");
     check("containers: a server without Docker and Podman is told in words", bare.text(at("failed")).includes("Neither Docker nor Podman"), bare.text(at("failed")));
     bare.close();
+  }
+
+  /** Экран Compose: список и поиск файлов, страница проекта, вопросы с изменениями, действия, службы, переходы, две вкладки. */
+  async function composeScenarios() {
+    const page = await openFrame("compose", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-compose="${name}"]`;
+    const row = (name) => `[data-compose-row="${name}"]`;
+    const service = (name) => `[data-compose-service-row="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const cell = (name, what) => flat(`${row(name)} ${at(what)}`);
+    const part = (name, what) => flat(`${service(name)} [data-compose-service="${what}"]`);
+    const names = () => page.texts(`[data-compose-row] ${at("name")} .text`).join(" ");
+    const services = () => page.texts('[data-compose-service-row] [data-compose-service="name"] .text').join(" ");
+    const actions = () => ["up", "start", "stop", "restart", "pull", "rebuild", "down"].filter((action) => page.count(`[data-compose-action="${action}"]`)).join(" ");
+    const own = () => ["start", "stop", "restart", "scale", "terminal", "logs"].filter((action) => page.count(`[data-compose-service-action="${action}"]`)).join(" ");
+    const press = (action) => page.click(`[data-compose-action="${action}"]`);
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const open = async (name) => { await page.click(row(name)); await calm(); };
+    const back = async () => { await page.click(at("back")); await calm(); };
+    const asked = async () => { await until(() => page.count('[data-shell="confirm"]') === 1, "the question"); return page.texts('[data-shell="confirm"] p').join(" "); };
+    const yes = async () => { await page.click('[data-shell="confirm-yes"]'); await calm(); };
+    const no = async () => { await page.click('[data-shell="confirm-no"]'); await calm(); };
+    const noticeText = () => page.texts(`${at("notice")} p`).join(" ");
+    const sent = () => server.argsOf("run_compose_action").map((args) => args.request);
+    const go = async (section) => { await page.click(`[data-section="${section}"]`); await calm(); };
+
+    // Docker не ответил: причина словами, а не пустой список.
+    server.hold("find_compose_files");
+    server.next.list_compose_projects = () => { throw server.composeFailure("unavailable", "", { detail: "failed to connect" }); };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("compose: a runtime that does not answer is told in words with its message", page.text(at("failed")).includes("Docker and Podman do not answer") && page.text(at("failed")).includes("failed to connect"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the list");
+    check("compose: running projects do not wait for the search of files, and trouble comes first", names() === "shop blog staging" && page.count(at("finding")) === 1, names());
+    check("compose: the state is named in words, and a project started from an unusual place is there", cell("shop", "state") === "needs attention" && cell("blog", "state") === "running" && cell("staging", "state") === "stopped" && cell("staging", "directory") === "/data/far" && cell("shop", "services") === "1 of 3 running", `${cell("shop", "state")} | ${cell("shop", "services")}`);
+    server.release("find_compose_files");
+    await until(() => page.count(row("new")) === 1, "the project found by its file");
+    check("compose: a project not started yet comes last, and a folder in use is not repeated", names() === "shop blog staging new" && cell("new", "state") === "not started", names());
+    const searches = server.argsOf("find_compose_files").length;
+    await page.fill(at("search"), "EXTRA");
+    const byService = names();
+    await page.fill(at("search"), "zzz");
+    check("compose: the search looks into the services and says when nothing fits", byService === "shop" && page.text(at("empty")).includes("“zzz”"), byService);
+    await page.fill(at("search"), "");
+
+    // Страница проекта: службы из файлов и из контейнеров, что изменится, файлы.
+    await open("shop");
+    check("compose: a service that failed comes first with its code, and one only in the files is not created", services() === "db web extra worker" && part("db", "state") === "stopped, code 3" && part("worker", "state") === "not created", `${services()} | ${part("db", "state")} | ${part("worker", "state")}`);
+    check("compose: every service says what applying the files will do to it", part("web", "change") === "will be recreated" && part("worker", "change") === "will be created" && part("db", "change") === "no changes", part("web", "change"));
+    check("compose: the page tells beforehand what will change", page.text(at("changes")).includes("Will be recreated: web.") && page.text(at("changes")).includes("Will be created: worker."), page.text(at("changes")));
+    check("compose: every file of the project is listed, and the others beside it are not called its own", page.texts("[data-compose-file]").join(" ") === "/srv/shop/compose.yml /srv/shop/compose.override.yml" && page.text(at("other-files")).includes("docker-compose.prod.yml"), page.texts("[data-compose-file]").join(" "));
+    check("compose: only the actions that can succeed are offered", actions() === "up start stop restart pull rebuild down", actions());
+    await page.click(service("web"));
+    const names1 = page.text('[data-compose-fact="environment"] dd');
+    check("compose: a service shows the names of its variables and what it depends on", names1 === "DB_PASSWORD, TZ" && page.text('[data-compose-fact="dependsOn"] dd') === "db", names1);
+    check("compose: a running service offers its own actions", own() === "stop restart scale terminal logs", own());
+    await page.click(service("extra"));
+    check("compose: a stopped service offers no terminal", own() === "start scale logs", own());
+
+    // Вопрос называет только то, что изменится; отказ ничего не отправляет.
+    await press("up");
+    const first = await asked();
+    await no();
+    check("compose: the question names the services that change and only them; declining sends nothing", first.includes("recreated: web.") && !first.includes("extra") && !first.includes("db") && sent().length === 0, first);
+    // Файл изменили, пока вопрос был на экране.
+    await press("up");
+    await asked();
+    server.compose.profiles.shop.changes.recreated = ["db", "web"];
+    await yes();
+    const second = await asked();
+    check("compose: files changed after the question ask again, and nothing was done", second.includes("recreated: db, web.") && sent().length === 1 && page.count(at("notice")) === 0, second);
+    // Второе согласие; служба падает сразу после запуска.
+    const crash = ({ request }) => {
+      const project = server.compose.projects.find((item) => item.name === "shop");
+      server.compose.profiles.shop.changes = server.composeProfile({}).changes;
+      Object.assign(project.services.find((item) => item.name === "db").containers[0], { state: "exited", exitCode: 3 });
+      return { kind: "present", project: structuredClone(project), request };
+    };
+    server.next.run_compose_action = crash;
+    await yes();
+    check("compose: the consent names every service, and a service that ended at once is told with its code", JSON.stringify(sent()[1].agreed) === '["db","web"]' && noticeText().includes("db started and ended at once, code 3") && page.attr(at("notice"), "role") === "alert", `${JSON.stringify(sent()[1])} ${noticeText()}`);
+    await page.click(at("dismiss-notice"));
+
+    // Действие со службой не трогает остальные и не выполняется дважды.
+    await page.click(service("extra"));
+    server.hold("run_compose_action");
+    await page.click('[data-compose-service-action="start"]');
+    await pause(40);
+    const reads = () => server.argsOf("list_compose_projects").length;
+    const before = reads();
+    await page.click(at("refresh"));
+    await until(() => reads() === before + 1, "a read during the action");
+    check("compose: the screen reads on while the action runs, and the action is not sent twice", page.attr('[data-compose-service-action="start"]', "disabled") !== null && page.attr('[data-compose-action="up"]', "disabled") !== null);
+    server.release("run_compose_action");
+    await until(() => part("extra", "state") === "running", "the started service");
+    await calm();
+    check("compose: one service is started alone", part("db", "state") === "stopped, code 3" && sent().at(-1).service === "extra" && page.count(at("notice")) === 0, JSON.stringify(sent().at(-1)));
+    await page.click('[data-compose-service-action="stop"]');
+    const stopping = await asked();
+    await yes();
+    check("compose: stopping a service is asked about, by its name", stopping.startsWith("extra ") && part("extra", "state") === "stopped, code 143", stopping);
+
+    // Число копий.
+    await page.click(service("web"));
+    await page.click('[data-compose-service-action="scale"]');
+    const refused = [];
+    for (const value of ["0", "101", "", "1.5", "1"]) { await page.fill(at("scale-count"), value); refused.push(page.attr(at("scale-submit"), "disabled") !== null); }
+    await page.fill(at("scale-count"), "3");
+    await page.click(at("scale-submit"));
+    await calm();
+    check("compose: the number of copies is checked before it is sent", refused.every(Boolean), refused.join(" "));
+    check("compose: copies are set for one service, and the row counts them", part("web", "state") === "3 of 3 running" && sent().at(-1).replicas === 3 && sent().at(-1).service === "web" && part("extra", "state") === "stopped, code 143", part("web", "state"));
+    server.next.run_compose_action = () => { throw server.composeFailure("failed", "shop", { detail: "container name <img src=x onerror=alert(1)> is taken\nline two" }); };
+    await page.click('[data-compose-service-action="scale"]');
+    await page.fill(at("scale-count"), "2");
+    await page.click(at("scale-submit"));
+    await until(() => page.count(at("notice")) === 1, "the refused copies");
+    check("compose: a refusal is named, and the message of the program is shown as plain text", noticeText().includes("The action failed: shop") && noticeText().includes("<img src=x") && page.count(`${at("notice")} img`) === 0, noticeText());
+    await calm();
+
+    // Удаление контейнеров оставляет тома; страница остаётся с папкой проекта.
+    await press("down");
+    const removing = await asked();
+    await yes();
+    check("compose: removing the containers says that the volumes stay", removing.includes("The volumes, images and project files will stay"), removing);
+    check("compose: the page stays with the folder of the project, ready to start again", page.attr("[data-compose-project]", "data-compose-project") === "shop" && flat(at("project-state")) === "not started" && noticeText().includes("the volumes stay"), flat(at("project-state")));
+    server.compose.profiles["/srv/shop/compose.yml"] = { ...server.composeProfile({ web: {} }, { created: ["web"] }) };
+    await back();
+
+    // Запуск из папки: проект получает своё имя, страница остаётся с ним.
+    await open("new");
+    check("compose: a project not started offers to start it, and nothing of its containers", actions() === "up pull" && page.text('[data-compose-action="up"]').trim() === "Start" && page.count(at("open-logs")) === 0, actions());
+    await press("up");
+    const starting = await asked();
+    await yes();
+    check("compose: starting names what will be created", starting.includes("created: app, cache.") && starting.includes("downloaded"), starting);
+    check("compose: the started project stays open under its own name", flat(at("project-state")) === "running" && services() === "app cache" && noticeText().includes("the files are applied"), `${flat(at("project-state"))} ${services()}`);
+    const known = sent().length;
+    await press("up");
+    await calm();
+    check("compose: files that match change nothing, and nothing is sent", noticeText().includes("already applied") && sent().length === known, noticeText());
+    await back();
+
+    // Файл с ошибкой: проект на месте, причина и сообщение программы видны.
+    server.compose.profiles.blog = server.composeFailure("invalidFile", "blog", { detail: "yaml: line 3: did not find expected node content" });
+    await open("blog");
+    check("compose: a broken file is named with the message, and the services are still shown", page.text(at("broken")).includes("did not accept the project files: blog") && page.text(at("broken")).includes("yaml: line 3") && part("web", "state") === "running", page.text(at("broken")));
+    check("compose: a project with a broken file can be stopped but not applied", actions() === "stop restart down" && page.text(at("broken")).includes("without the files"), actions());
+    server.compose.byName = false;
+    await page.click(at("refresh"));
+    await calm();
+    check("compose: a program that needs the files offers nothing without them", actions() === "" && !page.text(at("broken")).includes("without the files"), actions());
+    server.compose.byName = true;
+
+    // Предсказать нельзя: вопрос этого не скрывает.
+    server.compose.profiles.blog = server.composeProfile({ web: {} }, { predictable: false });
+    await page.click(at("refresh"));
+    await calm();
+    await press("up");
+    const unsure = await asked();
+    await no();
+    check("compose: when the changes cannot be told beforehand, the question says so", unsure.includes("cannot tell in advance") && part("web", "change") === "not known in advance", unsure);
+
+    // Действие выполнено, а состояние не прочиталось.
+    server.next.run_compose_action = () => ({ kind: "unknown", detail: "timed out" });
+    await press("pull");
+    await calm();
+    check("compose: an action whose state could not be read is not called failed", noticeText().includes("no need to repeat it") && page.attr(at("notice"), "role") === "status", noticeText());
+
+    // Проект исчез с сервера вместе со своей папкой.
+    await page.click(at("dismiss-notice"));
+    server.compose.projects = server.compose.projects.filter((item) => item.name !== "blog");
+    await page.click(at("refresh"));
+    await until(() => page.count(at("table")) === 1, "the list");
+    check("compose: a project that vanished is said to be gone", noticeText() === "Project blog is no longer on the server.", noticeText());
+    check("compose: the disk is not searched again by itself", server.argsOf("find_compose_files").length === searches, `${searches} ${server.argsOf("find_compose_files").length}`);
+
+    // Compose на сервере нет: проекты видны, действовать нечем.
+    server.compose.program = null;
+    await page.click(at("refresh"));
+    await calm();
+    await open("staging");
+    check("compose: without a Compose program the projects are shown and it is said why nothing can be done", page.text(at("no-program")).includes("no Compose program") && actions() === "" && part("web", "state") === "stopped, code 143", actions());
+    server.compose.program = "docker compose";
+    await page.click(at("refresh"));
+    await calm();
+
+    // Две вкладки: чужих проектов не видно, открытая страница на месте.
+    await page.click(tab("s2"));
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(`[data-compose-server="s2"] ${at("table")}`) === 1, "the second server");
+    const theirs = page.count("[data-compose-project]");
+    await page.click(tab("s1"));
+    await calm();
+    check("compose: the open project belongs to its own tab", theirs === 0 && page.attr("[data-compose-project]", "data-compose-project") === "staging");
+
+    // Язык меняется на открытом экране.
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="ru"]');
+    await page.click('[data-shell="close-settings"]');
+    check("compose: the language changes on the open screen", flat(at("project-state")) === "остановлен" && page.text('[data-compose-action="up"]').trim() === "Применить файлы" && part("web", "state") === "остановлен, код 143", flat(at("project-state")));
+
+    // Переходы: папка файлов, контейнеры, журнал проекта и службы, терминал.
+    server.entries["/data"] = { kind: "directory" };
+    server.entries["/data/far"] = { kind: "directory" };
+    await page.click(at("open-folder"));
+    await until(() => page.count('[data-files-part="/data/far"]') === 1, "the folder of the project");
+    check("compose: the folder of a file opens in the files", server.argsOf("list_remote_folder").at(-1).request.path === "/data/far", JSON.stringify(server.argsOf("list_remote_folder").at(-1).request));
+    await go("compose");
+    await page.click(at("open-containers"));
+    await until(() => page.count('[data-containers="search"]') === 1, "the containers");
+    check("compose: the containers open with the name of the project in the search", page.value('[data-containers="search"] input') === "staging" || page.value('[data-containers="search"]') === "staging", String(page.value('[data-containers="search"]')));
+    await go("compose");
+    await page.click(at("open-logs"));
+    await until(() => server.argsOf("start_log_stream").length === 1, "the followed log");
+    const followed = server.argsOf("start_log_stream")[0].request.logs;
+    check("compose: following a project opens the logs of all its services by its name", followed.source === "compose" && followed.composeProject === "staging" && followed.service === undefined && page.text(".log-head h2") === "staging", JSON.stringify(followed));
+    await go("compose");
+    await page.click(service("web"));
+    await page.click('[data-compose-service-action="start"]');
+    await until(() => page.count('[data-compose-service-action="terminal"]') === 1, "the running service");
+    await calm();
+    await page.click('[data-compose-service-action="logs"]');
+    await until(() => server.argsOf("start_log_stream").length === 2, "the log of the service");
+    check("compose: the log of a service follows only it", server.argsOf("start_log_stream")[1].request.logs.service === "web" && page.value('[data-field="log-service"]') === "web", JSON.stringify(server.argsOf("start_log_stream")[1].request.logs));
+    await go("compose");
+    server.next.container_exec = () => { throw server.containerFailure("noShell", "staging-web-1"); };
+    await page.click('[data-compose-service-action="terminal"]');
+    await until(() => page.count(at("notice")) === 1, "the refused terminal");
+    check("compose: a service without a shell stays on its page and says so", noticeText().includes("нет ни одной оболочки"), noticeText());
+    server.next.container_exec = ({ container }) => ({ command: `exec docker exec -it '${container}' '/bin/sh'`, shell: "/bin/sh" });
+    await page.click('[data-compose-service-action="terminal"]');
+    await until(() => server.argsOf("start_terminal").length === 1, "the terminal");
+    check("compose: the terminal opens inside the container of the service", server.argsOf("start_terminal")[0].request.command.includes("staging-web-1"), JSON.stringify(server.argsOf("start_terminal")[0]));
+    page.close();
+
+    // Проектов нет: сказано, где искали; оборванный поиск не выдаёт себя за полный.
+    const empty = await openFrame("noCompose", '[data-shell="connect"]');
+    await empty.click('[data-shell="connect"]');
+    await until(() => empty.count(at("empty")) === 1, "the empty list");
+    check("compose: an empty server says where the files were looked for", empty.text(at("empty")).includes("There are no Compose projects") && empty.text(at("empty")).includes("/root, /opt, /srv, /var/www"), empty.text(at("empty")));
+    empty.fake.compose.truncated = true;
+    await empty.click(at("find"));
+    await until(() => empty.count(at("find-truncated")) === 1, "the cut search");
+    empty.fake.next.find_compose_files = () => { throw { kind: "message", message: "disk is <b>slow</b>" }; };
+    await empty.click(at("find"));
+    await until(() => empty.count(at("find-failed")) === 1, "the failed search");
+    check("compose: a search that failed says why and leaves the list", empty.text(at("find-failed")).includes("<b>slow</b>") && empty.count(`${at("find-failed")} b`) === 0, empty.text(at("find-failed")));
+    empty.close();
   }
 
   async function run() {
@@ -2510,6 +2758,7 @@
       await filesScenarios();
       await servicesScenarios();
       await containersScenarios();
+      await composeScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

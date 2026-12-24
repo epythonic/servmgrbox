@@ -40,7 +40,6 @@ import type {
   LogStreamStarted,
   TerminalStarted,
   TerminalTab,
-  ScannedProject,
   FirewallActionResult,
   FirewallEnablePlan,
   FirewallSnapshot,
@@ -84,7 +83,7 @@ let credentialStatus: CredentialStatus = { configured: false, unlocked: false };
 let masterPasswordPrompt: { mode: MasterPasswordPromptMode; error: string } | null = null;
 let masterPasswordWaiter: Promise<string | null> | null = null;
 let finishMasterPasswordWaiter: ((value: string | null) => void) | null = null;
-let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string; allowEmpty?: boolean; multiline?: boolean; choices?: string[] } | null = null;
+let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string; allowEmpty?: boolean; multiline?: boolean } | null = null;
 let finishTextInputWaiter: ((value: string | null) => void) | null = null;
 let appDialogPrompt: { title: string; message: string; kind: "info" | "warning"; confirmLabel: string; cancelLabel?: string } | null = null;
 /** Ответ на вопрос: согласие, вторая кнопка или закрытие окна крестиком и клавишей Escape. */
@@ -105,9 +104,6 @@ let diskVarLog: LargestDirectory[] | null = null;
 let diskVarLogLoading = false;
 /** Имена контейнеров сервера для выбора в «Журналах»; `null` — ещё не прочитаны. */
 let logContainers: string[] | null = null;
-let composeScaleProject: ScannedProject | null = null;
-let containerLogViewer: LogViewerState | null = null;
-let shouldScrollToContainerLogs = false;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
 let ports: import("../shared/api/models").PortInfo[] = [];
@@ -120,8 +116,6 @@ let packageDetailsText = "";
 let accounts: AccountSnapshot | null = null;
 let accountTab: "users" | "groups" = "users";
 let administrationTab: AdministrationTab = "firewall";
-let composeProjects: ScannedProject[] = [];
-let composeProjectsServerId: string | null = null;
 let firewallSnapshot: FirewallSnapshot | null = null;
 let authorizedKeys: AuthorizedKey[] = [];
 let securitySnapshot: SecuritySnapshot | null = null;
@@ -306,12 +300,6 @@ function resetPaginationState(): void {
   portsHaveMore = false;
 }
 
-function clearContainerLogs(): void {
-  if (containerLogViewer?.streamId) void invoke("close_log_stream", { sessionId: containerLogViewer.streamId }).catch(() => undefined);
-  containerLogViewer = null;
-  shouldScrollToContainerLogs = false;
-}
-
 function createLogViewer(target: LogTarget, lines: number): LogViewerState {
   return { target, text: "", lines, since: "", query: "", severity: "all", following: false, status: "idle" };
 }
@@ -337,8 +325,6 @@ function scrollPanelIntoView(selector: string): boolean {
   });
   return true;
 }
-
-function scrollContainerLogsIntoView(): boolean { return scrollPanelIntoView(".container-log-panel"); }
 
 function scrollCommandResultsIntoView(): boolean { return scrollPanelIntoView("[data-command-results]"); }
 
@@ -367,11 +353,6 @@ function render(): void {
   if (!modalsBehind.length) for (const name of changedForms) if (!kept.has(name)) changedForms.delete(name);
   const nextContent = root.querySelector<HTMLElement>(".content-area");
   if (nextContent) nextContent.scrollTop = viewScrollPositions.get(nextLocation) ?? 0;
-  if (shouldScrollToContainerLogs && nextContent) {
-    window.setTimeout(() => {
-      if (scrollContainerLogsIntoView()) shouldScrollToContainerLogs = false;
-    }, 0);
-  }
   if (shouldScrollToCommandResults && nextContent) {
     window.setTimeout(() => {
       if (scrollCommandResultsIntoView()) shouldScrollToCommandResults = false;
@@ -415,7 +396,7 @@ function subsectionTitle(): [string, string] | null {
     };
     return titles[administrationTab];
   }
-  return activeView === "compose" ? ["Compose projects", "Applications described by Compose files."] : null;
+  return null;
 }
 
 function renderConnectedContent(): string {
@@ -425,7 +406,6 @@ function renderConnectedContent(): string {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
     processes: ["Processes", "See what is using the machine right now."],
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
-    compose: ["Compose projects", "Applications described by Compose files."],
     logs: ["System logs", "The recent story behind what is happening."],
     network: ["Network sockets", "Listening ports and active connections."],
     cron: ["Cron jobs", "Scheduled commands for this server."],
@@ -449,7 +429,6 @@ function renderViewBody(): string {
     case "terminal": return renderTerminal();
     case "processes": return renderProcesses();
     case "disk": return renderDisk();
-    case "compose": return renderCompose();
     case "logs": return renderLogs();
     case "network": return renderNetwork();
     case "cron": return renderCron();
@@ -635,33 +614,6 @@ function openDiskPathInFiles(path: string): void {
   if (activeServerId) reportOpenFolder(activeServerId, parentPath(path));
 }
 
-function renderCompose(): string {
-  const cap = activeCapabilities();
-  if (cap && !cap.docker && !cap.podman) return renderUnsupported("No container runtime is available", "The SSH endpoint is not a Docker or Podman host. Install Docker or Podman on that server and reconnect; servmgrbox will detect it automatically.");
-  return `<section class="docker-workspace">${renderComposeProjects()}${renderContainerLogs()}</section>`;
-}
-
-function renderComposeProjects(): string {
-  return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">Docker Compose</div><h2>${composeProjects.length} Compose ${composeProjects.length === 1 ? "project" : "projects"} found</h2><p>Scans common deployment locations for Compose configuration files.</p></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="tier3-grid">${composeProjects.length ? composeProjects.map((project) => {
-    const actions = ["up", "down", "restart", "pull", "rebuild", "logs", "exec", "scale"];
-    return `<article class="tier3-card"><div class="tier3-card-head"><span class="stat-icon blue">${icon("docker")}</span><span class="status-badge ${project.running ? "status-good" : ""}"><i></i>${project.running} running</span></div><h3>${escapeHtml(project.name)}</h3><code>${escapeHtml(project.path)}</code><p>${project.services.length ? project.services.map((service) => `<span class="tag-chip">${escapeHtml(service)}</span>`).join(" ") : "No services returned"}</p>${project.topology.length ? `<div class="compose-meta"><strong>Topology</strong><span>${project.topology.map(escapeHtml).join(" · ")}</span></div>` : ""}${project.environment.length ? `<details class="compose-environment"><summary>Environment keys (${project.environment.length})</summary><span>${project.environment.map(escapeHtml).join(" · ")}</span></details>` : ""}<div class="tier3-card-actions">${actions.map((action) => {
-      const execUnavailable = action === "exec" && project.running === 0;
-      return `<button class="button button-quiet small-button" data-compose-action="${action}" data-compose-path="${escapeHtml(project.path)}" ${execUnavailable ? "disabled title=\"Start a Compose service before running a command\"" : ""}>${action}</button>`;
-    }).join("")}</div></article>`;
-  }).join("") : `<div class="empty-state compact-empty"><h2>No Compose projects found</h2><p>Projects under the remote home, /opt, /srv, and /var/www appear here.</p></div>`}</div>${renderCommandResults()}</section>`;
-}
-
-function renderContainerLogs(): string {
-  if (!containerLogViewer) return "";
-  const project = containerLogViewer.target.source === "compose"
-    ? composeProjects.find((item) => item.path === containerLogViewer?.target.composePath)
-    : undefined;
-  const targetField = project?.services.length
-    ? `<label class="field compact-field"><span>Service</span><select data-field="log-service" data-log-scope="container"><option value="" ${!containerLogViewer.target.service ? "selected" : ""}>All services</option>${project.services.map((service) => `<option value="${escapeHtml(service)}" ${containerLogViewer?.target.service === service ? "selected" : ""}>${escapeHtml(service)}</option>`).join("")}</select></label>`
-    : "";
-  return renderLogViewer(containerLogViewer, "container", "", targetField, true);
-}
-
 /** Контейнеры сервера в списках выбора журнала. */
 function renderLogContainerOptions(): string {
   return (logContainers ?? []).map((name) => `<option value="${escapeHtml(name)}" ${logsViewer.target.container === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
@@ -674,26 +626,26 @@ function renderLogs(): string {
   const sourceControl = `<div class="logs-control-group"><span class="control-label">Source</span><div class="segmented-control"><button class="${source === "system" ? "active" : ""}" data-logs-source="system">${icon("services")} ${systemLogLabel}</button><button class="${source === "container" ? "active" : ""}" data-logs-source="container" ${cap && !cap.docker && !cap.podman ? "disabled" : ""}>${icon("docker")} Container</button><button class="${source === "file" ? "active" : ""}" data-logs-source="file">${icon("folder")} File</button></div></div>`;
   let sourceFields = "";
   if (source === "system") {
-    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" data-log-scope="workspace" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="nginx.service" ${cap?.journalctl ? "" : "disabled"}/></label>`;
+    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="nginx.service" ${cap?.journalctl ? "" : "disabled"}/></label>`;
   } else if (source === "container") {
-    sourceFields = `<label class="field compact-field"><span>Container</span><select data-field="log-container" data-log-scope="workspace"><option value="">Choose a container…</option>${renderLogContainerOptions()}</select></label>`;
+    sourceFields = `<label class="field compact-field"><span>Container</span><select data-field="log-container"><option value="">Choose a container…</option>${renderLogContainerOptions()}</select></label>`;
   } else if (source === "file") {
-    sourceFields = `<label class="field compact-field log-location-field"><span>Location</span><select data-field="log-file-container" data-log-scope="workspace"><option value="" ${!logsViewer.target.container ? "selected" : ""}>Server filesystem</option>${renderLogContainerOptions()}</select></label><label class="field compact-field log-path-field"><span>Absolute path</span><input data-field="log-file-path" data-log-scope="workspace" list="servmgrbox-log-files" value="${escapeHtml(logsViewer.target.filePath ?? "")}" placeholder="/var/log/nginx/error.log"/><datalist id="servmgrbox-log-files">${discoveredLogFiles.map((path) => `<option value="${escapeHtml(path)}"></option>`).join("")}</datalist></label>`;
+    sourceFields = `<label class="field compact-field log-location-field"><span>Location</span><select data-field="log-file-container"><option value="" ${!logsViewer.target.container ? "selected" : ""}>Server filesystem</option>${renderLogContainerOptions()}</select></label><label class="field compact-field log-path-field"><span>Absolute path</span><input data-field="log-file-path" list="servmgrbox-log-files" value="${escapeHtml(logsViewer.target.filePath ?? "")}" placeholder="/var/log/nginx/error.log"/><datalist id="servmgrbox-log-files">${discoveredLogFiles.map((path) => `<option value="${escapeHtml(path)}"></option>`).join("")}</datalist></label>`;
   } else if (source === "compose") {
-    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" data-log-scope="workspace" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="All services"/></label>`;
+    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="All services"/></label>`;
   }
-  return renderLogViewer(logsViewer, "workspace", sourceControl, sourceFields, false);
+  return renderLogViewer(logsViewer, sourceControl, sourceFields);
 }
 
-function renderLogViewer(viewer: LogViewerState, scope: "workspace" | "container", sourceControl: string, sourceFields: string, embedded: boolean): string {
+function renderLogViewer(viewer: LogViewerState, sourceControl: string, sourceFields: string): string {
   const cap = activeCapabilities();
   const sinceDisabled = viewer.target.source === "file" || (viewer.target.source === "system" && !cap?.journalctl);
   const lineCount = countLogLines(viewer.text);
   const statusLabel = viewer.status === "live" ? "Live" : viewer.status === "polling" ? "Live · polling" : viewer.status === "paused" ? "Paused" : viewer.status === "loading" ? "Catching up" : viewer.status === "stopped" ? "Stopped" : "Ready";
   const followLabel = viewer.following ? "Pause" : viewer.status === "paused" ? "Resume" : "Follow";
-  const controls = `<div class="logs-controls panel">${sourceControl}${sourceFields}<label class="field compact-field"><span>Since</span><select data-field="log-since" data-log-scope="${scope}" ${sinceDisabled ? "disabled" : ""}>${renderLogSinceOptions(viewer.since)}</select></label><label class="field compact-field log-lines-field"><span>Lines</span><select data-field="log-lines" data-log-scope="${scope}">${renderLogLineOptions(viewer.lines)}</select></label><button class="button button-primary logs-run" data-action="load-log-viewer" data-log-scope="${scope}" ${activeOperation() ? "disabled" : ""}>${icon("refresh")} Load logs</button><label class="follow-toggle" title="${followLabel} live output"><input type="checkbox" data-field="log-follow" data-log-scope="${scope}" ${viewer.following ? "checked" : ""}/><span></span>${followLabel}</label><span class="log-live-state ${viewer.status}"><i></i>${statusLabel}</span></div>`;
-  const panel = `<div class="panel log-panel ${embedded ? "container-log-panel" : ""}"><div class="log-head"><div><div class="panel-kicker">${escapeHtml(logKicker(viewer.target))}</div><h2>${escapeHtml(viewer.target.label)}</h2><small class="log-line-count" data-log-count="${scope}">${lineCount} ${lineCount === 1 ? "line" : "lines"}</small></div><div class="log-actions"><label class="log-search"><span>${icon("search")}</span><input data-field="log-query" data-log-scope="${scope}" value="${escapeHtml(viewer.query)}" placeholder="Search output…"/><select data-field="log-severity" data-log-scope="${scope}"><option value="all" ${viewer.severity === "all" ? "selected" : ""}>All levels</option><option value="error" ${viewer.severity === "error" ? "selected" : ""}>Errors</option><option value="warn" ${viewer.severity === "warn" ? "selected" : ""}>Warnings</option></select></label><button class="icon-button" data-action="copy-log-viewer" data-log-scope="${scope}" title="Copy logs">${icon("copy")}</button><button class="icon-button" data-action="clear-log-viewer" data-log-scope="${scope}" title="Clear logs">${icon("trash")}</button></div></div><pre class="log-output" data-log-output="${scope}">${escapeHtml(filteredLogs(viewer))}</pre></div>`;
-  return `<section class="logs-workspace ${embedded ? "embedded-log-workspace" : ""}">${controls}${panel}</section>`;
+  const controls = `<div class="logs-controls panel">${sourceControl}${sourceFields}<label class="field compact-field"><span>Since</span><select data-field="log-since" ${sinceDisabled ? "disabled" : ""}>${renderLogSinceOptions(viewer.since)}</select></label><label class="field compact-field log-lines-field"><span>Lines</span><select data-field="log-lines">${renderLogLineOptions(viewer.lines)}</select></label><button class="button button-primary logs-run" data-action="load-log-viewer" ${activeOperation() ? "disabled" : ""}>${icon("refresh")} Load logs</button><label class="follow-toggle" title="${followLabel} live output"><input type="checkbox" data-field="log-follow" ${viewer.following ? "checked" : ""}/><span></span>${followLabel}</label><span class="log-live-state ${viewer.status}"><i></i>${statusLabel}</span></div>`;
+  const panel = `<div class="panel log-panel"><div class="log-head"><div><div class="panel-kicker">${escapeHtml(logKicker(viewer.target))}</div><h2>${escapeHtml(viewer.target.label)}</h2><small class="log-line-count" data-log-count>${lineCount} ${lineCount === 1 ? "line" : "lines"}</small></div><div class="log-actions"><label class="log-search"><span>${icon("search")}</span><input data-field="log-query" value="${escapeHtml(viewer.query)}" placeholder="Search output…"/><select data-field="log-severity"><option value="all" ${viewer.severity === "all" ? "selected" : ""}>All levels</option><option value="error" ${viewer.severity === "error" ? "selected" : ""}>Errors</option><option value="warn" ${viewer.severity === "warn" ? "selected" : ""}>Warnings</option></select></label><button class="icon-button" data-action="copy-log-viewer" title="Copy logs">${icon("copy")}</button><button class="icon-button" data-action="clear-log-viewer" title="Clear logs">${icon("trash")}</button></div></div><pre class="log-output" data-log-output>${escapeHtml(filteredLogs(viewer))}</pre></div>`;
+  return `<section class="logs-workspace">${controls}${panel}</section>`;
 }
 
 function logKicker(target: LogTarget): string {
@@ -855,7 +807,6 @@ function finishAppDialog(value: AppDialogAnswer): void {
 function renderModal(): string {
   if (modal === "server") return renderServerModal();
   if (modal === "input-prompt") return renderTextInputModal();
-  if (modal === "compose-scale") return renderComposeScaleModal();
   if (modal === "security") return renderSecurityModal();
   if (modal === "master-password") return renderMasterPasswordModal();
   if (modal === "host-key") return renderHostKeyModal();
@@ -877,11 +828,9 @@ function renderTextInputModal(): string {
   const prompt = textInputPrompt;
   if (!prompt) return "";
   const required = prompt.allowEmpty ? "" : "required";
-  const control = prompt.choices
-    ? `<select name="value" ${required} autofocus>${prompt.allowEmpty ? `<option value="">All services</option>` : ""}${prompt.choices.map((choice) => `<option value="${escapeHtml(choice)}" ${choice === prompt.defaultValue ? "selected" : ""}>${escapeHtml(choice)}</option>`).join("")}</select>`
-    : prompt.multiline
-      ? `<textarea name="value" rows="5" ${required} autofocus placeholder="${escapeHtml(prompt.placeholder ?? "")}">${escapeHtml(prompt.defaultValue)}</textarea>`
-      : `<input name="value" ${required} autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
+  const control = prompt.multiline
+    ? `<textarea name="value" rows="5" ${required} autofocus placeholder="${escapeHtml(prompt.placeholder ?? "")}">${escapeHtml(prompt.defaultValue)}</textarea>`
+    : `<input name="value" ${required} autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
   return renderModalShell(escapeHtml(prompt.title), "Enter the value below to continue.", `<form class="modal-body form-stack" data-form="input-prompt"><label class="field"><span>${escapeHtml(prompt.label)}</span>${control}</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Continue</button></div></form>`, "modal-small");
 }
 
@@ -998,13 +947,6 @@ function renderAuthFields(server: ServerProfile | null, auth = server?.authMetho
   return `<label class="field"><span>Password <small>${server ? "leave blank to keep" : ""}</small></span><input name="password" type="password" autocomplete="current-password" placeholder="SSH password"/></label><label class="field"><span>Sudo password <small>optional · leave blank to use passwordless sudo</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Only needed for protected actions"/></label>`;
 }
 
-function renderComposeScaleModal(): string {
-  const project = composeScaleProject;
-  if (!project) return "";
-  const serviceOptions = project.services.map((service) => `<option value="${escapeHtml(service)}">${escapeHtml(service)}</option>`).join("");
-  return renderModalShell("Scale Compose service", `Choose how many replicas to run in ${escapeHtml(project.name)}.`, `<form class="modal-body form-stack" data-form="compose-scale"><label class="field"><span>Service</span><select name="service" required>${serviceOptions}</select></label><label class="field"><span>Replicas</span><input name="replicas" type="number" min="0" step="1" value="2" required autofocus/><small class="field-hint">Use 0 to stop every container for this service.</small></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Scale service</button></div></form>`, "modal-small");
-}
-
 function renderCredentialWarning(): string {
   return `<div class="credential-warning" role="note">${icon("info")}<div><strong>Important: your master password cannot be recovered.</strong><p>Write it down somewhere safe. If you forget it, the only recovery option is a complete reset, which permanently deletes every saved SSH password, key passphrase, and sudo password.</p></div></div>`;
 }
@@ -1072,7 +1014,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1148,7 +1090,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
   if (target.dataset.accountTab) { accountTab = target.dataset.accountTab as typeof accountTab; render(); return; }
   if (target.dataset.userAction) { await runUserAction(target.dataset.userAction, target.dataset.userName ?? ""); return; }
   if (target.dataset.groupDelete) { await deleteGroup(target.dataset.groupDelete); return; }
-  if (target.dataset.composeAction) { await runComposeAction(target.dataset.composePath ?? "", target.dataset.composeAction); return; }
   if (target.dataset.firewallAction) { await runFirewallAction(target.dataset.firewallAction); return; }
   if (target.dataset.keyRemove) { await removeAuthorizedKey(target.dataset.keyRemove); return; }
   if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
@@ -1171,15 +1112,15 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "reject-host-key": finishHostKeyPrompt(false); break;
     case "trust-host-key": finishHostKeyPrompt(true); break;
     case "save-and-test": { const form = root.querySelector<HTMLFormElement>('form[data-form="server"]'); if (form) await saveServerForm(form, true); break; }
-    case "refresh": composeProjectsServerId = null; await loadActiveView(false, true); break;
+    case "refresh": await loadActiveView(false, true); break;
     case "load-more": await loadMoreActiveView(); break;
     case "retry": errorMessage = ""; await loadActiveView(false, true); break;
     case "new-terminal": await openNewTerminal(); break;
     case "reconnect-terminal": await reconnectTerminal(); break;
     case "clear-terminal": clearActiveTerminal(); break;
-    case "load-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await loadLogViewer(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); break; }
-    case "copy-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await copyText(viewer.text); break; }
-    case "clear-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) { viewer.text = ""; updateLogViewerDom(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); } break; }
+    case "load-log-viewer": await loadLogViewer(logsViewer); break;
+    case "copy-log-viewer": await copyText(logsViewer.text); break;
+    case "clear-log-viewer": logsViewer.text = ""; updateLogViewerDom(logsViewer); break;
     case "new-cron": editingCron = null; cronDraft = null; cronFormError = ""; modal = "cron"; render(); break;
     case "search-packages": await loadActiveView(true); break;
     case "new-user": modal = "user"; render(); break;
@@ -1195,14 +1136,14 @@ function handleInput(event: Event): void {
   const input = event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
   if (!input.dataset.field) return;
   if (input.dataset.field === "log-service") {
-    const viewer = logViewerForScope(input.dataset.logScope);
-    if (viewer) { viewer.target.service = input.value || undefined; updateLogTargetLabel(viewer); }
+    logsViewer.target.service = input.value || undefined;
+    updateLogTargetLabel(logsViewer);
   } else if (input.dataset.field === "log-file-path") {
     logsViewer.target.filePath = input.value;
     updateLogTargetLabel(logsViewer);
   } else if (input.dataset.field === "log-query") {
-    const viewer = logViewerForScope(input.dataset.logScope);
-    if (viewer) { viewer.query = input.value; updateLogViewerDom(viewer, input.dataset.logScope === "container" ? "container" : "workspace"); }
+    logsViewer.query = input.value;
+    updateLogViewerDom(logsViewer);
   } else if (input.dataset.field === "package-query") {
     packageQuery = input.value;
   }
@@ -1248,22 +1189,21 @@ function handleChange(event: Event): void {
     if (form) renderAuthFieldsForForm(form);
     return;
   }
-  const logViewer = logViewerForScope(input.dataset.logScope);
-  const logScope = input.dataset.logScope === "container" ? "container" : "workspace";
-  if (input.dataset.field === "log-follow" && logViewer) { logViewer.following = (input as HTMLInputElement).checked; void setLogFollowing(logViewer, logScope); }
-  if (input.dataset.field === "log-container" && logViewer) { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
-  if (input.dataset.field === "log-file-container" && logViewer) { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
-  if (input.dataset.field === "log-lines" && logViewer) { logViewer.lines = Number(input.value) || 100; }
-  if (input.dataset.field === "log-since" && logViewer) { logViewer.since = input.value; }
-  if (input.dataset.field === "log-severity" && logViewer) { logViewer.severity = input.value as LogViewerState["severity"]; updateLogViewerDom(logViewer, logScope); }
-  if (logViewer && ["log-service", "log-container", "log-file-container", "log-file-path"].includes(input.dataset.field ?? "")) {
+  const logViewer = logsViewer;
+  if (input.dataset.field === "log-follow") { logViewer.following = (input as HTMLInputElement).checked; void setLogFollowing(logViewer); }
+  if (input.dataset.field === "log-container") { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
+  if (input.dataset.field === "log-file-container") { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
+  if (input.dataset.field === "log-lines") { logViewer.lines = Number(input.value) || 100; }
+  if (input.dataset.field === "log-since") { logViewer.since = input.value; }
+  if (input.dataset.field === "log-severity") { logViewer.severity = input.value as LogViewerState["severity"]; updateLogViewerDom(logViewer); }
+  if (["log-service", "log-container", "log-file-container", "log-file-path"].includes(input.dataset.field ?? "")) {
     const targetReady = logViewer.target.source === "system"
       || logViewer.target.source === "compose"
       || (logViewer.target.source === "container" && Boolean(logViewer.target.container))
       || (logViewer.target.source === "file" && Boolean(logViewer.target.filePath));
     if (targetReady) {
       logViewer.text = "";
-      void loadLogViewer(logViewer, logScope);
+      void loadLogViewer(logViewer);
     }
   }
 }
@@ -1277,7 +1217,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "reset-credentials") await resetCredentialsForm(form);
   else if (kind === "server") await saveServerForm(form, false);
   else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
-  else if (kind === "compose-scale") await submitComposeScaleForm(form);
   else if (kind === "cron") await saveCronForm(form);
   else if (kind === "user") await createUserForm(form);
   else if (kind === "user-password") await resetUserPasswordForm(form);
@@ -1742,8 +1681,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 function clearServerData(): void {
   processes = [];
   logContainers = null;
-  composeProjects = [];
-  composeProjectsServerId = null;
   ports = [];
   cronJobs = [];
   packagePage = null;
@@ -1759,7 +1696,6 @@ function clearServerData(): void {
   tunnelStatuses = [];
   errorMessage = "";
   logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-  clearContainerLogs();
   clearCommandResults();
   resetPaginationState();
   viewTransition = null;
@@ -1819,10 +1755,7 @@ function showSection(serverId: string, section: SectionId, target?: SectionTarge
     logsViewer = createLogViewer({ source: "compose", label: target.project, composeProject: target.project, service: target.service }, 300);
     logsViewer.following = true;
   }
-  if (next.view === "compose" || next.view === "administration") {
-    clearContainerLogs();
-    clearCommandResults();
-  }
+  if (next.view === "administration") clearCommandResults();
   if (next.administrationTab) administrationTab = next.administrationTab;
   void setView(next.view);
   return true;
@@ -1853,12 +1786,10 @@ async function setView(view: View): Promise<void> {
     // Без ожидания: пока поток закрывается, пользователь может уйти ещё дальше.
     void stopLogViewer(logsViewer, "paused");
   }
-  if (activeView === "compose" && view !== "compose") clearContainerLogs();
   activeView = view;
   errorMessage = "";
   clearRefreshTimer();
-  const reuseContainerSnapshot = view === "compose" && composeProjectsServerId === activeServerId;
-  viewTransition = view === "terminal" || reuseContainerSnapshot ? null : { serverId: activeServerId, view, version: navigationVersion };
+  viewTransition = view === "terminal" ? null : { serverId: activeServerId, view, version: navigationVersion };
   render();
   if (view === "terminal") {
     if (!activeTerminalTabs().length) await openNewTerminal();
@@ -1867,7 +1798,7 @@ async function setView(view: View): Promise<void> {
     else void openSession(activeServerId).catch(() => undefined);
     return;
   }
-  await loadActiveView(!reuseContainerSnapshot);
+  await loadActiveView(true);
 }
 
 async function loadActiveView(showTransition = false, forceRefresh = false): Promise<void> {
@@ -1897,14 +1828,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         diskVarLogLoading = false;
         break;
       }
-      case "compose": {
-        if (forceRefresh || composeProjectsServerId !== serverId) {
-          composeProjects = await invokeCommand<ScannedProject[]>("get_compose_projects", { serverId });
-          composeProjectsServerId = serverId;
-        }
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        break;
-      }
       case "logs": {
         const capabilities = activeCapabilities();
         if (logsViewer.target.source === "system" && !capabilities?.journalctl && !capabilities?.logread) {
@@ -1916,7 +1839,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         }
         if (logsViewer.target.source === "file") await loadLogFileChoices(serverId, version);
         if (!viewRequestIsCurrent(serverId, view, version)) return;
-        await loadLogViewer(logsViewer, "workspace", false);
+        await loadLogViewer(logsViewer, false);
         break;
       }
       case "network": {
@@ -2017,23 +1940,6 @@ async function runProcessAction(pid: number, force: boolean): Promise<void> {
   try { await invokeCommand("signal_process", { serverId: activeServerId, pid, force }); await loadActiveView(); } catch (error) { setError(error); }
 }
 
-async function openComposeLogs(path: string, label: string): Promise<void> {
-  await openContainerLogs({ source: "compose", label, composePath: path });
-}
-
-async function openContainerLogs(target: LogTarget): Promise<void> {
-  if (!activeServerId) return;
-  cancelCurrentOperation();
-  navigationVersion += 1;
-  clearRefreshTimer();
-  clearCommandResults();
-  if (containerLogViewer) await stopLogViewer(containerLogViewer, "idle");
-  containerLogViewer = createLogViewer(target, 300);
-  shouldScrollToContainerLogs = true;
-  render();
-  await loadLogViewer(containerLogViewer, "container", false);
-}
-
 /** Читает имена контейнеров для выбора журнала. Имя, которое уже выбрано, остаётся, если такой контейнер есть. */
 async function ensureLogContainers(expectedServerId: string, expectedVersion: number): Promise<void> {
   if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
@@ -2048,10 +1954,6 @@ async function ensureLogContainers(expectedServerId: string, expectedVersion: nu
   }
 }
 
-function logViewerForScope(scope?: string): LogViewerState | null {
-  return scope === "container" ? containerLogViewer : logsViewer;
-}
-
 function logRequest(viewer: LogViewerState): Record<string, unknown> {
   const common = {
     lines: viewer.lines,
@@ -2061,28 +1963,28 @@ function logRequest(viewer: LogViewerState): Record<string, unknown> {
   };
   switch (viewer.target.source) {
     case "container": return { ...common, source: "container", container: viewer.target.container };
-    case "compose": return { ...common, source: "compose", composePath: viewer.target.composePath, composeProject: viewer.target.composeProject, service: viewer.target.service };
+    case "compose": return { ...common, source: "compose", composeProject: viewer.target.composeProject, service: viewer.target.service };
     case "file": return { ...common, source: "file", filePath: viewer.target.filePath, container: viewer.target.container };
     case "system": return { ...common, source: "system", service: viewer.target.service };
   }
 }
 
-function logViewerIsCurrent(viewer: LogViewerState, scope: "workspace" | "container", serverId = activeServerId): boolean {
+function logViewerIsCurrent(viewer: LogViewerState, serverId = activeServerId): boolean {
   if (!serverId || activeServerId !== serverId) return false;
-  return scope === "workspace" ? activeView === "logs" && logsViewer === viewer : activeView === "compose" && containerLogViewer === viewer;
+  return activeView === "logs" && logsViewer === viewer;
 }
 
-async function loadLogViewer(viewer: LogViewerState, scope: "workspace" | "container", keepBusy = true): Promise<void> {
+async function loadLogViewer(viewer: LogViewerState, keepBusy = true): Promise<void> {
   if (viewer.following) {
-    await startLogFollowing(viewer, scope);
+    await startLogFollowing(viewer);
     return;
   }
-  await loadLogSnapshot(viewer, scope, keepBusy);
+  await loadLogSnapshot(viewer, keepBusy);
 }
 
-async function loadLogSnapshot(viewer: LogViewerState, scope: "workspace" | "container", keepBusy = true): Promise<void> {
+async function loadLogSnapshot(viewer: LogViewerState, keepBusy = true): Promise<void> {
   const serverId = activeServerId;
-  if (!serverId || !logViewerIsCurrent(viewer, scope, serverId)) return;
+  if (!serverId || !logViewerIsCurrent(viewer, serverId)) return;
   if (keepBusy) {
     viewer.status = "loading";
     errorMessage = "";
@@ -2090,12 +1992,12 @@ async function loadLogSnapshot(viewer: LogViewerState, scope: "workspace" | "con
   }
   try {
     const nextLogs = await invokeCommand<string>("get_logs", { serverId, request: logRequest(viewer) });
-    if (!logViewerIsCurrent(viewer, scope, serverId)) return;
+    if (!logViewerIsCurrent(viewer, serverId)) return;
     viewer.text = normalizeLogOutput(nextLogs);
     viewer.status = viewer.following ? "polling" : "idle";
     render();
   } catch (error) {
-    if (!logViewerIsCurrent(viewer, scope, serverId)) return;
+    if (!logViewerIsCurrent(viewer, serverId)) return;
     viewer.following = false;
     viewer.status = "stopped";
     setError(error);
@@ -2106,30 +2008,30 @@ function logSourceCanStream(viewer: LogViewerState): boolean {
   return viewer.target.source !== "system" || Boolean(activeCapabilities()?.journalctl);
 }
 
-async function setLogFollowing(viewer: LogViewerState, scope: "workspace" | "container"): Promise<void> {
+async function setLogFollowing(viewer: LogViewerState): Promise<void> {
   if (!viewer.following) {
     await stopLogViewer(viewer, "paused");
     render();
     return;
   }
-  await startLogFollowing(viewer, scope);
+  await startLogFollowing(viewer);
 }
 
-async function startLogFollowing(viewer: LogViewerState, scope: "workspace" | "container"): Promise<void> {
+async function startLogFollowing(viewer: LogViewerState): Promise<void> {
   const serverId = activeServerId;
-  if (!serverId || !logViewerIsCurrent(viewer, scope, serverId)) return;
+  if (!serverId || !logViewerIsCurrent(viewer, serverId)) return;
   await stopLogViewer(viewer, "loading");
   viewer.following = true;
   viewer.status = "loading";
   errorMessage = "";
   render();
   if (!logSourceCanStream(viewer)) {
-    await loadLogSnapshot(viewer, scope, false);
-    if (!viewer.following || !logViewerIsCurrent(viewer, scope, serverId)) return;
+    await loadLogSnapshot(viewer, false);
+    if (!viewer.following || !logViewerIsCurrent(viewer, serverId)) return;
     viewer.status = "polling";
     render();
     clearRefreshTimer();
-    refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadLogSnapshot(viewer, scope, false); }, 2_500);
+    refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadLogSnapshot(viewer, false); }, 2_500);
     return;
   }
   const sessionId = crypto.randomUUID();
@@ -2137,7 +2039,7 @@ async function startLogFollowing(viewer: LogViewerState, scope: "workspace" | "c
   try {
     const request = { ...logRequest(viewer), lines: viewer.text ? 0 : viewer.lines };
     await invokeCommand<LogStreamStarted>("start_log_stream", { request: { sessionId, serverId, logs: request } });
-    if (!logViewerIsCurrent(viewer, scope, serverId) || viewer.streamId !== sessionId) {
+    if (!logViewerIsCurrent(viewer, serverId) || viewer.streamId !== sessionId) {
       await invoke("close_log_stream", { sessionId }).catch(() => undefined);
       return;
     }
@@ -2166,23 +2068,23 @@ function updateLogTargetLabel(viewer: LogViewerState): void {
   else if (target.source === "file") target.label = target.filePath || "Log file";
 }
 
-function appendLogOutput(viewer: LogViewerState, data: string, scope: "workspace" | "container"): void {
+function appendLogOutput(viewer: LogViewerState, data: string): void {
   viewer.text += normalizeLogOutput(data);
   if (viewer.text.length > 1_048_576) {
     const start = viewer.text.indexOf("\n", viewer.text.length - 1_048_576);
     viewer.text = viewer.text.slice(start >= 0 ? start + 1 : viewer.text.length - 1_048_576);
   }
-  updateLogViewerDom(viewer, scope, true);
+  updateLogViewerDom(viewer, true);
 }
 
-function updateLogViewerDom(viewer: LogViewerState, scope: "workspace" | "container", preserveLiveEdge = false): void {
-  const output = root.querySelector<HTMLElement>(`[data-log-output="${scope}"]`);
+function updateLogViewerDom(viewer: LogViewerState, preserveLiveEdge = false): void {
+  const output = root.querySelector<HTMLElement>("[data-log-output]");
   if (output) {
     const atLiveEdge = output.scrollHeight - output.scrollTop - output.clientHeight < 48;
     output.textContent = filteredLogs(viewer);
     if (preserveLiveEdge && atLiveEdge) output.scrollTop = output.scrollHeight;
   }
-  const count = root.querySelector<HTMLElement>(`[data-log-count="${scope}"]`);
+  const count = root.querySelector<HTMLElement>("[data-log-count]");
   if (count) {
     const lines = countLogLines(viewer.text);
     count.textContent = `${lines} ${lines === 1 ? "line" : "lines"}`;
@@ -2207,94 +2109,6 @@ async function loadLogFileChoices(serverId: string, version: number): Promise<vo
 async function copyText(value: string): Promise<void> {
   if (!value) return;
   try { await navigator.clipboard.writeText(value); showToast("Copied to the clipboard."); } catch (error) { setError(error); }
-}
-
-async function runComposeAction(path: string, action: string): Promise<void> {
-  if (!activeServerId) return;
-  const project = composeProjects.find((item) => item.path === path);
-  if (action === "logs") {
-    await openComposeLogs(path, project?.name ?? path);
-    return;
-  }
-  if (action === "scale") {
-    if (!project?.services.length) {
-      setError("No Compose services are available to scale");
-      return;
-    }
-    composeScaleProject = project;
-    modal = "compose-scale";
-    render();
-    return;
-  }
-  let service: string | undefined; let command: string | undefined;
-  if (action === "exec" && !project?.services.length) {
-    setError("No Compose services are available for exec");
-    return;
-  }
-  if (action === "exec" && (!project || project.running === 0)) {
-    showToast("Start a Compose service before running a command.", "info");
-    return;
-  }
-  if (["restart", "exec"].includes(action) && project?.services.length) {
-    const selectedService = await requestTextInput({ title: action === "exec" ? "Run command in Compose service" : "Restart Compose service", label: "Service", defaultValue: project.services[0], allowEmpty: action === "restart", choices: project.services });
-    if (selectedService === null) return;
-    service = selectedService || undefined;
-  }
-  if (action === "exec") {
-    const enteredCommand = await requestTextInput({ title: "Run command in Compose service", label: `Command for ${service}`, defaultValue: "id && pwd", multiline: true });
-    if (enteredCommand === null || !enteredCommand.trim()) return;
-    command = enteredCommand.trim();
-  }
-  if (["down", "rebuild"].includes(action) && !await confirm(`${action} ${project?.name ?? path}?`, { title: "Confirm Compose action", kind: "warning" })) return;
-  const serverId = activeServerId;
-  try {
-    const output = await invokeCommand<string>("compose_action", { serverId, path, action, service, command, lines: undefined, since: undefined });
-    if (composeProjectsServerId === serverId) composeProjectsServerId = null;
-    // Действие Compose идёт долго, и за это время могли открыть другой сервер:
-    // его экран не трогается, а итог остаётся в списке операций.
-    if (activeServerId !== serverId) return;
-    if (action === "exec") setCommandResults([{ serverId, serverName: project?.name ?? "Compose", stdout: output, stderr: "", exitCode: 0 }], false);
-    await loadActiveView();
-    if (action === "exec" && activeView === "compose") {
-      shouldScrollToCommandResults = true;
-      render();
-    }
-  } catch (error) {
-    if (activeServerId !== serverId) return;
-    if (action === "exec" && /(?:service|container).*not running/i.test(errorText(error))) {
-      showToast(`Start ${service ?? "the selected service"} before running a command.`, "info");
-      return;
-    }
-    if (action === "exec" && !(error instanceof OperationCancelledError) && !errorText(error).toLowerCase().includes("operation cancelled")) {
-      setCommandResults([{
-        serverId,
-        serverName: project?.name ?? "Compose",
-        stdout: "",
-        stderr: "",
-        exitCode: 1,
-        error: errorText(error),
-      }]);
-      render();
-      return;
-    }
-    setError(error);
-  }
-}
-
-async function submitComposeScaleForm(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId || !composeScaleProject) return;
-  const project = composeScaleProject;
-  const data = new FormData(form);
-  const service = String(data.get("service") ?? "").trim();
-  const replicas = String(data.get("replicas") ?? "").trim();
-  if (!project.services.includes(service) || !/^\d+$/.test(replicas)) return;
-  try {
-    await invokeCommand<string>("compose_action", { serverId: activeServerId, path: project.path, action: "scale", service: undefined, command: `${service}=${replicas}`, lines: undefined, since: undefined });
-    closeOwnModal("compose-scale");
-    composeScaleProject = null;
-    composeProjectsServerId = null;
-    await loadActiveView();
-  } catch (error) { setError(error); }
 }
 
 /**
@@ -2515,7 +2329,6 @@ function closeModal(): void {
   modal = null;
   cronDraft = null;
   cronFormError = "";
-  composeScaleProject = null;
   credentialSettingsError = "";
   credentialSettingsNotice = "";
   render();
@@ -2658,12 +2471,11 @@ function mountTerminal(): void {
 
 async function installEventListeners(): Promise<void> {
   terminalUnlisteners.push(await listen<TerminalEvent>("log-stream-output", (event) => {
-    if (logsViewer.streamId === event.payload.sessionId) appendLogOutput(logsViewer, event.payload.data, "workspace");
-    else if (containerLogViewer?.streamId === event.payload.sessionId) appendLogOutput(containerLogViewer, event.payload.data, "container");
+    if (logsViewer.streamId === event.payload.sessionId) appendLogOutput(logsViewer, event.payload.data);
   }));
   terminalUnlisteners.push(await listen<TerminalEvent>("log-stream-closed", (event) => {
-    const viewer = logsViewer.streamId === event.payload.sessionId ? logsViewer : containerLogViewer?.streamId === event.payload.sessionId ? containerLogViewer : null;
-    if (!viewer) return;
+    if (logsViewer.streamId !== event.payload.sessionId) return;
+    const viewer = logsViewer;
     viewer.streamId = undefined;
     viewer.following = false;
     viewer.status = "stopped";

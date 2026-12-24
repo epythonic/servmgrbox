@@ -997,8 +997,6 @@ export const en: Messages = {
       find_compose_files: "Looking for Compose files",
       read_compose_project: "Reading the files of a Compose project",
       run_compose_action: "Running a Compose action",
-      get_compose_projects: "Reading Compose projects",
-      compose_action: "Running a Compose action",
       get_firewall: "Reading firewall rules",
       firewall_enable_plan: "Checking the SSH port",
       firewall_action: "Changing the firewall",

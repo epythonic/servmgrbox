@@ -698,50 +698,6 @@ fn run_compose_action(
     )?)
 }
 
-#[tauri::command(async)]
-fn get_compose_projects(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<Vec<ScannedProject>, AppError> {
-    Ok(compose::compose_projects(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "параметры приходят из интерфейса по одному; структурой они станут при переходе экрана на Vue (docs/AUDIT.md, шаг 5)"
-)]
-#[tauri::command(async)]
-fn compose_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    path: String,
-    action: String,
-    service: Option<String>,
-    command: Option<String>,
-    operation_id: Option<String>,
-    lines: Option<u32>,
-    since: Option<String>,
-) -> Result<String, AppError> {
-    Ok(compose::compose_action(
-        &state.store,
-        &server_id,
-        &compose::ComposeRequest {
-            path: &path,
-            action: &action,
-            service: service.as_deref(),
-            command: command.as_deref(),
-            lines,
-            since: since.as_deref(),
-        },
-        operation_id.as_deref(),
-    )?)
-}
-
 /// Состояние файрвола сервера для раздела Firewall.
 #[tauri::command(async)]
 fn get_firewall(
@@ -2070,8 +2026,6 @@ pub fn run() {
             find_compose_files,
             read_compose_project,
             run_compose_action,
-            get_compose_projects,
-            compose_action,
             get_firewall,
             firewall_enable_plan,
             firewall_action,

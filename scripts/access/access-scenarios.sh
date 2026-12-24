@@ -40,21 +40,7 @@ expect "a missing folder" 43 "$(as_user $C /srv/gone/deep/compose.yml)"
 expect "a missing file in the root folder" 43 "$(as_user $C /compose.yml)"
 expect "a relative path" 43 "$(as_user $C nothing.yml)"
 
-echo "3. one folder is one project"
-cat > /usr/bin/docker <<'FAKE'
-#!/bin/sh
-[ "$2" != version ] || exit 0
-[ "$5" != --services ] || echo web
-FAKE
-chmod 755 /usr/bin/docker
-mkdir -p /srv/two /srv/odd
-touch /srv/two/docker-compose.yml /srv/two/compose.yml /srv/two/prod-compose.yml /srv/odd/a-compose.yml /srv/odd/b-compose.yml
-sh -s < /scripts/compose_scan.sh > /tmp/out
-expect "the main file of a folder, or every odd one" "/srv/odd/a-compose.yml /srv/odd/b-compose.yml /srv/two/compose.yml" \
-  "$(sed -n 's/^__SERVMGRBOX_COMPOSE_PROJECT__	//p' /tmp/out | grep -e two -e odd | sort | paste -s -d ' ' -)"
-rm -r /usr/bin/docker /srv/two /srv/odd
-
-echo "4. signals"
+echo "3. signals"
 own=$(start u); foreign=$(start)
 expect "an own process" "0 no" "$(as_user $S "$own" KILL) $(after_kill "$own")"
 expect "a foreign process is left alone" "44 yes" "$(as_user $S "$foreign" KILL) $(alive "$foreign")"

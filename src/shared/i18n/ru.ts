@@ -1002,8 +1002,6 @@ export const ru = {
       find_compose_files: "Поиск файлов Compose",
       read_compose_project: "Чтение файлов проекта Compose",
       run_compose_action: "Действие с проектом Compose",
-      get_compose_projects: "Чтение проектов Compose",
-      compose_action: "Действие Compose",
       get_firewall: "Чтение правил файрвола",
       firewall_enable_plan: "Проверка порта SSH",
       firewall_action: "Изменение файрвола",

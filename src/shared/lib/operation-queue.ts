@@ -84,8 +84,6 @@ export const operationKinds = {
   find_compose_files: "read",
   read_compose_project: "read",
   run_compose_action: "long",
-  get_compose_projects: "read",
-  compose_action: "long",
   get_firewall: "read",
   firewall_enable_plan: "read",
   firewall_action: "action",
@@ -127,12 +125,9 @@ const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
 export type CommandArguments = Record<string, unknown>;
 
 /**
- * Вид команды с учётом аргументов. Команда, которой нет в таблице, считается
- * действием. Журнал Compose идёт той же командой, что и его действия, но это
- * чтение.
+ * Вид команды. Команда, которой нет в таблице, считается действием.
  */
-export function kindOf(command: string, args?: CommandArguments): OperationKind {
-  if (command === "compose_action" && args?.action === "logs") return "read";
+export function kindOf(command: string): OperationKind {
   return isRemoteCommand(command) ? operationKinds[command] : "action";
 }
 
@@ -434,7 +429,7 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
 
   return {
     run<T>(command: string, args: CommandArguments = {}, options: RunOptions = {}): Promise<T> {
-      const kind = kindOf(command, args);
+      const kind = kindOf(command);
       const operation: Operation = {
         id: dependencies.newId(),
         command,

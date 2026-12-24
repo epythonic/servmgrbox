@@ -2,7 +2,7 @@
  * Чистые правила экрана Compose: один список из запущенных проектов и файлов
  * на диске, состояние проекта и службы, порядок, поиск и применимые действия.
  */
-import type { ComposeAction, ComposeChanges, ComposeDefinition, ComposeList, ComposeProfile, ComposeProject, ComposeSearch, ComposeTarget, Container } from "@/shared/api/models";
+import type { ComposeAction, ComposeChanges, ComposeDefinition, ComposeFolder, ComposeList, ComposeProfile, ComposeProject, ComposeSearch, ComposeTarget, Container } from "@/shared/api/models";
 import { inTrouble, isAlive } from "@/shared/lib/container-state";
 
 /** Период, через который экран перечитывает запущенные проекты сам. */
@@ -64,8 +64,9 @@ export function mergeProjects(list: ComposeList | null, search: ComposeSearch | 
       others: around.filter((path) => !project.files.includes(path)),
     };
   });
-  const taken = new Set(running.flatMap((row) => [row.directory, ...row.files.map(parentOf)]));
-  const found = folders.filter((folder) => !taken.has(folder.directory)).map((folder): ProjectRow => ({
+  /** Относится ли папка к запущенному проекту: он из неё или взял её основной файл. */
+  const taken = (folder: ComposeFolder): boolean => running.some((row) => row.directory === folder.directory || row.files.includes(folder.path));
+  const found = folders.filter((folder) => !taken(folder)).map((folder): ProjectRow => ({
     key: `file:${folder.path}`,
     target: { kind: "file", path: folder.path },
     name: baseOf(folder.directory),

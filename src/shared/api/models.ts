@@ -796,7 +796,6 @@ export type AccountActionResult =
   | { status: "partlyChanged"; groups: string[]; reason: string }
   | { status: "unknown"; reason: string };
 
-export interface ScannedProject { name: string; path: string; services: string[]; running: number; topology: string[]; environment: string[]; }
 export interface ContainerExec { command: string; shell: string; }
 export interface FirewallSnapshot { provider?: string; enabled: boolean; rules: string[]; }
 /** Что будет сделано при включении файрвола; показывается до подтверждения. */

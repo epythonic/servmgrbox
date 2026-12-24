@@ -777,7 +777,6 @@ pub struct LogsRequest {
     pub source: String,
     pub service: Option<String>,
     pub container: Option<String>,
-    pub compose_path: Option<String>,
     /// Запущенный проект Compose; `service` оставляет одну его службу.
     #[serde(default)]
     pub compose_project: Option<String>,
@@ -1137,17 +1136,6 @@ pub enum ComposeOutcome {
     /// Действие выполнено, но состояние после него прочитать не удалось.
     /// Повторять его нельзя, поэтому это не ошибка.
     Unknown { detail: String },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScannedProject {
-    pub name: String,
-    pub path: String,
-    pub services: Vec<String>,
-    pub running: usize,
-    pub topology: Vec<String>,
-    pub environment: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

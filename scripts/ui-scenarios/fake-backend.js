@@ -42,6 +42,11 @@
     networks: [],
     /** Нагрузка работающих контейнеров: идентификатор → [процессор, байты памяти]. */
     load: {},
+    /**
+     * Проекты Compose «сервера»: запущенные, найденные папки и то, что сказали
+     * файлы (имя проекта или путь файла → сведения).
+     */
+    compose: { program: "docker compose", byName: true, projects: [], folders: [], roots: ["/root", "/opt", "/srv", "/var/www"], truncated: false, profiles: {} },
     /** Сведения о контейнерах сверх обычных: имя → изменённые свойства. */
     containerProfiles: {},
     keys: [],
@@ -168,10 +173,30 @@
       fake.files["/srv/.profile"] = { content: "", sha: "sha-p", lineEnding: "lf" };
       fake.folderFailures["/srv/locked"] = "permissionDenied";
     },
+    /** Две вкладки на Compose: упавшая служба, работающий, остановленный и ещё не запущенный проекты. */
+    compose: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "compose" }, { serverId: "s2", section: "compose" }], activeServerId: "s1" };
+      fake.compose.projects = [
+        fake.composeProject("blog", { web: [{}] }),
+        fake.composeProject("shop", { web: [{ image: "nginx:1.27" }], db: [{ state: "exited", exitCode: 3 }], extra: [{ state: "exited", exitCode: 143 }] }, { files: ["/srv/shop/compose.yml", "/srv/shop/compose.override.yml"] }),
+        fake.composeProject("staging", { web: [{ state: "exited", exitCode: 143 }] }, { directory: "/data/far", files: ["/data/far/compose.yml"] }),
+      ];
+      fake.compose.folders = [
+        { directory: "/srv/shop", path: "/srv/shop/compose.yml", others: ["/srv/shop/compose.override.yml", "/srv/shop/docker-compose.prod.yml"] },
+        { directory: "/opt/new", path: "/opt/new/compose.yml", others: [] },
+      ];
+      fake.compose.profiles = {
+        shop: fake.composeProfile({ web: { image: "nginx:1.27", dependsOn: ["db"], environment: ["DB_PASSWORD", "TZ"] }, db: { image: "postgres:17" }, extra: { built: true, image: null }, worker: {} }, { created: ["worker"], recreated: ["web"] }),
+        blog: fake.composeProfile({ web: {} }),
+        staging: fake.composeProfile({ web: {} }),
+        "/opt/new/compose.yml": fake.composeProfile({ app: {}, cache: {} }, { created: ["app", "cache"] }),
+      };
+    },
+    /** Проектов Compose нет ни среди контейнеров, ни на диске. */
+    noCompose: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "compose" }], activeServerId: "s1" }; },
     bareContainers: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }], activeServerId: "s1" }; },
     bareFiles: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "files" }], activeServerId: "s1" }; },
   };
-  seeds[new URLSearchParams(location.search).get("seed")]?.();
   let shaCounter = 1;
 
   /** Задерживает ответ на команду, пока сценарий не вызовет release. */
@@ -240,8 +265,37 @@
   };
   /** Отказ в действии с ресурсом в том виде, в каком его отдаёт бэкенд. */
   fake.containerFailure = (reason, target, detail = "", container = null) => ({ kind: "containerFailed", reason, target, detail, container });
+  /** Проект Compose из `/srv/<имя>`: служба → её контейнеры, у каждого только отличия от работающего. */
+  fake.composeProject = (name, services, change = {}) => ({
+    name, directory: `/srv/${name}`, files: [`/srv/${name}/compose.yml`], mixedFiles: false,
+    services: Object.entries(services).map(([service, copies]) => ({ name: service, containers: copies.map((copy, index) => fake.container({ name: `${name}-${service}-${index + 1}`, project: name, ...copy })) })),
+    ...change,
+  });
+  /** Сведения из файлов проекта: служба → отличия от обычной, и что изменит применение. */
+  fake.composeProfile = (services, changes = {}) => ({
+    name: null,
+    services: Object.entries(services).map(([name, change]) => ({ name, image: `${name}:1`, built: false, dependsOn: [], environment: [], replicas: null, ...change })),
+    changes: { predictable: true, created: [], recreated: [], reduced: [], unlisted: [], ...changes },
+  });
+  /** Отказ в действии с проектом Compose в том виде, в каком его отдаёт бэкенд. */
+  fake.composeFailure = (reason, target, change = {}) => ({ kind: "composeFailed", reason, target, detail: "", changes: null, project: null, ...change });
+  /** Ищет проект, как бэкенд: запущенный — по имени, новый — по файлу, если папка не занята. */
+  fake.findProject = (target) => {
+    const { projects } = fake.compose;
+    if (target.kind === "known") {
+      const found = projects.find((item) => item.name === target.name);
+      if (!found) throw fake.composeFailure("notFound", target.name);
+      return found;
+    }
+    const directory = target.path.slice(0, target.path.lastIndexOf("/"));
+    const owner = projects.find((item) => item.directory === directory);
+    if (owner) throw fake.composeFailure("occupied", owner.name);
+    return null;
+  };
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
+  // Начальное состояние собирается помощниками, поэтому задаётся после них.
+  seeds[new URLSearchParams(location.search).get("seed")]?.();
 
   const handlers = {
     get_startup_error: () => fake.startupError,
@@ -401,7 +455,36 @@
       return null;
     },
     container_exec: ({ container }) => ({ command: `exec docker exec -it '${fake.findContainer(container).name}' '/bin/sh'`, shell: "/bin/sh" }),
-    get_compose_projects: () => [{ name: "shop", path: "/srv/shop/compose.yml", services: ["web", "db"], running: 2, topology: [], environment: [] }],
+    list_compose_projects: () => structuredClone({ program: fake.compose.program, byName: fake.compose.byName, projects: fake.compose.projects, truncated: false }),
+    find_compose_files: () => structuredClone({ folders: fake.compose.folders, roots: fake.compose.roots, truncated: fake.compose.truncated }),
+    read_compose_project: ({ target }) => {
+      fake.findProject(target);
+      const profile = fake.compose.profiles[target.name ?? target.path];
+      if (!profile.services) throw profile;
+      return structuredClone(profile);
+    },
+    // Как настоящий бэкенд: то, на что не согласились, останавливает применение, а служба меняется одна.
+    run_compose_action: ({ request }) => {
+      const { target, action, service, agreed } = request;
+      const found = fake.findProject(target);
+      const profile = fake.compose.profiles[target.name ?? target.path];
+      const { changes } = profile;
+      if (action === "up" && found && [...changes.recreated, ...changes.reduced].some((name) => !agreed.includes(name))) throw fake.composeFailure("changed", found.name, { changes: structuredClone(changes) });
+      if (action === "down") { fake.compose.projects = fake.compose.projects.filter((item) => item !== found); return { kind: "gone" }; }
+      const name = found?.name ?? target.path.split("/").at(-2);
+      const project = found ?? fake.composeProject(name, {}, { directory: `/opt/${name}`, files: [target.path] });
+      if (!found) fake.compose.projects.push(project);
+      if (action === "up" || action === "rebuild") {
+        for (const { name: wanted } of profile.services) if (!project.services.some((item) => item.name === wanted)) project.services.push(...fake.composeProject(name, { [wanted]: [{}] }).services);
+        fake.compose.profiles[name] = { ...profile, changes: fake.composeProfile({}).changes };
+      }
+      for (const item of project.services) {
+        if (action === "pull" || (service && item.name !== service)) continue;
+        if (action === "scale") item.containers = fake.composeProject(name, { [service]: Array.from({ length: request.replicas }, () => ({})) }).services[0].containers;
+        for (const container of item.containers) Object.assign(container, action === "stop" ? { state: "exited", exitCode: 143 } : { state: "running", exitCode: null });
+      }
+      return { kind: "present", project: structuredClone(project) };
+    },
     get_saved_commands: () => structuredClone(fake.commands),
     run_saved_command: ({ serverId, command }) => ({ serverId, serverName: fake.servers.find((server) => server.id === serverId)?.name ?? "", stdout: `output of ${command} on ${serverId}`, stderr: "", exitCode: 0 }),
     get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),

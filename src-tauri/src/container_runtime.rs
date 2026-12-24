@@ -188,13 +188,6 @@ fn first_shell(
     Ok(None)
 }
 
-/// Как `first_shell`, но отсутствие оболочки — ошибка с текстом.
-pub(crate) fn find_shell(
-    probe: impl FnMut(&str) -> Result<ExecOutput, String>,
-) -> Result<&'static str, String> {
-    first_shell(probe)?.ok_or_else(|| NO_SHELL.to_string())
-}
-
 /// Ищет оболочку в контейнере по имени или идентификатору; её отсутствие —
 /// ошибка с текстом.
 pub(crate) fn container_shell(
@@ -385,20 +378,18 @@ mod tests {
     #[test]
     fn the_first_working_shell_is_used() {
         let mut tried = Vec::new();
-        let found = find_shell(|shell| {
+        let found = first_shell(|shell| {
             tried.push(shell.to_string());
             Ok(output(
                 if shell == "/bin/ash" { 0 } else { 126 },
                 "permission denied",
             ))
         });
-        assert_eq!(found, Ok("/bin/ash"));
+        assert_eq!(found, Ok(Some("/bin/ash")));
         assert_eq!(tried, ["/bin/sh", "/bin/bash", "/bin/ash"]);
-        assert!(find_shell(|_| Ok(output(127, "")))
-            .unwrap_err()
-            .contains("distroless"));
+        assert_eq!(first_shell(|_| Ok(output(127, ""))), Ok(None));
         assert_eq!(
-            find_shell(|_| Ok(output(1, "no such container"))),
+            first_shell(|_| Ok(output(1, "no such container"))),
             Err("no such container".to_string())
         );
     }
@@ -460,7 +451,7 @@ esac; done
 cat "$file" >/dev/null || exit 1
 [ "$1" != config ] || exit 0
 daemon
-case "$*" in *' -c exit') ;; ps*) echo id ;; *) denied ;; esac
+denied
 "#;
 
     /// Установленный подставной Docker; удаляется вместе со значением.

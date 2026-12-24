@@ -8,6 +8,7 @@
  * занимается: к моменту показа сеанс сервера уже открыт.
  */
 import type { Component } from "vue";
+import ComposeScreen from "@/features/compose/ComposeScreen.vue";
 import ContainersScreen from "@/features/containers/ContainersScreen.vue";
 import ImagesScreen from "@/features/containers/ImagesScreen.vue";
 import NetworksScreen from "@/features/containers/NetworksScreen.vue";
@@ -25,6 +26,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   images: ImagesScreen,
   volumes: VolumesScreen,
   "container-networks": NetworksScreen,
+  compose: ComposeScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

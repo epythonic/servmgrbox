@@ -249,38 +249,6 @@ pub(crate) fn newest_sources(states: &[Value]) -> Vec<ComposeSource> {
     newest.into_values().map(|(_, source)| source).collect()
 }
 
-/// Проект, к которому относится файл. Запущенный узнаётся по меткам; ошибка —
-/// файл принадлежит нескольким проектам или папка запущена из других файлов:
-/// имя проекта у них было бы общим, и действие задело бы чужие контейнеры.
-pub(crate) fn source_of_file(
-    running: Vec<ComposeSource>,
-    path: &str,
-) -> Result<ComposeSource, String> {
-    let fresh = ComposeSource::from_file(path)?;
-    let mut owners = running
-        .iter()
-        .filter(|source| source.files.iter().any(|file| file == path));
-    match (owners.next(), owners.next()) {
-        (Some(owner), None) => return Ok(owner.clone()),
-        (Some(_), Some(_)) => {
-            return Err(format!(
-                "Several running projects use {path}. Manage them from a terminal with their names."
-            ))
-        }
-        _ => {}
-    }
-    match running
-        .iter()
-        .find(|source| source.directory == fresh.directory)
-    {
-        Some(other) => Err(format!(
-            "The project of this folder is running from other files: {}",
-            other.files.join(", ")
-        )),
-        None => Ok(fresh),
-    }
-}
-
 /// Команда, которая читает журнал запущенного проекта. Программе, которая
 /// знает проект по имени, файлы не нужны: журнал виден и у испорченного.
 pub(crate) fn project_log_command(
@@ -303,20 +271,6 @@ pub(crate) fn project_log_command(
             .find(|source| source.name.as_deref() == Some(name))
             .ok_or_else(|| format!("The Compose project {name} is not running"))?
     };
-    Ok(compose_command(program, &source, args))
-}
-
-/// Команда Compose, которая читает журнал проекта, к которому относится файл.
-pub(crate) fn log_command(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    path: &str,
-    args: &str,
-) -> Result<String, String> {
-    let runtime = container_runtime::detect(client)?;
-    let source = source_of_file(running_sources(client, profile, store, &runtime)?, path)?;
-    let program = find_program(client, profile, store, false)?.ok_or(NO_COMPOSE)?;
     Ok(compose_command(program, &source, args))
 }
 
@@ -444,9 +398,10 @@ mod tests {
         }
     }
 
-    /// Файл запущенного проекта ведёт к проекту целиком, соседний — никуда.
+    /// Проект берёт файлы последнего запуска, в каком бы порядке ни пришли его
+    /// контейнеры.
     #[test]
-    fn a_neighbouring_file_is_not_another_project() {
+    fn a_project_is_described_by_its_newest_container() {
         let states =
             |files: &str, created: &str| json!({ "Created": created, "Labels": labels(files) });
         let old = states("compose.yml", "2026-12-24T10:00:00Z");
@@ -454,21 +409,7 @@ mod tests {
         for order in [[old.clone(), new.clone()], [new, old]] {
             let running = newest_sources(&order);
             assert_eq!(running.len(), 1);
-            let found = source_of_file(running.clone(), "/srv/my shop/compose.yml").unwrap();
-            assert_eq!(found.files.len(), 2);
-            let error = source_of_file(running, "/srv/my shop/prod.yml").unwrap_err();
-            assert!(error.contains("/srv/my shop/extra.yml"), "{error}");
+            assert_eq!(running[0].files.len(), 2);
         }
-        let source = ComposeSource::from_labels(&labels("compose.yml")).unwrap();
-        let staging = ComposeSource {
-            name: Some("staging".to_string()),
-            ..source.clone()
-        };
-        let twice = source_of_file(vec![source, staging], "/srv/my shop/compose.yml");
-        assert!(twice.unwrap_err().contains("Several"));
-        assert!(source_of_file(Vec::new(), "/srv/my shop/compose.yml")
-            .unwrap()
-            .files
-            .is_empty());
     }
 }

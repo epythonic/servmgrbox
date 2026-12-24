@@ -62,11 +62,6 @@ describe("command kinds", () => {
     expect(isRemoteCommand("start_tunnel")).toBe(false);
   });
 
-  it("reads Compose logs although the command also changes projects", () => {
-    expect(kindOf("compose_action", { action: "logs" })).toBe("read");
-    expect(kindOf("compose_action", { action: "up" })).toBe("long");
-  });
-
   it("never calls a changing command a read", () => {
     // `*_plan` только выясняет, что будет сделано: это чтение перед действием.
     const changing = Object.entries(operationKinds).filter(([command]) => /action|write|create|delete|upload|run_|signal|save|reset|set_|pull/.test(command) && !command.endsWith("_plan"));

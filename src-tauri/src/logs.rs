@@ -171,14 +171,11 @@ fn compose_log_command(
     request: &LogsRequest,
     args: &str,
 ) -> Result<String, String> {
-    if let Some(name) = request.compose_project.as_deref() {
-        return compose_target::project_log_command(client, profile, store, name, args);
-    }
-    let path = required_log_value(
-        request.compose_path.as_deref(),
+    let name = required_log_value(
+        request.compose_project.as_deref(),
         "Choose a Compose project first",
     )?;
-    compose_target::log_command(client, profile, store, path, args)
+    compose_target::project_log_command(client, profile, store, name, args)
 }
 
 /// Команда, которая ничего не меняет и показывает, хватает ли пользователю прав
@@ -260,7 +257,7 @@ fn resolved_log_source(request: &LogsRequest) -> &str {
     {
         "file"
     } else if request
-        .compose_path
+        .compose_project
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty())
     {
@@ -434,12 +431,12 @@ mod tests {
             (serde_json::json!({ "container": " " }), "system", false),
             (serde_json::json!({ "container": "web" }), "container", true),
             (
-                serde_json::json!({ "container": "web", "composePath": "/a.yml" }),
+                serde_json::json!({ "container": "web", "composeProject": "shop" }),
                 "compose",
                 false,
             ),
             (
-                serde_json::json!({ "composePath": "/a.yml", "filePath": "/b.log" }),
+                serde_json::json!({ "composeProject": "shop", "filePath": "/b.log" }),
                 "file",
                 false,
             ),

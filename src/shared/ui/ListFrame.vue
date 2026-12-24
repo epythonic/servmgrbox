@@ -97,8 +97,12 @@ function mark(part: string): Record<string, string> {
     min-width: 0;
   }
 
+  /* Сообщение программы бывает в десятки строк: оно прокручивается, а не вытесняет список. */
   .lines {
     flex: 1;
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre-wrap;
   }
 
   .warning {

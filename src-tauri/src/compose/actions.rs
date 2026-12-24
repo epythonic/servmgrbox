@@ -10,9 +10,11 @@ use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::compose_command;
 use crate::models::{
     ComposeAction, ComposeActionRequest, ComposeChanges, ComposeOutcome, ComposeTarget,
+    ServerProfile,
 };
 use crate::ssh::{
-    command_error, error_text, quote_shell, with_long_work_client, ExecOutput, LONG_COMMAND_TIMEOUT,
+    command_error, error_text, quote_shell, with_long_work_client, ExecOutput, SshClient,
+    LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use std::time::Duration;
@@ -39,25 +41,34 @@ pub fn run_action(
     request: &ComposeActionRequest,
     operation_id: Option<&str>,
 ) -> Result<ComposeOutcome, String> {
-    let plan = plan(request)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
-        let found = session.find(&request.target)?;
-        match &plan {
-            Plan::Containers { verb, service } => {
-                let command = container_command(&session, &found, verb, service)?;
-                let as_root = session.runtime.as_root;
-                let output = session.run(as_root, &command, LONG_COMMAND_TIMEOUT)?;
-                finish(&mut session, request, &output)
-            }
-            Plan::Project { arguments } => {
-                let call = choose_call(&mut session, request, &found)?;
-                let command = compose_command(call.program, &call.source, arguments);
-                let output = session.run(call.as_root, &command, LONG_COMMAND_TIMEOUT)?;
-                finish(&mut session, request, &output)
-            }
-        }
+        perform(client, profile, store, request)
     })
+}
+
+/// То же на уже взятом соединении.
+pub(super) fn perform(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    request: &ComposeActionRequest,
+) -> Result<ComposeOutcome, String> {
+    let plan = plan(request)?;
+    let mut session = Session::open(client, profile, store)?;
+    let found = session.find(&request.target)?;
+    let output = match &plan {
+        Plan::Containers { verb, service } => {
+            let command = container_command(&session, &found, verb, service)?;
+            let as_root = session.runtime.as_root;
+            session.run(as_root, &command, LONG_COMMAND_TIMEOUT)?
+        }
+        Plan::Project { arguments } => {
+            let call = choose_call(&mut session, request, &found)?;
+            let command = compose_command(call.program, &call.source, arguments);
+            session.run(call.as_root, &command, LONG_COMMAND_TIMEOUT)?
+        }
+    };
+    finish(&mut session, request, &output)
 }
 
 /// Чем выполняется действие.
