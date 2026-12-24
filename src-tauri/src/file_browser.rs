@@ -6,7 +6,7 @@ use crate::file_failure::{FileFailure, FileReason};
 use crate::models::*;
 use crate::paging::page_limit;
 use crate::remote_write::{is_directory, read_remote_bytes, remote_path};
-use crate::ssh::{ensure_not_cancelled, quote_shell, with_client};
+use crate::ssh::{ensure_not_cancelled, quote_shell, with_client, with_long_work_client};
 use crate::storage::Store;
 use crate::sudo::execute_privileged;
 use ssh2::{ErrorCode, FileStat, OpenFlags, OpenType, RenameFlags};
@@ -92,11 +92,19 @@ fn entry_kind(perm: Option<u32>) -> EntryKind {
 
 /// Запись папки по её свойствам. Имена владельцев и цель ссылки добавляются
 /// позже и только записям отдаваемой страницы.
+/// Путь записи внутри папки сервера. Склеивается строкой через `/`:
+/// `Path::join` в Windows поставил бы обратную черту, а путь уходит в
+/// интерфейс и в команды оболочки сервера.
+fn child_path(folder: &Path, name: &str) -> PathBuf {
+    let folder = folder.to_string_lossy();
+    PathBuf::from(format!("{}/{name}", folder.trim_end_matches('/')))
+}
+
 fn folder_entry(folder: &Path, filename: &Path, stat: &FileStat) -> Option<FolderEntry> {
     let name = filename.file_name()?.to_string_lossy().to_string();
     let kind = entry_kind(stat.perm);
     Some(FolderEntry {
-        path: folder.join(filename).to_string_lossy().to_string(),
+        path: child_path(folder, &name).to_string_lossy().to_string(),
         hidden: name.starts_with('.'),
         name,
         kind,
@@ -407,7 +415,7 @@ pub fn rename_path(
         .map_err(|_| FileFailure::new(FileReason::ProtectedPath, &path).into_error())?;
     let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     check_name(new_name, &folder).map_err(FileFailure::into_error)?;
-    let destination = folder.join(new_name);
+    let destination = child_path(&folder, new_name);
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let sftp = client.sftp()?;
@@ -475,10 +483,15 @@ pub fn delete_paths(
     operation_id: Option<&str>,
 ) -> Result<BatchOutcome, String> {
     let paths = batch_paths(paths)?;
-    with_client(store, server_id, operation_id, |client, _profile| {
+    // Удаление папки с тысячами файлов идёт долго: вторым соединением, чтобы
+    // экраны сервера тем временем читали.
+    with_long_work_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
+        // С этого места отмена не отменяет сделанного: вызывающий должен
+        // узнать, сколько удалено и на чём действие остановилось.
+        client.mark_committed();
         Ok(batch(&paths, |path| {
             delete_remote(&sftp, path, cancellation.as_ref()).map(|()| true)
         }))
@@ -549,23 +562,52 @@ pub fn change_access(
         |text: &str| FileFailure::with_detail(FileReason::InvalidOwner, &first, text).into_error();
     let owner = parse_owner(owner).map_err(|()| invalid_owner(owner))?;
     let group = parse_owner(group).map_err(|()| invalid_owner(group))?;
+    let mode_asked = mode.is_some();
     with_client(store, server_id, operation_id, |client, profile| {
         client.check_cancelled()?;
+        if owner.is_some() || group.is_some() {
+            // Проба, которая ничего не меняет: закрытое хранилище паролей,
+            // неверный пароль sudo или отсутствие прав root выясняются до
+            // первого изменения и приходят ошибкой, на которую можно ответить.
+            execute_privileged(client, profile, store, "true")?;
+        }
         let cancellation = client.cancellation_token();
+        // С этого места отмена не отменяет сделанного: вызывающий должен
+        // узнать, сколько записей изменено и на какой действие остановилось.
+        client.mark_committed();
         Ok(batch(&paths, |path| {
             ensure_not_cancelled(cancellation.as_ref())
                 .map_err(|error| FileFailure::from_error(error, path))?;
-            let mut applied = true;
-            if let Some(mode) = mode {
-                let sftp = client
-                    .sftp()
-                    .map_err(|error| FileFailure::from_error(error, path))?;
-                let stat = sftp
-                    .lstat(path)
-                    .map_err(|error| FileFailure::from_sftp(&error, path))?;
-                if entry_kind(stat.perm) == EntryKind::Symlink {
-                    applied = false;
-                } else {
+            let sftp = client
+                .sftp()
+                .map_err(|error| FileFailure::from_error(error, path))?;
+            // Права ссылки достались бы файлу, на который она ведёт.
+            let mode = match mode {
+                Some(mode) => {
+                    let stat = sftp
+                        .lstat(path)
+                        .map_err(|error| FileFailure::from_sftp(&error, path))?;
+                    Some(mode).filter(|_| entry_kind(stat.perm) != EntryKind::Symlink)
+                }
+                None => None,
+            };
+            let applied = mode.is_some() || !mode_asked;
+            match (ownership_command(owner, group, path), mode) {
+                // Владелец меняется первым, права — тем же запуском от root
+                // после него: `chown` снимает setuid и setgid, а пользователь
+                // соединения после смены владельца файлом уже не владеет.
+                (Some(command), mode) => {
+                    let command = match mode {
+                        Some(mode) => format!(
+                            "{command} && chmod -- {mode:o} {}",
+                            quote_shell(&path.to_string_lossy())
+                        ),
+                        None => command,
+                    };
+                    execute_privileged(client, profile, store, &command)
+                        .map_err(|error| FileFailure::from_error(error, path))?;
+                }
+                (None, Some(mode)) => {
                     // Только права: по прежнему размеру сервер обрезал бы
                     // файл, в который сейчас пишут.
                     let change = FileStat {
@@ -579,10 +621,7 @@ pub fn change_access(
                     sftp.setstat(path, change)
                         .map_err(|error| FileFailure::from_sftp(&error, path))?;
                 }
-            }
-            if let Some(command) = ownership_command(owner, group, path) {
-                execute_privileged(client, profile, store, &command)
-                    .map_err(|error| FileFailure::from_error(error, path))?;
+                (None, None) => {}
             }
             Ok(applied)
         }))
@@ -607,6 +646,19 @@ mod tests {
         assert!(check_deletable(Path::new("//")).is_err());
         assert!(check_deletable(Path::new("/srv")).is_ok());
         assert!(check_deletable(Path::new("/srv/data ")).is_ok());
+    }
+
+    /// Путь записи склеивается через `/` и не удваивает черту у корня.
+    #[test]
+    fn a_child_path_is_joined_with_a_slash() {
+        for (folder, name, path) in [
+            ("/", "etc", "/etc"),
+            ("/srv", "app", "/srv/app"),
+            ("/srv/", "my file ", "/srv/my file "),
+            ("/srv", "a\\b", "/srv/a\\b"),
+        ] {
+            assert_eq!(child_path(Path::new(folder), name), PathBuf::from(path));
+        }
     }
 
     /// Права читаются как восьмеричное число, включая полный запрет.
@@ -1092,7 +1144,7 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_creating_and_renaming_spare_what_exists() {
         let mut client = connect();
-        let dir = workspace(&mut client, "create");
+        let dir = workspace(&mut client, "create-rename");
         sh(
             &mut client,
             &format!("cd '{dir}' && echo keep > taken && echo mine > mine && mkdir real && echo in > real/a && ln -s real link && ln -s nowhere broken"),
@@ -1229,6 +1281,51 @@ mod live_tests {
         );
     }
 
+    /// Отмена посреди удаления не выдаётся за «ничего не сделано»: итог
+    /// говорит, сколько удалено и на чём действие остановилось.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_cancelled_deletion_reports_how_far_it_got() {
+        const FILES: usize = 20_000;
+        let mut client = connect();
+        let dir = workspace(&mut client, "cancel-delete");
+        sh(
+            &mut client,
+            &format!("mkdir '{dir}/first' '{dir}/big' '{dir}/last' && cd '{dir}/big' && seq 1 {FILES} | xargs touch"),
+        );
+        let live = Live::new();
+        let id = live.trusted_server(2221).id;
+        let paths = ["first", "big", "last"].map(|name| format!("{dir}/{name}"));
+        let outcome = std::thread::scope(|scope| {
+            let work =
+                scope.spawn(|| delete_paths(&live.store, &id, &paths, Some("cancel-delete")));
+            // Отмена приходит, когда большая папка уже начала пустеть.
+            loop {
+                let left = sh(&mut client, &format!("ls '{dir}/big' | wc -l"));
+                if left.trim().parse::<usize>().unwrap() < FILES {
+                    break;
+                }
+                assert!(!work.is_finished(), "the deletion ended before it began");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            crate::ssh::cancel_operation("cancel-delete").unwrap();
+            work.join().unwrap()
+        })
+        .unwrap();
+        let stopped = outcome.stopped.expect("the deletion was cancelled");
+        assert_eq!((outcome.done, outcome.total), (1, 3));
+        assert_eq!(stopped.reason, FileReason::Cancelled);
+        assert!(
+            stopped.path.starts_with(&format!("{dir}/big")),
+            "{}",
+            stopped.path
+        );
+        assert_eq!(
+            sh(&mut client, &format!("ls '{dir}' | tr '\\n' ' '")).trim(),
+            "big last"
+        );
+    }
+
     /// Права не проходят сквозь ссылку, владелец меняется без прав, пустое
     /// значение ничего не меняет.
     #[test]
@@ -1280,6 +1377,15 @@ mod live_tests {
         );
         assert_eq!(change(&["link"], "", "app", "").unwrap().done, 1);
         assert_eq!(sh(&mut client, &format!("stat -c %U '{dir}/link'")), "app");
+
+        // Особые биты переживают смену владельца: права ставятся после неё,
+        // иначе `chown` снял бы setuid, а действие считалось бы удачным.
+        let special = change(&["script"], "4755", "root", "").unwrap();
+        assert_eq!((special.done, special.stopped), (1, None));
+        assert_eq!(state(&mut client, "script"), "4755 root:root");
+        let kept = change(&["script"], "2750", "", "app").unwrap();
+        assert_eq!((kept.done, kept.stopped), (1, None));
+        assert_eq!(state(&mut client, "script"), "2750 root:app");
 
         assert_eq!(
             reason(change(&["plain"], "999", "", "")),

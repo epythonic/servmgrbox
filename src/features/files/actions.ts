@@ -86,19 +86,33 @@ function announceError(serverId: string, error: unknown): void {
 }
 
 /**
+ * Ждёт действие. Если его прервали так, что оно могло успеть выполниться,
+ * папка перечитывается: на экране иначе осталось бы то, чего на сервере уже
+ * нет. Ошибка идёт дальше вызывающему.
+ */
+async function afterInterrupted<T>(serverId: string, action: Promise<T>): Promise<T> {
+  try {
+    return await action;
+  } catch (error) {
+    if (error instanceof OperationCancelledError && error.outcome === "interrupted") await useFiles().refresh(serverId);
+    throw error;
+  }
+}
+
+/**
  * Создаёт папку или пустой файл в папке сервера. Занятое имя и любой другой
  * отказ приходят исключением: форма показывает его и остаётся открытой.
  */
 export async function createEntry(serverId: string, folder: string, name: string, kind: "folder" | "file"): Promise<void> {
   const path = childOf(folder, name);
-  await runOperation(kind === "folder" ? "create_remote_folder" : "create_remote_file", { serverId, path }, { subject: name });
+  await afterInterrupted(serverId, runOperation(kind === "folder" ? "create_remote_folder" : "create_remote_file", { serverId, path }, { subject: name }));
   useFiles().setNotice(serverId, null);
   await useFiles().refresh(serverId);
 }
 
 /** Меняет имя записи внутри её папки. Отказ приходит исключением, как у `createEntry`. */
 export async function renameEntry(serverId: string, entry: FolderEntry, newName: string): Promise<void> {
-  await runOperation("rename_remote_path", { serverId, path: entry.path, newName }, { subject: entry.name });
+  await afterInterrupted(serverId, runOperation("rename_remote_path", { serverId, path: entry.path, newName }, { subject: entry.name }));
   useFiles().setNotice(serverId, null);
   await useFiles().refresh(serverId);
 }
@@ -127,7 +141,7 @@ export async function deleteEntries(serverId: string, entries: readonly FolderEn
  */
 export async function changeAccess(serverId: string, entries: readonly FolderEntry[], change: { mode: string; owner: string; group: string }): Promise<void> {
   const subject = entries.length === 1 ? entries[0]?.name : String(entries.length);
-  const outcome = await runOperation<BatchOutcome>("change_remote_access", { serverId, paths: entries.map((entry) => entry.path), ...change }, { subject });
+  const outcome = await afterInterrupted(serverId, runOperation<BatchOutcome>("change_remote_access", { serverId, paths: entries.map((entry) => entry.path), ...change }, { subject }));
   announce(serverId, describeBatch(outcome, "changed"));
   await useFiles().refresh(serverId);
 }

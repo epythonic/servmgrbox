@@ -71,6 +71,26 @@ describe("file actions", () => {
     expect(many.text).not.toContain("Папки удаляются со всем содержимым.");
   });
 
+  it("records a refusal in the list of operations in words, not as an object", async () => {
+    const { createEntry, operations } = await setup();
+    reply = () => { throw { kind: "fileFailed", reason: "exists", path: "/srv/alpha", detail: "" }; };
+    await expect(createEntry("a", "/srv", "alpha", "folder")).rejects.toMatchObject({ reason: "exists" });
+    const failed = operations.value.results.find((result) => result.outcome === "failed");
+    expect(failed?.message).toBe("Имя уже занято: /srv/alpha");
+  });
+
+  it("rereads the folder when an action was interrupted and may have run", async () => {
+    const { renameEntry, store } = await setup();
+    store.prepare("a", "/srv");
+    await store.enter("a");
+    const reads = (): number => tauri.invoke.mock.calls.filter(([command]) => command === "list_remote_folder").length;
+    const before = reads();
+    reply = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    await expect(renameEntry("a", entry("a.txt"), "b.txt")).rejects.toMatchObject({ outcome: "interrupted" });
+    await settle();
+    expect(reads()).toBeGreaterThan(before);
+  });
+
   it("sends nothing when the user refuses to delete", async () => {
     const { deleteEntries, openConfirm } = await setup();
     const done = deleteEntries("a", [entry("a.txt")]);

@@ -1,5 +1,6 @@
 /** Проверки вопросов каркаса: одиночный вопрос и вопросы по очереди. */
 import { describe, expect, it } from "vitest";
+import { nextTick } from "vue";
 import { confirmAction, confirmInTurn, openConfirm, type ConfirmRequest } from "./confirm";
 
 /** Вопрос с этим заголовком. */
@@ -9,7 +10,7 @@ function question(title: string): ConfirmRequest {
 
 /** Даёт очереди вопросов сделать следующий шаг. */
 async function settle(): Promise<void> {
-  for (let step = 0; step < 5; step += 1) await Promise.resolve();
+  for (let step = 0; step < 20; step += 1) await Promise.resolve();
 }
 
 describe("confirm", () => {
@@ -36,6 +37,19 @@ describe("confirm", () => {
     openConfirm.value?.answer(true);
     expect(await Promise.all(answers)).toEqual([true, false, true]);
     expect(openConfirm.value).toBeNull();
+  });
+
+  it("lets a queued question wait for a single question instead of replacing it", async () => {
+    const single = confirmAction(question("delete"));
+    const queued = confirmInTurn(question("replace"));
+    await settle();
+    expect(openConfirm.value?.title).toBe("delete");
+    openConfirm.value?.answer(true);
+    await nextTick();
+    await settle();
+    expect(openConfirm.value?.title).toBe("replace");
+    openConfirm.value?.answer(false);
+    expect(await Promise.all([single, queued])).toEqual([true, false]);
   });
 
   it("does not show a queued question nobody needs any more", async () => {

@@ -14,7 +14,6 @@ import type { LineEnding, RemoteFileContent, RemoteWriteResult } from "@/shared/
 import { reportOutcome, runOperation } from "@/shared/api/operations";
 import { isConnected } from "@/shared/api/sessions";
 import { i18n } from "@/shared/i18n";
-import { errorText } from "@/shared/lib/error-text";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { baseName } from "@/shared/lib/remote-path";
 import { confirmAction } from "@/shared/ui/confirm";
@@ -107,12 +106,14 @@ export const useEditor = defineStore("files-editor", () => {
    * (двоичный, не UTF-8, со смешанными концами строк, слишком большой), не
    * открывается, и причина показана на экране папки.
    */
-  async function open(serverId: string, path: string): Promise<void> {
+  async function open(serverId: string, path: string, replacing = false): Promise<void> {
     if (openingOf(serverId) !== null) return;
     setOpening(serverId, baseName(path));
     try {
       const file = await runOperation<RemoteFileContent>("read_remote_file", { serverId, path }, { slot: slotOf(serverId), subject: baseName(path) });
       if (!isConnected(serverId)) return;
+      // Редактор, который перечитывали, за время чтения закрыли: возвращать его незачем.
+      if (replacing && stateOf(serverId)?.path !== path) return;
       useFiles().setNotice(serverId, null);
       set(serverId, { path, content: file.content, savedContent: file.content, sha256: file.sha256, lineEnding: file.lineEnding, conflict: null, notice: [], saving: false });
     } catch (error) {
@@ -125,9 +126,12 @@ export const useEditor = defineStore("files-editor", () => {
     }
   }
 
-  /** Запоминает набранный текст. Пока идёт сохранение, текст не меняется. */
+  /**
+   * Запоминает набранный текст. Пока идёт сохранение или перечитывание, текст
+   * не меняется: ответ сервера заменил бы набранное без вопроса.
+   */
   function type(serverId: string, content: string): void {
-    if (!stateOf(serverId)?.saving) patch(serverId, { content });
+    if (!stateOf(serverId)?.saving && openingOf(serverId) === null) patch(serverId, { content });
   }
 
   /**
@@ -147,7 +151,7 @@ export const useEditor = defineStore("files-editor", () => {
       lines = outcomeLines(result, path);
     } catch (error) {
       // «Отменено» здесь означает, что бэкенд ничего не записал: редактор остаётся как был.
-      if (!(error instanceof OperationCancelledError)) lines = [i18n.global.t("files.editor.failed"), errorText(error)];
+      if (!(error instanceof OperationCancelledError)) lines = [i18n.global.t("files.editor.failed"), ...failureLines(error)];
     }
     if (stateOf(serverId)?.path !== path) {
       // Редактора уже нет, но человек должен узнать, что стало с файлом.
@@ -193,7 +197,7 @@ export const useEditor = defineStore("files-editor", () => {
   async function reload(serverId: string): Promise<void> {
     const state = stateOf(serverId);
     if (!state || state.saving || !(await mayDiscard(serverId, "reload"))) return;
-    await open(serverId, state.path);
+    await open(serverId, state.path, true);
   }
 
   /**

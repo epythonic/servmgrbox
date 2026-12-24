@@ -51,7 +51,7 @@ export const operationKinds = {
   create_remote_folder: "action",
   create_remote_file: "action",
   rename_remote_path: "action",
-  delete_remote_paths: "action",
+  delete_remote_paths: "long",
   change_remote_access: "action",
   read_remote_file: "read",
   write_remote_file: "action",
@@ -100,6 +100,8 @@ export function isRemoteCommand(command: string): command is RemoteCommand {
  * здесь нет намеренно: у прерванной загрузки папки часть файлов уже на сервере.
  */
 const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
+  "delete_remote_paths",
+  "change_remote_access",
   "write_remote_file",
   "authorized_key_action",
   "save_cron_job",

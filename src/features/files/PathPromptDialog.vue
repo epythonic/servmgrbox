@@ -4,18 +4,29 @@
   было бы ни загрузить, ни скачать.
 -->
 <script setup lang="ts">
-import { onMounted, ref, useTemplateRef } from "vue";
+import { onBeforeUnmount, onMounted, ref, useTemplateRef } from "vue";
 import { useI18n } from "vue-i18n";
 import AppButton from "@/shared/ui/AppButton.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
-import type { PathPrompt } from "./transfers";
+import { holdNavigation } from "@/shared/lib/navigation-lock";
+import { pathPrompt, type PathPrompt } from "./transfers";
 
 const { prompt } = defineProps<{ prompt: PathPrompt }>();
 const { t } = useI18n();
 const path = ref("");
 const field = useTemplateRef("field");
 
-onMounted(() => { field.value?.focus(); });
+/** Окно держит навигацию: путь относится к серверу, на котором спросили. */
+let release: (() => void) | undefined;
+onMounted(() => {
+  release = holdNavigation();
+  field.value?.focus();
+});
+onBeforeUnmount(() => {
+  release?.();
+  // Экран убрали с открытым окном (сеанс закрылся): ждущий ответа получает отказ.
+  if (pathPrompt.value === prompt) prompt.answer(null);
+});
 </script>
 
 <template>

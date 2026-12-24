@@ -8,7 +8,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { shallowRef } from "vue";
+import { i18n } from "../i18n";
 import { errorText } from "../lib/error-text";
+import { describeFileFailure } from "../lib/file-failure";
 import { whileAsking } from "../lib/open-questions";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
 import { createQuestionGate, type Prompts } from "../lib/question-gate";
@@ -36,6 +38,17 @@ const gate = createQuestionGate({
   replaceKnownHostKey: (serverId, { host, port, newFingerprint }) => invoke("replace_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: newFingerprint }),
 });
 
+/**
+ * Текст ошибки для списка операций. У отказа в действии с файлом сообщения
+ * нет: его причина названа кодом, и слова подставляются здесь.
+ */
+function describeError(error: unknown): string {
+  const failure = describeFileFailure(error);
+  if (!failure.coded) return errorText(error);
+  const { t } = i18n.global;
+  return [t(failure.key, failure.params), ...(failure.detail ? [`${t("files.failure.detail")}: ${failure.detail}`] : [])].join(" ");
+}
+
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */
 export const operations = shallowRef<OperationsView>({ active: [], results: [] });
 
@@ -43,7 +56,7 @@ const queue = createOperationQueue({
   execute: <T>(command: string, args: CommandArguments, serverId: string | undefined, wanted: () => boolean) => gate.attempt(() => invoke<T>(command, args), serverId, wanted),
   // Отмена — просьба: чем операция закончилась, скажет её собственный ответ.
   requestCancel: (operationId) => { void invoke("cancel_operation", { operationId }).catch(() => undefined); },
-  describe: errorText,
+  describe: describeError,
   changed: () => { operations.value = queue.view(); },
   now: () => Date.now(),
   newId: () => crypto.randomUUID(),

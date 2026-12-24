@@ -22,6 +22,8 @@ const format = useFormatters();
 const editor = useEditor();
 const field = useTemplateRef("field");
 
+/** Идёт перечитывание версии сервера: до ответа текст не меняют, иначе ответ заменил бы набранное. */
+const reloading = computed(() => editor.openingOf(serverId) !== null);
 const dirty = computed(() => state.content !== state.savedContent);
 /** Размер файла, каким он будет записан: CRLF занимает два байта. */
 const size = computed(() => {
@@ -74,7 +76,7 @@ function onKeydown(event: KeyboardEvent): void {
       ref="field"
       class="text"
       :value="state.content"
-      :readonly="state.saving"
+      :readonly="state.saving || reloading"
       :aria-label="t('files.editor.text', { path: state.path })"
       spellcheck="false"
       autocapitalize="off"

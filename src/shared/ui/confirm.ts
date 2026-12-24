@@ -3,7 +3,7 @@
  * на всё приложение; показывает его корень интерфейса, а задать вопрос может
  * любой код каркаса, в том числе хранилище, у которого своего окна нет.
  */
-import { shallowRef } from "vue";
+import { shallowRef, watch } from "vue";
 
 /** Что спросить. */
 export interface ConfirmRequest {
@@ -43,6 +43,18 @@ export function confirmAction(request: ConfirmRequest): Promise<boolean> {
 /** Конец последнего вопроса, заданного по очереди: следующий ждёт его. */
 let turn: Promise<unknown> = Promise.resolve();
 
+/** Ждёт, пока на экране не останется вопроса, кем бы он ни был задан. */
+function untilFree(): Promise<void> {
+  if (!openConfirm.value) return Promise.resolve();
+  return new Promise((resolve) => {
+    const stop = watch(openConfirm, (open) => {
+      if (open) return;
+      stop();
+      resolve();
+    }, { flush: "sync" });
+  });
+}
+
 /**
  * Задаёт вопрос в свою очередь: несколько таких вопросов показываются по
  * одному, и ни один не отвечает на другой отказом. Так спрашивают, когда
@@ -50,9 +62,13 @@ let turn: Promise<unknown> = Promise.resolve();
  * `stillWanted` проверяется, когда очередь дошла: если ответ уже не нужен
  * (открыт другой сервер или папка), вопрос не показывается и считается
  * отказом.
+ *
+ * Вопрос ждёт и того, что уже на экране, даже заданного не по очереди: иначе
+ * он сменил бы его на глазах, и щелчок, нацеленный на «Удалить», пришёлся бы
+ * на «Заменить».
  */
 export function confirmInTurn(request: ConfirmRequest, stillWanted: () => boolean = () => true): Promise<boolean> {
-  const answer = turn.then(() => (stillWanted() ? confirmAction(request) : false));
+  const answer = turn.then(untilFree).then(() => (stillWanted() ? confirmAction(request) : false));
   turn = answer;
   return answer;
 }

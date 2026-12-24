@@ -1135,18 +1135,23 @@
 
     // Действие, о котором сервер не говорит, началось ли оно: итог «прервано», и список перечитывается.
     await showFiles();
-    fake.hold("delete_remote_paths");
-    fake.next.delete_remote_paths = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    fake.hold("rename_remote_path");
+    fake.next.rename_remote_path = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
     await pickFile("app.conf");
-    await click('[data-files-action="delete"]');
-    await confirmYes();
+    await click('[data-files-action="rename"]');
+    await fill('[data-files="name-input"]', "renamed.conf");
+    await click('[data-files="name-submit"]');
+    // Пока действие окна идёт, окно скрыто, чтобы строка операций была доступна, а список недоступен: второе действие не начать.
+    check("files: while the action of a dialog runs the list cannot start another", !$("dialog[open]") && $(".files-screen .list").inert && Boolean($('[data-shell="cancel-operation"]')), `${Boolean($("dialog[open]"))} ${$(".files-screen .list").inert}`);
     const listings = fake.argsOf("list_remote_folder").length;
     await click('[data-shell="cancel-operation"]');
     await confirmYes();
-    fake.release("delete_remote_paths");
+    fake.release("rename_remote_path");
     const interrupted = await outcomeWith("Interrupted");
     check("operations: an interrupted action says it may have run", interrupted.includes("may have run") && text('[data-shell="operations"]').trim() !== "", interrupted);
     await until(() => fake.argsOf("list_remote_folder").length > listings && idle(), "the folder to be read again");
+    check("files: the dialog comes back after an interrupted action with what was typed", $('[data-files="name-input"]')?.value === "renamed.conf");
+    await click('[data-files="name-cancel"]');
     check("files: the selection survives the reread of the folder", $(`${fileRow("app.conf")} input`).checked && text('[data-files="selected"]').includes("app.conf"), text('[data-files="selected"]'));
     await click('[data-files-action="clear"]');
     check("operations: the screen reads its data again after an interruption", true);
@@ -1805,6 +1810,10 @@
     await page.click(at("name-submit"));
     await until(() => page.count(at("name-problem")) === 1 && server.busy() === 0, "the refusal of a taken name");
     check("files: a taken name is refused in the dialog, which keeps what was typed", page.text(at("name-problem")).includes("alpha") && page.value(at("name-input")) === "alpha" && server.argsOf("create_remote_folder").at(-1).path === "/srv/alpha", page.text(at("name-problem")));
+    await page.click('[data-shell="operations"]');
+    check("files: the list of operations names the refusal in words", page.texts("[data-result]").some((line) => line.includes("already taken") && line.includes("/srv/alpha")) && !page.texts("[data-result]").join(" ").includes("[object"), page.texts("[data-result]").join(" | "));
+    await page.click('[data-shell="clear-results"]');
+    if (page.count('[data-shell="close-operations"]')) await page.click('[data-shell="close-operations"]');
     const created = server.argsOf("create_remote_folder").length;
     await page.fill(at("name-input"), "a/b");
     await page.click(at("name-submit"));
@@ -1857,8 +1866,16 @@
     await page.click('[data-files-action="delete"]');
     await until(() => page.count('[data-shell="confirm"]') === 1, "the delete question");
     check("files: the delete question names the entries and what goes with them", ['"alpha"', '"Beta"', '"dead"', "everything in them", "what it points to stays", "cannot bring back"].every((part) => question().includes(part)), question());
+    // Вопрос о замене, пришедший от идущей загрузки, не подменяет открытый вопрос: щелчок по «Удалить» не должен стать согласием на замену.
+    server.entries["/srv/late.txt"] = {};
+    server.emit("tauri://drag-drop", { paths: ["/local/late.txt"] });
+    await pause(250);
+    check("files: a question of a background upload waits for the open question instead of replacing it", question().includes('"alpha"') && !question().includes("late.txt") && page.count('[data-shell="confirm"]') === 1, question());
+    await page.click('[data-shell="confirm-no"]');
+    await until(() => question().includes("/srv/late.txt"), "the replace question in its turn");
     await page.click('[data-shell="confirm-no"]');
     await pause(120);
+    delete server.entries["/srv/late.txt"];
     check("files: declining deletes nothing and keeps the selection", server.argsOf("delete_remote_paths").length === 0 && page.text(at("selected")) === "Entries selected: 3");
     server.next.delete_remote_paths = ({ paths }) => { delete server.entries[paths[0]]; return { done: 1, total: 3, skipped: [], stopped: server.fileFailure("permissionDenied", "/srv/Beta", "Permission denied") }; };
     await page.click('[data-files-action="delete"]');
@@ -1874,19 +1891,20 @@
     await clear();
 
     // Загрузка: один файл — одна передача; три занятых имени — три вопроса по одному.
+    const earlier = server.argsOf("upload_path").length;
     server.emit("tauri://drag-drop", { paths: ["/local/one.bin"] });
     await calm();
-    const dropped = server.argsOf("upload_path");
+    const dropped = server.argsOf("upload_path").slice(earlier);
     check("files: one dropped file is one upload into the open folder", dropped.length === 1 && dropped[0].remotePath === "/srv" && dropped[0].localPath === "/local/one.bin" && dropped[0].overwrite === false, JSON.stringify(dropped));
     const five = ["1", "2", "3", "4", "5"].map((name) => `/local/five-${name}.bin`);
     server.hold("upload_path");
     server.emit("tauri://drag-drop", { paths: five });
     await pause(150);
     // Пока сервер не ответил на первую, остальные ждут своей очереди, а не идут все сразу.
-    const waiting = server.argsOf("upload_path").length - 1;
+    const waiting = server.argsOf("upload_path").length - earlier - 1;
     server.release("upload_path");
     await calm();
-    const sent = server.argsOf("upload_path").slice(1).map((args) => args.localPath);
+    const sent = server.argsOf("upload_path").slice(earlier + 1).map((args) => args.localPath);
     check("files: five dropped files are uploaded one after another, in the order given", sent.join(" ") === five.join(" ") && waiting === 1 && page.count(at("notice")) === 0, `${sent.join(" ")} | ${waiting}`);
     const nextQuestion = async (name) => {
       await until(() => page.count('[data-shell="confirm"]') === 1 && question().includes(`/srv/${name}`), `the question about ${name}`);

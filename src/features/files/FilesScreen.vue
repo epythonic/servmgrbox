@@ -48,7 +48,19 @@ const editor = useEditor();
 const state = computed(() => store.stateOf(server.id));
 const chosen = computed(() => state.value.entries.filter((entry) => state.value.selected.has(entry.path)));
 /** Окно, открытое над экраном; `null`, если окна нет. */
-const dialog = ref<{ kind: "name"; task: NameTask } | { kind: "access"; entries: readonly FolderEntry[] } | null>(null);
+const dialog = ref<{ kind: "name"; id: number; task: NameTask } | { kind: "access"; id: number; entries: readonly FolderEntry[] } | null>(null);
+/** Номер открытия окна: у каждого открытия свой компонент, поля прежнего в него не попадают. */
+let dialogs = 0;
+
+/** Открывает окно имени: создание или переименование. */
+function askName(task: NameTask): void {
+  dialog.value = { kind: "name", id: (dialogs += 1), task };
+}
+
+/** Открывает окно прав и владельца для выбранных записей. */
+function askAccess(): void {
+  dialog.value = { kind: "access", id: (dialogs += 1), entries: chosen.value };
+}
 
 const edited = computed(() => editor.stateOf(server.id));
 const opening = computed(() => editor.openingOf(server.id));
@@ -89,7 +101,8 @@ const emptyText = computed(() => {
 
 <template>
   <div class="files-screen" :data-files-server="server.id">
-    <div class="list" :inert="edited !== null">
+    <!-- Пока открыт редактор или идёт действие окна (оно на это время скрыто), список недоступен: второе действие не начать. -->
+    <div class="list" :inert="edited !== null || dialog !== null">
       <ScreenHeader :title="t('sections.files')">
         <template #actions>
           <AppButton icon="refresh" :disabled="state.reading" data-files="refresh" @click="store.read(server.id)">{{ t("files.refresh") }}</AppButton>
@@ -103,7 +116,7 @@ const emptyText = computed(() => {
         @open="store.open(server.id, $event)"
         @hidden="store.setHidden(server.id, $event)"
         @search="store.search(server.id, $event)"
-        @create="dialog = { kind: 'name', task: { kind: $event, folder: state.path } }"
+        @create="askName({ kind: $event, folder: state.path })"
         @upload="chooseAndUpload(server.id, state.path, $event)"
       />
 
@@ -154,8 +167,8 @@ const emptyText = computed(() => {
             :entries="chosen"
             @edit="editor.open(server.id, $event.path)"
             @download="downloadEntries(server.id, chosen)"
-            @rename="dialog = { kind: 'name', task: { kind: 'rename', entry: $event } }"
-            @access="dialog = { kind: 'access', entries: chosen }"
+            @rename="askName({ kind: 'rename', entry: $event })"
+            @access="askAccess"
             @delete="deleteEntries(server.id, chosen)"
             @clear="store.selectAll(server.id, false)"
           />
@@ -171,9 +184,9 @@ const emptyText = computed(() => {
 
     <FileEditor v-if="edited" :server-id="server.id" :state="edited" />
 
-    <NameDialog v-if="dialog?.kind === 'name'" :server-id="server.id" :task="dialog.task" @close="dialog = null" />
-    <AccessDialog v-if="dialog?.kind === 'access'" :server-id="server.id" :entries="dialog.entries" @close="dialog = null" />
-    <PathPromptDialog v-if="pathPrompt" :prompt="pathPrompt" />
+    <NameDialog v-if="dialog?.kind === 'name'" :key="dialog.id" :server-id="server.id" :task="dialog.task" @close="dialog = null" />
+    <AccessDialog v-if="dialog?.kind === 'access'" :key="dialog.id" :server-id="server.id" :entries="dialog.entries" @close="dialog = null" />
+    <PathPromptDialog v-if="pathPrompt?.serverId === server.id" :prompt="pathPrompt" />
   </div>
 </template>
 

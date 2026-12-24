@@ -202,6 +202,43 @@ describe("file editor", () => {
     expect(editor.stateOf("a")).toBeNull();
   });
 
+  it("keeps the text out of reach while the version of the server is being read", async () => {
+    const { editor } = await setup();
+    let answer: (value: unknown) => void = () => undefined;
+    read = () => new Promise((resolve) => { answer = resolve; });
+    const reloading = editor.reload("a");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Набранное во время чтения пропало бы с ответом без вопроса: оно не принимается.
+    editor.type("a", "typed while reading\n");
+    expect(editor.stateOf("a")?.content).toBe("port=80\n");
+    answer({ content: "port=81\n", sha256: "sha-server", lineEnding: "lf" });
+    await reloading;
+    expect(editor.stateOf("a")).toMatchObject({ content: "port=81\n", sha256: "sha-server" });
+  });
+
+  it("does not bring back an editor that was closed while it was being reloaded", async () => {
+    const { editor } = await setup();
+    let answer: (value: unknown) => void = () => undefined;
+    read = () => new Promise((resolve) => { answer = resolve; });
+    const reloading = editor.reload("a");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await editor.close("a");
+    expect(editor.stateOf("a")).toBeNull();
+    answer({ content: "port=81\n", sha256: "sha-server", lineEnding: "lf" });
+    await reloading;
+    expect(editor.stateOf("a")).toBeNull();
+  });
+
+  it("names the reason of a refused save in words", async () => {
+    const { editor } = await setup();
+    write = () => { throw { kind: "fileFailed", reason: "tooLarge", path, detail: "" }; };
+    editor.type("a", "x\n");
+    await editor.save("a");
+    const notice = editor.stateOf("a")?.notice.join(" ") ?? "";
+    expect(notice).not.toContain("[object Object]");
+    expect(notice).toContain(path);
+  });
+
   it("closes with the session and reports a late outcome in the list of operations", async () => {
     const { editor, closeSession, operations } = await setup();
     let finish: (value: unknown) => void = () => undefined;

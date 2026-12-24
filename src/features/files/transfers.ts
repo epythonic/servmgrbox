@@ -24,6 +24,8 @@ const listedInQuestion = 8;
 
 /** Просьба ввести локальный путь вручную: системное окно выбора не открылось. */
 export interface PathPrompt {
+  /** Сервер, на экране которого спросили: на другом окно не показывается. */
+  serverId: string;
   title: string;
   label: string;
   placeholder: string;
@@ -35,7 +37,7 @@ export interface PathPrompt {
 export const pathPrompt = shallowRef<PathPrompt | null>(null);
 
 /** Спрашивает локальный путь текстом и ждёт ответа. */
-function askPath(kind: "uploadFile" | "uploadFolder" | "downloadFile" | "downloadFolder"): Promise<string | null> {
+function askPath(serverId: string, kind: "uploadFile" | "uploadFolder" | "downloadFile" | "downloadFolder"): Promise<string | null> {
   const { t } = i18n.global;
   const folder = kind === "uploadFolder" || kind === "downloadFolder";
   const home = platform === "windows" ? "C:\\Users\\name" : "~";
@@ -43,6 +45,7 @@ function askPath(kind: "uploadFile" | "uploadFolder" | "downloadFile" | "downloa
   pathPrompt.value?.answer(null);
   return new Promise((resolve) => {
     pathPrompt.value = {
+      serverId,
       title: t(`files.transfer.${kind}Title`),
       label: t(folder ? "files.transfer.localFolder" : "files.transfer.localFile"),
       placeholder: `${home}${separator}Downloads${folder ? "" : `${separator}archive.tar.gz`}`,
@@ -58,11 +61,11 @@ function askPath(kind: "uploadFile" | "uploadFolder" | "downloadFile" | "downloa
  * Выбирает локальные пути системным окном, а если оно не открылось — просит
  * путь текстом. `null` — пользователь ничего не выбрал.
  */
-async function choose<T>(pick: () => Promise<T | null>, kind: Parameters<typeof askPath>[0], fromText: (path: string) => T): Promise<T | null> {
+async function choose<T>(serverId: string, pick: () => Promise<T | null>, kind: Parameters<typeof askPath>[1], fromText: (path: string) => T): Promise<T | null> {
   try {
     return await pick();
   } catch {
-    const typed = await askPath(kind);
+    const typed = await askPath(serverId, kind);
     return typed === null ? null : fromText(typed);
   }
 }
@@ -144,8 +147,8 @@ export function uploadPaths(serverId: string, folder: string, localPaths: readon
 /** Спрашивает, что загрузить, и ставит загрузку в очередь. Назначение запоминается до окна выбора. */
 export async function chooseAndUpload(serverId: string, folder: string, kind: "files" | "folder"): Promise<void> {
   const picked = kind === "files"
-    ? await choose(pickFiles, "uploadFile", (path) => [path])
-    : await choose(async () => { const path = await pickFolder(); return path === null ? null : [path]; }, "uploadFolder", (path) => [path]);
+    ? await choose(serverId, pickFiles, "uploadFile", (path) => [path])
+    : await choose(serverId, async () => { const path = await pickFolder(); return path === null ? null : [path]; }, "uploadFolder", (path) => [path]);
   if (picked) uploadPaths(serverId, folder, picked);
 }
 
@@ -169,11 +172,11 @@ export async function downloadEntries(serverId: string, entries: readonly Folder
   /** Локальное назначение записи: для папки — каталог, в котором она появится. */
   let targetOf: (entry: FolderEntry) => string;
   if (entries.length === 1 && !isFolder(single)) {
-    const target = await choose(() => pickSaveTarget(single.name), "downloadFile", (path) => path);
+    const target = await choose(serverId, () => pickSaveTarget(single.name), "downloadFile", (path) => path);
     if (target === null) return;
     targetOf = () => target;
   } else {
-    const folder = await choose(pickFolder, "downloadFolder", (path) => path);
+    const folder = await choose(serverId, pickFolder, "downloadFolder", (path) => path);
     if (folder === null) return;
     targetOf = (entry) => (isFolder(entry) ? folder : localChild(folder, entry.name));
   }
