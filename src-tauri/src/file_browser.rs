@@ -587,7 +587,7 @@ pub fn change_access(
                     let stat = sftp
                         .lstat(path)
                         .map_err(|error| FileFailure::from_sftp(&error, path))?;
-                    Some(mode).filter(|_| entry_kind(stat.perm) != EntryKind::Symlink)
+                    (entry_kind(stat.perm) != EntryKind::Symlink).then_some(mode)
                 }
                 None => None,
             };

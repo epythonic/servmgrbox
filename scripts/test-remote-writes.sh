@@ -27,9 +27,10 @@ for image in alpine:3 "$debian_image"; do
     echo
     echo "== $(basename "$scenarios") on $image"
     # Сценарии без /proc сами закрывают его пустой файловой системой, для
-    # этого контейнеру нужно право монтировать.
+    # этого контейнеру нужно право монтировать. Профиль AppArmor, который Docker
+    # ставит на Ubuntu, запрещает монтирование и с этим правом.
     extra=
-    case "$scenarios" in *noproc-scenarios.sh) extra="--cap-add SYS_ADMIN" ;; esac
+    case "$scenarios" in *noproc-scenarios.sh) extra="--cap-add SYS_ADMIN --security-opt apparmor=unconfined" ;; esac
     # shellcheck disable=SC2086
     docker run --rm --network none $extra --tmpfs /small:size=64k,mode=1777 \
       -v "$root/src-tauri/src/scripts:/scripts:ro" \
