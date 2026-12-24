@@ -2512,6 +2512,27 @@ pub(crate) mod live_tests {
         Some((live, server.id, turn))
     }
 
+    /// Очередь к `sbx-debian-firewalld`: тесты запускают на нём firewalld и
+    /// меняют его правила.
+    static FIREWALLD_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Сервер с firewalld. `None` — сервера нет: ему нужен Docker, который
+    /// умеет запускать systemd в контейнере.
+    pub(crate) fn firewalld_server() -> Option<(Live, String, std::sync::MutexGuard<'static, ()>)> {
+        if TcpStream::connect(("127.0.0.1", 2227)).is_err() {
+            eprintln!(
+                "SKIPPED: start sbx-debian-firewalld with ./scripts/alpine-ssh-test-servers.sh up-firewalld"
+            );
+            return None;
+        }
+        let turn = FIREWALLD_SERVER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = Live::new();
+        let server = live.trusted_server(2227);
+        Some((live, server.id, turn))
+    }
+
     /// Хранилище с профилем `sbx-alpine-fw` и его идентификатор.
     pub(crate) fn fw_server() -> (Live, String) {
         let live = Live::new();

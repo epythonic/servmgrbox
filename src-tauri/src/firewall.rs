@@ -12,8 +12,10 @@
 
 mod enable;
 mod host;
+mod rules;
+mod state;
 
-use crate::models::{FirewallActionResult, FirewallEnablePlan, FirewallSnapshot};
+use crate::models::{FirewallActionResult, FirewallEnablePlan, FirewallSnapshot, FirewallState};
 use crate::ssh::{command_error, quote_shell, with_client};
 use crate::storage::Store;
 use enable::{current_ssh_port, enable, plan};
@@ -29,12 +31,8 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 /// пользователя его там может не быть, а `ufw` лежит именно в нём.
 const DETECT: &str = "PATH=$PATH:/usr/sbin:/sbin; if command -v ufw >/dev/null 2>&1; then echo ufw; elif command -v firewall-cmd >/dev/null 2>&1; then echo firewalld; fi";
 
-/// Поддерживаемый файрвол.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Provider {
-    Ufw,
-    Firewalld,
-}
+/// Поддерживаемый файрвол: под этим именем его знает весь модуль.
+pub(crate) use crate::models::FirewallProvider as Provider;
 
 impl Provider {
     /// Имя, под которым файрвол знают скрипт и интерфейс.
@@ -384,6 +382,23 @@ pub fn snapshot(
     })
 }
 
+/// Файрвол сервера для экрана: какой установлен, включён ли, его правила и
+/// порт SSH-соединения. Правила читаются от root; без него состояние
+/// неизвестно, и ответ говорит почему. На сервере ничего не меняет.
+pub fn read(
+    store: &Store,
+    server_id: &str,
+    operation_id: Option<&str>,
+) -> Result<FirewallState, String> {
+    with_client(store, server_id, operation_id, |client, profile| {
+        state::read(&mut SshHost {
+            client,
+            profile,
+            store,
+        })
+    })
+}
+
 /// План включения файрвола для показа пользователю. Нужен root, на сервере
 /// ничего не меняет.
 pub fn enable_plan(
@@ -428,7 +443,10 @@ pub fn action(
 mod tests {
     use super::*;
     use crate::firewall::host::testing::{Fake, LiveHost, LIVE_ADDRESS};
-    use crate::models::{ServerProfile, SshPortSource};
+    use crate::models::{
+        Firewall, FirewallGap, RuleAction, RuleScope, ServerProfile, SshAccess, SshPort,
+        SshPortSource, UnlistedPorts,
+    };
     use crate::ssh::SshClient;
     use crate::sudo::run_root_script;
     use enable::{valid_rollback_dir, ENABLE_SCRIPT};
@@ -728,6 +746,180 @@ mod tests {
             .expect("a new connection works again after the rollback");
 
         host.sh("ufw --force reset >/dev/null 2>&1");
+    }
+
+    /// Прочитанный файрвол сервера; тест падает, если состояние неизвестно.
+    fn live_firewall(store: &Store, server_id: &str) -> Firewall {
+        match read(store, server_id, None).unwrap() {
+            FirewallState::Read { firewall } => *firewall,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Профиль пользователя тестового сервера с паролем sudo или без него.
+    /// Ключ сервера уже записан: до этого сохранён профиль root.
+    fn live_user(store: &Store, port: u16, user: &str, sudo_password: Option<&str>) -> String {
+        let mut draft = serde_json::json!({
+            "name": format!("{user} {sudo_password:?}"), "host": "127.0.0.1", "username": user,
+            "port": port, "password": "servmgrbox123",
+        });
+        if let Some(password) = sudo_password {
+            draft["sudoPassword"] = password.into();
+        }
+        store
+            .save_server(&serde_json::from_value(draft).unwrap())
+            .unwrap()
+            .id
+    }
+
+    /// Идентификаторы правил по порядку.
+    fn ids(firewall: &Firewall) -> Vec<&str> {
+        firewall.rules.iter().map(|rule| rule.id.as_str()).collect()
+    }
+
+    /// На сервере с UFW: правила выключенного файрвола прочитаны; root, sudo
+    /// без пароля и с паролем видят одно и то же; без пароля sudo и с
+    /// неверным паролем состояние неизвестно, а не «выключен».
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_state_of_ufw_is_read_for_every_kind_of_user() {
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
+        let (live, root) = crate::ssh::live_tests::fw_server();
+        let sh = |command: &str| {
+            with_client(&live.store, &root, None, |client, _| {
+                client.exec_ok(command)
+            })
+            .unwrap()
+        };
+        sh("ufw --force reset >/dev/null 2>&1; ufw default deny incoming >/dev/null 2>&1; true");
+
+        let empty = live_firewall(&live.store, &root);
+        assert_eq!(empty.provider, Provider::Ufw);
+        assert!(!empty.enabled && !empty.other && empty.rules.is_empty());
+        assert_eq!(empty.unlisted, UnlistedPorts::Deny);
+        // Снаружи сервер слушает 2224, но sshd принял соединение на 22.
+        assert_eq!(
+            empty.ssh,
+            SshPort {
+                port: 22,
+                source: SshPortSource::Connection,
+                access: SshAccess::Closed
+            }
+        );
+
+        sh("ufw allow 22/tcp >/dev/null && ufw allow from 10.0.0.0/8 to any port 5432 proto tcp >/dev/null && ufw limit 2222/tcp comment 'second ssh' >/dev/null");
+        let rules = [
+            "allow 22/tcp",
+            "allow from 10.0.0.0/8 to any port 5432 proto tcp",
+            "limit 2222/tcp",
+        ];
+        let listed = live_firewall(&live.store, &root);
+        assert!(
+            !listed.enabled,
+            "the rules are read while the firewall is off"
+        );
+        assert_eq!(ids(&listed), rules);
+        assert_eq!(listed.rules[2].comment.as_deref(), Some("second ssh"));
+        assert!(listed.rules[0].opens_ssh && !listed.rules[1].opens_ssh);
+        assert_eq!(
+            listed.ssh.access,
+            SshAccess::Rules {
+                ids: vec!["allow 22/tcp".to_string()]
+            }
+        );
+
+        for (user, password) in [("fwadmin", None), ("fwpass", Some("servmgrbox123"))] {
+            let server = live_user(&live.store, 2224, user, password);
+            assert_eq!(ids(&live_firewall(&live.store, &server)), rules, "{user}");
+        }
+        for (password, reason) in [
+            (None, FirewallGap::PasswordMissing),
+            (Some("not-the-password"), FirewallGap::PasswordRejected),
+        ] {
+            let server = live_user(&live.store, 2224, "fwpass", password);
+            match read(&live.store, &server, None).unwrap() {
+                FirewallState::Unknown {
+                    installed,
+                    reason: found,
+                    ..
+                } => {
+                    assert_eq!(installed, [Provider::Ufw]);
+                    assert_eq!(found, reason);
+                }
+                other => panic!("{password:?}: {other:?}"),
+            }
+        }
+        sh("ufw --force reset >/dev/null 2>&1; true");
+    }
+
+    /// На сервере с firewalld: остановленный читается из постоянных настроек,
+    /// у работающего отмечены правила, которые есть только в одних; без прав
+    /// состояние неизвестно.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_state_of_firewalld_is_read() {
+        let Some((live, root, _turn)) = crate::ssh::live_tests::firewalld_server() else {
+            return;
+        };
+        let sh = |command: &str| {
+            with_client(&live.store, &root, None, |client, _| {
+                client.exec_ok(command)
+            })
+            .unwrap()
+        };
+        sh("systemctl stop firewalld; rm -f /etc/firewalld/zones/*; true");
+
+        let stopped = live_firewall(&live.store, &root);
+        assert_eq!(stopped.provider, Provider::Firewalld);
+        assert!(!stopped.enabled);
+        assert_eq!(stopped.unlisted, UnlistedPorts::Deny);
+        assert_eq!(stopped.zone.as_ref().unwrap().name, "public");
+        assert_eq!(ids(&stopped), ["service dhcpv6-client", "service ssh"]);
+        assert!(stopped
+            .rules
+            .iter()
+            .all(|rule| rule.parsed && rule.scope == RuleScope::Both));
+        assert_eq!(
+            stopped.ssh.access,
+            SshAccess::Rules {
+                ids: vec!["service ssh".to_string()]
+            }
+        );
+
+        sh("systemctl start firewalld && firewall-cmd --add-port=9090/tcp && firewall-cmd --permanent --add-port=7000/tcp && firewall-cmd --add-rich-rule='rule port port=\"8081\" protocol=\"tcp\" reject'");
+        let running = live_firewall(&live.store, &root);
+        assert!(running.enabled);
+        let scopes: Vec<(&str, RuleScope)> = running
+            .rules
+            .iter()
+            .map(|rule| (rule.id.as_str(), rule.scope))
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                ("service dhcpv6-client", RuleScope::Both),
+                ("service ssh", RuleScope::Both),
+                ("port 9090/tcp", RuleScope::Runtime),
+                (
+                    "rule port port=\"8081\" protocol=\"tcp\" reject",
+                    RuleScope::Runtime
+                ),
+                ("port 7000/tcp", RuleScope::Permanent),
+            ]
+        );
+        assert_eq!(running.rules[3].action, RuleAction::Reject);
+        assert!(running.rules[3].parsed);
+
+        let admin = live_user(&live.store, 2227, "fwadmin", None);
+        assert_eq!(ids(&live_firewall(&live.store, &admin)).len(), 5);
+        let plain = live_user(&live.store, 2227, "plain", None);
+        match read(&live.store, &plain, None).unwrap() {
+            FirewallState::Unknown { installed, .. } => {
+                assert_eq!(installed, [Provider::Firewalld]);
+            }
+            other => panic!("a user without rights: {other:?}"),
+        }
+        sh("systemctl stop firewalld; rm -f /etc/firewalld/zones/*; true");
     }
 
     /// Хранилище и профиль пользователя тестового сервера. Пароль sudo

@@ -741,6 +741,21 @@ fn get_firewall(
     )?)
 }
 
+/// Файрвол сервера, его правила и то, открыт ли порт SSH-соединения. Без
+/// прав root отвечает, что состояние неизвестно, а не ошибкой.
+#[tauri::command(async)]
+fn read_firewall(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<FirewallState, AppError> {
+    Ok(firewall::read(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
 /// План включения файрвола: порт SSH и правило, которое будет добавлено.
 /// На сервере ничего не меняет.
 #[tauri::command(async)]
@@ -2091,6 +2106,7 @@ pub fn run() {
             read_compose_project,
             run_compose_action,
             get_firewall,
+            read_firewall,
             firewall_enable_plan,
             firewall_action,
             list_authorized_keys,

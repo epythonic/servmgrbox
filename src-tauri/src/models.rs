@@ -1321,6 +1321,183 @@ pub enum FirewallActionResult {
     },
 }
 
+/// Файрвол, с которым умеет работать приложение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FirewallProvider {
+    Ufw,
+    Firewalld,
+}
+
+/// Что удалось узнать о файрволе сервера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum FirewallState {
+    /// Состояние и правила прочитаны.
+    Read { firewall: Box<Firewall> },
+    /// Файрвол установлен, но его состояние прочитать не удалось. Это не
+    /// значит, что он выключен.
+    Unknown {
+        installed: Vec<FirewallProvider>,
+        reason: FirewallGap,
+        /// Ответ сервера, если он есть.
+        detail: String,
+    },
+    /// Ни UFW, ни firewalld на сервере нет.
+    Absent,
+}
+
+/// Почему состояние файрвола неизвестно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FirewallGap {
+    /// Файрвол отвечает только root, а прав нет.
+    NeedsRoot,
+    /// sudo просит пароль, а в подключении он не сохранён.
+    PasswordMissing,
+    /// sudo не принял сохранённый пароль.
+    PasswordRejected,
+    /// Программа файрвола ответила ошибкой.
+    Failed,
+}
+
+/// Файрвол сервера и его правила.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Firewall {
+    pub provider: FirewallProvider,
+    /// Установлен и второй файрвол; показан работающий.
+    pub other: bool,
+    pub enabled: bool,
+    pub unlisted: UnlistedPorts,
+    pub ssh: SshPort,
+    /// Зона firewalld, в которую попадает SSH-соединение. У UFW зон нет.
+    pub zone: Option<FirewallZone>,
+    pub rules: Vec<FirewallRule>,
+}
+
+/// Что файрвол делает с входящими соединениями на порты, которых нет в
+/// правилах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnlistedPorts {
+    Allow,
+    Deny,
+    Unknown,
+}
+
+/// Порт текущего SSH-соединения и то, чем он открыт.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshPort {
+    pub port: u16,
+    pub source: SshPortSource,
+    pub access: SshAccess,
+}
+
+/// Открыт ли порт SSH-соединения правилами файрвола. Адрес источника правила
+/// с адресом клиента не сверяется.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SshAccess {
+    /// Открыт этими правилами.
+    Rules { ids: Vec<String> },
+    /// Правила для порта нет, но всё неназванное разрешено.
+    Policy,
+    /// Правила нет или порт запрещён.
+    Closed,
+    /// Есть правила, которые приложение не разобрало.
+    Unknown,
+}
+
+/// Зона firewalld, правила которой показаны.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallZone {
+    pub name: String,
+    /// Остальные действующие зоны сервера.
+    pub others: Vec<String>,
+}
+
+/// Правило файрвола.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallRule {
+    /// Правило словами файрвола без комментария; по нему оно ищется перед
+    /// удалением.
+    pub id: String,
+    pub comment: Option<String>,
+    pub action: RuleAction,
+    pub direction: RuleDirection,
+    /// Порты назначения в записи файрвола: `22`, `80,443`, `1000:2000`.
+    pub ports: Option<String>,
+    /// `tcp`, `udp`, `any` или другое имя протокола.
+    pub protocol: String,
+    /// Профиль приложения UFW или служба firewalld.
+    pub service: Option<RuleService>,
+    /// Откуда: адрес или сеть. Без него правило действует для всех.
+    pub source: Option<String>,
+    /// Адрес сервера, для которого действует правило.
+    pub destination: Option<String>,
+    pub interface: Option<String>,
+    pub scope: RuleScope,
+    /// Приложение разобрало правило; иначе известен только его текст.
+    pub parsed: bool,
+    /// Приложение может удалить правило.
+    pub removable: bool,
+    /// Разрешающее входящее правило, которое называет порт SSH-соединения.
+    pub opens_ssh: bool,
+}
+
+/// Что правило делает с соединением.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleAction {
+    Allow,
+    Deny,
+    Reject,
+    /// Разрешает, но ограничивает частоту соединений.
+    Limit,
+    Other,
+}
+
+/// К каким соединениям относится правило.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleDirection {
+    In,
+    Out,
+    Forward,
+}
+
+/// В каких настройках firewalld записано правило. У UFW всегда `both`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleScope {
+    Both,
+    /// Только в работающих: исчезнет после перезапуска firewalld.
+    Runtime,
+    /// Только в постоянных: начнёт действовать после перезапуска.
+    Permanent,
+}
+
+/// Профиль приложения или служба и порты, которые она называет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleService {
+    pub name: String,
+    /// Порты с протоколом: `22/tcp`, `80,443/tcp`.
+    pub ports: Vec<String>,
+}
+
 /// Программа, которая принимает SSH-соединения сервера. Узнаётся из её
 /// приветствия.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

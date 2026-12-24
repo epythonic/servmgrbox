@@ -3,11 +3,21 @@
 
 use super::enable::ENABLE_SCRIPT;
 use super::SCRIPT_TIMEOUT;
-use crate::models::ServerProfile;
-use crate::ssh::{command_error, ExecOutput, SshClient};
+use crate::models::{FirewallGap, ServerProfile};
+use crate::ssh::{command_error, is_control_error, ExecOutput, SshClient};
 use crate::storage::Store;
-use crate::sudo::{execute_privileged, run_root_script};
+use crate::sudo::{
+    execute_privileged, execute_privileged_posix_script_bounded, root_access, root_method,
+    run_root_script, RootMethod, PASSWORD_MISSING, PASSWORD_REJECTED,
+};
 use std::time::Duration;
+
+/// Скрипт, который читает состояние файрвола; тот же файл проверяют сценарии
+/// в `scripts/firewall/`.
+pub(super) const STATE_SCRIPT: &str = include_str!("../scripts/firewall_state.sh");
+
+/// Больше этого скрипт состояния не печатает: правила и профили приложений.
+const STATE_LIMIT: usize = 512 * 1024;
 
 /// Сервер глазами этого модуля. Отделяет решения от SSH, чтобы исходы
 /// включения проверялись на подставном сервере.
@@ -28,6 +38,13 @@ pub(crate) trait Host {
     /// подключение, и запускает скрипт включения по нему. Ошибка, если
     /// соединение не открылось.
     fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
+    /// Почему команды от root недоступны; `None`, если доступны. Ничего не
+    /// выполняет от root и не считается сбоем: так узнаётся, что состояние
+    /// файрвола неизвестно.
+    fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String>;
+    /// Запускает от root скрипт состояния. Он только читает; отмена
+    /// операции его прерывает.
+    fn state(&mut self, arguments: &[&str]) -> Result<String, String>;
     /// Порт из профиля сервера: запасной ответ на вопрос о порте SSH.
     fn profile_port(&self) -> u16;
     /// Отмечает, что дальше идёт изменение, исход которого надо сообщить
@@ -98,6 +115,35 @@ impl Host for SshHost<'_> {
         output
     }
 
+    fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {
+        if root_method(self.client)? != RootMethod::NeedsPassword {
+            return Ok(None);
+        }
+        match root_access(self.client, self.profile, self.store) {
+            Ok(_) => Ok(None),
+            Err(error) if is_control_error(&error) => Err(error),
+            // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
+            Err(error) if error == PASSWORD_MISSING => {
+                Ok(Some((FirewallGap::PasswordMissing, String::new())))
+            }
+            Err(error) if error == PASSWORD_REJECTED => {
+                Ok(Some((FirewallGap::PasswordRejected, String::new())))
+            }
+            Err(error) => Ok(Some((FirewallGap::NeedsRoot, error))),
+        }
+    }
+
+    fn state(&mut self, arguments: &[&str]) -> Result<String, String> {
+        execute_privileged_posix_script_bounded(
+            self.client,
+            self.profile,
+            self.store,
+            STATE_SCRIPT,
+            arguments,
+            STATE_LIMIT,
+        )
+    }
+
     fn profile_port(&self) -> u16 {
         self.profile.port
     }
@@ -131,6 +177,10 @@ pub(crate) mod testing {
         pub(crate) fresh: VecDeque<Result<ExecOutput, String>>,
         /// Ошибка, которой отвечает любая команда от root.
         pub(crate) root_error: Option<&'static str>,
+        /// Почему root недоступен.
+        pub(crate) gap: Option<(FirewallGap, String)>,
+        /// Ответ скрипта состояния; слово `MARK` заменяется меткой запуска.
+        pub(crate) state: String,
         pub(crate) committed: bool,
     }
 
@@ -171,6 +221,10 @@ pub(crate) mod testing {
                 let code = if self.ssh_connection.is_empty() { 1 } else { 0 };
                 return Ok(output(code, self.ssh_connection, ""));
             }
+            if command.contains("connection $SSH_CONNECTION") {
+                let look = format!("{}\nconnection {}\n", self.provider, self.ssh_connection);
+                return Ok(output(0, &look, ""));
+            }
             Ok(output(0, self.provider, ""))
         }
 
@@ -202,6 +256,20 @@ pub(crate) mod testing {
             self.fresh
                 .pop_front()
                 .unwrap_or_else(|| Err("connection refused".to_string()))
+        }
+
+        fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {
+            self.calls.push("gap".to_string());
+            Ok(self.gap.clone())
+        }
+
+        fn state(&mut self, arguments: &[&str]) -> Result<String, String> {
+            self.calls
+                .push(format!("state {}", arguments[1..].join(" ")));
+            if let Some(error) = self.root_error {
+                return Err(error.to_string());
+            }
+            Ok(self.state.replace("MARK", arguments[0]))
         }
 
         fn profile_port(&self) -> u16 {
@@ -309,6 +377,15 @@ pub(crate) mod testing {
                 arguments,
                 SCRIPT_TIMEOUT,
             )
+        }
+
+        fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {
+            Ok(None)
+        }
+
+        fn state(&mut self, arguments: &[&str]) -> Result<String, String> {
+            self.client
+                .exec_posix_script_bounded(STATE_SCRIPT, arguments, STATE_LIMIT)
         }
 
         fn profile_port(&self) -> u16 {
