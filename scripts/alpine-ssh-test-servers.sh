@@ -6,6 +6,7 @@
 #   ./scripts/alpine-ssh-test-servers.sh up            # создать все серверы и проверить вход
 #   ./scripts/alpine-ssh-test-servers.sh up-firewall   # пересоздать только сервер с файрволом
 #   ./scripts/alpine-ssh-test-servers.sh up-systemd    # пересоздать только сервер с systemd
+#   ./scripts/alpine-ssh-test-servers.sh up-docker     # создать сервер с настоящим Docker
 #   ./scripts/alpine-ssh-test-servers.sh stop          # остановить, контейнеры остаются
 #   ./scripts/alpine-ssh-test-servers.sh start         # запустить остановленные
 #   ./scripts/alpine-ssh-test-servers.sh down          # остановить и удалить
@@ -23,6 +24,11 @@
 #                          scripts/debian-systemd/. Нужен Docker, который знает
 #                          writable-cgroups (проверено на 29.10); без него
 #                          остальные серверы работают.
+#   sbx-docker             порт 2226. Настоящий Docker внутри контейнера, для
+#                          тестов раздела «Контейнеры». Ему нужен --privileged,
+#                          то есть почти полный доступ к Docker этого
+#                          компьютера, поэтому `up` его не создаёт. Контейнеров
+#                          разработчика он не видит.
 #
 # Вход: localhost, пользователь root, пароль servmgrbox123. На первых трёх есть
 # ещё cshuser с оболочкой tcsh и тем же паролем. Вручную:
@@ -136,6 +142,32 @@ up_systemd() {
   fi
 }
 
+# Сервер с настоящим Docker. Образ alpine:3 копируется внутрь с этого
+# компьютера, чтобы тестам не нужна была сеть. TLS выключен: служба слушает только
+# свой сокет.
+DOCKER_NAME="sbx-docker"
+DOCKER_PORT=2226
+
+up_docker() {
+  docker rm -f -v "$DOCKER_NAME" >/dev/null 2>&1 || true
+  docker run -d --privileged --name "$DOCKER_NAME" -p "127.0.0.1:${DOCKER_PORT}:22" \
+    -e DOCKER_TLS_CERTDIR= --entrypoint /bin/sh docker:dind \
+    -c "[ -e /ready ] || { $(setup_cmd) && touch /ready; } || exit 1; rm -f /var/run/docker.pid; dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock >/var/log/dockerd.log 2>&1 & exec /usr/sbin/sshd -D -e" >/dev/null
+  local tries=0
+  until docker exec "$DOCKER_NAME" sh -c 'docker info && [ -e /ready ]' >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 60 ]; then
+      echo "  [--] $DOCKER_NAME did not start:" >&2
+      docker exec "$DOCKER_NAME" tail -5 /var/log/dockerd.log >&2 || docker logs --tail 5 "$DOCKER_NAME" >&2
+      return 1
+    fi
+    sleep 1
+  done
+  docker image inspect alpine:3 >/dev/null 2>&1 || docker pull -q alpine:3 >/dev/null
+  docker save alpine:3 | docker exec -i "$DOCKER_NAME" docker load >/dev/null
+  echo "  [ok] $DOCKER_NAME  →  localhost:${DOCKER_PORT}  (Docker, --privileged)"
+}
+
 cmd_up() {
   command -v docker >/dev/null || { echo "ERROR: docker not found" >&2; exit 1; }
   docker info >/dev/null 2>&1 || { echo "ERROR: docker daemon not running" >&2; exit 1; }
@@ -160,7 +192,7 @@ cmd_up() {
 # existing: те из серверов, которые созданы
 existing() {
   local server
-  for server in sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME"; do
+  for server in sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME" "$DOCKER_NAME"; do
     if docker container inspect "$server" >/dev/null 2>&1; then echo "$server"; fi
   done
 }
@@ -174,12 +206,13 @@ for_existing() {
   docker "$@" $servers
 }
 
-cmd_down() { for_existing rm -f; }
+# -v убирает и безымянный том сервера с Docker: в нём лежат его образы.
+cmd_down() { for_existing rm -f -v; }
 cmd_stop() { for_existing stop; }
 cmd_start() { for_existing start; }
 
 cmd_status() {
-  docker ps -a --filter "name=sbx-alpine" --filter "name=$SYSTEMD_NAME" \
+  docker ps -a --filter "name=sbx-alpine" --filter "name=$SYSTEMD_NAME" --filter "name=$DOCKER_NAME" \
     --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 }
 
@@ -214,12 +247,13 @@ case "$cmd" in
   up)     cmd_up ;;
   up-firewall) up_firewall ;;
   up-systemd) up_systemd ;;
+  up-docker) up_docker ;;
   down)   cmd_down ;;
   stop)   cmd_stop ;;
   start)  cmd_start ;;
   status) cmd_status ;;
   test)   cmd_test ;;
   logs)   shift; cmd_logs "${1:-}" ;;
-  help|-h|--help) sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "Unknown command: $cmd (see '$0 help')" >&2; exit 1 ;;
 esac
