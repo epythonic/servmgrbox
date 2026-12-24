@@ -14,6 +14,7 @@
 //! Это общий слой: разделы приложения (редактор, загрузка, SSH-ключи, cron)
 //! пишут на сервер только через него.
 
+use crate::models::WriteRefusal;
 use crate::ssh::{
     ensure_not_cancelled, posix_script_command, sanitize_remote_message, SshClient,
     LONG_COMMAND_TIMEOUT,
@@ -91,7 +92,11 @@ pub(crate) enum ReplaceOutcome {
     /// Указано `Expected::Absent`, но файл существует. Ничего не изменено.
     Exists,
     /// Запись отклонена или не удалась до того, как файл был затронут.
-    Refused { message: String },
+    /// `reason` назначен по коду выхода скрипта, `message` — его объяснение.
+    Refused {
+        reason: WriteRefusal,
+        message: String,
+    },
     /// Запись оборвалась посередине, прежнее содержимое возвращено. Копия
     /// оставлена на сервере по пути `backup`.
     Restored { backup: String },
@@ -417,12 +422,15 @@ pub(crate) fn interpret(status: i32, stdout: &str, stderr: &str) -> ReplaceOutco
             }
         }
         (11, _) => ReplaceOutcome::Refused {
+            reason: WriteRefusal::MissingProgram,
             message: said("The server is missing a program needed to write files safely"),
         },
         (12, _) => ReplaceOutcome::Refused {
+            reason: WriteRefusal::UploadIncomplete,
             message: said("The upload did not arrive whole"),
         },
         (13, _) => ReplaceOutcome::Refused {
+            reason: WriteRefusal::BackupFailed,
             message: said("Could not save a backup copy before writing"),
         },
         (14, backup) if !backup.is_empty() => ReplaceOutcome::Restored {
@@ -432,10 +440,12 @@ pub(crate) fn interpret(status: i32, stdout: &str, stderr: &str) -> ReplaceOutco
             backup: sanitize_remote_message(backup),
         },
         (16, _) => ReplaceOutcome::Refused {
+            reason: WriteRefusal::NotWritten,
             message: said("The file could not be written"),
         },
         // Оболочка отвергла скрипт, не выполнив из него ничего.
         (2, "") => ReplaceOutcome::Refused {
+            reason: WriteRefusal::ScriptRejected,
             message: "The server could not run the write script".to_string(),
         },
         _ => ReplaceOutcome::Unknown {
@@ -457,7 +467,9 @@ pub(crate) fn write_failure(path: &Path, outcome: &ReplaceOutcome) -> Option<Str
             format!("{path} was deleted on the server, so it was not written")
         }
         ReplaceOutcome::Exists => format!("{path} already exists on the server"),
-        ReplaceOutcome::Refused { message } => format!("{path} was not written: {message}"),
+        ReplaceOutcome::Refused { message, .. } => {
+            format!("{path} was not written: {message}")
+        }
         ReplaceOutcome::Restored { backup } => format!(
             "Writing {path} failed part-way and its previous content was put back. A copy of it was left at {backup}"
         ),
@@ -860,15 +872,30 @@ mod tests {
                 current: Some(SUM.to_string())
             }
         );
-        for status in [11, 12, 13, 16] {
+        // Причину отказа называет код выхода, а текст остаётся объяснением:
+        // в нём могут стоять слова другой причины.
+        for (status, reason) in [
+            (11, WriteRefusal::MissingProgram),
+            (12, WriteRefusal::UploadIncomplete),
+            (13, WriteRefusal::BackupFailed),
+            (16, WriteRefusal::NotWritten),
+        ] {
             assert_eq!(
-                interpret(status, "", "why\n"),
+                interpret(status, "", "The upload did not arrive whole\n"),
                 ReplaceOutcome::Refused {
-                    message: "why".to_string()
+                    reason,
+                    message: "The upload did not arrive whole".to_string()
                 },
                 "status {status}"
             );
         }
+        assert!(matches!(
+            interpret(2, "", "sh: syntax error"),
+            ReplaceOutcome::Refused {
+                reason: WriteRefusal::ScriptRejected,
+                ..
+            }
+        ));
         assert_eq!(
             interpret(14, "/srv/.f.bak\n", ""),
             ReplaceOutcome::Restored {
@@ -931,6 +958,7 @@ mod tests {
         assert_eq!(
             outcome,
             ReplaceOutcome::Refused {
+                reason: WriteRefusal::NotWritten,
                 message: "{}".to_string()
             }
         );
@@ -1744,7 +1772,7 @@ pub(crate) mod live_tests {
         )
         .unwrap();
         assert!(
-            matches!(&outcome, ReplaceOutcome::Refused { message } if message.contains("symbolic link")),
+            matches!(&outcome, ReplaceOutcome::Refused { message, .. } if message.contains("symbolic link")),
             "{outcome:?}"
         );
         assert_eq!(sh(&mut client, &format!("readlink {dir}/link")), "real");

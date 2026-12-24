@@ -345,6 +345,117 @@ pub struct RemotePathRequest {
     pub limit: usize,
 }
 
+/// Вид записи папки по её собственным свойствам: ссылка остаётся ссылкой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    /// Сокет, канал, устройство.
+    Other,
+}
+
+/// Что лежит на том конце символической ссылки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkEnd {
+    Directory,
+    File,
+    /// Ссылка ведёт на путь, которого нет или который нельзя прочитать.
+    Broken,
+}
+
+/// Куда ведёт символическая ссылка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkTarget {
+    /// Текст ссылки как он записан на сервере, без разворачивания.
+    pub target: String,
+    pub end: LinkEnd,
+}
+
+/// Запись папки сервера. Чего сервер не сообщил, того в записи нет: интерфейс
+/// показывает «нет данных», а не ноль.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: EntryKind,
+    pub size_bytes: Option<u64>,
+    /// Время изменения, секунды Unix.
+    pub modified_at: Option<i64>,
+    /// Права: младшие двенадцать бит режима, с setuid, setgid и sticky.
+    pub mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    /// Имя владельца; `None`, если сервер такого номера не знает.
+    pub owner: Option<String>,
+    pub group: Option<String>,
+    pub hidden: bool,
+    /// Есть только у ссылок на отданной странице.
+    pub link: Option<LinkTarget>,
+}
+
+/// Столбец, по которому упорядочен список папки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderSort {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+/// Какую страницу папки показать.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRequest {
+    pub path: String,
+    #[serde(default)]
+    pub show_hidden: bool,
+    #[serde(default)]
+    pub sort: FolderSort,
+    #[serde(default)]
+    pub descending: bool,
+    /// Часть имени, без учёта регистра; пустая строка — все записи.
+    #[serde(default)]
+    pub filter: String,
+    #[serde(default)]
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// Страница папки и счёт по всей папке.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderPage {
+    pub items: Vec<FolderEntry>,
+    pub has_more: bool,
+    /// Сколько записей подходит под показ скрытых и поиск.
+    pub total: usize,
+    /// Сколько скрытых записей в папке, показаны они или нет.
+    pub hidden_count: usize,
+    /// Папка больше предела чтения: порядок и счёт относятся к прочитанной части.
+    pub truncated: bool,
+}
+
+/// Чем кончилось действие над несколькими путями. Возвращается значением:
+/// частичный итог — данные, а не ошибка, которую текст сервера мог бы
+/// изобразить успехом.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchOutcome {
+    /// Над сколькими путями действие выполнено целиком.
+    pub done: usize,
+    pub total: usize,
+    /// Пути, к которым действие неприменимо: права ссылки не меняются.
+    pub skipped: Vec<String>,
+    /// На чём действие остановилось; `None`, если дошло до конца.
+    pub stopped: Option<crate::file_failure::FileFailure>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferProgress {
@@ -837,6 +948,24 @@ pub struct RemoteFileContent {
     pub line_ending: LineEnding,
 }
 
+/// Почему запись отклонена до того, как файл был затронут. Назначается по
+/// коду выхода скрипта записи, а не по его тексту.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteRefusal {
+    /// На сервере нет программы, без которой запись небезопасна.
+    MissingProgram,
+    /// Новое содержимое не дошло до сервера целиком.
+    UploadIncomplete,
+    /// Перед записью в тот же файл не удалось сохранить его копию.
+    BackupFailed,
+    /// Файл нельзя записать: нет прав, особые права не сохранить, цель не
+    /// обычный файл. Что именно, объясняет сообщение скрипта.
+    NotWritten,
+    /// Оболочка сервера не выполнила скрипт записи.
+    ScriptRejected,
+}
+
 /// Что произошло с файлом, который приложение пыталось записать. Передаётся
 /// данными, а не строкой ошибки, чтобы текст с сервера не мог это изобразить.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -855,7 +984,9 @@ pub enum RemoteWriteResult {
     Changed {
         current: Option<String>,
     },
+    /// Ничего не записано. `message` — объяснение скрипта записи как есть.
     Refused {
+        reason: WriteRefusal,
         message: String,
     },
     Restored {

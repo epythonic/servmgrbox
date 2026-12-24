@@ -258,6 +258,99 @@ export interface RemoteFile {
   hidden: boolean;
 }
 
+/** Вид записи папки по её собственным свойствам: ссылка остаётся ссылкой. */
+export type EntryKind = "file" | "directory" | "symlink" | "other";
+
+/** Куда ведёт символическая ссылка и что лежит на том конце. */
+export interface LinkTarget {
+  /** Текст ссылки как он записан на сервере. */
+  target: string;
+  end: "directory" | "file" | "broken";
+}
+
+/** Запись папки сервера. Чего сервер не сообщил, того в записи нет. */
+export interface FolderEntry {
+  name: string;
+  path: string;
+  kind: EntryKind;
+  sizeBytes: number | null;
+  /** Время изменения, секунды Unix. */
+  modifiedAt: number | null;
+  /** Права: младшие двенадцать бит режима. */
+  mode: number | null;
+  uid: number | null;
+  gid: number | null;
+  /** Имя владельца; `null`, если сервер такого номера не знает. */
+  owner: string | null;
+  group: string | null;
+  hidden: boolean;
+  /** Есть только у ссылок. */
+  link: LinkTarget | null;
+}
+
+/** Столбец, по которому упорядочен список папки. */
+export type FolderSort = "name" | "size" | "modified";
+
+/** Какую страницу папки показать. */
+export interface FolderRequest {
+  path: string;
+  showHidden: boolean;
+  sort: FolderSort;
+  descending: boolean;
+  /** Часть имени без учёта регистра; пустая строка — все записи. */
+  filter: string;
+  offset: number;
+  limit: number;
+}
+
+/** Страница папки и счёт по всей папке. */
+export interface FolderPage {
+  items: FolderEntry[];
+  hasMore: boolean;
+  /** Сколько записей подходит под показ скрытых и поиск. */
+  total: number;
+  /** Сколько скрытых записей в папке, показаны они или нет. */
+  hiddenCount: number;
+  /** Папка больше предела чтения: показана не вся. */
+  truncated: boolean;
+}
+
+/** Почему действие с файлом не выполнено; причину назначает приложение. */
+export type FileReason =
+  | "notFound"
+  | "permissionDenied"
+  | "notDirectory"
+  | "exists"
+  | "invalidName"
+  | "invalidMode"
+  | "invalidOwner"
+  | "protectedPath"
+  | "tooLarge"
+  | "binary"
+  | "notUtf8"
+  | "mixedLineEndings"
+  | "cancelled"
+  | "other";
+
+/** Отказ в действии с файлом сервера. */
+export interface FileFailure {
+  reason: FileReason;
+  path: string;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
+}
+
+/** Чем кончилось действие над несколькими путями. */
+export interface BatchOutcome {
+  /** Над сколькими путями действие выполнено целиком. */
+  done: number;
+  total: number;
+  /** Пути, к которым действие неприменимо: права ссылки не меняются. */
+  skipped: string[];
+  /** На чём действие остановилось; `null`, если дошло до конца. */
+  stopped: FileFailure | null;
+}
+
 export interface TransferProgress {
   transferId: string;
   direction: "upload" | "download";
@@ -478,11 +571,14 @@ export interface RemoteFileContent {
   lineEnding: LineEnding;
 }
 
+/** Почему запись отклонена до того, как файл был затронут; назначается по коду выхода скрипта записи. */
+export type WriteRefusal = "missingProgram" | "uploadIncomplete" | "backupFailed" | "notWritten" | "scriptRejected";
+
 /** Что произошло с файлом, который приложение пыталось записать. */
 export type RemoteWriteResult =
   | { status: "saved"; sha256: string; inPlace: boolean }
   | { status: "changed"; current: string | null }
-  | { status: "refused"; message: string }
+  | { status: "refused"; reason: WriteRefusal; message: string }
   | { status: "restored"; backup: string }
   | { status: "damaged"; backup: string }
   | { status: "unknown"; message: string };

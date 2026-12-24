@@ -59,6 +59,7 @@ Current state:
 | `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
 | `container_runtime.rs` | Docker or Podman and the rights they need |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
+| `file_failure.rs` | the reason an action on a file was refused (`FileFailure`), shared by the files section and the editor |
 | `overview.rs`, `processes.rs`, `services.rs`, `packages.rs`, `containers.rs`, `compose.rs`, `logs.rs`, `ports.rs`, `file_browser.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs`, `accounts.rs`, `authorized_keys.rs`, `firewall.rs`, `disk.rs` | sections, one module each |
 | `tier3.rs` | updates, quick actions, running a command; not split yet |
 | `paging.rs` | splitting long lists into pages |

@@ -38,6 +38,9 @@ const HOST_KEY_MISMATCH: &str = "HOST_KEY_MISMATCH:";
 const HOST_KEY_UNKNOWN: &str = "HOST_KEY_UNKNOWN:";
 /// Начало ошибки о сбое подключения; дальше идёт JSON `ConnectionFailure`.
 const CONNECTION_FAILED: &str = "CONNECTION_FAILED:";
+/// Начало ошибки об отказе в действии с файлом; дальше идёт JSON
+/// `FileFailure` из `file_failure.rs`.
+pub(crate) const FILE_FAILED: &str = "FILE_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -1692,10 +1695,11 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 6] = [
+const CONTROL_MARKERS: [&str; 7] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
+    FILE_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -2469,6 +2473,18 @@ pub(crate) mod live_tests {
         pub(crate) fn trusted_server(&self, port: u16) -> ServerProfile {
             self.write(&[self.real_line(&format!("[127.0.0.1]:{port}"), port, "ssh-ed25519")]);
             self.server(port, None)
+        }
+
+        /// Профиль другого пользователя тестового сервера; ключ сервера уже
+        /// записан.
+        pub(crate) fn trusted_server_as(&self, port: u16, username: &str) -> ServerProfile {
+            self.write(&[self.real_line(&format!("[127.0.0.1]:{port}"), port, "ssh-ed25519")]);
+            let draft = serde_json::from_value(json!({
+                "name": format!("{username} on port {port}"), "host": "127.0.0.1",
+                "username": username, "port": port, "password": "servmgrbox123",
+            }))
+            .unwrap();
+            self.store.save_server(&draft).unwrap()
         }
 
         /// Подключается со входом; возвращает текст ошибки.

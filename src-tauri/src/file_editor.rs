@@ -6,13 +6,15 @@
 //!
 //! Сама запись идёт через `remote_write`.
 
+use crate::file_failure::{FileFailure, FileReason};
 use crate::models::{LineEnding, RemoteFileContent, RemoteWriteResult};
 use crate::remote_write::{
     read_remote_bytes, remote_path, replace_file, sha256_hex, Expected, Links, NewFileMode,
     ReplaceOutcome, SshRemote, Verify,
 };
-use crate::ssh::{ensure_not_cancelled, with_client};
+use crate::ssh::{ensure_not_cancelled, with_client, OPERATION_CANCELLED};
 use crate::storage::Store;
+use std::path::Path;
 
 /// Предел размера файла для редактора: он целиком держится в памяти и в окне.
 const EDITOR_LIMIT_BYTES: usize = 5 * 1024 * 1024;
@@ -23,20 +25,18 @@ const REAPPEARED_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// вернуть при сохранении. Отклоняет всё, что редактор не смог бы записать
 /// обратно байт в байт: двоичные файлы, текст не в UTF-8, смешанные концы
 /// строк.
-fn decode_text(bytes: &[u8]) -> Result<(String, LineEnding), String> {
+fn decode_text(bytes: &[u8]) -> Result<(String, LineEnding), FileReason> {
     if bytes.contains(&0) {
-        return Err("That file looks binary and cannot be opened in the editor".to_string());
+        return Err(FileReason::Binary);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        "This file is not UTF-8 text. Saving it from the editor would damage it, so it was not opened.".to_string()
-    })?;
+    let text = std::str::from_utf8(bytes).map_err(|_| FileReason::NotUtf8)?;
     let crlf = text.matches("\r\n").count();
     let lf = text.matches('\n').count() - crlf;
     let cr = text.matches('\r').count() - crlf;
     // Поле ввода в окне приводит концы строк к одному виду, поэтому смешанные
     // концы и одиночные CR сохранить нельзя.
     if cr > 0 || (crlf > 0 && lf > 0) {
-        return Err("This file mixes line endings (CRLF, LF or CR). Saving it from the editor would change them, so it was not opened.".to_string());
+        return Err(FileReason::MixedLineEndings);
     }
     if crlf > 0 {
         Ok((text.replace("\r\n", "\n"), LineEnding::Crlf))
@@ -61,6 +61,15 @@ fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Отказ в чтении файла для редактора. Отмена остаётся отменой: её ждёт
+/// очередь операций.
+fn editor_read_failure(error: String, path: &Path) -> String {
+    match FileFailure::from_error(error, path) {
+        failure if failure.reason == FileReason::Cancelled => OPERATION_CANCELLED.to_string(),
+        failure => failure.into_error(),
+    }
+}
+
 /// Открывает файл для редактора: текст, контрольная сумма прочитанных байтов
 /// и вид концов строк. Файл, который нельзя сохранить без потерь, не
 /// открывается, и ошибка объясняет почему.
@@ -75,15 +84,25 @@ pub fn read_file(
         client.check_cancelled()?;
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
+        // Размер узнаётся до чтения: причину «слишком велик» называет число,
+        // а не текст ошибки.
+        let stat = sftp
+            .stat(&path)
+            .map_err(|error| FileFailure::from_sftp(&error, &path).into_error())?;
+        if stat
+            .size
+            .is_some_and(|size| size > EDITOR_LIMIT_BYTES as u64)
+        {
+            return Err(FileFailure::new(FileReason::TooLarge, &path).into_error());
+        }
+        // Пробное открытие: только ответ на него несёт код причины «нет прав»,
+        // общая функция чтения возвращает ошибку уже текстом.
+        sftp.open(&path)
+            .map_err(|error| FileFailure::from_sftp(&error, &path).into_error())?;
         let bytes = read_remote_bytes(&sftp, &path, EDITOR_LIMIT_BYTES, cancellation.as_ref())
-            .map_err(|error| {
-                if error.contains("is larger than") {
-                    "This editor is limited to files smaller than 5 MB".to_string()
-                } else {
-                    error
-                }
-            })?;
-        let (content, line_ending) = decode_text(&bytes)?;
+            .map_err(|error| editor_read_failure(error, &path))?;
+        let (content, line_ending) =
+            decode_text(&bytes).map_err(|reason| FileFailure::new(reason, &path).into_error())?;
         Ok(RemoteFileContent {
             content,
             sha256: sha256_hex(&bytes),
@@ -111,7 +130,7 @@ pub fn write_file(
 ) -> Result<RemoteWriteResult, String> {
     let bytes = encode_text(content, line_ending);
     if bytes.len() > EDITOR_LIMIT_BYTES {
-        return Err("This editor is limited to files smaller than 5 MB".to_string());
+        return Err(FileFailure::new(FileReason::TooLarge, Path::new(path)).into_error());
     }
     let expected = match expected_sha256 {
         Some(sum) if is_sha256(sum) => Expected::Sha256(sum.to_ascii_lowercase()),
@@ -158,7 +177,9 @@ pub fn write_file(
                     current: Some(sha256_hex(&current)),
                 }
             }
-            ReplaceOutcome::Refused { message } => RemoteWriteResult::Refused { message },
+            ReplaceOutcome::Refused { reason, message } => {
+                RemoteWriteResult::Refused { reason, message }
+            }
             ReplaceOutcome::Restored { backup } => RemoteWriteResult::Restored { backup },
             ReplaceOutcome::Damaged { backup } => RemoteWriteResult::Damaged { backup },
             ReplaceOutcome::Unknown { message } => RemoteWriteResult::Unknown { message },
@@ -222,10 +243,11 @@ mod tests {
     #[test]
     fn files_that_cannot_be_saved_losslessly_are_refused() {
         // «привет» в CP1251: это не UTF-8.
-        assert!(decode_text(b"\xEF\xF0\xE8\xE2\xE5\xF2\n")
-            .unwrap_err()
-            .contains("UTF-8"));
-        assert!(decode_text(b"latin \xE9\n").unwrap_err().contains("UTF-8"));
+        assert_eq!(
+            decode_text(b"\xEF\xF0\xE8\xE2\xE5\xF2\n"),
+            Err(FileReason::NotUtf8)
+        );
+        assert_eq!(decode_text(b"latin \xE9\n"), Err(FileReason::NotUtf8));
         for mixed in [
             &b"a\r\nb\n"[..],
             b"a\nb\r\n",
@@ -233,11 +255,11 @@ mod tests {
             b"a\r\nb\rc\r\n",
         ] {
             assert!(
-                decode_text(mixed).unwrap_err().contains("line endings"),
+                decode_text(mixed) == Err(FileReason::MixedLineEndings),
                 "{mixed:?}"
             );
         }
-        assert!(decode_text(b"bin\0ary").unwrap_err().contains("binary"));
+        assert_eq!(decode_text(b"bin\0ary"), Err(FileReason::Binary));
     }
 
     /// Ожидаемой версией файла принимается только sha256.
@@ -291,5 +313,41 @@ mod live_tests {
         // А без правок байты совпадают полностью.
         let untouched = encode_text(&decode_text(original).unwrap().0, ending);
         assert_eq!(untouched, original);
+    }
+
+    /// На сервере: файл, который редактор не откроет, отклонён с причиной, а
+    /// не с текстом.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_file_the_editor_cannot_open_is_refused_with_a_reason() {
+        use crate::remote_write::live_tests::sh;
+        use crate::ssh::live_tests::Live;
+        let mut client = connect();
+        let dir = workspace(&mut client, "editor-reasons");
+        sh(
+            &mut client,
+            &format!(
+                "cd '{dir}' && printf 'a\\0b' > binary && printf '\\351\\n' > latin && printf 'a\\r\\nb\\n' > mixed \
+                 && dd if=/dev/zero of=big bs=1024 count=5200 2>/dev/null && echo x > secret && chmod 600 secret \
+                 && echo ok > fine && chmod 755 '{dir}'"
+            ),
+        );
+        let live = Live::new();
+        let id = live.trusted_server(2221).id;
+        let user = live.trusted_server_as(2221, "cshuser").id;
+        let reason = |server: &str, name: &str| {
+            let error = read_file(&live.store, server, &format!("{dir}/{name}"), None).unwrap_err();
+            FileFailure::parse(&error)
+                .unwrap_or_else(|| panic!("no reason in {error}"))
+                .reason
+        };
+        assert_eq!(reason(&id, "binary"), FileReason::Binary);
+        assert_eq!(reason(&id, "latin"), FileReason::NotUtf8);
+        assert_eq!(reason(&id, "mixed"), FileReason::MixedLineEndings);
+        assert_eq!(reason(&id, "big"), FileReason::TooLarge);
+        assert_eq!(reason(&id, "gone"), FileReason::NotFound);
+        assert_eq!(reason(&user, "secret"), FileReason::PermissionDenied);
+        let fine = read_file(&live.store, &id, &format!("{dir}/fine"), None).unwrap();
+        assert_eq!(fine.content, "ok\n");
     }
 }

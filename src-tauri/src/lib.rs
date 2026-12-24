@@ -9,6 +9,7 @@ mod cron_schedule;
 mod disk;
 mod file_browser;
 mod file_editor;
+mod file_failure;
 mod file_transfer;
 mod firewall;
 mod known_hosts;
@@ -93,6 +94,8 @@ pub(crate) enum AppError {
     /// назначен самим приложением. В `Box`, чтобы редкая и крупная причина
     /// не увеличивала ответ каждой команды.
     ConnectionFailed(Box<ssh::ConnectionFailure>),
+    /// Отказ в действии с файлом сервера; причину назначило приложение.
+    FileFailed(file_failure::FileFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -130,6 +133,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = ssh::ConnectionFailure::parse(&value) {
             return AppError::ConnectionFailed(Box::new(failure));
+        }
+        if let Some(failure) = file_failure::FileFailure::parse(&value) {
+            return AppError::FileFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1277,6 +1283,112 @@ fn remote_file_action(
     )?)
 }
 
+/// Страница папки сервера в запрошенном порядке, со счётом по всей папке.
+#[tauri::command(async)]
+fn list_remote_folder(
+    state: State<'_, AppState>,
+    server_id: String,
+    request: FolderRequest,
+    operation_id: Option<String>,
+) -> Result<FolderPage, AppError> {
+    Ok(file_browser::list_folder(
+        &state.store,
+        &server_id,
+        &request,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Создаёт папку; занятое имя — отказ, существующее не меняется.
+#[tauri::command(async)]
+fn create_remote_folder(
+    state: State<'_, AppState>,
+    server_id: String,
+    path: String,
+    operation_id: Option<String>,
+) -> Result<(), AppError> {
+    Ok(file_browser::create_folder(
+        &state.store,
+        &server_id,
+        &path,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Создаёт пустой файл; занятое имя — отказ, существующее не меняется.
+#[tauri::command(async)]
+fn create_remote_file(
+    state: State<'_, AppState>,
+    server_id: String,
+    path: String,
+    operation_id: Option<String>,
+) -> Result<(), AppError> {
+    Ok(file_browser::create_file(
+        &state.store,
+        &server_id,
+        &path,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Меняет имя записи внутри её папки; занятое имя — отказ.
+#[tauri::command(async)]
+fn rename_remote_path(
+    state: State<'_, AppState>,
+    server_id: String,
+    path: String,
+    new_name: String,
+    operation_id: Option<String>,
+) -> Result<(), AppError> {
+    Ok(file_browser::rename_path(
+        &state.store,
+        &server_id,
+        &path,
+        &new_name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет файлы и папки с содержимым. Необратимо; итог говорит, сколько
+/// удалено и на чём действие остановилось.
+#[tauri::command(async)]
+fn delete_remote_paths(
+    state: State<'_, AppState>,
+    server_id: String,
+    paths: Vec<String>,
+    operation_id: Option<String>,
+) -> Result<BatchOutcome, AppError> {
+    Ok(file_browser::delete_paths(
+        &state.store,
+        &server_id,
+        &paths,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Меняет права, владельца и группу записей; пустое значение — «не менять».
+/// Владелец меняется от root.
+#[tauri::command(async)]
+fn change_remote_access(
+    state: State<'_, AppState>,
+    server_id: String,
+    paths: Vec<String>,
+    mode: String,
+    owner: String,
+    group: String,
+    operation_id: Option<String>,
+) -> Result<BatchOutcome, AppError> {
+    Ok(file_browser::change_access(
+        &state.store,
+        &server_id,
+        &paths,
+        &mode,
+        &owner,
+        &group,
+        operation_id.as_deref(),
+    )?)
+}
+
 /// Отправляет интерфейсу сообщение о ходе передачи файлов. Сбой отправки не
 /// прерывает передачу: итог вернёт сама команда.
 fn emit_transfer_progress(app: &AppHandle, progress: &TransferProgress) {
@@ -1824,6 +1936,12 @@ pub fn run() {
             read_remote_file,
             write_remote_file,
             remote_file_action,
+            list_remote_folder,
+            create_remote_folder,
+            create_remote_file,
+            rename_remote_path,
+            delete_remote_paths,
+            change_remote_access,
             upload_path,
             download_path,
             start_terminal,
@@ -1838,6 +1956,23 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Отказ в действии с файлом доходит до интерфейса вариантом с причиной,
+    /// а пометка в середине чужого текста остаётся обычной ошибкой.
+    #[test]
+    fn a_file_failure_reaches_the_interface_with_its_reason() {
+        use file_failure::{FileFailure, FileReason};
+        let failure = FileFailure::new(FileReason::Exists, std::path::Path::new("/srv/a b"));
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(sent["kind"], "fileFailed");
+        assert_eq!(sent["reason"], "exists");
+        assert_eq!(sent["path"], "/srv/a b");
+        let inside = format!(
+            "ls: FILE_FAILED:{}",
+            r#"{"reason":"exists","path":"/","detail":""}"#
+        );
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
 
     /// Отменой считается только сообщение, целиком равное служебному тексту
     /// отмены. Текст, где те же слова пришли с сервера внутри другой ошибки,
