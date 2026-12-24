@@ -45,6 +45,16 @@ export const sections = {
 /** Имя раздела. */
 export type SectionId = keyof typeof sections;
 
+/**
+ * Что открыть внутри раздела. Экран называет цель вместе с разделом, а раздел,
+ * который ещё показывает старый код, получает её через мост.
+ */
+export type SectionTarget =
+  /** Новый терминал с этой командой вместо обычной оболочки. */
+  | { kind: "terminal"; command: string; title: string }
+  /** Слежение за журналом контейнера. */
+  | { kind: "logs"; container: string };
+
 /** Имя группы разделов. */
 export type GroupId = "system" | "storage" | "container-platform" | "network" | "access";
 

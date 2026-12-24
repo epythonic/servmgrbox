@@ -119,7 +119,7 @@ describe("workspace", () => {
   it("connects when asked and keeps the restored section", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
-    expect(commands.show).toHaveBeenLastCalledWith("b", "files");
+    expect(commands.show).toHaveBeenLastCalledWith("b", "files", undefined);
     expect(workspace.showsLegacy).toBe(true);
     expect(workspace.tabs.length).toBe(3);
   });
@@ -132,7 +132,22 @@ describe("workspace", () => {
     workspace.openSection("files");
     workspace.connect("a");
     expect(workspace.tabs).toEqual([{ serverId: "a", section: "services" }, { serverId: "b", section: "files" }]);
-    expect(commands.show).toHaveBeenLastCalledWith("a", "services");
+    expect(commands.show).toHaveBeenLastCalledWith("a", "services", undefined);
+  });
+
+  it("hands the old screen what to open inside a section, and drops it when it may not leave", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("a");
+    const target = { kind: "logs", container: "web" } as const;
+    workspace.openSection("logs", target);
+    expect(commands.show).toHaveBeenLastCalledWith("a", "logs", target);
+    const release = holdNavigation();
+    commands.show.mockClear();
+    workspace.openSection("terminal", { kind: "terminal", command: "exec docker", title: "web" });
+    release();
+    workspace.openSection("terminal");
+    expect(commands.show).toHaveBeenCalledTimes(1);
+    expect(commands.show.mock.lastCall?.[2]).toBeUndefined();
   });
 
   it("changes nothing while a window of a screen holds the navigation", async () => {
@@ -288,7 +303,7 @@ describe("workspace", () => {
     expect(workspace.showsLegacy).toBe(true);
     // Новая попытка — только по просьбе.
     workspace.connect("b");
-    expect(commands.show).toHaveBeenCalledWith("b", "files");
+    expect(commands.show).toHaveBeenCalledWith("b", "files", undefined);
     expect(workspace.showsLegacy).toBe(true);
   });
 
@@ -303,7 +318,7 @@ describe("workspace", () => {
     expect(sessionOf("a")?.state).toBe("connected");
     // В старый раздел и обратно: сервер остаётся подключённым.
     workspace.openSection("files");
-    expect(commands.show).toHaveBeenLastCalledWith("a", "files");
+    expect(commands.show).toHaveBeenLastCalledWith("a", "files", undefined);
     expect(workspace.shown).toBe("legacy");
     const connects = queue.runOperation.mock.calls.length;
     workspace.openSection("overview");

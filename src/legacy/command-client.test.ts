@@ -35,8 +35,8 @@ describe("command client of the old screens", () => {
     void invokeCommand("package_action", { serverId: "a" });
     expect(screenOperation("a")).toBeNull();
 
-    void invokeCommand("docker_action", { serverId: "a" });
-    expect(screenOperation("a")).toMatchObject({ command: "docker_action", label: "Applying the Docker action…" });
+    void invokeCommand("signal_process", { serverId: "a" });
+    expect(screenOperation("a")).toMatchObject({ command: "signal_process", label: "Applying the process action…" });
     expect(screenOperation("b")).toBeNull();
 
     void invokeCommand("list_services", { serverId: "b" }).catch(() => undefined);
@@ -57,7 +57,7 @@ describe("command client of the old screens", () => {
 
   it("cancels only the read of the screen when the user moves on", async () => {
     const { invokeCommand, cancelCurrentOperation, screenOperation, render, OperationCancelledError } = await setup();
-    void invokeCommand("docker_action", { serverId: "a" });
+    void invokeCommand("signal_process", { serverId: "a" });
     cancelCurrentOperation();
     expect(cancelled()).toBe(0);
     expect(render).toHaveBeenCalledTimes(1);
@@ -68,14 +68,14 @@ describe("command client of the old screens", () => {
     expect(cancelled()).toBe(0);
     cancelCurrentOperation();
     expect(cancelled()).toBe(1);
-    expect(screenOperation("a")).toMatchObject({ command: "docker_action" });
+    expect(screenOperation("a")).toMatchObject({ command: "signal_process" });
     pending.find((call) => call.command === "list_services")?.answer([]);
     await expect(list).rejects.toBeInstanceOf(OperationCancelledError);
   });
 
   it("reloads the screen after an interruption", async () => {
     const { invokeCommand, onInterrupted } = await setup();
-    const restart = invokeCommand("docker_action", { serverId: "a" });
+    const restart = invokeCommand("signal_process", { serverId: "a" });
     pending[0]?.fail({ kind: "cancelled", message: "Operation cancelled" });
     await expect(restart).rejects.toMatchObject({ outcome: "interrupted" });
     expect(onInterrupted).toHaveBeenCalledWith("a");

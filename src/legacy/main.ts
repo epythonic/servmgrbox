@@ -11,22 +11,20 @@ import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-c
 import { connectLegacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved } from "./bridge";
 import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
 import { sectionOf, viewOf } from "./sections";
-import type { SectionId } from "../shared/sections";
+import type { SectionId, SectionTarget } from "../shared/sections";
 import { renderErrorView, renderUnsupportedView } from "./static-views";
 import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput } from "./format";
-import type { ActiveOperation, AdministrationTab, ContainerPlatformTab, DiskTab, DockerSection, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
+import type { ActiveOperation, AdministrationTab, DiskTab, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
 import type {
   AppStateSnapshot,
   AccountActionResult,
   AccountDeletePlan,
   AccountSnapshot,
-  ContainerInfo,
-  ContainerExec,
+  Container,
+  ResourceList,
   CronJob,
   CredentialStatus,
   DiskExplorerSnapshot,
-  DockerPage,
-  DockerSnapshot,
   LargestDirectory,
   Page,
   PackageInfo,
@@ -105,15 +103,11 @@ let diskSnapshot: DiskExplorerSnapshot | null = null;
 let diskTab: DiskTab = "mounts";
 let diskVarLog: LargestDirectory[] | null = null;
 let diskVarLogLoading = false;
-let docker: DockerSnapshot | null = null;
-let containerPlatformTab: ContainerPlatformTab = "runtime";
-let dockerTab: DockerSection = "containers";
-let dockerLoaded: Record<DockerSection, boolean> = { containers: false, images: false, volumes: false, networks: false };
-let dockerHasMore: Record<DockerSection, boolean> = { containers: false, images: false, volumes: false, networks: false };
+/** Имена контейнеров сервера для выбора в «Журналах»; `null` — ещё не прочитаны. */
+let logContainers: string[] | null = null;
 let composeScaleProject: ComposeProject | null = null;
 let containerLogViewer: LogViewerState | null = null;
 let shouldScrollToContainerLogs = false;
-let inspectText = "";
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
 let ports: import("../shared/api/models").PortInfo[] = [];
@@ -162,7 +156,6 @@ const viewScrollPositions = new Map<string, number>();
 
 const PROCESS_PAGE_SIZE = 100;
 const PORT_PAGE_SIZE = 150;
-const DOCKER_PAGE_SIZE = 60;
 const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
 
 function renderLogLineOptions(selected: number): string {
@@ -311,8 +304,6 @@ function clearRefreshTimer(): void {
 function resetPaginationState(): void {
   processesHasMore = false;
   portsHaveMore = false;
-  dockerLoaded = { containers: false, images: false, volumes: false, networks: false };
-  dockerHasMore = { containers: false, images: false, volumes: false, networks: false };
 }
 
 function clearContainerLogs(): void {
@@ -332,8 +323,6 @@ function viewRequestIsCurrent(serverId: string, view: View, version: number): bo
 function viewTransitionIsCurrent(): boolean {
   return Boolean(viewTransition && viewRequestIsCurrent(viewTransition.serverId, viewTransition.view, viewTransition.version));
 }
-
-function shortId(value: string): string { return value.slice(0, 12); }
 
 function scrollPanelIntoView(selector: string): boolean {
   const content = root.querySelector<HTMLElement>(".content-area");
@@ -402,7 +391,7 @@ function publishState(): void {
     error: activeServerId ? "" : errorMessage,
     servers: snapshot.servers,
     dialogOpen: Boolean(modal || appDialogPrompt),
-    location: activeServerId ? { serverId: activeServerId, section: sectionOf({ view: activeView, dockerTab, containerPlatformTab, administrationTab }) } : null,
+    location: activeServerId ? { serverId: activeServerId, section: sectionOf({ view: activeView, administrationTab }) } : null,
   });
 }
 
@@ -426,15 +415,7 @@ function subsectionTitle(): [string, string] | null {
     };
     return titles[administrationTab];
   }
-  if (activeView !== "docker") return null;
-  if (containerPlatformTab === "compose") return ["Compose projects", "Applications described by Compose files."];
-  const titles: Record<DockerSection, [string, string]> = {
-    containers: ["Containers", "What is running, and what has stopped."],
-    images: ["Images", "Images stored on this server."],
-    volumes: ["Volumes", "Data that outlives containers."],
-    networks: ["Container networks", "Networks the containers are attached to."],
-  };
-  return titles[dockerTab];
+  return activeView === "compose" ? ["Compose projects", "Applications described by Compose files."] : null;
 }
 
 function renderConnectedContent(): string {
@@ -444,7 +425,7 @@ function renderConnectedContent(): string {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
     processes: ["Processes", "See what is using the machine right now."],
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
-    docker: ["Container platform", "Runtime resources and Compose applications in one place."],
+    compose: ["Compose projects", "Applications described by Compose files."],
     logs: ["System logs", "The recent story behind what is happening."],
     network: ["Network sockets", "Listening ports and active connections."],
     cron: ["Cron jobs", "Scheduled commands for this server."],
@@ -468,7 +449,7 @@ function renderViewBody(): string {
     case "terminal": return renderTerminal();
     case "processes": return renderProcesses();
     case "disk": return renderDisk();
-    case "docker": return renderDocker();
+    case "compose": return renderCompose();
     case "logs": return renderLogs();
     case "network": return renderNetwork();
     case "cron": return renderCron();
@@ -654,16 +635,10 @@ function openDiskPathInFiles(path: string): void {
   if (activeServerId) reportOpenFolder(activeServerId, parentPath(path));
 }
 
-function renderDocker(): string {
+function renderCompose(): string {
   const cap = activeCapabilities();
   if (cap && !cap.docker && !cap.podman) return renderUnsupported("No container runtime is available", "The SSH endpoint is not a Docker or Podman host. Install Docker or Podman on that server and reconnect; servmgrbox will detect it automatically.");
-  return `<section class="docker-workspace">${containerPlatformTab === "compose" ? renderComposeProjects() : renderRuntimeResources()}${containerLogBelongsToActiveTab() ? renderContainerLogs() : ""}</section>`;
-}
-
-function renderRuntimeResources(): string {
-  if (!docker) return renderViewLoading();
-  const currentDocker = docker;
-  return `<div class="docker-summary"><div class="docker-runtime"><span class="docker-mark">${icon("docker")}</span><div><div class="panel-kicker">Container runtime</div><h2>${escapeHtml(currentDocker.runtime)}</h2><p>Each resource type loads independently in manageable pages.</p></div></div><div class="docker-summary-stats">${(["containers", "images", "volumes", "networks"] as const).map((section) => `<div><strong>${dockerLoaded[section] ? currentDocker[section].length : "—"}${dockerHasMore[section] ? "+" : ""}</strong><span>${section} loaded</span></div>`).join("")}</div></div><div class="subnav-tabs"><span class="subnav-spacer"></span><button class="button button-quiet" data-action="docker-pull">${icon("download")} Pull image</button><button class="button button-primary" data-action="docker-create">${icon("plus")} Create container</button></div>${!dockerLoaded[dockerTab] ? `<div class="collection-loading" role="status"><div class="spinner"></div><span>Loading ${dockerTab}…</span></div>` : dockerTab === "containers" ? renderContainers() : dockerTab === "images" ? renderImages() : dockerTab === "volumes" ? renderVolumes() : renderNetworks()}`;
+  return `<section class="docker-workspace">${renderComposeProjects()}${renderContainerLogs()}</section>`;
 }
 
 function renderComposeProjects(): string {
@@ -687,29 +662,9 @@ function renderContainerLogs(): string {
   return renderLogViewer(containerLogViewer, "container", "", targetField, true);
 }
 
-function renderContainers(): string {
-  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">All containers</div><h2>${docker?.containers.length ?? 0} containers loaded</h2></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="container-grid">${docker?.containers.length ? docker.containers.map(renderContainerCard).join("") : `<div class="empty-state compact-empty"><div class="empty-art">${icon("docker")}</div><h2>No containers yet</h2><p>Create the first one from an image.</p></div>`}</div>${renderCollectionFooter(dockerHasMore.containers, docker?.containers.length ?? 0, "containers")}</section>`;
-}
-
-function renderContainerCard(container: ContainerInfo): string {
-  const state = container.state.trim().toLowerCase();
-  const paused = state === "paused";
-  const running = state === "running" || paused;
-  const canExec = state === "running";
-  const execState = canExec ? "" : "disabled title=\"Start the container before opening an exec shell\"";
-  return `<article class="container-card"><div class="container-card-head"><span class="container-status ${running ? "running" : "stopped"}"><i></i>${escapeHtml(container.state || "unknown")}</span><button class="icon-button small" data-docker-inspect="${escapeHtml(container.id)}" data-docker-kind="container">${icon("more")}</button></div><h3>${escapeHtml(container.name || shortId(container.id))}</h3><p class="container-image">${escapeHtml(container.image)}</p><div class="container-metrics"><div><span>CPU</span><strong>${container.cpuPercent?.toFixed(1) ?? "—"}%</strong>${meter(container.cpuPercent ?? 0, "coral")}</div><div><span>Memory</span><strong>${container.memoryPercent?.toFixed(1) ?? "—"}%</strong>${meter(container.memoryPercent ?? 0, "sage")}</div></div>${container.ports ? `<div class="container-ports">${icon("network")} ${escapeHtml(container.ports)}</div>` : ""}<div class="container-card-foot"><span>${escapeHtml(container.status || "No status")}</span><div class="row-actions">${running ? `<button class="row-action" data-docker-action="restart" data-docker-target="${escapeHtml(container.id)}" title="Restart">${icon("restart")}</button><button class="row-action" data-docker-action="stop" data-docker-target="${escapeHtml(container.id)}" title="Stop">${icon("stop")}</button><button class="row-action" data-docker-action="${paused ? "unpause" : "pause"}" data-docker-target="${escapeHtml(container.id)}" title="${paused ? "Unpause" : "Pause"}">${icon("pause")}</button>` : `<button class="row-action" data-docker-action="start" data-docker-target="${escapeHtml(container.id)}" title="Start">${icon("play")}</button>`}<button class="row-action" data-docker-logs="${escapeHtml(container.id)}" title="View logs">${icon("logs")}</button><button class="row-action" data-docker-exec="${escapeHtml(container.id)}" ${execState}>${icon("terminalSmall")}</button><button class="row-action danger" data-docker-action="rm" data-docker-target="${escapeHtml(container.id)}" title="Remove">${icon("trash")}</button></div></div></article>`;
-}
-
-function renderImages(): string {
-  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Image cache</div><h2>${docker?.images.length ?? 0} images loaded</h2></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="table-scroll"><table><thead><tr><th>Repository</th><th>Tag</th><th>Image ID</th><th>Size</th><th>Created</th><th></th></tr></thead><tbody>${docker?.images.length ? docker.images.map((image) => `<tr><td><strong>${escapeHtml(image.repository)}</strong></td><td><span class="tag-chip">${escapeHtml(image.tag)}</span></td><td class="mono muted-text">${escapeHtml(image.id)}</td><td class="muted-text">${escapeHtml(image.size)}</td><td class="muted-text">${escapeHtml(image.created)}</td><td><div class="row-actions"><button class="row-action" data-docker-inspect="${escapeHtml(image.id)}" data-docker-kind="image">${icon("info")}</button><button class="row-action danger" data-docker-action="rmi" data-docker-target="${escapeHtml(image.id)}">${icon("trash")}</button></div></td></tr>`).join("") : `<tr><td colspan="6"><div class="empty-table">No images returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(dockerHasMore.images, docker?.images.length ?? 0, "images")}</section>`;
-}
-
-function renderVolumes(): string {
-  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Persistent data</div><h2>${docker?.volumes.length ?? 0} volumes loaded</h2></div><div class="table-head-actions"><button class="button button-quiet small-button" data-action="docker-create-volume">${icon("plus")} Volume</button><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div></div><div class="table-scroll"><table><thead><tr><th>Name</th><th>Driver</th><th>Mountpoint</th><th></th></tr></thead><tbody>${docker?.volumes.length ? docker.volumes.map((volume) => `<tr><td><strong>${escapeHtml(volume.name)}</strong></td><td><span class="tag-chip">${escapeHtml(volume.driver)}</span></td><td class="mono muted-text">${escapeHtml(volume.mountpoint || "—")}</td><td><div class="row-actions"><button class="row-action" data-docker-inspect="${escapeHtml(volume.name)}" data-docker-kind="volume">${icon("info")}</button><button class="row-action danger" data-docker-action="volume-rm" data-docker-target="${escapeHtml(volume.name)}">${icon("trash")}</button></div></td></tr>`).join("") : `<tr><td colspan="4"><div class="empty-table">No volumes returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(dockerHasMore.volumes, docker?.volumes.length ?? 0, "volumes")}</section>`;
-}
-
-function renderNetworks(): string {
-  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Container networking</div><h2>${docker?.networks.length ?? 0} networks loaded</h2></div><div class="table-head-actions"><button class="button button-quiet small-button" data-action="docker-create-network">${icon("plus")} Network</button><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div></div><div class="table-scroll"><table><thead><tr><th>Name</th><th>Driver</th><th>Scope</th><th>ID</th><th></th></tr></thead><tbody>${docker?.networks.length ? docker.networks.map((network) => `<tr><td><strong>${escapeHtml(network.name)}</strong></td><td><span class="tag-chip">${escapeHtml(network.driver)}</span></td><td class="muted-text">${escapeHtml(network.scope)}</td><td class="mono muted-text">${escapeHtml(network.id)}</td><td><div class="row-actions"><button class="row-action" data-docker-inspect="${escapeHtml(network.name)}" data-docker-kind="network">${icon("info")}</button><button class="row-action danger" data-docker-action="network-rm" data-docker-target="${escapeHtml(network.name)}">${icon("trash")}</button></div></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No networks returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(dockerHasMore.networks, docker?.networks.length ?? 0, "networks")}</section>`;
+/** Контейнеры сервера в списках выбора журнала. */
+function renderLogContainerOptions(): string {
+  return (logContainers ?? []).map((name) => `<option value="${escapeHtml(name)}" ${logsViewer.target.container === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
 }
 
 function renderLogs(): string {
@@ -721,9 +676,9 @@ function renderLogs(): string {
   if (source === "system") {
     sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" data-log-scope="workspace" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="nginx.service" ${cap?.journalctl ? "" : "disabled"}/></label>`;
   } else if (source === "container") {
-    sourceFields = `<label class="field compact-field"><span>Container</span><select data-field="log-container" data-log-scope="workspace"><option value="">Choose a container…</option>${docker?.containers.map((container) => `<option value="${escapeHtml(container.name || container.id)}" ${logsViewer.target.container === (container.name || container.id) ? "selected" : ""}>${escapeHtml(container.name || container.id)}</option>`).join("") ?? ""}</select></label>`;
+    sourceFields = `<label class="field compact-field"><span>Container</span><select data-field="log-container" data-log-scope="workspace"><option value="">Choose a container…</option>${renderLogContainerOptions()}</select></label>`;
   } else if (source === "file") {
-    sourceFields = `<label class="field compact-field log-location-field"><span>Location</span><select data-field="log-file-container" data-log-scope="workspace"><option value="" ${!logsViewer.target.container ? "selected" : ""}>Server filesystem</option>${docker?.containers.map((container) => `<option value="${escapeHtml(container.name || container.id)}" ${logsViewer.target.container === (container.name || container.id) ? "selected" : ""}>${escapeHtml(container.name || container.id)}</option>`).join("") ?? ""}</select></label><label class="field compact-field log-path-field"><span>Absolute path</span><input data-field="log-file-path" data-log-scope="workspace" list="servmgrbox-log-files" value="${escapeHtml(logsViewer.target.filePath ?? "")}" placeholder="/var/log/nginx/error.log"/><datalist id="servmgrbox-log-files">${discoveredLogFiles.map((path) => `<option value="${escapeHtml(path)}"></option>`).join("")}</datalist></label>`;
+    sourceFields = `<label class="field compact-field log-location-field"><span>Location</span><select data-field="log-file-container" data-log-scope="workspace"><option value="" ${!logsViewer.target.container ? "selected" : ""}>Server filesystem</option>${renderLogContainerOptions()}</select></label><label class="field compact-field log-path-field"><span>Absolute path</span><input data-field="log-file-path" data-log-scope="workspace" list="servmgrbox-log-files" value="${escapeHtml(logsViewer.target.filePath ?? "")}" placeholder="/var/log/nginx/error.log"/><datalist id="servmgrbox-log-files">${discoveredLogFiles.map((path) => `<option value="${escapeHtml(path)}"></option>`).join("")}</datalist></label>`;
   }
   return renderLogViewer(logsViewer, "workspace", sourceControl, sourceFields, false);
 }
@@ -897,7 +852,6 @@ function finishAppDialog(value: AppDialogAnswer): void {
 
 function renderModal(): string {
   if (modal === "server") return renderServerModal();
-  if (modal === "docker") return renderDockerModal();
   if (modal === "input-prompt") return renderTextInputModal();
   if (modal === "compose-scale") return renderComposeScaleModal();
   if (modal === "security") return renderSecurityModal();
@@ -910,8 +864,7 @@ function renderModal(): string {
   if (modal === "user-password") return renderUserPasswordModal();
   if (modal === "package-details") return renderPackageDetailsModal();
   if (modal === "command") return renderCommandModal();
-  if (modal === "tunnel") return renderTunnelModal();
-  return renderInspectModal();
+  return renderTunnelModal();
 }
 
 function renderModalShell(title: string, subtitle: string, body: string, size = ""): string {
@@ -1043,19 +996,11 @@ function renderAuthFields(server: ServerProfile | null, auth = server?.authMetho
   return `<label class="field"><span>Password <small>${server ? "leave blank to keep" : ""}</small></span><input name="password" type="password" autocomplete="current-password" placeholder="SSH password"/></label><label class="field"><span>Sudo password <small>optional · leave blank to use passwordless sudo</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Only needed for protected actions"/></label>`;
 }
 
-function renderDockerModal(): string {
-  return renderModalShell("Create container", "A compact form for the common Docker run options.", `<form class="modal-body form-stack" data-form="docker"><div class="form-grid"><label class="field field-wide"><span>Image</span><input name="image" required placeholder="nginx:latest"/></label><label class="field"><span>Name</span><input name="name" placeholder="web"/></label><label class="field"><span>Restart policy</span><select name="restartPolicy"><option value="no">No restart</option><option value="unless-stopped">Unless stopped</option><option value="always">Always</option><option value="on-failure">On failure</option></select></label><label class="field field-wide"><span>Command <small>optional</small></span><input name="command" placeholder="npm run start"/></label><label class="field field-wide"><span>Ports <small>one per line · host:container</small></span><textarea name="ports" rows="2" placeholder="8080:80"></textarea></label><label class="field field-wide"><span>Environment <small>one KEY=value per line</small></span><textarea name="environment" rows="2" placeholder="NODE_ENV=production"></textarea></label><label class="field field-wide"><span>Volumes <small>one per line · host:container</small></span><textarea name="volumes" rows="2" placeholder="/srv/app:/app"></textarea></label><label class="field field-wide"><span>Networks <small>one per line</small></span><input name="networks" placeholder="bridge"/></label><label class="field"><span>Memory limit <small>optional</small></span><input name="memoryLimit" placeholder="512m"/></label><label class="field"><span>CPU limit <small>optional</small></span><input name="cpuLimit" placeholder="1.5"/></label></div><div class="inline-form-options"><label class="favorite-check"><input type="checkbox" name="detached" checked/><span></span>Run detached</label><label class="favorite-check"><input type="checkbox" name="removeOnExit"/><span></span>Remove on exit</label></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Create container</button></div></form>`, "modal-docker");
-}
-
 function renderComposeScaleModal(): string {
   const project = composeScaleProject;
   if (!project) return "";
   const serviceOptions = project.services.map((service) => `<option value="${escapeHtml(service)}">${escapeHtml(service)}</option>`).join("");
   return renderModalShell("Scale Compose service", `Choose how many replicas to run in ${escapeHtml(project.name)}.`, `<form class="modal-body form-stack" data-form="compose-scale"><label class="field"><span>Service</span><select name="service" required>${serviceOptions}</select></label><label class="field"><span>Replicas</span><input name="replicas" type="number" min="0" step="1" value="2" required autofocus/><small class="field-hint">Use 0 to stop every container for this service.</small></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Scale service</button></div></form>`, "modal-small");
-}
-
-function renderInspectModal(): string {
-  return renderModalShell("Resource inspect", "Raw JSON from the remote container runtime.", `<div class="modal-body"><pre class="inspect-output">${escapeHtml(inspectText || "Loading…")}</pre><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button><button class="button button-primary" data-action="copy-inspect">${icon("copy")} Copy JSON</button></div></div>`, "modal-inspect");
 }
 
 function renderCredentialWarning(): string {
@@ -1125,7 +1070,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-docker-action], [data-docker-logs], [data-docker-exec], [data-docker-inspect], [data-logs-source], [data-process-action], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-cron-edit], [data-cron-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-compose-action], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1154,22 +1099,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     openDiskPathInFiles(target.dataset.diskOpenPath);
     return;
   }
-  if (target.dataset.dockerAction) {
-    await dockerAction(target.dataset.dockerAction, target.dataset.dockerTarget ?? "");
-    return;
-  }
-  if (target.dataset.dockerLogs) {
-    await loadDockerLogs(target.dataset.dockerLogs);
-    return;
-  }
-  if (target.dataset.dockerExec) {
-    await openDockerTerminal(target.dataset.dockerExec);
-    return;
-  }
-  if (target.dataset.dockerInspect) {
-    await openInspect(target.dataset.dockerInspect, target.dataset.dockerKind ?? "container");
-    return;
-  }
   if (target.dataset.logsSource) {
     cancelCurrentOperation();
     navigationVersion += 1;
@@ -1189,7 +1118,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     if ((source === "container" || source === "file") && activeServerId) {
       try {
         if (source === "container" || (source === "file" && Boolean(activeCapabilities()?.docker || activeCapabilities()?.podman))) {
-          await ensureDockerContainersForLogs(activeServerId, navigationVersion);
+          await ensureLogContainers(activeServerId, navigationVersion);
         }
         if (source === "file") await loadLogFileChoices(activeServerId, navigationVersion);
         render();
@@ -1249,16 +1178,11 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "load-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await loadLogViewer(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); break; }
     case "copy-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) await copyText(viewer.text); break; }
     case "clear-log-viewer": { const viewer = logViewerForScope(target.dataset.logScope); if (viewer) { viewer.text = ""; updateLogViewerDom(viewer, target.dataset.logScope === "container" ? "container" : "workspace"); } break; }
-    case "docker-pull": await pullDockerImage(); break;
-    case "docker-create": modal = "docker"; render(); break;
-    case "docker-create-volume": await createDockerResource("volume-create", "volume"); break;
-    case "docker-create-network": await createDockerResource("network-create", "network"); break;
     case "new-cron": editingCron = null; cronDraft = null; cronFormError = ""; modal = "cron"; render(); break;
     case "search-packages": await loadActiveView(true); break;
     case "new-user": modal = "user"; render(); break;
     case "new-group": await createGroup(); break;
     case "copy-package-details": await copyText(packageDetailsText); break;
-    case "copy-inspect": await copyText(inspectText); break;
     case "add-authorized-key": await addAuthorizedKey(); break;
     case "new-command": editingCommand = null; modal = "command"; render(); break;
     case "new-tunnel": editingTunnel = null; modal = "tunnel"; render(); break;
@@ -1350,7 +1274,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "change-password") await changeMasterPasswordForm(form);
   else if (kind === "reset-credentials") await resetCredentialsForm(form);
   else if (kind === "server") await saveServerForm(form, false);
-  else if (kind === "docker") await createDocker(form);
   else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
   else if (kind === "compose-scale") await submitComposeScaleForm(form);
   else if (kind === "cron") await saveCronForm(form);
@@ -1395,7 +1318,7 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
     forgetAllConnections();
     processes = [];
-    docker = null;
+    logContainers = null;
     ports = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     resetPaginationState();
@@ -1427,7 +1350,7 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     forgetAllConnections();
     credentialStatus = { configured: false, unlocked: false };
     processes = [];
-    docker = null;
+    logContainers = null;
     ports = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     resetPaginationState();
@@ -1816,7 +1739,7 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 /** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
 function clearServerData(): void {
   processes = [];
-  docker = null;
+  logContainers = null;
   composeProjects = [];
   composeProjectsServerId = null;
   ports = [];
@@ -1870,20 +1793,47 @@ function selectServer(serverId: string): void {
   activeTerminalTabId = activeTerminalTabs().find((tab) => tab.id === saved)?.id ?? activeTerminalTabs().at(-1)?.id ?? null;
 }
 
-/** Показывает раздел из дерева каркаса. `false` — открыт вопрос, экран не сменился. */
-function showSection(serverId: string, section: SectionId): boolean {
+/**
+ * Показывает раздел из дерева каркаса и цель внутри него. `false` — открыт
+ * вопрос, экран не сменился.
+ */
+function showSection(serverId: string, section: SectionId, target?: SectionTarget): boolean {
   if (modal || appDialogPrompt) return false;
   const next = viewOf(section);
   selectServer(serverId);
-  if (next.view === "docker" || next.view === "administration") {
+  if (target?.kind === "terminal") {
+    showTerminal(target.command, target.title);
+    return true;
+  }
+  if (target?.kind === "logs") {
+    void stopLogViewer(logsViewer, "idle");
+    logsViewer = createLogViewer({ source: "container", label: target.container, container: target.container }, 300);
+    logsViewer.following = true;
+    // Контейнер мог появиться после того, как список был прочитан.
+    logContainers = null;
+  }
+  if (next.view === "compose" || next.view === "administration") {
     clearContainerLogs();
     clearCommandResults();
   }
-  if (next.dockerTab) dockerTab = next.dockerTab;
-  if (next.containerPlatformTab) containerPlatformTab = next.containerPlatformTab;
   if (next.administrationTab) administrationTab = next.administrationTab;
   void setView(next.view);
   return true;
+}
+
+/** Открывает в разделе «Терминал» ещё одну вкладку с этой командой. */
+function showTerminal(command: string, title: string): void {
+  cancelCurrentOperation();
+  navigationVersion += 1;
+  if (activeView === "logs") {
+    logsViewer.following = false;
+    void stopLogViewer(logsViewer, "paused");
+  }
+  activeView = "terminal";
+  errorMessage = "";
+  clearRefreshTimer();
+  render();
+  void openNewTerminal(command, title);
 }
 
 async function setView(view: View): Promise<void> {
@@ -1896,13 +1846,11 @@ async function setView(view: View): Promise<void> {
     // Без ожидания: пока поток закрывается, пользователь может уйти ещё дальше.
     void stopLogViewer(logsViewer, "paused");
   }
-  if (activeView === "docker" && view !== "docker") clearContainerLogs();
+  if (activeView === "compose" && view !== "compose") clearContainerLogs();
   activeView = view;
   errorMessage = "";
   clearRefreshTimer();
-  const reuseContainerSnapshot = view === "docker" && (containerPlatformTab === "compose"
-    ? composeProjectsServerId === activeServerId
-    : dockerLoaded[dockerTab]);
+  const reuseContainerSnapshot = view === "compose" && composeProjectsServerId === activeServerId;
   viewTransition = view === "terminal" || reuseContainerSnapshot ? null : { serverId: activeServerId, view, version: navigationVersion };
   render();
   if (view === "terminal") {
@@ -1942,13 +1890,10 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         diskVarLogLoading = false;
         break;
       }
-      case "docker": {
-        if (containerPlatformTab === "compose" && (forceRefresh || composeProjectsServerId !== serverId)) {
+      case "compose": {
+        if (forceRefresh || composeProjectsServerId !== serverId) {
           composeProjects = await invokeCommand<ComposeProject[]>("get_compose_projects", { serverId });
           composeProjectsServerId = serverId;
-        }
-        else if (containerPlatformTab === "runtime" && (forceRefresh || !dockerLoaded[dockerTab])) {
-          await loadDockerSection(false, serverId, version);
         }
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         break;
@@ -1960,7 +1905,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         }
         updateLogTargetLabel(logsViewer);
         if (logsViewer.target.source === "container" || (logsViewer.target.source === "file" && Boolean(capabilities?.docker || capabilities?.podman))) {
-          await ensureDockerContainersForLogs(serverId, version);
+          await ensureLogContainers(serverId, version);
         }
         if (logsViewer.target.source === "file") await loadLogFileChoices(serverId, version);
         if (!viewRequestIsCurrent(serverId, view, version)) return;
@@ -2031,31 +1976,6 @@ async function loadAdministrationTab(expectedServerId = activeServerId, expected
   } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
 }
 
-function mergeDockerPage(next: DockerPage): void {
-  const current = docker ?? { runtime: next.runtime, containers: [], images: [], volumes: [], networks: [] };
-  switch (next.section) {
-    case "containers": current.containers = next.containers; break;
-    case "images": current.images = next.images; break;
-    case "volumes": current.volumes = next.volumes; break;
-    case "networks": current.networks = next.networks; break;
-  }
-  current.runtime = next.runtime;
-  docker = current;
-  dockerLoaded[next.section] = true;
-  dockerHasMore[next.section] = next.hasMore;
-}
-
-async function loadDockerSection(expand: boolean, expectedServerId = activeServerId, expectedVersion = navigationVersion): Promise<void> {
-  if (!expectedServerId) return;
-  const section = dockerTab;
-  const loaded = docker?.[section].length ?? 0;
-  const limit = expand ? loaded + DOCKER_PAGE_SIZE : Math.max(DOCKER_PAGE_SIZE, loaded);
-  const next = await invokeCommand<DockerPage>("get_docker", { serverId: expectedServerId, section, offset: 0, limit });
-  if (!viewRequestIsCurrent(expectedServerId, "docker", expectedVersion) || dockerTab !== section) return;
-  mergeDockerPage(next);
-  render();
-}
-
 async function loadMoreActiveView(): Promise<void> {
   if (!activeServerId || activeOperation()) return;
   const serverId = activeServerId;
@@ -2068,7 +1988,6 @@ async function loadMoreActiveView(): Promise<void> {
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         processes = next.items; processesHasMore = next.hasMore; break;
       }
-      case "docker": await loadDockerSection(true, serverId, version); return;
       case "network": {
         const next = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
@@ -2091,22 +2010,6 @@ async function runProcessAction(pid: number, force: boolean): Promise<void> {
   try { await invokeCommand("signal_process", { serverId: activeServerId, pid, force }); await loadActiveView(); } catch (error) { setError(error); }
 }
 
-async function dockerAction(action: string, target: string): Promise<void> {
-  if (!activeServerId) return;
-  if (["rm", "rmi", "volume-rm", "network-rm"].includes(action) && !await confirm(`Run ${action} on ${target}?`, { title: "Confirm container action", kind: "warning" })) return;
-  try { await invokeCommand("docker_action", { serverId: activeServerId, action, target }); await loadActiveView(false, true); } catch (error) { setError(error); }
-}
-
-async function createDockerResource(action: "volume-create" | "network-create", label: string): Promise<void> {
-  const name = await requestTextInput({ title: `Create ${label}`, label: `${label[0].toUpperCase() + label.slice(1)} name`, defaultValue: "" });
-  if (!name || !activeServerId) return;
-  try { await invokeCommand("docker_action", { serverId: activeServerId, action, target: name.trim() }); await loadActiveView(false, true); } catch (error) { setError(error); }
-}
-
-async function loadDockerLogs(container: string): Promise<void> {
-  await openContainerLogs({ source: "container", label: container, container });
-}
-
 async function openComposeLogs(path: string, label: string): Promise<void> {
   await openContainerLogs({ source: "compose", label, composePath: path });
 }
@@ -2124,78 +2027,18 @@ async function openContainerLogs(target: LogTarget): Promise<void> {
   await loadLogViewer(containerLogViewer, "container", false);
 }
 
-function containerLogBelongsToActiveTab(): boolean {
-  return Boolean(containerLogViewer && ((containerPlatformTab === "compose" && containerLogViewer.target.source === "compose") || (containerPlatformTab === "runtime" && containerLogViewer.target.source === "container")));
-}
-
-async function ensureDockerContainersForLogs(expectedServerId: string, expectedVersion: number): Promise<void> {
+/** Читает имена контейнеров для выбора журнала. Имя, которое уже выбрано, остаётся, если такой контейнер есть. */
+async function ensureLogContainers(expectedServerId: string, expectedVersion: number): Promise<void> {
   if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
-  if (!dockerLoaded.containers || !docker) {
-    const next = await invokeCommand<DockerPage>("get_docker", { serverId: expectedServerId, section: "containers", offset: 0, limit: DOCKER_PAGE_SIZE });
+  if (!logContainers) {
+    const list = await invokeCommand<ResourceList<Container>>("list_containers", { serverId: expectedServerId });
     if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
-    mergeDockerPage(next);
+    logContainers = list.items.map((container) => container.name);
   }
-  while (dockerHasMore.containers) {
-    const loaded = docker?.containers.length ?? 0;
-    const next = await invokeCommand<DockerPage>("get_docker", { serverId: expectedServerId, section: "containers", offset: loaded, limit: DOCKER_PAGE_SIZE });
-    if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
-    if (!next.containers.length) {
-      dockerHasMore.containers = false;
-      break;
-    }
-    if (docker) docker.containers = [...docker.containers, ...next.containers];
-    dockerHasMore.containers = next.hasMore;
-  }
-  if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
-  const available = docker?.containers.map((container) => container.name || container.id) ?? [];
-  if (logsViewer.target.source === "container" && !available.includes(logsViewer.target.container ?? "")) {
-    logsViewer.target.container = available[0];
+  if (logsViewer.target.source === "container" && !logContainers.includes(logsViewer.target.container ?? "")) {
+    logsViewer.target.container = logContainers[0];
     updateLogTargetLabel(logsViewer);
   }
-}
-
-async function openDockerTerminal(container: string): Promise<void> {
-  const runtime = docker?.runtime;
-  if (runtime !== "docker" && runtime !== "podman") {
-    setError("Could not determine the container runtime. Refresh the Containers view and try again.");
-    return;
-  }
-  const target = docker?.containers.find((item) => item.id === container || item.name === container);
-  if (target?.state.trim().toLowerCase() !== "running") {
-    showToast("Start the container before opening an exec shell.", "info");
-    return;
-  }
-  try {
-    const exec = await invokeCommand<ContainerExec>("container_exec", { serverId: activeServerId, container });
-    navigationVersion += 1;
-    activeView = "terminal";
-    clearRefreshTimer();
-    render();
-    await openNewTerminal(exec.command, `${exec.shell} · ${shortId(container)}`);
-  } catch (error) {
-    setError(error);
-  }
-}
-
-async function openInspect(target: string, kind: string): Promise<void> {
-  if (!activeServerId) return;
-  modal = "inspect"; inspectText = "Loading…"; render();
-  try { inspectText = await invokeCommand<string>("docker_inspect", { serverId: activeServerId, target, kind }); render(); } catch (error) { setError(error); }
-}
-
-async function pullDockerImage(): Promise<void> {
-  const image = await requestTextInput({ title: "Pull image", label: "Image name and tag", defaultValue: "nginx:latest" });
-  if (!image || !activeServerId) return;
-  render();
-  try { await invokeCommand("docker_pull", { serverId: activeServerId, image }); await loadActiveView(false, true); } catch (error) { setError(error); }
-}
-
-async function createDocker(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId) return;
-  const data = new FormData(form);
-  const lines = (key: string) => String(data.get(key) ?? "").split("\n").map((value) => value.trim()).filter(Boolean);
-  const input = { image: String(data.get("image") ?? ""), name: String(data.get("name") ?? "") || undefined, command: String(data.get("command") ?? "") || undefined, ports: lines("ports"), environment: lines("environment"), volumes: lines("volumes"), networks: lines("networks"), restartPolicy: String(data.get("restartPolicy") ?? "no"), detached: data.get("detached") === "on", removeOnExit: data.get("removeOnExit") === "on", memoryLimit: String(data.get("memoryLimit") ?? "") || undefined, cpuLimit: String(data.get("cpuLimit") ?? "") || undefined };
-  try { await invokeCommand("docker_create", { serverId: activeServerId, input }); closeOwnModal("docker"); await loadActiveView(false, true); } catch (error) { setError(error); }
 }
 
 function logViewerForScope(scope?: string): LogViewerState | null {
@@ -2219,7 +2062,7 @@ function logRequest(viewer: LogViewerState): Record<string, unknown> {
 
 function logViewerIsCurrent(viewer: LogViewerState, scope: "workspace" | "container", serverId = activeServerId): boolean {
   if (!serverId || activeServerId !== serverId) return false;
-  return scope === "workspace" ? activeView === "logs" && logsViewer === viewer : activeView === "docker" && containerLogViewer === viewer && containerLogBelongsToActiveTab();
+  return scope === "workspace" ? activeView === "logs" && logsViewer === viewer : activeView === "compose" && containerLogViewer === viewer;
 }
 
 async function loadLogViewer(viewer: LogViewerState, scope: "workspace" | "container", keepBusy = true): Promise<void> {
@@ -2405,7 +2248,7 @@ async function runComposeAction(path: string, action: string): Promise<void> {
     if (activeServerId !== serverId) return;
     if (action === "exec") setCommandResults([{ serverId, serverName: project?.name ?? "Compose", stdout: output, stderr: "", exitCode: 0 }], false);
     await loadActiveView();
-    if (action === "exec" && activeView === "docker" && containerPlatformTab === "compose") {
+    if (action === "exec" && activeView === "compose") {
       shouldScrollToCommandResults = true;
       render();
     }
@@ -2666,7 +2509,6 @@ function closeModal(): void {
   cronDraft = null;
   cronFormError = "";
   composeScaleProject = null;
-  inspectText = "";
   credentialSettingsError = "";
   credentialSettingsNotice = "";
   render();

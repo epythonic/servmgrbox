@@ -534,92 +534,230 @@ pub struct TransferProgress {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Состояние контейнера. Слова Docker и Podman, которые значат одно и то же,
+/// сведены вместе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ContainerInfo {
+pub enum ContainerState {
+    Running,
+    /// Падает и запускается снова по политике перезапуска.
+    Restarting,
+    Paused,
+    Exited,
+    /// Создан, но ни разу не запускался.
+    Created,
+    /// Останавливается или удаляется.
+    Removing,
+    Dead,
+    /// Слово, которого приложение не знает; оно лежит рядом.
+    Other,
+}
+
+/// Итог проверки здоровья. У контейнера без проверки его нет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerHealth {
+    Healthy,
+    Unhealthy,
+    /// Проверка ещё не дала ответа.
+    Starting,
+}
+
+/// Контейнер в списке. Чего программа не сообщила, того нет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Container {
+    /// Полный идентификатор.
     pub id: String,
     pub name: String,
     pub image: String,
-    pub state: String,
-    pub status: String,
-    pub ports: String,
+    pub state: ContainerState,
+    /// Слово программы, если приложение его не знает.
+    pub state_raw: Option<String>,
+    pub health: Option<ContainerHealth>,
+    /// Когда запущен в последний раз, секунды Unix.
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    /// Сколько секунд работает, по часам сервера; у неработающего этого нет.
+    pub running_seconds: Option<i64>,
+    /// Код последнего завершения; у работающего его нет.
+    pub exit_code: Option<i32>,
+    /// Завершился с ошибкой, и системе при этом не хватило отведённой ему памяти.
+    pub out_of_memory: bool,
+    /// Порты в записи программы: `0.0.0.0:8080->80/tcp`.
+    pub ports: Vec<String>,
+    pub restart_policy: Option<String>,
+    /// Проект Compose, который создал контейнер.
+    pub project: Option<String>,
+}
+
+/// Чем кончилось действие, которое программа выполнила без ошибки.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum ContainerOutcome {
+    /// Контейнер на месте, и вот его состояние.
+    Present { container: Box<Container> },
+    /// Контейнера больше нет: его удалили или он удалил себя сам.
+    Gone,
+    /// Действие выполнено, но состояние после него прочитать не удалось.
+    /// Повторять его нельзя, поэтому это не ошибка.
+    Unknown { detail: String },
+}
+
+/// Нагрузка одного работающего контейнера.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerLoad {
+    /// Идентификатор, обычно сокращённый: начало полного.
+    pub id: String,
     pub cpu_percent: Option<f64>,
+    pub memory_percent: Option<f64>,
     pub memory_usage_bytes: Option<u64>,
     pub memory_limit_bytes: Option<u64>,
-    pub memory_percent: Option<f64>,
-    pub network_rx_bytes: Option<u64>,
-    pub network_tx_bytes: Option<u64>,
-    pub block_read_bytes: Option<u64>,
-    pub block_write_bytes: Option<u64>,
 }
 
+/// Весь список ресурсов одного вида.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DockerImage {
-    pub id: String,
-    pub repository: String,
-    pub tag: String,
-    pub size: String,
-    pub created: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerVolume {
-    pub name: String,
-    pub driver: String,
-    pub mountpoint: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerNetwork {
-    pub id: String,
-    pub name: String,
-    pub driver: String,
-    pub scope: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerPage {
+pub struct ResourceList<T> {
+    /// Программа, которая ответила: `docker` или `podman`.
     pub runtime: String,
-    pub section: String,
-    pub containers: Vec<ContainerInfo>,
-    pub images: Vec<DockerImage>,
-    pub volumes: Vec<DockerVolume>,
-    pub networks: Vec<DockerNetwork>,
-    pub has_more: bool,
+    pub items: Vec<T>,
+    /// Записей больше предела чтения, и показаны не все.
+    pub truncated: bool,
 }
 
+/// Метка образа. Образ с двумя метками занимает две записи.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerImage {
+    pub id: String,
+    /// Имя без метки; `None` у безымянного образа.
+    pub repository: Option<String>,
+    pub tag: Option<String>,
+    pub size_bytes: Option<u64>,
+    /// Когда собран, секунды Unix.
+    pub created_at: Option<i64>,
+}
+
+/// Том.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerVolume {
+    pub name: String,
+    pub driver: Option<String>,
+    /// Папка тома на сервере.
+    pub mountpoint: Option<String>,
+    /// Пользуется ли томом хоть один контейнер, в том числе остановленный;
+    /// `None` — программа этого не сообщила.
+    pub in_use: Option<bool>,
+}
+
+/// Сеть.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerNetwork {
+    pub id: String,
+    pub name: String,
+    pub driver: Option<String>,
+    pub scope: Option<String>,
+    /// Встроенная сеть: удалить её программа не даёт.
+    pub builtin: bool,
+}
+
+/// Подключённая к контейнеру папка или том.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerMount {
+    /// Имя тома или путь на сервере.
+    pub source: String,
+    pub destination: String,
+    pub read_only: bool,
+}
+
+/// Сведения о контейнере. Значений переменных окружения здесь нет намеренно:
+/// в них бывают пароли.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerProfile {
+    pub container: Container,
+    /// Точка входа и команда одной строкой.
+    pub command: Option<String>,
+    pub mounts: Vec<ContainerMount>,
+    pub networks: Vec<String>,
+    /// Имена переменных окружения.
+    pub environment: Vec<String>,
+    pub memory_limit_bytes: Option<u64>,
+    pub cpu_limit: Option<String>,
+    /// Последние строки журнала, stdout и stderr вместе; `None` — программа
+    /// журнал не отдала, причина в `journal_error`.
+    pub journal: Option<Vec<String>>,
+    pub journal_error: Option<String>,
+}
+
+/// Действие с контейнером.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+    Pause,
+    Unpause,
+    Remove,
+}
+
+/// Вид ресурса, у которого есть имя и который можно создать или удалить.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResourceKind {
+    Container,
+    Image,
+    Volume,
+    Network,
+}
+
+/// Когда контейнер запускается снова сам.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RestartPolicy {
+    #[default]
+    No,
+    Always,
+    UnlessStopped,
+    OnFailure,
+}
+
+/// Новый контейнер. Он всегда работает в фоне.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ContainerDraft {
+    pub image: String,
+    pub name: String,
+    /// Аргументы образа одной строкой, с кавычками как в оболочке.
+    pub command: String,
+    pub ports: Vec<String>,
+    /// Записи `ИМЯ=значение`.
+    pub environment: Vec<String>,
+    pub volumes: Vec<String>,
+    pub network: String,
+    pub restart_policy: RestartPolicy,
+    pub remove_on_exit: bool,
+    pub memory: String,
+    pub cpus: String,
+}
+
+/// Чем открыть терминал внутри контейнера: команда для сеанса на сервере.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerExec {
     pub command: String,
+    /// Оболочка, которая нашлась в контейнере.
     pub shell: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DockerCreateInput {
-    pub image: String,
-    pub name: Option<String>,
-    pub command: Option<String>,
-    #[serde(default)]
-    pub ports: Vec<String>,
-    #[serde(default)]
-    pub environment: Vec<String>,
-    #[serde(default)]
-    pub volumes: Vec<String>,
-    #[serde(default)]
-    pub networks: Vec<String>,
-    pub restart_policy: Option<String>,
-    #[serde(default)]
-    pub detached: bool,
-    #[serde(default)]
-    pub remove_on_exit: bool,
-    pub memory_limit: Option<String>,
-    pub cpu_limit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

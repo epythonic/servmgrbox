@@ -2198,6 +2198,299 @@
     page.close();
   }
 
+  /** Экраны контейнеров: состояния, нагрузка, действия, создание, сведения, переходы, образы, тома, сети, две вкладки. */
+  async function containersScenarios() {
+    const page = await openFrame("containers", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-containers="${name}"]`;
+    const row = (name) => `[data-containers-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const names = () => page.texts(`[data-containers-row] ${at("name")} .text`).join(" ");
+    const actions = () => ["start", "stop", "restart", "pause", "unpause", "remove"].filter((action) => page.count(`[data-containers-action="${action}"]`)).join(" ");
+    const press = (action) => page.click(`[data-containers-action="${action}"]`);
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const pick = async (name) => { await page.click(row(name)); await calm(); };
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const noticeText = () => page.texts(`${at("notice")} p`).join(" ");
+    const ran = () => server.argsOf("run_container_action");
+    const agree = async () => { await until(() => page.count('[data-shell="confirm"]') === 1, "the question"); await page.click('[data-shell="confirm-yes"]'); };
+    const field = (name) => `[data-containers-field="${name}"]`;
+    const fact = (key) => page.text(`[data-containers-fact="${key}"] dd`).trim();
+    const go = async (section) => { await page.click(`[data-section="${section}"]`); await calm(); };
+
+    // Нагрузка измеряется долго: список её не ждёт.
+    server.hold("read_container_load");
+    server.next.list_containers = () => { throw server.containerFailure("unavailable", "", "docker: failed to connect"); };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("containers: a runtime that does not answer is told in words with its message", page.text(at("failed")).includes("Neither Docker nor Podman answers") && page.text(at("failed")).includes("failed to connect") && !page.text(at("failed")).includes("[object"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the list");
+    check("containers: the ones in trouble come first, then the running ones", names() === "db job loop idle web fresh odd old", names());
+    check("containers: the list does not wait for the load", cell("web", "load") === "no data" && cell("job", "load") === "", cell("web", "load"));
+    server.release("read_container_load");
+    await calm();
+    check("containers: the load comes later, and nothing is measured as nothing", cell("web", "load") === "1.5% · 40 MB" && cell("db", "load") === "no data", `${cell("web", "load")} | ${cell("db", "load")}`);
+    const states = ["web", "db", "loop", "job", "idle", "fresh", "odd"].map((name) => cell(name, "state")).join("|");
+    check("containers: every state is named, with the time or the code", states === "running3 hours|runningunhealthy3 hours|restarting, code 3|stopped, code 7, out of memory|paused|created|hibernating", states);
+    const counts = page.texts("[data-containers-filter]").join(" ");
+    check("containers: the counts cover every container", counts === "All8 In trouble3 Running4 Stopped4", counts);
+
+    // Поиск и отбор не спрашивают сервер.
+    const reads = () => server.argsOf("list_containers").length;
+    const before = reads();
+    await page.fill(at("search"), "NGINX");
+    const byImage = names();
+    await page.fill(at("search"), "shop");
+    const byProject = names();
+    await page.fill(at("search"), "zzz");
+    check("containers: the search looks into the image and the project", byImage === "web old" && byProject === "db web" && page.text(at("empty")).includes("“zzz”"), `${byImage} | ${byProject} | ${page.text(at("empty"))}`);
+    await page.fill(at("search"), "");
+    await page.click('[data-containers-filter="trouble"]');
+    check("containers: the filter shows those in trouble without asking the server", names() === "db job loop" && reads() === before, names());
+    await page.click('[data-containers-filter="all"]');
+
+    // Набор действий; выбор не сдвигает строки.
+    const place = [page.rect(row("old")).top, page.rect(".under").height];
+    const offered = {};
+    for (const name of ["web", "loop", "idle", "job", "fresh", "odd"]) { await pick(name); offered[name] = actions(); }
+    check("containers: only the actions that can succeed are offered", offered.web === "stop restart pause" && offered.loop === "stop restart" && offered.idle === "unpause" && offered.job === "start remove" && offered.fresh === "start remove" && offered.odd === "", JSON.stringify(offered));
+    await pick("web");
+    check("containers: choosing one moves no row and keeps the actions in one line", page.rect(row("old")).top === place[0] && page.rect(".under").height === place[1] && page.rect(at("clear")).right <= page.rect(at("actions")).right && page.rect(at("selected")).width > 40, `${place} → ${page.rect(row("old")).top} ${page.rect(".under").height} ${page.rect(at("selected")).width}`);
+
+    // Вопрос называет контейнер именем; отказ ничего не отправляет.
+    await press("stop");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the stop question");
+    const asked = question();
+    await page.click('[data-shell="confirm-no"]');
+    await pause(60);
+    check("containers: the question names the container, and declining sends nothing", asked.startsWith("web ") && ran().length === 0, asked);
+    server.hold("run_container_action");
+    await press("stop");
+    await agree();
+    await pause(40);
+    const during = reads();
+    await page.click(at("refresh"));
+    await until(() => reads() === during + 1, "a read during the action");
+    check("containers: the list is read while the action runs, and the action is not sent twice", page.attr('[data-containers-action="stop"]', "disabled") !== null && ran().length === 1);
+    server.release("run_container_action");
+    await until(() => cell("web", "state").startsWith("stopped"), "the stopped container");
+    await calm();
+    check("containers: a container stopped from outside is not in trouble", cell("web", "state") === "stopped, code 143" && actions() === "start remove" && page.count(at("notice")) === 0, cell("web", "state"));
+
+    // Запустился и сразу завершился.
+    await pick("job");
+    server.next.run_container_action = () => server.outcome(server.containers.find((item) => item.name === "job"));
+    await press("start");
+    await until(() => page.count(at("notice")) === 1, "the notice");
+    check("containers: one that ended at once is not called started", noticeText().includes("started and ended at once, code 7, out of memory") && page.attr(at("notice"), "role") === "alert", noticeText());
+    await calm();
+    server.next.run_container_action = () => { throw server.containerFailure("failed", "job", "driver failed <img src=x onerror=alert(1)>", server.container(server.containers.find((item) => item.name === "job"))); };
+    await press("start");
+    await until(() => noticeText().includes("The action failed"), "the failure");
+    await calm();
+    check("containers: the message of the runtime is shown as text", noticeText().includes("<img src=x onerror=alert(1)>") && page.count(`${at("notice")} img`) === 0 && noticeText().includes("The container now: stopped, code 7, out of memory."), noticeText());
+    await page.click('[data-shell="operations"]');
+    check("containers: the list of operations names the reason in words", page.texts("[data-result]").some((line) => line.includes("The action failed: job")) && !page.texts("[data-result]").join(" ").includes("[object"), page.texts("[data-result]").join(" | "));
+    await page.click('[data-shell="clear-results"]');
+    if (page.count('[data-shell="close-operations"]')) await page.click('[data-shell="close-operations"]');
+    await page.click(at("dismiss-notice"));
+    server.next.run_container_action = () => ({ kind: "unknown", detail: "daemon is busy" });
+    await press("start");
+    await until(() => page.count(at("notice")) === 1, "the unread state");
+    check("containers: an action whose state could not be read is not called a failure", noticeText().includes("carried out") && noticeText().includes("daemon is busy") && page.attr(at("notice"), "role") !== "alert", noticeText());
+    await calm();
+    await page.click(at("dismiss-notice"));
+    await pick("old");
+    await press("remove");
+    await agree();
+    await until(() => page.count(row("old")) === 0, "the removed row");
+    await calm();
+    check("containers: a removed container leaves without a word about vanishing", page.count(at("notice")) === 0 && page.count(at("actions")) === 0);
+
+    // Сведения: журнал со stderr, имена переменных без значений.
+    await page.dblclick(row("db"));
+    await until(() => page.count(at("journal")) === 1, "the details");
+    check("containers: the details show the log with stderr and the variables without values", page.text(at("journal")).includes("written to stderr") && fact("environment") === "PATH, SECRET" && !page.text(at("details")).includes("hunter2") && fact("mounts").includes("/srv → /srv (read only)") && fact("limits") === "CPUs 0.5" && fact("ports") === "none", page.text(at("details")).slice(0, 300));
+    await page.click(at("describe"));
+    await until(() => page.count(at("description-text")) === 1, "the description");
+    check("containers: only the full description shows the values", page.text(at("description-text")).includes("SECRET=hunter2") && page.count('[data-section="images"]') === 1);
+    await page.click(at("close-description"));
+    server.containerProfiles.db = { journal: null, journalError: "configured logging driver does not support reading" };
+    await page.click(at("refresh"));
+    await until(() => page.count(at("no-journal")) === 1, "the missing log");
+    check("containers: a log that cannot be read says why and keeps the rest", page.text(at("no-journal")).includes("does not support reading") && fact("image") === "postgres:17");
+    await page.click(at("close-details"));
+
+    // Обновление само; неудачное показанного не стирает.
+    server.containers.find((item) => item.name === "idle").state = "dead";
+    const scheduled = reads();
+    await until(() => reads() > scheduled, "a scheduled read", 15000);
+    await calm();
+    check("containers: the screen updates itself and keeps the choice", cell("idle", "state") === "dead" && names().startsWith("db idle job loop") && page.text(at("selected")) === "db" && page.count('[data-shell="operations"] .running') === 0, names());
+    server.next.list_containers = () => { throw { kind: "message", message: "Remote command timed out" }; };
+    await page.click(at("refresh"));
+    await until(() => page.count(at("stale")) === 1, "the stale list");
+    check("containers: a failed update keeps the list and says how old it is", names().includes("web") && page.text(at("stale")).includes("timed out"), page.text(at("stale")));
+    await page.click(at("refresh"));
+    await calm();
+
+    // В описании лежат пароли: от исчезнувшего контейнера оно не переходит к следующему выбранному.
+    server.containers.push({ name: "temp" });
+    await page.click(at("refresh"));
+    await calm();
+    await pick("temp");
+    await page.click(at("open-details"));
+    await until(() => page.count(at("describe")) === 1, "the details of the short-lived one");
+    await page.click(at("describe"));
+    await until(() => page.count(at("description-text")) === 1, "its description");
+    server.containers = server.containers.filter((item) => item.name !== "temp");
+    const alone = reads();
+    await until(() => reads() > alone, "a scheduled read", 15000);
+    await calm();
+    const kept = page.count(at("description-text"));
+    if (kept) await page.click(at("close-description"));
+    const vanished = noticeText();
+    await pick("web");
+    await pause(100);
+    check("containers: a description never moves to another container", kept === 1 && page.count(at("description")) === 0 && !server.argsOf("inspect_resource").some((args) => args.name === "web"), `${kept} ${page.count(at("description"))}`);
+    if (page.count(at("description"))) await page.click(at("close-description"));
+    check("containers: the one that vanished is called by its name", vanished.includes("no container temp"), vanished);
+    if (page.count(at("dismiss-notice"))) await page.click(at("dismiss-notice"));
+    await pick("db");
+
+    // Создание: ошибка поля до отправки, занятое имя оставляет введённое, долгое создание уходит в фон.
+    await page.click(at("create"));
+    await page.fill(field("image"), "nginx:1.27");
+    await page.fill(field("name"), "web");
+    await page.fill(field("command"), "--port '80");
+    await page.click(at("create-submit"));
+    const quote = page.text(at("create-problem"));
+    await page.fill(field("command"), "--port 80");
+    await page.fill(field("ports"), "9000:80\nweb:80");
+    await page.click(at("create-submit"));
+    check("containers: a wrong field is named before anything is sent", quote.includes("quote") && page.text(at("create-problem")).includes("web:80") && server.argsOf("create_container").length === 0, `${quote} | ${page.text(at("create-problem"))}`);
+    await page.fill(field("ports"), "9000:80");
+    await page.fill(field("environment"), "SECRET=hunter2");
+    await page.click(at("create-submit"));
+    await until(() => page.text(at("create-problem")).includes("already taken"), "the taken name");
+    await calm();
+    check("containers: a taken name keeps what was typed", page.value(field("ports")) === "9000:80" && page.count(at("notice")) === 0, page.text(at("create-problem")));
+    await page.fill(field("name"), "web2");
+    server.hold("create_container");
+    await page.click(at("create-submit"));
+    await pause(40);
+    await page.click(at("create-cancel"));
+    check("containers: a long creation goes on in the background", page.count(at("create-dialog")) === 0 && server.argsOf("create_container").length === 2 && page.count(row("web2")) === 0);
+    await page.click(at("create"));
+    check("containers: a running creation is shown and cannot be sent again", page.attr(at("create-submit"), "disabled") !== null && page.value(field("name")) === "web2" && page.text(at("create-cancel")).includes("background"), page.text(at("create-cancel")));
+    await page.click(at("create-cancel"));
+    server.release("create_container");
+    await until(() => page.count(row("web2")) === 1, "the created container");
+    await calm();
+    const draft = server.argsOf("create_container")[1].draft;
+    check("containers: the draft goes as it was typed", draft.command === "--port 80" && draft.ports.join() === "9000:80" && draft.environment.join() === "SECRET=hunter2" && draft.restartPolicy === "no", JSON.stringify(draft));
+    await page.click(at("create"));
+    check("containers: after a success the form is empty again", page.value(field("name")) === "");
+    await page.click(at("create-cancel"));
+
+    // Две вкладки.
+    const tab = (id) => `[data-tab="${id}"]`;
+    await page.click(tab("s2"));
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-containers-server="s2"]') === 1 && page.count(at("table")) === 1, "the second server");
+    check("containers: another server starts with nothing chosen", page.count(at("actions")) === 0 && page.value(at("search")) === "");
+    await page.click(tab("s1"));
+    await until(() => page.count('[data-containers-server="s1"]') === 1, "the first server");
+    await calm();
+    check("containers: coming back finds the choice of this server", page.text(at("selected")) === "db");
+
+    // Образы: удаляется метка, а не образ.
+    await go("images");
+    check("containers: every tag has a row, and an unnamed image is called so", names() === "nginx:1.27 nginx:stable bbb222 (unnamed)" && cell("bbb222 (unnamed)", "size") === "no data", names());
+    await pick("nginx:stable");
+    await press("remove");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the image question");
+    check("containers: the image question tells that other tags stay", question().includes("nginx:stable") && question().includes("other tags"), question());
+    await page.click('[data-shell="confirm-yes"]');
+    await until(() => page.count(row("nginx:stable")) === 0, "the removed tag");
+    await calm();
+    check("containers: only that tag is removed", server.argsOf("remove_container_resource")[0].name === "nginx:stable" && page.count(row("nginx:1.27")) === 1);
+    await page.click(at("create"));
+    await page.fill(at("name-input"), "redis:7");
+    await page.click(at("name-submit"));
+    await until(() => page.count(row("redis:7")) === 1, "the pulled image");
+    check("containers: a pulled image is told on the screen", noticeText().includes("redis:7") && page.count(at("name-dialog")) === 0, noticeText());
+
+    // Тома и сети.
+    await go("volumes");
+    await pick("pgdata");
+    await press("remove");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the volume question");
+    const volumeQuestion = question();
+    await page.click('[data-shell="confirm-yes"]');
+    await until(() => page.count(at("notice")) === 1, "the refusal");
+    check("containers: a volume warns about its data, and one in use stays", volumeQuestion.includes("cannot be restored") && noticeText().includes("A container uses this") && page.count(row("pgdata")) === 1 && cell("pgdata", "usage") === "yes", `${volumeQuestion} | ${noticeText()}`);
+    await calm();
+    await page.click(at("create"));
+    await page.fill(at("name-input"), "stale");
+    await page.click(at("name-submit"));
+    await until(() => page.count(at("name-problem")) === 1, "the taken volume name");
+    check("containers: a taken volume name is told in the window", page.text(at("name-problem")).includes("already taken: stale"), page.text(at("name-problem")));
+    // Том ждёт в очереди за долгой работой: окно можно убрать, а отказ остаётся на экране.
+    server.hold("create_container_resource");
+    await page.click(at("name-submit"));
+    await pause(40);
+    await page.click(at("name-cancel"));
+    const freed = page.count(at("name-dialog")) === 0;
+    server.release("create_container_resource");
+    await calm();
+    check("containers: a volume that waits does not lock the app", freed && noticeText().includes("already taken: stale"), `${freed} ${noticeText()}`);
+    if (page.count(at("name-dialog"))) await page.click(at("name-cancel"));
+    await go("container-networks");
+    await pick("bridge (built in)");
+    const builtin = actions();
+    await pick("shop_default");
+    check("containers: a built-in network is not offered for removal", builtin === "" && actions() === "remove", `${builtin} | ${actions()}`);
+
+    // Язык меняется на открытом экране.
+    await go("containers");
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="ru"]');
+    await page.click('[data-shell="close-settings"]');
+    check("containers: the language changes on the open screen", page.text(".screen-header h1") === "Контейнеры" && cell("loop", "state") === "перезапускается, код 3" && page.texts("[data-containers-filter]")[1].startsWith("С ошибкой"), cell("loop", "state"));
+
+    const longest = page.rect(`${row("job")} .state`);
+    const room = page.rect(`${row("job")} ${at("state")}`);
+    check("containers: the longest state is not cut", cell("job", "state") === "остановлен, код 7, не хватило памяти" && longest.right <= room.right, `${longest.right} ${room.right}`);
+
+    // Слежение за журналом и терминал открываются в старых разделах; Compose работает.
+    await pick("db");
+    await page.click(at("open-logs"));
+    await until(() => server.argsOf("start_log_stream").length === 1, "the followed log");
+    check("containers: following a log opens the logs on this container", server.argsOf("start_log_stream")[0].request.logs.container === "db" && page.value('[data-field="log-container"]') === "db", JSON.stringify(server.argsOf("start_log_stream")[0]));
+    await go("containers");
+    server.next.container_exec = () => { throw server.containerFailure("noShell", "db"); };
+    await pick("db");
+    await page.click(at("open-terminal"));
+    await until(() => page.count(at("notice")) === 1, "the refused terminal");
+    check("containers: a container without a shell stays on its screen and says so", noticeText().includes("нет ни одной оболочки") && page.count(at("table")) === 1, noticeText());
+    await page.click(at("open-terminal"));
+    await until(() => server.argsOf("start_terminal").length === 1, "the terminal");
+    check("containers: the terminal opens inside the container", server.argsOf("start_terminal")[0].request.command.includes("exec -it 'db'"), JSON.stringify(server.argsOf("start_terminal")[0]));
+    await go("compose");
+    await until(() => page.text("body").includes("/srv/shop/compose.yml"), "the old Compose screen");
+    check("containers: Compose still works on its old screen", page.count("[data-compose-action]") === 8);
+    page.close();
+
+    const bare = await openFrame("bareContainers", '[data-shell="connect"]');
+    bare.fake.next.list_containers = () => { throw bare.fake.containerFailure("unavailable", ""); };
+    await bare.click('[data-shell="connect"]');
+    await until(() => bare.count(at("failed")) === 1, "the missing runtime");
+    check("containers: a server without Docker and Podman is told in words", bare.text(at("failed")).includes("Neither Docker nor Podman"), bare.text(at("failed")));
+    bare.close();
+  }
+
   async function run() {
     try {
       await openServer("s1");
@@ -2216,6 +2509,7 @@
       await overviewScenarios();
       await filesScenarios();
       await servicesScenarios();
+      await containersScenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     }

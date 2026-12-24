@@ -8,7 +8,7 @@
  */
 import { shallowRef } from "vue";
 import type { ServerProfile } from "../shared/api/models";
-import type { SectionId } from "../shared/sections";
+import type { SectionId, SectionTarget } from "../shared/sections";
 
 export { isLegacySection } from "./sections";
 
@@ -27,8 +27,11 @@ export interface LegacyState {
 
 /** Что каркас просит у старого кода. */
 export interface LegacyCommands {
-  /** Показывает раздел, подключаясь при необходимости. `false` — открыт вопрос, экран не сменился. */
-  show: (serverId: string, section: SectionId) => boolean;
+  /**
+   * Показывает раздел, подключаясь при необходимости. `target` — что открыть
+   * внутри него. `false` — открыт вопрос, экран не сменился.
+   */
+  show: (serverId: string, section: SectionId, target?: SectionTarget) => boolean;
   /** Убирает старый экран: показан экран каркаса. `false` — открыт вопрос. */
   hide: () => boolean;
   /** Закрывает терминалы и подключение сервера. */

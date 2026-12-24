@@ -5,6 +5,7 @@
 //! слова «permission denied» в выводе могли принадлежать программе внутри
 //! контейнера, уже что-то изменившей (`docs/AUDIT.md`, пункт 1.9).
 
+use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::models::ServerProfile;
 use crate::ssh::{
     bounded_output, command_error, detect_capabilities, is_permission_error, is_permission_message,
@@ -18,6 +19,10 @@ const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Оболочки, которые ищутся в контейнере, по порядку.
 const SHELLS: [&str; 4] = ["/bin/sh", "/bin/bash", "/bin/ash", "/bin/zsh"];
+
+/// Ошибка для мест, где у отказа нет кода.
+const NO_SHELL: &str =
+    "No supported command shell was found in this container. It may use a distroless image.";
 
 /// Ответ `docker ps` или `podman ps`.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,13 +47,25 @@ fn classify(output: &ExecOutput) -> Probe {
     }
 }
 
+/// Находит среду контейнеров или возвращает текст ошибки, что её нет.
+pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+    find(client)?.map_err(|reasons| {
+        if reasons.is_empty() {
+            "Docker or Podman is not installed on this server".to_string()
+        } else {
+            format!("No usable container runtime is available. {reasons}")
+        }
+    })
+}
+
 /// Находит среду контейнеров и права для неё. Ответ помнит соединение.
 ///
 /// Среда, доступная пользователю напрямую, предпочитается той, что требует
-/// root, даже если та стоит первой.
-pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+/// root, даже если та стоит первой. Внутренняя ошибка — среды нет или она не
+/// отвечает: в ней ответы программ, а пустая строка значит, что программ нет.
+pub(crate) fn find(client: &mut SshClient) -> Result<Result<ContainerRuntime, String>, String> {
     if let Some(runtime) = client.container_runtime() {
-        return Ok(runtime.clone());
+        return Ok(Ok(runtime.clone()));
     }
     let capabilities = detect_capabilities(client)?;
     let mut needs_root = None;
@@ -76,7 +93,7 @@ pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String>
         match probe {
             Probe::Usable => {
                 client.remember_container_runtime(Some(runtime(false)));
-                return Ok(runtime(false));
+                return Ok(Ok(runtime(false)));
             }
             Probe::NeedsRoot => {
                 needs_root.get_or_insert(runtime(true));
@@ -86,16 +103,9 @@ pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String>
     }
     if let Some(runtime) = needs_root {
         client.remember_container_runtime(Some(runtime.clone()));
-        return Ok(runtime);
+        return Ok(Ok(runtime));
     }
-    if diagnostics.is_empty() {
-        Err("Docker or Podman is not installed on this server".to_string())
-    } else {
-        Err(format!(
-            "No usable container runtime is available. {}",
-            diagnostics.join("; ")
-        ))
-    }
+    Ok(Err(diagnostics.join("; ")))
 }
 
 /// Выполняет команду среды один раз с найденными правами. Код выхода не
@@ -163,25 +173,30 @@ pub(crate) fn run_script(
 }
 
 /// Ищет оболочку в контейнере. `probe` запускает в нём `ОБОЛОЧКА -c exit`;
-/// коды 126 и 127 значат, что такой оболочки нет.
-pub(crate) fn find_shell(
+/// коды 126 и 127 значат, что такой оболочки нет. `None` — нет ни одной.
+fn first_shell(
     mut probe: impl FnMut(&str) -> Result<ExecOutput, String>,
-) -> Result<&'static str, String> {
+) -> Result<Option<&'static str>, String> {
     for shell in SHELLS {
         let output = probe(shell)?;
         match output.exit_code {
-            0 => return Ok(shell),
+            0 => return Ok(Some(shell)),
             126 | 127 => {}
             _ => return Err(command_error(&output)),
         }
     }
-    Err(
-        "No supported command shell was found in this container. It may use a distroless image."
-            .to_string(),
-    )
+    Ok(None)
 }
 
-/// Ищет оболочку в контейнере по имени или идентификатору.
+/// Как `first_shell`, но отсутствие оболочки — ошибка с текстом.
+pub(crate) fn find_shell(
+    probe: impl FnMut(&str) -> Result<ExecOutput, String>,
+) -> Result<&'static str, String> {
+    first_shell(probe)?.ok_or_else(|| NO_SHELL.to_string())
+}
+
+/// Ищет оболочку в контейнере по имени или идентификатору; её отсутствие —
+/// ошибка с текстом.
 pub(crate) fn container_shell(
     client: &mut SshClient,
     profile: &ServerProfile,
@@ -189,7 +204,18 @@ pub(crate) fn container_shell(
     runtime: &ContainerRuntime,
     container: &str,
 ) -> Result<&'static str, String> {
-    find_shell(|shell| {
+    shell_in(client, profile, store, runtime, container)?.ok_or_else(|| NO_SHELL.to_string())
+}
+
+/// Ищет оболочку в контейнере; `None` — нет ни одной.
+fn shell_in(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    container: &str,
+) -> Result<Option<&'static str>, String> {
+    first_shell(|shell| {
         let command = format!(
             "{} exec {} {} -c exit",
             runtime.program,
@@ -223,7 +249,9 @@ pub(crate) fn terminal_command(
             RootMethod::AlreadyRoot => false,
             RootMethod::Passwordless => true,
             RootMethod::NeedsPassword => {
-                return Err("Container Exec requires direct access to the Docker/Podman socket or passwordless sudo. Add the SSH user to the runtime's group, enable rootless Podman, or use the server terminal with sudo.".to_string())
+                return Err(
+                    ContainerFailure::new(ContainerReason::SudoPassword, container).into_error(),
+                )
             }
         };
     let inspect = format!(
@@ -245,9 +273,10 @@ pub(crate) fn terminal_command(
         return Err(command_error(&state));
     }
     if state.stdout.trim() != "true" {
-        return Err("Start the container before opening an exec shell.".to_string());
+        return Err(ContainerFailure::new(ContainerReason::NotRunning, container).into_error());
     }
-    let shell = container_shell(client, profile, store, &runtime, container)?;
+    let shell = shell_in(client, profile, store, &runtime, container)?
+        .ok_or_else(|| ContainerFailure::new(ContainerReason::NoShell, container).into_error())?;
     let command = format!(
         "exec {} exec -it {} {}",
         runtime.program,
@@ -531,6 +560,7 @@ case "$*" in *' -c exit') ;; ps*) echo id ;; *) denied ;; esac
         let mut live = LiveAccount::connect("fwpass", PASSWORD);
         let error =
             terminal_command(&mut live.client, &live.profile, &live.store, "web").unwrap_err();
-        assert!(error.contains("passwordless sudo"), "{error}");
+        let failure = ContainerFailure::parse(&error).unwrap();
+        assert_eq!(failure.reason, ContainerReason::SudoPassword);
     }
 }

@@ -4,10 +4,14 @@
  * старый вариант удаляется из `src/legacy/`.
  *
  * Экран получает свойство `server` (сервер вкладки) и может послать событие
- * `open` с именем раздела, который нужно открыть. Подключением он не
+ * `open` с именем раздела, который нужно открыть, и целью внутри него. Подключением он не
  * занимается: к моменту показа сеанс сервера уже открыт.
  */
 import type { Component } from "vue";
+import ContainersScreen from "@/features/containers/ContainersScreen.vue";
+import ImagesScreen from "@/features/containers/ImagesScreen.vue";
+import NetworksScreen from "@/features/containers/NetworksScreen.vue";
+import VolumesScreen from "@/features/containers/VolumesScreen.vue";
 import FilesScreen from "@/features/files/FilesScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
@@ -17,6 +21,10 @@ const screens: Partial<Record<SectionId, Component>> = {
   overview: OverviewScreen,
   files: FilesScreen,
   services: ServicesScreen,
+  containers: ContainersScreen,
+  images: ImagesScreen,
+  volumes: VolumesScreen,
+  "container-networks": NetworksScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

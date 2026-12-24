@@ -1,8 +1,8 @@
 # Сценарии скриптов, которые только читают: overview.sh, capabilities.sh,
-# container_list.sh и скрипты служб.
+# container_items.sh и скрипты служб.
 # Запускаются в одноразовом контейнере от root через scripts/test-access.sh.
 O=/scripts/overview.sh
-L=/scripts/container_list.sh
+I=/scripts/container_items.sh
 failed=0
 export LC_ALL=C
 ok() { printf '  ok    %s\n' "$1"; }
@@ -28,79 +28,82 @@ expect "uptime is a number" 1 "$(part uptime | sed -n 1p | grep -Ec '^[0-9]+$')"
 expect "two readings of the processor" 2 "$(part cpu | grep -Ec '^(before|after)	[0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+')"
 expect "processor cores" 1 "$(value cpu cores | grep -Ec '^[1-9][0-9]*$')"
 
-echo "2. pages of containers"
-# Подставная программа отдаёт четыре контейнера и запоминает, чью нагрузку
-# спросили.
-cat > /usr/bin/fake <<'FAKE'
+echo "2. whole lists of containers, images, volumes and networks"
+cat > /usr/bin/fakeall <<'FAKE'
 #!/bin/sh
-case $1 in
-  --version) echo 'Docker version 29.10.1, build abc' ;;
-  ps) for i in 1 2 3 4; do echo "{\"ID\":\"id$i\",\"Names\":\"web$i\"}"; done ;;
-  volume) echo 'no volumes here' >&2; exit 7 ;;
-  network) : ;;
-  stats) shift 4; echo "$*" > /tmp/asked; echo '{"ID":"id1"}' ;;
+echo "$*" >> /tmp/asked
+case "$*" in
+  *'{{json .}}'*) echo 'the size of every container would be counted' >&2; exit 1 ;;
+  "ps -aq"*) printf 'aa\nbb\n' ;;
+  "ps -a"*) [ ! -e /tmp/closed ] || { echo 'permission denied' >&2; exit 1; }
+    echo '{"ID":"aa","Names":"web","Image":"MARK end","Ports":""}'; echo '{"ID":"bb","Names":"webby","Image":"x","Ports":""}'; echo '{"ID":"cc","Names":"gone","Image":"x","Ports":""}' ;;
+  "container inspect"*) [ ! -e /tmp/broken ] || { echo '{"ID":'; echo "can't evaluate field Id" >&2; exit 125; }
+    for id; do case $id in aa|bb) echo "{\"ID\":\"$id\",\"State\":{\"Status\":\"running\"}}" ;; cc) missing=1 ;; esac; done
+    [ -z "$missing" ] || { echo 'no such container: cc' >&2; exit 1; } ;;
+  "volume ls -q"*) [ ! -e /tmp/nofilter ] || { echo 'invalid filter' >&2; exit 1; }; echo old ;;
+  "volume ls"*) echo '{"Name":"db","Driver":"local"}'; echo '{"Name":"old","Driver":"local"}' ;;
+  "network ls"*.Scope*) echo "can't evaluate field Scope" >&2; exit 125 ;;
+  "network ls"*.Driver*) [ ! -e /tmp/podman3 ] || { echo "can't evaluate field Driver" >&2; exit 125; }; echo '{"ID":"1","Name":"podman","Driver":"bridge"}' ;;
+  "network ls"*) echo '{"ID":"1","Name":"podman"}' ;;
 esac
 FAKE
-chmod 755 /usr/bin/fake
-# list ARGS...: выполнить скрипт через stdin, как приложение; печатает код
-list() { sh -s -- "$@" <$L >/tmp/out 2>/tmp/err; echo $?; }
-expect "exit status" 0 "$(list fake containers 0 2)"
-expect "one more than asked" "web1 web2 web3" "$(sed -n 's/.*Names":"\([^"]*\).*/\1/p' /tmp/out | paste -s -d ' ' -)"
-expect "load of the page only" "id1 id2" "$(cat /tmp/asked)"
-expect "load after its marker" '{"ID":"id1"}' "$(sed -n '/^__SERVMGRBOX_DOCKER_STATS_V1__$/,$p' /tmp/out | sed -n 2p)"
-expect "the next page" 0 "$(list fake containers 3 2)"
-expect "has the rest" web4 "$(sed -n 's/.*Names":"\([^"]*\).*/\1/p' /tmp/out)"
-expect "an empty list" 0 "$(list fake networks 0 2)"
-expect "has both markers" 2 "$(grep -c '^__SERVMGRBOX_DOCKER_' /tmp/out)"
-expect "a failure keeps its status" 7 "$(list fake volumes 0 2)"
-expect "and its reason" "no volumes here" "$(cat /tmp/err)"
-expect "an unknown section" 64 "$(list fake pods 0 2)"
-expect "bounds that are not numbers" 64 "$(list fake containers '0;id' 2)"
-
-echo "3. Podman, also under the name of docker"
-# Ответы сняты с Podman 4.3: `{{json .}}` даёт многострочный список, .State —
-# текст о времени работы, а области у сетей нет.
-cat > /usr/bin/fakepod <<'FAKE'
-#!/bin/sh
-case "$1 $*" in
-  # Podman называет себя именем, под которым его вызвали.
-  "--version "*) echo "$(cat /tmp/podman-name) version 4.3.1"; exit ;;
-  *'{{json .}}'*) printf '[\n  {\n    "Names": [\n      "web"\n    ]\n  }\n]\n'; exit ;;
-  *.Scope*) echo "can't evaluate field Scope" >&2; exit 125 ;;
-  "network "*.Driver*) [ ! -e /tmp/podman3 ] || { echo "can't evaluate field Driver" >&2; exit 125; } ;;
-esac
-case "$1 $*" in
-  "ps "*'"State":{{json .ListContainer.State}}'*) echo '{"ID":"b1b68fe3e386","Names":"web","Image":"localhost/x:1","State":"running","Status":"Up 2 seconds ago","Ports":""}' ;;
-  "image "*.Repository*) echo '{"ID":"f63cf54575f9","Repository":"localhost/x","Tag":"1","Size":"1.85 MB","CreatedSince":"2 seconds ago"}' ;;
-  "volume "*.Driver*) echo '{"Name":"data","Driver":"local"}' ;;
-  "network "*.Driver*) echo '{"ID":"2f259bab93aa","Name":"podman","Driver":"bridge"}' ;;
-  "network "*.Name*) echo '{"ID":"2f259bab93aa","Name":"podman"}' ;;
-  "stats "*b1b68fe3e386) echo 'Error: container state improper' >&2; exit 125 ;;
-  "stats "*.CPUPerc*) echo '{"ID":"b1b68fe3e386","CPUPerc":"1.50%"}' ;;
-  *) echo "unexpected: $*" >&2; exit 1 ;;
-esac
-FAKE
-chmod 755 /usr/bin/fakepod
-echo podman > /tmp/podman-name
-# items: строки между маркерами
-items() { sed '1d;/^__SERVMGRBOX_DOCKER_STATS_V1__$/,$d' /tmp/out; }
-for section in containers:web images:localhost/x volumes:data networks:podman; do
-  expect "${section%:*}" 0 "$(list fakepod "${section%:*}" 0 5)"
-  expect "one line with the name" 1 "$(items | grep -c "\"${section#*:}\"")"
-done
-list fakepod containers 0 5 >/tmp/code
-expect "the state is a state" 1 "$(items | grep -c '"State":"running"')"
-expect "load is asked without ids" '{"ID":"b1b68fe3e386","CPUPerc":"1.50%"}' "$(tail -1 /tmp/out)"
-
-echo docker > /tmp/podman-name
-expect "a link named docker" 0 "$(list fakepod containers 0 5)"
-expect "is still Podman" 1 "$(items | grep -c '"State":"running"')"
+chmod 755 /usr/bin/fakeall
+rm -f /tmp/podman3
+# all ARGS...: выполнить скрипт через stdin, как приложение; печатает код
+all() { : > /tmp/asked; sh -s -- fakeall "$@" <$I >/tmp/out 2>/tmp/err; echo $?; }
+# of NAME: строки одной части
+of() { awk -v name="$1" '/^M1 / { on = ($2 == name); next } on' /tmp/out; }
+expect "exit status" 0 "$(all M1 containers 10 9999)"
+expect "every container" "web webby gone" "$(of items | sed 's/.*Names":"\([^"]*\).*/\1/' | paste -s -d ' ' -)"
+expect "a vanished one spoils nothing" 2 "$(of states | grep -c running)"
+expect "all states at once" 1 "$(grep -c '^container inspect .* aa bb cc$' /tmp/asked)"
+expect "the clock of the server" 1 "$(of now | grep -Ec '^[0-9]{10}$')"
+expect "nothing is cut" 0 "$(grep -c '^M1 cut$' /tmp/out)"
+expect "the end is marked" "M1 end" "$(tail -1 /tmp/out)"
+expect "nothing in stderr" "" "$(cat /tmp/err)"
+# Строка состояния занимает 41 байт: во второй раз места уже нет.
+expect "states that do not fit" 0 "$(all M1 containers 10 60)"
+expect "are cut by whole lines" 1 "$(of states | grep -c running)"
+expect "and it is said" 1 "$(grep -c '^M1 cut$' /tmp/out)"
+expect "with the end in its place" "M1 end" "$(tail -1 /tmp/out)"
+expect "not more than the limit" 0 "$(all M1 containers 2 9999)"
+expect "two" 2 "$(of items | wc -l | tr -d ' ')"
+expect "one by its name" 0 "$(all M1 containers 10 9999 web)"
+expect "and not by a part of it" 1 "$(of items | wc -l | tr -d ' ')"
+expect "one by its id" 0 "$(all M1 containers 10 9999 bb)"
+expect "the right one" 1 "$(of items | grep -c webby)"
+expect "none of that name" 0 "$(all M1 containers 10 9999 nobody)"
+expect "is an empty list" "" "$(of items)$(of states)"
+expect "volumes" 0 "$(all M1 volumes 10 9999)"
+expect "the unused one" old "$(of unused)"
+touch /tmp/nofilter
+expect "volumes without the answer who uses them" 0 "$(all M1 volumes 10 9999)"
+expect "are still listed" 2 "$(of items | wc -l | tr -d ' ')"
+expect "and not called used" 0 "$(grep -c '^M1 unused$' /tmp/out)"
+rm /tmp/nofilter
+expect "networks of Podman" 0 "$(all M1 networks 10 9999)"
+expect "with a driver" 1 "$(of items | grep -c bridge)"
 touch /tmp/podman3
-expect "networks of Podman 3" 0 "$(list fakepod networks 0 5)"
-expect "come without a driver" '{"ID":"2f259bab93aa","Name":"podman"}' "$(items)"
-expect "and without a message" "" "$(cat /tmp/err)"
+expect "networks of Podman 3" 0 "$(all M1 networks 10 9999)"
+expect "without it" '{"ID":"1","Name":"podman"}' "$(of items)"
+rm /tmp/podman3
+touch /tmp/broken
+expect "states that cannot be read are a failure" 125 "$(all M1 containers 10 9999)"
+expect "with its reason" 1 "$(grep -c "can't evaluate" /tmp/err)"
+expect "and not an empty list" "" "$(cat /tmp/out)"
+rm /tmp/broken
+touch /tmp/closed
+expect "a failure keeps its status" 1 "$(all M1 containers 10 9999)"
+expect "and its reason" "permission denied" "$(cat /tmp/err)"
+expect "and prints no list" "" "$(cat /tmp/out)"
+rm /tmp/closed
+expect "a wrong mark" 64 "$(all 'M 1' containers 10 9999)"
+expect "a wrong limit" 64 "$(all M1 containers '1;id' 9999)"
+expect "a wrong room" 64 "$(all M1 containers 10 much)"
+expect "a wrong name" 64 "$(all M1 containers 10 9999 'a b')"
+expect "a wrong section" 64 "$(all M1 pods 10 9999)"
 
-echo "4. every service with its autostart"
+echo "3. every service with its autostart"
 # Строки systemd 252 и знаки, которые ставят другие версии. Одна служба упала,
 # и файла её больше нет.
 cat > /tmp/units <<'UNITS'
@@ -195,7 +198,7 @@ expect "a server without systemd" 0 "$(listing MARK)"
 expect "prints nothing at all" "" "$(cat /tmp/out)"
 SYSTEMD_RUN_DIR=/tmp/booted
 
-echo "5. the service the connection came through"
+echo "4. the service the connection came through"
 # who: что печатает access_unit, начав с процесса 300; обход, который не кончился, назван
 who() { { sed 's/access_pid=\$\$/access_pid=300/' $A; echo access_unit; } | timeout 5 sh 2>&1; [ $? -ne 124 ] || echo ENDLESS; }
 fake_proc
@@ -222,7 +225,7 @@ expect "a process that is its own parent ends the walk" "" "$(who)"
 fake_proc
 expect "a process that is gone" "" "$(who)"
 
-echo "6. one service"
+echo "5. one service"
 # details ARGS...: выполнить скрипт сведений через stdin; печатает код
 details() { cat $A $D | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
 cat > /usr/bin/journalctl <<'FAKE'
@@ -264,7 +267,7 @@ expect "a server without systemd" 0 "$(details MARK a.service)"
 expect "prints nothing at all" "" "$(cat /tmp/out)"
 unset PROC_DIR
 
-echo "7. what the server has"
+echo "6. what the server has"
 C=/scripts/capabilities.sh
 # has KEY: значение строки «ключ, табуляция, значение» в пробе
 has() { awk -F '\t' -v key="$1" '$1 == key { print $2; exit }' /tmp/has; }

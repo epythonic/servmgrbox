@@ -1,0 +1,166 @@
+<!--
+  Таблица записей: контейнеров, образов, томов или сетей. Щелчок по строке
+  выбирает запись, двойной просит открыть сведения. Содержимое ячеек, кроме
+  первой, рисует экран. Столбцы с меньшей важностью уходят из узкой таблицы.
+-->
+<script setup lang="ts" generic="T">
+import { useI18n } from "vue-i18n";
+import AppButton from "@/shared/ui/AppButton.vue";
+
+/** Столбец после имени. */
+export interface RecordColumn {
+  key: string;
+  label: string;
+  /** Когда столбец уходит: 1 — последним, 3 — первым; без него остаётся всегда. */
+  spare?: 1 | 2 | 3;
+}
+
+defineProps<{
+  columns: readonly RecordColumn[];
+  rows: readonly T[];
+  keyOf: (row: T) => string;
+  nameOf: (row: T) => string;
+  selected: string | null;
+  hasMore: boolean;
+}>();
+const emit = defineEmits<{ select: [key: string]; details: [key: string]; more: [] }>();
+defineSlots<{ cell: (props: { row: T; column: string }) => unknown; name?: (props: { row: T }) => unknown }>();
+const { t } = useI18n();
+</script>
+
+<template>
+  <div class="scroll">
+    <table class="records" data-containers="table">
+      <thead>
+        <tr>
+          <th scope="col">{{ t("containers.columns.name") }}</th>
+          <th v-for="column in columns" :key="column.key" scope="col" :class="column.spare && `spare-${column.spare}`">{{ column.label }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="row in rows" :key="keyOf(row)" :class="{ selected: keyOf(row) === selected }" :data-containers-row="nameOf(row)" @click="emit('select', keyOf(row))" @dblclick="emit('details', keyOf(row))">
+          <th scope="row" class="name">
+            <!-- Щелчок обрабатывает строка: кнопка нужна клавиатуре и экранному диктору. -->
+            <button type="button" class="pick" :title="nameOf(row)" :aria-pressed="keyOf(row) === selected" data-containers="name">
+              <span class="text">{{ nameOf(row) }}</span>
+              <slot name="name" :row="row" />
+            </button>
+          </th>
+          <td v-for="column in columns" :key="column.key" :class="column.spare && `spare-${column.spare}`" :data-containers="column.key">
+            <slot name="cell" :row="row" :column="column.key" />
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <div v-if="hasMore" class="more">
+      <AppButton data-containers="more" @click="emit('more')">{{ t("containers.list.more") }}</AppButton>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+@layer components {
+  .scroll {
+    min-height: 0;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+    container: containers-table / inline-size;
+  }
+
+  .records {
+    width: 100%;
+    min-width: 420px;
+    border-spacing: 0;
+    border-collapse: separate;
+  }
+
+  th,
+  td {
+    height: 36px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--line);
+    font-weight: 400;
+    text-align: start;
+    white-space: nowrap;
+  }
+
+  td {
+    max-width: 340px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    height: 34px;
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  tbody tr {
+    cursor: default;
+
+    &:last-child :is(th, td) {
+      border-bottom: 0;
+    }
+
+    &:hover :is(th, td) {
+      background: var(--hover);
+    }
+
+    &.selected :is(th, td) {
+      background: var(--sel);
+    }
+  }
+
+  .name {
+    width: 40%;
+    max-width: 0;
+  }
+
+  .pick {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 30px;
+    border-radius: 6px;
+  }
+
+  .text {
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .more {
+    display: flex;
+    justify-content: center;
+    padding: 10px;
+    border-top: 1px solid var(--line);
+  }
+
+  @container containers-table (width < 1000px) {
+    .spare-3 {
+      display: none;
+    }
+  }
+
+  @container containers-table (width < 780px) {
+    .spare-2 {
+      display: none;
+    }
+  }
+
+  @container containers-table (width < 600px) {
+    .spare-1 {
+      display: none;
+    }
+  }
+}
+</style>

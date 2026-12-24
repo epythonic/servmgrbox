@@ -12,8 +12,8 @@ export interface Formatters {
   number: (value: number, digits?: number) => string;
   /** Число ровно с таким числом знаков после запятой: «2,00». */
   fixed: (value: number, digits: number) => string;
-  /** Проценты из числа от 0 до 100: «45 %» или «45%». */
-  percent: (value: number) => string;
+  /** Проценты из числа от 0 до 100: «45 %» или «45%»; `digits` — наибольшее число знаков после запятой. */
+  percent: (value: number, digits?: number) => string;
   /** Объём в байтах с единицей: «1,5 ГБ» или «1.5 GB». */
   bytes: (value: number) => string;
   /** Длительность словами: «3 дня 4 часа». */
@@ -37,7 +37,7 @@ export function createFormatters(t: Translate, locale: () => string): Formatters
   return {
     number,
     fixed: (value, digits) => new Intl.NumberFormat(locale(), { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value),
-    percent: (value) => new Intl.NumberFormat(locale(), { style: "percent", maximumFractionDigits: 0 }).format(value / 100),
+    percent: (value, digits = 0) => new Intl.NumberFormat(locale(), { style: "percent", maximumFractionDigits: digits }).format(value / 100),
     bytes(value) {
       const amount = splitBytes(value);
       return t("units.amount", { value: number(amount.value, amount.digits), unit: t(`units.${amount.unit}`) });

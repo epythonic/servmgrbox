@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele și serviciile sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile și containerele, împreună cu imaginile, volumele și rețelele, sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor, inclusiv Compose, sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -159,6 +159,8 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 
 În aplicație, adăugați hostul `localhost` cu portul `2221`, `2222` sau `2223`, utilizatorul `root` și parola `servmgrbox123`. Aceeași comandă cu `down` șterge serverele.
 
+Serverul cu un Docker real în interior se pornește separat, pentru că are nevoie de un container cu drepturi depline (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, portul `2226`, același utilizator și aceeași parolă.
+
 `npm run tauri build` creează programul de instalare pentru sistemul curent.
 
 ## Dezvoltare
@@ -174,7 +176,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe s
 ./scripts/test-access.sh                                 # scripturile care verifică drepturile din timp, în Docker
 ```
 
-Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`.
+Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`; fără `up-docker`, testele pentru containere sunt sărite și anunță acest lucru.
 
 Carcasa, dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. Funcțiile care nu au nevoie de fereastră sunt verificate de `npm test`, iar limitele dintre straturi de `npm run lint`. Restul verificați-l pe serverele de test.
 
@@ -189,7 +191,7 @@ servmgrbox/
 ├── src/                      # interfața
 │   ├── main.ts               # punctul de intrare
 │   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, paleta, bara operațiilor
-│   ├── features/             # secțiuni în Vue: sumarul, fișierele, serviciile, lista serverelor, setări
+│   ├── features/             # secțiuni în Vue: sumarul, fișierele, serviciile, containerele, lista serverelor, setări
 │   ├── shared/               # comenzile backendului și tipurile răspunsurilor, sesiunile serverelor, coada operațiilor, componente comune, funcții, dicționare ru și en
 │   ├── styles/               # teme și stiluri de bază
 │   └── legacy/               # ecranele vechi și puntea către ele; trec la Vue pe rând
@@ -203,6 +205,8 @@ servmgrbox/
 │   │   ├── remote_write.rs   # înlocuirea sigură a fișierelor pe server
 │   │   ├── scripts/          # scripturi POSIX sh care rulează pe server
 │   │   ├── file_failure.rs   # motivul pentru care o acțiune asupra unui fișier a fost refuzată
+│   │   ├── container_failure.rs  # motivul pentru care o acțiune asupra unui container a fost refuzată
+│   │   ├── script_output.rs  # împărțirea rezultatului unui script de pe server în secțiuni
 │   │   ├── file_editor.rs    # editorul de fișiere: citirea și salvarea textului
 │   │   ├── file_transfer.rs  # încărcarea și descărcarea fișierelor și dosarelor
 │   │   ├── cron_jobs.rs      # sarcini cron
