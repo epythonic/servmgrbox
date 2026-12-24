@@ -3,6 +3,12 @@ import type { Messages } from "./ru";
 
 export const en: Messages = {
   app: {
+    confirmUnsaved: {
+      title: "Quit the app?",
+      text: "An open window holds text that is not saved. Quitting the app loses it.",
+      quit: "Quit and lose the text",
+      stay: "Keep it open",
+    },
     loading: "Opening the app…",
     legacyFailed: "Could not load the server list",
     retry: "Try again",
@@ -199,6 +205,25 @@ export const en: Messages = {
       empty: "The server reported no network interfaces",
       unnamed: "Interface not named",
       ports: "Ports",
+    },
+  },
+  files: {
+    failure: {
+      notFound: "There is no such path on the server: {path}",
+      permissionDenied: "Permission denied: {path}",
+      notDirectory: "This is not a folder: {path}",
+      exists: "The name is already taken: {path}",
+      invalidName: "An entry cannot be named like that. A name has no slash in it and is not “.” or “..”",
+      invalidMode: "Permissions are written as an octal number, such as 644 or 755",
+      invalidOwner: "The owner and the group are a name or a number, with no spaces or other signs",
+      protectedPath: "The app does not touch this path: {path}",
+      tooLarge: "The file is larger than 5 MB and does not open in the editor: {path}",
+      binary: "This looks like a binary file, the editor will not open it: {path}",
+      notUtf8: "The file is not UTF-8 text. Saving it from the editor would damage it, so it was not opened: {path}",
+      mixedLineEndings: "The file mixes line endings (CRLF, LF or CR). Saving it from the editor would change them, so it was not opened: {path}",
+      cancelled: "The action was cancelled at {path}",
+      other: "The action failed: {path}",
+      detail: "Message of the server",
     },
   },
   servers: {

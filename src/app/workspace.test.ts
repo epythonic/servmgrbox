@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
+import { holdNavigation } from "@/shared/lib/navigation-lock";
 import type { Operation } from "@/shared/lib/operation-queue";
 import { openConfirm } from "@/shared/ui/confirm";
 import { useWorkspace } from "./workspace";
@@ -131,6 +132,25 @@ describe("workspace", () => {
     workspace.connect("a");
     expect(workspace.tabs).toEqual([{ serverId: "a", section: "services" }, { serverId: "b", section: "files" }]);
     expect(commands.show).toHaveBeenLastCalledWith("a", "services");
+  });
+
+  it("changes nothing while a window of a screen holds the navigation", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("a");
+    const release = holdNavigation();
+    vi.clearAllMocks();
+    workspace.openSection("cron");
+    workspace.activate("b");
+    workspace.connect("c");
+    expect(await workspace.closeTab("a")).toBe(false);
+    await workspace.disconnect("a");
+    expect(workspace.active).toEqual({ serverId: "a", section: "overview" });
+    expect(workspace.tabs.length).toBe(3);
+    expect(commands.show).not.toHaveBeenCalled();
+    expect(commands.disconnect).not.toHaveBeenCalled();
+    release();
+    workspace.activate("b");
+    expect(workspace.active?.serverId).toBe("b");
   });
 
   it("changes nothing while a question is open", async () => {

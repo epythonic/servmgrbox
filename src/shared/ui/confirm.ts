@@ -40,6 +40,23 @@ export function confirmAction(request: ConfirmRequest): Promise<boolean> {
   });
 }
 
+/** Конец последнего вопроса, заданного по очереди: следующий ждёт его. */
+let turn: Promise<unknown> = Promise.resolve();
+
+/**
+ * Задаёт вопрос в свою очередь: несколько таких вопросов показываются по
+ * одному, и ни один не отвечает на другой отказом. Так спрашивают, когда
+ * вопросы приходят пачкой, например о замене каждого из загружаемых файлов.
+ * `stillWanted` проверяется, когда очередь дошла: если ответ уже не нужен
+ * (открыт другой сервер или папка), вопрос не показывается и считается
+ * отказом.
+ */
+export function confirmInTurn(request: ConfirmRequest, stillWanted: () => boolean = () => true): Promise<boolean> {
+  const answer = turn.then(() => (stillWanted() ? confirmAction(request) : false));
+  turn = answer;
+  return answer;
+}
+
 /** Отвечает отказом на открытый вопрос: его заслонило окно, которое важнее. */
 export function dismissConfirm(): void {
   openConfirm.value?.answer(false);

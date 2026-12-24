@@ -16,6 +16,7 @@ import type { StartupError } from "@/shared/api/models";
 import { operations, watchTransfers } from "@/shared/api/operations";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { errorText } from "@/shared/lib/error-text";
+import { hasUnsavedWork, navigationHeld } from "@/shared/lib/navigation-lock";
 import { saveFailure } from "@/shared/lib/save-failure";
 import AppButton from "@/shared/ui/AppButton.vue";
 import { confirmAction, dismissConfirm } from "@/shared/ui/confirm";
@@ -46,6 +47,8 @@ const ready = computed(() => workspace.restored && legacy.value.ready);
 /** Экран каркаса для раздела выбранной вкладки; `null` — раздел показывает старый код. */
 const screen = computed(() => (workspace.active ? screenOf(workspace.active.section) : null));
 const blocked = computed(() => legacy.value.dialogOpen);
+/** Навигация запрещена: открыт вопрос старого кода или окно экрана с несохранённым или незавершённым. */
+const locked = computed(() => blocked.value || navigationHeld.value);
 
 // Вопрос старого кода мог появиться позже окна каркаса: ответ сервера пришёл,
 // когда палитра уже открыта. Окно каркаса лежит в верхнем слое и заслонило бы
@@ -57,11 +60,21 @@ watch(blocked, (value) => {
 });
 
 /**
- * Можно ли закрыть окно. Действие, идущее на сервере, закрытие прервёт, и чем
+ * Можно ли закрыть окно. Несохранённый текст в окне экрана закрытие потеряет,
+ * поэтому о нём спрашивают первым. Действие, идущее на сервере, закрытие прервёт, и чем
  * оно кончилось, уже никто не узнает, поэтому сначала вопрос. Чтения и то, что
  * только ждёт очереди, закрытию не мешают.
  */
 async function mayClose(): Promise<boolean> {
+  if (hasUnsavedWork()) {
+    const agreed = await confirmAction({
+      title: t("app.confirmUnsaved.title"),
+      text: [t("app.confirmUnsaved.text")],
+      confirmLabel: t("app.confirmUnsaved.quit"),
+      cancelLabel: t("app.confirmUnsaved.stay"),
+    });
+    if (!agreed) return false;
+  }
   const running = operations.value.active.filter((operation) => operation.state === "running" && operation.kind !== "read");
   if (!running.length) return true;
   return confirmAction({
@@ -92,7 +105,7 @@ async function start(): Promise<void> {
 
 /** Открывает окно каркаса, если его не заслонит вопрос старого кода. */
 function open(name: "palette" | "settings"): void {
-  if (ready.value && !blocked.value) overlay.value = name;
+  if (ready.value && !locked.value) overlay.value = name;
 }
 
 /** Закрывает настройки и открывает окно паролей: оно пока в старом коде. */
@@ -131,13 +144,13 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app">
-    <AppHeader :ready="ready" :blocked="blocked" @palette="open('palette')" @settings="open('settings')" />
+    <AppHeader :ready="ready" :blocked="locked" @palette="open('palette')" @settings="open('settings')" />
     <div v-if="saveFailure" class="notice" role="alert">
       <span>{{ t("app.saveFailed", { reason: saveFailure }) }}</span>
       <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" @click="saveFailure = null" />
     </div>
     <div class="workspace">
-      <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="blocked" />
+      <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="locked" />
       <main class="main">
         <div v-if="startupError || crash || !ready || workspace.shown !== 'legacy'" class="screen" :inert="blocked">
           <StartupErrorScreen v-if="startupError" :error="startupError" />

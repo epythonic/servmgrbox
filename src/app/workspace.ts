@@ -11,6 +11,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
+import { navigationHeld } from "@/shared/lib/navigation-lock";
 import { dropQueuedOperations, workOf } from "@/shared/api/operations";
 import { openSession, sessionOf } from "@/shared/api/sessions";
 import { i18n } from "@/shared/i18n";
@@ -63,6 +64,14 @@ export const useWorkspace = defineStore("workspace", () => {
   /** Сервер выбранной вкладки. */
   const activeServer = computed<ServerProfile | null>(() => legacy.value.servers.find((server) => server.id === activeId.value) ?? null);
 
+  /**
+   * Запрещена ли навигация: открыт вопрос старого кода или окно экрана
+   * каркаса с несохранённым или незавершённым.
+   */
+  function locked(): boolean {
+    return legacy.value.dialogOpen || navigationHeld.value;
+  }
+
   /** Добавляет или убирает сервер из числа открытых. */
   function setOpened(serverId: string, value: boolean): void {
     if (opened.value.has(serverId) === value) return;
@@ -77,7 +86,7 @@ export const useWorkspace = defineStore("workspace", () => {
    * открытым вопросом: тогда не меняется ничего.
    */
   function go(serverId: string | null, section?: SectionId): boolean {
-    if (legacy.value.dialogOpen) return false;
+    if (locked()) return false;
     // Причина сбоя относится к серверу, с которого уходят: над другим она вводит в заблуждение.
     if (serverId !== activeId.value && legacy.value.error) useLegacy().dismissError();
     const tab = tabs.value.find((item) => item.serverId === serverId);
@@ -97,14 +106,14 @@ export const useWorkspace = defineStore("workspace", () => {
 
   /** Открывает вкладку сервера, если её ещё нет, и переходит на неё без подключения. */
   function openTab(serverId: string): boolean {
-    if (legacy.value.dialogOpen) return false;
+    if (locked()) return false;
     if (!tabs.value.some((tab) => tab.serverId === serverId)) tabs.value.push({ serverId, section: defaultSection });
     return go(serverId);
   }
 
   /** Открывает сервер и подключается к нему: пользователь выбрал его сам. */
   function connect(serverId: string): void {
-    if (legacy.value.dialogOpen) return;
+    if (locked()) return;
     setOpened(serverId, true);
     openTab(serverId);
   }
@@ -168,10 +177,10 @@ export const useWorkspace = defineStore("workspace", () => {
 
   /** Закрывает вкладку вместе с подключением и терминалами сервера. `false` — вкладка осталась. */
   async function closeTab(serverId: string): Promise<boolean> {
-    if (legacy.value.dialogOpen) return false;
+    if (locked()) return false;
     if (!(await leaveWork(serverId, i18n.global.t("operations.confirmLeave.closeTab")))) return false;
     // Пока пользователь отвечал, могло открыться окно старого кода.
-    if (legacy.value.dialogOpen) return false;
+    if (locked()) return false;
     const wasOpened = opened.value.has(serverId);
     removeTab(serverId);
     setOpened(serverId, false);
@@ -181,8 +190,8 @@ export const useWorkspace = defineStore("workspace", () => {
 
   /** Отключает сервер, оставляя вкладку. */
   async function disconnect(serverId: string): Promise<void> {
-    if (legacy.value.dialogOpen) return;
-    if (!(await leaveWork(serverId, i18n.global.t("operations.confirmLeave.disconnect"))) || legacy.value.dialogOpen) return;
+    if (locked()) return;
+    if (!(await leaveWork(serverId, i18n.global.t("operations.confirmLeave.disconnect"))) || locked()) return;
     setOpened(serverId, false);
     void useLegacy().disconnect(serverId);
   }
