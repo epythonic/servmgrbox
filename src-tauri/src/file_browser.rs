@@ -4,7 +4,6 @@
 
 use crate::file_failure::{FileFailure, FileReason};
 use crate::models::*;
-use crate::paging::page_limit;
 use crate::remote_write::{is_directory, read_remote_bytes, remote_path};
 use crate::ssh::{ensure_not_cancelled, quote_shell, with_client, with_long_work_client};
 use crate::storage::Store;
@@ -14,6 +13,9 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
+
+/// Больше записей папки за один запрос не отдаётся.
+const MAX_PAGE_SIZE: usize = 5_000;
 
 /// Читает права в восьмеричной записи: `644`, `0755`, `000`.
 fn parse_mode(text: &str) -> Result<u32, String> {
@@ -176,7 +178,7 @@ fn arrange(mut entries: Vec<FolderEntry>, request: &FolderRequest) -> Arranged {
             .then_with(|| by_column(left, right))
     });
     let total = entries.len();
-    let limit = page_limit(request.limit);
+    let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
     let items: Vec<FolderEntry> = entries
         .into_iter()
         .skip(request.offset)

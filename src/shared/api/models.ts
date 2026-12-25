@@ -725,7 +725,7 @@ export interface SocketContainer {
 }
 
 /** Служба или сокет systemd, которым принадлежит порт. */
-export interface SocketUnit {
+export interface SystemdUnit {
   name: string;
   /** Служба пользователя, а не системы: в «Службах» её нет. */
   user: boolean;
@@ -742,7 +742,7 @@ export interface Listener {
   /** Номер сокета в ядре: пока порт открыт, он не меняется. */
   socket: string;
   owner: { id: number; name: string | null };
-  unit: SocketUnit | null;
+  unit: SystemdUnit | null;
   container: SocketContainer | null;
   total: SocketCount;
   /** Самые частые адреса; все посчитаны в `total`. */
@@ -755,7 +755,7 @@ export interface SocketProgram {
   name: string;
   /** Процессы программы: один и тот же может держать несколько сокетов порта. */
   pids: number[];
-  unit: SocketUnit | null;
+  unit: SystemdUnit | null;
   container: SocketContainer | null;
 }
 

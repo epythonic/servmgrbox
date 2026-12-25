@@ -76,6 +76,8 @@ pub(crate) const TUNNEL_FAILED: &str = "TUNNEL_FAILED:";
 /// Пометка отказа сохранить или запустить команду пользователя
 /// (`command_failure::CommandFailure`).
 pub(crate) const COMMAND_FAILED: &str = "COMMAND_FAILED:";
+/// Пометка отказа в действии с процессом (`process_failure::ProcessFailure`).
+pub(crate) const PROCESS_FAILED: &str = "PROCESS_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -1942,7 +1944,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 17] = [
+const CONTROL_MARKERS: [&str; 18] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -1957,6 +1959,7 @@ const CONTROL_MARKERS: [&str; 17] = [
     PACKAGE_FAILED,
     TUNNEL_FAILED,
     COMMAND_FAILED,
+    PROCESS_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",

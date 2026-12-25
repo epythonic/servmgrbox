@@ -2,7 +2,7 @@
  * Открытые порты и соединения для показа: строки списка, слова об адресах и
  * программах, поиск и порядок. К серверу не обращается.
  */
-import type { Listener, SocketContainer, SocketCount, SocketList, SocketPeer, SocketProgram, SocketProtocol, SocketUnit } from "@/shared/api/models";
+import type { Listener, SocketContainer, SocketCount, SocketList, SocketPeer, SocketProgram, SocketProtocol, SystemdUnit } from "@/shared/api/models";
 import { i18n } from "@/shared/i18n";
 
 /** Через сколько экран перечитывает порты сам. */
@@ -44,7 +44,7 @@ export interface PortRow {
   gap: ProgramGap | null;
   /** Программы названы по чтению от root, которое не повторяется каждый раз. */
   readAsRoot: boolean;
-  units: SocketUnit[];
+  units: SystemdUnit[];
   owners: string[];
   container: SocketContainer | null;
   total: SocketCount;
@@ -59,8 +59,8 @@ function unique<T>(values: readonly T[]): T[] {
 }
 
 /** Единицы systemd без повторов. */
-function distinctUnits(holders: readonly { unit: SocketUnit | null }[]): SocketUnit[] {
-  const met = new Map<string, SocketUnit>();
+function distinctUnits(holders: readonly { unit: SystemdUnit | null }[]): SystemdUnit[] {
+  const met = new Map<string, SystemdUnit>();
   for (const { unit } of holders) if (unit) met.set(`${unit.name} ${String(unit.user)}`, unit);
   return [...met.values()];
 }

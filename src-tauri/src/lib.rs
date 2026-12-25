@@ -30,7 +30,8 @@ mod models;
 mod overview;
 mod package_failure;
 mod packages;
-mod paging;
+mod process_failure;
+mod process_group;
 mod processes;
 mod remote_write;
 mod saved_commands;
@@ -135,6 +136,8 @@ pub(crate) enum AppError {
     /// Сохранённая команда не записана или не запускалась; причину назначило
     /// приложение.
     CommandFailed(command_failure::CommandFailure),
+    /// Отказ в действии с процессом; причину назначило приложение.
+    ProcessFailed(process_failure::ProcessFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -205,6 +208,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = command_failure::CommandFailure::parse(&value) {
             return AppError::CommandFailed(failure);
+        }
+        if let Some(failure) = process_failure::ProcessFailure::parse(&value) {
+            return AppError::ProcessFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1313,36 +1319,59 @@ fn get_disk_varlog(
     )?)
 }
 
+/// Все процессы сервера. С `twice` счётчики процессора читаются дважды с паузой
+/// в полсекунды: нагрузку тогда видно сразу, без следующего чтения.
 #[tauri::command(async)]
-fn get_processes(
+fn list_processes(
     state: State<'_, AppState>,
     server_id: String,
-    offset: usize,
-    limit: usize,
+    twice: bool,
     operation_id: Option<String>,
-) -> Result<Page<ProcessInfo>, AppError> {
-    Ok(processes::processes(
+) -> Result<ProcessList, AppError> {
+    Ok(processes::list(
         &state.store,
         &server_id,
-        offset,
-        limit,
+        twice,
         operation_id.as_deref(),
     )?)
 }
 
+/// Команда, папка и служба одного процесса.
+#[tauri::command(async)]
+fn read_process(
+    state: State<'_, AppState>,
+    server_id: String,
+    pid: u32,
+    started_ticks: u64,
+    operation_id: Option<String>,
+) -> Result<ProcessDetails, AppError> {
+    Ok(processes::read(
+        &state.store,
+        &server_id,
+        pid,
+        started_ticks,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Завершает процесс: просьбой TERM или, с `force`, силой KILL. Отвечает, чем
+/// это кончилось.
 #[tauri::command(async)]
 fn signal_process(
     state: State<'_, AppState>,
     server_id: String,
     pid: u32,
+    started_ticks: u64,
     force: bool,
+    access_loss_accepted: bool,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(processes::signal_process(
+) -> Result<SignalOutcome, AppError> {
+    Ok(processes::signal(
         &state.store,
         &server_id,
-        pid,
+        processes::Target { pid, started_ticks },
         force,
+        access_loss_accepted,
         operation_id.as_deref(),
     )?)
 }
@@ -2333,7 +2362,8 @@ pub fn run() {
             get_overview,
             get_disk_snapshot,
             get_disk_varlog,
-            get_processes,
+            list_processes,
+            read_process,
             signal_process,
             list_services,
             read_service,

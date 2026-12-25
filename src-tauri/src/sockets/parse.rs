@@ -5,8 +5,9 @@
 use crate::kernel_address::kernel_address;
 use crate::models::{
     ContainerEngine, ListenScope, Listener, Peer, PeerState, SocketContainer, SocketCount,
-    SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState, SocketUnit,
+    SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState,
 };
+use crate::process_group::{container_of, unit_of};
 use crate::script_output::sections;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -52,58 +53,13 @@ fn scope(address: IpAddr) -> ListenScope {
     }
 }
 
-/// Похоже ли слово на идентификатор контейнера.
-fn is_container_id(word: &str) -> bool {
-    word.len() == 64 && word.chars().all(|sign| sign.is_ascii_hexdigit())
-}
-
-/// Контейнер, в котором работает процесс: сама программа порта, если контейнер
-/// живёт в сети сервера.
-fn container_of(group: &str) -> Option<SocketContainer> {
-    let mut before = "";
-    for part in group.split('/') {
-        let scoped = |prefix: &str| part.strip_prefix(prefix)?.strip_suffix(".scope");
-        let found = if let Some(id) = scoped("docker-") {
-            Some((ContainerEngine::Docker, id))
-        } else if let Some(id) = scoped("libpod-") {
-            Some((ContainerEngine::Podman, id))
-        } else {
-            (before == "docker").then_some((ContainerEngine::Docker, part))
-        };
-        if let Some((engine, id)) = found.filter(|(_, id)| is_container_id(id)) {
-            return Some(SocketContainer {
-                engine,
-                id: Some(id[..12].to_string()),
-                address: None,
-                port: None,
-            });
-        }
-        before = part;
-    }
-    None
-}
-
-/// Единица systemd, которой принадлежит группа процессов: `ssh.service`,
-/// `late.socket`. У процессов контейнера её нет: служба там своя. Менеджер
-/// сеанса `user@1000.service` — тоже не служба порта: под ним живёт всё, что
-/// запустил пользователь, и его перезапуск закрыл бы весь сеанс.
-fn unit_of(group: &str) -> Option<SocketUnit> {
-    if container_of(group).is_some() {
-        return None;
-    }
-    let mut found = None;
-    let mut user = false;
-    for part in group.split('/') {
-        if part.starts_with("user@") && part.ends_with(".service") {
-            user = true;
-            found = None;
-        } else if part.ends_with(".service") || part.ends_with(".socket") {
-            found = Some(part);
-        }
-    }
-    found.map(|name| SocketUnit {
-        name: name.to_string(),
-        user,
+/// Контейнер, в котором работает сама программа порта: он живёт в сети сервера.
+fn in_container(group: &str) -> Option<SocketContainer> {
+    container_of(group).map(|(engine, id)| SocketContainer {
+        engine,
+        id: Some(id),
+        address: None,
+        port: None,
     })
 }
 
@@ -143,7 +99,7 @@ pub(super) fn programs(lines: &[&str]) -> Vec<SocketProgram> {
         };
         let Ok(pid) = pid.parse() else { continue };
         // Порт контейнера Podman держит не его программа, а помощник.
-        let container = container_of(group).or_else(|| {
+        let container = in_container(group).or_else(|| {
             matches!(name, "conmon" | "rootlessport").then_some(SocketContainer {
                 engine: ContainerEngine::Podman,
                 id: None,
@@ -282,7 +238,7 @@ pub(super) fn list(output: &str, mark: &str) -> SocketList {
                 address: proxy.container_address.clone(),
                 port: proxy.container_port,
             })
-            .or_else(|| container_of(group));
+            .or_else(|| in_container(group));
         listeners.push(Listener {
             protocol,
             address: ip.to_string(),
@@ -345,13 +301,14 @@ pub(super) fn list(output: &str, mark: &str) -> SocketList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::SystemdUnit;
 
     /// Ответ собран из строк, снятых в Debian 12 и Docker 29.
     const ANSWER: &str = "M order\nlittle\nM listeners\ntcp 4 00000000 0016 0 101\ntcp 6 00000000000000000000000000000000 0016 0 102\ntcp 4 0100007F 1538 999 103\nudp 4 00000000 0035 7 104\ntcp 4 00000000 1F90 0 105\ntcp 6 00000000000000000000000000000000 1E61 0 106\ntcp 6 5634 0 0 0\ntcp 6 5634 12FDDEBC9A78563412F0DEBC9A78 20FB 0 107\nM totals\ntcp 4 00000000 0016 2 0 1 2\nall out - - 4 1 0 2\nM peers\ntcp 4 00000000 0016 0100000A - 2 01=1,06=1\ntcp 4 00000000 0016 0200000A - 1 01=1\ntcp out - - 0300000A 01BB 4 01=3,02=1\nudp out - - 08080808 0035 1 01=1\ntcp 6 00000000000000000000000000000000 1E61 0000000000000000FFFF00000900007F - 1 01=1\nM users\n0 root\n999 postgres\nM units\n101 /system.slice/ssh.service -\n102 /system.slice/ssh.service 1\n106 /system.slice/late.socket 0\nM proxies\n/usr/local/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 8080 -container-ip 172.18.0.2 -container-port 80 -use-listen-fd \nM connection\n10.0.0.1 50000 10.0.0.9 22\nM user\n1000\nM owners\n103\t70\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n103\t71\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n";
 
     /// Единица systemd с этим именем.
-    fn unit(name: &str, user: bool) -> Option<SocketUnit> {
-        Some(SocketUnit {
+    fn unit(name: &str, user: bool) -> Option<SystemdUnit> {
+        Some(SystemdUnit {
             name: name.to_string(),
             user,
         })
@@ -483,36 +440,9 @@ mod tests {
         assert_eq!(odd[0].unit, None);
     }
 
-    /// Служба внутри контейнера не выдаётся за службу сервера.
+    /// Порт, который держит `conmon`, принадлежит контейнеру Podman, а не службе.
     #[test]
-    fn a_container_is_told_from_a_service() {
-        let id = "ad089bbc6871a067bf81cacc18ee1135897b9d36e2e08180d1059d405cd19783";
-        for (group, engine) in [
-            (format!("/docker/{id}"), ContainerEngine::Docker),
-            (
-                format!("/system.slice/docker-{id}.scope/system.slice/nginx.service"),
-                ContainerEngine::Docker,
-            ),
-            (
-                format!("/machine.slice/libpod-{id}.scope"),
-                ContainerEngine::Podman,
-            ),
-        ] {
-            let container = container_of(&group).unwrap();
-            assert_eq!(container.engine, engine);
-            assert_eq!(container.id.as_deref(), Some("ad089bbc6871"));
-            assert_eq!(unit_of(&group), None);
-        }
-        assert_eq!(container_of("/docker/short"), None);
-        assert_eq!(unit_of("/user.slice/session-1.scope"), None);
-        let session = "/user.slice/user-1000.slice/user@1000.service";
-        assert_eq!(
-            unit_of(&format!("{session}/app.slice/web.service")),
-            unit("web.service", true)
-        );
-        for part in ["", "/init.scope", "/tmux-spawn-5f0c.scope"] {
-            assert_eq!(unit_of(&format!("{session}{part}")), None);
-        }
+    fn a_port_of_conmon_belongs_to_a_container() {
         let podman = programs(&["1\t2\t/system.slice/x.service\tconmon"]);
         assert_eq!(
             podman[0].container.as_ref().unwrap().engine,
