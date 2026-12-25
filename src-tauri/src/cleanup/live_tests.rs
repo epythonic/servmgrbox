@@ -18,8 +18,8 @@ fn sh(live: &Live, id: &str, command: &str) -> String {
     with_client(&live.store, id, None, |client, _| client.exec_ok(command)).unwrap()
 }
 
-/// Настоящий журнал в сотни мегабайт: места стало меньше, последние записи на
-/// месте. Обычному пользователю ничего не прочитано и ничего не удалено.
+/// Настоящий журнал в сотни мегабайт: места стало меньше, файл с последними
+/// записями цел. Обычному пользователю ничего не прочитано и ничего не удалено.
 #[test]
 #[ignore = "needs the SSH test servers"]
 fn live_the_journal_keeps_its_last_records() {
@@ -67,10 +67,12 @@ fn live_the_journal_keeps_its_last_records() {
         panic!("the journal was not measured");
     };
     assert!(
-        before_bytes > 200_000_000 && after_bytes < 115_000_000,
+        before_bytes > 200_000_000 && after_bytes < 140_000_000,
         "{before_bytes} {after_bytes}"
     );
     assert!(sh(&live, &id, "journalctl -t sbx --no-pager").contains("sbx-last"));
+    let writing = sh(&live, &id, "stat -c %s /var/log/journal/*/system.journal");
+    assert!(writing.trim().parse::<u64>().unwrap() <= after_bytes);
 }
 
 /// Удалены только безымянный образ и кэш сборки: образ с именем, остановленный

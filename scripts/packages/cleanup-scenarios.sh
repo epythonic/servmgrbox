@@ -42,7 +42,7 @@ expect "nothing is freed" "$(size before)" "$(size after)"
 expect "the words of the program" "Failed to vacuum" "$(cat /tmp/err)"
 rm /tmp/broken; clean run journal 200
 expect "the journal is cleaned" "before N;after N;code 0" "$(answer)"
-expect "the size is given" "--rotate --vacuum-size=200M" "$(cat /tmp/asked)"
+expect "the size is given, and the file being written is left alone" "--vacuum-size=200M" "$(cat /tmp/asked)"
 expect "it is measured again" yes "$([ $(($(size before) - $(size after))) -ge 3000 ] && echo yes)"
 expect "new records stay" yes "$([ -e /var/log/journal/id/new ] && echo yes)"
 rm -rf /usr/bin/journalctl /var/log/journal

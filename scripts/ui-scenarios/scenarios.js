@@ -4608,7 +4608,7 @@
     await calm();
     check("maintenance: every cleanup has its size", flat(cleanup("journal", "taken")) === "900 MB taken" && flat(cleanup("packages", "taken")) === "50 MB taken" && flat(cleanup("containers", "taken")) === "2 images without a name, build cache 49.15kB", page.texts(at("taken")).join());
     await page.click(cleanup("journal", "clean"));
-    check("maintenance: the question tells what stays", flat('[data-shell="confirm"]').includes("last 200 MB will stay") && flat('[data-shell="confirm"]').includes("deleted for good"), flat('[data-shell="confirm"]'));
+    check("maintenance: the question tells what stays", flat('[data-shell="confirm"]').includes("larger than 200 MB") && flat('[data-shell="confirm"]').includes("newest records always stays") && flat('[data-shell="confirm"]').includes("deleted for good"), flat('[data-shell="confirm"]'));
     await page.click('[data-shell="confirm-no"]');
     check("maintenance: a refusal cleans nothing", server.argsOf("run_cleanup").length === 0);
     await page.click(cleanup("journal", "clean"));

@@ -139,7 +139,9 @@ fn holders(answer: &str) -> Vec<ShutdownHolder> {
     found
         .get(2..)
         .unwrap_or_default()
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .filter_map(|one| {
             let [what, who, why, mode] = [0, 1, 2, 3].map(|index| one[index].text());
             let blocks = what?.split(':').any(|word| word == "shutdown") && mode? == "block";

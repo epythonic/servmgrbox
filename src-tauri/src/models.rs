@@ -1581,7 +1581,7 @@ pub enum PowerOutcome {
     rename_all_fields = "camelCase"
 )]
 pub enum CleanupJob {
-    /// Журнал systemd, кроме последних записей.
+    /// Старые файлы журнала systemd, пока он больше `keep_megabytes`.
     Journal { keep_megabytes: u32 },
     /// Скачанные файлы пакетов.
     Packages,

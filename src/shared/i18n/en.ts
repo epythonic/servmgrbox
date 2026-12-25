@@ -2300,7 +2300,7 @@ export const en: Messages = {
       taken: "{size} taken",
       clean: "Clean up…",
       running: "Cleaning up…",
-      keep: "Keep the last",
+      keep: "Keep about",
       megabytes: "{count} MB",
       cancel: "Leave it as it is",
       submit: "Delete",
@@ -2308,7 +2308,7 @@ export const en: Messages = {
         title: "systemd journal",
         text: "Records of the system and its services. Only old ones are deleted.",
         question: "Delete old records of the journal?",
-        answer: "The last {size} will stay. Older records are deleted for good.",
+        answer: "Old records are deleted for good while the journal is larger than {size}. They are deleted in large files, so less or slightly more will stay. The file with the newest records always stays.",
       },
       packages: {
         title: "Downloaded package files",

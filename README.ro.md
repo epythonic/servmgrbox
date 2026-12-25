@@ -68,7 +68,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Administrare</h3>
-      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Chei SSH, cu răspunsul dacă serverul o acceptă pe fiecare. Pachete APT și apk: planul este arătat înainte de modificare, o ștergere care v-ar bloca accesul este refuzată, iar rezultatul se află chiar dacă legătura s-a întrerupt la jumătate. Utilizatori și grupuri, cu răspunsul dacă fiecare se poate autentifica; o modificare a propriului cont care v-ar bloca accesul este anulată. Reguli UFW și firewalld, unde o modificare care v-ar bloca accesul este anulată, actualizări disponibile, comenzi salvate, cu ieșirea afișată pe parcurs, oprire chiar pe server și rezultat exact.
+      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Chei SSH, cu răspunsul dacă serverul o acceptă pe fiecare. Pachete APT și apk: planul este arătat înainte de modificare, o ștergere care v-ar bloca accesul este refuzată, iar rezultatul se află chiar dacă legătura s-a întrerupt la jumătate. Repornire imediată sau amânată, cu răspunsul dacă SSH revine după ea și cu așteptarea până când serverul a pornit într-adevăr din nou. Curățarea jurnalului, a pachetelor descărcate și a resturilor de imagini. Utilizatori și grupuri, cu răspunsul dacă fiecare se poate autentifica; o modificare a propriului cont care v-ar bloca accesul este anulată. Reguli UFW și firewalld, unde o modificare care v-ar bloca accesul este anulată, actualizări disponibile, comenzi salvate, cu ieșirea afișată pe parcurs, oprire chiar pe server și rezultat exact.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise, tunelurile, comenzile salvate, procesele și spațiul pe disc sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise, tunelurile, comenzile salvate, procesele, spațiul pe disc și mentenanța sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -159,7 +159,7 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 
 În aplicație, adăugați hostul `localhost` cu portul `2221`, `2222` sau `2223`, utilizatorul `root` și parola `servmgrbox123`. Aceeași comandă cu `down` șterge serverele.
 
-Serverul cu un Docker real în interior se pornește separat, pentru că are nevoie de un container cu drepturi depline (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, portul `2226`, același utilizator și aceeași parolă. Comanda `up` pornește și un server cu UFW (portul `2224`), și unul cu systemd și firewalld (portul `2227`).
+Serverul cu un Docker real în interior se pornește separat, pentru că are nevoie de un container cu drepturi depline (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, portul `2226`, același utilizator și aceeași parolă. Comanda `up` pornește și un server cu UFW (portul `2224`), unul cu systemd și firewalld (portul `2227`) și unul care poate fi repornit (portul `2228`).
 
 `npm run tauri build` creează programul de instalare pentru sistemul curent.
 
@@ -240,7 +240,11 @@ servmgrbox/
 │   │   ├── accounts.rs       # utilizatori și grupuri: cine se poate autentifica, creare, modificări, contul propriu
 │   │   ├── account_failure.rs # motivul pentru care citirea sau modificarea utilizatorilor a fost refuzată
 │   │   ├── compose.rs        # proiecte Docker Compose
-│   │   ├── tier3.rs          # actualizări, acțiuni rapide
+│   │   ├── power.rs          # repornirea și oprirea: planul, accesul după ele, semnul unei porniri noi
+│   │   ├── cleanup.rs        # curățări gata făcute: jurnalul, fișierele pachetelor, resturile de imagini
+│   │   ├── reboot_need.rs    # dacă este nevoie de repornire și de ce; comun cu pachetele
+│   │   ├── ssh_config_check.rs # dacă sshd pornește cu setările sale; comun cu serviciile
+│   │   ├── tier3.rs          # actualizări de securitate
 │   │   ├── disk.rs           # spațiul pe disc: măsurarea unui dosar, fișiere șterse încă deschise, containere
 │   │   ├── file_systems.rs   # sistemele de fișiere, fiecare o singură dată; comune cu sumarul
 │   │   ├── terminal.rs       # terminale

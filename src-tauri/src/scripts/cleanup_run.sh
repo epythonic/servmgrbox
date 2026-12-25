@@ -1,7 +1,7 @@
 # Чистит журнал systemd или скачанные файлы пакетов. Перед ним стоят
 # package_common.sh и cleanup_common.sh. Нужен root.
 #
-#   MARK journal MEGABYTES   оставить столько последних записей
+#   MARK journal MEGABYTES   удалять старые файлы журнала, пока он больше
 #   MARK packages            удалить скачанные файлы пакетов
 #
 # Каждая строка ответа начинается с метки:
@@ -34,8 +34,9 @@ before=$(size)
 if [ -z "$before" ]; then says refused absent; exit 0; fi
 says before "$before"
 case $kind-$manager in
-  # Без --rotate файлы, в которые идёт запись, остались бы целыми.
-  journal-*) journalctl --rotate --vacuum-size="${keep}M" >&2 ;;
+  # Журнал удаляется целыми файлами. С --rotate под удаление попал бы и файл, в
+  # который идёт запись, а в нём самые новые записи.
+  journal-*) journalctl --vacuum-size="${keep}M" >&2 ;;
   packages-apt) apt-get clean >&2 ;;
   # purge удалил бы и пакеты, без которых не загрузится Alpine, работающий из
   # памяти.

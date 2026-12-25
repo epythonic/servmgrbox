@@ -25,8 +25,8 @@ use crate::sudo::{root_gap, run_root_script, RootGap};
 const COMMON_SCRIPT: &str = include_str!("scripts/cleanup_common.sh");
 const SIZES_SCRIPT: &str = include_str!("scripts/cleanup_sizes.sh");
 const RUN_SCRIPT: &str = include_str!("scripts/cleanup_run.sh");
-/// Сколько журнала можно оставить, мегабайт. Меньше сотни нельзя: файл, в который
-/// идёт запись, бывает почти таким же.
+/// Сколько журнала можно оставить, мегабайт. Меньше сотни незачем: один файл
+/// журнала бывает больше, а удаляется он целиком.
 const KEEP_MEGABYTES: std::ops::RangeInclusive<u32> = 100..=10_000;
 /// Предел ответа программы контейнеров: имена удалённых образов.
 const CONTAINERS_LIMIT: usize = 1024 * 1024;

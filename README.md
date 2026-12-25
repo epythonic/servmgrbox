@@ -68,7 +68,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Administration</h3>
-      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT and apk packages: the plan is shown before a change, a removal that would cut off access is refused, and the outcome is known even when the connection was lost halfway. Users and groups with an answer whether each user can log in; a change to your own account that would lock you out is undone. UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands with live output, a stop that ends them on the server, and an exact outcome.
+      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT and apk packages: the plan is shown before a change, a removal that would cut off access is refused, and the outcome is known even when the connection was lost halfway. A reboot now or later, with an answer whether SSH will come back after it, and a wait until the server has really booted again. Cleanup of the journal, downloaded packages and leftover images. Users and groups with an answer whether each user can log in; a change to your own account that would lock you out is undone. UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands with live output, a stop that ends them on the server, and an exact outcome.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall, the users, the packages, the open ports, the tunnels, the saved commands, the processes and the disk usage are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall, the users, the packages, the open ports, the tunnels, the saved commands, the processes, the disk usage and the maintenance are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -159,7 +159,7 @@ To try things out, there are three disposable Alpine servers in Docker:
 
 In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `servmgrbox123`. The same command with `down` removes the servers.
 
-A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password. `up` also starts a server with UFW (port `2224`) and one with systemd and firewalld (port `2227`).
+A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password. `up` also starts a server with UFW (port `2224`) one with systemd and firewalld (port `2227`), and one that can be rebooted (port `2228`).
 
 `npm run tauri build` makes an installer for the current system.
 
@@ -240,7 +240,11 @@ servmgrbox/
 │   │   ├── accounts.rs       # users and groups: who can log in, creation, changes, the own account
 │   │   ├── account_failure.rs # the reason reading or changing the accounts was refused
 │   │   ├── compose.rs        # Docker Compose projects
-│   │   ├── tier3.rs          # updates, quick actions
+│   │   ├── power.rs          # reboot and shutdown: the plan, the access after it, the sign of a new boot
+│   │   ├── cleanup.rs        # ready cleanups: the journal, package files, leftovers of images
+│   │   ├── reboot_need.rs    # whether a reboot is needed and why; shared with the packages
+│   │   ├── ssh_config_check.rs # whether sshd will start with its settings; shared with the services
+│   │   ├── tier3.rs          # security updates
 │   │   ├── disk.rs           # disk usage: measuring a folder, deleted files still held, containers
 │   │   ├── file_systems.rs   # file systems, each told once; shared with the overview
 │   │   ├── terminal.rs       # terminals
