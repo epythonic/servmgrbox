@@ -63,8 +63,9 @@ expect "no input" "code 0" "$(output)"
 
 feed 1 | run 'for line in /proc/[0-9]*/cmdline; do tr "\0" " " < "$line"; echo; done 2>/dev/null; echo last'
 expect "a list of processes is not cut by the wrapper" last "$(output | tail -1)"
-feed 1 | run 'sleep 3 & kill -INT $!; wait $!; echo "code $?"'
-expect "SIGINT is not ignored" "code 130" "$(output)"
+# Себе, а не фоновому процессу: тому оболочка сама велит не замечать SIGINT.
+feed 1 | run 'kill -INT $$; echo survived'
+expect "SIGINT is not ignored" "exit 130,end " "$(words) $(output)"
 
 echo "3. processes left in the background"
 feed 1 | run 'sleep 6.5 & echo started'
