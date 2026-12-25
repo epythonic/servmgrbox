@@ -11,7 +11,7 @@
 #   limits   «UID_MIN число» и такие же строки UID_MAX, GID_MIN, GID_MAX;
 #   shells   оболочки из /etc/shells, программа которых есть;
 #   missing  оболочки записей, программы которых нет;
-#   logins   вывод lastlog или lastlog2; без них части нет;
+#   logins   вывод lastlog или lastlog2; без журнала части нет;
 #   active   имя, UID и группы пользователя соединения;
 #   tools    «shell» — есть чем сменить оболочку.
 #
@@ -42,9 +42,13 @@ part missing
 base passwd | cut -d: -f7 | sort -u | while IFS= read -r shell; do
   [ -z "$shell" ] || { [ -f "$shell" ] && [ -x "$shell" ]; } || printf '%s\n' "$shell"
 done
-if has lastlog; then part logins; LC_ALL=C lastlog 2>/dev/null
-elif has lastlog2; then part logins; LC_ALL=C lastlog2 2>/dev/null
+# Без файла журнала программа не печатает даже заголовка: это «журнала нет», а
+# не «никто не входил».
+log=
+if has lastlog; then log=$(LC_ALL=C lastlog 2>/dev/null)
+elif has lastlog2; then log=$(LC_ALL=C lastlog2 2>/dev/null)
 fi
+if [ -n "$log" ]; then part logins; printf '%s\n' "$log"; fi
 part active
 id -un
 id -u

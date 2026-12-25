@@ -158,6 +158,12 @@ cat > /fake/getent <<'FAKE'
 case $1 in passwd) cat /etc/passwd; echo "netuser:x:5000:100::/home/netuser:/bin/sh" ;; group) cat /etc/group ;; esac
 FAKE
 chmod +x /fake/getent
+printf '#!/bin/sh\n[ -z "$LOG" ] || { echo Username; echo "ann $LOG"; }\n' > /fake/lastlog
+chmod +x /fake/lastlog
+# has_part NAME: есть ли в ответе такая часть
+has_part() { PATH=/fake:$PATH sh $S/account_list.sh M | grep -c "^M $1\$"; }
+expect "a silent log is no log" 0 "$(has_part logins)"
+expect "a log that answers is passed on" 1 "$(LOG=x; export LOG; has_part logins)"
 expect "a network user is listed" "netuser" "$(PATH=/fake:$PATH part passwd | grep netuser | cut -d: -f1)"
 expect "but not as a local one" "" "$(PATH=/fake:$PATH part local | grep netuser)"
 expect "and is not locked" "12 refused isNetwork netuser" "$(PATH=/fake:$PATH change lock netuser 5000) $(cat /tmp/out)"
