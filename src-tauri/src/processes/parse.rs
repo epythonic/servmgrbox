@@ -156,10 +156,10 @@ pub(super) fn list(output: &str, mark: &str) -> Option<ProcessList> {
             Some((id.parse().ok()?, name))
         })
         .collect();
-    let path: HashSet<u32> = lines("path")
-        .iter()
-        .filter_map(|line| line.parse().ok())
-        .collect();
+    // Первый в этом пути — сам скрипт: его уже нет, и показывать его незачем.
+    let mut path = lines("path").iter().filter_map(|line| line.parse().ok());
+    let reader: Option<u32> = path.next();
+    let path: HashSet<u32> = path.collect();
     let commands = commands(lines("commands"));
     let mut clock = lines("clock")
         .first()
@@ -171,6 +171,7 @@ pub(super) fn list(output: &str, mark: &str) -> Option<ProcessList> {
     let (ticks, cores, memory) = (next(), next(), next());
     let processes = now
         .into_iter()
+        .filter(|(pid, _)| reader != Some(*pid))
         .filter_map(|(pid, one)| {
             let &(user_id, memory, name) = status.get(&pid)?;
             let raw = commands.get(&pid);
@@ -235,7 +236,7 @@ mod tests {
 
     /// Ответ сервера: PID 1, поток ядра, sshd подключения, служба с длинным
     /// именем, зомби, подделка и процесс, закончившийся посреди чтения.
-    const ANSWER: &str = "M earlier\n999.50\n1 S 0 4194560 10 5 1 7\n70 R 1 4194304 100 0 3 5000\n80 S 1 4194304 9 0 1 1\nM counters\n1000.00\n1 S 0 4194560 10 5 1 7\n2 S 0 2129984 0 9 1 7\n40 S 1 4194560 1 1 1 60\n70 R 1 4194304 140 8 3 5000\n80 S 1 4194304 1 0 1 6000\n90 Z 70 4194304 0 0 1 7000\n91 S 1 4194304 0 0 1 7100\n99 S 1 4194304 0 0 1 7200\nM status\n1 0 9000 systemd\n2 0 - kthreadd\n40 0 700 sshd\n70 113 204800 a-long-service-\n80 113 10 odd) \\n name\n90 5000 - gone\n91 0 5 forger\nM clock\n100 4 8000000\nM view\n1000 yes\nM path\n200\n40\n1\nM users\n0 root\n113 averyverylongname\nM commands\n==> /proc/1/cmdline <==\n/sbin/init\0splash\0\n==> /proc/2/cmdline <==\n\n==> /proc/40/cmdline <==\nsshd: root [priv]\n==> /proc/70/cmdline <==\n/usr/bin/a-long-service-name\0--one\0two\nlines\0\n==> /proc/91/cmdline <==\nx\n==> /proc/80/cmdline <==\nforged\n==> /proc/80/cmdline <==\nreal\0\n";
+    const ANSWER: &str = "M earlier\n999.50\n1 S 0 4194560 10 5 1 7\n70 R 1 4194304 100 0 3 5000\n80 S 1 4194304 9 0 1 1\nM counters\n1000.00\n1 S 0 4194560 10 5 1 7\n2 S 0 2129984 0 9 1 7\n40 S 1 4194560 1 1 1 60\n70 R 1 4194304 140 8 3 5000\n80 S 1 4194304 1 0 1 6000\n90 Z 70 4194304 0 0 1 7000\n91 S 1 4194304 0 0 1 7100\n200 S 40 4194304 0 0 1 9000\n99 S 1 4194304 0 0 1 7200\nM status\n200 1000 5 sh\n1 0 9000 systemd\n2 0 - kthreadd\n40 0 700 sshd\n70 113 204800 a-long-service-\n80 113 10 odd) \\n name\n90 5000 - gone\n91 0 5 forger\nM clock\n100 4 8000000\nM view\n1000 yes\nM path\n200\n40\n1\nM users\n0 root\n113 averyverylongname\nM commands\n==> /proc/1/cmdline <==\n/sbin/init\0splash\0\n==> /proc/2/cmdline <==\n\n==> /proc/40/cmdline <==\nsshd: root [priv]\n==> /proc/70/cmdline <==\n/usr/bin/a-long-service-name\0--one\0two\nlines\0\n==> /proc/91/cmdline <==\nx\n==> /proc/80/cmdline <==\nforged\n==> /proc/80/cmdline <==\nreal\0\n";
 
     /// Процесс списка по номеру.
     fn at(list: &ProcessList, pid: u32) -> &ProcessInfo {
@@ -316,6 +317,8 @@ mod tests {
             .map(|one| one.pid)
             .collect();
         assert_eq!(guards, [40]);
+        // Сам скрипт чтения в список не входит.
+        assert!(list.processes.iter().all(|one| one.pid != 200));
     }
 
     /// Без счётчиков ответа нет, а без часов берутся обычные тики.
