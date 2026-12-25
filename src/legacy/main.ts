@@ -14,7 +14,7 @@ import { sectionOf, viewOf } from "./sections";
 import type { SectionId, SectionTarget } from "../shared/sections";
 import { renderErrorView, renderUnsupportedView } from "./static-views";
 import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput } from "./format";
-import type { ActiveOperation, AdministrationTab, DiskTab, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
+import type { ActionOutput, ActiveOperation, AdministrationTab, DiskTab, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, View } from "./types";
 import type {
   AppStateSnapshot,
   Container,
@@ -33,8 +33,6 @@ import type {
   TerminalStarted,
   TerminalTab,
   SecuritySnapshot,
-  SavedCommand,
-  CommandResult,
 } from "../shared/api/models";
 import "./styles.css";
 
@@ -94,9 +92,8 @@ let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "Sys
 let discoveredLogFiles: string[] = [];
 let administrationTab: AdministrationTab = "security";
 let securitySnapshot: SecuritySnapshot | null = null;
-let savedCommands: SavedCommand[] = [];
-let editingCommand: SavedCommand | null = null;
-let commandResults: CommandResult[] = [];
+/** Вывод последнего действия «Обслуживания». */
+let commandResults: ActionOutput[] = [];
 let shouldScrollToCommandResults = false;
 let processesHasMore = false;
 let refreshTimer: number | undefined;
@@ -292,7 +289,7 @@ function scrollPanelIntoView(selector: string): boolean {
 
 function scrollCommandResultsIntoView(): boolean { return scrollPanelIntoView("[data-command-results]"); }
 
-function setCommandResults(results: CommandResult[], focus = true): void {
+function setCommandResults(results: ActionOutput[], focus = true): void {
   commandResults = results;
   shouldScrollToCommandResults = focus && results.length > 0;
 }
@@ -370,7 +367,6 @@ function renderConnectedContent(): string {
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     logs: ["System logs", "The recent story behind what is happening."],
     administration: ["Administration", "Security posture and maintenance."],
-    commands: ["Saved commands", "Reusable commands for this server or your whole workspace."],
   };
   const [title, subtitle] = subsectionTitle() ?? titles[activeView];
   return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions"><button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
@@ -388,7 +384,6 @@ function renderViewBody(): string {
     case "disk": return renderDisk();
     case "logs": return renderLogs();
     case "administration": return renderAdministration();
-    case "commands": return renderCommands();
   }
 }
 
@@ -626,19 +621,14 @@ function renderAdministration(): string {
   return `<section class="administration-workspace">${renderServerTool()}</section>`;
 }
 
-function renderServerTool(tab: ServerToolTab = administrationTab): string {
+function renderServerTool(tab: AdministrationTab = administrationTab): string {
   if (tab === "security") return `<div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div>`;
-  if (tab === "actions") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
-  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Favorites & saved commands</div><h2>${savedCommands.length} reusable actions</h2><p>Global commands are available on every server; server commands stay with this profile.</p></div><button class="button button-primary" data-action="new-command">${icon("plus")} Save command</button></div><div class="command-list">${savedCommands.length ? savedCommands.map((item) => `<article class="command-row"><div><strong>${escapeHtml(item.name)}</strong><code>${escapeHtml(item.command)}</code><small>${item.serverId ? "This server" : "All servers"}</small></div><div class="row-actions"><button class="row-action" data-command-run="${escapeHtml(item.id)}" title="Run">${icon("play")}</button><button class="row-action" data-command-edit="${escapeHtml(item.id)}" title="Edit">${icon("edit")}</button><button class="row-action danger" data-command-delete="${escapeHtml(item.id)}" title="Delete">${icon("trash")}</button></div></article>`).join("") : `<div class="empty-table">No saved commands yet.</div>`}</div>${renderCommandResults()}</section>`;
-}
-
-function renderCommands(): string {
-  return renderServerTool("commands");
+  return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
 }
 
 function renderCommandResults(): string {
   if (!commandResults.length) return "";
-  return `<div class="command-results" data-command-results><div class="panel-kicker">Latest output</div>${commandResults.map((result) => `<details open><summary><strong>${escapeHtml(result.serverName)}</strong><span class="state-label ${result.exitCode === 0 ? "good" : "bad"}">${result.error ? "failed" : `exit ${result.exitCode}`}</span></summary><pre>${escapeHtml(result.error || [result.stdout, result.stderr].filter(Boolean).join("\n") || "Command completed without output.")}</pre></details>`).join("")}</div>`;
+  return `<div class="command-results" data-command-results><div class="panel-kicker">Latest output</div>${commandResults.map((result) => `<details open><summary><strong>${escapeHtml(result.serverName)}</strong><span class="state-label good">exit 0</span></summary><pre>${escapeHtml(result.output || "Command completed without output.")}</pre></details>`).join("")}</div>`;
 }
 
 function renderUnsupported(title: string, copy: string): string {
@@ -724,8 +714,7 @@ function renderModal(): string {
   if (modal === "master-password") return renderMasterPasswordModal();
   if (modal === "host-key") return renderHostKeyModal();
   if (modal === "change-password") return renderChangePasswordModal();
-  if (modal === "reset-credentials") return renderResetCredentialsModal();
-  return renderCommandModal();
+  return renderResetCredentialsModal();
 }
 
 function renderModalShell(title: string, subtitle: string, body: string, size = ""): string {
@@ -783,10 +772,6 @@ function renderHostKeyModal(): string {
     `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Verify this change before continuing.</strong><p>A changed host key can be expected after a server rebuild, but it can also indicate that another machine is intercepting the connection.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Previously trusted</span>${oldKeys}</div><div><span>Presented now</span><code>${escapeHtml(mismatch.newFingerprint)}</code></div></div><p class="security-footnote">Confirm the new fingerprint through a trusted channel before replacing the saved entry in <code>~/.ssh/known_hosts</code>.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust new key & connect</button></div></div>`,
     "modal-security",
   );
-}
-
-function renderCommandModal(): string {
-  return renderModalShell(editingCommand ? "Edit saved command" : "Save a command", "Named commands can belong to this server or be available everywhere.", `<form class="modal-body form-stack" data-form="command"><label class="field"><span>Name</span><input name="name" required value="${escapeHtml(editingCommand?.name ?? "")}" placeholder="Tail API logs"/></label><label class="field"><span>Command</span><textarea name="command" required rows="6" spellcheck="false" placeholder="journalctl -u api.service -f">${escapeHtml(editingCommand?.command ?? "")}</textarea></label><label class="favorite-check"><input type="checkbox" name="global" ${editingCommand && !editingCommand.serverId ? "checked" : ""}/><span></span>Available on every server</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button class="button button-primary">Save command</button></div></form>`, "modal-small");
 }
 
 function renderServerModal(): string {
@@ -893,7 +878,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-quick-action]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -959,9 +944,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
-  if (target.dataset.commandRun) { await runSavedCommand(target.dataset.commandRun); return; }
-  if (target.dataset.commandEdit) { editingCommand = savedCommands.find((item) => item.id === target.dataset.commandEdit) ?? null; modal = "command"; render(); return; }
-  if (target.dataset.commandDelete) { await deleteSavedCommand(target.dataset.commandDelete); return; }
   const action = target.dataset.action;
   if (!action) return;
   switch (action) {
@@ -984,7 +966,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "load-log-viewer": await loadLogViewer(logsViewer); break;
     case "copy-log-viewer": await copyText(logsViewer.text); break;
     case "clear-log-viewer": logsViewer.text = ""; updateLogViewerDom(logsViewer); break;
-    case "new-command": editingCommand = null; modal = "command"; render(); break;
   }
 }
 
@@ -1061,7 +1042,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "reset-credentials") await resetCredentialsForm(form);
   else if (kind === "server") await saveServerForm(form, false);
   else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
-  else if (kind === "command") await saveCommandForm(form);
 }
 
 async function submitMasterPasswordForm(form: HTMLFormElement): Promise<void> {
@@ -1285,7 +1265,6 @@ function clearServerData(): void {
   diskSnapshot = null;
   diskVarLog = null;
   securitySnapshot = null;
-  savedCommands = [];
   errorMessage = "";
   logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
   clearCommandResults();
@@ -1435,12 +1414,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         break;
       }
       case "administration": await loadAdministrationTab(serverId, version); break;
-      case "commands": {
-        const nextCommands = await invokeCommand<SavedCommand[]>("get_saved_commands", { serverId });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        savedCommands = nextCommands;
-        break;
-      }
     }
   } catch (error) {
     // Причину сбоя подключения здесь не повторяют: она лежит в сеансе, и её
@@ -1674,31 +1647,9 @@ async function runQuickAction(action: string): Promise<void> {
     const output = await invokeCommand<string>("run_quick_action", { serverId, action });
     // Вывод относится к своему серверу; если открыт уже другой, итог остаётся в списке операций.
     if (activeServerId !== serverId) return;
-    setCommandResults([{ serverId, serverName, stdout: output, stderr: "", exitCode: 0 }]);
+    setCommandResults([{ serverName, output }]);
     render();
   } catch (error) { setError(error); }
-}
-
-async function saveCommandForm(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId) return; const data = new FormData(form);
-  try { await invokeCommand("save_saved_command", { input: { id: editingCommand?.id, serverId: data.get("global") === "on" ? undefined : activeServerId, name: String(data.get("name") ?? ""), command: String(data.get("command") ?? "") } }); closeOwnModal("command"); editingCommand = null; await loadActiveView(); } catch (error) { setError(error); }
-}
-
-async function runSavedCommand(id: string): Promise<void> {
-  if (!activeServerId) return; const item = savedCommands.find((command) => command.id === id); if (!item) return;
-  const serverId = activeServerId;
-  try {
-    const result = await invokeCommand<CommandResult>("run_saved_command", { serverId, command: item.command });
-    // Вывод относится к своему серверу; если открыт уже другой, итог остаётся в списке операций.
-    if (activeServerId !== serverId) return;
-    setCommandResults([result]);
-    render();
-  } catch (error) { setError(error); }
-}
-
-async function deleteSavedCommand(id: string): Promise<void> {
-  const item = savedCommands.find((command) => command.id === id); if (!item || !await confirm(`Delete “${item.name}”?`, { title: "Delete saved command", kind: "warning" })) return;
-  try { await invokeCommand("delete_saved_command", { id }); await loadActiveView(); } catch (error) { setError(error); }
 }
 
 function closeModal(): void {

@@ -57,8 +57,9 @@
     keySettings: { status: "read", settings: { keyFiles: [".ssh/authorized_keys"], keyCommand: false, pubkey: true, keyAlone: true, password: true, strictModes: true, requiredRsaSize: 1024, algorithms: ["ssh-ed25519"] } },
     /** Задачи cron «сервера» и то, что сказано вокруг них; чего в задаче нет, добавляет `fake.cronJob`. */
     cron: { clock: "2026-12-24T12:00:00+03:00", program: "debian", daemon: "running", jobs: [], userFailure: null, unread: [], cut: [] },
-    /** Сохранённые команды. */
+    /** Сохранённые команды и то, чем они кончаются на «сервере», по имени; чего здесь нет, то выполнено. */
     commands: [],
+    commandRuns: {},
     /** Что вернёт окно выбора файлов; `null` — пользователь закрыл окно. */
     picked: null,
     /** Файрвол «сервера» и порт, на который пришло SSH-соединение; чего в правиле нет, добавляет `fake.rule`. */
@@ -222,6 +223,15 @@
       ];
       fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other", ports: ["127.0.0.1:18080->80/tcp"] }];
     },
+    /** Команды: своя, общая, от root с вопросом и с именем, похожим на разметку. */
+    commands: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "commands" }, { serverId: "s2", section: "commands" }], activeServerId: "s1" };
+      fake.commands = [
+        fake.command("c1", "<b>Disk</b>", "df -h"),
+        fake.command("c2", "Clean up", "docker system prune -f\necho done", { serverId: null, asRoot: true, ask: true }),
+        fake.command("c3", "Follow the log", "tail -f /var/log/nginx/access.log"),
+      ];
+    },
     /** Туннели всех трёх видов; имя одного похоже на разметку. */
     tunnels: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "tunnels" }, { serverId: "s2", section: "tunnels" }], activeServerId: "s1" };
@@ -376,6 +386,10 @@
     const server = fake.servers.find((item) => item.id === serverId);
     return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
   };
+  /** Сохранённая команда сервера `s1`. */
+  fake.command = (id, name, command, change = {}) => ({ id, serverId: "s1", name, command, asRoot: false, ask: false, ...change });
+  /** Вывод команды, которая сейчас выполняется. */
+  fake.print = (text, skipped = 0) => fake.emit("command-output", { operationId: fake.argsOf("run_saved_command").at(-1).operationId, text, skipped });
   /** Отказ туннеля в том виде, в каком его отдаёт бэкенд. */
   fake.tunnelFailure = (reason, change = {}) => ({ reason, field: null, target: "", detail: "", connection: null, ...change });
   /** Меняет состояние туннеля и сообщает о нём событием. Возвращает то же, что команда запуска. */
@@ -749,8 +763,21 @@
       }
       return { kind: "present", project: structuredClone(project) };
     },
-    get_saved_commands: () => structuredClone(fake.commands),
-    run_saved_command: ({ serverId, command }) => ({ serverId, serverName: fake.servers.find((server) => server.id === serverId)?.name ?? "", stdout: `output of ${command} on ${serverId}`, stderr: "", exitCode: 0 }),
+    get_saved_commands: ({ serverId }) => structuredClone(fake.commands.filter((command) => command.serverId === null || command.serverId === serverId)),
+    // Как настоящий бэкенд: поля проверяются при сохранении, и отказ называет поле.
+    save_saved_command: ({ input }) => {
+      const field = !input.name.trim() ? "name" : !input.command.trim() ? "command" : null;
+      if (field) throw { kind: "commandFailed", reason: "empty", field, detail: "" };
+      const saved = { ...input, id: input.id ?? `c${fake.commands.length + 10}` };
+      fake.commands = [...fake.commands.filter(({ id }) => id !== saved.id), saved].sort((left, right) => left.name.localeCompare(right.name));
+      return saved;
+    },
+    delete_saved_command: ({ id }) => { fake.commands = fake.commands.filter((command) => command.id !== id); },
+    run_saved_command: ({ serverId, command }) => {
+      const name = fake.commands.find((item) => item.command === command)?.name;
+      return { outcome: { status: "finished", exitCode: 0, background: 0 }, output: `output of ${command} on ${serverId}\n`, dropped: 0, ...fake.commandRuns[name] };
+    },
+    get_terminal_command: ({ command, asRoot }) => (asRoot ? `sudo sh -c '${command}'` : command),
     get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,

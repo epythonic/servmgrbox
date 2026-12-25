@@ -1494,8 +1494,61 @@ export type FirewallActionResult =
   /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
   | { status: "unverified"; reason: string; rollbackSeconds: number };
 export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
-export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }
-export interface CommandResult { serverId: string; serverName: string; stdout: string; stderr: string; exitCode: number; error?: string; }
+
+/** Сохранённая команда. */
+export interface SavedCommand {
+  id: string;
+  /** Сервер, у которого она есть; `null` — у всех. */
+  serverId: string | null;
+  name: string;
+  command: string;
+  /** Выполнять от root. */
+  asRoot: boolean;
+  /** Спрашивать согласия перед запуском. */
+  ask: boolean;
+}
+
+/** Поля формы команды; у новой нет `id`. */
+export type SavedCommandInput = Omit<SavedCommand, "id"> & { id: string | null };
+
+/** Чем закончилась команда. */
+export type CommandOutcome =
+  /** Сама; `background` — сколько процессов она оставила работать. */
+  | { status: "finished"; exitCode: number; background: number }
+  /** Остановлена пользователем; `remains` — не вся. */
+  | { status: "stopped"; remains: boolean }
+  /** Связь потеряна: могла и закончиться, и работать дальше. */
+  | { status: "unknown" };
+
+/** Законченный запуск: исход, конец вывода и сколько байт перед ним отброшено. */
+export interface CommandRun {
+  outcome: CommandOutcome;
+  output: string;
+  dropped: number;
+}
+
+/** Порция вывода идущей команды; `skipped` — сколько байт перед ней пропущено. */
+export interface CommandOutput {
+  operationId: string;
+  text: string;
+  skipped: number;
+}
+
+/** Почему команда не сохранена или не запускалась. */
+export type CommandReason = "empty" | "tooLong" | "badText" | "needsRoot" | "passwordMissing" | "passwordRejected" | "noSetsid" | "notStarted";
+
+/** Поле формы команды. */
+export type CommandField = "name" | "command";
+
+/** Отказ сохранить или запустить команду. */
+export interface CommandFailure {
+  kind: "commandFailed";
+  reason: CommandReason;
+  /** Поле, которое надо исправить; `null`, если дело не в форме. */
+  field: CommandField | null;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
+}
 
 /** Вид переводов строки в файле; редактор всегда работает с LF. */
 export type LineEnding = "lf" | "crlf";

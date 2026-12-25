@@ -8,6 +8,7 @@
  * занимается: к моменту показа сеанс сервера уже открыт.
  */
 import type { Component } from "vue";
+import CommandsScreen from "@/features/commands/CommandsScreen.vue";
 import ComposeScreen from "@/features/compose/ComposeScreen.vue";
 import ContainersScreen from "@/features/containers/ContainersScreen.vue";
 import ImagesScreen from "@/features/containers/ImagesScreen.vue";
@@ -41,6 +42,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   firewall: FirewallScreen,
   sockets: SocketsScreen,
   tunnels: TunnelsScreen,
+  commands: CommandsScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

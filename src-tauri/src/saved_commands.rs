@@ -294,6 +294,23 @@ fn launch(text: &str, mark: &str) -> (String, Vec<u8>) {
     )
 }
 
+/// Строка, которой ту же команду запускает терминал: там она получает ввод и
+/// экран. От root её запускает sudo, и пароль он спрашивает у пользователя сам.
+/// Обычная команда идёт как есть, в оболочке входа.
+pub(crate) fn for_terminal(text: &str, as_root: bool) -> Result<String, CommandFailure> {
+    let text = check_text(text)?;
+    if !as_root {
+        return Ok(text);
+    }
+    let shell = format!("sh -c {}", quote_shell(&text));
+    Ok(format!(
+        "sh -c {}",
+        quote_shell(&format!(
+            "if [ \"$(id -u)\" = 0 ]; then exec {shell}; else exec sudo {shell}; fi"
+        ))
+    ))
+}
+
 /// То же от root. Способ выясняется заранее, сама команда уходит один раз.
 fn launch_as_root(
     client: &mut SshClient,
@@ -596,6 +613,24 @@ mod tests {
             (saved.name.as_str(), saved.command.as_str()),
             ("Диск", "df -h\n\techo two")
         );
+    }
+
+    /// В терминал обычная команда уходит как есть, а команда от root — через sudo.
+    #[test]
+    fn a_terminal_gets_the_same_text() {
+        assert_eq!(for_terminal(" htop ", false).unwrap(), "htop");
+        assert!(for_terminal("", true).is_err());
+        let command = for_terminal("echo \"it's $((1 + 1))\"; id -u", true).unwrap();
+        // Без sudo на этом компьютере проверяется только разбор кавычек.
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "sudo() {{ \"$@\"; }}; {}",
+                command.replacen("sh -c", "eval", 1).replace("exec ", "")
+            ))
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("it's 2\n"));
     }
 
     /// Текст пользователя не попадает в саму команду: там он сломал бы csh.

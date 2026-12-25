@@ -1137,6 +1137,12 @@ fn delete_saved_command(state: State<'_, AppState>, id: String) -> Result<(), Ap
     Ok(state.store.delete_saved_command(&id)?)
 }
 
+/// Строка, которой ту же команду запускает терминал.
+#[tauri::command]
+fn get_terminal_command(command: String, as_root: bool) -> Result<String, AppError> {
+    saved_commands::for_terminal(&command, as_root).map_err(AppError::CommandFailed)
+}
+
 /// Выполняет на сервере текст команды, который видел пользователь, и отвечает,
 /// чем она закончилась. Вывод по ходу приходит событием `command-output`;
 /// отмена операции останавливает команду.
@@ -2377,6 +2383,7 @@ pub fn run() {
             save_saved_command,
             delete_saved_command,
             run_saved_command,
+            get_terminal_command,
             get_tunnels,
             save_tunnel,
             delete_tunnel,

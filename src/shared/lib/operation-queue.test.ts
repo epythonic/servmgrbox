@@ -63,6 +63,15 @@ describe("command kinds", () => {
     expect(kindOf("start_tunnel")).toBe("read");
   });
 
+  it("lets the caller name the operation and judge its answer", async () => {
+    const { queue, calls } = setup();
+    const run = queue.run<number>("run_saved_command", { serverId: "a" }, { id: "mine", judge: (code) => (code ? { outcome: "failed", message: `code ${String(code)}` } : null) });
+    expect(queue.view().active[0]?.id).toBe("mine");
+    calls[0]?.answer(3);
+    await expect(run).resolves.toBe(3);
+    expect(queue.view().results[0]).toMatchObject({ id: "mine", outcome: "failed", message: "code 3", judged: true });
+  });
+
   it("never calls a changing command a read", () => {
     // `*_plan` только выясняет, что будет сделано: это чтение перед действием.
     const changing = Object.entries(operationKinds).filter(([command]) => /action|write|create|delete|upload|run_|signal|save|reset|set_|pull/.test(command) && !command.endsWith("_plan"));

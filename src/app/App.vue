@@ -14,6 +14,7 @@ import { legacy, mountLegacy, useLegacy } from "@/legacy/bridge";
 import { getStartupError } from "@/shared/api/backend";
 import type { StartupError } from "@/shared/api/models";
 import { operations, watchTransfers } from "@/shared/api/operations";
+import { useCommands } from "@/features/commands/store";
 import { useTunnels } from "@/features/tunnels/store";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { errorText } from "@/shared/lib/error-text";
@@ -97,6 +98,7 @@ async function start(): Promise<void> {
     await settings.load();
     await watchTransfers();
     await useTunnels().watch();
+    await useCommands().watch();
     await onCloseRequested(mayClose);
     await mountLegacy(stage.value);
     await workspace.restore();

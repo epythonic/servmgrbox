@@ -376,7 +376,6 @@
     .log-search .custom-select-options { right: 0; left: auto; min-width: 145px; }
     .administration-workspace { display: grid; gap: 14px; }
     .workspace-tabs { overflow-x: auto; padding: 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
-    .command-row code { display: block; overflow: hidden; color: var(--muted); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
     .security-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     .tier3-wide { grid-column: 1 / -1; }
     .update-posture-details { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 0; padding: 15px 23px; }
@@ -387,11 +386,6 @@
     .action-card.sensitive { border-color: color-mix(in srgb, var(--coral) 28%, var(--line)); }
     .action-card > span { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 9px; background: var(--sage-soft); color: var(--sage); }
     .action-card .icon { width: 19px; }
-    .command-list { padding: 0 18px 18px; }
-    .command-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); }
-    .command-row > div:first-child { min-width: 0; flex: 1; }
-    .command-row code { margin: 4px 0; }
-    .command-row small { color: var(--faint); }
     .command-results { margin: 0 18px 18px; display: grid; gap: 8px; }
     .command-results details { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
     .command-results summary { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; cursor: pointer; background: var(--canvas); }

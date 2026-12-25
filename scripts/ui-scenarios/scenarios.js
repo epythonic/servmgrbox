@@ -1019,7 +1019,9 @@
     const filesShown = () => until(folderShown, "the file list");
     const hostKey = (fingerprint) => ({ kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint });
     const asked = () => $('[data-action="trust-host-key"]');
-    fake.commands = [{ id: "c1", name: "uptime", command: "uptime", serverId: null }];
+    fake.commands = [fake.command("c1", "uptime", "uptime", { serverId: null })];
+    /** Выбирает сохранённую команду и запускает её. */
+    const runUptime = async () => { if (!$('[data-commands="run"]')) await click('[data-commands-row="uptime"]'); await click('[data-commands="run"]'); };
     await switchTo("s1");
     await clearOutcomes();
     await showFiles();
@@ -1046,12 +1048,12 @@
     const runOnFirst = async () => {
       await switchTo("s1");
       await openSection("commands");
-      await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands of the first server");
+      await until(() => $('[data-commands-row="uptime"]') && idle(), "the saved commands of the first server");
       fake.hold("run_saved_command");
-      await click('[data-command-run="c1"]');
+      await runUptime();
       await switchTo("s2");
       await openSection("commands");
-      await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands of the second server");
+      await until(() => $('[data-commands-row="uptime"]') && idle(), "the saved commands of the second server");
       fake.release("run_saved_command");
       await quiet("the command to finish");
     };
@@ -1138,9 +1140,9 @@
     // Escape в вопросе каркаса не закрывает окно старого экрана под ним.
     await closeEditor();
     await openSection("commands");
-    await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands");
+    await until(() => $('[data-commands-row="uptime"]') && idle(), "the saved commands");
     fake.hold("run_saved_command");
-    await click('[data-command-run="c1"]');
+    await runUptime();
     await showFiles();
     await filesShown();
     await openEditor();
@@ -3999,8 +4001,179 @@
     page.close();
   }
 
+  /**
+   * Сохранённые команды: список, вывод по ходу, каждый исход, остановка, согласие
+   * перед запуском, форма, терминал и чей это вывод.
+   */
+  async function commandsScenarios() {
+    const page = await openFrame("commands", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-commands="${name}"]`;
+    const field = (name) => `[data-commands-field="${name}"]`;
+    const row = (name) => `[data-commands-row="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const runs = () => server.argsOf("run_saved_command");
+    const yes = () => page.click('[data-shell="confirm-yes"]');
+    const no = () => page.click('[data-shell="confirm-no"]');
+    const outcome = () => flat(at("outcome"));
+
+    // Список из базы не прочитан: это не «команд нет».
+    server.next.get_saved_commands = () => { throw { kind: "message", message: "<b>database</b> is locked" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("commands: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>database</b>") && page.count(at("none")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("Clean up")) === 1, "the commands");
+    await calm();
+    check("commands: a name is plain text, a shared command is told from its own", page.count(`${row("<b>Disk</b>")} b`) === 0 && flat(row("Clean up")).includes("All servers") && flat(row("<b>Disk</b>")).includes("This server only"), flat(row("Clean up")));
+    check("commands: only the first line stands in the list, and it says so", flat(row("Clean up")).includes("docker system prune -f …"), flat(row("Clean up")));
+
+    // Вывод по ходу.
+    await pick("<b>Disk</b>");
+    check("commands: the whole text is seen before a run, and nothing runs by itself", page.text(at("full-text")) === "df -h" && runs().length === 0 && page.text(at("run")).includes("Run on Test"), page.text(at("run")));
+    server.hold("run_saved_command");
+    await page.click(at("run"));
+    await until(() => runs().length === 1, "the command to start");
+    server.print("one <i>\n\u001b[31mtw");
+    server.print("o\u001b[0m\n10%\r20%");
+    await pause(60);
+    check("commands: the output is seen while the command runs, as plain text", page.text(at("output")) === "one <i>\ntwo\n20%" && page.count(`${at("output")} i`) === 0, JSON.stringify(page.text(at("output"))));
+    check("commands: a running command says so and can only be stopped", outcome().startsWith("Running for") && page.count(at("run")) === 0 && page.count(at("stop")) === 1 && flat(row("<b>Disk</b>")).includes("running"), outcome());
+    server.next.run_saved_command = undefined;
+    server.commandRuns["<b>Disk</b>"] = { output: "one <i>\ntwo\n20%\nlast\n", outcome: { status: "finished", exitCode: 3, background: 2 } };
+    delete server.next.run_saved_command;
+    server.release("run_saved_command");
+    await calm();
+    check("commands: a code is an outcome with its output, not a failure of the app", outcome().includes("Ended with code 3.") && outcome().includes("2 processes are still running") && page.text(at("output")).endsWith("last\n") && page.count(at("notice")) === 0, outcome());
+
+    // Остальные исходы.
+    const ends = async (run) => { server.commandRuns["<b>Disk</b>"] = run; await page.click(at("run")); await calm(); };
+    await ends({ output: "", outcome: { status: "finished", exitCode: 0, background: 0 } });
+    check("commands: a silent success is told", outcome().startsWith("Done.") && page.count(at("no-output")) === 1 && page.count(at("output")) === 0, outcome());
+    await ends({ output: "x\n", outcome: { status: "finished", exitCode: 137, background: 0 } });
+    check("commands: a code of a signal is explained", outcome().includes("killed by the signal KILL"), outcome());
+    await ends({ output: "begun\n", outcome: { status: "unknown" } });
+    check("commands: a lost connection leaves the outcome unknown and the output in place", outcome().includes("outcome is unknown") && page.text(at("output")) === "begun\n" && runs().length === 4, outcome());
+    await ends({ output: "tail\n", dropped: 3 * 1024 * 1024, outcome: { status: "finished", exitCode: 0, background: 0 } });
+    check("commands: a cut output says how much is gone", flat(at("cut")).includes("3 MB"), flat(at("cut")));
+    server.next.run_saved_command = () => { throw { kind: "commandFailed", reason: "passwordRejected", field: null, detail: "" }; };
+    await page.click(at("run"));
+    await calm();
+    check("commands: a command that was not run is told from one that failed", outcome().includes("was not run") && flat(row("<b>Disk</b>")).includes("not run"), outcome());
+
+    // Остановка — после согласия, и названа не раньше ответа сервера.
+    await pick("Follow the log");
+    server.hold("run_saved_command");
+    await page.click(at("run"));
+    await until(() => runs().length === 7, "the endless command to start");
+    server.print("GET /\n");
+    await page.click(at("stop"));
+    await no();
+    check("commands: a refusal keeps the command running", server.argsOf("cancel_operation").length === 0 && page.count(at("stop")) === 1);
+
+    // Вторая команда того же сервера ждёт, и её можно убрать без вопроса.
+    await pick("<b>Disk</b>");
+    await page.click(at("run"));
+    check("commands: the next command waits and says for what", outcome().includes("Waiting for the earlier long work") && runs().length === 7, outcome());
+    await page.click(at("stop"));
+    check("commands: a waiting command leaves without a trace", page.count('[data-shell="confirm"]') === 0 && page.count(at("run")) === 1 && page.count(at("last-run")) === 0 && runs().length === 7);
+    await pick("Follow the log");
+    await page.click(at("stop"));
+    await yes();
+    check("commands: a command being stopped is not called stopped yet", page.text(at("stop")).includes("Stopping") && server.argsOf("cancel_operation").length === 1 && outcome().startsWith("Running"), page.text(at("stop")));
+    server.commandRuns["Follow the log"] = { output: "GET /\n", outcome: { status: "stopped", remains: true } };
+    server.release("run_saved_command");
+    await calm();
+    check("commands: what stayed after a stop is told", outcome().includes("some of its processes are still running") && page.text(at("output")) === "GET /\n", outcome());
+
+    // Вопрос перед запуском.
+    await pick("Clean up");
+    await page.click(at("run"));
+    check("commands: the question names the command, the server and root", ["Clean up", "Test", "as root", "docker system prune -f"].every((part) => page.text('[data-shell="confirm"]').includes(part)), page.text('[data-shell="confirm"]'));
+    await no();
+    await calm();
+    check("commands: without consent nothing is sent", runs().length === 7);
+    await page.click(at("run"));
+    await yes();
+    await calm();
+    check("commands: after consent the shown text goes to the server as root", runs().at(-1).command === "docker system prune -f\necho done" && runs().at(-1).asRoot === true && runs().at(-1).serverId === "s1", JSON.stringify(runs().at(-1)));
+
+    // Форма.
+    await page.click(at("add"));
+    await page.click(at("save"));
+    await calm();
+    check("commands: a refusal stands at its field", page.text('[data-commands-error="name"]') === "Fill in this field.", page.text('[data-commands-error="name"]'));
+    await page.fill(field("name"), "Uptime");
+    await page.click(at("save"));
+    await calm();
+    check("commands: the next field is named in its turn, the first stays typed", page.text('[data-commands-error="command"]') === "Fill in this field." && page.text('[data-commands-error="name"]') === "" && page.value(field("name")) === "Uptime");
+    await page.fill(field("command"), "sudo uptime");
+    check("commands: sudo in the text gets a hint", page.count(at("sudo-hint")) === 1);
+    await page.click(field("asRoot"));
+    check("commands: and loses it when the command runs as root anyway", page.count(at("sudo-hint")) === 0);
+    await page.click(at("cancel"));
+    await no();
+    check("commands: what was typed is not dropped without asking", page.value(field("command")) === "sudo uptime");
+    await page.click(at("save"));
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("commands: a saved command is chosen and not run", page.text(at("selected")) === "Uptime" && flat(at("marks")).includes("as root") && runs().length === 8, flat(at("marks")));
+
+    // Правка: прежний вывод остаётся со своим текстом.
+    await pick("<b>Disk</b>");
+    await ends({ output: "old\n", outcome: { status: "finished", exitCode: 0, background: 0 } });
+    await page.click(at("edit"));
+    check("commands: a command of one server does not warn about others", page.count(at("shared")) === 0);
+    await page.fill(field("command"), "df -i");
+    await page.click(at("save"));
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("commands: the old output says which text made it", page.text(at("full-text")) === "df -i" && page.text(at("was")).includes("df -h") && page.text(at("output")) === "old\n", page.text(at("was")));
+    await pick("Clean up");
+    await page.click(at("edit"));
+    check("commands: the form of a shared command says so", page.count(at("shared")) === 1);
+    await page.click(at("cancel"));
+
+    // Поиск и удаление.
+    await page.fill(at("search"), "NGINX");
+    check("commands: the search looks into the text", page.count("[data-commands-row]") === 1 && page.count(row("Follow the log")) === 1);
+    await page.fill(at("search"), "zzz");
+    check("commands: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+    await pick("Clean up");
+    await page.click(at("remove"));
+    check("commands: deleting a shared command warns about every server", page.text('[data-shell="confirm"]').includes("every server"), page.text('[data-shell="confirm"]'));
+    await yes();
+    await calm();
+    check("commands: a deleted command is gone", page.count(row("Clean up")) === 0 && page.count(at("selection")) === 0);
+
+    // Команда закончилась, пока пользователь смотрел на другой сервер.
+    await pick("<b>Disk</b>");
+    server.hold("run_saved_command");
+    server.commandRuns["<b>Disk</b>"] = { output: "behind the back\n", outcome: { status: "finished", exitCode: 0, background: 0 } };
+    await page.click(at("run"));
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-commands-server="s2"]') === 1 && page.count(at("none")) === 1, "the second server");
+    server.print("half\n");
+    server.release("run_saved_command");
+    await calm();
+    check("commands: the output of one server is not shown under another", !page.text('[data-commands-server="s2"]').includes("behind") && page.count("[data-commands-row]") === 0);
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count(at("output")) === 1, "the first server");
+    check("commands: and waits under its own", page.text(at("output")) === "behind the back\n" && outcome().startsWith("Done."), page.text(at("output")));
+
+    // Терминал получает тот же текст.
+    await page.click(at("terminal"));
+    await until(() => page.count('[data-section="terminal"][aria-selected=true]') === 1 && server.argsOf("start_terminal").length > 0, "the terminal");
+    check("commands: the terminal gets the same text", server.argsOf("start_terminal").at(-1).request.command === "df -i", JSON.stringify(server.argsOf("start_terminal").at(-1)));
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

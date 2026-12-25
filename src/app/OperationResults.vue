@@ -20,9 +20,9 @@ function timeOf(finishedAt: number): string {
   return new Date(finishedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-/** Чем закончилось. У сообщения, составленного экраном, весь смысл в его тексте. */
+/** Чем закончилось. У сообщения и у итога, которые назвал экран, весь смысл в их тексте. */
 function outcomeOf(result: OperationResult): string {
-  if (result.command === undefined) return "";
+  if (result.command === undefined || result.judged) return "";
   if (result.outcome === "interrupted" && isTransfer(result.command)) return t("operations.outcomes.transferInterrupted");
   return t(`operations.outcomes.${result.outcome}`);
 }

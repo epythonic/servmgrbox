@@ -11,7 +11,7 @@ import { shallowRef } from "vue";
 import { i18n } from "../i18n";
 import { describeAccountFailure } from "../lib/account-failure";
 import { describePackageFailure } from "../lib/package-failure";
-import { errorText } from "../lib/error-text";
+import { describeCommandFailure } from "../lib/command-failure";
 import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
 import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
@@ -72,7 +72,9 @@ function describeError(error: unknown): string {
   const account = describeAccountFailure(error);
   if (account.coded) return joined(t(account.key, account.params), account.detail);
   const packages = describePackageFailure(error);
-  return packages.coded ? joined(t(packages.key, packages.params), packages.detail) : errorText(error);
+  if (packages.coded) return joined(t(packages.key, packages.params), packages.detail);
+  const command = describeCommandFailure(error);
+  return command.coded ? joined(t(command.key), command.detail) : command.detail;
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */
@@ -93,7 +95,7 @@ const queue = createOperationQueue({
  * ждёт прежних действий того же сервера. Чем заканчивается обещание, описано у
  * `OperationQueue.run`.
  */
-export function runOperation<T>(command: string, args?: CommandArguments, options?: RunOptions): Promise<T> {
+export function runOperation<T>(command: string, args?: CommandArguments, options?: RunOptions<T>): Promise<T> {
   return queue.run<T>(command, args, options);
 }
 
