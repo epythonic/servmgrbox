@@ -25,7 +25,7 @@ const connections = computed(() => t("sockets.summary.connections", { incoming: 
 <template>
   <section class="summary" data-sockets="summary">
     <div class="words">
-      <p role="status" data-sockets="headline"><strong>{{ headline }}</strong> <span v-if="rows.length" class="muted">{{ wide ? t("sockets.summary.wide", { count: format.number(wide) }, wide) : t("sockets.summary.noneWide") }}</span></p>
+      <p role="status" data-sockets="headline"><strong>{{ headline }}</strong><span v-if="rows.length" class="muted">, {{ wide ? t("sockets.summary.wide", { count: format.number(wide) }, wide) : t("sockets.summary.noneWide") }}</span></p>
       <p class="muted" data-sockets="totals">{{ connections }}</p>
       <p v-if="wide" class="muted" data-sockets="firewall-note">{{ t("sockets.summary.firewall") }}</p>
     </div>

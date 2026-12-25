@@ -70,7 +70,7 @@ const emptyText = computed(() => {
 
       <p v-if="emptyText" class="muted" role="status" data-sockets="empty">{{ emptyText }}</p>
       <template v-if="state.tab === 'ports'">
-        <PortTable v-if="shown.length" class="table" :rows="shown" :ssh-port="list.sshPort" :selected="chosen?.key ?? null" :has-more="matching.length > shown.length" @select="store.select(server.id, $event)" @more="store.more(server.id)" />
+        <PortTable v-if="shown.length" class="table" :class="{ several: shown.length > 1 }" :rows="shown" :ssh-port="list.sshPort" :selected="chosen?.key ?? null" :has-more="matching.length > shown.length" @select="store.select(server.id, $event)" @more="store.more(server.id)" />
         <div class="under">
           <PortDetails v-if="chosen" :row="chosen" :ssh-port="list.sshPort" :programs-at="state.programsAt" :can-open-services="canOpen('services')" :can-open-containers="canOpen('containers')" @open="(section, target) => emit('open', section, target)" @clear="store.select(server.id, null)" />
           <p v-else-if="state.selected !== null" class="closed" role="status" data-sockets="closed">
@@ -91,10 +91,14 @@ const emptyText = computed(() => {
     color: var(--muted);
   }
 
-  /* Шапка и две строки видны всегда. */
   .table {
     flex: 0 1 auto;
-    min-height: 108px;
+    min-height: 72px;
+
+    /* Шапка и две строки видны всегда. */
+    &.several {
+      min-height: 108px;
+    }
   }
 
   .under {
