@@ -6,7 +6,7 @@ import { describeFirewallFailure } from "./firewall-failure";
 
 const reasons: FirewallReason[] = [
   "notInstalled", "needsRoot", "passwordMissing", "passwordRejected", "badPort", "badSource", "sshPortChanged",
-  "changed", "notApplied", "notRemovable", "rollbackUnavailable", "rejected", "notStarted", "unreadable",
+  "changed", "notApplied", "notRemovable", "rollbackUnavailable", "rollbackPending", "rejected", "notStarted", "unreadable",
 ];
 
 /** Отказ с этой причиной. */

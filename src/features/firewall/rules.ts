@@ -3,13 +3,22 @@
  * порте SSH и о портах без правил, вопросы и итоги. Сервер здесь не
  * спрашивается.
  */
-import type { Firewall, FirewallActionResult, FirewallEnablePlan, FirewallProvider, FirewallRule, FirewallRuleResult } from "@/shared/api/models";
+import type { Firewall, FirewallActionResult, FirewallEnablePlan, FirewallProvider, FirewallRule, FirewallRuleResult, FirewallState } from "@/shared/api/models";
 import { i18n } from "@/shared/i18n";
 import type { Notice } from "@/shared/lib/notice";
 import type { ConfirmRequest } from "@/shared/ui/confirm";
 
 /** Через сколько экран перечитывает состояние: каждое чтение — запуск sudo на сервере. */
 export const refreshPeriodMs = 30_000;
+
+/**
+ * Состояние неизвестно, пока пользователь не исправит подключение. Повторять
+ * чтение по расписанию нельзя: каждое снова отправило бы на сервер отвергнутый
+ * пароль sudo, и учётную запись могли бы заблокировать.
+ */
+export function needsUser(found: FirewallState | null): boolean {
+  return found?.status === "unknown" && found.reason !== "failed";
+}
 
 /** Значение, которого у правила нет. */
 const nothing = "—";
@@ -132,19 +141,27 @@ export function portNumber(text: string): number {
   return /^\d{1,9}$/u.test(text.trim()) ? Number(text) : 0;
 }
 
-/** Чем грозит удаление: `ssh` — порт SSH закроется, `unknown` — приложение не знает, что откроет правило. */
-export type RemovalDanger = "none" | "ssh" | "unknown";
+/**
+ * Чем грозит удаление: `ssh` — порт SSH закроется, `later` — закроется после
+ * перезапуска firewalld, `unknown` — приложение не знает, что открывает правило.
+ */
+export type RemovalDanger = "none" | "ssh" | "later" | "unknown";
 
 /**
  * Чем грозит удаление, насколько это видно по списку. Решает бэкенд: правила
  * на сервере могли измениться.
  */
-export function dangerOf(rule: FirewallRule, { ssh, unlisted }: Firewall): RemovalDanger {
+export function dangerOf(rule: FirewallRule, { enabled, rules, ssh, unlisted }: Firewall): RemovalDanger {
   if (!rule.parsed) return "unknown";
   if (!rule.opensSsh) return "none";
+  if (unlisted === "allow") return "none";
   const { access } = ssh;
-  const stays = unlisted === "allow" || access.kind === "policy" || (access.kind === "rules" && access.ids.some((id) => id !== rule.id));
-  return stays ? "none" : "ssh";
+  const staysNow = access.kind === "policy" || (access.kind === "rules" && access.ids.some((id) => id !== rule.id));
+  // Правило из одних постоянных настроек сейчас ничего не открывает.
+  if (!staysNow && !(enabled && rule.scope === "permanent")) return "ssh";
+  if (rule.scope === "runtime") return "none";
+  // Порт, открытый только до перезапуска, после него закроется.
+  return rules.some((other) => other.id !== rule.id && other.opensSsh && other.scope !== "runtime") ? "none" : "later";
 }
 
 /** Запрещает ли правило соединения: его удаление доступ не сужает, и проверять нечего. */
@@ -157,10 +174,11 @@ export function removalQuestion(rule: FirewallRule, firewall: Firewall, danger: 
   const { t } = i18n.global;
   const { enabled } = firewall;
   const { port } = firewall.ssh;
-  const title = { none: "firewall.confirm.removeTitle", ssh: "firewall.confirm.removeSshTitle", unknown: "firewall.confirm.removeUnknownTitle" } as const;
+  const title = { none: "firewall.confirm.removeTitle", ssh: "firewall.confirm.removeSshTitle", later: "firewall.confirm.removeSshLaterTitle", unknown: "firewall.confirm.removeUnknownTitle" } as const;
   const effect = {
     none: () => t(blocks(rule) ? "firewall.confirm.removeDeny" : "firewall.confirm.removeAllow"),
     ssh: () => t(firewall.ssh.access.kind === "unknown" ? "firewall.confirm.removeSshMaybe" : "firewall.confirm.removeSsh", { port }),
+    later: () => t("firewall.confirm.removeSshLater", { port }),
     unknown: () => t("firewall.confirm.removeUnknown", { port }),
   }[danger]();
   // Правило только из постоянных настроек сейчас не действует, и проверять соединением нечего.
@@ -239,6 +257,8 @@ export function ruleNotice(result: FirewallRuleResult, change: "add" | "remove",
         text: [t(change === "add" ? "firewall.outcome.addedRuntimeOnly" : "firewall.outcome.removedRuntimeOnly"), ...(result.detail ? [`${t("operations.serverMessage")}: ${result.detail}`] : [])],
         failed: true,
       };
+    case "unread":
+      return { text: [t("firewall.outcome.unread"), ...(result.detail ? [t("firewall.outcome.reason", { reason: result.detail })] : [])], failed: true };
   }
 }
 

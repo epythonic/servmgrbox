@@ -986,12 +986,14 @@ export type FirewallRuleResult =
   /** Подтвердить доступ и отменить изменение не удалось; сервер вернёт прежние правила сам. */
   | { status: "unverified"; reason: string; rollbackSeconds: number }
   /** Правило firewalld действует, но в постоянные настройки не записано. */
-  | { status: "runtimeOnly"; detail: string };
+  | { status: "runtimeOnly"; detail: string }
+  /** Изменение сделано, но прочитать после него правила не удалось. */
+  | { status: "unread"; detail: string };
 
 /** Почему действие с файрволом не выполнено. Причину назначает бэкенд. */
 export type FirewallReason =
   | "notInstalled" | "needsRoot" | "passwordMissing" | "passwordRejected" | "badPort" | "badSource" | "sshPortChanged"
-  | "changed" | "notApplied" | "notRemovable" | "rollbackUnavailable" | "rejected" | "notStarted" | "unreadable";
+  | "changed" | "notApplied" | "notRemovable" | "rollbackUnavailable" | "rollbackPending" | "rejected" | "notStarted" | "unreadable";
 
 /** Отказ в действии с файрволом. */
 export interface FirewallFailure {

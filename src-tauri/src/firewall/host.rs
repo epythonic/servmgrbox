@@ -47,7 +47,8 @@ pub(crate) trait Host {
     /// Порт из профиля сервера: запасной ответ на вопрос о порте SSH.
     fn profile_port(&self) -> u16;
     /// Отмечает, что дальше идёт изменение, исход которого надо сообщить
-    /// даже после отмены операции.
+    /// даже после отмены операции. С этого места отмена не прерывает и
+    /// чтений: по ним исход и узнаётся.
     fn begin_commit(&mut self);
     /// Ждёт перед следующей попыткой соединения.
     fn pause(&mut self, duration: Duration);
@@ -142,6 +143,7 @@ impl Host for SshHost<'_> {
 
     fn begin_commit(&mut self) {
         self.client.mark_committed();
+        self.client.clear_cancellation();
     }
 
     fn pause(&mut self, duration: Duration) {
@@ -175,7 +177,8 @@ pub(crate) mod testing {
         /// Если пусто, ответ собирается из `provider` и `show_added`.
         pub(crate) state: String,
         /// Ответы скрипта состояния по порядку чтения: до изменения и после
-        /// него. Последний остаётся для следующих чтений.
+        /// него. Последний остаётся для следующих чтений. `BROKEN` — чтение
+        /// не удалось.
         pub(crate) states: VecDeque<String>,
         /// Ответы на команды от root, по порядку; без заготовки — успех.
         pub(crate) runs: VecDeque<Result<ExecOutput, String>>,
@@ -296,6 +299,9 @@ pub(crate) mod testing {
             } else {
                 self.state.clone()
             };
+            if text == "BROKEN" {
+                return Err("connection lost".to_string());
+            }
             Ok(text.replace("MARK", arguments[0]))
         }
 
@@ -324,6 +330,9 @@ pub(crate) mod testing {
         pub(crate) profile: ServerProfile,
         pub(crate) store: Store,
         pub(crate) dir: std::path::PathBuf,
+        /// Сколько ответов по новому соединению «потерять»: скрипт на
+        /// сервере выполняется, а вызывающий видит обрыв связи.
+        pub(crate) lost: u32,
     }
 
     pub(crate) const LIVE_ADDRESS: &str = "127.0.0.1:2224";
@@ -346,6 +355,7 @@ pub(crate) mod testing {
                 profile,
                 store,
                 dir,
+                lost: 0,
             }
         }
 
@@ -390,14 +400,19 @@ pub(crate) mod testing {
 
         fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
             let mut fresh = SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123")?;
-            run_root_script(
+            let output = run_root_script(
                 &mut fresh,
                 &self.profile,
                 &self.store,
                 ENABLE_SCRIPT,
                 arguments,
                 SCRIPT_TIMEOUT,
-            )
+            );
+            if self.lost > 0 {
+                self.lost -= 1;
+                return Err("connection lost".to_string());
+            }
+            output
         }
 
         fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {

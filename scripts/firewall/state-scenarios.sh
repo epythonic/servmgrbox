@@ -76,5 +76,44 @@ read_state 192.0.2.10
 expect "exit status" 0 $rc
 expect "it is off" no "$(fact active)"
 
+echo "7. a status that fails is not a firewall that is off"
+reset
+ufw allow 22/tcp >/dev/null
+ufw --force enable >/dev/null
+mkdir -p /stub
+cat >/stub/ufw <<'STUB'
+#!/bin/sh
+# Подставной ufw: состояние узнать не удаётся, остальное как обычно.
+[ "$1" = status ] && { echo "ERROR: problem running iptables" >&2; exit 1; }
+exec /usr/sbin/ufw "$@"
+STUB
+chmod +x /stub/ufw
+out=$(PATH=/stub:$PATH sh $S MARK); rc=$?
+expect "exit status" 0 $rc
+expect "neither on nor off is said" "" "$(fact active)"
+expect "the words of ufw are reported" yes "$(part ufw-failed | grep -q 'problem running iptables' && echo yes || part ufw-failed)"
+
+echo "8. a change that can still be undone is reported"
+read_state
+expect "nothing is pending" "" "$(part rollback)"
+armed=$(sh /scripts/firewall_change.sh rule ufw 30 3 prepend deny 8080/tcp); dir=${armed#armed }
+read_state
+expect "an armed rollback is" "pending yes;" "$(part rollback)"
+sh /scripts/firewall_change.sh confirm "$dir" >/dev/null
+read_state
+expect "a confirmed one is not" "" "$(part rollback)"
+mkdir /run/servmgrbox-firewall-dead00
+: >/run/servmgrbox-firewall-dead00/armed
+echo 999999 >/run/servmgrbox-firewall-dead00/timer
+read_state
+expect "a rollback whose process is gone waits for nobody" "" "$(part rollback)"
+rm -r /run/servmgrbox-firewall-dead00
+mkdir /tmp/servmgrbox-firewall-user00
+: >/tmp/servmgrbox-firewall-user00/armed
+chown 65534 /tmp/servmgrbox-firewall-user00
+read_state
+expect "a directory of another user means nothing" "" "$(part rollback)"
+rm -r /tmp/servmgrbox-firewall-user00
+
 reset
 exit $failed

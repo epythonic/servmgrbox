@@ -2,7 +2,7 @@
 //! доступа новым SSH-соединением.
 
 use super::host::Host;
-use super::state::current;
+use super::state::{current, latest};
 use super::Provider;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::models::{FirewallActionResult, FirewallEnablePlan};
@@ -99,7 +99,23 @@ pub(super) fn enable(
             .strip_prefix("armed ")
             .filter(|dir| valid_rollback_dir(dir))
         {
-            Some(dir) => Ok(verify(host, provider, dir, Undo::Enabling)),
+            Some(dir) => Ok(match verify(host, dir) {
+                Verdict::Kept => FirewallActionResult::Done,
+                Verdict::RolledBack(reason) => FirewallActionResult::RolledBack { reason },
+                Verdict::Unverified(reason) => FirewallActionResult::Unverified {
+                    reason,
+                    rollback_seconds: ROLLBACK_SECONDS,
+                },
+                // Включён — значит подтверждение дошло, а ответ на него нет.
+                Verdict::Settled(reason) => match latest(host) {
+                    Ok(firewall) if firewall.enabled => FirewallActionResult::Done,
+                    Ok(_) => FirewallActionResult::RolledBack { reason },
+                    Err(_) => FirewallActionResult::Unverified {
+                        reason,
+                        rollback_seconds: ROLLBACK_SECONDS,
+                    },
+                },
+            }),
             None => Ok(FirewallActionResult::Unverified {
                 reason: "The server gave an unexpected answer after enabling the firewall"
                     .to_string(),
@@ -125,7 +141,7 @@ pub(super) fn enable(
 /// страдает, поэтому отката нет; состояние перед командой читается, чтобы
 /// знать, какой файрвол выключать.
 pub(super) fn disable(host: &mut dyn Host) -> Result<FirewallActionResult, String> {
-    let firewall = current(host)?;
+    let firewall = latest(host)?;
     host.begin_commit();
     let output = host.run(firewall.provider.disable_command())?;
     if output.exit_code != 0 {
@@ -139,24 +155,24 @@ pub(super) fn disable(host: &mut dyn Host) -> Result<FirewallActionResult, Strin
     Ok(FirewallActionResult::Done)
 }
 
-/// Что возвращается, когда доступ не подтверждён.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Undo {
-    /// Включение: файрвол выключается.
-    Enabling,
-    /// Изменение правила: возвращаются прежние правила, файрвол остаётся
-    /// включённым.
-    Rule,
+/// Чем закончилась проверка доступа после изменения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// Новое соединение прошло, изменение остаётся.
+    Kept,
+    /// Соединение не прошло, прежнее состояние возвращено; причина сбоя.
+    RolledBack(String),
+    /// Откат на сервере уже не ждёт: он либо сработал, либо отменён
+    /// подтверждением, ответ на которое не дошёл. Что из двух, видно только
+    /// по состоянию файрвола.
+    Settled(String),
+    /// Ни подтвердить, ни отменить не удалось; сервер отменит изменение сам.
+    Unverified(String),
 }
 
 /// Подтверждает изменение по новому соединению; если оно не проходит,
-/// отменяет изменение по прежнему.
-pub(super) fn verify(
-    host: &mut dyn Host,
-    provider: Provider,
-    dir: &str,
-    undo: Undo,
-) -> FirewallActionResult {
+/// отменяет изменение по прежнему. Что отменять, знает скрипт на сервере.
+pub(super) fn verify(host: &mut dyn Host, dir: &str) -> Verdict {
     let mut reason = String::new();
     let started = host.now();
     for attempt in 0..VERIFY_ATTEMPTS {
@@ -168,18 +184,17 @@ pub(super) fn verify(
         }
         match host.script_on_new_connection(&["confirm", dir]) {
             Ok(output) if output.exit_code == 0 && output.stdout.trim() == "confirmed" => {
-                return FirewallActionResult::Done;
+                return Verdict::Kept;
             }
-            // Срок вышел раньше подтверждения: сервер уже отменил изменение.
-            // Сбой прежней попытки объясняет это лучше, чем сам срок.
+            // Сбой прежней попытки объясняет исход лучше, чем сам срок.
             Ok(output) if output.exit_code == 10 => {
                 if reason.is_empty() {
                     reason = "Access could not be confirmed before the deadline".to_string();
                 }
-                return FirewallActionResult::RolledBack { reason };
+                return Verdict::Settled(reason);
             }
             // Соединение прошло, но скрипт ответил непонятно. Повтор ничего
-            // не даст; файрвол выключается ниже.
+            // не даст; изменение отменяется ниже.
             Ok(output) => {
                 reason = format!(
                     "The confirmation stopped with status {}: {}",
@@ -192,18 +207,14 @@ pub(super) fn verify(
             Err(error) => reason = crate::ssh::error_text(&error),
         }
     }
-    let mut rollback = vec!["rollback", dir, provider.name()];
-    if undo == Undo::Rule {
-        rollback.push("rule");
-    }
-    match host.script(&rollback) {
+    match host.script(&["rollback", dir]) {
         Ok(output) if output.exit_code == 0 && output.stdout.trim() == "rolled-back" => {
-            FirewallActionResult::RolledBack { reason }
+            Verdict::RolledBack(reason)
         }
-        _ => FirewallActionResult::Unverified {
-            reason,
-            rollback_seconds: ROLLBACK_SECONDS,
-        },
+        Ok(output) if output.exit_code == 11 && output.stdout.trim() == "gone" => {
+            Verdict::Settled(reason)
+        }
+        _ => Verdict::Unverified(reason),
     }
 }
 
@@ -375,10 +386,7 @@ mod tests {
         );
         assert_eq!(host.calls_of("fresh").len(), 3);
         assert_eq!(host.calls_of("pause").len(), 2);
-        assert_eq!(
-            host.calls_of("script")[1],
-            format!("script rollback {DIR} ufw")
-        );
+        assert_eq!(host.calls_of("script")[1], format!("script rollback {DIR}"));
     }
 
     /// Вторая попытка соединения удалась: отката нет.
@@ -506,12 +514,9 @@ mod tests {
         host.slow = Duration::from_secs(31);
         host.fresh.push_back(Err("timed out".to_string()));
         host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
-        let result = verify(&mut host, Provider::Ufw, DIR, Undo::Rule);
         assert_eq!(
-            result,
-            FirewallActionResult::RolledBack {
-                reason: "timed out".to_string()
-            }
+            verify(&mut host, DIR),
+            Verdict::RolledBack("timed out".to_string())
         );
         assert_eq!(host.calls_of("fresh").len(), 1);
     }
@@ -528,12 +533,79 @@ mod tests {
                 host.fresh.push_back(Err(error.to_string()));
             }
             host.fresh.push_back(Ok(output(10, "", "")));
-            assert_eq!(
-                verify(&mut host, Provider::Ufw, DIR, Undo::Enabling),
-                FirewallActionResult::RolledBack {
-                    reason: reason.to_string()
-                }
-            );
+            assert_eq!(verify(&mut host, DIR), Verdict::Settled(reason.to_string()));
         }
+    }
+
+    /// Подтверждение дошло, а ответ на него — нет. Каталога отката больше
+    /// нет, и что случилось, решает состояние: включён — значит включён.
+    #[test]
+    fn a_lost_answer_to_the_confirmation_is_settled_by_the_state() {
+        const ON: &str =
+            "MARK ufw\nactive yes\nincoming deny\nMARK ufw-rules\nufw allow 2222/tcp\n";
+        const OFF: &str =
+            "MARK ufw\nactive no\nincoming deny\nMARK ufw-rules\nufw allow 2222/tcp\n";
+        for (after, wanted) in [
+            (ON, FirewallActionResult::Done),
+            (
+                OFF,
+                FirewallActionResult::RolledBack {
+                    reason: "connection lost".to_string(),
+                },
+            ),
+            (
+                "BROKEN",
+                FirewallActionResult::Unverified {
+                    reason: "connection lost".to_string(),
+                    rollback_seconds: 90,
+                },
+            ),
+        ] {
+            // Повтор узнаёт, что каталога нет.
+            let mut host = Fake::ufw();
+            host.states = [OFF.to_string(), after.to_string()].into();
+            host.scripts.push_back(armed());
+            host.fresh.push_back(Err("connection lost".to_string()));
+            host.fresh.push_back(Ok(output(10, "expired\n", "")));
+            assert_eq!(enable(&mut host, None).unwrap(), wanted);
+
+            // Потерян ответ последней попытки: то же узнаёт откат.
+            let mut host = Fake::ufw();
+            host.states = [OFF.to_string(), after.to_string()].into();
+            host.slow = Duration::from_secs(31);
+            host.scripts.push_back(armed());
+            host.fresh.push_back(Err("connection lost".to_string()));
+            host.scripts.push_back(Ok(output(11, "gone\n", "")));
+            assert_eq!(enable(&mut host, None).unwrap(), wanted);
+        }
+    }
+
+    /// Откат не удался: прежнего состояния ещё нет, и о нём не сказано.
+    #[test]
+    fn a_rollback_that_failed_is_not_reported_as_done() {
+        let mut host = Fake::ufw();
+        host.scripts.push_back(armed());
+        host.scripts
+            .push_back(Ok(output(17, "", "ERROR: problem running")));
+        assert!(matches!(
+            enable(&mut host, None).unwrap(),
+            FirewallActionResult::Unverified { .. }
+        ));
+    }
+
+    /// Пока сервер может отменить прошлое изменение, новое не начинается;
+    /// выключить файрвол можно и тогда.
+    #[test]
+    fn nothing_new_is_started_while_a_rollback_is_pending() {
+        let pending =
+            "MARK rollback\npending yes\nMARK ufw\nactive yes\nincoming deny\nMARK ufw-rules\n";
+        let mut host = Fake::ufw();
+        host.states.push_back(pending.to_string());
+        assert_eq!(
+            refusal(enable(&mut host, None)).reason,
+            FirewallReason::RollbackPending
+        );
+        assert!(!host.committed);
+        assert_eq!(disable(&mut host).unwrap(), FirewallActionResult::Done);
     }
 }

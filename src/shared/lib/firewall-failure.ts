@@ -8,7 +8,7 @@ import { errorText } from "./error-text";
 
 const reasons: ReadonlySet<string> = new Set<FirewallReason>([
   "notInstalled", "needsRoot", "passwordMissing", "passwordRejected", "badPort", "badSource", "sshPortChanged",
-  "changed", "notApplied", "notRemovable", "rollbackUnavailable", "rejected", "notStarted", "unreadable",
+  "changed", "notApplied", "notRemovable", "rollbackUnavailable", "rollbackPending", "rejected", "notStarted", "unreadable",
 ]);
 
 /** Отличает отказ бэкенда по файрволу с известной причиной от любой другой ошибки. */

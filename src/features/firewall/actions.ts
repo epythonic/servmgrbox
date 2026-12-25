@@ -30,7 +30,7 @@ export function checkRule(rule: NewFirewallRule): Promise<FirewallRuleCheck> {
 
 /** Итоги, после которых в форме делать больше нечего: о них говорит экран. */
 export function isSettled({ status }: AddOutcome): boolean {
-  return status === "done" || status === "alreadyPresent" || status === "runtimeOnly";
+  return status === "done" || status === "alreadyPresent" || status === "runtimeOnly" || status === "unread";
 }
 
 /** Отправляет правило; на запрет порта SSH сначала спрашивает согласие. */
@@ -98,7 +98,9 @@ export async function removeRule(serverId: string, rule: FirewallRule): Promise<
       await store.refresh(serverId);
       firewall = knownFirewall(store.stateOf(serverId)) ?? firewall;
       if (result.status === "needsConsent" && danger === "none" && store.isWatched(serverId)) {
-        danger = rule.parsed ? "ssh" : "unknown";
+        // Если и свежий список опасности не показывает, верить надо серверу.
+        const seen = dangerOf(rule, firewall);
+        danger = seen === "none" ? "ssh" : seen;
         continue;
       }
       store.tell(serverId, ruleNotice(result, "remove", firewall.enabled));

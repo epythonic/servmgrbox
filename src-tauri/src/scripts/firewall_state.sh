@@ -9,8 +9,11 @@
 # Ответ делится на части строками «MARK, пробел, имя части» (script_output.rs).
 # Части есть только у установленной программы.
 #
+#   rollback             «pending yes», пока прежнее изменение ещё может быть
+#                        отменено процессом отката (firewall_change.sh)
 #   ufw                  «version N», «active yes|no», «incoming deny|allow|reject|unknown»
 #   ufw-rules            правила, как их печатает `ufw show added`, без заголовка
+#   ufw-failed           что ответила программа, если включена ли она, узнать не вышло
 #   ufw-apps             файлы профилей приложений: по ним узнаются порты профиля
 #   firewalld            «running yes|no», «zone ИМЯ», «zones ИМЯ ИМЯ»
 #   firewalld-runtime    `--list-all` зоны из работающих настроек; нет у остановленного
@@ -29,14 +32,31 @@ PATH=$PATH:/usr/sbin:/sbin
 export LC_ALL PATH
 part() { printf '%s %s\n' "$mark" "$1"; }
 
+# Каталоги отката создаёт root; чужой с таким же именем ничего не значит.
+# Каталог, процесс которого уже не работает, никого не ждёт.
+for dir in /run/servmgrbox-firewall-?????? /tmp/servmgrbox-firewall-??????; do
+  [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || continue
+  [ -e "$dir/armed" ] || [ -e "$dir/firing" ] || continue
+  timer=$(cat "$dir/timer" 2>/dev/null)
+  [ -z "$timer" ] || kill -0 "$timer" 2>/dev/null || continue
+  part rollback
+  echo "pending yes"
+  break
+done
+
 if command -v ufw >/dev/null 2>&1; then
   part ufw
   echo "version $(ufw version 2>/dev/null | awk 'NR == 1 { print $2 }')"
-  if ufw status 2>/dev/null | head -n 1 | grep -qi '^Status: active'; then
-    echo "active yes"
-  else
-    echo "active no"
-  fi
+  # Сбой программы — не «выключен»: на выключенном файрволе изменения идут
+  # без отката.
+  status=$(ufw status 2>&1)
+  code=$?
+  failed=
+  case "$code $(printf '%s\n' "$status" | head -n 1)" in
+    "0 Status: active") echo "active yes" ;;
+    "0 Status: inactive") echo "active no" ;;
+    *) failed="ufw status answered with code $code. $status" ;;
+  esac
   # Политику печатает только включённый файрвол, а хранит её этот файл.
   policy=$(sed -n 's/^DEFAULT_INPUT_POLICY="\{0,1\}\([A-Za-z]*\).*/\1/p' /etc/default/ufw 2>/dev/null | tail -n 1)
   case "$policy" in
@@ -47,6 +67,10 @@ if command -v ufw >/dev/null 2>&1; then
   esac
   part ufw-rules
   ufw show added 2>&1 | sed 1d
+  if [ -n "$failed" ]; then
+    part ufw-failed
+    printf '%s\n' "$failed"
+  fi
   part ufw-apps
   cat /etc/ufw/applications.d/* 2>/dev/null
 fi
@@ -55,7 +79,12 @@ if command -v firewall-cmd >/dev/null 2>&1; then
   part firewalld
   runtime=
   failed=
-  if zones=$(firewall-cmd --get-active-zones 2>/dev/null); then
+  # 252 — firewalld не запущен. Любой другой сбой значит «неизвестно».
+  zones=$(firewall-cmd --get-active-zones 2>/dev/null)
+  code=$?
+  if [ "$code" -ne 0 ] && [ "$code" -ne 252 ]; then
+    failed="firewall-cmd answered with code $code. $(firewall-cmd --get-active-zones 2>&1)"
+  elif [ "$code" -eq 0 ]; then
     echo "running yes"
     interface=
     if [ -n "$address" ] && command -v ip >/dev/null 2>&1; then

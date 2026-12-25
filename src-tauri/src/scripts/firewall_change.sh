@@ -10,12 +10,14 @@
 #   sh -s -- rule ufw SECONDS COUNT WORD... [COUNT WORD...]
 #   sh -s -- rule firewalld SECONDS ZONE add|remove port|service|rich-rule VALUE
 #   sh -s -- confirm DIR
-#   sh -s -- rollback DIR PROVIDER [rule]
+#   sh -s -- rollback DIR
 #
 #   PROVIDER  ufw или firewalld
 #   PORT      порт SSH, который должен остаться открытым
 #   ADD       yes, если разрешающее правило для порта надо добавить
-#   SECONDS   срок, после которого изменение откатывается
+#   SECONDS   срок, после которого изменение откатывается. 0 у rule ufw —
+#             срока нет: изменение доступ не сужает, а нужно только, чтобы
+#             несколько команд выполнились все или ни одной
 #   COUNT WORD...  команда ufw: число её слов и сами слова, например
 #             `3 prepend deny 8080/tcp`. Команд может быть несколько, они
 #             выполняются по порядку под одним откатом: запрет поверх такого
@@ -23,7 +25,6 @@
 #             потому что `ufw prepend` существующее правило не заменяет
 #   ZONE      зона firewalld, в работающих настройках которой меняется правило
 #   DIR       каталог отката из ответа режима enable или rule
-#   rule      откатывается правило, а не включение: файрвол не выключается
 #
 # Правило UFW откатывается возвратом файлов правил и `ufw reload`: так
 # возвращается и порядок правил. Правило firewalld меняется только в
@@ -32,21 +33,33 @@
 #
 # stdout: одна строка
 #   armed DIR     изменение сделано, откат взведён
+#   done          изменение сделано, срока у него нет
 #   already       файрвол уже был включён, ничего не сделано
 #   confirmed     откат отменён, изменение остаётся
-#   expired       откат уже сработал или каталог не тот
+#   expired       каталога отката уже нет или он не тот
+#   gone          то же в ответ на rollback
 #   rolled-back   прежнее состояние возвращено
+#
+# Каталога нет и после отката, и после подтверждения, ответ на которое не
+# дошёл. Что из двух случилось, expired и gone не говорят: это видно только по
+# состоянию файрвола, и читает его приложение.
 #
 # Код выхода:
 #   0   действие выполнено
-#   10  подтверждение опоздало (expired)
+#   10  каталога отката уже нет (expired)
+#   11  то же в ответ на rollback (gone)
 #   12  ничего не изменено: неверные аргументы или не удалось взвести откат
 #   13  ничего не изменено: файлов правил UFW нет на привычном месте, и
 #       вернуть их было бы нечем
 #   16  изменить не удалось, прежнее состояние возвращено; причина в stderr
+#   17  прежнее состояние вернуть пока не удалось; откат остаётся взведённым
+#       и пробует снова сам
 #
 # Отметка в каталоге решает спор между подтверждением и откатом: оба
-# переименовывают файл armed, и действует тот, у кого это получилось.
+# переименовывают файл armed, и действует тот, у кого это получилось. Пока в
+# каталоге лежит armed или firing, а процесс из файла timer жив, прежнее
+# изменение ещё может быть отменено: новое поверх него начинать нельзя
+# (firewall_state.sh сообщает об этом).
 
 LC_ALL=C
 PATH=$PATH:/usr/sbin:/sbin
@@ -67,14 +80,6 @@ turn_on() {
   case "$provider" in
     ufw) ufw --force enable ;;
     firewalld) systemctl enable --now firewalld ;;
-  esac
-}
-
-# Выключает файрвол сейчас и при загрузке.
-turn_off() {
-  case "$provider" in
-    ufw) ufw disable ;;
-    firewalld) systemctl disable --now firewalld ;;
   esac
 }
 
@@ -105,46 +110,41 @@ valid_provider() {
   esac
 }
 
-# Запускает процесс отката, отвязанный от сеанса. SIGHUP игнорируется:
-# sudo с псевдотерминалом посылает его при завершении команды.
-start_timer() {
-  detach=
-  command -v setsid >/dev/null 2>&1 && detach=setsid
-  $detach sh -c '
-    trap "" HUP
-    sleep "$1"
-    mv "$2/armed" "$2/firing" 2>/dev/null || exit 0
-    case "$3" in
-      ufw) ufw disable ;;
-      firewalld) systemctl disable --now firewalld ;;
-    esac
-    rm -rf "$2"
-  ' servmgrbox-firewall-rollback "$seconds" "$dir" "$provider" </dev/null >/dev/null 2>&1 &
-}
-
-# Возвращает правила к тем, что были до изменения. Один текст для отката по
-# сроку и по команде: запускается отдельной оболочкой, каталог отката —
-# первый аргумент. Что возвращать, записано в каталоге при взведении.
-undo_rule='
+# Возвращает то, что было до изменения; успех — только когда вернулось. Один
+# текст для отката по сроку и по команде: запускается отдельной оболочкой,
+# каталог отката — первый аргумент. Что возвращать, записано в каталоге при
+# взведении.
+undo='
   case "$(cat "$1/kind" 2>/dev/null)" in
+    enable-ufw)
+      ufw disable
+      ufw status | head -n 1 | grep -qi "^Status: inactive"
+      ;;
+    enable-firewalld)
+      systemctl disable --now firewalld
+      [ "$(firewall-cmd --state 2>/dev/null)" != running ]
+      ;;
     ufw)
       cp -p "$1/user.rules" /etc/ufw/user.rules || exit 1
       [ ! -f "$1/user6.rules" ] || cp -p "$1/user6.rules" /etc/ufw/user6.rules || exit 1
       ufw reload
       ;;
     firewalld) firewall-cmd --zone="$(cat "$1/zone")" "$(cat "$1/undo")" ;;
+    nothing) ;;
     *) exit 1 ;;
   esac'
 
-# Запускает процесс отката правила, отвязанный от сеанса, как start_timer.
-# Пока в каталоге лежит отметка busy, команда ещё меняет правила: вернуть их
-# раньше неё значило бы оставить последнее слово за ней. Откат ждёт её конца,
-# но не дольше двух минут.
-start_rule_timer() {
+# Запускает процесс отката, отвязанный от сеанса. SIGHUP игнорируется: sudo с
+# псевдотерминалом посылает его при завершении команды. Пока в каталоге лежит
+# отметка busy, команда ещё меняет файрвол: вернуть его раньше неё значило бы
+# оставить последнее слово за ней. Откат ждёт её конца, но не дольше двух
+# минут, а неудачный пробует снова.
+start_timer() {
   detach=
   command -v setsid >/dev/null 2>&1 && detach=setsid
   $detach sh -c '
     trap "" HUP
+    echo "$$" >"$2/timer"
     sleep "$1"
     mv "$2/armed" "$2/firing" 2>/dev/null || exit 0
     waited=0
@@ -152,9 +152,43 @@ start_rule_timer() {
       sleep 1
       waited=$((waited + 1))
     done
-    sh -c "$3" servmgrbox-firewall-undo "$2"
+    tries=1
+    until sh -c "$3" servmgrbox-firewall-undo "$2"; do
+      if [ "$tries" -ge 20 ]; then
+        mv "$2/firing" "$2/failed"
+        exit 1
+      fi
+      tries=$((tries + 1))
+      sleep 3
+    done
     rm -rf "$2"
-  ' servmgrbox-firewall-rollback "$seconds" "$dir" "$undo_rule" </dev/null >/dev/null 2>&1 &
+  ' servmgrbox-firewall-rollback "$1" "$dir" "$undo" </dev/null >/dev/null 2>&1 &
+}
+
+# Возвращает прежнее состояние сейчас; отметку armed вызывающий уже забрал.
+# При неудаче взводит откат снова: процесс, который его ждёт, ещё спит или
+# запускается новый.
+undo_now() {
+  if sh -c "$undo" servmgrbox-firewall-undo "$dir" >/dev/null 2>"$dir/undo-error"; then
+    rm -rf "$dir"
+    return 0
+  fi
+  echo "The previous state could not be put back yet" >&2
+  cat "$dir/undo-error" >&2
+  mv "$dir/firing" "$dir/armed"
+  timer=$(cat "$dir/timer" 2>/dev/null)
+  { [ -n "$timer" ] && kill -0 "$timer" 2>/dev/null; } || start_timer 1
+  return 1
+}
+
+# Ждёт, пока процесс отката закончит работу и уберёт каталог.
+wait_gone() {
+  waited=0
+  while [ -d "$dir" ] && [ "$waited" -lt 30 ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  [ ! -d "$dir" ]
 }
 
 # Проверяет запись команд ufw: перед каждой стоит число её слов.
@@ -205,34 +239,36 @@ arm() {
   }
 }
 
-# Отменяет изменение правила после сбоя команды: останавливает откат,
-# печатает причину и выходит с кодом 16. UFW мог успеть изменить часть
-# правил, поэтому его файлы возвращаются. Команда firewalld одна и либо
-# выполнилась, либо нет; обратная команда после её сбоя убрала бы правило,
-# которое было и раньше.
-fail_rule() {
+# Отменяет изменение после сбоя: печатает причину, возвращает прежнее
+# состояние и выходит с кодом 16, а если вернуть не вышло — 17. Команда
+# firewalld над правилом одна и либо выполнилась, либо нет; обратная команда
+# после её сбоя убрала бы правило, которое было и раньше.
+fail() {
   echo "$1" >&2
   [ -s "$dir/error" ] && cat "$dir/error" >&2
+  [ "$(cat "$dir/kind")" != firewalld ] || echo nothing >"$dir/kind"
+  rm -f "$dir/busy"
   if mv "$dir/armed" "$dir/firing" 2>/dev/null; then
-    [ "$provider" != ufw ] || sh -c "$undo_rule" servmgrbox-firewall-undo "$dir" >/dev/null 2>&1
-    rm -rf "$dir"
+    undo_now || exit 17
   else
-    # Срок уже вышел: прежние правила вернёт процесс отката, он ждёт только
-    # снятия отметки.
-    rm -f "$dir/busy"
+    # Срок уже вышел: прежнее состояние возвращает процесс отката.
+    wait_gone || exit 17
   fi
   exit 16
 }
 
-# Отменяет включение после сбоя: останавливает откат, выключает файрвол,
-# печатает причину и выходит с кодом 16.
-fail() {
-  mv "$dir/armed" "$dir/firing" 2>/dev/null
-  turn_off >/dev/null 2>&1
-  echo "$1" >&2
-  [ -s "$dir/error" ] && cat "$dir/error" >&2
-  rm -rf "$dir"
-  exit 16
+# Сообщает, что изменение сделано и откат взведён. Если команда шла дольше
+# срока, процесс отката уже забрал отметку и ждал только её конца: ответ
+# даётся, когда прежнее состояние возвращено.
+report_armed() {
+  rm -f "$dir/busy"
+  if [ ! -f "$dir/armed" ]; then
+    wait_gone || exit 17
+    echo "$1 took longer than the rollback deadline, so it was undone" >&2
+    exit 16
+  fi
+  echo "armed $dir"
+  exit 0
 }
 
 case "$mode" in
@@ -250,23 +286,15 @@ case "$mode" in
       exit 0
     fi
     arm
-    start_timer
+    echo "enable-$provider" >"$dir/kind"
+    : >"$dir/busy"
+    start_timer "$seconds"
     if [ "$add" = yes ]; then
       allow_ssh >/dev/null 2>"$dir/error" || fail "The rule for the SSH port could not be added"
     fi
     turn_on >/dev/null 2>"$dir/error" || fail "The firewall could not be enabled"
     is_active || fail "The firewall did not become active"
-    # Включение могло идти дольше срока. Тогда процесс отката уже забрал
-    # отметку и «выключил» файрвол, который ещё не был включён, а включился
-    # он после этого. Оставлять его включённым без отката нельзя.
-    if [ ! -f "$dir/armed" ]; then
-      turn_off >/dev/null 2>&1
-      rm -rf "$dir"
-      echo "Enabling the firewall took longer than the rollback deadline, so it was turned off again" >&2
-      exit 16
-    fi
-    echo "armed $dir"
-    exit 0
+    report_armed "Enabling the firewall"
     ;;
   rule)
     provider=$2
@@ -290,8 +318,13 @@ case "$mode" in
         }
         echo ufw >"$dir/kind"
         : >"$dir/busy"
-        start_rule_timer
-        run_commands "$@" >/dev/null 2>"$dir/error" || fail_rule "UFW refused the rule"
+        [ "$seconds" -eq 0 ] || start_timer "$seconds"
+        run_commands "$@" >/dev/null 2>"$dir/error" || fail "UFW refused the rule"
+        if [ "$seconds" -eq 0 ]; then
+          rm -rf "$dir"
+          echo done
+          exit 0
+        fi
         ;;
       firewalld)
         zone=$1
@@ -302,31 +335,18 @@ case "$mode" in
         case "$zone" in ''|*[!A-Za-z0-9_-]*) exit 12 ;; esac
         case "$verb" in add) back=remove ;; remove) back=add ;; *) exit 12 ;; esac
         case "$kind" in port|service|rich-rule) ;; *) exit 12 ;; esac
-        [ -n "$value" ] || exit 12
+        [ -n "$value" ] && [ "$seconds" -gt 0 ] || exit 12
         arm
         echo firewalld >"$dir/kind"
         printf '%s\n' "$zone" >"$dir/zone"
         printf '%s\n' "--$back-$kind=$value" >"$dir/undo"
         : >"$dir/busy"
-        start_rule_timer
+        start_timer "$seconds"
         firewall-cmd --zone="$zone" "--$verb-$kind=$value" >/dev/null 2>"$dir/error" ||
-          fail_rule "firewalld refused the rule"
+          fail "firewalld refused the rule"
         ;;
     esac
-    rm -f "$dir/busy"
-    # Команда шла дольше срока: процесс отката уже забрал отметку и ждал
-    # только её конца. Ответ даётся, когда прежние правила возвращены.
-    if [ ! -f "$dir/armed" ]; then
-      waited=0
-      while [ -d "$dir" ] && [ "$waited" -lt 30 ]; do
-        sleep 1
-        waited=$((waited + 1))
-      done
-      echo "Changing the rule took longer than the rollback deadline, so it was undone" >&2
-      exit 16
-    fi
-    echo "armed $dir"
-    exit 0
+    report_armed "Changing the rule"
     ;;
   confirm)
     dir=$2
@@ -335,38 +355,24 @@ case "$mode" in
       echo confirmed
       exit 0
     fi
+    # Отметку забрал процесс отката: пока он работает, исхода ещё нет.
+    if valid_dir "$dir"; then wait_gone || exit 17; fi
     echo expired
     exit 10
     ;;
   rollback)
     dir=$2
-    provider=$3
-    valid_provider || exit 12
-    if [ "$4" = rule ]; then
-      # Если отметку уже забрал процесс отката, прежние правила вернёт он.
-      # Файрвол здесь не выключается ни в каком случае.
-      if valid_dir "$dir" && mv "$dir/armed" "$dir/firing" 2>/dev/null; then
-        sh -c "$undo_rule" servmgrbox-firewall-undo "$dir" >/dev/null 2>"$dir/error" || {
-          echo "The previous rules could not be put back" >&2
-          cat "$dir/error" >&2
-          exit 16
-        }
-        rm -rf "$dir"
-      fi
-      echo rolled-back
-      exit 0
+    valid_dir "$dir" || {
+      echo gone
+      exit 11
+    }
+    if mv "$dir/armed" "$dir/firing" 2>/dev/null; then
+      undo_now || exit 17
+    else
+      wait_gone || exit 17
+      echo gone
+      exit 11
     fi
-    # Если отметку уже забрал процесс отката, он выключает файрвол сам;
-    # повторное выключение безвредно.
-    valid_dir "$dir" && mv "$dir/armed" "$dir/firing" 2>/dev/null
-    if is_active; then
-      turn_off >/dev/null 2>&1
-      if is_active; then
-        echo "The firewall could not be disabled" >&2
-        exit 16
-      fi
-    fi
-    valid_dir "$dir" && rm -rf "$dir"
     echo rolled-back
     exit 0
     ;;

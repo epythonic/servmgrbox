@@ -759,6 +759,8 @@
         element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
         await pause();
       },
+      /** Окно кадра снова видно: экран, который обновляется сам, читает сразу. */
+      wake: async () => { page.dispatchEvent(new Event("visibilitychange")); await pause(100); },
       /** Место элемента в окне кадра. */
       rect: (selector) => page.querySelector(selector).getBoundingClientRect(),
       /** Значение поля; `undefined`, если поля нет. */
@@ -3239,6 +3241,13 @@
     await refresh();
     check("firewall: without root the state is unknown, not off", page.text(at("unknown")).includes("UFW is installed, but its state is unknown") && page.text(at("unknown")).includes("no root rights") && page.count(at("status")) === 0, page.text(at("unknown")));
     check("firewall: and no action is offered", page.count(at("power")) === 0 && page.count(at("add")) === 0 && page.count(at("table")) === 0);
+    const readsBefore = server.argsOf("read_firewall").length;
+    await page.wake();
+    check("firewall: a refused sudo is not asked again by itself", server.argsOf("read_firewall").length === readsBefore && page.text(at("unknown-again")).includes("press Refresh"), String(server.argsOf("read_firewall").length - readsBefore));
+    server.firewallGap = { status: "unknown", installed: ["ufw"], reason: "failed", detail: "ERROR: problem running iptables" };
+    await refresh();
+    await page.wake();
+    check("firewall: a failure of the firewall itself is tried again", server.argsOf("read_firewall").length === readsBefore + 2 && page.text(at("unknown")).includes("problem running iptables") && page.count(at("unknown-again")) === 0, String(server.argsOf("read_firewall").length - readsBefore));
     server.firewallGap = { status: "absent" };
     await refresh();
     check("firewall: a server without a firewall says so and offers nothing", page.text(at("absent")).includes("neither UFW nor firewalld") && page.count(at("power")) === 0 && page.count(at("add")) === 0, page.text(at("absent")));
@@ -3265,6 +3274,20 @@
     await submit();
     await calm();
     check("firewall: a rule that was not written for good is not a plain success", said().includes("gone after firewalld restarts") && said().includes("read-only file system"), said());
+
+    server.firewall.rules.push(server.rule("port 22/tcp", { ports: "22", opensSsh: true, scope: "runtime" }));
+    await refresh();
+    await remove("ssh (22/tcp)");
+    check("firewall: the last permanent rule for SSH warns about the restart", title().includes("after a restart") && question().includes("After firewalld restarts, new connections fail") && mainAnswer() === "confirm-no", question());
+    server.next.remove_firewall_rule = () => ({ status: "unread", detail: "socket closed" });
+    await answer(true);
+    check("firewall: a change that could not be read back is neither a success nor a refusal", removed().at(-1).acceptSshRisk === true && said().includes("could not be read after it") && said().includes("socket closed"), said());
+    await remove("ssh (22/tcp)");
+    server.next.remove_firewall_rule = () => { throw server.firewallFailure("rollbackPending"); };
+    await answer(true);
+    check("firewall: a change on top of one that may be undone is refused by name", said().includes("the server may still undo it"), said());
+    server.firewall.rules.pop();
+    await refresh();
 
     // Две вкладки: ответ одного сервера не показан под именем другого.
     await page.fill(at("search"), "ssh");

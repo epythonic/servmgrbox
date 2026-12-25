@@ -26,7 +26,7 @@ use crate::models::{
     FirewallActionResult, FirewallEnablePlan, FirewallRuleCheck, FirewallRuleResult, FirewallState,
     NewFirewallRule,
 };
-use crate::ssh::with_client;
+use crate::ssh::{with_client, with_long_work_client};
 use crate::storage::Store;
 use enable::{enable, plan};
 use host::SshHost;
@@ -105,7 +105,7 @@ pub fn add_rule(
     accept_ssh_risk: bool,
     operation_id: Option<&str>,
 ) -> Result<FirewallRuleResult, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         change::add(
             &mut SshHost {
                 client,
@@ -132,7 +132,7 @@ pub fn remove_rule(
     accept_ssh_risk: bool,
     operation_id: Option<&str>,
 ) -> Result<FirewallRuleResult, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         change::remove(
             &mut SshHost {
                 client,
@@ -166,7 +166,7 @@ pub fn enable_now(
         ),
         None => None,
     };
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         enable(
             &mut SshHost {
                 client,
@@ -185,7 +185,7 @@ pub fn disable_now(
     server_id: &str,
     operation_id: Option<&str>,
 ) -> Result<FirewallActionResult, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
         enable::disable(&mut SshHost {
             client,
             profile,
@@ -603,6 +603,73 @@ mod tests {
         sh("ufw --force reset >/dev/null 2>&1; true");
     }
 
+    /// Ответ на подтверждение потерян, а операция отменена посреди работы:
+    /// что сказано об исходе, то и на сервере. «Отменено» — правила нет,
+    /// «сделано» — правило есть.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_what_is_said_about_a_change_is_what_the_server_has() {
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
+        let mut host = LiveHost::connect();
+        host.sh("ufw --force reset >/dev/null 2>&1; rm -rf /run/servmgrbox-firewall-* /tmp/servmgrbox-firewall-*; ufw allow 22/tcp; ufw --force enable");
+        let present = |host: &mut LiveHost, rule: &str| {
+            host.sh("ufw show added")
+                .lines()
+                .any(|line| line == format!("ufw {rule}"))
+        };
+
+        host.lost = 1;
+        let result = change::add(&mut host, &new_rule(RuleEffect::Deny, 7001, None), false);
+        assert!(is_done(&result.clone().unwrap()), "{result:?}");
+        assert!(present(&mut host, "deny 7001/tcp"));
+        host.lost = 1;
+        let result = change::remove(&mut host, "allow 22/tcp", false).unwrap();
+        assert_eq!(result, FirewallRuleResult::NeedsConsent { ssh_port: 22 });
+
+        let (live, root) = crate::ssh::live_tests::fw_server();
+        let store = &live.store;
+        // Первое соединение долгое; дальше изменение идёт меньше секунды.
+        add_rule(
+            store,
+            &root,
+            &new_rule(RuleEffect::Deny, 7100, None),
+            false,
+            None,
+        )
+        .unwrap();
+        let (mut cancelled, mut finished) = (0, 0);
+        for step in 1..=12_u32 {
+            let port = 7100 + step;
+            let operation = format!("firewall-cancel-{step}");
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(u64::from(step) * 80));
+                    let _ = crate::ssh::cancel_operation(&operation);
+                });
+                add_rule(
+                    store,
+                    &root,
+                    &new_rule(RuleEffect::Deny, port, None),
+                    false,
+                    Some(&operation),
+                )
+            });
+            let there = present(&mut host, &format!("deny {port}/tcp"));
+            match result {
+                Ok(result) => {
+                    assert!(is_done(&result) && there, "{port}: {result:?}, {there}");
+                    finished += 1;
+                }
+                Err(error) => {
+                    assert!(!there, "{port}: {error}, but the rule is there");
+                    cancelled += 1;
+                }
+            }
+        }
+        assert!(cancelled > 0 && finished > 0, "{cancelled} {finished}");
+        host.sh("ufw --force reset >/dev/null 2>&1");
+    }
+
     /// На сервере с firewalld: включение, правило в обеих настройках без
     /// перезагрузки, запрет порта службы отдельным правилом, откат запрета
     /// порта SSH и удаления службы `ssh`, удаление правила там, где оно есть.
@@ -686,6 +753,17 @@ mod tests {
             sh("firewall-cmd --list-ports | tr ' ' '\\n' | sort | tr '\\n' ' '"),
             "8080/tcp 9090/tcp"
         );
+
+        // Порт SSH открыт и до перезапуска: новое соединение прошло бы и без
+        // службы ssh, но в постоянных настройках она последняя.
+        sh("firewall-cmd --add-port=22/tcp");
+        assert_eq!(
+            remove_rule(store, &root, "service ssh", false, None).unwrap(),
+            FirewallRuleResult::NeedsConsent { ssh_port: 22 }
+        );
+        assert!(is_done(
+            &remove_rule(store, &root, "port 22/tcp", false, None).unwrap()
+        ));
 
         // Запрет порта SSH и удаление службы ssh: согласие и откат.
         let deny_ssh = new_rule(RuleEffect::Deny, 22, None);

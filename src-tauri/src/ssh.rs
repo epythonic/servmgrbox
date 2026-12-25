@@ -434,7 +434,10 @@ impl SshClient {
         self.cancellation = cancellation;
     }
 
-    fn clear_cancellation(&mut self) {
+    /// Отвязывает соединение от отмены операции. Нужно и операции, которая
+    /// начала менять сервер: отмена не должна прервать чтение, по которому
+    /// узнаётся, что изменилось.
+    pub(crate) fn clear_cancellation(&mut self) {
         self.cancellation = None;
     }
 

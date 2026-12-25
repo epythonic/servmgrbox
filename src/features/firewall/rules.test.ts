@@ -1,9 +1,9 @@
 /** Проверки слов экрана «Файрвол»: части правила, сводка, вопросы и итоги на обоих языках. */
 import { beforeEach, describe, expect, it } from "vitest";
-import type { Firewall, FirewallRule, FirewallRuleResult } from "@/shared/api/models";
+import type { Firewall, FirewallGap, FirewallRule, FirewallRuleResult } from "@/shared/api/models";
 import { setLanguage } from "@/shared/i18n";
 import {
-  actionText, dangerOf, denySshQuestion, disableQuestion, enableQuestion, explanations, portNumber, powerNotice, protocolText,
+  actionText, dangerOf, denySshQuestion, disableQuestion, enableQuestion, explanations, needsUser, portNumber, powerNotice, protocolText,
   removalQuestion, ruleNotice, sourceText, summaryNotes, targetText, visibleRules,
 } from "./rules";
 
@@ -137,6 +137,20 @@ describe("the question before a removal", () => {
     expect(dangerOf(ssh, firewall({ unlisted: "allow" }))).toBe("none");
   });
 
+  it("warns when only a rule until the restart would keep SSH open", () => {
+    const service = rule("service ssh", { service: { name: "ssh", ports: ["22/tcp"] }, opensSsh: true });
+    const temporary = rule("port 22/tcp", { ports: "22", opensSsh: true, scope: "runtime" });
+    const about = firewall({ provider: "firewalld", rules: [service, temporary], ssh: access({ kind: "rules", ids: [service.id, temporary.id] }) });
+    expect(dangerOf(service, about)).toBe("later");
+    expect(dangerOf(temporary, about)).toBe("none");
+    const question = removalQuestion(service, about, "later");
+    expect(question.danger).toBe(true);
+    expect(question.text.join(" ")).toContain("После перезапуска firewalld новые подключения не пройдут");
+    const waiting = { ...service, scope: "permanent" as const };
+    const later = firewall({ provider: "firewalld", rules: [waiting, temporary], ssh: access({ kind: "rules", ids: [temporary.id] }) });
+    expect(dangerOf(waiting, later)).toBe("later");
+  });
+
   it("is dangerous for a rule the app does not understand", () => {
     expect(dangerOf(strange, firewall())).toBe("unknown");
     expect(removalQuestion(strange, firewall(), "unknown").danger).toBe(true);
@@ -161,6 +175,14 @@ describe("other questions", () => {
   });
 });
 
+describe("reading by schedule", () => {
+  it("stops when only the user can help", () => {
+    const unknown = (reason: FirewallGap) => needsUser({ status: "unknown", installed: ["ufw"], reason, detail: "" });
+    expect([unknown("passwordRejected"), unknown("passwordMissing"), unknown("needsRoot"), unknown("failed")]).toEqual([true, true, true, false]);
+    expect([needsUser(null), needsUser({ status: "absent" })]).toEqual([false, false]);
+  });
+});
+
 describe("outcomes", () => {
   const results: FirewallRuleResult[] = [
     { status: "done", id: "allow 1/tcp", shadowed: false },
@@ -170,6 +192,7 @@ describe("outcomes", () => {
     { status: "rolledBack", reason: "timed out" },
     { status: "unverified", reason: "timed out", rollbackSeconds: 90 },
     { status: "runtimeOnly", detail: "" },
+    { status: "unread", detail: "" },
   ];
 
   it("have words of their own in both languages", () => {
@@ -194,7 +217,7 @@ describe("outcomes", () => {
   });
 
   it("call only a change that is there a success", () => {
-    expect(results.map((result) => ruleNotice(result, "add", true).failed)).toEqual([false, true, false, true, true, true, true]);
+    expect(results.map((result) => ruleNotice(result, "add", true).failed)).toEqual([false, true, false, true, true, true, true, true]);
     expect(ruleNotice({ status: "rolledBack", reason: "timed out" }, "remove", true).text).toContain("Причина: timed out");
     expect(ruleNotice({ status: "done", id: "x", shadowed: false }, "add", false).text.join(" ")).toContain("после включения");
   });

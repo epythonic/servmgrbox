@@ -20,7 +20,7 @@ import FirewallSummary from "./FirewallSummary.vue";
 import RuleDetails from "./RuleDetails.vue";
 import RuleDialog from "./RuleDialog.vue";
 import RuleTable from "./RuleTable.vue";
-import { installedNames, refreshPeriodMs, visibleRules } from "./rules";
+import { installedNames, needsUser, refreshPeriodMs, visibleRules } from "./rules";
 import { knownFirewall, useFirewall } from "./store";
 
 const { server } = defineProps<{
@@ -42,7 +42,14 @@ const failure = computed(() => describeFirewallFailure(state.value.error));
 const docker = computed(() => capabilitiesOf(server.id)?.docker ?? false);
 const adding = ref(false);
 
-usePolling(() => store.read(server.id, true), refreshPeriodMs);
+/** Первое чтение этого показа уже началось. */
+let asked = false;
+usePolling(async () => {
+  // Отказ sudo сам не пройдёт: дальше — только по просьбе пользователя.
+  if (asked && needsUser(state.value.found)) return;
+  asked = true;
+  await store.read(server.id, true);
+}, refreshPeriodMs);
 onMounted(() => { store.enter(server.id); });
 onBeforeUnmount(() => { store.leave(server.id); });
 
@@ -78,6 +85,7 @@ function remove(): void {
     <div v-else-if="found?.status === 'unknown'" class="unknown" role="status" data-firewall="unknown">
       <strong>{{ t("firewall.unknown.title", { name: installedNames(found.installed) }) }}</strong>
       <p>{{ t(`firewall.unknown.${found.reason}`) }} {{ t("firewall.unknown.note") }}</p>
+      <p v-if="needsUser(found)" data-firewall="unknown-again">{{ t("firewall.unknown.again") }}</p>
       <p v-if="found.detail" class="detail">{{ t("operations.serverMessage") }}: {{ found.detail }}</p>
     </div>
     <template v-else-if="firewall">

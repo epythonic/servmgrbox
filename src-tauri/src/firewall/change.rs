@@ -12,17 +12,17 @@
 //! виду действия, а не по номеру порта: ошибка в разборе правила не может
 //! оставить сервер без доступа.
 
-use super::enable::{valid_rollback_dir, verify, Undo, ROLLBACK_SECONDS};
+use super::enable::{valid_rollback_dir, verify, Verdict, ROLLBACK_SECONDS};
 use super::host::Host;
 use super::rules::{is_shadowed, ssh_access, words, Network};
-use super::state::current;
+use super::state::{current, latest};
 use super::Provider;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::models::{
-    Firewall, FirewallActionResult, FirewallRule, FirewallRuleCheck, FirewallRuleResult,
-    NewFirewallRule, RuleAction, RuleDirection, RuleEffect, RuleProtocol, RuleScope, SshAccess,
+    Firewall, FirewallRule, FirewallRuleCheck, FirewallRuleResult, NewFirewallRule, RuleAction,
+    RuleDirection, RuleEffect, RuleProtocol, RuleScope, SshAccess,
 };
-use crate::ssh::quote_shell;
+use crate::ssh::{quote_shell, ExecOutput};
 
 /// Правило, которое просит поставить пользователь, после проверки.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,18 +221,69 @@ fn firewalld_command(program: &str, zone: &str, verb: &str, kind: &str, value: &
     )
 }
 
-/// Выполняет шаг напрямую, без отката: изменение доступ не сужает или
-/// файрвол выключен.
-fn run_plainly(host: &mut dyn Host, enabled: bool, step: &Step) -> Result<(), String> {
-    let command = match step {
-        Step::Ufw(commands) => commands
-            .iter()
-            .map(|words| {
+/// Отказ с ответом команды, которая ничего не изменила.
+fn refuse_output<T>(reason: FirewallReason, output: &ExecOutput) -> Result<T, String> {
+    refuse(FirewallFailure::about(
+        reason,
+        "",
+        &format!("{}\n{}", output.stderr, output.stdout),
+    ))
+}
+
+/// Аргументы скрипта для нескольких команд `ufw` под одним откатом; `0`
+/// секунд — отката по сроку нет.
+fn ufw_arguments(commands: &[Vec<String>], seconds: u32) -> Vec<String> {
+    let mut arguments = vec!["rule".to_string(), "ufw".to_string(), seconds.to_string()];
+    for words in commands {
+        arguments.push(words.len().to_string());
+        arguments.extend(words.iter().cloned());
+    }
+    arguments
+}
+
+/// Отказ скрипта, после которого на сервере всё по-прежнему; `None` — код
+/// значит что-то другое.
+fn script_refusal(output: &ExecOutput) -> Option<FirewallReason> {
+    match output.exit_code {
+        12 | 13 => Some(FirewallReason::RollbackUnavailable),
+        16 => Some(FirewallReason::Rejected),
+        // Так завершаются sudo и оболочка, когда скрипт не запустился; сам
+        // скрипт этих кодов не возвращает.
+        1 | 126 | 127 => Some(FirewallReason::NotStarted),
+        _ => None,
+    }
+}
+
+/// Выполняет шаг напрямую, без проверки соединением: изменение доступ не
+/// сужает или файрвол выключен.
+fn run_plainly(host: &mut dyn Host, enabled: bool, step: &Step) -> Result<Applied, String> {
+    match step {
+        Step::Ufw(commands) => {
+            host.begin_commit();
+            if let [words] = commands.as_slice() {
                 let quoted: Vec<String> = words.iter().map(|word| quote_shell(word)).collect();
-                format!("ufw {}", quoted.join(" "))
-            })
-            .collect::<Vec<_>>()
-            .join(" && "),
+                let output = host.run(&format!("ufw {}", quoted.join(" ")))?;
+                if output.exit_code != 0 {
+                    return refuse_output(FirewallReason::Rejected, &output);
+                }
+                return Ok(Applied::Done);
+            }
+            // Команд несколько: скрипт выполняет все или возвращает правила.
+            // Иначе отказ второй оставил бы сделанное первой.
+            let arguments = ufw_arguments(commands, 0);
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            let output = host.script(&arguments)?;
+            if output.exit_code == 0 && output.stdout.trim() == "done" {
+                return Ok(Applied::Done);
+            }
+            match script_refusal(&output) {
+                Some(reason) => refuse_output(reason, &output),
+                None => Ok(Applied::Unverified(format!(
+                    "The script stopped with status {}",
+                    output.exit_code
+                ))),
+            }
+        }
         Step::Firewalld {
             zone,
             verb,
@@ -241,57 +292,53 @@ fn run_plainly(host: &mut dyn Host, enabled: bool, step: &Step) -> Result<(), St
             runtime,
             permanent,
         } => {
-            let mut commands = Vec::new();
+            // Остановленный firewalld правится через свои файлы.
+            let mut programs = Vec::new();
             if !enabled {
-                // Остановленный firewalld правится через свои файлы.
-                commands.push(firewalld_command(
-                    "firewall-offline-cmd",
-                    zone,
-                    verb,
-                    kind,
-                    value,
-                ));
+                programs.push("firewall-offline-cmd");
             } else {
                 if *runtime {
-                    commands.push(firewalld_command("firewall-cmd", zone, verb, kind, value));
+                    programs.push("firewall-cmd");
                 }
                 if *permanent {
-                    commands.push(firewalld_command(
-                        "firewall-cmd --permanent",
-                        zone,
-                        verb,
-                        kind,
-                        value,
-                    ));
+                    programs.push("firewall-cmd --permanent");
                 }
             }
-            commands.join(" && ")
+            host.begin_commit();
+            for (index, program) in programs.iter().enumerate() {
+                let output = host.run(&firewalld_command(program, zone, verb, kind, value));
+                // Работающие настройки уже изменены: отказ второй команды не
+                // значит, что ничего не сделано.
+                let applied = index > 0;
+                match output {
+                    Ok(output) if output.exit_code == 0 => {}
+                    Ok(output) if applied => {
+                        return Ok(Applied::RuntimeOnly(crate::ssh::sanitize_remote_message(
+                            output.stderr.trim(),
+                        )));
+                    }
+                    Err(error) if applied => {
+                        return Ok(Applied::RuntimeOnly(crate::ssh::error_text(&error)));
+                    }
+                    Ok(output) => return refuse_output(FirewallReason::Rejected, &output),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(Applied::Done)
         }
-    };
-    host.begin_commit();
-    let output = host.run(&command)?;
-    if output.exit_code != 0 {
-        return refuse(FirewallFailure::about(
-            FirewallReason::Rejected,
-            "",
-            &format!("{}\n{}", output.stderr, output.stdout),
-        ));
     }
-    Ok(())
 }
 
 /// Выполняет шаг с откатом по сроку и подтверждает его новым соединением.
-fn run_guarded(host: &mut dyn Host, provider: Provider, step: &Step) -> Result<Applied, String> {
-    let seconds = ROLLBACK_SECONDS.to_string();
-    let mut arguments = vec!["rule".to_string(), provider.name().to_string(), seconds];
-    let mut later = None;
-    match step {
-        Step::Ufw(commands) => {
-            for words in commands {
-                arguments.push(words.len().to_string());
-                arguments.extend(words.iter().cloned());
-            }
-        }
+/// `landed` узнаёт изменение в прочитанных правилах: когда ответ на
+/// подтверждение потерян, решает оно.
+fn run_guarded(
+    host: &mut dyn Host,
+    step: &Step,
+    landed: &dyn Fn(&Firewall) -> bool,
+) -> Result<Applied, String> {
+    let (arguments, later) = match step {
+        Step::Ufw(commands) => (ufw_arguments(commands, ROLLBACK_SECONDS), None),
         Step::Firewalld {
             zone,
             verb,
@@ -299,24 +346,22 @@ fn run_guarded(host: &mut dyn Host, provider: Provider, step: &Step) -> Result<A
             value,
             permanent,
             ..
-        } => {
-            arguments.extend([
-                zone.clone(),
-                verb.to_string(),
-                kind.to_string(),
-                value.clone(),
-            ]);
-            if *permanent {
-                later = Some(firewalld_command(
-                    "firewall-cmd --permanent",
-                    zone,
-                    verb,
-                    kind,
-                    value,
-                ));
-            }
-        }
-    }
+        } => (
+            [
+                "rule",
+                "firewalld",
+                &ROLLBACK_SECONDS.to_string(),
+                zone,
+                verb,
+                kind,
+                value,
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            permanent
+                .then(|| firewalld_command("firewall-cmd --permanent", zone, verb, kind, value)),
+        ),
+    };
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     host.begin_commit();
     let output = match host.script(&arguments) {
@@ -325,54 +370,34 @@ fn run_guarded(host: &mut dyn Host, provider: Provider, step: &Step) -> Result<A
         // неизвестно; если изменилось, откат взведён.
         Err(error) => return Ok(Applied::Unverified(crate::ssh::error_text(&error))),
     };
-    let answer = output.stdout.trim();
-    let outcome = match output.exit_code {
-        0 => match answer
-            .strip_prefix("armed ")
-            .filter(|dir| valid_rollback_dir(dir))
-        {
-            Some(dir) => verify(host, provider, dir, Undo::Rule),
-            None => {
-                return Ok(Applied::Unverified(
-                    "The server gave an unexpected answer after changing the rule".to_string(),
-                ));
-            }
-        },
-        12 | 13 => {
-            return refuse(FirewallFailure::about(
-                FirewallReason::RollbackUnavailable,
-                "",
-                &output.stderr,
-            ));
-        }
-        16 => {
-            return refuse(FirewallFailure::about(
-                FirewallReason::Rejected,
-                "",
-                &output.stderr,
-            ));
-        }
-        // Так завершаются sudo и оболочка, когда скрипт не запустился; сам
-        // скрипт этих кодов не возвращает.
-        1 | 126 | 127 => {
-            return refuse(FirewallFailure::about(
-                FirewallReason::NotStarted,
-                "",
-                &output.stderr,
-            ));
-        }
-        status => {
-            return Ok(Applied::Unverified(format!(
-                "The script stopped with status {status}"
-            )));
-        }
+    if let Some(reason) = script_refusal(&output) {
+        return refuse(FirewallFailure::about(reason, "", &output.stderr));
+    }
+    if output.exit_code != 0 {
+        return Ok(Applied::Unverified(format!(
+            "The script stopped with status {}",
+            output.exit_code
+        )));
+    }
+    let Some(dir) = output
+        .stdout
+        .trim()
+        .strip_prefix("armed ")
+        .filter(|dir| valid_rollback_dir(dir))
+    else {
+        return Ok(Applied::Unverified(
+            "The server gave an unexpected answer after changing the rule".to_string(),
+        ));
     };
-    match outcome {
-        FirewallActionResult::Done => {}
-        FirewallActionResult::RolledBack { reason } => return Ok(Applied::RolledBack(reason)),
-        FirewallActionResult::Unverified { reason, .. } => return Ok(Applied::Unverified(reason)),
-        // Проверка соединением других ответов не даёт.
-        FirewallActionResult::AlreadyEnabled => {}
+    match verify(host, dir) {
+        Verdict::Kept => {}
+        Verdict::RolledBack(reason) => return Ok(Applied::RolledBack(reason)),
+        Verdict::Unverified(reason) => return Ok(Applied::Unverified(reason)),
+        Verdict::Settled(reason) => match latest(host) {
+            Ok(firewall) if landed(&firewall) => {}
+            Ok(_) => return Ok(Applied::RolledBack(reason)),
+            Err(_) => return Ok(Applied::Unverified(reason)),
+        },
     }
     // Доступ подтверждён: правило firewalld записывается в постоянные
     // настройки. Работающие уже изменены, и это не отменяется.
@@ -397,15 +422,25 @@ fn apply(
     firewall: &Firewall,
     step: &Step,
     narrows: bool,
+    landed: &dyn Fn(&Firewall) -> bool,
 ) -> Result<Applied, String> {
     let live = match step {
         Step::Ufw(_) => true,
         Step::Firewalld { runtime, .. } => *runtime,
     };
     if firewall.enabled && narrows && live {
-        return run_guarded(host, firewall.provider, step);
+        return run_guarded(host, step, landed);
     }
-    run_plainly(host, firewall.enabled, step).map(|()| Applied::Done)
+    run_plainly(host, firewall.enabled, step)
+}
+
+/// Ответ, когда изменение сделано, а правила после него не прочитались.
+fn unread(error: &str) -> FirewallRuleResult {
+    let detail = match FirewallFailure::parse(error) {
+        Some(failure) => failure.detail,
+        None => crate::ssh::error_text(error),
+    };
+    FirewallRuleResult::Unread { detail }
 }
 
 /// Исход шага, после которого правила на сервере прежние или неизвестны:
@@ -477,11 +512,16 @@ pub(super) fn add(
             }
         }
     };
-    let applied = apply(host, &firewall, &step, wanted.deny)?;
+    let applied = apply(host, &firewall, &step, wanted.deny, &|firewall| {
+        acting(firewall).into_iter().any(|rule| wanted.is(rule))
+    })?;
     if let Some(result) = interrupted(&applied) {
         return Ok(result);
     }
-    let after = current(host)?;
+    let after = match latest(host) {
+        Ok(after) => after,
+        Err(error) => return Ok(unread(&error)),
+    };
     let rules = acting(&after);
     let Some(added) = rules.iter().find(|rule| wanted.is(rule)) else {
         return refuse(FirewallFailure::about(FirewallReason::NotApplied, "", ""));
@@ -502,21 +542,32 @@ pub(super) fn add(
     })
 }
 
-/// Останется ли порт SSH-соединения открытым без этого правила.
+/// Останется ли порт SSH-соединения открытым без этого правила. У
+/// работающего firewalld настройки две, и проверяются обе, из которых правило
+/// уйдёт: порт, открытый только до перезапуска, после него закроется, и
+/// проверка новым соединением об этом не скажет.
 fn ssh_stays_open(firewall: &Firewall, removed: &FirewallRule) -> bool {
-    let left: Vec<&FirewallRule> = acting(firewall)
-        .into_iter()
-        .filter(|rule| rule.id != removed.id)
-        .collect();
-    matches!(
-        ssh_access(
-            firewall.provider,
-            &left,
-            firewall.unlisted,
-            firewall.ssh.port
-        ),
-        SshAccess::Rules { .. } | SshAccess::Policy
-    )
+    // Открыт ли порт в настройках, если не считать правил другой половины.
+    let open_without = |other: RuleScope| {
+        let left: Vec<&FirewallRule> = firewall
+            .rules
+            .iter()
+            .filter(|rule| rule.scope != other && rule.id != removed.id)
+            .collect();
+        matches!(
+            ssh_access(
+                firewall.provider,
+                &left,
+                firewall.unlisted,
+                firewall.ssh.port
+            ),
+            SshAccess::Rules { .. } | SshAccess::Policy
+        )
+    };
+    let leaves_running = firewall.enabled && removed.scope != RuleScope::Permanent;
+    let leaves_permanent = !firewall.enabled || removed.scope != RuleScope::Runtime;
+    (!leaves_running || open_without(RuleScope::Permanent))
+        && (!leaves_permanent || open_without(RuleScope::Runtime))
 }
 
 /// Удаляет правило, показанное на экране. `id` — его текст словами файрвола;
@@ -569,12 +620,17 @@ pub(super) fn remove(
     };
     // Удаление запрета доступ не сужает; о неразобранном правиле этого
     // сказать нельзя.
-    let narrows = !matches!(rule.action, RuleAction::Deny | RuleAction::Reject);
-    let applied = apply(host, &firewall, &step, narrows)?;
+    let narrows = !rule.parsed || !matches!(rule.action, RuleAction::Deny | RuleAction::Reject);
+    let applied = apply(host, &firewall, &step, narrows, &|firewall| {
+        acting(firewall).iter().all(|rule| rule.id != id)
+    })?;
     if let Some(result) = interrupted(&applied) {
         return Ok(result);
     }
-    let after = current(host)?;
+    let after = match latest(host) {
+        Ok(after) => after,
+        Err(error) => return Ok(unread(&error)),
+    };
     // Правило убрано из работающих настроек, а из постоянных не удалось:
     // в списке оно останется с пометкой, и это не отказ.
     if let Applied::RuntimeOnly(detail) = applied {
@@ -818,7 +874,8 @@ mod tests {
         );
     }
 
-    /// У выключенного файрвола проверять нечем: запрет идёт без отката.
+    /// У выключенного файрвола проверять нечем: срока нет, но две команды
+    /// идут скриптом, который выполняет обе или ни одной.
     #[test]
     fn a_disabled_firewall_is_changed_without_a_rollback() {
         let mut host = server(
@@ -828,15 +885,25 @@ mod tests {
                 ufw_state(false, &["ufw deny 8080/tcp"]),
             ],
         );
+        host.scripts.push_back(Ok(output(0, "done\n", "")));
         assert_eq!(
             add(&mut host, &deny(8080), false).unwrap(),
             done("deny 8080/tcp")
         );
         assert_eq!(
-            host.calls_of("run"),
-            ["run ufw 'delete' 'allow' '8080/tcp' && ufw 'prepend' 'deny' '8080/tcp'"]
+            host.calls_of("script"),
+            ["script rule ufw 0 3 delete allow 8080/tcp 3 prepend deny 8080/tcp"]
         );
-        assert!(host.calls_of("script").is_empty());
+        assert!(host.calls_of("run").is_empty() && host.calls_of("fresh").is_empty());
+
+        // Вторая команда отклонена: скрипт вернул правила, и это отказ.
+        let mut host = server("ufw", &[ufw_state(false, &["ufw allow 8080/tcp"])]);
+        host.scripts
+            .push_back(Ok(output(16, "", "ERROR: Invalid syntax")));
+        assert_eq!(
+            refusal(add(&mut host, &deny(8080), false)).reason,
+            FirewallReason::Rejected
+        );
     }
 
     /// Правило, которое уже есть, названо так, и на сервере ничего не меняется.
@@ -940,10 +1007,7 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(host.calls_of("fresh").len(), 3);
-        assert_eq!(
-            host.calls_of("script")[1],
-            format!("script rollback {DIR} ufw rule")
-        );
+        assert_eq!(host.calls_of("script")[1], format!("script rollback {DIR}"));
         assert_eq!(host.calls_of("state").len(), 1);
 
         // Ни новое, ни прежнее соединение не работает: исход неизвестен, а
@@ -1055,7 +1119,10 @@ mod tests {
         );
         assert_eq!(
             host.calls_of("run"),
-            ["run firewall-cmd --zone=public '--add-port=8080/tcp' && firewall-cmd --permanent --zone=public '--add-port=8080/tcp'"]
+            [
+                "run firewall-cmd --zone=public '--add-port=8080/tcp'",
+                "run firewall-cmd --permanent --zone=public '--add-port=8080/tcp'"
+            ]
         );
         assert!(host.calls.iter().all(|call| !call.contains("reload")));
 
@@ -1319,5 +1386,179 @@ mod tests {
             (FirewallReason::NeedsRoot, "not in sudoers")
         );
         assert!(plain.calls_of("run").is_empty() && plain.calls_of("script").is_empty());
+    }
+
+    /// Работающие настройки firewalld изменены, а постоянные отказали: это не
+    /// «ничего не изменено», а правило до перезапуска.
+    #[test]
+    fn a_half_done_firewalld_change_is_not_called_a_refusal() {
+        let before = firewalld_state(Some("  services: ssh\n"), "  services: ssh\n");
+        let after = firewalld_state(
+            Some("  services: ssh\n  ports: 8080/tcp\n"),
+            "  services: ssh\n",
+        );
+        let mut host = server("firewalld", &[before.clone(), after]);
+        host.runs.push_back(Ok(output(0, "", "")));
+        host.runs
+            .push_back(Ok(output(1, "", "Error: read-only file system\n")));
+        assert_eq!(
+            add(&mut host, &allow(8080), false).unwrap(),
+            FirewallRuleResult::RuntimeOnly {
+                detail: "Error: read-only file system".to_string()
+            }
+        );
+        // Первая же команда отклонена: вторая не выполняется.
+        let mut host = server("firewalld", &[before]);
+        host.runs
+            .push_back(Ok(output(1, "", "Error: INVALID_PORT")));
+        assert_eq!(
+            refusal(add(&mut host, &allow(8080), false)).reason,
+            FirewallReason::Rejected
+        );
+        assert_eq!(host.calls_of("run").len(), 1);
+    }
+
+    /// Ответ на подтверждение потерян: осталось ли правило, видно по
+    /// прочитанным правилам. Найденное правило firewalld ещё и записывается
+    /// в постоянные настройки.
+    #[test]
+    fn a_lost_answer_to_the_confirmation_is_settled_by_the_rules() {
+        let before = ufw_state(true, &["ufw allow 2222/tcp"]);
+        let with_rule = ufw_state(true, &["ufw deny 8080/tcp", "ufw allow 2222/tcp"]);
+        let lost = |host: &mut Fake| {
+            host.scripts
+                .push_back(Ok(output(0, &format!("armed {DIR}\n"), "")));
+            host.fresh.push_back(Err("connection lost".to_string()));
+            host.fresh.push_back(Ok(output(10, "expired\n", "")));
+        };
+        let mut host = server("ufw", &[before.clone(), with_rule]);
+        lost(&mut host);
+        assert_eq!(
+            add(&mut host, &deny(8080), false).unwrap(),
+            done("deny 8080/tcp")
+        );
+        let mut host = server("ufw", std::slice::from_ref(&before));
+        lost(&mut host);
+        assert_eq!(
+            add(&mut host, &deny(8080), false).unwrap(),
+            FirewallRuleResult::RolledBack {
+                reason: "connection lost".to_string()
+            }
+        );
+        let mut host = server("ufw", &[before, "BROKEN".to_string()]);
+        lost(&mut host);
+        assert!(matches!(
+            add(&mut host, &deny(8080), false).unwrap(),
+            FirewallRuleResult::Unverified { .. }
+        ));
+
+        let before = firewalld_state(
+            Some("  services: ssh\n  ports: 2222/tcp 80/tcp\n"),
+            "  services: ssh\n  ports: 2222/tcp 80/tcp\n",
+        );
+        let half = firewalld_state(
+            Some("  services: ssh\n  ports: 2222/tcp\n"),
+            "  services: ssh\n  ports: 2222/tcp 80/tcp\n",
+        );
+        let both = firewalld_state(
+            Some("  services: ssh\n  ports: 2222/tcp\n"),
+            "  services: ssh\n  ports: 2222/tcp\n",
+        );
+        let mut host = server("firewalld", &[before, half, both]);
+        lost(&mut host);
+        assert!(matches!(
+            remove(&mut host, "port 80/tcp", false).unwrap(),
+            FirewallRuleResult::Done { .. }
+        ));
+        assert_eq!(
+            host.calls_of("run"),
+            ["run firewall-cmd --permanent --zone=public '--remove-port=80/tcp'"]
+        );
+    }
+
+    /// Изменение сделано, а чтение после него не удалось: это не отказ и не
+    /// отмена.
+    #[test]
+    fn a_change_that_could_not_be_read_back_is_named_so() {
+        let mut host = server(
+            "ufw",
+            &[
+                ufw_state(true, &["ufw deny 8080/tcp"]),
+                "BROKEN".to_string(),
+            ],
+        );
+        let unread = FirewallRuleResult::Unread {
+            detail: "connection lost".to_string(),
+        };
+        assert_eq!(add(&mut host, &allow(80), false).unwrap(), unread);
+        let mut host = server(
+            "ufw",
+            &[
+                ufw_state(true, &["ufw deny 8080/tcp"]),
+                "BROKEN".to_string(),
+            ],
+        );
+        assert_eq!(remove(&mut host, "deny 8080/tcp", false).unwrap(), unread);
+    }
+
+    /// Пока сервер может отменить прошлое изменение, новое не начинается:
+    /// откат стёр бы и его.
+    #[test]
+    fn a_pending_rollback_blocks_the_next_change() {
+        let state = format!(
+            "MARK rollback\npending yes\n{}",
+            ufw_state(true, &["ufw allow 80/tcp"])
+        );
+        let mut host = server("ufw", &[state]);
+        for result in [
+            add(&mut host, &allow(443), false),
+            remove(&mut host, "allow 80/tcp", true),
+        ] {
+            assert_eq!(refusal(result).reason, FirewallReason::RollbackPending);
+        }
+        assert!(host.calls_of("run").is_empty() && !host.committed);
+    }
+
+    /// firewalld: порт SSH открыт ещё и правилом до перезапуска. Удалить
+    /// последнее постоянное без согласия нельзя: новое соединение прошло бы,
+    /// а после перезапуска порт закрылся бы.
+    #[test]
+    fn the_last_permanent_ssh_rule_needs_a_consent() {
+        let both = "  ports: 2222/tcp\n";
+        let range = "rule port port=\"2222\" protocol=\"tcp\" accept";
+        let runtime = format!("  ports: 2222/tcp\n  rich rules: \n\t{range}\n");
+        let state = firewalld_state(Some(&runtime), both);
+        let mut host = server("firewalld", std::slice::from_ref(&state));
+        assert_eq!(
+            remove(&mut host, "port 2222/tcp", false).unwrap(),
+            FirewallRuleResult::NeedsConsent { ssh_port: 2222 }
+        );
+        // Само правило до перезапуска удалить можно: постоянное остаётся.
+        confirmed(&mut host);
+        host.states.push_back(firewalld_state(Some(both), both));
+        assert!(matches!(
+            remove(&mut host, range, false).unwrap(),
+            FirewallRuleResult::Done { .. }
+        ));
+
+        // Правило только в постоянных настройках: то же согласие.
+        let later = firewalld_state(Some(&runtime.replace("  ports: 2222/tcp\n", "")), both);
+        let mut host = server("firewalld", &[later]);
+        assert_eq!(
+            remove(&mut host, "port 2222/tcp", false).unwrap(),
+            FirewallRuleResult::NeedsConsent { ssh_port: 2222 }
+        );
+    }
+
+    /// Неразобранный запрет удаляется под откатом: что он на самом деле
+    /// делал, неизвестно.
+    #[test]
+    fn a_deny_that_was_not_understood_is_removed_under_a_rollback() {
+        let id = "deny from 192.0.2.7 port 1234 to any port 9002 proto udp";
+        let state = ufw_state(true, &["ufw allow 2222/tcp", &format!("ufw {id}")]);
+        let mut host = server("ufw", &[state, ufw_state(true, &["ufw allow 2222/tcp"])]);
+        confirmed(&mut host);
+        remove(&mut host, id, true).unwrap();
+        assert_eq!(host.calls_of("script").len(), 1);
     }
 }

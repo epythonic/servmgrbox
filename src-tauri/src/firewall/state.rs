@@ -123,6 +123,16 @@ pub(super) fn reading(output: &str, mark: &str, surface: &Surface) -> Reading {
     let firewalld = parts.get("firewalld");
     let ufw_active = ufw.is_some_and(|facts| fact(facts, "active") == Some("yes"));
     let firewalld_running = firewalld.is_some_and(|facts| fact(facts, "running") == Some("yes"));
+    // Сбой одной программы важен, пока не видно, что работает другая: иначе
+    // «неизвестно» превратилось бы в «выключен».
+    if !ufw_active && !firewalld_running {
+        let failed = ["ufw-failed", "firewalld-failed"]
+            .iter()
+            .find_map(|name| parts.get(name));
+        if let Some(failed) = failed {
+            return Reading::Failed(sanitize_remote_message(&failed.join("\n")));
+        }
+    }
     let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
     match (ufw, firewalld) {
         (Some(facts), other) if ufw_active || !firewalld_running => {
@@ -192,19 +202,32 @@ pub(super) fn look(host: &mut dyn Host) -> Result<Surface, String> {
     Ok(surface(&output.stdout, host.profile_port()))
 }
 
+/// Может ли сервер ещё отменить прошлое изменение.
+fn rollback_pending(output: &str, mark: &str) -> bool {
+    sections(output, mark)
+        .get("rollback")
+        .is_some_and(|facts| fact(facts, "pending") == Some("yes"))
+}
+
 /// Читает состояние файрвола. Без прав root оно неизвестно: об этом и
 /// сказано, файрвол не назван выключенным. На сервере ничего не меняет.
 pub(super) fn read(host: &mut dyn Host) -> Result<FirewallState, String> {
+    observe(host).map(|(state, _)| state)
+}
+
+/// Как `read`, и ждёт ли на сервере откат прошлого изменения.
+fn observe(host: &mut dyn Host) -> Result<(FirewallState, bool), String> {
     let surface = look(host)?;
     if surface.installed.is_empty() {
-        return Ok(FirewallState::Absent);
+        return Ok((FirewallState::Absent, false));
     }
     let unknown = |reason, detail| {
-        Ok(FirewallState::Unknown {
+        let state = FirewallState::Unknown {
             installed: surface.installed.clone(),
             reason,
             detail,
-        })
+        };
+        Ok((state, false))
     };
     if let Some((reason, detail)) = host.root_gap()? {
         return unknown(reason, detail);
@@ -213,7 +236,10 @@ pub(super) fn read(host: &mut dyn Host) -> Result<FirewallState, String> {
     let address = surface.server_address.as_deref().unwrap_or_default();
     let output = host.state(&[&mark, address])?;
     match reading(&output, &mark, &surface) {
-        Reading::Read(firewall) => Ok(FirewallState::Read { firewall }),
+        Reading::Read(firewall) => Ok((
+            FirewallState::Read { firewall },
+            rollback_pending(&output, &mark),
+        )),
         Reading::Failed(detail) => unknown(FirewallGap::Failed, detail),
         // Программа была видна пользователю, а root её не нашёл: скрипт
         // не ответил ни одной частью.
@@ -221,10 +247,27 @@ pub(super) fn read(host: &mut dyn Host) -> Result<FirewallState, String> {
     }
 }
 
-/// Файрвол сервера для действия. Если его нет или состояние неизвестно —
-/// отказ с причиной: действовать вслепую нельзя.
+/// Файрвол сервера перед изменением. Если его нет или состояние неизвестно —
+/// отказ с причиной: действовать вслепую нельзя. Отказ и тогда, когда сервер
+/// ещё может отменить прошлое изменение: откат вернул бы правила, записанные
+/// до него, и стёр бы новое.
 pub(super) fn current(host: &mut dyn Host) -> Result<Firewall, String> {
-    match read(host)? {
+    let (state, pending) = observe(host)?;
+    if pending {
+        return Err(FirewallFailure::new(FirewallReason::RollbackPending).into_error());
+    }
+    known(state)
+}
+
+/// Файрвол сервера, даже если прошлое изменение ещё может быть отменено: для
+/// чтения после изменения и для выключения.
+pub(super) fn latest(host: &mut dyn Host) -> Result<Firewall, String> {
+    known(read(host)?)
+}
+
+/// Прочитанный файрвол или отказ с причиной, по которой его нет.
+fn known(state: FirewallState) -> Result<Firewall, String> {
+    match state {
         FirewallState::Read { firewall } => Ok(*firewall),
         FirewallState::Unknown { reason, detail, .. } => {
             Err(FirewallFailure::from_gap(reason, &detail).into_error())
@@ -515,5 +558,24 @@ mod tests {
             ..Fake::ufw()
         };
         assert_eq!(read(&mut broken).unwrap_err(), "connection lost");
+    }
+
+    /// Сбой `ufw status` — это «неизвестно», а не «выключен». Если при этом
+    /// работает firewalld, показан он.
+    #[test]
+    fn a_failed_status_is_not_a_firewall_that_is_off() {
+        let surface = surface("ufw\nconnection 192.0.2.1 5000 192.0.2.2 22\n", 22);
+        let failed = "MARK ufw\nversion 0.36.2\nincoming deny\nMARK ufw-rules\nMARK ufw-failed\nERROR: problem running iptables\n";
+        assert_eq!(
+            reading(failed, "MARK", &surface),
+            Reading::Failed("ERROR: problem running iptables".to_string())
+        );
+        let running = format!(
+            "{failed}MARK firewalld\nrunning yes\nzone public\nzones public\nMARK firewalld-runtime\npublic\n  target: default\nMARK firewalld-permanent\npublic\n  target: default\n"
+        );
+        assert!(matches!(
+            reading(&running, "MARK", &surface),
+            Reading::Read(firewall) if firewall.provider == FirewallProvider::Firewalld && firewall.enabled
+        ));
     }
 }

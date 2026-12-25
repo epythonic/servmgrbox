@@ -62,7 +62,7 @@ expect "ufw itself leaves the allow in place" "$RULES" "$(added)"
 out=$(sh $S rule ufw 30 3 delete allow 8080/tcp 3 prepend deny 8080/tcp); rc=$?
 dir=${out#armed }
 expect "the allow became a deny that stands first" "0 ufw deny 8080/tcp;ufw allow 22/tcp;ufw allow from 10.0.0.0/8 to any port 5432 proto tcp;" "$rc $(added)"
-out=$(sh $S rollback "$dir" ufw rule); rc=$?
+out=$(sh $S rollback "$dir"); rc=$?
 expect "rollback" "0 rolled-back" "$rc $out"
 expect "the allow is back" "$RULES" "$(added)"
 expect "for IPv4 and IPv6" "1 1" "$(ufw status | grep -c '^8080/tcp  *ALLOW') $(ufw status | grep -c '^8080/tcp (v6)  *ALLOW')"
@@ -70,11 +70,11 @@ expect "the firewall stayed on" active "$(state)"
 expect "no rollback directory is left" 0 "$(dirs)"
 
 echo "4. a rollback never turns the firewall off, whatever the directory"
-out=$(sh $S rollback /run/servmgrbox-firewall-AAAAAA ufw rule); rc=$?
-expect "a directory that is gone" "0 rolled-back" "$rc $out"
+out=$(sh $S rollback /run/servmgrbox-firewall-AAAAAA); rc=$?
+expect "a directory that is gone" "11 gone" "$rc $out"
 expect "the firewall stayed on" active "$(state)"
-out=$(sh $S rollback /etc/ufw ufw rule); rc=$?
-expect "a directory that is not ours" "0 rolled-back" "$rc $out"
+out=$(sh $S rollback /etc/ufw); rc=$?
+expect "a directory that is not ours" "11 gone" "$rc $out"
 expect "the rules are untouched" "$RULES" "$(added)"
 
 echo "5. a rule that ufw refuses changes nothing"
@@ -100,7 +100,7 @@ expect "the rules are untouched" "$RULES" "$(added)"
 expect "no rollback is armed" 0 "$(dirs)"
 
 echo "7. arguments are checked before anything is done"
-for arguments in "rule ufw x 2 allow 1" "rule ufw 30" "rule ufw 30 allow 1" "rule ufw 30 3 allow 1" "rule ufw 30 0" "rule ufw 30 2 allow 1 5 allow 2" "rule nft 30 2 allow 1" "rule firewalld 30 public frob port 1/tcp" "rule firewalld 30 pub/lic add port 1/tcp" "rule firewalld 30 public add zone x" "rule firewalld 30 public add port"; do
+for arguments in "rule ufw x 2 allow 1" "rule ufw 30" "rule ufw 30 allow 1" "rule ufw 30 3 allow 1" "rule ufw 30 0" "rule ufw 30 2 allow 1 5 allow 2" "rule nft 30 2 allow 1" "rule firewalld 30 public frob port 1/tcp" "rule firewalld 30 pub/lic add port 1/tcp" "rule firewalld 30 public add zone x" "rule firewalld 30 public add port" "rule firewalld 0 public add port 1/tcp"; do
   # shellcheck disable=SC2086
   sh $S $arguments >/dev/null 2>&1; rc=$?
   expect "[$arguments]" 12 $rc
@@ -123,6 +123,51 @@ expect "exit status" 16 $rc
 expect "the reason is reported" yes "$(grep -q 'longer than the rollback deadline' /tmp/err && echo yes || cat /tmp/err)"
 expect "the rules are back by the time the script answers" "$RULES" "$(added)"
 expect "and loaded, for IPv4 and IPv6" 2 "$(loaded 8080/tcp)"
+expect "no rollback directory is left" 0 "$(dirs)"
+
+echo "9. a confirmation whose answer was lost is not mistaken for a rollback"
+fresh
+out=$(sh $S rule ufw 30 3 prepend deny 9090/tcp); dir=${out#armed }
+sh $S confirm "$dir" >/dev/null
+out=$(sh $S confirm "$dir"); rc=$?
+expect "asked again, it only says that the directory is gone" "10 expired" "$rc $out"
+out=$(sh $S rollback "$dir"); rc=$?
+expect "so does the rollback" "11 gone" "$rc $out"
+expect "and the confirmed rule stays" "ufw deny 9090/tcp;$RULES" "$(added)"
+
+echo "10. a rollback that fails is tried again by the server"
+fresh
+cat >/stub/ufw <<'STUB'
+#!/bin/sh
+# Подставной ufw: пока есть /stub/broken, загрузка правил отказывает.
+[ "$1" = reload ] && [ -e /stub/broken ] && { echo "ERROR: problem running iptables" >&2; exit 1; }
+exec /usr/sbin/ufw "$@"
+STUB
+chmod +x /stub/ufw
+kernel() { iptables -S ufw-user-input 2>/dev/null | grep -c -- "--dport 9090 -j DROP"; }
+out=$(PATH=/stub:$PATH sh $S rule ufw 2 3 prepend deny 9090/tcp); dir=${out#armed }
+expect "the deny is loaded" 1 "$(kernel)"
+: >/stub/broken
+out=$(PATH=/stub:$PATH sh $S rollback "$dir" 2>/tmp/err); rc=$?
+expect "the failure is not called a rollback" "17" "$rc$out"
+sleep 4
+expect "past the deadline the copy of the rules is still there" yes "$([ -f "$dir/user.rules" ] && echo yes)"
+rm -f /stub/broken
+sleep 5
+expect "the server put the rules back by itself" "$RULES 0" "$(added) $(kernel)"
+expect "no rollback directory is left" 0 "$(dirs)"
+
+echo "11. several commands without a deadline are all done or none"
+fresh
+ufw disable >/dev/null
+out=$(sh $S rule ufw 0 3 delete allow 8080/tcp 3 prepend deny 8080/tcp); rc=$?
+expect "both are done" "0 done ufw deny 8080/tcp;ufw allow 22/tcp;ufw allow from 10.0.0.0/8 to any port 5432 proto tcp;" "$rc $out $(added)"
+expect "nothing is left waiting" 0 "$(dirs)"
+fresh
+ufw disable >/dev/null
+out=$(sh $S rule ufw 0 3 delete allow 22/tcp 3 frobnicate deny 22/tcp 2>/dev/null); rc=$?
+expect "the second is refused and the first is undone" "16 $RULES" "$rc$out $(added)"
+expect "the firewall stays off" inactive "$(state)"
 expect "no rollback directory is left" 0 "$(dirs)"
 
 ufw --force reset >/dev/null 2>&1
