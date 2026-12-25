@@ -214,19 +214,71 @@ export interface DiskExplorerSnapshot {
   dockerUsage?: DockerDiskUsage;
 }
 
+/** Состояние процесса; `waiting` — ждёт диска или сети и до конца ожидания не замечает даже KILL. */
+export type ProcessState = "running" | "sleeping" | "waiting" | "stopped" | "zombie" | "idle" | "other";
+
+/** Процесс сервера. Узнаётся по паре «номер, время запуска». */
 export interface ProcessInfo {
   pid: number;
-  user: string;
-  cpuPercent: number;
-  memoryPercent: number;
-  rssBytes: number;
-  runtimeSeconds: number;
-  command: string;
+  /** Время запуска в тиках от включения сервера. */
+  startedTicks: number;
+  parent: number;
+  name: string;
+  /** Начало командной строки; `null`, если её нет или ей нельзя верить. */
+  command: string | null;
+  userId: number;
+  /** Имя пользователя; `null`, если сервер его не знает. */
+  user: string | null;
+  state: ProcessState;
+  /** Поток ядра. */
+  kernel: boolean;
+  threads: number;
+  /** Сколько тиков процессора процесс занял с запуска. */
+  cpuTicks: number;
+  /** То же полсекунды назад, если счётчики читались дважды. */
+  earlierCpuTicks: number | null;
+  /** Занятая память вместе с общей; у потоков ядра её нет. */
+  memoryBytes: number | null;
+  /** Через процесс идёт это подключение. */
+  guardsAccess: boolean;
 }
 
-export interface Page<T> {
-  items: T[];
-  hasMore: boolean;
+/** Процессы сервера и то, без чего их счётчики ничего не значат. */
+export interface ProcessList {
+  processes: ProcessInfo[];
+  /** Время работы сервера в секундах, когда прочитаны счётчики. */
+  uptimeSeconds: number;
+  /** То же для `earlierCpuTicks`. */
+  earlierUptimeSeconds: number | null;
+  ticksPerSecond: number;
+  cores: number | null;
+  memoryTotalBytes: number | null;
+  /** Сервер показывает пользователю только его собственные процессы. */
+  ownOnly: boolean;
+}
+
+/** Сведения о процессе, которых нет в списке; `null` — нет или не видно. */
+export interface ProcessDetails {
+  /** Полная командная строка. */
+  command: string | null;
+  folder: string | null;
+  program: string | null;
+  unit: SystemdUnit | null;
+  container: { engine: "docker" | "podman"; id: string } | null;
+}
+
+/** Чем закончилось завершение: `running` — через три секунды процесс ещё работает. */
+export type SignalOutcome = "ended" | "running" | "zombie";
+
+/** Почему сигнал не отправлен. */
+export type ProcessReason = "gone" | "zombie" | "init" | "kernel" | "cutsAccess" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в действии с процессом. */
+export interface ProcessFailure {
+  kind: "processFailed";
+  reason: ProcessReason;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
 }
 
 /** Загружен ли юнит службы и почему нет. */

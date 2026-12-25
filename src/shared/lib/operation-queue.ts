@@ -33,7 +33,8 @@ export type OperationKind = "read" | "action" | "long";
 export const operationKinds = {
   connect_server: "read",
   get_overview: "read",
-  get_processes: "read",
+  list_processes: "read",
+  read_process: "read",
   signal_process: "action",
   list_services: "read",
   read_service: "read",

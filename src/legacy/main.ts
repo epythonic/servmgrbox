@@ -22,8 +22,6 @@ import type {
   CredentialStatus,
   DiskExplorerSnapshot,
   LargestDirectory,
-  Page,
-  ProcessInfo,
   ServerCapabilities,
   ServerProfile,
   ServerSaveResult,
@@ -45,7 +43,7 @@ let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConf
 let activeServerId: string | null = null;
 // До первого показа раздела значение ничего не значит: старый код показывает
 // только то, что назвал каркас.
-let activeView: View = "processes";
+let activeView: View = "disk";
 let loading = true;
 let errorMessage = "";
 let modal: ModalKind = null;
@@ -81,7 +79,6 @@ let hostKeyWaiter: Promise<boolean> | null = null;
 let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
 let credentialSettingsError = "";
 let credentialSettingsNotice = "";
-let processes: ProcessInfo[] = [];
 let diskSnapshot: DiskExplorerSnapshot | null = null;
 let diskTab: DiskTab = "mounts";
 let diskVarLog: LargestDirectory[] | null = null;
@@ -95,7 +92,6 @@ let securitySnapshot: SecuritySnapshot | null = null;
 /** Вывод последнего действия «Обслуживания». */
 let commandResults: ActionOutput[] = [];
 let shouldScrollToCommandResults = false;
-let processesHasMore = false;
 let refreshTimer: number | undefined;
 let terminalTabs: TerminalTab[] = [];
 let activeTerminalTabId: string | null = null;
@@ -113,7 +109,6 @@ let viewTransition: { serverId: string; view: View; version: number } | null = n
 let renderedLocation = "";
 const viewScrollPositions = new Map<string, number>();
 
-const PROCESS_PAGE_SIZE = 100;
 const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
 
 function renderLogLineOptions(selected: number): string {
@@ -259,10 +254,6 @@ function clearRefreshTimer(): void {
   refreshTimer = undefined;
 }
 
-function resetPaginationState(): void {
-  processesHasMore = false;
-}
-
 function createLogViewer(target: LogTarget, lines: number): LogViewerState {
   return { target, text: "", lines, since: "", query: "", severity: "all", following: false, status: "idle" };
 }
@@ -365,7 +356,6 @@ function renderConnectedContent(): string {
   if (!server) return "";
   const titles: Record<View, [string, string]> = {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
-    processes: ["Processes", "See what is using the machine right now."],
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     logs: ["System logs", "The recent story behind what is happening."],
     administration: ["Administration", "Security posture and maintenance."],
@@ -382,7 +372,6 @@ function renderView(): string {
 function renderViewBody(): string {
   switch (activeView) {
     case "terminal": return renderTerminal();
-    case "processes": return renderProcesses();
     case "disk": return renderDisk();
     case "logs": return renderLogs();
     case "administration": return renderAdministration();
@@ -403,24 +392,10 @@ function renderError(): string {
   return renderErrorView(errorMessage);
 }
 
-function renderCollectionFooter(hasMore: boolean, loaded: number, noun: string): string {
-  if (!hasMore) return loaded ? `<div class="collection-footer"><span>All ${loaded} ${noun} loaded</span></div>` : "";
-  return `<div class="collection-footer"><span>${loaded} ${noun} loaded</span><button class="button button-quiet small-button" data-action="load-more" ${activeOperation() ? "disabled" : ""}>${activeOperation() ? "Loading…" : `Load more ${noun}`}</button></div>`;
-}
-
 function renderTerminal(): string {
   const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
   const tabs = activeTerminalTabs();
   return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Command" : "SSH"} session closed` : current.command ? "Command · xterm" : "Interactive SSH · xterm"}</span>${current.closed && !current.once ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
-}
-
-function renderProcesses(): string {
-  const rows = processes;
-  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Live process table</div><h2>${rows.length} processes loaded</h2><p>Refreshes every 5 seconds · sorted by CPU</p></div><div class="table-head-actions"><span class="status-badge status-live"><i></i>Auto refresh</span><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div></div><div class="table-scroll"><table><thead><tr><th>PID</th><th>Process / user</th><th>CPU</th><th>Memory</th><th>RSS</th><th>Runtime</th><th></th></tr></thead><tbody>${rows.length ? rows.map(renderProcessRow).join("") : `<tr><td colspan="7"><div class="empty-table">No processes were returned.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(processesHasMore, rows.length, "processes")}</section>`;
-}
-
-function renderProcessRow(process: ProcessInfo): string {
-  return `<tr><td><span class="mono muted-text">${process.pid}</span></td><td><div class="process-name"><strong title="${escapeHtml(process.command)}">${escapeHtml(process.command)}</strong><small>${escapeHtml(process.user)}</small></div></td><td><span class="metric-number ${process.cpuPercent > 70 ? "hot" : ""}">${process.cpuPercent.toFixed(1)}%</span></td><td><span class="metric-number">${process.memoryPercent.toFixed(1)}%</span></td><td class="muted-text">${formatBytes(process.rssBytes)}</td><td class="muted-text">${formatDuration(process.runtimeSeconds)}</td><td><div class="row-actions"><button class="row-action" data-process-action="term" data-pid="${process.pid}" title="Send SIGTERM">${icon("stop")}</button><button class="row-action danger" data-process-action="kill" data-pid="${process.pid}" title="Force kill">${icon("close")}</button></div></td></tr>`;
 }
 
 function parentPath(path: string): string { const value = path.replace(/\/$/, ""); const parent = value.slice(0, value.lastIndexOf("/")); return parent || "/"; }
@@ -880,7 +855,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-quick-action]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-quick-action]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -938,13 +913,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     }
     return;
   }
-  if (target.dataset.processAction) {
-    const pid = Number(target.dataset.pid);
-    const force = target.dataset.processAction === "kill";
-    const proceed = await confirm(`${force ? "Force kill" : "Stop"} process ${pid}?`, { title: "Confirm process action", kind: "warning" });
-    if (proceed) await runProcessAction(pid, force);
-    return;
-  }
   if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
   const action = target.dataset.action;
   if (!action) return;
@@ -960,7 +928,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "trust-host-key": finishHostKeyPrompt(true); break;
     case "save-and-test": { const form = root.querySelector<HTMLFormElement>('form[data-form="server"]'); if (form) await saveServerForm(form, true); break; }
     case "refresh": await loadActiveView(false, true); break;
-    case "load-more": await loadMoreActiveView(); break;
     case "retry": errorMessage = ""; await loadActiveView(false, true); break;
     case "new-terminal": await openNewTerminal(); break;
     case "reconnect-terminal": await reconnectTerminal(); break;
@@ -1079,10 +1046,8 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     await closeInteractiveSessions();
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
     forgetAllConnections();
-    processes = [];
     logContainers = null;
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-    resetPaginationState();
     errorMessage = "";
     credentialSettingsError = "";
     credentialSettingsNotice = "Master password changed. All saved credentials were re-encrypted with the new password.";
@@ -1110,10 +1075,8 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     await invoke("reset_credentials", { masterPassword: password });
     forgetAllConnections();
     credentialStatus = { configured: false, unlocked: false };
-    processes = [];
     logContainers = null;
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-    resetPaginationState();
     errorMessage = "";
     credentialSettingsError = "";
     credentialSettingsNotice = "All saved credentials were deleted. Your server profiles are still here.";
@@ -1261,7 +1224,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 
 /** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
 function clearServerData(): void {
-  processes = [];
   logContainers = null;
   discoveredLogFiles = [];
   diskSnapshot = null;
@@ -1270,7 +1232,6 @@ function clearServerData(): void {
   errorMessage = "";
   logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
   clearCommandResults();
-  resetPaginationState();
   viewTransition = null;
   clearRefreshTimer();
 }
@@ -1387,11 +1348,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
     await openSession(serverId);
     if (!viewRequestIsCurrent(serverId, view, version)) return;
     switch (view) {
-      case "processes": {
-        const nextProcesses = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: Math.max(PROCESS_PAGE_SIZE, processes.length) });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        processes = nextProcesses.items; processesHasMore = nextProcesses.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 5_000); break;
-      }
       case "disk": {
         const nextSnapshot = await invokeCommand<DiskExplorerSnapshot>("get_disk_snapshot", { serverId });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
@@ -1444,29 +1400,6 @@ async function loadAdministrationTab(expectedServerId = activeServerId, expected
     if (administrationTab === "security") securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
     if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) render();
   } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
-}
-
-async function loadMoreActiveView(): Promise<void> {
-  if (!activeServerId || activeOperation()) return;
-  const serverId = activeServerId;
-  const view = activeView;
-  const version = navigationVersion;
-  try {
-    switch (view) {
-      case "processes": {
-        const next = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: processes.length + PROCESS_PAGE_SIZE });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        processes = next.items; processesHasMore = next.hasMore; break;
-      }
-      default: return;
-    }
-    render();
-  } catch (error) { setError(error); }
-}
-
-async function runProcessAction(pid: number, force: boolean): Promise<void> {
-  if (!activeServerId) return;
-  try { await invokeCommand("signal_process", { serverId: activeServerId, pid, force }); await loadActiveView(); } catch (error) { setError(error); }
 }
 
 /** Читает имена контейнеров для выбора журнала. Имя, которое уже выбрано, остаётся, если такой контейнер есть. */

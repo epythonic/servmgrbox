@@ -19,6 +19,7 @@ import FilesScreen from "@/features/files/FilesScreen.vue";
 import FirewallScreen from "@/features/firewall/FirewallScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import PackagesScreen from "@/features/packages/PackagesScreen.vue";
+import ProcessesScreen from "@/features/processes/ProcessesScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
 import SocketsScreen from "@/features/sockets/SocketsScreen.vue";
 import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
@@ -28,6 +29,7 @@ import type { SectionId } from "@/shared/sections";
 
 const screens: Partial<Record<SectionId, Component>> = {
   overview: OverviewScreen,
+  processes: ProcessesScreen,
   files: FilesScreen,
   services: ServicesScreen,
   cron: CronScreen,

@@ -97,7 +97,6 @@
     .panel-note { color: var(--faint); font-size: 12.5px; }
     .status-badge { display: inline-flex; align-items: center; gap: 7px; min-height: 27px; padding: 0 9px; border-radius: 999px; color: var(--muted); background: var(--canvas-deep); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
     .status-badge.status-good { color: var(--sage); background: var(--sage-soft); }
-    .status-badge.status-live { color: var(--coral-dark); background: var(--coral-soft); }
     .machine-details { display: grid; grid-template-columns: repeat(3, 1fr); gap: 13px; margin-top: 25px; padding: 15px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
     .machine-details span, .machine-details strong { display: block; }
     .machine-details span { margin-bottom: 6px; color: var(--faint); font-size: 12.5px; }
@@ -115,7 +114,6 @@
     .disk-percent { color: var(--muted); font: 600 13px/1 var(--mono); text-align: right; }
     .empty-mini { padding: 25px 0 6px; color: var(--faint); font-size: 13px; }
     .table-panel { overflow: hidden; }
-    .table-head-actions { display: flex; align-items: center; gap: 9px; }
     .table-scroll { width: 100%; overflow-x: auto; }
     .table-scroll table { width: 100%; min-width: 740px; border-collapse: collapse; }
     .table-scroll th { padding: 11px 18px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); color: var(--faint); font-size: 12px; font-weight: 700; letter-spacing: .1em; text-align: left; text-transform: uppercase; white-space: nowrap; }
@@ -139,7 +137,6 @@
     .state-label.good { color: var(--sage); }
     .state-label.bad { color: var(--err); }
     .state-label.muted { color: var(--muted); }
-    .collection-footer { min-height: 58px; display: flex; align-items: center; justify-content: center; gap: 14px; padding: 10px 18px; border-top: 1px solid var(--line); color: var(--faint); background: color-mix(in srgb, var(--canvas) 42%, transparent); font-size: 12.5px; }
     .collection-loading { min-height: 260px; display: flex; align-items: center; justify-content: center; gap: 11px; border: 1px solid var(--line); border-radius: 14px; color: var(--muted); background: var(--paper); font-size: 13px; }
     .terminal-workspace { min-height: calc(100vh - 260px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid #234539; border-radius: 16px; background: #0b1f1a; box-shadow: var(--shadow); }
     .terminal-toolbar { min-height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-bottom: 1px solid #234539; background: #10291f; }
@@ -197,7 +194,6 @@
     .network-stat strong, .network-stat span { display: block; }
     .network-stat strong { font: 600 21px/1 var(--font); }
     .network-stat span:not(.stat-icon) { margin-top: 4px; color: var(--faint); font-size: 12.5px; }
-    .process-inline { max-width: 300px; display: block; overflow: hidden; color: var(--muted); font: 12.5px var(--mono); text-overflow: ellipsis; white-space: nowrap; }
     .log-path-field { min-width: min(280px, 38vw); flex: 1 1 220px; }
     .log-location-field { min-width: 165px; }
     .log-live-state { height: 35px; display: inline-flex; align-items: center; gap: 6px; padding: 0 3px; color: var(--faint); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }

@@ -462,8 +462,8 @@
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_processes = () => { throw error; };
-      await openSection("processes");
+      fake.next.get_disk_snapshot = () => { throw error; };
+      await openSection("disk");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -483,11 +483,11 @@
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_processes = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_disk_snapshot = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => text(".table-panel").includes("processes loaded"), "the list of processes");
+    await until(() => $("[data-disk-tab]") && idle(), "the disk usage");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -495,7 +495,7 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_processes = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_disk_snapshot = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
@@ -750,12 +750,12 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_processes");
-    fake.next.get_processes = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("processes");
+    fake.hold("get_disk_snapshot");
+    fake.next.get_disk_snapshot = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("disk");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_processes");
+    fake.release("get_disk_snapshot");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
@@ -1108,8 +1108,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_processes = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("processes");
+    fake.next.get_disk_snapshot = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("disk");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -4202,8 +4202,143 @@
     page.close();
   }
 
+  /** Процессы: список, нагрузка, поиск, сведения, завершение, отказы и смена сервера. */
+  async function processesScenarios() {
+    const page = await openFrame("processes", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-processes="${name}"]`;
+    const row = (name) => `[data-processes-row="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const names = () => page.texts(`${at("name")} .text`).join();
+    const cell = (name, column) => flat(`${row(name)} ${at(column)}`);
+    const fact = (name) => flat(`[data-processes-fact="${name}"]`);
+    const signals = () => server.argsOf("signal_process");
+    const question = () => page.text('[data-shell="confirm"]').replace(/\s+/g, " ");
+    const yes = () => page.click('[data-shell="confirm-yes"]');
+    const no = () => page.click('[data-shell="confirm-no"]');
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+
+    // Не прочитано — не «процессов нет».
+    server.next.list_processes = () => { throw { kind: "message", message: "<b>proc</b> is not readable" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("processes: a failed reading is not an empty list", page.text(at("failed")).includes("<b>proc</b>") && page.count(at("empty")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("sshd")) === 1, "the processes");
+    await calm();
+    check("processes: the first reading already knows the load, the largest is first", names().startsWith("nginx,nginx") && cell("nginx", "cpu") === "90%" && server.argsOf("list_processes").at(-1).twice === true, `${names()} ${cell("nginx", "cpu")}`);
+    check("processes: a name and a command are plain text", page.count(`${row("<b>odd</b> app")} b`) === 0 && flat(row("<b>odd</b> app")).includes("<i>odd</i> --flag"), flat(row("<b>odd</b> app")));
+    check("processes: what the server did not tell is not a zero", cell("defunct", "memory") === "no data" && cell("<b>odd</b> app", "user") === "1234", `${cell("defunct", "memory")} ${cell("<b>odd</b> app", "user")}`);
+    check("processes: the scale and the cores are explained", flat(at("scale")).includes("100% is one core") && flat(at("scale")).includes("400%") && flat(at("headline")) === "6 processes", `${flat(at("headline"))} ${flat(at("scale"))}`);
+    check("processes: kernel threads are hidden and counted", page.count(row("kthreadd")) === 0 && flat(at("kernel")) === "Kernel threads (1)", flat(at("kernel")));
+    await page.click(at("kernel"));
+    check("processes: and can be shown", page.count(row("kthreadd")) === 1);
+    await page.click(at("kernel"));
+
+    // Следующее чтение сравнивается с этим.
+    for (const one of server.processes.processes) { one.earlierCpuTicks = null; if (one.pid === 81) one.cpuTicks += 500; }
+    server.processes.uptimeSeconds += 5;
+    await refresh();
+    check("processes: the next load is counted since the reading before", cell("nginx", "cpu") === "100%" && server.argsOf("list_processes").at(-1).twice === false, cell("nginx", "cpu"));
+
+    // Порядок и поиск.
+    await page.click('[data-processes-sorting="memory"]');
+    check("processes: the order follows the choice", names().startsWith("<b>odd</b> app,nginx") && names().endsWith("defunct"), names());
+    await page.fill(at("search"), "www-data");
+    check("processes: the search looks for the user too", names() === "nginx", names());
+    await page.fill(at("search"), "zzz");
+    check("processes: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+
+    // Сведения.
+    await page.click(`${row("nginx")}`);
+    await calm();
+    check("processes: the details name the unit, the folder and the children", fact("unit") === "nginx.service" && fact("program") === "/usr/sbin/nginx" && fact("children") === "1" && page.text(at("command")).includes("daemon on"), `${fact("unit")} ${fact("program")} ${fact("children")}`);
+    server.processes.processes.reverse();
+    await page.click('[data-processes-sorting="name"]');
+    await refresh();
+    check("processes: the choice stays with the process when the list moves", page.text(at("selected")) === "nginx (80)", page.text(at("selected")));
+
+    // Завершение.
+    await page.click(at("end"));
+    check("processes: the question names the process, the user and the unit", ["nginx (80)", "user root", "nginx.service", "TERM"].every((part) => question().includes(part)), question());
+    await no();
+    await calm();
+    check("processes: without consent nothing is sent", signals().length === 0);
+    server.next.signal_process = () => "running";
+    await page.click(at("end"));
+    await yes();
+    await calm();
+    check("processes: a deaf process is told to be running, and forcing is offered", page.text(at("notice")).includes("still running") && page.count(at("kill")) === 1 && signals().at(-1).force === false && signals().at(-1).startedTicks === 1080, page.text(at("notice")));
+    await page.click(at("kill"));
+    check("processes: forcing asks on its own", question().includes("KILL"), question());
+    await yes();
+    await calm();
+    check("processes: the ended process stays on the page as ended", page.text(at("notice")).includes("has ended") && page.count(at("ended")) === 1 && page.count(at("end")) === 0 && signals().at(-1).force === true, page.text(at("notice")));
+
+    // Номер занял другой процесс, пока был открыт вопрос.
+    await page.click(row("<b>odd</b> app"));
+    await calm();
+    await page.click(at("end"));
+    server.processes.processes = server.processes.processes.map((one) => (one.pid === 90 ? { ...one, name: "newcomer", startedTicks: 99999 } : one));
+    await yes();
+    await calm();
+    check("processes: a signal does not go to the one who took the number", page.text(at("notice")).includes("no such process") && page.count(row("newcomer")) === 1, page.text(at("notice")));
+
+    // Кому сигнал не положен.
+    await page.click(row("systemd"));
+    await calm();
+    check("processes: the first process cannot be ended", page.text(at("untouchable")).includes("first process") && page.count(at("end")) === 0, page.text(at("untouchable")));
+    await page.click(row("defunct"));
+    await calm();
+    check("processes: a zombie is explained, not killed", page.text(at("untouchable")).includes("already ended") && page.count(at("kill")) === 0, page.text(at("untouchable")));
+    await page.click(row("sshd"));
+    await calm();
+    await page.click(at("end"));
+    check("processes: the way of the connection is asked about as dangerous", question().includes("lose access") && page.attr('[data-shell="confirm-no"]', "class").includes("primary"), `${question()} ${page.attr('[data-shell="confirm-no"]', "class")}`);
+    server.next.signal_process = () => { throw { kind: "message", message: "socket closed" }; };
+    await yes();
+    await calm();
+    check("processes: a lost connection leaves the outcome unknown", signals().at(-1).accessLossAccepted === true && page.text(at("notice")).includes("not known whether"), page.text(at("notice")));
+    server.next.signal_process = () => { throw { kind: "processFailed", reason: "passwordRejected", detail: "" }; };
+    await page.click(row("newcomer"));
+    await calm();
+    await page.click(at("end"));
+    await yes();
+    await calm();
+    check("processes: a refused password is named", page.text(at("notice")).includes("did not accept the saved password"), page.text(at("notice")));
+
+    // Чужих процессов не видно.
+    server.processes.ownOnly = true;
+    await refresh();
+    check("processes: hidden foreign processes are told", page.text(at("truncated")).includes("only their own"), page.text(at("truncated")));
+
+    // Другой сервер: ни чужих строк, ни чужого выбора.
+    server.hold("list_processes");
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    server.release("list_processes");
+    server.processes.processes = [server.process(5, "busybox")];
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-processes-server="s2"]') === 1 && page.count(row("busybox")) === 1, "the second server");
+    check("processes: another server shows only its own", names() === "busybox" && page.count(at("selection")) === 0, names());
+
+    // Служба процесса открывается в своём разделе.
+    await page.click('[data-tab="s1"]');
+    server.processes.processes = [server.process(80, "nginx")];
+    await until(() => page.count(at("refresh")) === 1, "the first server");
+    await refresh();
+    await page.click(row("nginx"));
+    await calm();
+    await page.click(at("open-service"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    check("processes: the unit opens among the services", page.value('[data-services="search"]') === "nginx.service", page.value('[data-services="search"]'));
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

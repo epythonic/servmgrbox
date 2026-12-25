@@ -91,9 +91,9 @@ describe("reads", () => {
     const first = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
     const other = queue.run("read_sockets", { serverId: "a" }, { slot: "side" });
     const free = queue.run("get_logs", { serverId: "a" });
-    const second = queue.run("get_processes", { serverId: "a" }, { slot: "screen" });
+    const second = queue.run("list_processes", { serverId: "a" }, { slot: "screen" });
     expect(cancelled).toEqual(["op-1"]);
-    expect(states()).toEqual(["read_sockets:running", "get_logs:running", "get_processes:running"]);
+    expect(states()).toEqual(["read_sockets:running", "get_logs:running", "list_processes:running"]);
     expect(calls[0]?.wanted()).toBe(false);
 
     calls[0]?.answer("late");

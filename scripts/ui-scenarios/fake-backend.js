@@ -59,6 +59,9 @@
     cron: { clock: "2026-12-24T12:00:00+03:00", program: "debian", daemon: "running", jobs: [], userFailure: null, unread: [], cut: [] },
     /** Сохранённые команды и то, чем они кончаются на «сервере», по имени; чего здесь нет, то выполнено. */
     commands: [],
+    /** Ответ чтения процессов и сведения о них по номеру. */
+    processes: { processes: [], uptimeSeconds: 1000, earlierUptimeSeconds: null, ticksPerSecond: 100, cores: 4, memoryTotalBytes: 8 * 1024 ** 3, ownOnly: false },
+    processDetails: {},
     commandRuns: {},
     /** Что вернёт окно выбора файлов; `null` — пользователь закрыл окно. */
     picked: null,
@@ -222,6 +225,20 @@
         owner("tcp 127.0.0.1 5432", "postgres", [99]), owner("tcp :: 7777", "systemd", [1]), owner("tcp 0.0.0.0 8080", "docker-proxy", [88], "docker.service"),
       ];
       fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other", ports: ["127.0.0.1:18080->80/tcp"] }];
+    },
+    /** Процессы: служба, глухой, sshd подключения, поток ядра, зомби и с именем, похожим на разметку. */
+    processes: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "processes" }, { serverId: "s2", section: "processes" }], activeServerId: "s1" };
+      fake.processes.processes = [
+        fake.process(1, "systemd", { parent: 0, command: "/sbin/init" }),
+        fake.process(2, "kthreadd", { parent: 0, kernel: true, memoryBytes: null }),
+        fake.process(70, "sshd", { command: "sshd: admin [priv]", guardsAccess: true }),
+        fake.process(80, "nginx", { command: "nginx: master process /usr/sbin/nginx", cpuTicks: 500, earlierCpuTicks: 455, memoryBytes: 80 * 1024 ** 2 }),
+        fake.process(81, "nginx", { parent: 80, command: "nginx: worker process", user: "www-data", userId: 33, cpuTicks: 100, earlierCpuTicks: 95 }),
+        fake.process(90, "<b>odd</b> app", { command: "<i>odd</i> --flag", user: null, userId: 1234, memoryBytes: 2 * 1024 ** 3 }),
+        fake.process(95, "defunct", { state: "zombie", memoryBytes: null }),
+      ];
+      fake.processDetails[80] = { command: "nginx: master process /usr/sbin/nginx -g daemon on;", folder: "/", program: "/usr/sbin/nginx", unit: { name: "nginx.service", user: false }, container: null };
     },
     /** Команды: своя, общая, от root с вопросом и с именем, похожим на разметку. */
     commands: () => {
@@ -389,6 +406,11 @@
   /** Сохранённая команда сервера `s1`. */
   fake.command = (id, name, command, change = {}) => ({ id, serverId: "s1", name, command, asRoot: false, ask: false, ...change });
   /** Вывод команды, которая сейчас выполняется. */
+  /** Процесс списка. */
+  fake.process = (pid, name, change = {}) => ({
+    pid, name, startedTicks: 1000 + pid, parent: 1, command: null, userId: 0, user: "root", state: "sleeping", kernel: false,
+    threads: 1, cpuTicks: 10, earlierCpuTicks: 10, memoryBytes: 1024 ** 2, guardsAccess: false, ...change,
+  });
   fake.print = (text, skipped = 0) => fake.emit("command-output", { operationId: fake.argsOf("run_saved_command").at(-1).operationId, text, skipped });
   /** Отказ туннеля в том виде, в каком его отдаёт бэкенд. */
   fake.tunnelFailure = (reason, change = {}) => ({ reason, field: null, target: "", detail: "", connection: null, ...change });
@@ -825,7 +847,17 @@
       if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
       return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
     },
-    get_processes: () => ({ items: [{ pid: 1, user: "root", cpuPercent: 0.1, memoryPercent: 0.2, rssBytes: 1048576, runtimeSeconds: 60, command: "init" }], hasMore: false }),
+    list_processes: ({ twice }) => structuredClone({ ...fake.processes, earlierUptimeSeconds: twice ? fake.processes.uptimeSeconds - 0.5 : null }),
+    read_process: ({ pid, startedTicks }) => {
+      if (!fake.processes.processes.some((one) => one.pid === pid && one.startedTicks === startedTicks)) throw { kind: "processFailed", reason: "gone", detail: "" };
+      return structuredClone(fake.processDetails[pid] ?? { command: null, folder: null, program: null, unit: null, container: null });
+    },
+    signal_process: ({ pid, startedTicks }) => {
+      const { processes } = fake.processes;
+      if (!processes.some((one) => one.pid === pid && one.startedTicks === startedTicks)) throw { kind: "processFailed", reason: "gone", detail: "" };
+      fake.processes.processes = processes.filter((one) => one.pid !== pid);
+      return "ended";
+    },
     get_tunnels: ({ serverId }) => structuredClone(fake.tunnels.filter((tunnel) => tunnel.serverId === serverId)),
     get_tunnel_states: ({ serverId }) => structuredClone(Object.values(fake.tunnelStates).filter((report) => report.serverId === serverId)),
     // Как настоящий бэкенд: поля проверяются при сохранении, и отказ называет поле.

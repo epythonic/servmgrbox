@@ -18,6 +18,7 @@ import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
 import { describeFirewallFailure } from "../lib/firewall-failure";
 import { describeKeyFailure } from "../lib/key-failure";
+import { describeProcessFailure } from "../lib/process-failure";
 import { describeServiceFailure } from "../lib/service-failure";
 import { whileAsking } from "../lib/open-questions";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
@@ -48,7 +49,7 @@ const gate = createQuestionGate({
 
 /**
  * Текст ошибки для списка операций. У отказа с кодом (файл, служба, контейнер,
- * проект Compose, crontab, SSH-ключи, файрвол) сообщения нет, и слова подставляются
+ * проект Compose, crontab, SSH-ключи, файрвол, процесс) сообщения нет, и слова подставляются
  * здесь. Новый вид отказа без строки здесь показался бы как `[object Object]`.
  */
 function describeError(error: unknown): string {
@@ -73,6 +74,8 @@ function describeError(error: unknown): string {
   if (account.coded) return joined(t(account.key, account.params), account.detail);
   const packages = describePackageFailure(error);
   if (packages.coded) return joined(t(packages.key, packages.params), packages.detail);
+  const process = describeProcessFailure(error);
+  if (process.coded) return joined(t(process.key, { process: t("processes.failure.it") }), process.detail);
   const command = describeCommandFailure(error);
   return command.coded ? joined(t(command.key), command.detail) : command.detail;
 }

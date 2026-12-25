@@ -13,7 +13,8 @@ export { OperationCancelledError };
 export const remoteOperationLabels = {
   connect_server: "Connecting securely to your server…",
   get_overview: "Updating the overview…",
-  get_processes: "Reading the process list…",
+  list_processes: "Reading the processes…",
+  read_process: "Reading the process…",
   signal_process: "Applying the process action…",
   list_services: "Reading system services…",
   read_service: "Inspecting the service…",
