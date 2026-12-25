@@ -78,12 +78,16 @@ Package        { name, version, architecture, description, held: boolean,
                  upgrade: { version, security: boolean|null } | null }
 PackageChange  install { name } | remove { name } | upgrade { name } | upgradeAll | finish
 PackagePlan    { installs: PlannedPackage[], upgrades: PlannedPackage[], removals: PlannedPackage[],
-                 staying: { name, held }[], approximate: boolean, token: string }
-ChangeOutcome  done | partly { remaining: string[], detail } | continues | unknown
-               + { state: PackageState|null, newSettings: string[] }
+                 staying: { name, held }[], approximate: boolean, accessUnknown: boolean,
+                 downloadBytes: number|null, lines: string[] }
+PackageOutcome done { newSettings: string[]|null }
+             | partly { remaining: string[], detail, newSettings: string[]|null }
+             | continues | unknown { detail }
 ```
 
 `unfinished` и `interrupted` заполняются, только если `work` равно `idle`. При `unknown` (замок прочитать нельзя) экран говорит «возможно, идёт установка», а не «сломано».
+
+Исход не несёт нового состояния: экран перечитывает его сам. `newSettings: null` значит, что ответ сервера потерян и о новых файлах настроек ничего не известно.
 
 ### 3. План
 
@@ -102,12 +106,12 @@ ChangeOutcome  done | partly { remaining: string[], detail } | continues | unkno
 Проверки плана в Rust:
 
 - названный пакет есть среди изменений нужного вида. Для `apk del` это ловит «код 0, но ничего не удалено»: отказ `needed` с именами, и команда без `-s` не запускается, поэтому `world` не портится;
-- при удалении нет установок и обновлений, при «обновить всё» нет удалений;
+- при «обновить всё» нет удалений (`wouldRemove`). План удаления может содержать установки и обновления — например, замену удаляемому, — и они показываются;
 - удаления не задевают защищённые пакеты (решение 4).
 
-Имя проверяется строже прежнего: первая буква или цифра, дальше буквы, цифры, `+`, `-`, `.`, `_`, необязательная архитектура. Имя APT с `-` или `+` на конце принимается, только если пакет с таким именем существует (`g++`), и передаётся с архитектурой (`g++:arm64`), чтобы знак не читался как действие. Перед именами стоит `--`.
+Имя проверяется строже прежнего: первая буква или цифра, дальше буквы, цифры, `+`, `-`, `.`, `_`, необязательная архитектура. Имя APT с `-` или `+` на конце передаётся как есть: APT читает `g++` как имя, если такой пакет существует, а когда он прочёл знак как действие, названного пакета нет среди изменений плана, и план отклоняется (`notFound`). Перед именами стоит `--`.
 
-`token` — строки плана, приведённые к одному виду и порядку.
+`lines` — строки плана, приведённые к одному виду и порядку. Перед изменением план строится заново дважды: бэкендом, чтобы повторить проверки, и самим скриптом изменения, чтобы сверить строки.
 
 ### 4. Защита доступа
 
@@ -119,7 +123,7 @@ ChangeOutcome  done | partly { remaining: string[], detail } | continues | unkno
 
 ### 5. Изменение
 
-`package_change.sh` запускается от root по второму соединению одним скриптом: замок свободен → план заново → сравнение с `token` → отметка о начале → команда. Расхождение — `changed`, занятость — `busy`, и ничего не выполнено.
+`package_change.sh` запускается от root по второму соединению одним скриптом: замок свободен → план заново → сравнение с показанными строками → отметка о начале → команда. Расхождение — `changed`, занятость — `busy`, и ничего не выполнено.
 
 - APT: `DEBIAN_FRONTEND=noninteractive`, `--force-confdef`, `--force-confold`, без `--allow-*`. Между сверкой и командой остаётся доля секунды; `--no-remove` ставится всегда, когда в плане нет удалений.
 - Обновление одного пакета APT: после команды `apt-mark auto` возвращается тем, у кого метка была.
@@ -144,7 +148,7 @@ ChangeOutcome  done | partly { remaining: string[], detail } | continues | unkno
 | `read_packages`, `search_packages`, `read_package`, `plan_package_change`, `check_package_change` | `read` |
 | `refresh_package_lists`, `run_package_change` | `long` |
 
-`PackageFailure` (`package_failure.rs`, `shared/lib/package-failure.ts`): `needsRoot`, `passwordMissing`, `passwordRejected`, `busy { program }`, `changed`, `notFound`, `held`, `needed { by }`, `protected { names }`, `interrupted`, `listsMissing`, `listsUnavailable`, `noSpace`, `unsupported`, `other`. Всё, что можно, выясняется до команды: замок, удержание, существование имени, признаки прерванной работы, свободное место (`df` каталога загрузок против размера из `--print-uris`; если размера нет — без этой проверки).
+`PackageFailure` (`package_failure.rs`, `shared/lib/package-failure.ts`): `needsRoot`, `passwordMissing`, `passwordRejected`, `unsupported`, `busy`, `interrupted`, `changed`, `badName`, `notFound`, `held`, `needed`, `protected`, `wouldRemove`, `noSpace`, `listsUnavailable`, `rejected`; рядом — имена пакетов или программы (`names`). Отсутствие списков — не отказ, а состояние (`listsUpdatedAt: null`). Всё, что можно, выясняется до команды: замок, удержание, существование имени, признаки прерванной работы, свободное место (`df` каталога загрузок против размера из `--print-uris`; если размера нет — без этой проверки).
 
 Обновление списков: APT с `Error-Mode=any`; на APT старше, где этой настройки нет, частичный сбой незаметен, и это записывается ограничением.
 

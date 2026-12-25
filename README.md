@@ -68,7 +68,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Administration</h3>
-      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT packages. Users and groups with an answer whether each user can log in; a change to your own account that would lock you out is undone. UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands.
+      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT and apk packages: the plan is shown before a change, a removal that would cut off access is refused, and the outcome is known even when the connection was lost halfway. Users and groups with an answer whether each user can log in; a change to your own account that would lock you out is undone. UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
@@ -77,7 +77,7 @@ Nothing to install on the servers: SSH is enough.
   </tr>
 </table>
 
-The app detects what each server has and explains what is missing. It is meant for Debian and Ubuntu, Fedora and RHEL, openSUSE, Arch and Alpine; package management works with APT only.
+The app detects what each server has and explains what is missing. It is meant for Debian and Ubuntu, Fedora and RHEL, openSUSE, Arch and Alpine; package management works with APT and apk.
 
 ## How it works
 
@@ -174,6 +174,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests agai
 ./scripts/test-firewall.sh                               # the firewall scripts and the effect of rules, in Docker
 ./scripts/test-accounts.sh                               # the account scripts and real logins, in Docker
 ./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
+./scripts/test-packages.sh                               # the package scripts with real APT and apk, in Docker
 ```
 
 Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`; without `up-docker` the container tests are skipped and say so.
@@ -220,7 +221,8 @@ servmgrbox/
 │   │   ├── overview.rs       # connecting and the overview
 │   │   ├── processes.rs      # processes
 │   │   ├── services.rs       # systemd services
-│   │   ├── packages.rs       # APT packages
+│   │   ├── packages.rs       # APT and apk packages: the list, the plan, a change by the plan, its outcome
+│   │   ├── package_failure.rs # the reason an action on packages was refused
 │   │   ├── containers.rs     # Docker and Podman containers, images, volumes, networks
 │   │   ├── logs.rs           # system, container and file logs
 │   │   ├── ports.rs          # open ports

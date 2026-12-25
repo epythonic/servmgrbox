@@ -68,7 +68,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Administrare</h3>
-      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Chei SSH, cu răspunsul dacă serverul o acceptă pe fiecare. Pachete APT. Utilizatori și grupuri, cu răspunsul dacă fiecare se poate autentifica; o modificare a propriului cont care v-ar bloca accesul este anulată. Reguli UFW și firewalld, unde o modificare care v-ar bloca accesul este anulată, actualizări disponibile, comenzi salvate.
+      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Chei SSH, cu răspunsul dacă serverul o acceptă pe fiecare. Pachete APT și apk: planul este arătat înainte de modificare, o ștergere care v-ar bloca accesul este refuzată, iar rezultatul se află chiar dacă legătura s-a întrerupt la jumătate. Utilizatori și grupuri, cu răspunsul dacă fiecare se poate autentifica; o modificare a propriului cont care v-ar bloca accesul este anulată. Reguli UFW și firewalld, unde o modificare care v-ar bloca accesul este anulată, actualizări disponibile, comenzi salvate.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
@@ -77,7 +77,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   </tr>
 </table>
 
-Aplicația detectează ce există pe server și explică ce lipsește. Este gândită pentru Debian și Ubuntu, Fedora și RHEL, openSUSE, Arch și Alpine; gestionarea pachetelor funcționează doar cu APT.
+Aplicația detectează ce există pe server și explică ce lipsește. Este gândită pentru Debian și Ubuntu, Fedora și RHEL, openSUSE, Arch și Alpine; gestionarea pachetelor funcționează cu APT și apk.
 
 ## Cum funcționează
 
@@ -174,6 +174,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe s
 ./scripts/test-firewall.sh                               # scripturile de firewall și efectul regulilor, în Docker
 ./scripts/test-accounts.sh                               # scripturile pentru utilizatori și autentificări reale, în Docker
 ./scripts/test-access.sh                                 # scripturile care verifică drepturile din timp, în Docker
+./scripts/test-packages.sh                               # scripturile pentru pachete cu APT și apk reale, în Docker
 ```
 
 Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`; fără `up-docker`, testele pentru containere sunt sărite și anunță acest lucru.
@@ -220,7 +221,8 @@ servmgrbox/
 │   │   ├── overview.rs       # conectarea și sumarul
 │   │   ├── processes.rs      # procese
 │   │   ├── services.rs       # servicii systemd
-│   │   ├── packages.rs       # pachete APT
+│   │   ├── packages.rs       # pachete APT și apk: lista, planul, modificarea după plan și rezultatul ei
+│   │   ├── package_failure.rs # motivul pentru care o acțiune asupra pachetelor a fost refuzată
 │   │   ├── containers.rs     # containere, imagini, volume și rețele Docker și Podman
 │   │   ├── logs.rs           # jurnale de sistem, containere și fișiere
 │   │   ├── ports.rs          # porturi deschise

@@ -87,3 +87,8 @@ jobs:
         run: ./scripts/test-accounts.sh
       - name: Run the access scenarios
         run: ./scripts/test-access.sh
+
+      # Настоящие APT и apk с местными репозиториями: Debian 12 и 13, Ubuntu,
+      # Alpine двух версий.
+      - name: Run the package scenarios
+        run: ./scripts/test-packages.sh
