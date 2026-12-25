@@ -68,7 +68,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Administration</h3>
-      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT packages, users and groups, UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands.
+      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT packages. Users and groups with an answer whether each user can log in; a change to your own account that would lock you out is undone. UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys and the firewall are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall and the users are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -172,7 +172,7 @@ cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
 ./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
 ./scripts/test-firewall.sh                               # the firewall scripts and the effect of rules, in Docker
-./scripts/test-accounts.sh                               # the account and group scripts, in Docker
+./scripts/test-accounts.sh                               # the account scripts and real logins, in Docker
 ./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
 ```
 
@@ -228,7 +228,8 @@ servmgrbox/
 │   │   ├── paging.rs         # splitting long lists into pages
 │   │   ├── firewall.rs       # firewall: the state, rules, changes with a rollback
 │   │   ├── firewall_failure.rs # the reason reading or changing the firewall was refused
-│   │   ├── accounts.rs       # users and groups
+│   │   ├── accounts.rs       # users and groups: who can log in, creation, changes, the own account
+│   │   ├── account_failure.rs # the reason reading or changing the accounts was refused
 │   │   ├── compose.rs        # Docker Compose projects
 │   │   ├── tier3.rs          # updates, quick actions
 │   │   ├── disk.rs           # disk usage

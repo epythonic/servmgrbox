@@ -68,7 +68,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Administrare</h3>
-      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Chei SSH, cu răspunsul dacă serverul o acceptă pe fiecare. Pachete APT, utilizatori și grupuri, reguli UFW și firewalld, unde o modificare care v-ar bloca accesul este anulată, actualizări disponibile, comenzi salvate.
+      Sarcini cron cu următoarele rulări și motivul pentru care o sarcină nu va porni. Chei SSH, cu răspunsul dacă serverul o acceptă pe fiecare. Pachete APT. Utilizatori și grupuri, cu răspunsul dacă fiecare se poate autentifica; o modificare a propriului cont care v-ar bloca accesul este anulată. Reguli UFW și firewalld, unde o modificare care v-ar bloca accesul este anulată, actualizări disponibile, comenzi salvate.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH și firewallul sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul și utilizatorii sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -172,7 +172,7 @@ cargo test --manifest-path src-tauri/Cargo.toml          # teste unitare Rust
 cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe serverele SSH de test
 ./scripts/test-remote-writes.sh                          # scripturile de scriere pe server, în Docker
 ./scripts/test-firewall.sh                               # scripturile de firewall și efectul regulilor, în Docker
-./scripts/test-accounts.sh                               # scripturile pentru utilizatori și grupuri, în Docker
+./scripts/test-accounts.sh                               # scripturile pentru utilizatori și autentificări reale, în Docker
 ./scripts/test-access.sh                                 # scripturile care verifică drepturile din timp, în Docker
 ```
 
@@ -228,7 +228,8 @@ servmgrbox/
 │   │   ├── paging.rs         # împărțirea listelor lungi în pagini
 │   │   ├── firewall.rs       # firewall: starea, regulile, modificări cu revenire automată
 │   │   ├── firewall_failure.rs # motivul pentru care citirea sau modificarea firewallului a fost refuzată
-│   │   ├── accounts.rs       # utilizatori și grupuri
+│   │   ├── accounts.rs       # utilizatori și grupuri: cine se poate autentifica, creare, modificări, contul propriu
+│   │   ├── account_failure.rs # motivul pentru care citirea sau modificarea utilizatorilor a fost refuzată
 │   │   ├── compose.rs        # proiecte Docker Compose
 │   │   ├── tier3.rs          # actualizări, acțiuni rapide
 │   │   ├── disk.rs           # analiza spațiului pe disc
