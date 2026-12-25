@@ -4,11 +4,12 @@
 //! шага. Сначала строится план: порт текущего SSH-соединения и правило,
 //! которое надо добавить. Затем скрипт `scripts/firewall_change.sh` взводит
 //! на сервере откат по сроку и включает файрвол. Наконец приложение открывает
-//! новое SSH-соединение и по нему отменяет откат; если соединение не прошло,
-//! файрвол выключается снова.
+//! подряд два новых SSH-соединения со случайных портов и по второму отменяет
+//! откат; если они не прошли, файрвол выключается снова. Почему одного мало,
+//! сказано у `enable::verify`.
 //!
 //! Так же проверяется правило, которое сужает доступ: запрет и удаление
-//! разрешения (`change.rs`). Если новое соединение не прошло, возвращаются
+//! разрешения (`change.rs`). Если новые соединения не прошли, возвращаются
 //! прежние правила, а файрвол остаётся включённым. Успех объявляется, только
 //! когда изменение найдено в прочитанном заново состоянии (`state.rs`).
 //!
@@ -467,24 +468,39 @@ mod tests {
         matches!(result, FirewallRuleResult::Done { .. })
     }
 
-    /// Порт SSH открыт правилом `ufw limit`, которое отклоняет шестое
-    /// соединение за полминуты: двух соединений проверки оно не задевает.
+    /// Порт SSH открыт правилом `ufw limit`: оно отклоняет шестое соединение за
+    /// полминуты, а каждая проверка тратит два. Изменения подряд всё равно
+    /// остаются на сервере. Приложение подключено через промежуточный сервер, и
+    /// ограничен только его адрес: соседние тесты ходят на этот же сервер.
     #[test]
     #[ignore = "needs the SSH test servers"]
-    fn live_a_limited_ssh_port_does_not_undo_a_change() {
+    fn live_a_limited_ssh_port_does_not_undo_changes() {
         let _turn = crate::remote_write::live_tests::firewall_server_turn();
-        let (live, root) = crate::ssh::live_tests::fw_server();
-        let store = &live.store;
+        let (direct, root) = crate::ssh::live_tests::fw_server();
         let sh = |command: &str| {
-            with_client(store, &root, None, |client, _| client.exec_ok(command)).unwrap()
+            with_client(&direct.store, &root, None, |client, _| {
+                client.exec_ok(command)
+            })
+            .unwrap()
+            .trim()
+            .to_string()
         };
-        sh("ufw --force reset >/dev/null 2>&1; ufw limit 22/tcp >/dev/null; ufw --force enable >/dev/null");
-        let deny = new_rule(RuleEffect::Deny, 8080, None);
-        let started = std::time::Instant::now();
-        let result = add_rule(store, &root, &deny, false, None).unwrap();
-        println!("a confirmed change took {:?}", started.elapsed());
-        assert!(is_done(&result), "{result:?}");
-        assert!(sh("ufw show added").contains("ufw deny 8080/tcp"));
+        let (live, server) = crate::ssh::live_tests::fw_server_through_a_gate(&sh("hostname -i"));
+        let store = &live.store;
+        let seen = with_client(store, &server, None, |client, _| {
+            client.exec_ok("echo $SSH_CONNECTION")
+        })
+        .unwrap();
+        let gate = seen.split(' ').next().unwrap();
+        sh(&format!("ufw --force reset >/dev/null 2>&1; ufw limit from {gate} to any port 22 proto tcp >/dev/null; ufw allow 22/tcp >/dev/null; ufw --force enable >/dev/null"));
+        for port in [8080, 8081, 8082, 8083] {
+            let deny = new_rule(RuleEffect::Deny, port, None);
+            let started = std::time::Instant::now();
+            let result = add_rule(store, &server, &deny, false, None).unwrap();
+            println!("the change of {port} took {:?}", started.elapsed());
+            assert!(is_done(&result), "{port}: {result:?}");
+            assert!(sh("ufw show added").contains(&format!("ufw deny {port}/tcp")));
+        }
         sh("ufw --force reset >/dev/null 2>&1");
     }
 

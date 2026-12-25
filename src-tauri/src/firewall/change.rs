@@ -7,12 +7,12 @@
 //!
 //! Запрет и удаление разрешения могут отрезать приложение от сервера. При
 //! включённом файрволе они идут через `scripts/firewall_change.sh`: скрипт
-//! взводит откат по сроку, приложение открывает новое SSH-соединение и по
-//! нему откат отменяет, иначе прежние правила возвращаются. Деление — по
+//! взводит откат по сроку, приложение открывает два новых SSH-соединения и по
+//! второму откат отменяет, иначе прежние правила возвращаются. Деление — по
 //! виду действия, а не по номеру порта: ошибка в разборе правила не может
 //! оставить сервер без доступа.
 
-use super::enable::{valid_rollback_dir, verify, Verdict, ROLLBACK_SECONDS};
+use super::enable::{limits_ssh, valid_rollback_dir, verify, Verdict, ROLLBACK_SECONDS};
 use super::host::Host;
 use super::rules::{is_shadowed, ssh_access, words, Network};
 use super::state::{current, latest};
@@ -329,12 +329,14 @@ fn run_plainly(host: &mut dyn Host, enabled: bool, step: &Step) -> Result<Applie
     }
 }
 
-/// Выполняет шаг с откатом по сроку и подтверждает его новым соединением.
+/// Выполняет шаг с откатом по сроку и подтверждает его новыми соединениями
+/// (`verify`); `limited` — частоту соединений с портом SSH ограничивает правило.
 /// `landed` узнаёт изменение в прочитанных правилах: когда ответ на
 /// подтверждение потерян, решает оно.
 fn run_guarded(
     host: &mut dyn Host,
     step: &Step,
+    limited: bool,
     landed: &dyn Fn(&Firewall) -> bool,
 ) -> Result<Applied, String> {
     let (arguments, later) = match step {
@@ -389,7 +391,7 @@ fn run_guarded(
             "The server gave an unexpected answer after changing the rule".to_string(),
         ));
     };
-    match verify(host, dir) {
+    match verify(host, dir, limited) {
         Verdict::Kept => {}
         Verdict::RolledBack(reason) => return Ok(Applied::RolledBack(reason)),
         Verdict::Unverified(reason) => return Ok(Applied::Unverified(reason)),
@@ -429,7 +431,7 @@ fn apply(
         Step::Firewalld { runtime, .. } => *runtime,
     };
     if firewall.enabled && narrows && live {
-        return run_guarded(host, step, landed);
+        return run_guarded(host, step, limits_ssh(firewall), landed);
     }
     run_plainly(host, firewall.enabled, step)
 }
@@ -840,7 +842,7 @@ mod tests {
         );
         assert_eq!(
             host.calls_of("script"),
-            ["script rule ufw 90 10 prepend deny from 203.0.113.9 to any port 8080 proto tcp"]
+            ["script rule ufw 120 10 prepend deny from 203.0.113.9 to any port 8080 proto tcp"]
         );
         assert_eq!(host.calls_of("fresh"), [format!("fresh confirm {DIR}")]);
         assert!(host.calls_of("run").is_empty());
@@ -870,7 +872,7 @@ mod tests {
         );
         assert_eq!(
             host.calls_of("script"),
-            ["script rule ufw 90 3 delete limit 8080/tcp 3 prepend deny 8080/tcp"]
+            ["script rule ufw 120 3 delete limit 8080/tcp 3 prepend deny 8080/tcp"]
         );
     }
 
@@ -989,7 +991,7 @@ mod tests {
         );
         assert_eq!(
             host.calls_of("script"),
-            ["script rule ufw 90 3 delete allow 2222/tcp 3 prepend deny 2222/tcp"]
+            ["script rule ufw 120 3 delete allow 2222/tcp 3 prepend deny 2222/tcp"]
         );
     }
 
@@ -1166,7 +1168,7 @@ mod tests {
         assert_eq!(
             host.calls_of("script"),
             [format!(
-                "script rule firewalld 90 public add rich-rule {text}"
+                "script rule firewalld 120 public add rich-rule {text}"
             )]
         );
         assert_eq!(
@@ -1250,7 +1252,7 @@ mod tests {
         ));
         assert_eq!(
             host.calls_of("script"),
-            ["script rule ufw 90 3 delete allow 2222/tcp"]
+            ["script rule ufw 120 3 delete allow 2222/tcp"]
         );
 
         // Порт открыт ещё одним правилом: согласия не нужно, откат — нужен.
@@ -1273,7 +1275,7 @@ mod tests {
         ));
         assert_eq!(
             host.calls_of("script"),
-            ["script rule ufw 90 3 delete allow 80/tcp"]
+            ["script rule ufw 120 3 delete allow 80/tcp"]
         );
     }
 
@@ -1302,7 +1304,7 @@ mod tests {
         ));
         assert_eq!(
             host.calls_of("script"),
-            ["script rule ufw 90 12 delete allow from 192.0.2.7 port 1234 to any port 9002 proto udp"]
+            ["script rule ufw 120 12 delete allow from 192.0.2.7 port 1234 to any port 9002 proto udp"]
         );
     }
 
@@ -1326,7 +1328,7 @@ mod tests {
         ));
         assert_eq!(
             host.calls_of("script"),
-            ["script rule firewalld 90 public remove service ssh"]
+            ["script rule firewalld 120 public remove service ssh"]
         );
         assert_eq!(
             host.calls_of("run"),
@@ -1340,7 +1342,7 @@ mod tests {
         remove(&mut host, "port 9090/tcp", false).unwrap();
         assert_eq!(
             host.calls_of("script"),
-            ["script rule firewalld 90 public remove port 9090/tcp"]
+            ["script rule firewalld 120 public remove port 9090/tcp"]
         );
         assert!(host.calls_of("run").is_empty());
 

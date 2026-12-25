@@ -54,11 +54,22 @@ expect() {
   fi
 }
 
-# hold ADDRESS PORT FROM: открыть с порта FROM соединение на три секунды
+# hold ADDRESS PORT FROM: открыть с порта FROM соединение и держать его до release
 hold() {
-  docker exec "$tag-a" sh -c "sleep 3 | nc -p $3 $1 $2" >/dev/null 2>&1 &
+  docker exec "$tag-a" sh -c \
+    "rm -f /tmp/release; until [ -e /tmp/release ]; do sleep 0.2; done | nc -p $3 $1 $2" >/dev/null 2>&1 &
   held=$!
-  sleep 1
+  for _ in $(seq 1 50); do
+    if docker exec "$tag-a" netstat -tn | grep -q ":$3 .*ESTABLISHED"; then return; fi
+    sleep 0.2
+  done
+  echo "  FAIL  the connection from port $3 did not open"
+  failed=1
+}
+# release: закрыть это соединение и дождаться его конца
+release() {
+  run docker exec "$tag-a" touch /tmp/release
+  wait "$held"
 }
 # expect_from NAME ADDRESS PORT FROM open|closed: соединиться с порта FROM
 expect_from() {
@@ -134,7 +145,7 @@ docker exec -d "$tag-ufw" nc -lk -p 5050 -e /bin/cat
 ufw allow 5050/tcp
 hold "$u" 5050 50001
 ufw disable
-wait "$held"
+release
 ufw --force enable
 ufw delete allow 5050/tcp
 forgotten "$u" 5050
@@ -191,7 +202,7 @@ else
   fw --add-port=8080/tcp
   hold "$f" 8080 50001
   run docker exec "$tag-fwd" systemctl stop firewalld
-  wait "$held"
+  release
   # После перезапуска действуют постоянные настройки: порта 8080 в них нет.
   run docker exec "$tag-fwd" systemctl start firewalld
   forgotten "$f" 8080

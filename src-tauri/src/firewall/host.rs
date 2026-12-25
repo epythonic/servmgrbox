@@ -33,9 +33,9 @@ pub(crate) trait Host {
     /// Открывает новое SSH-соединение со случайного порта, входит и закрывает
     /// его, ничего не выполняя. Ошибка, если войти не вышло.
     fn enter_anew(&mut self) -> Result<(), String>;
-    /// Открывает ещё одно такое соединение и запускает скрипт изменения по
-    /// нему. Ошибка, если соединение не открылось.
-    fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
+    /// Открывает ещё одно такое соединение и подтверждает по нему изменение с
+    /// каталогом отката `dir`. Ошибка, если соединение не открылось.
+    fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String>;
     /// Почему команды от root недоступны; `None`, если доступны. Ничего не
     /// выполняет от root и не считается сбоем: так узнаётся, что состояние
     /// файрвола неизвестно.
@@ -55,6 +55,41 @@ pub(crate) trait Host {
     fn now(&self) -> Instant {
         Instant::now()
     }
+}
+
+/// Порты клиента и сервера из `SSH_CONNECTION`: «адрес порт адрес порт».
+fn ports_of(connection: &str) -> Option<(u16, u16)> {
+    let words: Vec<&str> = connection.split_whitespace().collect();
+    let [_, client, _, server] = words.as_slice() else {
+        return None;
+    };
+    Some((client.parse().ok()?, server.parse().ok()?))
+}
+
+/// Подтверждает изменение по этому соединению. Скрипту называются его порты:
+/// по ним сервер узнаёт соединение, о котором ядро помнило и до изменения.
+fn confirm_through(
+    fresh: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    dir: &str,
+) -> Result<ExecOutput, String> {
+    // Запись понимает и csh. Сервер, который портов не назвал, проверить их
+    // не сможет; на само подтверждение это не влияет.
+    let connection = fresh.exec("echo $SSH_CONNECTION")?;
+    let mut arguments = vec!["confirm".to_string(), dir.to_string()];
+    if let Some((client, server)) = ports_of(&connection.stdout) {
+        arguments.extend([client.to_string(), server.to_string()]);
+    }
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    run_root_script(
+        fresh,
+        profile,
+        store,
+        ENABLE_SCRIPT,
+        &arguments,
+        SCRIPT_TIMEOUT,
+    )
 }
 
 /// Настоящий сервер: текущее соединение, профиль и хранилище секретов.
@@ -97,18 +132,11 @@ impl Host for SshHost<'_> {
         Ok(())
     }
 
-    fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
+    fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String> {
         // Соединение не берётся из кэша: проверяется именно то, что сервер
         // принимает новые подключения после включения файрвола.
         let mut fresh = SshClient::connect_from_random_port(self.profile, self.store)?;
-        let output = run_root_script(
-            &mut fresh,
-            self.profile,
-            self.store,
-            ENABLE_SCRIPT,
-            arguments,
-            SCRIPT_TIMEOUT,
-        );
+        let output = confirm_through(&mut fresh, self.profile, self.store, dir);
         let _ = fresh.disconnect();
         output
     }
@@ -148,6 +176,28 @@ impl Host for SshHost<'_> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::ports_of;
+
+    /// Порты берутся по местам; непонятный ответ их не даёт.
+    #[test]
+    fn the_ports_of_a_connection_are_read() {
+        assert_eq!(
+            ports_of("2001:db8::7 51000 2001:db8::1 22\n"),
+            Some((51000, 22))
+        );
+        for odd in [
+            "",
+            "SSH_CONNECTION: Undefined variable.",
+            "a 1 b x",
+            "a 1 b 2 c",
+        ] {
+            assert_eq!(ports_of(odd), None, "{odd:?}");
+        }
+    }
+}
+
 /// Подставной и настоящий тестовый серверы для тестов частей модуля.
 #[cfg(test)]
 pub(crate) mod testing {
@@ -183,7 +233,7 @@ pub(crate) mod testing {
         /// Ответы на команды от root, по порядку; без заготовки — успех.
         pub(crate) runs: VecDeque<Result<ExecOutput, String>>,
         pub(crate) committed: bool,
-        /// Сколько длится одна попытка нового соединения.
+        /// Сколько длится второе соединение попытки.
         pub(crate) slow: Duration,
         /// Сколько времени «прошло» на подставных часах.
         pub(crate) spent: Duration,
@@ -276,8 +326,8 @@ pub(crate) mod testing {
             self.entries.pop_front().unwrap_or(Ok(()))
         }
 
-        fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
-            self.calls.push(format!("fresh {}", arguments.join(" ")));
+        fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String> {
+            self.calls.push(format!("fresh confirm {dir}"));
             self.spent += self.slow;
             self.fresh
                 .pop_front()
@@ -318,8 +368,9 @@ pub(crate) mod testing {
             self.committed = true;
         }
 
-        fn pause(&mut self, _: Duration) {
-            self.calls.push("pause".to_string());
+        fn pause(&mut self, duration: Duration) {
+            self.calls.push(format!("pause {}", duration.as_secs()));
+            self.spent += duration;
         }
 
         fn now(&self) -> Instant {
@@ -407,16 +458,9 @@ pub(crate) mod testing {
             SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123").map(|_| ())
         }
 
-        fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
+        fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String> {
             let mut fresh = SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123")?;
-            let output = run_root_script(
-                &mut fresh,
-                &self.profile,
-                &self.store,
-                ENABLE_SCRIPT,
-                arguments,
-                SCRIPT_TIMEOUT,
-            );
+            let output = confirm_through(&mut fresh, &self.profile, &self.store, dir);
             if self.lost > 0 {
                 self.lost -= 1;
                 return Err("connection lost".to_string());

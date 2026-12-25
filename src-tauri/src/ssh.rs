@@ -2666,15 +2666,50 @@ pub(crate) mod live_tests {
         let turn = FIREWALLD_SERVER
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        forget_connections(2227);
         let live = Live::new();
         let server = live.trusted_server(2227);
         Some((live, server.id, turn))
+    }
+
+    /// Очищает таблицу соединений тестового сервера с файрволом. Тесты включают
+    /// и выключают его сотни раз, и ядро копит записи о закрытых соединениях:
+    /// одни пропускают новое соединение сквозь закрытый порт, другие вешают и
+    /// разрешённое. Сервер, который не пускает, оставил упавший тест; дальше об
+    /// этом скажет сам следующий.
+    pub(crate) fn forget_connections(port: u16) {
+        let address = format!("127.0.0.1:{port}");
+        if let Ok(mut client) = SshClient::connect_for_tests(&address, "root", "servmgrbox123") {
+            client.exec_ok("conntrack -F 2>/dev/null").expect(
+                "conntrack is missing: start the test servers again with ./scripts/alpine-ssh-test-servers.sh up",
+            );
+        }
     }
 
     /// Хранилище с профилем `sbx-alpine-fw` и его идентификатор.
     pub(crate) fn fw_server() -> (Live, String) {
         let live = Live::new();
         let server = live.trusted_server(2224);
+        (live, server.id)
+    }
+
+    /// Тот же `sbx-alpine-fw` по адресу контейнера `address`, но через
+    /// промежуточный `sbx-debian-systemd`: для сервера это другой клиент, чем
+    /// у остальных тестов, и общий счёт соединений им не мешает.
+    pub(crate) fn fw_server_through_a_gate(address: &str) -> (Live, String) {
+        const GATE: u16 = 2225;
+        let live = Live::new();
+        live.write(&[
+            live.real_line(&format!("[127.0.0.1]:{GATE}"), GATE, "ssh-ed25519"),
+            live.real_line(address, WITH_CERTIFICATE, "ssh-ed25519"),
+        ]);
+        let gate = live.server(GATE, None);
+        let draft = serde_json::from_value(json!({
+            "name": "behind the gate", "host": address, "username": "root", "port": 22,
+            "password": "servmgrbox123", "jumpHostId": gate.id,
+        }))
+        .unwrap();
+        let server = live.store.save_server(&draft).unwrap();
         (live, server.id)
     }
 

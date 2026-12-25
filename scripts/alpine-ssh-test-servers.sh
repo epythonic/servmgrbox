@@ -104,7 +104,7 @@ FIREWALL_PORT=2224
 # по UTC+5:30: так заметен прогноз cron, посчитанный по UTC.
 firewall_setup_cmd() {
   cat <<EOF
-apk add --no-cache ufw sudo openssh-server tzdata &&
+apk add --no-cache ufw sudo openssh-server tzdata conntrack-tools &&
 cp /usr/share/zoneinfo/Asia/Kolkata /etc/localtime &&
 adduser -D fwadmin && echo 'fwadmin:${PASSWORD}' | chpasswd &&
 adduser -D fwpass && echo 'fwpass:${PASSWORD}' | chpasswd &&

@@ -1,12 +1,13 @@
 //! Включение файрвола: план, скрипт с откатом по сроку и подтверждение
-//! доступа новым SSH-соединением.
+//! доступа двумя новыми SSH-соединениями (`verify`).
 
 use super::host::Host;
 use super::state::{current, latest};
 use super::Provider;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
-use crate::models::{FirewallActionResult, FirewallEnablePlan};
-use std::time::Duration;
+use crate::models::{Firewall, FirewallActionResult, FirewallEnablePlan, RuleAction};
+use crate::ssh::ExecOutput;
+use std::time::{Duration, Instant};
 
 /// Скрипт включения с откатом; тот же файл проверяют сценарии в
 /// `scripts/firewall/`.
@@ -14,7 +15,7 @@ pub(super) const ENABLE_SCRIPT: &str = include_str!("../scripts/firewall_change.
 
 /// Через сколько секунд сервер сам выключит файрвол, если приложение не
 /// подтвердит доступ. Срок должен вмещать все попытки нового соединения.
-pub(super) const ROLLBACK_SECONDS: u32 = 90;
+pub(super) const ROLLBACK_SECONDS: u32 = 120;
 
 /// Сколько попыток подтвердить доступ делает приложение; в каждой два новых
 /// соединения.
@@ -23,10 +24,18 @@ pub(super) const VERIFY_ATTEMPTS: u32 = 3;
 /// Пауза между попытками.
 pub(super) const VERIFY_PAUSE: Duration = Duration::from_secs(3);
 
-/// Позже этого новая попытка не начинается. Когда сервер молчит, одна попытка
-/// длится до полуминуты: три подряд перешли бы срок отката, и вместо причины
-/// осталось бы только «срок вышел».
+/// Пауза, если порт SSH открыт правилом `ufw limit`: оно отклоняет шестое
+/// соединение за 30 секунд и считает отклонённые тоже, поэтому более частые
+/// повторы держали бы порт закрытым сами.
+pub(super) const LIMIT_PAUSE: Duration = Duration::from_secs(31);
+
+/// Если попытки заняли больше этого, новая не начинается. Попытка — это два
+/// входа, и на молчащем или медленном сервере она длится до минуты: ещё одна
+/// перешла бы срок отката, и вместо причины осталось бы только «срок вышел».
 const VERIFY_BUDGET: Duration = Duration::from_secs(30);
+
+/// Сколько соединений подряд открыть, если сервер узнаёт в них прежние.
+const KNOWN_TRIES: u32 = 10;
 
 /// Проверяет, что путь из ответа скрипта похож на каталог отката. Вывод
 /// сервера — недоверенные данные, а путь вернётся в команду от root.
@@ -40,6 +49,20 @@ pub(super) fn valid_rollback_dir(path: &str) -> bool {
 /// Строит план включения: порт SSH и правило, которого не хватает. На
 /// сервере ничего не меняет.
 pub(super) fn plan(host: &mut dyn Host) -> Result<(Provider, FirewallEnablePlan), String> {
+    let (firewall, plan) = prepare(host)?;
+    Ok((firewall.provider, plan))
+}
+
+/// Ограничивает ли правило частоту соединений на порт SSH (`ufw limit`).
+pub(super) fn limits_ssh(firewall: &Firewall) -> bool {
+    firewall
+        .rules
+        .iter()
+        .any(|rule| rule.opens_ssh && rule.action == RuleAction::Limit)
+}
+
+/// Читает состояние и строит по нему план включения.
+fn prepare(host: &mut dyn Host) -> Result<(Firewall, FirewallEnablePlan), String> {
     // Состояние читается тем же путём, что и для экрана: правило для порта
     // SSH в плане и в списке — одно и то же. Если его не прочитать,
     // включение не начинается: иначе пришлось бы добавлять правило вслепую.
@@ -49,17 +72,15 @@ pub(super) fn plan(host: &mut dyn Host) -> Result<(Provider, FirewallEnablePlan)
     // Считается правило, которое называет порт, даже если оно только для
     // некоторых адресов: расширять его приложение не станет.
     let rule_exists = firewall.rules.iter().any(|rule| rule.opens_ssh);
-    Ok((
+    let plan = FirewallEnablePlan {
         provider,
-        FirewallEnablePlan {
-            provider,
-            ssh_port,
-            ssh_port_source: firewall.ssh.source,
-            rule_exists,
-            rule_to_add: (!rule_exists).then(|| provider.allow_ssh_text(ssh_port)),
-            rollback_seconds: ROLLBACK_SECONDS,
-        },
-    ))
+        ssh_port,
+        ssh_port_source: firewall.ssh.source,
+        rule_exists,
+        rule_to_add: (!rule_exists).then(|| provider.allow_ssh_text(ssh_port)),
+        rollback_seconds: ROLLBACK_SECONDS,
+    };
+    Ok((firewall, plan))
 }
 
 /// Включает файрвол и проверяет, что доступ по SSH сохранился.
@@ -69,7 +90,8 @@ pub(super) fn enable(
 ) -> Result<FirewallActionResult, String> {
     // План строится заново: между показом и подтверждением правила и само
     // соединение могли измениться.
-    let (provider, plan) = plan(host)?;
+    let (firewall, plan) = prepare(host)?;
+    let limited = limits_ssh(&firewall);
     if let Some(expected) = expected_ssh_port.filter(|expected| *expected != plan.ssh_port) {
         return Err(FirewallFailure::about(
             FirewallReason::SshPortChanged,
@@ -82,7 +104,7 @@ pub(super) fn enable(
     let seconds = ROLLBACK_SECONDS.to_string();
     let add = if plan.rule_exists { "no" } else { "yes" };
     host.begin_commit();
-    let output = match host.script(&["enable", provider.name(), &port, add, &seconds]) {
+    let output = match host.script(&["enable", firewall.provider.name(), &port, add, &seconds]) {
         Ok(output) => output,
         // Связь оборвалась, пока скрипт работал. Включился ли файрвол,
         // неизвестно; если включился, откат взведён.
@@ -100,7 +122,7 @@ pub(super) fn enable(
             .strip_prefix("armed ")
             .filter(|dir| valid_rollback_dir(dir))
         {
-            Some(dir) => Ok(match verify(host, dir) {
+            Some(dir) => Ok(match verify(host, dir, limited) {
                 Verdict::Kept => FirewallActionResult::Done,
                 Verdict::RolledBack(reason) => FirewallActionResult::RolledBack { reason },
                 Verdict::Unverified(reason) => FirewallActionResult::Unverified {
@@ -171,14 +193,33 @@ pub(super) enum Verdict {
     Unverified(String),
 }
 
+/// Подтверждает изменение новым соединением. Если сервер помнил такое и до
+/// изменения (код 14), оно ничего не доказывает, и сразу открывается другое:
+/// использованную запись ядро уже забыло.
+fn confirm(host: &mut dyn Host, dir: &str, started: Instant) -> Result<ExecOutput, String> {
+    let mut output = host.confirm_anew(dir)?;
+    for _ in 1..KNOWN_TRIES {
+        let late = host.now().duration_since(started) >= VERIFY_BUDGET;
+        if output.exit_code != 14 || late {
+            break;
+        }
+        output = host.confirm_anew(dir)?;
+    }
+    Ok(output)
+}
+
 /// Подтверждает изменение, если проходят два новых соединения подряд; иначе
 /// отменяет его по прежнему. Что отменять, знает скрипт на сервере.
 ///
 /// Одному соединению верить нельзя: ядро сервера помнит открытыми соединения,
 /// которые закрылись при выключенном файрволе, и новое с того же адреса и порта
 /// пропускает мимо правил (`scripts/firewall/real-connections.sh`). Порты обоих
-/// случайны, поэтому вместе они ошибаются намного реже.
-pub(super) fn verify(host: &mut dyn Host, dir: &str) -> Verdict {
+/// случайны, поэтому вместе они ошибаются намного реже. Где ядро показывает
+/// свою таблицу, такое соединение узнаёт и сам сервер (`confirm`).
+///
+/// `limited` — частоту соединений ограничивает правило файрвола: отказ может
+/// значить, что их было много, и следующая попытка ждёт дольше.
+pub(super) fn verify(host: &mut dyn Host, dir: &str, limited: bool) -> Verdict {
     let mut reason = String::new();
     let started = host.now();
     for attempt in 0..VERIFY_ATTEMPTS {
@@ -186,11 +227,9 @@ pub(super) fn verify(host: &mut dyn Host, dir: &str) -> Verdict {
             if host.now().duration_since(started) >= VERIFY_BUDGET {
                 break;
             }
-            host.pause(VERIFY_PAUSE);
+            host.pause(if limited { LIMIT_PAUSE } else { VERIFY_PAUSE });
         }
-        let confirmed = host
-            .enter_anew()
-            .and_then(|()| host.script_on_new_connection(&["confirm", dir]));
+        let confirmed = host.enter_anew().and_then(|()| confirm(host, dir, started));
         match confirmed {
             Ok(output) if output.exit_code == 0 && output.stdout.trim() == "confirmed" => {
                 return Verdict::Kept;
@@ -201,6 +240,9 @@ pub(super) fn verify(host: &mut dyn Host, dir: &str) -> Verdict {
                     reason = "Access could not be confirmed before the deadline".to_string();
                 }
                 return Verdict::Settled(reason);
+            }
+            Ok(output) if output.exit_code == 14 => {
+                reason = "The server took every new connection for one it already knew".to_string();
             }
             // Соединение прошло, но скрипт ответил непонятно. Повтор ничего
             // не даст; изменение отменяется ниже.
@@ -232,7 +274,6 @@ mod tests {
     use super::*;
     use crate::firewall::host::testing::{output, refusal, Fake};
     use crate::models::{FirewallGap, SshPortSource};
-    use crate::ssh::ExecOutput;
 
     const DIR: &str = "/run/servmgrbox-firewall-Ab12Cd";
 
@@ -336,7 +377,7 @@ mod tests {
         host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
         let result = enable(&mut host, Some(2222)).unwrap();
         assert_eq!(result, FirewallActionResult::Done);
-        assert_eq!(host.calls_of("script"), ["script enable ufw 2222 yes 90"]);
+        assert_eq!(host.calls_of("script"), ["script enable ufw 2222 yes 120"]);
         assert_eq!(host.calls_of("fresh"), [format!("fresh confirm {DIR}")]);
         assert!(host.committed);
     }
@@ -351,7 +392,7 @@ mod tests {
         host.scripts.push_back(armed());
         host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
         enable(&mut host, None).unwrap();
-        assert_eq!(host.calls_of("script"), ["script enable ufw 2222 no 90"]);
+        assert_eq!(host.calls_of("script"), ["script enable ufw 2222 no 120"]);
     }
 
     /// Файрвол, который уже включён, не трогается и не проверяется.
@@ -416,11 +457,11 @@ mod tests {
         let mut host = Fake::ufw();
         host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
         assert_eq!(
-            verify(&mut host, DIR),
+            verify(&mut host, DIR, false),
             Verdict::RolledBack("connection refused".to_string())
         );
         let attempt = ["enter".to_string(), format!("fresh confirm {DIR}")];
-        let pause = ["pause".to_string()];
+        let pause = ["pause 3".to_string()];
         let mut wanted = [&attempt[..], &pause, &attempt, &pause, &attempt].concat();
         wanted.push(format!("script rollback {DIR}"));
         assert_eq!(host.calls, wanted);
@@ -433,9 +474,62 @@ mod tests {
         let mut host = Fake::ufw();
         host.entries.push_back(Err("timed out".to_string()));
         host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
-        assert_eq!(verify(&mut host, DIR), Verdict::Kept);
+        assert_eq!(verify(&mut host, DIR, false), Verdict::Kept);
         let confirm = format!("fresh confirm {DIR}");
-        assert_eq!(host.calls, ["enter", "pause", "enter", confirm.as_str()]);
+        assert_eq!(host.calls, ["enter", "pause 3", "enter", confirm.as_str()]);
+    }
+
+    /// Сервер помнил соединение и до изменения: оно ничего не подтверждает, и
+    /// без паузы открывается следующее. Бесконечно так не продолжается.
+    #[test]
+    fn a_connection_the_server_already_knew_confirms_nothing() {
+        let known = || Ok(output(14, "known\n", ""));
+        let mut host = Fake::ufw();
+        host.fresh = [known(), known(), Ok(output(0, "confirmed\n", ""))].into();
+        assert_eq!(verify(&mut host, DIR, false), Verdict::Kept);
+        assert_eq!(host.calls_of("fresh").len(), 3);
+        assert!(host.calls_of("pause").is_empty());
+
+        // После узнанных соединений порт оказался закрыт.
+        let mut host = Fake::ufw();
+        host.fresh = [known(), Err("timed out".to_string())].into();
+        host.slow = Duration::from_secs(16);
+        host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
+        assert_eq!(
+            verify(&mut host, DIR, false),
+            Verdict::RolledBack("timed out".to_string())
+        );
+
+        let mut host = Fake::ufw();
+        host.fresh = (0..99).map(|_| known()).collect();
+        host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
+        assert!(matches!(
+            verify(&mut host, DIR, false),
+            Verdict::RolledBack(reason) if reason.contains("already knew")
+        ));
+        assert_eq!(host.calls_of("fresh").len(), 30);
+    }
+
+    /// Порт SSH открыт через `ufw limit`: частый повтор отклонили бы снова,
+    /// поэтому попытка повторяется, когда ограничение отпустит. Больше одного
+    /// раза ждать незачем.
+    #[test]
+    fn a_limited_port_is_tried_again_after_the_limit() {
+        let mut host = Fake::ufw();
+        host.show_added = "Added user rules:\nufw limit 2222/tcp\n";
+        host.scripts.push_back(armed());
+        host.fresh.push_back(Err("connection refused".to_string()));
+        host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
+        assert_eq!(enable(&mut host, None).unwrap(), FirewallActionResult::Done);
+        assert_eq!(host.calls_of("pause"), ["pause 31"]);
+
+        let mut host = Fake::ufw();
+        host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
+        assert!(matches!(
+            verify(&mut host, DIR, true),
+            Verdict::RolledBack(_)
+        ));
+        assert_eq!(host.calls_of("fresh").len(), 2);
     }
 
     /// Не работает ни новое, ни прежнее соединение: исход не подтверждён,
@@ -450,7 +544,7 @@ mod tests {
             result,
             FirewallActionResult::Unverified {
                 reason: "connection refused".to_string(),
-                rollback_seconds: 90,
+                rollback_seconds: 120,
             }
         );
     }
@@ -553,7 +647,7 @@ mod tests {
         host.fresh.push_back(Err("timed out".to_string()));
         host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
         assert_eq!(
-            verify(&mut host, DIR),
+            verify(&mut host, DIR, false),
             Verdict::RolledBack("timed out".to_string())
         );
         assert_eq!(host.calls_of("fresh").len(), 1);
@@ -571,7 +665,10 @@ mod tests {
                 host.fresh.push_back(Err(error.to_string()));
             }
             host.fresh.push_back(Ok(output(10, "", "")));
-            assert_eq!(verify(&mut host, DIR), Verdict::Settled(reason.to_string()));
+            assert_eq!(
+                verify(&mut host, DIR, false),
+                Verdict::Settled(reason.to_string())
+            );
         }
     }
 
@@ -595,7 +692,7 @@ mod tests {
                 "BROKEN",
                 FirewallActionResult::Unverified {
                     reason: "connection lost".to_string(),
-                    rollback_seconds: 90,
+                    rollback_seconds: 120,
                 },
             ),
         ] {

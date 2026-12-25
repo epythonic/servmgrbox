@@ -170,5 +170,27 @@ expect "the second is refused and the first is undone" "16 $RULES" "$rc$out $(ad
 expect "the firewall stays off" inactive "$(state)"
 expect "no rollback directory is left" 0 "$(dirs)"
 
+echo "12. a connection the kernel knew before the change confirms nothing"
+if [ -r /proc/net/nf_conntrack ]; then
+  fresh
+  # Соединение внутри контейнера; печатает порт клиента.
+  port=$(python3 -c '
+import socket
+server = socket.create_server(("127.0.0.1", 5050))
+client = socket.create_connection(("127.0.0.1", 5050))
+print(client.getsockname()[1])')
+  out=$(sh $S rule ufw 30 3 prepend deny 9090/tcp); dir=${out#armed }
+  out=$(sh $S confirm "$dir" "$port" 5050); rc=$?
+  expect "the known one" "14 known" "$rc $out"
+  expect "the rollback still waits" 1 "$(dirs)"
+  out=$(sh $S confirm "$dir" "$port" 22); rc=$?
+  expect "another one" "0 confirmed" "$rc $out"
+  out=$(sh $S rule ufw 30 3 delete deny 9090/tcp); dir=${out#armed }
+  out=$(sh $S confirm "$dir"); rc=$?
+  expect "a server that did not tell the ports can still confirm" "0 confirmed" "$rc $out"
+else
+  echo "  SKIPPED: this kernel does not show its connection table"
+fi
+
 ufw --force reset >/dev/null 2>&1
 exit $failed

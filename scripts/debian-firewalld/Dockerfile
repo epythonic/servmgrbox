@@ -6,11 +6,12 @@ ARG PASSWORD
 
 # netbase нужен самому firewalld: без /etc/protocols он падает при запуске, а
 # `systemctl enable --now firewalld` при этом отвечает кодом 0. iproute2 даёт
-# `ip`, по которому находится интерфейс SSH-соединения. fwadmin пользуется
+# `ip`, по которому находится интерфейс SSH-соединения; conntrack нужен тестам,
+# чтобы начинать с чистой таблицей соединений. fwadmin пользуется
 # sudo без пароля, plain прав не имеет: ему firewalld не отвечает.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
-    systemd openssh-server firewalld nftables netbase iproute2 sudo python3 \
+    systemd openssh-server firewalld nftables netbase iproute2 sudo python3 conntrack \
   && rm -rf /var/lib/apt/lists/* \
   && echo "root:$PASSWORD" | chpasswd \
   && useradd -m -s /bin/bash fwadmin && echo "fwadmin:$PASSWORD" | chpasswd \

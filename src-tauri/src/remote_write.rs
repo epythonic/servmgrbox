@@ -1358,9 +1358,11 @@ pub(crate) mod live_tests {
 
     /// Ждёт своей очереди к серверу с файрволом. Упавший тест очередь не ломает.
     pub(crate) fn firewall_server_turn() -> std::sync::MutexGuard<'static, ()> {
-        FIREWALL_SERVER
+        let turn = FIREWALL_SERVER
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::ssh::live_tests::forget_connections(2224);
+        turn
     }
 
     /// Подключается к первому тестовому серверу под root.

@@ -9,7 +9,7 @@
 #   sh -s -- enable PROVIDER PORT ADD SECONDS
 #   sh -s -- rule ufw SECONDS COUNT WORD... [COUNT WORD...]
 #   sh -s -- rule firewalld SECONDS ZONE add|remove port|service|rich-rule VALUE
-#   sh -s -- confirm DIR
+#   sh -s -- confirm DIR [CLIENT_PORT SERVER_PORT]
 #   sh -s -- rollback DIR
 #
 #   PROVIDER  ufw или firewalld
@@ -25,6 +25,8 @@
 #             потому что `ufw prepend` существующее правило не заменяет
 #   ZONE      зона firewalld, в работающих настройках которой меняется правило
 #   DIR       каталог отката из ответа режима enable или rule
+#   CLIENT_PORT, SERVER_PORT  порты соединения, по которому пришло
+#             подтверждение, из SSH_CONNECTION
 #
 # Правило UFW откатывается возвратом файлов правил и `ufw reload`: так
 # возвращается и порядок правил. Правило firewalld меняется только в
@@ -36,6 +38,9 @@
 #   done          изменение сделано, срока у него нет
 #   already       файрвол уже был включён, ничего не сделано
 #   confirmed     откат отменён, изменение остаётся
+#   known         соединение с такими портами ядро помнило и до изменения: оно
+#                 прошло бы и сквозь закрытый порт, поэтому ничего не
+#                 подтверждает. Откат остаётся взведённым
 #   expired       каталога отката уже нет или он не тот
 #   gone          то же в ответ на rollback
 #   rolled-back   прежнее состояние возвращено
@@ -51,6 +56,7 @@
 #   12  ничего не изменено: неверные аргументы или не удалось взвести откат
 #   13  ничего не изменено: файлов правил UFW нет на привычном месте, и
 #       вернуть их было бы нечем
+#   14  подтверждение не принято (known)
 #   16  изменить не удалось, прежнее состояние возвращено; причина в stderr
 #   17  прежнее состояние вернуть пока не удалось; откат остаётся взведённым
 #       и пробует снова сам
@@ -224,6 +230,25 @@ run_commands() {
   done
 }
 
+# Записывает порты соединений, о которых ядро помнит до изменения. Файрвол
+# пропускает их мимо своих правил, а помнит ядро и давно закрытые: конца
+# соединения оно не видит, пока файрвол выключен. Адреса не сравниваются: ядро и
+# SSH пишут IPv6 по-разному. Таблицу показывает не каждое ядро (в Ubuntu и
+# Alpine её нет); тогда список пуст, и подтверждение принимается любое.
+remember() {
+  { cat /proc/net/nf_conntrack 2>/dev/null || conntrack -L -p tcp 2>/dev/null; } | awk '
+    / ?tcp / {
+      from = ""
+      to = ""
+      for (i = 1; i <= NF; i++) {
+        if (from == "" && $i ~ /^sport=/) from = substr($i, 7)
+        if (to == "" && $i ~ /^dport=/) to = substr($i, 7)
+      }
+      print from, to
+      print to, from
+    }' >"$dir/known" 2>/dev/null
+}
+
 # Создаёт каталог отката с отметкой; при неудаче ничего не меняет и выходит
 # с кодом 12.
 arm() {
@@ -237,6 +262,7 @@ arm() {
     echo "The rollback could not be prepared" >&2
     exit 12
   }
+  remember
 }
 
 # Отменяет изменение после сбоя: печатает причину, возвращает прежнее
@@ -350,6 +376,10 @@ case "$mode" in
     ;;
   confirm)
     dir=$2
+    if [ -n "$4" ] && valid_dir "$dir" && grep -Fqx "$3 $4" "$dir/known" 2>/dev/null; then
+      echo known
+      exit 14
+    fi
     if valid_dir "$dir" && mv "$dir/armed" "$dir/confirmed" 2>/dev/null; then
       rm -rf "$dir"
       echo confirmed
