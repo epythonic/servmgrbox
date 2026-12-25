@@ -799,6 +799,8 @@ export interface TerminalTab {
   sessionId?: string;
   title: string;
   command?: string;
+  /** Команду написал пользователь: одной кнопкой она заново не запускается. */
+  once?: boolean;
   buffer: string;
   connecting: boolean;
   cols?: number;

@@ -250,6 +250,15 @@ describe("actions", () => {
     expect(queue.view().results[0]?.seen).toBe(true);
   });
 
+  it("know that a saved command cancelled before its start did not run", async () => {
+    const { queue, calls, outcomes } = setup();
+    const run = queue.run("run_saved_command", { serverId: "a" });
+    queue.cancel("op-1");
+    calls[0]?.fail(backendCancelled);
+    await expect(run).rejects.toMatchObject({ outcome: "cancelled" });
+    expect(outcomes()).toEqual(["run_saved_command:cancelled"]);
+  });
+
   it("report what the server did when the cancellation came too late", async () => {
     const { queue, calls, outcomes } = setup();
     const save = queue.run("write_remote_file", { serverId: "a" });

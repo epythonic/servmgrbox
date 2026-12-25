@@ -8,7 +8,7 @@
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
 use crate::models::{CommandOutcome, CommandOutput, CommandRun, SavedCommandInput, ServerProfile};
 use crate::script_output::new_mark;
-use crate::ssh::{is_control_error, quote_shell, with_long_work_client, LiveStep, SshClient};
+use crate::ssh::{is_control_error, quote_shell, with_command_client, LiveStep, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
 use crate::utf8_stream::{take_rest, take_text};
@@ -273,36 +273,44 @@ impl Reply {
     }
 }
 
-/// Команда для сервера и её ввод: скрипт и текст пользователя.
+/// Команда для сервера и её ввод: метка, скрипт и текст пользователя.
 ///
-/// Оба текста идут через ввод, а не в самой команде: оболочка входа бывает csh,
-/// а она не понимает перевод строки в кавычках. `dd` забирает их побайтно:
-/// оболочка прочла бы ввод блоками и съела бы слово `stop`.
+/// Всё идёт через ввод, а не в самой команде: оболочка входа бывает csh, а она
+/// не понимает перевод строки в кавычках, и метку из аргументов напечатал бы
+/// `ps`. `dd` забирает ввод побайтно: оболочка прочла бы его блоками и съела бы
+/// слово `stop`. Метка в конце текста подтверждает, что он дошёл целиком:
+/// начало оборванной команды могло бы удалить не то.
 fn launch(text: &str, mark: &str) -> (String, Vec<u8>) {
     let loader = format!(
-        "script=$(dd bs=1 count={} 2>/dev/null); work=$(dd bs=1 count={} 2>/dev/null); eval \"$script\"",
+        "take() {{ dd bs=1 count=$1 2>/dev/null; }}; mark=$(take {}); script=$(take {}); work=$(take {}); case $work in *\"$mark\") work=${{work%\"$mark\"}}; eval \"$script\";; esac",
+        mark.len(),
         SCRIPT.len(),
-        text.len()
+        text.len() + mark.len()
     );
     (
-        format!(
-            "sh -c {} script {}",
-            quote_shell(&loader),
-            quote_shell(mark)
-        ),
-        [SCRIPT.as_bytes(), text.as_bytes()].concat(),
+        format!("sh -c {}", quote_shell(&loader)),
+        [mark, SCRIPT, text, mark].concat().into_bytes(),
     )
 }
 
 /// Строка, которой ту же команду запускает терминал: там она получает ввод и
 /// экран. От root её запускает sudo, и пароль он спрашивает у пользователя сам.
-/// Обычная команда идёт как есть, в оболочке входа.
+/// Обычная команда идёт как есть, в оболочке входа. У root оболочка та же, что и
+/// в `command_run.sh`, а текст записан одной строкой: его первой разбирает
+/// оболочка входа, и csh не понимает перевод строки в кавычках.
 pub(crate) fn for_terminal(text: &str, as_root: bool) -> Result<String, CommandFailure> {
     let text = check_text(text)?;
     if !as_root {
         return Ok(text);
     }
-    let shell = format!("sh -c {}", quote_shell(&text));
+    let line = text.replace('\\', "\\\\").replace('\n', "\\n");
+    let shell = format!(
+        "sh -c {}",
+        quote_shell(&format!(
+            "case ${{SHELL:-}} in \"\" | */nologin | */false) SHELL=/bin/sh;; esac; exec \"$SHELL\" -c \"$(printf %b {})\"",
+            quote_shell(&line)
+        ))
+    );
     Ok(format!(
         "sh -c {}",
         quote_shell(&format!(
@@ -350,7 +358,7 @@ pub(crate) fn run(
     on_output: &dyn Fn(CommandOutput),
 ) -> Result<CommandRun, String> {
     let text = check_text(text).map_err(CommandFailure::into_error)?;
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
+    with_command_client(store, server_id, operation_id, |client, profile| {
         let mark = new_mark();
         let (command, input) = launch(&text, &mark);
         let (command, input) = if as_root {
@@ -617,20 +625,33 @@ mod tests {
 
     /// В терминал обычная команда уходит как есть, а команда от root — через sudo.
     #[test]
+    #[cfg(unix)]
     fn a_terminal_gets_the_same_text() {
         assert_eq!(for_terminal(" htop ", false).unwrap(), "htop");
         assert!(for_terminal("", true).is_err());
-        let command = for_terminal("echo \"it's $((1 + 1))\"; id -u", true).unwrap();
-        // Без sudo на этом компьютере проверяется только разбор кавычек.
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "sudo() {{ \"$@\"; }}; {}",
-                command.replacen("sh -c", "eval", 1).replace("exec ", "")
-            ))
-            .output()
+        let text = "echo \"it's $((1 + 1))\"\nprintf '%s\\n' 'a\\nb %s 100%'";
+        let command = for_terminal(text, true).unwrap();
+        // Перевод строки в кавычках не понял бы csh.
+        assert!(!command.contains('\n'));
+        // Настоящий sudo спросил бы пароль; здесь его место занимает программа,
+        // которая просто выполняет команду. Оболочка у root закрыта.
+        let folder = std::env::temp_dir().join(new_mark());
+        std::fs::create_dir(&folder).unwrap();
+        let sudo = folder.join("sudo");
+        std::fs::write(&sudo, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&sudo, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        assert!(String::from_utf8_lossy(&output.stdout).starts_with("it's 2\n"));
+        let path = format!("{}:{}", folder.display(), std::env::var("PATH").unwrap());
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .env("PATH", path)
+            .env("SHELL", "/sbin/nologin")
+            .output();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.unwrap().stdout),
+            "it's 2\na\\nb %s 100%\n"
+        );
     }
 
     /// Текст пользователя не попадает в саму команду: там он сломал бы csh.
@@ -638,7 +659,35 @@ mod tests {
     fn the_text_travels_in_the_input() {
         let (command, input) = launch("echo 'a\nb'; rm x", "m1");
         assert!(!command.contains("rm x") && !command.contains('\n'));
-        assert!(input.ends_with(b"echo 'a\nb'; rm x"));
+        assert!(input.ends_with(b"echo 'a\nb'; rm xm1"));
+        // Метку из аргументов напечатал бы `ps`, и вывод на ней оборвался бы.
+        assert!(!command.contains("m1"));
+    }
+
+    /// Текст, который дошёл не целиком, не выполняется: его начало может значить
+    /// совсем другое.
+    #[test]
+    #[cfg(unix)]
+    fn a_cut_text_is_not_run() {
+        use std::io::Write;
+        let (command, input) = launch("echo привет; echo removed /srv/app/cache", "m1");
+        let answer = |input: &[u8]| {
+            let mut shell = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            shell.stdin.take().unwrap().write_all(input).unwrap();
+            let output = shell.wait_with_output().unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        // Без `setsid` (macOS) скрипт отвечает отказом, но всё же отвечает.
+        assert!(answer(&input).contains("m1 end"));
+        for lost in [1, 2, 9, input.len() - 1, input.len()] {
+            assert_eq!(answer(&input[..input.len() - lost]), "", "{lost}");
+        }
     }
 }
 

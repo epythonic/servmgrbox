@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
-use crate::ssh::cancel_operation;
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
+use crate::ssh::{cancel_operation, with_long_work_client};
 use crate::sudo::live_tests::root_client;
 use crate::tunnels::live_tests::{middleman, CUT, SILENT};
 use std::sync::Mutex;
@@ -260,4 +260,52 @@ fn live_a_command_runs_as_root() {
         sh(&mut root, "ls /tmp/live-root 2>/dev/null || echo none").trim(),
         "none"
     );
+}
+
+/// Список процессов показан целиком: в нём есть и сама обёртка, но её метка в
+/// нём не видна. То же от root через sudo.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_list_of_processes_is_whole() {
+    let _turn = firewall_server_turn();
+    let live = Live::new();
+    let id = sudo_user(&live, "fwpass", "servmgrbox123");
+    let text = "ps -o pid,args; echo last";
+    for as_root in [false, true] {
+        let run = run(&live.store, &id, text, as_root, None, &|_| {}).unwrap();
+        assert!(run.output.contains("dd bs=1"), "{}", run.output);
+        assert!(run.output.ends_with("\nlast\n"), "{}", run.output);
+    }
+}
+
+/// Команда без конца не держит остальную долгую работу того же сервера.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_an_endless_command_does_not_hold_other_work() {
+    let _turn = firewall_server_turn();
+    let (live, id) = fw_server();
+    thread::scope(|scope| {
+        let endless = scope.spawn(|| simply(&live, &id, "sleep 8"));
+        thread::sleep(Duration::from_secs(2));
+        let since = Instant::now();
+        with_long_work_client(&live.store, &id, None, |_, _| Ok(())).unwrap();
+        assert!(
+            since.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            since.elapsed()
+        );
+        assert!(!endless.is_finished());
+        assert_eq!(code(&endless.join().unwrap()), 0);
+    });
+}
+
+/// Команду от root для терминала разбирает и csh, хотя строк в ней несколько.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_csh_takes_the_command_for_a_terminal() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    let command = for_terminal("echo \"it's one\"\necho two", true).unwrap();
+    let answer = sh(&mut root, &format!("tcsh -c {}", quote_shell(&command)));
+    assert_eq!(answer.trim(), "it's one\ntwo");
 }

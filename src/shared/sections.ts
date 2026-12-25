@@ -50,8 +50,12 @@ export type SectionId = keyof typeof sections;
  * который ещё показывает старый код, получает её через мост.
  */
 export type SectionTarget =
-  /** Новый терминал с этой командой вместо обычной оболочки. */
-  | { kind: "terminal"; command: string; title: string }
+  /**
+   * Новый терминал с этой командой вместо обычной оболочки. С `once` она
+   * закончилась — и всё: заново её запускают там, откуда открыли, где о ней
+   * спросят, если нужно.
+   */
+  | { kind: "terminal"; command: string; title: string; once?: boolean }
   /** Слежение за журналом контейнера. */
   | { kind: "logs"; container: string }
   /** Слежение за журналом проекта Compose; `service` оставляет одну его службу. */

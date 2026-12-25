@@ -94,7 +94,7 @@ flowchart LR
     B -->|SSH| J[Bastion host] -->|SSH| S
 ```
 
-The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own. Long work — file transfers, package operations, Compose, image pulls, saved and quick commands — runs over a second connection and does not hold up the screens.
+The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own. Long work — file transfers, package operations, Compose, image pulls, quick commands — runs over a second connection and does not hold up the screens. Saved commands have a third one: they may run for as long as they like.
 
 Every command sent to a server is an operation of its own. A read that is no longer needed is cancelled automatically; actions and file transfers wait in their server's queue and are not cancelled when you leave the screen. The list of operations shows what is running, what is waiting and how each one ended, and closing a tab or the window while work is running asks first.
 

@@ -115,7 +115,7 @@ export async function prepareTerminal(serverId: string, serverName: string, save
   if (!(await mayRun(serverName, saved))) return null;
   const { name, command, asRoot } = saved;
   try {
-    return { kind: "terminal", command: await terminalCommand(command, asRoot), title: name };
+    return { kind: "terminal", command: await terminalCommand(command, asRoot), title: name, once: true };
   } catch (error) {
     complain(serverId, error);
     return null;

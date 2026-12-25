@@ -216,8 +216,11 @@ fn login_failure_step(code: ErrorCode) -> ConnectionStep {
 pub(crate) enum ConnectionUse {
     /// Чтения и короткие действия экранов.
     Screens,
-    /// Передача файлов, пакеты, Compose, загрузка образа, произвольные команды.
+    /// Передача файлов, пакеты, Compose, загрузка образа, файрвол.
     LongWork,
+    /// Сохранённые команды: `tail -f` работает, пока его не остановят, и держал
+    /// бы на общем соединении, например, запрет в файрволе.
+    Commands,
 }
 
 /// Соединение из кэша и профиль, с которым оно открыто.
@@ -296,11 +299,15 @@ impl<C> ConnectionCache<C> {
 
     /// Забирает из кэша все соединения сервера.
     fn take_server(&mut self, server_id: &str) -> Vec<Arc<Mutex<C>>> {
-        [ConnectionUse::Screens, ConnectionUse::LongWork]
-            .into_iter()
-            .filter_map(|purpose| self.entries.remove(&(server_id.to_string(), purpose)))
-            .map(|cached| cached.client)
-            .collect()
+        [
+            ConnectionUse::Screens,
+            ConnectionUse::LongWork,
+            ConnectionUse::Commands,
+        ]
+        .into_iter()
+        .filter_map(|purpose| self.entries.remove(&(server_id.to_string(), purpose)))
+        .map(|cached| cached.client)
+        .collect()
     }
 
     /// Забирает из кэша все соединения.
@@ -1540,6 +1547,26 @@ where
         store,
         server_id,
         ConnectionUse::LongWork,
+        operation_id,
+        operation,
+    )
+}
+
+/// Выполняет команду, которую написал пользователь, на её собственном
+/// соединении: срока у неё нет.
+pub(crate) fn with_command_client<T, F>(
+    store: &Store,
+    server_id: &str,
+    operation_id: Option<&str>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+{
+    with_cached_client(
+        store,
+        server_id,
+        ConnectionUse::Commands,
         operation_id,
         operation,
     )

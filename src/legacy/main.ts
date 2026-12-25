@@ -411,7 +411,7 @@ function renderCollectionFooter(hasMore: boolean, loaded: number, noun: string):
 function renderTerminal(): string {
   const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
   const tabs = activeTerminalTabs();
-  return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Command" : "SSH"} session closed` : current.command ? "Command · xterm" : "Interactive SSH · xterm"}</span>${current.closed ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
+  return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Command" : "SSH"} session closed` : current.command ? "Command · xterm" : "Interactive SSH · xterm"}</span>${current.closed && !current.once ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
 }
 
 function renderProcesses(): string {
@@ -1313,7 +1313,7 @@ function showSection(serverId: string, section: SectionId, target?: SectionTarge
   const next = viewOf(section);
   selectServer(serverId);
   if (target?.kind === "terminal") {
-    showTerminal(target.command, target.title);
+    showTerminal(target.command, target.title, target.once);
     return true;
   }
   if (target?.kind === "logs") {
@@ -1335,7 +1335,7 @@ function showSection(serverId: string, section: SectionId, target?: SectionTarge
 }
 
 /** Открывает в разделе «Терминал» ещё одну вкладку с этой командой. */
-function showTerminal(command: string, title: string): void {
+function showTerminal(command: string, title: string, once?: boolean): void {
   cancelCurrentOperation();
   navigationVersion += 1;
   if (activeView === "logs") {
@@ -1346,7 +1346,7 @@ function showTerminal(command: string, title: string): void {
   errorMessage = "";
   clearRefreshTimer();
   render();
-  void openNewTerminal(command, title);
+  void openNewTerminal(command, title, once);
 }
 
 async function setView(view: View): Promise<void> {
@@ -1678,13 +1678,13 @@ function closeModal(): void {
   render();
 }
 
-async function openNewTerminal(command?: string, title?: string): Promise<void> {
+async function openNewTerminal(command?: string, title?: string, once?: boolean): Promise<void> {
   if (!activeServerId) return;
   const serverId = activeServerId;
   const number = activeTerminalTabs().length + 1;
   const cols = terminal?.cols ?? 110;
   const rows = terminal?.rows ?? 28;
-  const tab: TerminalTab = { id: crypto.randomUUID(), serverId, title: title ?? `session ${number}`, command, buffer: "", connecting: true, cols, rows };
+  const tab: TerminalTab = { id: crypto.randomUUID(), serverId, title: title ?? `session ${number}`, command, once, buffer: "", connecting: true, cols, rows };
   tab.sessionId = tab.id;
   terminalTabs.push(tab); activeTerminalTabId = tab.id; activeTerminalTabByServer.set(serverId, tab.id); activeView = "terminal"; render();
   try {

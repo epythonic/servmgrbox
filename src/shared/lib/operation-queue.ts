@@ -145,6 +145,7 @@ const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
   "create_account_group",
   "delete_account_group",
   "run_package_change",
+  "run_saved_command",
 ]);
 
 /** Аргументы команды в том виде, в каком их получает бэкенд. */
