@@ -249,6 +249,13 @@ fn live_what_must_not_happen_is_refused() {
             name: "pt-held".to_string(),
         };
         assert_eq!(refusal(stand.plan(&held)).0, PackageReason::Held);
+        // Удалить удержанный пакет APT отказался бы уже после согласия.
+        if stand.manager == PackageManager::Apt {
+            assert_eq!(
+                refusal(stand.plan(&remove("pt-held"))),
+                (PackageReason::Held, vec!["pt-held".to_string()])
+            );
+        }
         assert_eq!(
             refusal(stand.plan(&install("no-such"))).0,
             PackageReason::NotFound
@@ -292,11 +299,18 @@ fn live_a_broken_package_is_told_from_the_rest() {
         assert_eq!(stand.state().unfinished, ["pt-bad"]);
         assert!(is_done(&stand.agree(&install("pt-c++")).unwrap()));
         assert_eq!(stand.state().unfinished, ["pt-bad"]);
-        assert!(matches!(
-            stand.agree(&PackageChange::Finish).unwrap(),
-            PackageOutcome::Partly { .. }
-        ));
-        stand.sh("touch /etc/pt-allow");
+        if stand.manager == PackageManager::Apt {
+            assert!(matches!(
+                stand.agree(&PackageChange::Finish).unwrap(),
+                PackageOutcome::Partly { .. }
+            ));
+            stand.sh("touch /etc/pt-allow");
+        } else {
+            // apk ставит пакет заново той же версии, а его сценарий не повторяет.
+            let plan = stand.plan(&PackageChange::Finish).unwrap();
+            assert_eq!(names(&plan.upgrades), ["pt-bad"]);
+            assert_eq!(plan.upgrades[0].from, plan.upgrades[0].to);
+        }
         assert!(is_done(&stand.agree(&PackageChange::Finish).unwrap()));
         assert!(stand.state().unfinished.is_empty());
     });

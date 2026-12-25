@@ -25,7 +25,7 @@ const failure = computed(() => describePackageFailure(error));
 /** Ошибка чтения сведений словами; `null`, если её нет. */
 const problem = computed(() => {
   if (!error) return null;
-  return failure.value.coded ? t(failure.value.key, failure.value.params) : `${t("packages.details.failed")}. ${failure.value.detail}`;
+  return failure.value.coded ? t(failure.value.key, failure.value.params) : [t("packages.details.failed"), failure.value.detail].filter(Boolean).join(". ");
 });
 const facts = computed(() => {
   const { installed } = row;

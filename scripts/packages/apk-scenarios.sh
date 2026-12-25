@@ -19,6 +19,11 @@ expect "an installed package" "1.0-r0" "$(row pt-app)"
 expect "the description keeps its dash" "Test package - with a dash" "$(section installed /tmp/state | awk -F '\t' '$1 == "pt-app" { print $5 }')"
 expect "upgrades" "pt-app-2.0-r0 pt-grow-2.0-r0 pt-held-2.0-r0 pt-lib-2.0-r0" "$(section upgrades /tmp/state | sed -n 's/ .*upgradable from.*//p' | paste -s -d ' ' -)"
 expect "a pinned package" pt-held "$(section held /tmp/state)"
+held_by() { sed -i '/^pt-held/d' /etc/apk/world; echo "pt-held$1" >> /etc/apk/world; state; section held /tmp/state; }
+expect "a lower bound does not pin" "" "$(held_by '>=1.0')$(held_by '>1')"
+expect "a bound above the new version does not pin" "" "$(held_by '<9')$(held_by '~2')"
+expect "a bound below the new version pins" "pt-held pt-held" "$(held_by '<2') $(held_by '~1.0')"
+held_by =1.0-r0 > /dev/null
 expect "the date of the lists is a number" "" "$(section lists /tmp/state | tr -d 0-9)"
 
 echo "2. a plan names everything and changes nothing"
@@ -47,6 +52,9 @@ has_line "the package manager" "manager apk-tools" /tmp/guard
 has_line "the SSH server" "sshd openssh-server" /tmp/guard
 has_line "sudo of an ordinary user" "sudo sudo" /tmp/guard
 no_line "the login shell has an owner" "^shell ?" /tmp/guard
+# Чей он, база не знает: файл положили мимо apk.
+plan_over sshd.pam remove pt-app; section guard /tmp/plan > /tmp/guard
+has_line "the SSH server with PAM is not taken for the plain one" "sshd ?" /tmp/guard
 
 echo "4. a change that is refused does nothing"
 before=$(snapshot)
@@ -74,8 +82,10 @@ expect "an installation" "0 1.0-r0" "$(agreed install pt-foe) $(installed pt-foe
 echo "8. a package that cannot start"
 expect "the script still answers" 0 "$(agreed install pt-bad)"; state
 expect "the package is marked" "1.0-r0 s" "$(row pt-bad)"
-touch /etc/pt-allow
-expect "the work is finished" 0 "$(agreed finish)"; state
+expect "it is installed again" "Reinstalling pt-bad (1.0-r0)" "$(plan finish)"
+# Упавший сценарий apk при этом не повторяет, а пометку снимает.
+expect "the work is finished" 0 "$(change finish < /tmp/shown)"; state
+expect "its script is not run" "" "$(grep 'cannot start' /tmp/change)"
 expect "the mark is gone" "1.0-r0" "$(row pt-bad)"
 
 echo "9. the server is busy"

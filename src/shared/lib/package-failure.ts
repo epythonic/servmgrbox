@@ -5,6 +5,7 @@
  */
 import type { PackageFailure, PackageReason } from "../api/models";
 import { errorText } from "./error-text";
+import { OperationCancelledError } from "./operation-queue";
 
 const reasons: ReadonlySet<string> = new Set<PackageReason>([
   "needsRoot", "passwordMissing", "passwordRejected", "unsupported", "busy", "interrupted", "changed", "badName",
@@ -29,11 +30,13 @@ export type PackageFailureText =
     /** Ответ сервера без перевода; пусто, если его нет. */
     detail: string;
   }
-  /** Причина без кода: её текст показывается как есть. */
+  /** Причина без кода: её текст показывается как есть; пусто, если чтение отменили. */
   | { coded: false; detail: string };
 
 /** Превращает ошибку чтения или изменения пакетов в то, что показывает экран. */
 export function describePackageFailure(error: unknown): PackageFailureText {
+  // Об отменённом чтении серверу сказать нечего.
+  if (error instanceof OperationCancelledError) return { coded: false, detail: "" };
   if (!isPackageFailure(error)) return { coded: false, detail: errorText(error) };
   const { reason, names, detail } = error;
   const params = { names: names.join(", ") };

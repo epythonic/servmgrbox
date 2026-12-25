@@ -34,6 +34,8 @@ export interface PackagesScreenState {
   queries: Readonly<Record<PackageTab, string>>;
   /** Найденное в репозиториях; `null`, пока искать нечего или ответа нет. */
   found: PackageSearch | null;
+  /** Запрос, на который отвечает `found`: поле могло уже измениться. */
+  foundFor: string | null;
   searching: boolean;
   searchError: unknown;
   /** Сколько строк таблицы показано. */
@@ -56,7 +58,7 @@ export interface PackagesScreenState {
 
 const empty: PackagesScreenState = {
   packages: null, readAt: null, error: null, reading: false,
-  tab: "upgrades", queries: { upgrades: "", installed: "", repositories: "" }, found: null, searching: false, searchError: null, shown: pageSize,
+  tab: "upgrades", queries: { upgrades: "", installed: "", repositories: "" }, found: null, foundFor: null, searching: false, searchError: null, shown: pageSize,
   selected: null, details: null, detailsError: null,
   planning: false, question: null, acting: false, awaited: null, notice: null,
 };
@@ -72,6 +74,8 @@ export const usePackages = defineStore("packages", () => {
   const watched = new Set<string>();
   /** Сколько чтений сервера идёт: вытесненное чтение ещё не значит, что читать перестали. */
   const inFlight = new Map<string, number>();
+  /** Последний поиск и последнее чтение сведений каждого сервера, по ячейке. */
+  const turns = new Map<string, symbol>();
 
   /** Состояние экрана сервера. */
   function stateOf(serverId: string): PackagesScreenState {
@@ -93,6 +97,13 @@ export const usePackages = defineStore("packages", () => {
     const left = Math.max(0, (inFlight.get(serverId) ?? 0) + change);
     inFlight.set(serverId, left);
     return left > 0;
+  }
+
+  /** Начинает чтение ячейки и возвращает проверку «не начато ли с тех пор другое». */
+  function takeTurn(slot: string): () => boolean {
+    const turn = Symbol(slot);
+    turns.set(slot, turn);
+    return () => turns.get(slot) === turn;
   }
 
   /** Проверка «тот же ли сеанс открыт»; `null`, если сеанса нет. */
@@ -145,26 +156,28 @@ export const usePackages = defineStore("packages", () => {
 
   /**
    * Ищет в репозиториях то, что введено сейчас. Новый поиск вытесняет прежний,
-   * и ответ на прежний запрос не показывается.
+   * и ответ на прежний запрос не показывается. Отменённый пользователем поиск —
+   * неудача: иначе экран сказал бы, что ничего не нашлось.
    */
   async function findInRepositories(serverId: string): Promise<void> {
     const current = sessionCheck(serverId);
     if (!current) return;
     const query = stateOf(serverId).queries.repositories.trim();
+    const latest = takeTurn(searchSlotOf(serverId));
     cancelRead(searchSlotOf(serverId));
     if (query.length < shortestQuery) {
-      patch(serverId, { found: null, searching: false, searchError: null });
+      patch(serverId, { found: null, foundFor: null, searching: false, searchError: null });
       return;
     }
     /** Тот ли запрос ещё в поле. */
-    const wanted = (): boolean => current() && stateOf(serverId).queries.repositories.trim() === query;
-    patch(serverId, { searching: true });
+    const wanted = (): boolean => current() && latest() && stateOf(serverId).queries.repositories.trim() === query;
+    patch(serverId, { searching: true, searchError: null });
     try {
       const found = await runOperation<PackageSearch>("search_packages", { serverId, query }, { slot: searchSlotOf(serverId), background: true });
-      if (wanted()) patch(serverId, { found, searching: false, searchError: null });
+      if (wanted()) patch(serverId, { found, foundFor: query, searching: false, searchError: null });
     } catch (error) {
-      if (!wanted() || endSessionAfter(serverId, error) || error instanceof OperationCancelledError) return;
-      patch(serverId, { found: null, searching: false, searchError: error });
+      if (!wanted() || endSessionAfter(serverId, error)) return;
+      patch(serverId, { found: null, foundFor: null, searching: false, searchError: error });
     }
   }
 
@@ -173,9 +186,14 @@ export const usePackages = defineStore("packages", () => {
     patch(serverId, { shown: stateOf(serverId).shown + pageSize });
   }
 
-  /** Выбирает пакет и читает сведения о нём; `null` снимает выбор. */
+  /**
+   * Выбирает пакет и читает сведения о нём; `null` снимает выбор. Повторный
+   * выбор перечитывает сведения, только если их нет и никто их не читает.
+   */
   function select(serverId: string, name: string | null): void {
-    if (name !== null && stateOf(serverId).selected === name) return;
+    const { selected, details, detailsError } = stateOf(serverId);
+    if (name !== null && selected === name && !detailsError && (details || turns.has(detailsSlotOf(serverId)))) return;
+    turns.delete(detailsSlotOf(serverId));
     cancelRead(detailsSlotOf(serverId));
     patch(serverId, { selected: name, details: null, detailsError: null });
     if (name !== null) void readDetails(serverId, name);
@@ -185,13 +203,14 @@ export const usePackages = defineStore("packages", () => {
   async function readDetails(serverId: string, name: string): Promise<void> {
     const current = sessionCheck(serverId);
     if (!current) return;
-    const wanted = (): boolean => current() && stateOf(serverId).selected === name;
+    const latest = takeTurn(detailsSlotOf(serverId));
+    const wanted = (): boolean => current() && latest() && stateOf(serverId).selected === name;
     try {
       const details = await runOperation<PackageDetails>("read_package", { serverId, name }, { slot: detailsSlotOf(serverId), background: true, subject: name });
       if (wanted()) patch(serverId, { details, detailsError: null });
     } catch (error) {
       if (!current() || endSessionAfter(serverId, error)) return;
-      if (wanted() && !(error instanceof OperationCancelledError)) patch(serverId, { detailsError: error });
+      if (wanted()) patch(serverId, { detailsError: error });
     }
   }
 
@@ -216,9 +235,18 @@ export const usePackages = defineStore("packages", () => {
     return watched.has(serverId);
   }
 
-  /** Экран сервера на странице. */
+  /**
+   * Экран сервера на странице. Поиск и сведения, брошенные при уходе с него,
+   * читаются заново: в поле и в выборе они остались.
+   */
   function enter(serverId: string): void {
     watched.add(serverId);
+    const { selected, details, detailsError, queries, foundFor } = stateOf(serverId);
+    if (selected !== null && !details && !detailsError) void readDetails(serverId, selected);
+    const query = queries.repositories.trim();
+    if (query.length < shortestQuery || foundFor === query) return;
+    patch(serverId, { found: null, foundFor: null });
+    void findInRepositories(serverId);
   }
 
   /**
@@ -227,7 +255,11 @@ export const usePackages = defineStore("packages", () => {
    */
   function leave(serverId: string): void {
     watched.delete(serverId);
-    for (const slot of [slotOf, searchSlotOf, detailsSlotOf]) cancelRead(slot(serverId));
+    for (const slotFor of [slotOf, searchSlotOf, detailsSlotOf]) {
+      const slot = slotFor(serverId);
+      turns.delete(slot);
+      cancelRead(slot);
+    }
     if (states.value.has(serverId)) patch(serverId, { question: null, searching: false });
   }
 
@@ -240,6 +272,8 @@ export const usePackages = defineStore("packages", () => {
       for (const serverId of closed) {
         next.delete(serverId);
         inFlight.delete(serverId);
+        turns.delete(searchSlotOf(serverId));
+        turns.delete(detailsSlotOf(serverId));
       }
       states.value = next;
     },

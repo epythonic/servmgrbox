@@ -79,13 +79,14 @@ function ask(change: PackageChange): void {
 
 /** Что сказать о пустом списке; `null`, если говорить нечего. */
 const emptyText = computed(() => {
-  const { tab, searching, searchError } = state.value;
+  const { tab, foundFor, searchError } = state.value;
   const typed = query.value.trim();
   if (rows.value.length) return null;
   if (tab === "repositories") {
     if (typed.length < shortestQuery) return t("packages.search.hint");
-    if (searching) return t("packages.search.searching");
-    return searchError ? null : t("packages.list.noMatches", { query: typed });
+    if (searchError) return null;
+    // Пока нет ответа именно на этот запрос, о нём ещё ничего не известно.
+    return t(foundFor === typed ? "packages.list.noMatches" : "packages.search.searching", { query: typed });
   }
   if (typed) return t("packages.list.noMatches", { query: typed });
   if (tab === "installed") return t("packages.list.none");

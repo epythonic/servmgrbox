@@ -12,7 +12,7 @@ import { useFormatters } from "@/shared/i18n/format";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import AppButton from "@/shared/ui/AppButton.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
-import { changeName, isEmpty, isRisky, listNames, unasked } from "./packages";
+import { changeName, isEmpty, isRisky, listNames, partsOf, unasked } from "./packages";
 import PlanList from "./PlanList.vue";
 
 const { change, plan } = defineProps<{
@@ -30,10 +30,9 @@ const others = computed(() => unasked(change, plan).map(({ name }) => name));
 const risky = computed(() => isRisky(change, plan));
 const nothing = computed(() => isEmpty(change, plan));
 /** Части плана в порядке важности; пустых нет. */
-const parts = computed(() => (["removals", "installs", "upgrades"] as const).flatMap((kind) => {
-  const { length } = plan[kind];
-  return length ? [{ kind, title: t(`packages.plan.${kind}`, { count: format.number(length) }, length), packages: plan[kind] }] : [];
-}));
+const parts = computed(() => partsOf(plan).map(({ kind, packages }) => ({
+  kind, packages, title: t(`packages.plan.${kind}`, { count: format.number(packages.length) }, packages.length),
+})));
 /** Что ещё стоит знать до согласия. */
 const notes = computed(() => [
   ...(change.kind === "finish" ? [t("packages.plan.finishText")] : []),

@@ -12,7 +12,8 @@
 #   upgrades    вывод `apt list --upgradable` или `apk list --upgradable`
 #               вместе с предупреждениями о репозиториях
 #   failed      что ответил менеджер, если обновления прочитать не удалось
-#   held        имена, закреплённые в /etc/apk/world (у dpkg это состояние «h»)
+#   held        имена, которым /etc/apk/world не даёт обновиться (у dpkg это
+#               состояние «h»)
 #   lists       время обновления списков в секундах Unix или «missing»
 #   work        «idle», «busy ПРОГРАММА», «unknown»
 #   interrupted есть, если dpkg оборван на середине
@@ -24,6 +25,22 @@ part() { printf '%s %s\n' "$mark" "$1"; }
 
 # newest FILE...: время самого нового из файлов; ничего, если их нет
 newest() { stat -c %Y "$@" 2>/dev/null | sort -n | tail -n 1; }
+
+# pinned NAME RANGE: не даёт ли условие из world обновить пакет. Точная версия
+# не даёт никогда, `>` не мешает, а о верхней границе спрашивают сам apk: он
+# один знает, как сравнить версии.
+pinned() {
+  case $2 in
+    *'<'* | *'~'*)
+      printf '%s\n' "$answer" | NAME=$1 awk '
+        index($1, ENVIRON["NAME"] "-") == 1 && substr($1, length(ENVIRON["NAME"]) + 2) ~ /^[0-9][^-]*-r[0-9]+$/ { found = 1 }
+        END { exit !found }
+      ' || return 1
+      ! apk upgrade -s -- "$1" 2>/dev/null | grep -qF " Upgrading $1 ("
+      ;;
+    *'>'*) return 1 ;;
+  esac
+}
 
 part manager
 echo "$manager"
@@ -73,7 +90,9 @@ case $manager in
       printf '%s\n' "$answer" | tail -n 20
     fi
     part held
-    sed -n 's/^\([A-Za-z0-9][A-Za-z0-9+._-]*\)[=<>~].*/\1/p' /etc/apk/world
+    sed -n 's/^\([A-Za-z0-9][A-Za-z0-9+._-]*\)\([=<>~].*\)/\1 \2/p' /etc/apk/world | while read -r name range; do
+      if pinned "$name" "$range"; then echo "$name"; fi
+    done
     part lists
     # Списки местных репозиториев (путь вместо адреса) apk не копирует.
     time=$(newest /var/cache/apk/APKINDEX.* /etc/apk/cache/APKINDEX.* \

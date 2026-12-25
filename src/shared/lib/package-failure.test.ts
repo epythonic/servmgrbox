@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { PackageFailure, PackageReason } from "../api/models";
 import { i18n, setLanguage } from "../i18n";
+import { OperationCancelledError } from "./operation-queue";
 import { describePackageFailure } from "./package-failure";
 
 const reasons: PackageReason[] = [
@@ -39,5 +40,7 @@ describe("package failure", () => {
     expect(text).toEqual({ coded: true, key: "packages.failure.rejected", params: { names: "" }, detail: "E: no" });
     expect(describePackageFailure({ kind: "message", message: "timed out" })).toEqual({ coded: false, detail: "timed out" });
     expect(describePackageFailure({ kind: "packageFailed", reason: "brandNew", names: [] }).coded).toBe(false);
+    // У отмены подробностей нет: её английский текст не для экрана.
+    expect(describePackageFailure(new OperationCancelledError())).toEqual({ coded: false, detail: "" });
   });
 });

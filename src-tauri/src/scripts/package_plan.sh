@@ -43,7 +43,8 @@ keep() {
   echo "$1 ${found:-?}"
 }
 # servers: программы, через которые пришло это соединение: предки этого
-# процесса, у которых имя SSH-сервера
+# процесса, у которых имя SSH-сервера. В Alpine sshd с поддержкой PAM — это
+# другая программа из другого пакета, `sshd.pam`
 servers() {
   pid=$$
   steps=0
@@ -52,10 +53,9 @@ servers() {
     # Имя процесса может содержать пробелы и скобки, поэтому родитель
     # отсчитывается от последней скобки.
     pid=$(sed -n 's/^.*) [A-Za-z] \([0-9][0-9]*\) .*$/\1/p' "/proc/$pid/stat" 2>/dev/null)
-    case $(cat "/proc/${pid:-0}/comm" 2>/dev/null) in
-      sshd) echo sshd ;;
-      dropbear) echo dropbear ;;
-      tinysshd) echo tinysshd ;;
+    program=$(cat "/proc/${pid:-0}/comm" 2>/dev/null)
+    case $program in
+      sshd | sshd.* | dropbear | tinysshd) echo "$program" ;;
     esac
   done
 }

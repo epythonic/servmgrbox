@@ -17,8 +17,8 @@ repo=/srv/repo
 mkdir -p "$repo"
 cd "$repo"
 
-# build NAME VERSION [CONTROL_LINES] [POSTINST] [SETTINGS]: собрать пакет и
-# вписать его в список репозитория
+# build NAME VERSION [CONTROL_LINES] [POSTINST] [SETTINGS] [PREINST]: собрать
+# пакет и вписать его в список репозитория
 build() {
   tree=$(mktemp -d)
   chmod 755 "$tree"
@@ -34,6 +34,10 @@ build() {
   if [ -n "$4" ]; then
     printf '#!/bin/sh\nset -e\n%b\n' "$4" > "$tree/DEBIAN/postinst"
     chmod 755 "$tree/DEBIAN/postinst"
+  fi
+  if [ -n "$6" ]; then
+    printf '#!/bin/sh\n%b\n' "$6" > "$tree/DEBIAN/preinst"
+    chmod 755 "$tree/DEBIAN/preinst"
   fi
   if [ -n "$5" ]; then
     mkdir -p "$tree/etc/$1"
@@ -67,6 +71,7 @@ build pt-ess 1.0 "Essential: yes"
 build pt-prot 1.0 "Protected: yes\nImportant: yes"
 build pt-slow 1.0 "" "$slow"
 build pt-bad 1.0 "" '[ -e /etc/pt-allow ] || { echo "cannot start" >&2; exit 3; }'
+build pt-half 1.0 "" "" "" '[ ! -e /etc/pt-half-slow ] || sleep 30'
 build pt-c++ 1.0
 build servmgrbox-demo 1.0
 build servmgrbox-demo 2.0

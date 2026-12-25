@@ -2,10 +2,11 @@
 <script setup lang="ts">
 import { useI18n } from "vue-i18n";
 import type { PlannedPackage } from "@/shared/api/models";
+import { isReinstalled, type PlanPart } from "./packages";
 
 const { marked = [] } = defineProps<{
   /** Вид изменений в пометке `data-packages-plan`, по которой его находят проверки. */
-  kind: "removals" | "installs" | "upgrades";
+  kind: PlanPart;
   title: string;
   packages: readonly PlannedPackage[];
   /** Имена, которые пользователь не называл. */
@@ -14,8 +15,8 @@ const { marked = [] } = defineProps<{
 const { t } = useI18n();
 
 /** Версии пакета: «1.0 → 2.0» или одна. */
-function versions({ from, to }: PlannedPackage): string {
-  return [from, to].filter(Boolean).join(" → ");
+function versions(item: PlannedPackage): string {
+  return [item.from, isReinstalled(item) ? null : item.to].filter(Boolean).join(" → ");
 }
 </script>
 

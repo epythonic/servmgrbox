@@ -2,7 +2,7 @@
  * Правила экрана «Пакеты» без сервера и разметки: что стоит в каждом списке,
  * что можно сделать с пакетом и какими словами назван исход.
  */
-import type { Package, PackageChange, PackageOutcome, PackagePlan, PackageSearch, PackageState, PlannedPackage } from "@/shared/api/models";
+import type { Package, PackageChange, PackageManager, PackageOutcome, PackagePlan, PackageSearch, PackageState, PlannedPackage } from "@/shared/api/models";
 import { i18n } from "@/shared/i18n";
 import type { Notice } from "@/shared/lib/notice";
 
@@ -94,6 +94,25 @@ export function isEmpty(change: PackageChange, plan: PackagePlan): boolean {
   return change.kind !== "finish" && !plan.lines.length;
 }
 
+/** Ставится ли пакет заново той же версии: так чинят недоустановленный. */
+export function isReinstalled({ from, to }: PlannedPackage): boolean {
+  return from !== null && from === to;
+}
+
+/** Часть плана, которую показывают отдельным списком. */
+export type PlanPart = "removals" | "installs" | "upgrades" | "reinstalls";
+
+/** Части плана в порядке важности; пустых нет. */
+export function partsOf(plan: PackagePlan): { kind: PlanPart; packages: PlannedPackage[] }[] {
+  const parts: { kind: PlanPart; packages: PlannedPackage[] }[] = [
+    { kind: "removals", packages: plan.removals },
+    { kind: "installs", packages: plan.installs },
+    { kind: "upgrades", packages: plan.upgrades.filter((item) => !isReinstalled(item)) },
+    { kind: "reinstalls", packages: plan.upgrades.filter(isReinstalled) },
+  ];
+  return parts.filter(({ packages }) => packages.length);
+}
+
 /** Имена через запятую; длинный список обрывается числом остальных. */
 export function listNames(names: readonly string[]): string {
   const shown = names.slice(0, namesShown).join(", ");
@@ -108,20 +127,30 @@ function settingsLines(plan: PackagePlan, files: readonly string[] | null): stri
   return files.length ? [t("packages.outcome.newSettings", { files: listNames(files) })] : [];
 }
 
+/** Что сделано, если план выполнен. */
+function doneText(change: PackageChange, plan: PackagePlan, manager: PackageManager | null): string {
+  const { t } = i18n.global;
+  if (change.kind === "upgradeAll") return t("packages.outcome.upgradeAll", { count: plan.upgrades.length }, plan.upgrades.length);
+  // apk ставит пакет заново и снимает с него пометку, но упавший установочный
+  // сценарий не повторяет: сказать «доведена до конца» было бы неправдой.
+  const again = plan.upgrades.filter(isReinstalled).map(({ name }) => name);
+  if (change.kind === "finish" && manager === "apk" && again.length) return t("packages.outcome.finishWithoutScript", { names: listNames(again) });
+  return t(`packages.outcome.${change.kind}`, { name: changeName(change) });
+}
+
 /** Исход изменения словами. */
-export function outcomeNotice(change: PackageChange, plan: PackagePlan, outcome: PackageOutcome): Notice {
+export function outcomeNotice(change: PackageChange, plan: PackagePlan, outcome: PackageOutcome, manager: PackageManager | null): Notice {
   const { t } = i18n.global;
   const title = changeTitle(change);
   /** Ответ сервера отдельным абзацем. */
   const told = (detail: string): string[] => (detail ? [`${t("operations.serverMessage")}: ${detail}`] : []);
   switch (outcome.status) {
     case "done": {
-      const count = plan.upgrades.length;
       const others = unasked(change, plan).map(({ name }) => name);
       return {
         failed: false,
         text: [
-          change.kind === "upgradeAll" ? t("packages.outcome.upgradeAll", { count }, count) : t(`packages.outcome.${change.kind}`, { name: changeName(change) }),
+          doneText(change, plan, manager),
           ...(others.length ? [t("packages.outcome.alsoRemoved", { names: listNames(others) })] : []),
           ...settingsLines(plan, outcome.newSettings),
         ],

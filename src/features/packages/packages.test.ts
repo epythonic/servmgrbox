@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Package, PackageChange, PackageOutcome, PackagePlan, PackageState, PlannedPackage } from "@/shared/api/models";
 import { setLanguage } from "@/shared/i18n";
-import { changesOf, countUpgrades, isEmpty, isRisky, listNames, outcomeNotice, rowNamed, rowsOf, unasked } from "./packages";
+import { changesOf, countUpgrades, isEmpty, isRisky, listNames, outcomeNotice, partsOf, rowNamed, rowsOf, unasked } from "./packages";
 
 /** Установленный пакет. */
 function item(name: string, change: Partial<Package> = {}): Package {
@@ -96,7 +96,7 @@ describe("outcome", () => {
     for (const language of ["ru", "en"] as const) {
       setLanguage(language);
       for (const change of [all, removal, { kind: "install", name: "x" }, { kind: "upgrade", name: "x" }, { kind: "finish" }] satisfies PackageChange[]) {
-        const texts = outcomes.map((outcome) => outcomeNotice(change, updated, outcome).text.join(" "));
+        const texts = outcomes.map((outcome) => outcomeNotice(change, updated, outcome, "apt").text.join(" "));
         expect(new Set(texts).size).toBe(outcomes.length);
         for (const text of texts) {
           expect(text).not.toMatch(/packages\.|[{}]/u);
@@ -107,15 +107,29 @@ describe("outcome", () => {
   });
 
   it("names those who went along and the new settings", () => {
-    expect(outcomeNotice(removal, removed, { status: "done", newSettings: [] })).toEqual({ failed: false, text: ["Пакет lib удалён.", "Вместе с ним удалены: app."] });
-    expect(outcomeNotice(all, updated, { status: "done", newSettings: ["/etc/a.dpkg-dist"] }).text).toEqual(["Обновлены 2 пакета.", "Ваши настройки сохранены. Новые версии лежат рядом: /etc/a.dpkg-dist."]);
+    expect(outcomeNotice(removal, removed, { status: "done", newSettings: [] }, "apt")).toEqual({ failed: false, text: ["Пакет lib удалён.", "Вместе с ним удалены: app."] });
+    expect(outcomeNotice(all, updated, { status: "done", newSettings: ["/etc/a.dpkg-dist"] }, "apt").text).toEqual(["Обновлены 2 пакета.", "Ваши настройки сохранены. Новые версии лежат рядом: /etc/a.dpkg-dist."]);
     // Ответ потерян: о настройках сказать нечего, но только если что-то обновлялось.
-    expect(outcomeNotice(all, updated, { status: "done", newSettings: null }).text).toHaveLength(2);
-    expect(outcomeNotice(removal, removed, { status: "done", newSettings: null }).text).toHaveLength(2);
+    expect(outcomeNotice(all, updated, { status: "done", newSettings: null }, "apt").text).toHaveLength(2);
+    expect(outcomeNotice(removal, removed, { status: "done", newSettings: null }, "apt").text).toHaveLength(2);
+  });
+
+  it("does not promise what apk skips when it installs a package again", () => {
+    const again = plan({ upgrades: [planned("nginx", "1.0", "1.0")] });
+    const text = (manager: "apt" | "apk", what = again): string => outcomeNotice({ kind: "finish" }, what, { status: "done", newSettings: [] }, manager).text.join(" ");
+    expect(text("apk")).toContain("nginx");
+    expect(text("apk")).toContain("не повторяет");
+    // APT сценарий повторяет, а без переустановки говорить не о чем.
+    for (const other of [text("apt"), text("apk", updated)]) expect(other).toBe("Прошлая установка доведена до конца.");
+  });
+
+  it("shows a package installed again apart from the updates", () => {
+    const parts = partsOf(plan({ installs: [], upgrades: [planned("curl"), planned("nginx", "1.0", "1.0")], removals: [planned("lib", "1.0", null)] }));
+    expect(parts.map(({ kind, packages }) => `${kind} ${packages.map(({ name }) => name).join()}`)).toEqual(["removals lib", "upgrades curl", "reinstalls nginx"]);
   });
 
   it("keeps the words of the server when not everything is done", () => {
-    const notice = outcomeNotice(all, updated, { status: "partly", remaining: ["curl"], detail: "E: no", newSettings: [] });
+    const notice = outcomeNotice(all, updated, { status: "partly", remaining: ["curl"], detail: "E: no", newSettings: [] }, "apt");
     expect(notice.failed).toBe(true);
     expect(notice.text).toEqual(["Обновление пакетов: сделано не всё. Осталось: curl.", "Сообщение сервера: E: no"]);
   });

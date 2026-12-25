@@ -30,6 +30,24 @@ lock_files() {
   esac
 }
 
+# device FILE: устройство файла тем же словом, каким его называет /proc/locks.
+# Не через stat: на btrfs он называет другое, а mountinfo — то же, что ядро.
+# Ничего, если узнать не удалось.
+device() {
+  FILE=$(readlink -f "$1") awk '
+    {
+      point = $5
+      if (point != "/") point = point "/"
+      if (index(ENVIRON["FILE"], point) == 1 && length(point) >= longest) {
+        longest = length(point)
+        split($3, number, ":")
+        found = sprintf("%02x:%02x", number[1], number[2])
+      }
+    }
+    END { print found }
+  ' /proc/self/mountinfo 2>/dev/null
+}
+
 # work: «idle», «busy ПРОГРАММА» или «unknown», если ядро не показывает замки.
 # Сам замок не трогает: даже проба помешала бы менеджеру, который начинает.
 work() {
@@ -37,8 +55,14 @@ work() {
   for file in $(lock_files); do
     [ -e "$file" ] || continue
     inode=$(stat -c %i "$file" 2>/dev/null) || continue
-    # Строки со стрелкой — те, кто ждёт замка, а не держит его.
-    holder=$(INODE=$inode awk '$2 != "->" { n = split($6, part, ":"); if (part[n] == ENVIRON["INODE"]) { print $5; exit } }' /proc/locks)
+    # Строки со стрелкой — те, кто ждёт замка, а не держит его. Одного номера
+    # файла мало: на другом диске под ним лежит чужой файл.
+    holder=$(INODE=$inode DEVICE=$(device "$file") awk '
+      $2 != "->" {
+        split($6, part, ":")
+        if (part[3] == ENVIRON["INODE"] && (ENVIRON["DEVICE"] == "" || part[1] ":" part[2] == ENVIRON["DEVICE"])) { print $5; exit }
+      }
+    ' /proc/locks)
     [ -n "$holder" ] || continue
     echo "busy $(cat "/proc/$holder/comm" 2>/dev/null)"
     return
@@ -54,6 +78,12 @@ interrupted() {
   return 1
 }
 
+# damaged: пакеты, распаковка которых оборвалась. Сам менеджер их не чинит:
+# `apt-get -f install` проходит мимо с кодом 0, нужна повторная установка.
+damaged() {
+  dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null | sed -n 's/^..R //p'
+}
+
 # simulate KIND [NAME]: план менеджера своими словами. Код — код менеджера.
 #   install, upgrade, remove — о пакете NAME; upgrade-all; finish
 simulate() {
@@ -62,7 +92,11 @@ simulate() {
     apt-upgrade) apt-get -s install --only-upgrade -- "$2" ;;
     apt-remove) apt-get -s remove -- "$2" ;;
     apt-upgrade-all) apt-get -s --with-new-pkgs upgrade ;;
-    apt-finish) apt-get -s -f install ;;
+    apt-finish)
+      # Имена пакетов пробелов не содержат.
+      set -- $(damaged)
+      if [ $# -eq 0 ]; then apt-get -s -f install; else apt-get -s -f install --reinstall -- "$@"; fi
+      ;;
     apk-install) apk add -s -- "$2" ;;
     apk-upgrade) apk upgrade -s -- "$2" ;;
     apk-remove) apk del -s -- "$2" ;;

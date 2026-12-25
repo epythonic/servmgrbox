@@ -29,6 +29,11 @@ const work = computed(() => {
   const { program } = packages.work;
   return program ? t("packages.work.busy", { program }) : t("packages.work.busyUnnamed");
 });
+/** Что известно о прерванной работе: если занятость не видна, она может и идти. */
+const cut = computed(() => {
+  if (packages.work.status === "unknown") return t("packages.work.interruptedOrGoing");
+  return packages.interrupted ? t("packages.work.interrupted") : "";
+});
 /** Есть что доводить до конца. */
 const broken = computed(() => packages.interrupted || packages.unfinished.length > 0);
 </script>
@@ -37,7 +42,7 @@ const broken = computed(() => packages.interrupted || packages.unfinished.length
   <p v-if="planning" class="note" role="status" data-packages="planning">{{ t("packages.work.planning") }}</p>
   <p v-if="work" class="note" role="status" data-packages="work">{{ work }}</p>
   <div v-if="broken" class="note warn" role="status" data-packages="broken">
-    <p>{{ packages.interrupted ? t("packages.work.interrupted") : "" }} {{ packages.unfinished.length ? t("packages.work.unfinished", { names: listNames(packages.unfinished) }) : "" }}</p>
+    <p>{{ cut }} {{ packages.unfinished.length ? t("packages.work.unfinished", { names: listNames(packages.unfinished) }) : "" }}</p>
     <AppButton :disabled="occupied" data-packages="finish" @click="emit('finish')">{{ t("packages.work.finish") }}</AppButton>
   </div>
   <p v-if="packages.rebootRequired" class="note warn" role="status" data-packages="reboot">{{ t("packages.work.reboot") }}</p>

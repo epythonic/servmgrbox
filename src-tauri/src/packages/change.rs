@@ -114,9 +114,11 @@ fn remaining(plan: &PackagePlan, change: &PackageChange, state: &PackageState) -
     }
     for package in &plan.upgrades {
         // Сверяется уход со старой версии, а не точная новая: за время работы
-        // в репозитории могла появиться ещё одна.
+        // в репозитории могла появиться ещё одна. У переустановки версия и
+        // должна остаться прежней.
         let now = version(&package.name);
-        if now.is_none() || now == package.from.as_deref() || unfinished(&package.name) {
+        let same = package.from != package.to && now == package.from.as_deref();
+        if now.is_none() || same || unfinished(&package.name) {
             left.push(package.name.clone());
         }
     }
@@ -259,9 +261,16 @@ pub(super) fn run(
         .split(&format!("\n{mark} "))
         .next()
         .unwrap_or_default();
+    // Без кода менеджера скрипт до конца не дошёл: например, sudo отказал
+    // именно этой команде. Причина тогда не в ответе менеджера.
+    let detail = if parts.contains_key("code") {
+        told(answered)
+    } else {
+        command_error(&answer.output)
+    };
     match state(server.client) {
         // Замок держит уже не наша работа: она закончилась, раз есть ответ.
-        Ok(state) => Ok(judge(&plan, change, &state, told(answered), new_settings)),
+        Ok(state) => Ok(judge(&plan, change, &state, detail, new_settings)),
         Err(error) => Ok(PackageOutcome::Unknown {
             detail: error_text(&error),
         }),
@@ -274,11 +283,22 @@ pub(super) fn check(
     change: &PackageChange,
     plan: &PackagePlan,
 ) -> Result<PackageOutcome, String> {
-    let state = state(client)?;
-    Ok(match state.work {
-        PackageWork::Busy { .. } => PackageOutcome::Continues,
-        _ => judge(plan, change, &state, String::new(), None),
-    })
+    Ok(settled(plan, change, &state(client)?))
+}
+
+/// Исход по состоянию, когда ответа менеджера не было и не будет.
+fn settled(plan: &PackagePlan, change: &PackageChange, state: &PackageState) -> PackageOutcome {
+    if matches!(state.work, PackageWork::Busy { .. }) {
+        return PackageOutcome::Continues;
+    }
+    let outcome = judge(plan, change, state, String::new(), None);
+    // Не видно, работает ли ещё менеджер: недоделанное может быть в работе.
+    if state.work == PackageWork::Unknown && !matches!(outcome, PackageOutcome::Done { .. }) {
+        return PackageOutcome::Unknown {
+            detail: String::new(),
+        };
+    }
+    outcome
 }
 
 /// Обновляет списки репозиториев. Пакеты не меняются.
@@ -382,6 +402,54 @@ mod tests {
         state.packages[0].version = "2".to_string();
         state.unfinished = vec!["lib".to_string()];
         assert_eq!(remaining(&plan(), &all, &state), ["new", "lib", "old"]);
+    }
+
+    /// Переустановка оставляет версию прежней, и это не провал; провал видно
+    /// по состоянию пакета.
+    #[test]
+    fn a_reinstalled_package_keeps_its_version() {
+        let plan = PackagePlan {
+            upgrades: vec![planned("lib", Some("1"), Some("1"))],
+            ..PackagePlan::default()
+        };
+        let mut state = state_with(PackageManager::Apk, vec![package("lib", "1", None, false)]);
+        assert!(remaining(&plan, &PackageChange::Finish, &state).is_empty());
+        state.unfinished = vec!["lib".to_string()];
+        assert_eq!(remaining(&plan, &PackageChange::Finish, &state), ["lib"]);
+    }
+
+    /// Пока не видно, работает ли менеджер, недоделанное не названо провалом,
+    /// а ненастроенное — успехом.
+    #[test]
+    fn an_unseen_manager_is_not_judged() {
+        let install = PackageChange::Install {
+            name: "new".to_string(),
+        };
+        let plan = PackagePlan {
+            installs: vec![planned("new", None, Some("1"))],
+            ..PackagePlan::default()
+        };
+        let mut state = state_with(PackageManager::Apt, Vec::new());
+        assert!(matches!(
+            settled(&plan, &install, &state),
+            PackageOutcome::Partly { .. }
+        ));
+        state.work = PackageWork::Unknown;
+        assert!(matches!(
+            settled(&plan, &install, &state),
+            PackageOutcome::Unknown { .. }
+        ));
+        state.packages = vec![package("new", "1", None, false)];
+        state.unfinished = vec!["new".to_string()];
+        assert!(matches!(
+            settled(&plan, &install, &state),
+            PackageOutcome::Unknown { .. }
+        ));
+        state.unfinished.clear();
+        assert!(matches!(
+            settled(&plan, &install, &state),
+            PackageOutcome::Done { .. }
+        ));
     }
 
     /// Оборванный dpkg — не конец работы, даже если все пакеты на месте.

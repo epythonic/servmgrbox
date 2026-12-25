@@ -61,6 +61,9 @@ has_line "sudo of an ordinary user" "sudo sudo" /tmp/plan
 su -s /bin/sh nobody -c 'SHELL=/opt/own-shell sh -s -- MM remove pt-app < /tmp/run.sh' > /tmp/plan
 has_line "a shell of no package" "shell ?" /tmp/plan
 
+plan_over sshd.pam remove pt-app; section guard /tmp/plan > /tmp/guard
+has_line "a server of another name is not taken for the plain one" "sshd ?" /tmp/guard
+
 echo "4. a change that is refused does nothing"
 before=$(snapshot)
 expect "another plan" 12 "$(echo 'Remv pt-lib [1.0]' | change remove pt-lib)"
@@ -98,7 +101,31 @@ touch /etc/pt-allow
 expect "the work is finished" "0 0" "$(agreed finish) $(section code /tmp/change)"
 expect "it is configured" 1.0 "$(installed pt-bad)"
 
+echo 'APT::Get::Purge "true";' > /etc/apt/apt.conf.d/99purge
+quiet apt-get -y purge pt-foe; quiet apt-get -y install pt-app
+expect "a full removal in the settings" "Inst pt-foe (1.0 localhost [all]);Purg pt-app [2.0]" "$(plan install pt-foe)"
+expect "does not get in the way" "0 none 1.0" "$(change install pt-foe < /tmp/shown) $(installed pt-app) $(installed pt-foe)"
+rm /etc/apt/apt.conf.d/99purge
+
 echo "9. the server is busy"
+# Чужой замок на другом диске, файл под тем же номером.
+cat > /tmp/lock.pl <<'PERL'
+use Fcntl ':flock';
+$| = 1;
+my $wanted = (stat "/var/lib/dpkg/lock-frontend")[1];
+while (1) {
+  open my $file, ">", "/dev/shm/taken" or die;
+  my $number = (stat $file)[1];
+  if ($number == $wanted) { flock $file, LOCK_EX; print "same\n"; sleep 60; exit }
+  if ($number > $wanted) { print "passed\n"; exit }
+  close $file; unlink "/dev/shm/taken";
+}
+PERL
+perl /tmp/lock.pl > /tmp/lock & locker=$!
+tries=0; while [ ! -s /tmp/lock ] && [ $tries -lt 60 ]; do sleep 0.5; tries=$((tries + 1)); done
+expect "a file with the same number is locked" same "$(cat /tmp/lock)"; state
+expect "a foreign lock is not the manager" idle "$(section work /tmp/state)"
+kill "$locker"; rm -f /dev/shm/taken /tmp/lock /tmp/lock.pl
 (quiet apt-get -y install pt-slow) &
 sleep 3; state
 expect "the program is named" "busy apt-get" "$(section work /tmp/state)"
@@ -122,6 +149,16 @@ expect "its reason" "refused interrupted " "$(cat /tmp/change)"
 expect "the work is finished" 0 "$(agreed finish)"; state
 expect "the slow package is configured" "1.0 ii" "$(row pt-slow)"
 expect "nothing is interrupted" "" "$(grep '^MM interrupted' /tmp/state)"
+
+touch /etc/pt-half-slow
+(quiet apt-get -y install pt-half) &
+sleep 3; pkill -9 -x dpkg; pkill -9 -x apt-get; sleep 1; rm /etc/pt-half-slow
+state
+expect "unpacking is cut" "1.0 iHR" "$(row pt-half)"
+# Недораспакованный новый пакет APT установленным не считает.
+expect "the plan names it" "Inst pt-half (1.0 localhost [all])" "$(plan finish)"
+expect "the work is finished" "0 0" "$(change finish < /tmp/shown) $(section code /tmp/change)"; state
+expect "the package is whole" "1.0 ii" "$(row pt-half)"
 
 echo "11. repositories"
 echo 'deb [trusted=yes] http://127.0.0.1:9/debian x main' > /etc/apt/sources.list.d/dead.list

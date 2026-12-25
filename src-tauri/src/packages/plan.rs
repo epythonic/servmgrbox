@@ -169,6 +169,22 @@ fn parse(
         _ => {}
     }
 
+    // На план APT согласен, а от изменения удержанного откажется: ключа
+    // `--allow-change-held-packages` приложение не даёт.
+    if state.manager == PackageManager::Apt {
+        let held: Vec<String> = names(&plan.removals)
+            .into_iter()
+            .chain(names(&plan.upgrades))
+            .filter(|name| {
+                let mut packages = state.packages.iter();
+                packages.any(|package| package.held && package.name == *name)
+            })
+            .collect();
+        if !held.is_empty() && *change != PackageChange::Finish {
+            return Err(PackageFailure::about(PackageReason::Held, held, ""));
+        }
+    }
+
     let guard: Vec<(&str, &str)> = lines("guard")
         .iter()
         .filter_map(|line| line.split_once(' '))
@@ -298,6 +314,22 @@ mod tests {
             &PackageChange::UpgradeAll,
         );
         assert_eq!(names(&upgrade.unwrap().upgrades), ["openssh-server"]);
+    }
+
+    /// APT согласен с планом, который трогает удержанный пакет, а от самого
+    /// изменения отказался бы. apk закреплённый удаляет.
+    #[test]
+    fn a_held_package_is_not_touched_by_apt() {
+        for lines in [
+            "Remv pt-held [1.0]\nRemv pt-lib [1.0]",
+            "Inst pt-held [1.0] (2.0 x [all])\nRemv pt-lib [1.0]",
+        ] {
+            let failure = plan(PackageManager::Apt, lines, "", &remove("pt-lib")).unwrap_err();
+            assert_eq!(failure.reason, PackageReason::Held);
+            assert_eq!(failure.names, ["pt-held"]);
+        }
+        let line = "Purging pt-held (1.0)";
+        assert!(plan(PackageManager::Apk, line, "", &remove("pt-held")).is_ok());
     }
 
     /// Неизвестный владелец SSH-сервера важен только при удалении.

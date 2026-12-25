@@ -3510,6 +3510,27 @@
     await pick("jq");
     check("packages: the details come from the server and the site is plain text", page.text('[data-packages-fact="homepage"]') === "https://example.com/jq" && page.count(`${at("facts")} a`) === 0 && page.text('[data-packages-fact="description"]') === "All about jq", page.text(at("facts")));
 
+    // С экрана ушли посреди поиска и чтения сведений: по возвращении то и
+    // другое повторяется, а не выдаётся за «ничего не нашлось».
+    server.hold("search_packages");
+    server.hold("read_package");
+    await page.fill(at("search"), "ngi");
+    await page.click(at("clear"));
+    await page.click(row("jq"));
+    check("packages: a search that has not been answered is not an empty one", !page.text("#app").includes("Nothing matches"), page.text(at("empty")));
+    await page.click('[data-section="overview"]');
+    server.release("search_packages");
+    server.release("read_package");
+    await calm();
+    await page.click('[data-section="packages"]');
+    await until(() => shown() === "nginx,nginx-doc", "the repeated search");
+    await calm();
+    check("packages: leaving in the middle of a search does not lose it", args("search_packages").at(-1).query === "ngi" && page.text(at("empty")) === "", shown());
+    await page.fill(at("search"), "jq");
+    await until(() => shown() === "jq", "the package again");
+    await calm();
+    check("packages: the details are read again as well", page.text(at("selected")) === "jq" && page.count(at("details-reading")) === 0 && page.text('[data-packages-fact="description"]') === "All about jq", page.text(at("selection")));
+
     // Установка: план, согласие, исход.
     await act("jq", "install");
     check("packages: nothing is installed before the plan is agreed to", planOpen() && planned("installs") === "jq" && args("run_package_change").length === 0 && mainAnswer() === "accept", plan());
@@ -3565,6 +3586,22 @@
     check("packages: it is finished only after a question", planOpen() && plan().includes("Nothing will be removed") && args("run_package_change").at(-1).change.kind === "upgradeAll", plan());
     await accept();
     check("packages: and the warning goes away", page.count(at("broken")) === 0 && said().includes("installation is finished"), said());
+
+    // Занят ли менеджер, не видно: сломанное названо, но не объявлено брошенным.
+    Object.assign(server.packages, { work: { status: "unknown" }, unfinished: ["nginx"] });
+    await refresh();
+    check("packages: a cut installation may still be going on when nobody can tell", page.text(at("broken")).includes("or is still going on") && page.text(at("broken")).includes("nginx") && page.count(at("work")) === 1, page.text(at("broken")));
+    Object.assign(server.packages, { work: { status: "idle" }, manager: "apk" });
+    const { version: kept } = server.packages.packages.find(({ name }) => name === "nginx");
+    server.next.plan_package_change = () => ({ installs: [], upgrades: [{ name: "nginx", from: kept, to: kept, security: null }], removals: [], staying: [], approximate: false, accessUnknown: false, downloadBytes: null, lines: ["again"] });
+    server.next.run_package_change = () => { server.packages.unfinished = []; return { status: "done", newSettings: [] }; };
+    await refresh();
+    await page.click(at("finish"));
+    await calm();
+    check("packages: a package installed again is not called an update", planned("reinstalls") === "nginx" && planned("upgrades") === "" && !plan().includes("→"), plan());
+    await accept();
+    check("packages: what apk does not repeat is told", said().includes("does not repeat") && said().includes("nginx") && !said().includes("is finished"), said());
+    server.packages.manager = "apt";
 
     // Занятый сервер, репозитории и перезагрузка.
     server.packages.work = { status: "busy", program: "unattended-upgr" };

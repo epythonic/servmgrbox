@@ -57,10 +57,11 @@ export function declineChange(serverId: string): void {
 async function settle(serverId: string, planned: PlannedChange, outcome: PackageOutcome): Promise<void> {
   const store = usePackages();
   const continues = outcome.status === "continues";
+  const manager = store.stateOf(serverId).packages?.manager ?? null;
   store.setProgress(serverId, { awaited: continues ? planned : null });
   await store.refresh(serverId);
   // О продолжающейся работе говорит полоса экрана; ушедшему с него — список операций.
-  if (!continues || !store.isWatched(serverId)) store.tell(serverId, outcomeNotice(planned.change, planned.plan, outcome));
+  if (!continues || !store.isWatched(serverId)) store.tell(serverId, outcomeNotice(planned.change, planned.plan, outcome, manager));
 }
 
 /**

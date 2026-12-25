@@ -149,8 +149,10 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
         });
     }
     // Пакет, который настраивают прямо сейчас, выглядит так же, как сломанный.
-    let settled = work == PackageWork::Idle;
-    if !settled {
+    // Если не видно, идёт ли работа, следы остаются: молчать о сломанном хуже,
+    // а экран говорит, что занятость неизвестна.
+    let busy = matches!(work, PackageWork::Busy { .. });
+    if busy {
         unfinished.clear();
     }
     Ok(PackageState {
@@ -161,7 +163,7 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
         lists_updated_at,
         work,
         unfinished,
-        interrupted: settled && parts.contains_key("interrupted"),
+        interrupted: !busy && parts.contains_key("interrupted"),
         reboot_required: parts.contains_key("reboot"),
     })
 }
@@ -313,12 +315,16 @@ mod tests {
                 },
             ),
             ("busy ", PackageWork::Busy { program: None }),
-            ("unknown", PackageWork::Unknown),
         ] {
             let state = parse_state(&DEBIAN.replace("idle", word), "M").unwrap();
             assert_eq!(state.work, work);
             assert!(state.unfinished.is_empty() && !state.interrupted);
         }
+        // Не видно, работает ли кто-то: молчать о сломанном нельзя.
+        let state = parse_state(&DEBIAN.replace("idle", "unknown"), "M").unwrap();
+        assert_eq!(state.work, PackageWork::Unknown);
+        assert_eq!(state.unfinished, ["pt-bad"]);
+        assert!(state.interrupted);
     }
 
     /// Непрочитанные обновления не выдаются за их отсутствие.

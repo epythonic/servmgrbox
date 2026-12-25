@@ -29,5 +29,14 @@ plan() {
 # change KIND [NAME] < LINES: изменение по показанному плану: ответ в
 # /tmp/change, печатает код выхода
 change() { script change > /tmp/change.sh; sh /tmp/change.sh MM "$1" "$2" > /tmp/change 2>/tmp/err; echo $?; }
+# plan_over PROGRAM KIND [NAME]: план по соединению, которое держит программа с
+# таким именем; ответ в /tmp/plan
+plan_over() {
+  script plan > /tmp/run.sh
+  printf '#!/bin/sh\nsh -s -- MM %s < /tmp/run.sh\nexit\n' "$2 $3" > "/usr/sbin/$1"
+  chmod 755 "/usr/sbin/$1"
+  "/usr/sbin/$1" > /tmp/plan 2>/tmp/err
+  rm "/usr/sbin/$1"
+}
 # agreed KIND [NAME]: план и согласие с ним
 agreed() { plan "$1" "$2" > /dev/null; change "$1" "$2" < /tmp/shown; }

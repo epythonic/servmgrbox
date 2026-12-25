@@ -40,8 +40,6 @@ trap : HUP PIPE
 settings() {
   find /etc -type f \( -name '*.dpkg-dist' -o -name '*.dpkg-new' -o -name '*.apk-new' \) -exec stat -c '%Z %n' {} + 2>/dev/null
 }
-# automatic: стоит ли пакет только как чья-то зависимость
-automatic() { [ -n "$(apt-mark showauto -- "$name" 2>/dev/null)" ]; }
 # apt_get ARGS...: спросить не у кого, поэтому вопросов нет, а изменённые
 # администратором настройки остаются прежними
 apt_get() {
@@ -51,20 +49,28 @@ apt_get() {
 # Удалить непоказанное нельзя, даже если всё изменилось в последний миг.
 keep=--no-remove
 before=$(settings)
-if printf '%s\n' "$shown" | grep -q '^Remv '; then keep=; fi
+# `Purg` стоит вместо `Remv`, если в настройках APT включено полное удаление.
+if printf '%s\n' "$shown" | grep -qE '^(Remv|Purg) '; then keep=; fi
+# Названный в команде пакет APT считает поставленным нарочно. Метку «только как
+# зависимость» после работы возвращаем тем, у кого она была.
+case $manager-$kind in
+  apt-upgrade) named=$name ;;
+  apt-finish) named=$(damaged) ;;
+  *) named= ;;
+esac
+automatic=
+# Имена пакетов пробелов не содержат.
+if [ -n "$named" ]; then automatic=$(apt-mark showauto -- $named 2>/dev/null); fi
 
 case $manager-$kind in
   apt-install) apt_get $keep install -- "$name" ;;
-  apt-upgrade)
-    was_automatic=no
-    if automatic; then was_automatic=yes; fi
-    apt_get $keep install --only-upgrade -- "$name"
-    ;;
+  apt-upgrade) apt_get $keep install --only-upgrade -- "$name" ;;
   apt-remove) apt_get remove -- "$name" ;;
   apt-upgrade-all) apt_get --no-remove --with-new-pkgs upgrade ;;
   apt-finish)
     DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a </dev/null
-    apt_get --no-remove -f install
+    if [ -n "$named" ]; then apt_get --no-remove -f install --reinstall -- $named
+    else apt_get --no-remove -f install; fi
     ;;
   apk-install) apk add -- "$name" </dev/null ;;
   apk-upgrade) apk upgrade -- "$name" </dev/null ;;
@@ -73,8 +79,7 @@ case $manager-$kind in
   apk-finish) apk fix </dev/null ;;
 esac 2>&1
 code=$?
-# Названный в команде пакет APT считает поставленным нарочно; возвращаем метку.
-if [ "$was_automatic" = yes ]; then apt-mark auto -- "$name" >/dev/null 2>&1; fi
+if [ -n "$automatic" ]; then apt-mark auto -- $automatic >/dev/null 2>&1; fi
 
 part code
 echo "$code"

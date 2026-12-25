@@ -155,6 +155,57 @@ describe("packages store", () => {
     expect(state()).toMatchObject({ found: null, searching: false });
     expect(sent("search_packages")).toBe(2);
   });
+
+  it("repeats the search and the details that were dropped with the screen", async () => {
+    const { store, state } = await setup();
+    store.setTab("a", "repositories");
+    store.search("a", "apache");
+    void store.findInRepositories("a");
+    await settle();
+    await answer("search_packages", { packages: [{ name: "apache2", description: "" }], more: false });
+    store.search("a", "nginx");
+    store.select("a", "bash");
+    await settle();
+    // Ушли в паузе после нажатия клавиши: искать ещё не начинали.
+    store.leave("a");
+    waiting("read_package").answer({ version: "late", description: "", homepage: null, installedBytes: null, depends: [] });
+    await settle();
+    expect(state().details).toBeNull();
+    store.enter("a");
+    await settle();
+    // Найденное по прежнему запросу под новым не показывается.
+    expect(state()).toMatchObject({ found: null, searching: true });
+    expect((await answer("search_packages", { packages: [], more: false })).query).toBe("nginx");
+    expect(state()).toMatchObject({ foundFor: "nginx", searching: false });
+    await answer("read_package", { version: "1.0", description: "", homepage: null, installedBytes: null, depends: [] });
+    expect(state().details?.version).toBe("1.0");
+    // Всё прочитано: повторный показ сервер не спрашивает.
+    store.leave("a");
+    store.enter("a");
+    await settle();
+    expect([sent("search_packages"), sent("read_package")]).toEqual([2, 2]);
+  });
+
+  it("says that a cancelled search or reading did not succeed", async () => {
+    const { store, state } = await setup();
+    store.setTab("a", "repositories");
+    store.search("a", "nginx");
+    void store.findInRepositories("a");
+    store.select("a", "bash");
+    await settle();
+    await refuse("search_packages", { kind: "cancelled", message: "cancelled" });
+    await refuse("read_package", { kind: "cancelled", message: "cancelled" });
+    expect(state()).toMatchObject({ found: null, foundFor: null, searching: false });
+    expect(state().searchError).not.toBeNull();
+    expect(state().detailsError).not.toBeNull();
+    // Повторный выбор той же строки читает сведения снова.
+    store.select("a", "bash");
+    await settle();
+    expect(state().detailsError).toBeNull();
+    store.select("a", "bash");
+    await settle();
+    expect(sent("read_package")).toBe(2);
+  });
 });
 
 describe("a package change", () => {
