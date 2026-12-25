@@ -68,8 +68,11 @@ fn placed(asked: &str, found: Option<Vec<IpAddr>>) -> Result<Listening, TunnelFa
     found.sort();
     found.dedup();
     let only_server = found.iter().all(IpAddr::is_loopback);
+    let every_address = found.iter().any(IpAddr::is_unspecified);
     let addresses: Vec<String> = found.iter().map(ToString::to_string).collect();
-    if is_loopback(asked) && !only_server {
+    let asked_for_every = asked.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified());
+    // Просили адрес внутренней сети, а порт открылся бы и наружу.
+    if (is_loopback(asked) && !only_server) || (every_address && !asked_for_every) {
         return Err(TunnelFailure::at(
             TunnelReason::WiderThanAsked,
             addresses.join(", "),
@@ -80,6 +83,19 @@ fn placed(asked: &str, found: Option<Vec<IpAddr>>) -> Result<Listening, TunnelFa
         addresses: Some(addresses),
         narrowed: !is_loopback(asked) && only_server,
     })
+}
+
+/// Адреса, которые появились между двумя чтениями. Тот же порт на другом адресе
+/// может слушать чужая служба, поэтому без первого чтения ответа нет: чужой
+/// адрес сошёл бы за свой.
+fn appeared(
+    before: Option<Vec<(String, IpAddr)>>,
+    after: Option<Vec<(String, IpAddr)>>,
+) -> Option<Vec<IpAddr>> {
+    let before = before?;
+    let mut after = after?;
+    after.retain(|socket| !before.contains(socket));
+    Some(after.into_iter().map(|(_, address)| address).collect())
 }
 
 /// Просит сервер слушать порт. Порт прежнего запуска сервер отдаёт не сразу,
@@ -138,21 +154,13 @@ fn serve(
     let config = &shared.config;
     // Запросы ниже ждут ответа сервера, поэтому сессия становится неблокирующей
     // только после них. Дальше на ней сидят и приём, и все каналы.
-    let before = read_listening(&mut client, config.bind_port).unwrap_or_default();
+    let before = read_listening(&mut client, config.bind_port);
     let mut listener = match request(&mut client, &config.bind_host, config.bind_port) {
         Ok(listener) => listener,
         Err(failure) if *has_worked => return Ok(Ended::Lost(failure)),
         Err(failure) => return Err(failure.into()),
     };
-    // Тот же порт на другом адресе может слушать чужая служба: считаются только
-    // сокеты, которых раньше не было.
-    let found = read_listening(&mut client, config.bind_port).map(|after| {
-        after
-            .into_iter()
-            .filter(|socket| !before.contains(socket))
-            .map(|(_, address)| address)
-            .collect()
-    });
+    let found = appeared(before, read_listening(&mut client, config.bind_port));
     let listening = placed(&config.bind_host, found)?;
     let session = client.session_mut().clone();
     let link = Link::new(client).map_err(End::question_or_failure)?;
@@ -213,7 +221,7 @@ fn serve_channel(shared: &Shared, channel: ssh2::Channel, seat: &Seat) {
     match reach(&config.target_host, config.target_port) {
         Ok(socket) => {
             // Обрыв соединения — дело клиента и цели, туннель в порядке.
-            let _ = pump(channel, socket, &seat.0.alive, &seat.0.heard);
+            let _ = pump(channel, socket, &seat.0);
         }
         Err(error) => {
             shared.refused(
@@ -269,9 +277,31 @@ mod tests {
         assert!(!open.narrowed);
         let failure = placed("127.0.0.1", at(&["0.0.0.0", "::"])).unwrap_err();
         assert_eq!(failure.reason, TunnelReason::WiderThanAsked);
+        // Просили внутреннюю сеть, а не весь мир.
+        for asked in ["10.8.0.1", "server.example"] {
+            let failure = placed(asked, at(&["0.0.0.0"])).unwrap_err();
+            assert_eq!(failure.reason, TunnelReason::WiderThanAsked, "{asked}");
+            assert!(!placed(asked, at(&["10.8.0.1"])).unwrap().narrowed);
+        }
         for nothing in [None, at(&[])] {
             let unknown = placed("127.0.0.1", nothing).unwrap();
             assert_eq!((unknown.addresses, unknown.narrowed), (None, false));
         }
+    }
+
+    /// Чужой сокет того же порта не выдан за свой, даже если первое чтение не
+    /// удалось.
+    #[test]
+    fn a_socket_of_another_service_is_not_taken_for_our_own() {
+        let socket = |number: &str, address: &str| (number.to_string(), address.parse().unwrap());
+        let other = socket("1", "172.17.0.1");
+        let own = socket("2", "127.0.0.1");
+        let after = Some(vec![other.clone(), own.clone()]);
+        assert_eq!(
+            appeared(Some(vec![other]), after.clone()),
+            Some(vec![own.1])
+        );
+        assert_eq!(appeared(None, after), None);
+        assert_eq!(appeared(Some(Vec::new()), None), None);
     }
 }

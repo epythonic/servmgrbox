@@ -1,5 +1,6 @@
 //! Передача данных между каналом SSH и сокетом в обе стороны.
 
+use super::sessions::Link;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,21 +40,21 @@ impl Flow {
         self.source_done && self.buffer.is_empty() && !self.finished
     }
 
-    /// Отдаёт накопленное; сообщает, сдвинулось ли дело.
-    fn drain_into(&mut self, target: &mut impl Write) -> std::io::Result<bool> {
+    /// Отдаёт накопленное; возвращает, сколько байт ушло.
+    fn drain_into(&mut self, target: &mut impl Write) -> std::io::Result<usize> {
         if self.buffer.is_empty() {
-            return Ok(false);
+            return Ok(0);
         }
         match target.write(&self.buffer) {
             Ok(0) => Err(ErrorKind::WriteZero.into()),
             Ok(size) => {
                 self.buffer.drain(..size);
                 self.blocked = false;
-                Ok(true)
+                Ok(size)
             }
             Err(error) if is_not_ready(&error) => {
                 self.blocked = true;
-                Ok(false)
+                Ok(0)
             }
             Err(error) => Err(error),
         }
@@ -66,25 +67,24 @@ pub(super) fn is_not_ready(error: &std::io::Error) -> bool {
 }
 
 /// Передаёт данные между каналом SSH и сокетом, пока обе стороны не закончат,
-/// сервер не закроет канал или сеанс не закончится (`alive`). Сессия канала уже
-/// неблокирующая. `heard` поднимается, когда от сервера пришли данные.
+/// сервер не закроет канал или его сеанс `link` не закончится. Сессия канала уже
+/// неблокирующая. Сеанс узнаёт о каждой передаче: по ней видно, что связь жива.
 ///
 /// Направления независимы: клиент, закончивший отправку, всё равно получает
 /// ответ целиком.
 pub(super) fn pump(
     mut channel: ssh2::Channel,
     mut socket: TcpStream,
-    alive: &AtomicBool,
-    heard: &AtomicBool,
+    link: &Link,
 ) -> Result<(), String> {
     socket
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
     let mut to_ssh = Flow::default();
-    let result = exchange(&mut channel, &mut socket, &mut to_ssh, alive, heard);
+    let result = exchange(&mut channel, &mut socket, &mut to_ssh, link);
     // Клиент не должен ждать, пока закроется канал.
     drop(socket);
-    release(&mut channel, &mut to_ssh, alive);
+    release(&mut channel, &mut to_ssh, &link.alive);
     result
 }
 
@@ -102,7 +102,7 @@ fn release(channel: &mut ssh2::Channel, to_ssh: &mut Flow, alive: &AtomicBool) {
         let _ = channel.read(&mut scratch);
         // При нулевом окне пакет не мог быть начат, а ждать окна можно вечно.
         let unfinished = to_ssh.blocked && channel.write_window().remaining > 0;
-        if !unfinished || !matches!(to_ssh.drain_into(channel), Ok(false)) {
+        if !unfinished || !matches!(to_ssh.drain_into(channel), Ok(0)) {
             to_ssh.blocked = false;
             match channel.close() {
                 Err(error) if error.code() == SSH_WOULD_BLOCK => {}
@@ -123,13 +123,12 @@ fn exchange(
     channel: &mut ssh2::Channel,
     socket: &mut TcpStream,
     to_ssh: &mut Flow,
-    alive: &AtomicBool,
-    heard: &AtomicBool,
+    link: &Link,
 ) -> Result<(), String> {
     let mut chunk = [0u8; 32 * 1024];
     let mut to_socket = Flow::default();
     let mut last_progress = Instant::now();
-    while alive.load(Ordering::SeqCst) && !(to_ssh.finished && to_socket.finished) {
+    while link.is_alive() && !(to_ssh.finished && to_socket.finished) {
         let mut progressed = false;
         if to_ssh.wants_more() {
             match socket.read(&mut chunk) {
@@ -142,10 +141,11 @@ fn exchange(
                 Err(error) => return Err(format!("Tunnel socket read failed: {error}")),
             }
         }
-        if to_ssh
+        let sent = to_ssh
             .drain_into(channel)
-            .map_err(|error| format!("Tunnel SSH write failed: {error}"))?
-        {
+            .map_err(|error| format!("Tunnel SSH write failed: {error}"))?;
+        if sent > 0 {
+            link.sent(sent);
             progressed = true;
         }
         if to_ssh.is_drained() {
@@ -160,7 +160,7 @@ fn exchange(
                 // Ноль байт бывает и без конца данных, поэтому решает `eof`.
                 Ok(0) => to_socket.source_done = channel.eof(),
                 Ok(size) => {
-                    heard.store(true, Ordering::SeqCst);
+                    link.received();
                     to_socket.buffer.extend_from_slice(&chunk[..size]);
                     progressed = true;
                 }
@@ -170,7 +170,8 @@ fn exchange(
         }
         progressed |= to_socket
             .drain_into(socket)
-            .map_err(|error| format!("Tunnel socket write failed: {error}"))?;
+            .map_err(|error| format!("Tunnel socket write failed: {error}"))?
+            > 0;
         if to_socket.is_drained() {
             // Клиент мог уже закрыть соединение: сообщать тогда некому.
             let _ = socket.shutdown(Shutdown::Write);

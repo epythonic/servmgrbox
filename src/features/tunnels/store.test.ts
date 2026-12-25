@@ -41,12 +41,13 @@ async function setup() {
   const actions = await import("./actions");
   const { openConfirm } = await import("@/shared/ui/confirm");
   const { operations } = await import("@/shared/api/operations");
+  const sessions = await import("@/shared/api/sessions");
   const store = useTunnels();
   await store.watch();
   await store.load("a");
   /** Событие бэкенда. */
   const emit = (value: TunnelReport): void => { tauri.handlers.get("tunnel-changed")?.({ payload: value }); };
-  return { store, actions, openConfirm, operations, emit };
+  return { store, actions, openConfirm, operations, sessions, emit };
 }
 
 let saved: TunnelConfig[] = [];
@@ -57,6 +58,7 @@ beforeEach(() => {
   tauri.invoke.mockImplementation((command) => {
     if (command === "get_tunnels") return Promise.resolve(saved);
     if (command === "get_tunnel_states") return Promise.resolve([]);
+    if (command === "connect_server") return Promise.resolve({ serverId: "a", connectedAt: "now", capabilities: {} });
     if (command === "save_tunnel") return Promise.resolve(base);
     if (command === "start_tunnel") return Promise.resolve(report(5, running));
     return Promise.resolve(undefined);
@@ -102,6 +104,15 @@ describe("states", () => {
     await store.load("a");
     expect(store.stateOf("a").list).toEqual([base]);
     expect(store.stateOf("a").error).toMatchObject({ message: "database is locked" });
+  });
+
+  it("starts afresh after a disconnect but keeps the names of the tunnels", async () => {
+    const { store, sessions } = await setup();
+    await sessions.openSession("a");
+    await store.load("a");
+    store.show("a", { query: "db", selected: "t1", notice: { failed: true, text: ["old"] } });
+    sessions.closeSession("a");
+    expect(store.stateOf("a")).toMatchObject({ list: [base], query: "", selected: null, notice: null });
   });
 
   it("hands over the target of another section once", async () => {

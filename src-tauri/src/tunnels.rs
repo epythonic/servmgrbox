@@ -371,8 +371,9 @@ pub fn forget(id: &str) -> Result<(), String> {
 }
 
 /// Останавливает туннели, подходящие под условие: сначала просит всех, потом
-/// ждёт каждый.
-fn stop_where(matching: impl Fn(&TunnelConfig) -> bool) -> Result<(), String> {
+/// ждёт, но не дольше `limit` на всех вместе. Опоздавший ждёт ответа зависшего
+/// сервера; он закончится сам, и держать из-за него отключение нельзя.
+fn stop_where(limit: Duration, matching: impl Fn(&TunnelConfig) -> bool) {
     let found: Vec<Arc<Shared>> = lock(tunnels())
         .values()
         .filter(|shared| matching(&shared.config))
@@ -381,18 +382,23 @@ fn stop_where(matching: impl Fn(&TunnelConfig) -> bool) -> Result<(), String> {
     for shared in &found {
         shared.wanted.store(false, Ordering::SeqCst);
     }
-    found.iter().try_for_each(|shared| shared.stop())
+    let until = Instant::now() + limit;
+    for shared in &found {
+        shared.wait(
+            until.saturating_duration_since(Instant::now()),
+            |progress| progress.finished,
+        );
+    }
 }
 
 /// Останавливает туннели сервера.
-pub fn stop_server(server_id: &str) -> Result<(), String> {
-    stop_where(|config| config.server_id == server_id)
+pub fn stop_server(server_id: &str) {
+    stop_where(STOP_TIMEOUT, |config| config.server_id == server_id);
 }
 
-/// Останавливает все туннели. Порт, который не освободился, забывается: его
-/// отдаст конец приложения.
+/// Останавливает все туннели.
 pub fn stop_all() {
-    let _ = stop_where(|_| true);
+    stop_where(STOP_TIMEOUT, |_| true);
 }
 
 /// Состояния туннелей в том же порядке. Не запускавшийся туннель остановлен.
@@ -520,3 +526,39 @@ impl Reconnection {
 
 #[cfg(test)]
 mod live_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Отключение от сервера не срывается и не ждёт каждый зависший туннель.
+    #[test]
+    fn hung_tunnels_do_not_hold_a_disconnect() {
+        let server_id = uuid::Uuid::new_v4().to_string();
+        let hung: Vec<_> = (0..3)
+            .map(|_| {
+                let shared = Arc::new(Shared::new(TunnelConfig {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    server_id: server_id.clone(),
+                    name: "hung".to_string(),
+                    kind: TunnelKind::Remote,
+                    bind_host: "localhost".to_string(),
+                    bind_port: 8080,
+                    target_host: "localhost".to_string(),
+                    target_port: 3000,
+                }));
+                lock(tunnels()).insert(shared.config.id.clone(), shared.clone());
+                shared
+            })
+            .collect();
+        let since = Instant::now();
+        stop_where(Duration::from_millis(100), |config| {
+            config.server_id == server_id
+        });
+        assert!(since.elapsed() < Duration::from_millis(280));
+        for shared in hung {
+            assert!(!shared.is_wanted());
+            lock(tunnels()).remove(&shared.config.id);
+        }
+    }
+}

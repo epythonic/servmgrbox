@@ -108,7 +108,14 @@ pub(super) fn socks_target(
         1 => Ipv4Addr::from(input.bytes::<4>()?).to_string(),
         3 => String::from_utf8(input.counted()?)
             .ok()
-            .filter(|host| !host.is_empty())
+            // Имя с нулевым байтом библиотека SSH не примет, а остальных таких
+            // имён не бывает.
+            .filter(|host| {
+                !host.is_empty()
+                    && !host
+                        .chars()
+                        .any(|sign| sign.is_control() || sign.is_whitespace())
+            })
             .ok_or_else(|| {
                 refuse(input.stream, &socks_message(SOCKS_GENERAL_FAILURE));
                 "Invalid SOCKS host".to_string()

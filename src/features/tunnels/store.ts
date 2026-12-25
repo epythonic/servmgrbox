@@ -4,9 +4,10 @@
  * иначе туннель, упавший, пока пользователь занят другим, упал бы молча.
  */
 import { defineStore } from "pinia";
-import { shallowRef } from "vue";
+import { shallowRef, watch as follow } from "vue";
 import type { TunnelConfig, TunnelReport, TunnelState } from "@/shared/api/models";
 import { reportOutcome } from "@/shared/api/operations";
+import { isConnected } from "@/shared/api/sessions";
 import { listTunnels, onTunnelChanged, readTunnelStates } from "@/shared/api/tunnels";
 import { i18n } from "@/shared/i18n";
 import type { Notice } from "@/shared/lib/notice";
@@ -134,6 +135,17 @@ export const useTunnels = defineStore("tunnels", () => {
   function leave(serverId: string): void {
     watched.delete(serverId);
   }
+
+  // Сеанс закрыт: поиск, выбор и сообщения следующему не достаются. Список и
+  // состояния остаются: туннель может пережить сеанс экрана, и его имя ещё
+  // понадобится.
+  follow(
+    () => [...states.value.keys()].filter(isConnected),
+    (connected, before) => {
+      for (const serverId of before.filter((id) => !connected.includes(id))) patch(serverId, { ...empty, list: stateOf(serverId).list });
+    },
+    { flush: "sync" },
+  );
 
   return { busy, stateOf, tunnelState, apply, watch, load, activeOf, show, propose, takeProposal, setBusy, forget, enter, leave };
 });

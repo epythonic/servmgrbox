@@ -196,7 +196,7 @@ fn serve(
 
 /// Обслуживает одного клиента до конца. Чужой протокол и клиент, который ушёл
 /// сам, отказом туннеля не считаются.
-fn serve_client(shared: &Shared, store: &Store, pool: &Pool, mut socket: TcpStream) {
+fn serve_client(shared: &Shared, store: &Store, pool: &Arc<Pool>, mut socket: TcpStream) {
     let config = &shared.config;
     let is_socks = config.kind == TunnelKind::Socks;
     let (host, port) = if is_socks {
@@ -207,9 +207,10 @@ fn serve_client(shared: &Shared, store: &Store, pool: &Pool, mut socket: TcpStre
     } else {
         (config.target_host.clone(), config.target_port)
     };
-    let opened = pool.open(&host, port, || {
-        let profile = store.get_server(&config.server_id)?;
-        SshClient::connect_with_cancellation(&profile, None, store)
+    let (store, server_id) = (store.clone(), config.server_id.clone());
+    let opened = pool.open(&host, port, move || {
+        let profile = store.get_server(&server_id)?;
+        SshClient::connect_with_cancellation(&profile, None, &store)
     });
     match opened {
         Opened::Channel(channel, seat) => {
@@ -219,7 +220,7 @@ fn serve_client(shared: &Shared, store: &Store, pool: &Pool, mut socket: TcpStre
                 return;
             }
             // Обрыв соединения — дело клиента и цели, туннель в порядке.
-            let _ = pump(channel, socket, &seat.0.alive, &seat.0.heard);
+            let _ = pump(channel, socket, &seat.0);
         }
         Opened::Refused(Refused { reason, detail }) => {
             shared.refused(&host, port, reason, detail);

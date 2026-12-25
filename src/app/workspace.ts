@@ -209,7 +209,9 @@ export const useWorkspace = defineStore("workspace", () => {
     const wasOpened = opened.value.has(serverId);
     removeTab(serverId);
     setOpened(serverId, false);
-    if (wasOpened) void useLegacy().disconnect(serverId);
+    // Сеанс экрана мог закрыться сам, а туннели пережили его: без вкладки их
+    // некому было бы остановить.
+    if (wasOpened || useTunnels().activeOf(serverId).length) void useLegacy().disconnect(serverId);
     return true;
   }
 

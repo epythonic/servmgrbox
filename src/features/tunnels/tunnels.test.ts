@@ -20,7 +20,8 @@ describe("addresses", () => {
 
   it("gives the programs an address they can connect to", () => {
     expect(addressToUse(tunnel("db"))).toBe("localhost:5432");
-    expect(addressToUse(tunnel("db", { bindHost: "0.0.0.0" }))).toBe("localhost:5432");
+    expect(addressToUse(tunnel("db", { bindHost: "0.0.0.0" }))).toBe("127.0.0.1:5432");
+    expect(addressToUse(tunnel("db", { bindHost: "::" }))).toBe("[::1]:5432");
     expect(addressToUse(tunnel("db", { bindHost: "192.168.1.5" }))).toBe("192.168.1.5:5432");
     expect(addressToUse(tunnel("proxy", { kind: "socks", bindHost: "::1", bindPort: 1080 }))).toBe("socks5h://[::1]:1080");
     expect(addressToUse(tunnel("back", { kind: "remote" }))).toBeNull();

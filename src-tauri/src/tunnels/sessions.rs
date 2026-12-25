@@ -7,6 +7,7 @@
 //! открывает. Готовым каналам открытие не мешает.
 
 use super::pump::{abandon, SSH_WOULD_BLOCK};
+use super::{may_retry, End};
 use crate::models::TunnelRefusalReason;
 use crate::ssh::{sanitize_remote_message, SshClient};
 use std::io::{ErrorKind, Read};
@@ -30,8 +31,14 @@ const LATE_ANSWER: Duration = Duration::from_secs(180);
 const HEARTBEAT: Duration = Duration::from_millis(250);
 /// Как часто проверять ответом сервера, что связь жива.
 const CHECK_INTERVAL: Duration = Duration::from_secs(20);
-/// Сколько ждать этого ответа.
+/// Сколько ждать этого ответа, если туннель почти ничего не отправлял.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Самый медленный канал, который ещё считается живым, байт в секунду. Проверка
+/// встаёт в очередь за отправленными данными, и на узком канале ответ приходит
+/// не скоро.
+const SLOWEST_UPLOAD: usize = 16 * 1024;
+/// Больше этого ответа не ждать, сколько бы ни было отправлено.
+const LONGEST_CHECK: Duration = Duration::from_secs(90);
 /// Через сколько закрывать лишний сеанс без соединений.
 const IDLE_LINK: Duration = Duration::from_secs(60);
 /// Пауза между попытками продолжить начатую операцию.
@@ -71,6 +78,11 @@ fn refusal(error: &ssh2::Error) -> Option<Refused> {
     })
 }
 
+/// Сколько ждать ответа на проверку после отправки `sent` байт.
+fn check_patience(sent: usize) -> Duration {
+    (CHECK_TIMEOUT + Duration::from_secs((sent / SLOWEST_UPLOAD) as u64)).min(LONGEST_CHECK)
+}
+
 /// Чем закончилось открытие канала.
 pub(super) enum Opened {
     /// Канал к цели и его место в сеансе.
@@ -89,8 +101,11 @@ pub(super) struct Link {
     /// Идёт открытие канала: другое начинать нельзя.
     opening: AtomicBool,
     channels: AtomicUsize,
-    /// С последней проверки от сервера приходили данные: связь жива.
-    pub(super) heard: AtomicBool,
+    /// С последней проверки данные шли: связь жива.
+    moving: AtomicBool,
+    /// Сколько байт отправлено с последнего ответа на проверку. Часть их может
+    /// ещё лежать в очереди на этом компьютере.
+    sent: AtomicUsize,
     /// Когда сеанс остался без соединений.
     idle_since: Mutex<Instant>,
     /// Почему сеанс потерян; `None`, если жив или закрыт нами.
@@ -108,7 +123,8 @@ impl Link {
             alive: AtomicBool::new(true),
             opening: AtomicBool::new(false),
             channels: AtomicUsize::new(0),
-            heard: AtomicBool::new(false),
+            moving: AtomicBool::new(false),
+            sent: AtomicUsize::new(0),
             idle_since: Mutex::new(Instant::now()),
             lost: Mutex::new(None),
             tended: AtomicBool::new(false),
@@ -124,6 +140,18 @@ impl Link {
     /// Жив ли сеанс.
     pub(super) fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// От сервера пришли данные.
+    pub(super) fn received(&self) {
+        self.moving.store(true, Ordering::SeqCst);
+    }
+
+    /// Серверу отправлено `size` байт. Отправка тоже знак жизни: без ответов
+    /// сервера она скоро упрётся в полный буфер.
+    pub(super) fn sent(&self, size: usize) {
+        self.sent.fetch_add(size, Ordering::SeqCst);
+        self.moving.store(true, Ordering::SeqCst);
     }
 
     /// Почему сеанс потерян.
@@ -163,13 +191,14 @@ impl Link {
     }
 
     /// Повторяет шаг открытия канала, пока сервер не ответит. `None` — ответа
-    /// нет до срока или сеанс закрыт.
+    /// не было столько, сколько велит `patience`, или сеанс закрыт.
     fn answered(
         &self,
-        until: Instant,
+        patience: impl Fn() -> Duration,
         mut step: impl FnMut() -> Result<ssh2::Channel, ssh2::Error>,
     ) -> Option<Result<ssh2::Channel, ssh2::Error>> {
-        while self.is_alive() && Instant::now() < until {
+        let since = Instant::now();
+        while self.is_alive() && since.elapsed() < patience() {
             match step() {
                 Err(error) if error.code() == SSH_WOULD_BLOCK => thread::sleep(STEP),
                 answer => return Some(answer),
@@ -182,9 +211,10 @@ impl Link {
     /// сервера, даже если клиент его не дождался: бросить начатое нельзя.
     fn open(self: &Arc<Self>, host: &str, port: u16) -> Opened {
         let seat = Seat::take(self);
-        let answer = self.answered(Instant::now() + OPEN_TIMEOUT, || {
-            self.session.channel_direct_tcpip(host, port, None)
-        });
+        let answer = self.answered(
+            || OPEN_TIMEOUT,
+            || self.session.channel_direct_tcpip(host, port, None),
+        );
         if let Some(answer) = answer {
             self.opening.store(false, Ordering::SeqCst);
             return match answer {
@@ -204,9 +234,10 @@ impl Link {
         let (link, host) = (self.clone(), host.to_string());
         thread::spawn(move || {
             let _seat = seat;
-            let answer = link.answered(Instant::now() + LATE_ANSWER, || {
-                link.session.channel_direct_tcpip(&host, port, None)
-            });
+            let answer = link.answered(
+                || LATE_ANSWER,
+                || link.session.channel_direct_tcpip(&host, port, None),
+            );
             match answer {
                 Some(Ok(channel)) => abandon(channel, &link.alive),
                 Some(Err(error)) if refusal(&error).is_none() => link.lose(error.message()),
@@ -248,7 +279,7 @@ impl Link {
             }
             if Instant::now() >= next_check && self.is_alive() {
                 next_check = Instant::now() + CHECK_INTERVAL;
-                if !self.heard.swap(false, Ordering::SeqCst) {
+                if !self.moving.swap(false, Ordering::SeqCst) {
                     match self.round_trip() {
                         // Прежний закрыл сервер или в первый раз было занято.
                         Some(channel) if heartbeat.is_none() => heartbeat = Some(channel),
@@ -266,10 +297,15 @@ impl Link {
         if !self.reserve() {
             return None;
         }
-        let answer = self.answered(Instant::now() + CHECK_TIMEOUT, || {
-            self.session.channel_session()
-        });
+        // Пока проверка ждёт, отправка продолжается, и срок растёт вместе с ней.
+        let answer = self.answered(
+            || check_patience(self.sent.load(Ordering::SeqCst)),
+            || self.session.channel_session(),
+        );
         self.opening.store(false, Ordering::SeqCst);
+        if answer.is_some() {
+            self.sent.store(0, Ordering::SeqCst);
+        }
         match answer {
             Some(Ok(channel)) => return Some(channel),
             Some(Err(error)) if refusal(&error).is_none() => self.lose(error.message()),
@@ -317,8 +353,9 @@ pub(super) struct Pool {
     links: Mutex<Vec<Arc<Link>>>,
     /// Идёт дополнительный вход: второй одновременно не нужен.
     growing: AtomicBool,
-    /// Раньше этого времени дополнительный вход не пробуется.
-    grow_after: Mutex<Instant>,
+    /// Раньше этого времени дополнительный вход не пробуется; `None` — больше
+    /// никогда: сервер отклонил вход или нужен ответ пользователя.
+    grow_after: Mutex<Option<Instant>>,
 }
 
 impl Pool {
@@ -327,7 +364,7 @@ impl Pool {
         Ok(Self {
             links: Mutex::new(vec![Link::new(client)?]),
             growing: AtomicBool::new(false),
-            grow_after: Mutex::new(Instant::now()),
+            grow_after: Mutex::new(Some(Instant::now())),
         })
     }
 
@@ -361,12 +398,13 @@ impl Pool {
     }
 
     /// Открывает канал к цели в свободном сеансе. Если все заняты, входит на
-    /// сервер ещё раз через `connect`, но не больше предела.
+    /// сервер ещё раз через `connect`, но не больше предела. Входа соединение не
+    /// ждёт: прежний сеанс может освободиться раньше.
     pub(super) fn open(
-        &self,
+        self: &Arc<Self>,
         host: &str,
         port: u16,
-        connect: impl Fn() -> Result<SshClient, String>,
+        connect: impl Fn() -> Result<SshClient, String> + Clone + Send + 'static,
     ) -> Opened {
         let until = Instant::now() + OPEN_TIMEOUT;
         let mut waiting_since = Instant::now();
@@ -379,7 +417,7 @@ impl Pool {
                 return Opened::Gone;
             }
             if waiting_since.elapsed() >= GROW_AFTER && count < MAX_LINKS {
-                self.grow(&connect);
+                self.grow(connect.clone());
                 waiting_since = Instant::now();
             }
             thread::sleep(STEP);
@@ -396,23 +434,49 @@ impl Pool {
         (links.into_iter().find(|link| link.reserve()), count)
     }
 
-    /// Входит на сервер ещё раз. Неудача не страшна: прежние сеансы работают.
-    fn grow(&self, connect: &impl Fn() -> Result<SshClient, String>) {
-        if *lock(&self.grow_after) > Instant::now() || self.growing.swap(true, Ordering::SeqCst) {
+    /// Начинает ещё один вход на сервер в своём потоке. Неудача не страшна:
+    /// прежние сеансы работают. Отклонённый вход не повторяется: новые sshd
+    /// после неудачных попыток закрывают адрес на время.
+    fn grow(
+        self: &Arc<Self>,
+        connect: impl FnOnce() -> Result<SshClient, String> + Send + 'static,
+    ) {
+        let due = lock(&self.grow_after).is_some_and(|after| after <= Instant::now());
+        if !due || self.growing.swap(true, Ordering::SeqCst) {
             return;
         }
-        match connect().and_then(Link::new) {
-            Ok(link) => {
-                let mut links = lock(&self.links);
-                // Пока шёл вход, туннель могли остановить.
-                if links.is_empty() {
-                    link.close();
-                } else {
-                    links.push(link);
+        let pool = self.clone();
+        thread::spawn(move || {
+            match connect().and_then(Link::new) {
+                Ok(link) => {
+                    let mut links = lock(&pool.links);
+                    // Пока шёл вход, туннель могли остановить.
+                    if links.is_empty() {
+                        link.close();
+                    } else {
+                        links.push(link);
+                    }
+                }
+                Err(error) => {
+                    let again = matches!(End::question_or_failure(error), End::Failed(failure) if may_retry(&failure));
+                    *lock(&pool.grow_after) = again.then(|| Instant::now() + GROW_PAUSE);
                 }
             }
-            Err(_) => *lock(&self.grow_after) = Instant::now() + GROW_PAUSE,
-        }
-        self.growing.store(false, Ordering::SeqCst);
+            pool.growing.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Срок проверки растёт с отправленным, но не бесконечно.
+    #[test]
+    fn a_check_waits_longer_after_an_upload() {
+        assert_eq!(check_patience(0), CHECK_TIMEOUT);
+        assert_eq!(check_patience(1000), CHECK_TIMEOUT);
+        assert_eq!(check_patience(1024 * 1024), Duration::from_secs(15 + 64));
+        assert_eq!(check_patience(usize::MAX), LONGEST_CHECK);
     }
 }

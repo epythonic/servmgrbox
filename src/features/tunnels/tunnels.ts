@@ -51,8 +51,10 @@ export function isActive({ status }: TunnelState): boolean {
 /** Что программе указать, чтобы пойти через туннель; `null` у обратного: он ждёт на сервере. */
 export function addressToUse({ kind, bindHost, bindPort }: TunnelConfig): string | null {
   if (kind === "remote") return null;
-  // «Все адреса» слушать можно, а подключиться к ним нельзя.
-  const host = bindHost === "0.0.0.0" || bindHost === "::" ? "localhost" : bindHost;
+  // «Все адреса» слушать можно, а подключиться к ним нельзя. `localhost` тут не
+  // годится: на его втором адресе может ждать чужая служба.
+  const everywhere: Record<string, string> = { "0.0.0.0": "127.0.0.1", "::": "::1" };
+  const host = everywhere[bindHost] ?? bindHost;
   return kind === "socks" ? `socks5h://${endpoint(host, bindPort)}` : endpoint(host, bindPort);
 }
 

@@ -430,7 +430,7 @@ fn affected_server_ids(
 
 fn close_server_activity(state: &AppState, server_ids: &[String]) -> Result<(), AppError> {
     for server_id in server_ids {
-        tunnels::stop_server(server_id)?;
+        tunnels::stop_server(server_id);
         log_stream::close_server(&state.log_streams, server_id);
         terminal::close_server(&state.terminals, server_id);
         ssh::disconnect_server(server_id)?;
@@ -1867,7 +1867,7 @@ fn cancel_operation(operation_id: String) -> Result<(), AppError> {
 fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<(), AppError> {
     // Явное отключение закрывает и отдельные сеансы проброса портов этого
     // профиля. Описания туннелей остаются сохранёнными, их можно запустить снова.
-    tunnels::stop_server(&server_id)?;
+    tunnels::stop_server(&server_id);
     log_stream::close_server(&state.log_streams, &server_id);
     terminal::close_server(&state.terminals, &server_id);
     Ok(ssh::disconnect_server(&server_id)?)

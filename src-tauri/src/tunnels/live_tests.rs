@@ -111,6 +111,16 @@ impl Running {
         stream
     }
 
+    /// Меняет сохранённый пароль на неверный: следующий вход сервер отклонит.
+    fn spoil_password(&self, ssh_port: u16) {
+        let draft = serde_json::from_value(serde_json::json!({
+            "id": self.config.server_id, "name": "server", "host": "127.0.0.1", "username": "root",
+            "port": ssh_port, "password": "wrong",
+        }))
+        .unwrap();
+        self.live.store.save_server(&draft).unwrap();
+    }
+
     /// Всё, что ответила цель.
     fn answer(&self) -> std::io::Result<String> {
         let mut text = String::new();
@@ -338,24 +348,61 @@ const PASSES: u8 = 0;
 const SILENT: u8 = 1;
 /// Соединения закрыты, новые не принимаются: так выглядит перезагрузка.
 const CUT: u8 = 2;
+/// К серверу проходит 40 КБ в секунду: так выглядит узкий исходящий канал.
+const NARROW: u8 = 3;
+/// Новое соединение доходит до сервера через `LOGIN_DELAY`, прежние работают.
+const LATE_LOGIN: u8 = 4;
+/// Задержка нового соединения; больше срока, который туннель даёт цели.
+const LOGIN_DELAY: Duration = Duration::from_secs(18);
 
-/// Посредник перед сервером, который умеет портить связь. Возвращает свой порт.
-fn middleman(server_port: u16, mood: Arc<std::sync::atomic::AtomicU8>) -> u16 {
+/// Связь с сервером через посредника.
+struct Wire {
+    /// Порт посредника.
+    port: u16,
+    mood: Arc<std::sync::atomic::AtomicU8>,
+    /// Сколько соединений он принял.
+    accepted: Arc<AtomicUsize>,
+}
+
+impl Wire {
+    /// Меняет обращение со связью.
+    fn set(&self, mood: u8) {
+        self.mood.store(mood, Ordering::SeqCst);
+    }
+
+    /// Сколько раз приложение подключалось к серверу.
+    fn logins(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+/// Посредник перед сервером, который умеет портить связь.
+fn middleman(server_port: u16) -> Wire {
     /// Копирует данные в одну сторону, пока связь не оборвана.
-    fn copy(mut from: TcpStream, mut to: TcpStream, mood: &std::sync::atomic::AtomicU8) {
+    fn copy(
+        mut from: TcpStream,
+        mut to: TcpStream,
+        mood: &std::sync::atomic::AtomicU8,
+        to_server: bool,
+    ) {
         from.set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
         let mut chunk = [0; 32 * 1024];
         loop {
+            let mut limit = chunk.len();
             match mood.load(Ordering::SeqCst) {
                 CUT => break,
                 SILENT => {
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
+                NARROW if to_server => {
+                    thread::sleep(Duration::from_millis(100));
+                    limit = 4 * 1024;
+                }
                 _ => {}
             }
-            match from.read(&mut chunk) {
+            match from.read(&mut chunk[..limit]) {
                 Ok(0) => break,
                 Ok(size) if to.write_all(&chunk[..size]).is_err() => break,
                 Ok(_) => {}
@@ -367,20 +414,39 @@ fn middleman(server_port: u16, mood: Arc<std::sync::atomic::AtomicU8>) -> u16 {
         let _ = from.shutdown(Shutdown::Both);
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let wire = Wire {
+        port: listener.local_addr().unwrap().port(),
+        mood: Arc::new(std::sync::atomic::AtomicU8::new(PASSES)),
+        accepted: Arc::new(AtomicUsize::new(0)),
+    };
+    let (mood, accepted) = (wire.mood.clone(), wire.accepted.clone());
     thread::spawn(move || {
         for app in listener.incoming().flatten() {
-            if mood.load(Ordering::SeqCst) == CUT {
+            let now = mood.load(Ordering::SeqCst);
+            if now == CUT {
                 continue;
             }
-            let server = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
-            let (app_out, server_out) = (app.try_clone().unwrap(), server.try_clone().unwrap());
-            let (one, other) = (mood.clone(), mood.clone());
-            thread::spawn(move || copy(app, server, &one));
-            thread::spawn(move || copy(server_out, app_out, &other));
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let mood = mood.clone();
+            thread::spawn(move || {
+                if now == LATE_LOGIN {
+                    thread::sleep(LOGIN_DELAY);
+                }
+                let server = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+                let (app_out, server_out) = (app.try_clone().unwrap(), server.try_clone().unwrap());
+                let back = mood.clone();
+                thread::spawn(move || copy(app, server, &mood, true));
+                copy(server_out, app_out, &back, false);
+            });
         }
     });
-    port
+    wire
+}
+
+/// Занимает сеанс прокси секунды на три: адрес свободен в сети сервера, и тот
+/// не сразу понимает, что соседа нет.
+fn occupy(tunnel: &Running) -> (String, String) {
+    tunnel.curl("http://172.17.255.250/")
 }
 
 /// Служба на сервере, которая здоровается с каждым; возвращает её порт.
@@ -558,31 +624,26 @@ fn live_a_tunnel_comes_back_after_the_connection() {
         (TunnelKind::Local, free_port()),
         (TunnelKind::Remote, 18097),
     ] {
-        let mood = Arc::new(std::sync::atomic::AtomicU8::new(PASSES));
-        let tunnel = Running::start_via(middleman(2224, mood.clone()), kind, port, target);
+        let wire = middleman(2224);
+        let tunnel = Running::start_via(wire.port, kind, port, target);
         assert!(tunnel.is_running(), "{:?}", tunnel.state());
-        mood.store(CUT, Ordering::SeqCst);
+        wire.set(CUT);
         let noticed = tunnel.wait_for(5, "loss", reconnecting);
         if kind == TunnelKind::Local {
             assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
         }
         // Первая попытка не удаётся, вторая удаётся.
         thread::sleep(Duration::from_millis(1500));
-        mood.store(PASSES, Ordering::SeqCst);
+        wire.set(PASSES);
         let returned = tunnel.wait_for(20, "return", running);
         println!("{kind:?}: a closed connection noticed in {noticed:?}, back in {returned:?}");
         if kind == TunnelKind::Local {
             assert_eq!(tunnel.answer().unwrap(), "hello");
         }
     }
-    let mood = Arc::new(std::sync::atomic::AtomicU8::new(PASSES));
-    let tunnel = Running::start_via(
-        middleman(2224, mood.clone()),
-        TunnelKind::Local,
-        free_port(),
-        target,
-    );
-    mood.store(SILENT, Ordering::SeqCst);
+    let wire = middleman(2224);
+    let tunnel = Running::start_via(wire.port, TunnelKind::Local, free_port(), target);
+    wire.set(SILENT);
     let noticed = tunnel.wait_for(45, "loss", reconnecting);
     println!("a silent connection noticed in {noticed:?}");
     sh(&mut root, "pkill -f '[n]c -lk' || true");
@@ -593,21 +654,15 @@ fn live_a_tunnel_comes_back_after_the_connection() {
 #[ignore = "needs the SSH test servers"]
 fn live_a_rejected_login_ends_the_attempts() {
     let _turn = firewall_server_turn();
-    let mood = Arc::new(std::sync::atomic::AtomicU8::new(PASSES));
-    let link = middleman(2224, mood.clone());
-    let tunnel = Running::start_via(link, TunnelKind::Local, free_port(), 22);
+    let wire = middleman(2224);
+    let tunnel = Running::start_via(wire.port, TunnelKind::Local, free_port(), 22);
     assert!(tunnel.is_running(), "{:?}", tunnel.state());
-    let draft = serde_json::from_value(serde_json::json!({
-        "id": tunnel.config.server_id, "name": "server", "host": "127.0.0.1", "username": "root",
-        "port": link, "password": "wrong",
-    }))
-    .unwrap();
-    tunnel.live.store.save_server(&draft).unwrap();
-    mood.store(CUT, Ordering::SeqCst);
+    tunnel.spoil_password(wire.port);
+    wire.set(CUT);
     tunnel.wait_for(5, "loss", |state| {
         matches!(state, TunnelState::Reconnecting { .. })
     });
-    mood.store(PASSES, Ordering::SeqCst);
+    wire.set(PASSES);
     tunnel.wait_for(20, "failure", |state| {
         matches!(state, TunnelState::Failed { .. })
     });
@@ -690,7 +745,9 @@ fn live_a_remote_tunnel_tells_where_the_server_listens() {
         listens(&at(2224, "127.0.0.1", 18102)),
         ("127.0.0.1".to_string(), false)
     );
-    // Ещё два sshd на том же сервере, до них ведут туннели.
+    // Ещё два sshd на том же сервере, до них ведут туннели. Оборванный прогон
+    // мог оставить прежние.
+    sh(&mut root, "pkill -f 'sshd -p 230[12]' || true");
     sh(
         &mut root,
         "for mode in clientspecified:2301 yes:2302; do /usr/sbin/sshd -p ${mode#*:} -o PidFile=/run/tunnel-${mode#*:}.pid -o GatewayPorts=${mode%:*}; done; sleep 0.5",
@@ -705,12 +762,128 @@ fn live_a_remote_tunnel_tells_where_the_server_listens() {
     assert_eq!(listens(&own), ("127.0.0.1".to_string(), false));
     let wider = at(always.port(), "127.0.0.1", 18105);
     assert_eq!(wider.failure().reason, TunnelReason::WiderThanAsked);
+    // Просили один адрес сервера, а `GatewayPorts yes` открыл бы все.
+    let own_address = sh(&mut root, "hostname -i").trim().to_string();
+    let all = at(always.port(), &own_address, 18106);
+    assert_eq!(all.failure().reason, TunnelReason::WiderThanAsked);
     assert_eq!(
-        sh(&mut root, "netstat -tln | grep -c :18105 || true").trim(),
+        listens(&at(chosen.port(), &own_address, 18107)),
+        (own_address, false)
+    );
+    assert_eq!(
+        sh(&mut root, "netstat -tln | grep -cE ':1810[56]' || true").trim(),
         "0"
     );
     sh(
         &mut root,
         "for port in 2301 2302; do kill $(cat /run/tunnel-$port.pid); done",
     );
+}
+
+/// Дополнительный вход, который сервер отклонил, не повторяется: новые sshd
+/// после неудачных попыток закрывают адрес на время.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_rejected_extra_login_is_not_repeated() {
+    let _turn = firewall_server_turn();
+    let wire = middleman(2224);
+    let tunnel = Running::start_via(wire.port, TunnelKind::Socks, free_port(), 1);
+    assert!(tunnel.is_running(), "{:?}", tunnel.state());
+    let before = wire.logins();
+    tunnel.spoil_password(wire.port);
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(14) {
+        thread::scope(|scope| {
+            scope.spawn(|| occupy(&tunnel));
+            scope.spawn(|| occupy(&tunnel));
+        });
+    }
+    assert_eq!(wire.logins(), before + 1, "only one rejected login");
+    assert!(tunnel.is_running(), "{:?}", tunnel.state());
+}
+
+/// Имя с нулевым байтом — ошибка одного клиента, а не потеря связи.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_bad_name_breaks_nobody_else() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    greeting(&mut root);
+    let wire = middleman(2224);
+    let tunnel = Running::start_via(wire.port, TunnelKind::Socks, free_port(), 1);
+    let before = wire.logins();
+    for name in [&b"a\0b"[..], b"a b", b"a\nb"] {
+        let mut client = tunnel.connect();
+        client
+            .write_all(&[&[5, 1, 0, 5, 1, 0, 3, name.len() as u8], name, &[0, 80]].concat())
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = client.read_to_end(&mut answer);
+        assert_eq!(answer.get(..4), Some(&[5, 0, 5, 1][..]), "{name:?}");
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert!(tunnel.is_running(), "{:?}", tunnel.state());
+    assert_eq!(wire.logins(), before);
+    assert_eq!(tunnel.curl("http://localhost:18081/").0, "hello");
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
+}
+
+/// Пока дополнительный вход идёт долго, клиент берёт сеанс, который освободился.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_slow_extra_login_holds_nobody() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    greeting(&mut root);
+    let wire = middleman(2224);
+    let tunnel = Running::start_via(wire.port, TunnelKind::Socks, free_port(), 1);
+    wire.set(LATE_LOGIN);
+    thread::scope(|scope| {
+        scope.spawn(|| occupy(&tunnel));
+        thread::sleep(Duration::from_millis(300));
+        let since = Instant::now();
+        let answer = tunnel.curl("http://localhost:18081/");
+        println!("answered in {:?}", since.elapsed());
+        assert_eq!(answer, ("hello".to_string(), String::new()));
+        assert!(since.elapsed() < Duration::from_secs(8));
+    });
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
+}
+
+/// Отдача по узкому каналу не принимается за потерю связи.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_slow_upload_is_not_a_lost_connection() {
+    const SIZE: usize = 3 * 1024 * 1024;
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    let target = counting_service(&mut root);
+    let wire = middleman(2224);
+    let tunnel = Running::start_via(wire.port, TunnelKind::Local, free_port(), target);
+    wire.set(NARROW);
+    let mut client = tunnel.connect();
+    client
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut sender = client.try_clone().unwrap();
+    let upload = thread::spawn(move || {
+        sender.write_all(&vec![7; SIZE])?;
+        sender.shutdown(Shutdown::Write)
+    });
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(45) {
+        assert!(
+            tunnel.is_running(),
+            "after {:?}: {:?}",
+            since.elapsed(),
+            tunnel.state()
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    wire.set(PASSES);
+    upload.join().unwrap().unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer.trim(), format!("got {SIZE}"));
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
 }

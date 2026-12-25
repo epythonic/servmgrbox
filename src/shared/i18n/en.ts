@@ -1684,7 +1684,7 @@ export const en: Messages = {
       addressUnknown: "This computer has no address {target}.",
       notListening: "Connections could not be accepted.",
       remoteRefused: "The server refused to listen on {target}: the port is taken or sshd forbids forwarding.",
-      widerThanAsked: "The server would open the port to everyone ({target}), though it was asked for itself only: this is how GatewayPorts of sshd is set. The tunnel is stopped.",
+      widerThanAsked: "The server would open the port wider than asked ({target}): this is how GatewayPorts of sshd is set. The tunnel is stopped.",
       connection: "The server could not be reached.",
       lost: "The connection to the server is lost.",
       needsUser: "It cannot go on without you: the passwords are locked or the server key has changed. Start the tunnel again.",

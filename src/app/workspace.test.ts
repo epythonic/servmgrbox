@@ -286,6 +286,14 @@ describe("workspace", () => {
     expect(openConfirm.value?.title).not.toMatch(/unfinished|незавершённая/u);
     openConfirm.value?.answer(false);
     await expect(staying).resolves.toBe(false);
+    // Сеанс экрана закрылся сам, а туннель жив: вкладка забирает его с собой.
+    closeSession("b");
+    await nextTick();
+    const leaving = workspace.closeTab("b");
+    await nextTick();
+    openConfirm.value?.answer(true);
+    await expect(leaving).resolves.toBe(true);
+    expect(commands.disconnect).toHaveBeenCalledWith("b");
     // Туннель другого сервера закрытию вкладки не мешает.
     await expect(workspace.closeTab("a")).resolves.toBe(true);
   });
