@@ -4,12 +4,9 @@
 use super::enable::ENABLE_SCRIPT;
 use super::SCRIPT_TIMEOUT;
 use crate::models::{FirewallGap, ServerProfile};
-use crate::ssh::{is_control_error, ExecOutput, SshClient};
+use crate::ssh::{ExecOutput, SshClient};
 use crate::storage::Store;
-use crate::sudo::{
-    execute_privileged_posix_script_bounded, root_access, root_method, run_root_script, RootMethod,
-    PASSWORD_MISSING, PASSWORD_REJECTED,
-};
+use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, run_root_script, RootGap};
 use std::time::{Duration, Instant};
 
 /// Скрипт, который читает состояние файрвола; тот же файл проверяют сценарии
@@ -109,21 +106,13 @@ impl Host for SshHost<'_> {
     }
 
     fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {
-        if root_method(self.client)? != RootMethod::NeedsPassword {
-            return Ok(None);
-        }
-        match root_access(self.client, self.profile, self.store) {
-            Ok(_) => Ok(None),
-            Err(error) if is_control_error(&error) => Err(error),
-            // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-            Err(error) if error == PASSWORD_MISSING => {
-                Ok(Some((FirewallGap::PasswordMissing, String::new())))
-            }
-            Err(error) if error == PASSWORD_REJECTED => {
-                Ok(Some((FirewallGap::PasswordRejected, String::new())))
-            }
-            Err(error) => Ok(Some((FirewallGap::NeedsRoot, error))),
-        }
+        Ok(
+            root_gap(self.client, self.profile, self.store)?.map(|gap| match gap {
+                RootGap::NeedsRoot(detail) => (FirewallGap::NeedsRoot, detail),
+                RootGap::PasswordMissing => (FirewallGap::PasswordMissing, String::new()),
+                RootGap::PasswordRejected => (FirewallGap::PasswordRejected, String::new()),
+            }),
+        )
     }
 
     fn state(&mut self, arguments: &[&str]) -> Result<String, String> {

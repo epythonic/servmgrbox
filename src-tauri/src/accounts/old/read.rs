@@ -159,7 +159,7 @@ pub(super) fn read_groups(client: &mut SshClient) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::testing::GROUP;
+    use crate::accounts::old::testing::GROUP;
 
     /// Строка с отступом и многобайтным символом раньше роняла приложение:
     /// срез попадал внутрь символа.

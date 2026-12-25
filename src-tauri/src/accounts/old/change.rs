@@ -1,10 +1,10 @@
 //! Изменение записей и групп: состав групп, блокировка, оболочка, пароль.
 
-use super::old_read::{parse_groups, read_groups};
+use super::read::{parse_groups, read_groups};
 use super::*;
 
 /// Скрипт смены дополнительных групп.
-pub(super) const GROUPS_SCRIPT: &str = include_str!("../scripts/account_groups.sh");
+pub(super) const GROUPS_SCRIPT: &str = include_str!("../../scripts/account_groups.sh");
 /// Группы, членство в которых обычно даёт права администратора.
 const ADMIN_GROUPS: [&str; 3] = ["sudo", "wheel", "admin"];
 /// Границы UID обычных пользователей, если сервер их не называет.
@@ -217,7 +217,7 @@ pub fn reset_user_password(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::testing::{alice, finished, list, GROUP};
+    use crate::accounts::old::testing::{alice, finished, list, GROUP};
 
     /// Вопрос о правах нужен, только когда пользователь соединения убирает
     /// группу администраторов у себя.

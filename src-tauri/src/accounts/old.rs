@@ -1,4 +1,5 @@
-//! Учётные записи и группы Linux: список, создание, удаление и изменение.
+//! Прежние команды раздела: их зовёт только старый экран и уйдут они вместе с
+//! ним (изменение `users-screen`, задача 3.4).
 //!
 //! Удаление записи и смена групп могут стереть чужие данные или лишить
 //! администратора прав, поэтому их проверяют и выполняют скрипты
@@ -9,10 +10,10 @@
 //! Изменения идут от root и не отменяются: исход начатого действия виден
 //! всегда.
 
-mod old_change;
-mod old_create;
-mod old_delete;
-mod old_read;
+mod change;
+mod create;
+mod delete;
+mod read;
 
 use crate::models::{
     AccountActionResult, AccountDeletePlan, AccountSnapshot, LinuxGroup, LinuxUser, ServerProfile,
@@ -26,10 +27,10 @@ use crate::sudo::{execute_privileged, execute_privileged_with_input, run_root_sc
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-pub use old_change::{action, reset_user_password, set_groups};
-pub use old_create::create_user;
-pub use old_delete::{delete_plan, delete_user};
-pub use old_read::accounts;
+pub use change::{action, reset_user_password, set_groups};
+pub use create::create_user;
+pub use delete::{delete_plan, delete_user};
+pub use read::accounts;
 
 /// Сколько ждать ответа скрипта. Стирание большого каталога идёт молча.
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(900);
@@ -168,7 +169,7 @@ mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::testing::alice;
+    use crate::accounts::old::testing::alice;
 
     /// UID 0 защищён под любым именем, как и UID пользователя соединения.
     #[test]
@@ -203,8 +204,8 @@ mod tests {
 /// `remote_write::live_tests`.
 #[cfg(test)]
 mod live_tests {
-    use super::old_change::{groups_outcome, GROUPS_SCRIPT};
-    use super::old_delete::{delete_outcome, parse_delete_plan, DELETE_SCRIPT};
+    use super::change::{groups_outcome, GROUPS_SCRIPT};
+    use super::delete::{delete_outcome, parse_delete_plan, DELETE_SCRIPT};
     use super::*;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
     use crate::sudo::live_tests::{root_client, LiveAccount, ADDRESS, PASSWORD};

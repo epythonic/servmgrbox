@@ -9,8 +9,8 @@
 
 use crate::models::ServerProfile;
 use crate::ssh::{
-    command_error, posix_script_command, quote_shell, validate_script_output, ExecOutput,
-    SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
+    command_error, is_control_error, posix_script_command, quote_shell, validate_script_output,
+    ExecOutput, SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use std::time::Duration;
@@ -218,6 +218,37 @@ pub(crate) fn root_access(
     access(client, profile, store, true)
 }
 
+/// Почему команды от root сейчас недоступны.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootGap {
+    /// Прав нет; ответ sudo.
+    NeedsRoot(String),
+    /// sudo просит пароль, а в подключении он не сохранён.
+    PasswordMissing,
+    /// sudo не принял сохранённый пароль.
+    PasswordRejected,
+}
+
+/// Выясняет, доступен ли root; `None` — доступен. Ошибка — только сбой связи и
+/// служебные вопросы приложения (мастер-пароль, отмена).
+pub(crate) fn root_gap(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<Option<RootGap>, String> {
+    if root_method(client)? != RootMethod::NeedsPassword {
+        return Ok(None);
+    }
+    match root_access(client, profile, store) {
+        Ok(_) => Ok(None),
+        Err(error) if is_control_error(&error) => Err(error),
+        // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
+        Err(error) if error == PASSWORD_MISSING => Ok(Some(RootGap::PasswordMissing)),
+        Err(error) if error == PASSWORD_REJECTED => Ok(Some(RootGap::PasswordRejected)),
+        Err(error) => Ok(Some(RootGap::NeedsRoot(error))),
+    }
+}
+
 /// Запускает команду от root один раз и возвращает её вывод и код как есть.
 fn execute(
     client: &mut SshClient,
@@ -393,6 +424,46 @@ pub(crate) fn run_root_script(
         Some(script.as_bytes()),
         limits,
     )
+}
+
+/// Как `run_root_script`, но на stdin скрипту достаются `data`: так передают
+/// то, чему нельзя быть среди аргументов.
+///
+/// Скрипт стоит во вводе первым. `dd` забирает его побайтно: оболочка или
+/// `head` прочли бы ввод блоками и съели бы начало данных. Текст скрипта в
+/// команду не ставится: оболочка пользователя бывает csh, а она не понимает
+/// перевод строки в кавычках.
+pub(crate) fn run_root_script_with_data(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+    arguments: &[&str],
+    data: &[u8],
+    idle: Duration,
+) -> Result<ExecOutput, String> {
+    let limits = Limits {
+        output: None,
+        idle,
+        cancellable: false,
+    };
+    let loader = format!(
+        "script=$(dd bs=1 count={} 2>/dev/null); eval \"$script\"",
+        script.len()
+    );
+    let arguments = arguments
+        .iter()
+        .map(|argument| quote_shell(argument))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = format!(
+        "env LC_ALL=C sh -c {} script {arguments}",
+        quote_shell(&loader)
+    );
+    let mut input = Zeroizing::new(Vec::with_capacity(script.len() + data.len()));
+    input.extend_from_slice(script.as_bytes());
+    input.extend_from_slice(data);
+    execute(client, profile, store, &command, Some(&input), limits)
 }
 
 #[cfg(test)]

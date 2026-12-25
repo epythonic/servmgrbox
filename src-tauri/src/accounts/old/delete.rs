@@ -4,7 +4,7 @@ use super::*;
 
 /// Скрипт плана и удаления записи; тот же файл проверяют сценарии в
 /// `scripts/accounts/`.
-pub(super) const DELETE_SCRIPT: &str = include_str!("../scripts/account_delete.sh");
+pub(super) const DELETE_SCRIPT: &str = include_str!("../../scripts/account_delete.sh");
 
 /// Разбирает план удаления, который напечатал скрипт.
 pub(super) fn parse_delete_plan(name: &str, text: &str) -> Option<AccountDeletePlan> {
@@ -92,7 +92,7 @@ pub fn delete_user(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::testing::finished;
+    use crate::accounts::old::testing::finished;
 
     /// План читается целиком; каталог с пробелами не обрезается.
     #[test]

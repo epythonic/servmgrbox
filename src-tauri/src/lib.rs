@@ -1,3 +1,4 @@
+mod account_failure;
 mod accounts;
 mod authorized_keys;
 mod compose;
@@ -118,6 +119,9 @@ pub(crate) enum AppError {
     KeyFailed(Box<key_failure::KeyFailure>),
     /// Отказ в чтении или изменении файрвола; причину назначило приложение.
     FirewallFailed(Box<firewall_failure::FirewallFailure>),
+    /// Отказ в чтении или изменении учётной записи или группы; причину
+    /// назначило приложение.
+    AccountFailed(Box<account_failure::AccountFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -176,6 +180,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = firewall_failure::FirewallFailure::parse(&value) {
             return AppError::FirewallFailed(Box::new(failure));
+        }
+        if let Some(failure) = account_failure::AccountFailure::parse(&value) {
+            return AppError::AccountFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -553,7 +560,7 @@ fn get_accounts(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<AccountSnapshot, AppError> {
-    Ok(accounts::accounts(
+    Ok(accounts::old::accounts(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -568,7 +575,7 @@ fn create_user(
     input: UserCreateInput,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(accounts::create_user(
+    Ok(accounts::old::create_user(
         &state.store,
         &server_id,
         &input,
@@ -584,7 +591,7 @@ fn account_delete_plan(
     name: String,
     operation_id: Option<String>,
 ) -> Result<AccountDeletePlan, AppError> {
-    Ok(accounts::delete_plan(
+    Ok(accounts::old::delete_plan(
         &state.store,
         &server_id,
         &name,
@@ -602,7 +609,7 @@ fn delete_account(
     erase_home: bool,
     operation_id: Option<String>,
 ) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::delete_user(
+    Ok(accounts::old::delete_user(
         &state.store,
         &server_id,
         &plan,
@@ -623,7 +630,7 @@ fn set_account_groups(
     confirm_admin_loss: Option<bool>,
     operation_id: Option<String>,
 ) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::set_groups(
+    Ok(accounts::old::set_groups(
         &state.store,
         &server_id,
         &name,
@@ -644,7 +651,7 @@ fn account_action(
     value: Option<String>,
     operation_id: Option<String>,
 ) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::action(
+    Ok(accounts::old::action(
         &state.store,
         &server_id,
         &action,
@@ -664,11 +671,221 @@ fn reset_user_password(
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
     let password = Zeroizing::new(password);
-    Ok(accounts::reset_user_password(
+    Ok(accounts::old::reset_user_password(
         &state.store,
         &server_id,
         &name,
         password.as_str(),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Пользователи и группы сервера.
+#[tauri::command(async)]
+fn read_accounts(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<AccountList, AppError> {
+    Ok(accounts::list(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Может ли каждый пользователь войти; без root — «неизвестно» с причиной.
+#[tauri::command(async)]
+fn read_account_logins(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<AccountLogins, AppError> {
+    Ok(accounts::logins(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Проверяет поля нового пользователя; к серверу не обращается.
+#[tauri::command]
+fn check_new_account(input: NewAccount) -> Result<(), AppError> {
+    Ok(accounts::check_new(&input)?)
+}
+
+/// Создаёт пользователя; без пароля — со входом только по ключу.
+#[tauri::command(async)]
+fn create_account(
+    state: State<'_, AppState>,
+    server_id: String,
+    input: NewAccount,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::create(
+        &state.store,
+        &server_id,
+        &input,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Описывает, что удалится вместе с пользователем; ничего не меняет.
+#[tauri::command(async)]
+fn plan_account_removal(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    operation_id: Option<String>,
+) -> Result<AccountRemovalPlan, AppError> {
+    Ok(accounts::removal_plan(
+        &state.store,
+        &server_id,
+        &name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет пользователя, если UID и каталог прежние; каталог стирает только с
+/// `erase_home`.
+#[tauri::command(async)]
+fn remove_account(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    uid: u32,
+    home: String,
+    erase_home: bool,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::remove(
+        &state.store,
+        &server_id,
+        &name,
+        uid,
+        &home,
+        erase_home,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Закрывает пользователю вход или возвращает его.
+#[tauri::command(async)]
+fn set_account_lock(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    uid: u32,
+    locked: bool,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::set_lock(
+        &state.store,
+        &server_id,
+        &name,
+        uid,
+        locked,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Меняет пароль; пользователю соединения — только с `accept_own_password`.
+#[tauri::command(async)]
+fn set_account_password(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    uid: u32,
+    password: String,
+    accept_own_password: bool,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(accounts::set_password(
+        &state.store,
+        &server_id,
+        &name,
+        uid,
+        &password,
+        accept_own_password,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Меняет оболочку, если сейчас она `expected`.
+#[tauri::command(async)]
+fn set_account_shell(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    uid: u32,
+    expected: String,
+    shell: String,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::set_shell(
+        &state.store,
+        &server_id,
+        &name,
+        uid,
+        &expected,
+        &shell,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Заменяет дополнительные группы, если сейчас их ровно `expected`.
+#[tauri::command(async)]
+fn change_account_groups(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    expected: Vec<String>,
+    groups: Vec<String>,
+    accept_admin_loss: bool,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::set_groups(
+        &state.store,
+        &server_id,
+        &name,
+        &expected,
+        &groups,
+        accept_admin_loss,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Создаёт обычную группу.
+#[tauri::command(async)]
+fn create_account_group(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::create_group(
+        &state.store,
+        &server_id,
+        &name,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет группу, если её GID прежний.
+#[tauri::command(async)]
+fn delete_account_group(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    gid: u32,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::delete_group(
+        &state.store,
+        &server_id,
+        &name,
+        gid,
         operation_id.as_deref(),
     )?)
 }
@@ -2128,6 +2345,18 @@ pub fn run() {
             get_package_details,
             package_action,
             get_accounts,
+            read_accounts,
+            read_account_logins,
+            check_new_account,
+            create_account,
+            plan_account_removal,
+            remove_account,
+            set_account_lock,
+            set_account_password,
+            set_account_shell,
+            change_account_groups,
+            create_account_group,
+            delete_account_group,
             create_user,
             account_delete_plan,
             delete_account,
@@ -2282,6 +2511,25 @@ mod tests {
             })
         );
         let inside = "ufw: FIREWALL_FAILED:{}".to_string();
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ в действии с учётной записью приходит с причиной и целью.
+    #[test]
+    fn an_account_refusal_is_typed() {
+        use account_failure::{AccountFailure, AccountReason};
+        let failure = AccountFailure::about(AccountReason::PrimaryGroup, "ann,bob", "");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "kind": "accountFailed",
+                "reason": "primaryGroup",
+                "target": "ann,bob",
+                "detail": ""
+            })
+        );
+        let inside = "useradd: ACCOUNT_FAILED:{}".to_string();
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
     }
 

@@ -7,12 +7,9 @@
 use super::verdict::{parse_banner, Clock, KeyPlace, PathRights, SshServer};
 use crate::models::{KeySettings, ServerProfile, SettingsGap, SshProgram, SshdSettings};
 use crate::script_output::{new_mark, sections};
-use crate::ssh::{is_control_error, SshClient};
+use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::{
-    execute_privileged_posix_script_bounded, root_access, root_method, RootMethod,
-    PASSWORD_MISSING, PASSWORD_REJECTED,
-};
+use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
 use chrono::NaiveDateTime;
 use std::net::IpAddr;
 
@@ -199,18 +196,14 @@ pub(super) fn read_settings(
     if access.server.program != SshProgram::OpenSsh {
         return unknown(SettingsGap::NotOpenSsh, String::new());
     }
-    if root_method(client)? == RootMethod::NeedsPassword {
-        match root_access(client, profile, store) {
-            Ok(_) => {}
-            Err(error) if is_control_error(&error) => return Err(error),
-            // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-            Err(error) if error == PASSWORD_MISSING => {
-                return unknown(SettingsGap::PasswordMissing, String::new());
-            }
-            Err(error) if error == PASSWORD_REJECTED => {
-                return unknown(SettingsGap::PasswordRejected, String::new());
-            }
-            Err(error) => return unknown(SettingsGap::NeedsRoot, error),
+    match root_gap(client, profile, store)? {
+        None => {}
+        Some(RootGap::NeedsRoot(detail)) => return unknown(SettingsGap::NeedsRoot, detail),
+        Some(RootGap::PasswordMissing) => {
+            return unknown(SettingsGap::PasswordMissing, String::new());
+        }
+        Some(RootGap::PasswordRejected) => {
+            return unknown(SettingsGap::PasswordRejected, String::new());
         }
     }
     let mark = new_mark();

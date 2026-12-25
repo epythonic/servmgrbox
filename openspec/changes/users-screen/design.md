@@ -65,35 +65,35 @@
 ### 2. Модель
 
 ```
-AccountList   { users: LinuxUser[], groups: LinuxGroup[], shells: string[],
-                active: string, loginLog: boolean,
-                tools: { shell: boolean, expiry: boolean } }
-LinuxUser     { name, uid, gid, home, shell, shellState: login|noLogin|missing,
+AccountList   { users: AccountUser[], groups: AccountGroup[], shells: string[],
+                active: string, canChangeShell: boolean }
+AccountUser   { name, uid, gid, home, shell, shellState: login|noLogin|missing,
                 primaryGroup: string|null, supplementaryGroups: string[],
-                lastLogin: { at, from } | null, system, local, protected }
-LinuxGroup    { name, gid, members: string[], primaryOf: string[], system }
-AccountLogins read { logins: Record<name, { password, expiresOn, expired }>, pam: boolean|null }
-              | unknown { reason, detail }
+                lastLogin: unknown | absent | known { at, from },
+                system, local, protection: root|active|null }
+AccountGroup  { name, gid, members: string[], primaryOf: string[], system, local }
+AccountLogins read { logins: { name, state, expiresOn }[] } | unknown { reason, detail }
+state         open | keyOnly | locked | expired | noPassword | unknown
 ```
 
-Состояние входа — чистая функция в Rust от поля пароля, срока, оболочки и `pam`; она же решает исход блокировки:
+Состояние — чистая функция в Rust от поля пароля, срока и PAM; она же решает исход блокировки. Оболочка видна и без root, поэтому лежит отдельно (`shellState`), и экран называет её первой.
 
-| Условие, сверху вниз | Состояние |
-| --- | --- |
-| оболочка не даёт войти | `closed(shell)` |
-| срок истёк | `closed(expired)` или `closed(locked)`, если закрыт и пароль |
-| пароль задан | `open` |
-| `*` или другое поле, которое ничему не равно | `keyOnly` |
-| начинается с `!`, PAM есть | `keyOnly` |
-| начинается с `!`, PAM нет | `closed(locked)` |
-| начинается с `!`, про PAM неизвестно | `unknown` |
-| поле пустое | `noPassword` |
+| Поле пароля | Срок истёк | PAM | Состояние |
+| --- | --- | --- | --- |
+| начинается с `!` | да | любой | `locked` |
+| любое другое | да | любой | `expired` |
+| хеш | нет | любой | `open` |
+| `*` или другое поле, которое ничему не равно | нет | любой | `keyOnly` |
+| начинается с `!` | нет | есть | `keyOnly` |
+| начинается с `!` | нет | нет | `locked` |
+| начинается с `!` | нет | неизвестно | `unknown` |
+| пустое | нет | любой | `noPassword` |
 
 `open` не обещает вход по паролю: его могут запрещать настройки sshd. Подсказка называет это «пароль задан».
 
 ### 3. Блокировка
 
-`account_change.sh lock`: с `usermod` — `-L -e 1`, без него — `passwd -l`. Срок закрывает вход и по ключу, это советует и руководство `usermod`. Затем состояние читается заново: `closed` — `done`, `keyOnly` — `passwordOnly`.
+`account_change.sh lock`: с `usermod` — `-L -e 1`, без него — `passwd -l`. Срок закрывает вход и по ключу, это советует и руководство `usermod`. Если пароль не задавали (одни `!`), перед блокировкой поле становится `*`: иначе новый пароль снял бы блокировку, которую не от чего отличить. Затем состояние читается заново: `locked` — `done`, `keyOnly` и `unknown` — `passwordOnly`.
 
 `unlock`: с `usermod` — `-e ''`, а `-U` только если за `!` стоит хеш или `*`. Если за ним ничего нет, поле становится `*` через `chpasswd -e`, иначе на Alpine ключ не пустит, а `passwd -u` оставит поле пустым. Прежний срок не восстанавливается: вопрос о блокировке называет его заранее.
 
@@ -101,15 +101,15 @@ AccountLogins read { logins: Record<name, { password, expiresOn, expired }>, pam
 
 ### 4. Пароль
 
-Строка `имя:пароль` идёт в stdin `chpasswd`, как сейчас. Закрытый пароль закрывается снова той же командой; между двумя командами он мгновение открыт. На серверах с `usermod` вход всё это время держит закрытым срок записи. Перевод строки в пароле отклоняется.
+Строка `имя:пароль` идёт в stdin `chpasswd` вслед за самим скриптом: `dd` забирает скрипт побайтно, остальное достаётся программе. Закрытый пароль закрывается снова той же командой; между двумя командами он мгновение открыт. На серверах с `usermod` вход всё это время держит закрытым срок записи. Перевод строки в пароле отклоняется.
 
-Для пользователя соединения нужно `acceptOwnPassword`; без него — `needsConsent`. Приложение не переписывает сохранённый пароль само: он может быть паролем входа, sudo или обоими. Исход предлагает обновить его в свойствах сервера.
+Для пользователя соединения нужно `acceptOwnPassword`; без него — `ownPassword`, и ничего не меняется. Приложение не переписывает сохранённый пароль само: он может быть паролем входа, sudo или обоими. Исход предлагает обновить его в свойствах сервера.
 
 ### 5. Создание
 
 `account_create.sh NAME HOME SHELL GROUPS ACCESS` сначала проверяет всё, потом создаёт: имя и группа с этим именем свободны, группы есть, оболочка есть и исполняемая, каталог абсолютный, не существует, а его родитель существует. Отказ — код и цель. После создания скрипт сверяет запись, группы и владельца каталога. Доступ `key` ставит поле `*`; для доступа по паролю вторым шагом идёт `chpasswd`.
 
-Исход: `created` или `createdPartly { missing: password|groups|home, detail }`.
+Исход: `done` или `createdPartly { missing: password|groups|home|access, detail }`.
 
 Имя нового пользователя: латиница, цифры, `_`, `-`, `.`, первый знак — буква или `_`, не длиннее 32. Программы принимают больше (`1a`, `x$`), но цифры в начале путают имя с UID. Имена, которые на сервере уже есть, этим правилом не проверяются.
 
@@ -127,13 +127,13 @@ AccountLogins read { logins: Record<name, { password, expiresOn, expired }>, pam
 
 Для `sudo`, `wheel` и `admin` вопрос по-прежнему задаётся до изменения: ответ известен заранее. Возврат, который не удался, и обрыв связи — `unverified`.
 
-Откат по сроку на сервере, как у файрвола, отклонён: смена групп и оболочки не рвёт открытое соединение, это проверено опытом. Новое соединение открывается функцией из `ssh.rs`; то, что сейчас лежит в `firewall/host.rs`, спускается туда, чтобы разделы не зависели друг от друга.
+Откат по сроку на сервере, как у файрвола, отклонён: смена групп и оболочки не рвёт открытое соединение, это проверено опытом. Причина, по которой root недоступен, теперь одна на все разделы (`sudo::root_gap`): раньше её определяли и файрвол, и SSH-ключи.
 
 ### 7. Сверка и отказы
 
 Каждое действие несёт показанный UID (у группы — GID); не совпал — `changed`. Оболочка сверяется с прежней, группы — со списком, как сейчас. Изменения идут по второму соединению и после начала не отменяются (`commitTracked`).
 
-`AccountFailure { reason, target, detail }` в `account_failure.rs`, пометка `ACCOUNT_FAILED:`, `AppError::AccountFailed`. Причины: `needsRoot`, `passwordMissing`, `passwordRejected`, `badName`, `nameTaken`, `badHome`, `homeExists`, `homeParentMissing`, `badShell`, `shellMissing`, `badPassword`, `groupMissing`, `isRoot`, `isActive`, `isSystem`, `isNetwork`, `busy`, `primaryGroup` (имена в `target`), `adminGroup`, `toolMissing`, `changed`, `rejected` (ответ программы в `detail`), `notStarted`. Причины, по которым каталог остаётся, тоже становятся кодами.
+`AccountFailure { reason, target, detail }` в `account_failure.rs`, пометка `ACCOUNT_FAILED:`, `AppError::AccountFailed`. Причины: `needsRoot`, `passwordMissing`, `passwordRejected`, `badName`, `nameTaken`, `groupNameTaken`, `badHome`, `homeExists`, `homeParentMissing`, `badShell`, `shellMissing`, `ownShell`, `badPassword`, `groupMissing`, `isRoot`, `isActive`, `isSystem`, `isNetwork`, `busy`, `primaryGroup` (имена в `target`), `adminGroup`, `toolMissing`, `changed`, `notApplied`, `rejected` (ответ программы в `detail`), `notStarted`. Причины, по которым каталог остаётся, тоже становятся кодами.
 
 ### 8. Команды
 
@@ -142,13 +142,15 @@ AccountLogins read { logins: Record<name, { password, expiresOn, expired }>, pam
 | `get_accounts` | `read_accounts`, `read_account_logins` | чтение |
 | `create_user` | `create_account(input)` | действие |
 | — | `check_new_account(input)` | местная |
-| `account_delete_plan` | то же, причины кодами, признак crontab | чтение |
-| `delete_account` | без изменений в аргументах | действие |
-| `set_account_groups` | добавлена проверка соединением | действие |
-| `account_action` | `lock_account`, `unlock_account`, `set_account_shell`, `create_group`, `delete_group` | действия |
+| `account_delete_plan` | `plan_account_removal(name)`: причины кодами, признак crontab | чтение |
+| `delete_account` | `remove_account(name, uid, home, eraseHome)` | действие |
+| `set_account_groups` | `change_account_groups(name, expected, groups, acceptAdminLoss)` | действие |
+| `account_action` | `set_account_lock`, `set_account_shell`, `create_account_group`, `delete_account_group` | действия |
 | `reset_user_password` | `set_account_password(…, acceptOwnPassword)` | действие |
 
-`accounts.rs` делится на `accounts/`: `read.rs`, `login.rs` (состояние входа), `create.rs`, `change.rs`, `delete.rs`, `own.rs` (проверка своей записи).
+Имена новые, чтобы до переноса экрана старые команды работали рядом. Прежний код до того же коммита лежит в `accounts/old.rs`.
+
+`accounts.rs` делится на `accounts/`: `server.rs` (кто подключён, запуск скриптов), `read.rs`, `login.rs` (состояние входа), `create.rs`, `change.rs`, `remove.rs`, `own.rs` (проверка своей записи).
 
 ### 9. Интерфейс
 
