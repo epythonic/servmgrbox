@@ -72,7 +72,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
-      Tuneluri SSH locale și la distanță și un proxy SOCKS5. Parolele rămân pe calculatorul dumneavoastră, într-un fișier criptat, protejat de o parolă principală.
+      Tuneluri SSH locale și la distanță și un proxy SOCKS5: un tunel este numit activ doar când funcționează, spune de ce o conexiune nu a trecut și revine singur după ce legătura se pierde. Parolele rămân pe calculatorul dumneavoastră, într-un fișier criptat, protejat de o parolă principală.
     </td>
   </tr>
 </table>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele și porturile deschise sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise și tunelurile sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -223,6 +223,8 @@ servmgrbox/
 │   │   ├── services.rs       # servicii systemd
 │   │   ├── packages.rs       # pachete APT și apk: lista, planul, modificarea după plan și rezultatul ei
 │   │   ├── package_failure.rs # motivul pentru care o acțiune asupra pachetelor a fost refuzată
+│   │   ├── tunnel_failure.rs # motivul pentru care un tunel nu poate fi folosit
+│   │   ├── kernel_address.rs # adresele în forma în care le scrie nucleul Linux
 │   │   ├── containers.rs     # containere, imagini, volume și rețele Docker și Podman
 │   │   ├── logs.rs           # jurnale de sistem, containere și fișiere
 │   │   ├── sockets.rs        # porturi deschise, ale cui sunt, și conexiuni, din /proc/net
@@ -237,7 +239,7 @@ servmgrbox/
 │   │   ├── disk.rs           # analiza spațiului pe disc
 │   │   ├── terminal.rs       # terminale
 │   │   ├── log_stream.rs     # loguri în timp real
-│   │   ├── tunnels.rs        # tuneluri și SOCKS5
+│   │   ├── tunnels.rs        # tuneluri și SOCKS5: sesiuni SSH comune, stare, reconectare
 │   │   ├── credentials.rs    # secrete criptate
 │   │   ├── migrations.rs     # actualizarea schemei bazei de date, pas cu pas
 │   │   ├── workspace.rs      # filele deschise și setările de aspect
