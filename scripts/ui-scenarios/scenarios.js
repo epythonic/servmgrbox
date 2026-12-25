@@ -274,55 +274,76 @@
     await click('[data-files="dismiss-notice"]');
   }
 
-  const sampleKeys = () => [
-    { id: "a".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:AAAA", comment: "alice", key: "ssh-ed25519 AAAA alice " },
-    { id: "b".repeat(64), kind: "ssh-ed25519", fingerprint: "SHA256:BBBB", comment: "bob", key: "ssh-ed25519 BBBB bob" },
-  ];
-  const showKeys = async () => { await openSection("ssh-keys"); };
-  const removeKey = (id) => click(`[data-key-remove="${id}"]`);
-  const lastKeyCall = () => fake.argsOf("authorized_key_action").at(-1);
+  const sampleKeys = () => [fake.key("alice"), fake.key("bob")];
+  /** Строка ключа на общей странице. */
+  const keyRow = (comment) => `[data-keys-row="${comment}"]`;
+  /** Открывает «SSH-ключи» и ждёт, пока список прочитан заново. */
+  const showKeys = async () => {
+    await openSection("ssh-keys");
+    await until(() => $('[data-keys="refresh"]') && idle(), "the keys screen");
+    await click('[data-keys="refresh"]');
+    await until(() => count("[data-keys-row]") === fake.keys.length && idle(), "the keys");
+  };
+  /** Выбирает ключ и просит его удалить: дальше идёт вопрос. */
+  const removeKey = async (comment) => {
+    if (text('[data-keys="selected"]') !== comment) await click(keyRow(comment));
+    await click('[data-keys="remove"]');
+    await until(() => $('[data-shell="confirm"]'), "the question before removing");
+  };
+  const keyRemovals = () => fake.argsOf("remove_authorized_key");
+  const keysNotice = () => text('[data-keys="notice"]');
+  const questionTitle = () => text('[data-shell="confirm"] h2');
 
+  /** Ключи на общей странице: чем кончается удаление и добавление. */
   async function keyScenarios() {
     fake.keys = sampleKeys();
     const [first, second] = fake.keys.map((key) => key.id);
     await showKeys();
-    check("keys: two keys listed", count("[data-key-remove]") === 2);
+    check("keys: two keys listed", count("[data-keys-row]") === 2);
 
-    await removeKey(first);
-    check("keys: first confirmation shown", text("[data-app-dialog] h2").includes("Remove authorized key"));
-    await acceptDialog();
-    check("keys: removed after one confirmation", !$("[data-app-dialog]") && count("[data-key-remove]") === 1);
-    check("keys: the key is named by the id of its line, not by its text", lastKeyCall().id === first && lastKeyCall().key === undefined, JSON.stringify(lastKeyCall()));
+    await removeKey("alice");
+    check("keys: first confirmation shown", questionTitle().includes("Remove the key?") && keyRemovals().length === 0, questionTitle());
+    await confirmYes();
+    await until(() => count("[data-keys-row]") === 1 && idle(), "the key to go");
+    check("keys: removed after one confirmation", !$('[data-shell="confirm"]') && fake.keys.length === 1);
+    check("keys: the key is named by the id of its line, not by its text", keyRemovals().at(-1).id === first && keyRemovals().at(-1).key === undefined, JSON.stringify(keyRemovals().at(-1)));
 
-    await removeKey(second);
-    await acceptDialog();
-    check("keys: second confirmation for the last key", text("[data-app-dialog] h2").includes("Remove the last key?"), text("[data-app-dialog] h2"));
-    await declineDialog();
-    check("keys: declining keeps the key and sends no confirmed removal", fake.keys.length === 1 && count("[data-key-remove]") === 1 && !fake.argsOf("authorized_key_action").some((args) => args.confirmLast));
+    await removeKey("bob");
+    check("keys: the last key has a question of its own", questionTitle().includes("last key"), questionTitle());
+    const removals = keyRemovals().length;
+    await confirmNo();
+    check("keys: declining keeps the key and sends nothing", fake.keys.length === 1 && count("[data-keys-row]") === 1 && keyRemovals().length === removals);
 
-    await removeKey(second);
-    await acceptDialog();
-    await acceptDialog();
-    check("keys: last key removed after two confirmations", fake.keys.length === 0 && lastKeyCall().confirmLast === true);
+    await removeKey("bob");
+    await confirmYes();
+    await until(() => count("[data-keys-row]") === 0 && idle(), "the last key to go");
+    check("keys: the last key is removed with the consent named", fake.keys.length === 0 && keyRemovals().at(-1).accepted.join() === "last" && keyRemovals().at(-1).id === second);
 
     fake.keys = sampleKeys();
-    await openSection("ssh-keys");
+    await showKeys();
     fake.keys = fake.keys.filter((key) => key.id !== first);
-    await removeKey(first);
-    await acceptDialog();
-    check("keys: 'no longer in the key file' is reported", text(".error-state").includes("no longer in the key file"), text(".error-state"));
-    check("keys: list refreshed to what the server has", count("[data-key-remove]") === 1);
+    await removeKey("alice");
+    await confirmYes();
+    await until(() => keysNotice(), "the notice");
+    check("keys: 'no longer in the key file' is reported", keysNotice().includes("no longer in the file"), keysNotice());
+    check("keys: list refreshed to what the server has", count("[data-keys-row]") === 1);
 
-    fake.next.authorized_key_action = () => ({ status: "changed" });
-    await removeKey(second);
-    await acceptDialog();
-    check("keys: 'key file changed' is reported", text(".error-state").includes("key file changed on the server"), text(".error-state"));
+    fake.keys = sampleKeys();
+    await showKeys();
+    fake.next.remove_authorized_key = () => ({ status: "changed" });
+    await removeKey("bob");
+    await confirmYes();
+    await until(() => keysNotice().includes("changed"), "the notice");
+    check("keys: 'key file changed' is reported", keysNotice().includes("Nothing was written"), keysNotice());
 
-    await click('[data-action="add-authorized-key"]');
-    await fill('form[data-form="input-prompt"] textarea, form[data-form="input-prompt"] input', fake.keys[0].key);
-    await submit('form[data-form="input-prompt"]');
-    check("keys: duplicate key is reported, not added", text(".app-toast").includes("already authorized") && fake.keys.length === 1, text(".app-toast"));
-    check("keys: adding sends the text of the key", lastKeyCall().action === "add" && typeof lastKeyCall().key === "string");
+    await click('[data-keys="add"]');
+    await fill('[data-keys="form-text"]', "ssh-ed25519 bob other-name");
+    await until(() => $('[data-keys="preview"]') && idle(), "the parsed key");
+    await click('[data-keys="submit"]');
+    await until(() => !$('[data-keys="form-text"]') && idle(), "the form to close");
+    check("keys: duplicate key is reported, not added", keysNotice().includes("already in the file") && fake.keys.length === 2 && text('[data-keys="selected"]') === "bob", keysNotice());
+    check("keys: adding sends the text of the key", fake.argsOf("add_authorized_key").at(-1).key === "ssh-ed25519 bob other-name");
+    await click('[data-keys="dismiss-notice"]');
   }
 
   /** Строка задачи cron в таблице и её действия на общей странице. */
@@ -341,143 +362,44 @@
     await click(`[data-cron-action="${action}"]`);
   };
 
-  const firewallForm = 'form[data-form="firewall"]';
-  const showFirewall = async () => { await openSection("firewall"); };
-  const firewallCalls = () => fake.argsOf("firewall_action");
   const dialogTitle = () => text("[data-app-dialog] h2");
   const dialogText = () => text("[data-app-dialog] .app-dialog-message");
-  const firewallHeading = () => text(".panel-head h2");
-  /** Заполняет форму правила и отправляет её кнопкой Allow или Deny. */
-  const submitRule = async (effect, port, source = "") => {
-    await fill(`${firewallForm} [name="port"]`, String(port));
-    await fill(`${firewallForm} [name="source"]`, source);
-    $(firewallForm).requestSubmit($(`${firewallForm} button[value="${effect}"]`));
-    await pause();
+  /** Открывает «Файрвол» с выключенным UFW и начинает включение; ответ сервера придержан. */
+  const startEnabling = async () => {
+    fake.firewall.enabled = false;
+    await openSection("firewall");
+    await until(() => $('[data-firewall="refresh"]') && idle(), "the firewall screen");
+    await click('[data-firewall="refresh"]');
+    await until(() => text('[data-firewall="power"]') === "Enable" && idle(), "the firewall that is off");
+    await click('[data-firewall="power"]');
+    await until(() => $('[data-shell="confirm"]'), "the enable plan");
+    fake.hold("enable_firewall");
+    await click('[data-shell="confirm-yes"]');
   };
 
-  /** Раздел Firewall: план перед включением, исходы включения, запрет на порт SSH, выключение. */
-  async function firewallScenarios() {
-    fake.firewall = { provider: "ufw", enabled: false, rules: [], sshPort: 2222 };
+  /** Исход включения файрвола, который пришёл, когда открыт другой раздел или другой сервер. */
+  async function awayScenarios() {
+    fake.firewall.sshPort = 2222;
+    fake.firewall.rules = [];
     await switchTo("s1");
-    await showFirewall();
-    check("firewall: a disabled firewall offers Enable", firewallHeading().includes("Firewall disabled") && count('[data-firewall-action="enable"]') === 1, firewallHeading());
 
-    // Включение показывает план и ничего не делает без согласия.
-    let before = firewallCalls().length;
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    check("firewall: enabling asks first", dialogTitle().includes("Enable the firewall?"), dialogTitle());
-    check("firewall: the plan names the port of the connection and the rule to add", dialogText().includes("Port 2222 is the port this SSH connection arrived on") && dialogText().includes("ufw allow 2222/tcp"), dialogText());
-    check("firewall: the plan explains the rollback", dialogText().includes("turned off again") && dialogText().includes("within 90 seconds"), dialogText());
-    await declineDialog();
-    check("firewall: declining changes nothing", firewallCalls().length === before && fake.firewall.enabled === false);
-
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    await acceptDialog();
-    await until(() => firewallHeading().includes("Firewall enabled"), "the enabled state");
-    check("firewall: enabling sends the port the plan showed", firewallCalls().at(-1).action === "enable" && firewallCalls().at(-1).expectedSshPort === 2222, JSON.stringify(firewallCalls().at(-1)));
-    check("firewall: success is announced only after access was confirmed", text(".app-toast").includes("SSH access confirmed"), text(".app-toast"));
-
-    // Выключение объясняет последствие правдиво.
-    await click('[data-firewall-action="disable"]');
-    check("firewall: disabling explains that ports become open, not that SSH is lost", dialogText().includes("opens every port") && dialogText().includes("SSH access is not affected"), dialogText());
-    await acceptDialog();
-    await until(() => firewallHeading().includes("Firewall disabled"), "the disabled state");
-
-    // Порт взят из профиля: план говорит, что это предположение.
-    fake.next.firewall_enable_plan = () => ({ provider: "ufw", sshPort: 22, sshPortSource: "profile", ruleExists: true, ruleToAdd: null, rollbackSeconds: 90 });
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    check("firewall: a port taken from the profile is called an assumption", dialogText().includes("this is an assumption"), dialogText());
-    check("firewall: an existing rule is left as it is", dialogText().includes("already is a rule that allows port 22") && !dialogText().includes("ufw allow"), dialogText());
-
-    // Включение откатилось: причина показана, экран показывает сервер.
-    await until(() => !$(".app-toast"), "the earlier notice to go away", 5000);
-    fake.next.firewall_action = () => ({ status: "rolledBack", reason: "connection timed out" });
-    await acceptDialog();
-    await until(() => notice().includes("turned off again"), "the rollback notice");
-    check("firewall: a rollback is reported with its reason", notice().includes("connection timed out") && firewallHeading().includes("Firewall disabled"), notice());
-    check("firewall: a rollback is not announced as success", !text(".app-toast").includes("SSH access confirmed"));
-
-    // Исход неизвестен: сказано, когда сервер выключит файрвол сам.
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.next.firewall_action = () => ({ status: "unverified", reason: "connection lost", rollbackSeconds: 90 });
-    await acceptDialog();
-    await until(() => notice().includes("could not be confirmed"), "the unverified notice");
-    check("firewall: an unconfirmed result says when the server undoes it", notice().includes("within 90 seconds") && notice().includes("connection lost"), notice());
-
-    // Отказ сервера показан как ошибка.
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.next.firewall_action = () => { throw { kind: "message", message: "The firewall was not enabled. ERROR: problem running ufw-init" }; };
-    await acceptDialog();
-    await until(() => notice().includes("ufw-init"), "the error");
-    check("firewall: a failure to enable is shown", notice().includes("was not enabled"), notice());
-
-    // Запрет на порт SSH: сервер требует отдельного подтверждения.
-    before = firewallCalls().length;
-    await submitRule("deny", 2222);
-    check("firewall: a deny rule asks first", dialogTitle().includes("Add a deny rule?"), dialogTitle());
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Block the SSH port?"), "the SSH port question");
-    check("firewall: blocking the SSH port asks again and names the port", dialogText().includes("Port 2222 is the port of your current SSH connection"), dialogText());
-    await declineDialog();
-    check("firewall: declining sends no confirmed rule", firewallCalls().length === before + 1 && !firewallCalls().at(-1).confirmSshPort && fake.firewall.rules.length === 0, JSON.stringify(firewallCalls().at(-1)));
-
-    await submitRule("deny", 2222);
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Block the SSH port?"), "the SSH port question");
-    await acceptDialog();
-    await until(() => fake.firewall.rules.length === 1, "the deny rule");
-    check("firewall: the confirmed rule is sent with the confirmation", firewallCalls().at(-1).confirmSshPort === true && firewallCalls().at(-1).port === 2222);
-
-    // Запрет на другой порт и разрешение: без второго вопроса.
-    await submitRule("deny", 8080, "203.0.113.0/24");
-    check("firewall: the deny question names the port and the source", dialogText().includes("port 8080 from 203.0.113.0/24"), dialogText());
-    await acceptDialog();
-    await until(() => fake.firewall.rules.length === 2, "the second rule");
-    check("firewall: another port needs one confirmation", !$("[data-app-dialog]") && firewallCalls().at(-1).source === "203.0.113.0/24");
-    before = firewallCalls().length;
-    await submitRule("allow", 443);
-    await until(() => firewallCalls().length === before + 1, "the allow rule");
-    check("firewall: an allow rule is sent without questions", !$("[data-app-dialog]") && firewallCalls().at(-1).action === "allow");
-    await until(idle, "the rule list after the new rule");
-    await pause();
-    check("firewall: the form is empty again after its rule is added", $(`${firewallForm} [name="port"]`)?.value === "", JSON.stringify($(`${firewallForm} [name="port"]`)?.value));
-
-    // Файрвол уже включён: о подтверждённом доступе не говорится, его никто не проверял.
-    fake.firewall.enabled = false;
-    await showFirewall();
-    await until(() => !$(".app-toast"), "the earlier notice to go away", 5000);
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.next.firewall_action = () => { fake.firewall.enabled = true; return { status: "alreadyEnabled" }; };
-    await acceptDialog();
-    await until(() => text(".app-toast").includes("already enabled"), "the already-enabled notice");
-    check("firewall: an already enabled firewall is not announced as confirmed", !text(".app-toast").includes("SSH access confirmed"), text(".app-toast"));
-
-    // Исход пришёл, когда открыт другой раздел того же сервера: он не перечитывает
-    // файрвол и не обрывает загрузку, начатую в новом разделе.
-    fake.firewall.enabled = false;
-    await showFirewall();
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.hold("firewall_action");
-    await acceptDialog();
+    // Другой раздел того же сервера: файрвол не перечитывается, и загрузка,
+    // начатая в новом разделе, не обрывается.
+    await startEnabling();
     await showCron();
-    const firewallReads = fake.argsOf("get_firewall").length;
+    const firewallReads = fake.argsOf("read_firewall").length;
     const neighbourReads = fake.argsOf("list_cron_jobs").length;
     fake.hold("list_cron_jobs");
     await click('[data-cron="refresh"]');
-    fake.release("firewall_action");
+    fake.release("enable_firewall");
     await pause(200);
     const reading = fake.argsOf("list_cron_jobs").at(-1);
     fake.release("list_cron_jobs");
     await pause(200);
-    check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("get_firewall").length === firewallReads, String(fake.argsOf("get_firewall").length - firewallReads));
+    check("firewall: a result that arrives in another section does not reload the firewall", fake.argsOf("read_firewall").length === firewallReads, String(fake.argsOf("read_firewall").length - firewallReads));
     check("firewall: and does not break what was being loaded there", fake.argsOf("list_cron_jobs").length === neighbourReads + 1 && fake.argsOf("cancel_operation").every((args) => args.operationId !== reading.operationId) && !notice().includes("cancel"), notice());
+    check("firewall: and is kept in the list of operations", (await outcomeWith("a new connection confirmed SSH access")).includes("Test"), outcomes());
+    await clearOutcomes();
 
     // То же для cron: исход действия не перечитывает раздел, из которого ушли.
     await showCron();
@@ -490,15 +412,10 @@
     check("cron: a result that arrives in another section does not reload cron", fake.argsOf("list_cron_jobs").length === cronReads && Boolean($(fileRow("app.conf"))));
 
     // Исход включения, пришедший на другом сервере, называет сервер.
-    fake.firewall.enabled = false;
-    await showFirewall();
-    await click('[data-firewall-action="enable"]');
-    await until(() => $("[data-app-dialog]"), "the enable plan");
-    fake.hold("firewall_action");
-    fake.next.firewall_action = () => ({ status: "rolledBack", reason: "no route" });
-    await acceptDialog();
+    await startEnabling();
+    fake.next.enable_firewall = () => ({ status: "rolledBack", reason: "no route" });
     await switchTo("s2");
-    fake.release("firewall_action");
+    fake.release("enable_firewall");
     await pause(200);
     const firewallOutcome = await outcomeWith("turned off again");
     check("firewall: an outcome on another server names the server", firewallOutcome.includes("Test") && !notice().includes("turned off again"), firewallOutcome);
@@ -539,129 +456,14 @@
     await until(folderShown, "the folder after the refresh");
   }
 
-  /**
-   * Пользователи и группы: что стирается и какие группы меняются, видно до
-   * записи, а исход относится к серверу, на котором действие начато.
-   */
-  async function accountScenarios() {
-    const account = (name, uid, supplementaryGroups, extra = {}) => ({ name, uid, gid: uid, home: `/home/${name}`, shell: "/bin/sh", groups: [name, ...supplementaryGroups], supplementaryGroups, locked: false, system: false, ...extra });
-    fake.accounts = {
-      active: "alice",
-      users: [account("alice", 1000, ["docker", "sudo"]), account("bob", 1001, []), account("eve", 1002, [], { home: "/srv", kept: "it does not belong to this user" }), account("www-data", 33, [], { home: "/var/www", system: true })],
-      groups: [{ name: "sudo", gid: 27, members: ["alice"] }, { name: "docker", gid: 998, members: ["alice"] }],
-    };
-    const act = (action, name) => `[data-user-action="${action}"][data-user-name="${name}"]`;
-    const deletions = () => fake.argsOf("delete_account");
-    const changes = () => fake.argsOf("set_account_groups");
-    const groupField = '[data-form="input-prompt"] input';
-    await switchTo("s1");
-    await openSection("users");
-    await until(() => $(act("delete-user", "bob")), "the user list");
-    check("accounts: a system account cannot be deleted", $(act("delete-user", "www-data")).disabled && !$(act("delete-user", "bob")).disabled);
-
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    check("accounts: the delete question names the UID and the home folder", dialogText().includes("UID 1001") && dialogText().includes("/home/bob"), dialogText());
-    await declineDialog();
-    check("accounts: declining deletes nothing", deletions().length === 0);
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
-    check("accounts: erasing the home folder is a separate question", dialogText().includes('"/home/bob"'), dialogText());
-    await click('[data-app-dialog] .close-button');
-    check("accounts: closing the home folder question deletes nothing", deletions().length === 0 && !$("[data-app-dialog]"));
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
-    await pressEscape();
-    check("accounts: Escape on that question deletes nothing", deletions().length === 0 && !$("[data-app-dialog]"));
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
-    await declineDialog();
-    await until(() => deletions().length === 1, "the deletion");
-    check("accounts: keeping the folder deletes only the account", deletions()[0].eraseHome === false && deletions()[0].plan.uid === 1001, JSON.stringify(deletions()[0]));
-    await until(() => text(".app-toast").includes("/home/bob"), "the toast");
-    check("accounts: the outcome names the folder that stays", true);
-
-    await click(act("delete-user", "eve"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    check("accounts: a folder that is not theirs is said to stay", dialogText().includes("/srv will not be erased") && dialogText().includes("does not belong"), dialogText());
-    fake.next.delete_account = () => ({ status: "homeKept", path: "/srv", reason: "a file system is mounted there" });
-    await acceptDialog();
-    await until(() => deletions().length === 2, "the deletion");
-    check("accounts: such a folder is not offered for erasing", deletions()[1].eraseHome === false);
-    await until(() => notice().includes("was deleted, but the home folder /srv stays"), "the partial outcome");
-    check("accounts: a partial outcome is called partial", true);
-
-    await click(act("groups", "alice"));
-    await until(() => $(groupField), "the group form");
-    check("accounts: the group form opens with the current groups", $(groupField).value === "docker,sudo", $(groupField).value);
-    await fill(groupField, "docker,sudo,audio");
-    await submit('[data-form="input-prompt"]');
-    await until(() => dialogTitle().includes("Change the groups?"), "the group question");
-    check("accounts: only the added group is listed", dialogText().includes("Add to: audio") && !dialogText().includes("Remove from"), dialogText());
-    await acceptDialog();
-    await until(() => changes().length === 1, "the group change");
-    check("accounts: the shown groups are sent for comparison", changes()[0].expected.join() === "docker,sudo" && changes()[0].groups.join() === "docker,sudo,audio", JSON.stringify(changes()[0]));
-
-    await until(() => $(act("groups", "alice")) && idle(), "the refreshed list");
-    await click(act("groups", "alice"));
-    await until(() => $(groupField), "the group form");
-    await fill(groupField, "docker");
-    await submit('[data-form="input-prompt"]');
-    await until(() => dialogTitle().includes("Change the groups?"), "the group question");
-    check("accounts: removed groups are listed", dialogText().includes("Remove from: sudo, audio"), dialogText());
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Give up administrator access?"), "the administrator question");
-    check("accounts: losing sudo asks again and names the group", dialogText().includes("sudo") && dialogText().includes("alice"), dialogText());
-    await declineDialog();
-    check("accounts: keeping access changes nothing", changes().length === 2 && fake.accounts.users[0].supplementaryGroups.includes("sudo"));
-
-    fake.hold("account_action");
-    fake.next.account_action = () => ({ status: "unknown", reason: "connection reset" });
-    await click('[data-account-tab="groups"]');
-    await click('[data-group-delete="docker"]');
-    await until(() => $("[data-app-dialog]"), "the group deletion question");
-    check("accounts: deleting a group names its members", dialogText().includes("alice"), dialogText());
-    await acceptDialog();
-    await switchTo("s2");
-    fake.release("account_action");
-    const groupOutcome = await outcomeWith("outcome is not known");
-    check("accounts: an outcome on another server names the server", groupOutcome.includes("Test") && !notice().includes("outcome is not known"), groupOutcome);
-    await clearOutcomes();
-    await switchTo("s1");
-
-    // Сервер меняют, пока после действия перечитывается список.
-    await openSection("users");
-    await until(() => $(act("delete-user", "eve")) || $('[data-account-tab="users"]'), "the accounts view");
-    await click('[data-account-tab="users"]');
-    await until(() => $(act("lock", "alice")), "the user list");
-    fake.next.account_action = () => ({ status: "unknown", reason: "connection reset" });
-    await click(act("lock", "alice"));
-    await until(() => $("[data-app-dialog]"), "the lock question");
-    fake.hold("get_accounts");
-    await acceptDialog();
-    await until(() => fake.argsOf("account_action").length === 2, "the lock");
-    await switchTo("s2");
-    fake.release("get_accounts");
-    const lockOutcome = await outcomeWith("outcome is not known");
-    check("accounts: an outcome that arrives during the refresh names its server", lockOutcome.includes("Test") && !notice().includes("outcome is not known"), lockOutcome);
-    await clearOutcomes();
-    await switchTo("s1");
-  }
-
   /** Вопросы о ключе сервера: новый, изменившийся и отозванный. */
   async function hostKeyScenarios() {
     /** Кнопка согласия, если вопрос о ключе открыт. */
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_accounts = () => { throw error; };
-      await openSection("users");
+      fake.next.get_packages = () => { throw error; };
+      await openSection("packages");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -681,11 +483,11 @@
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_accounts = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => $("[data-user-action]"), "the user list");
+    await until(() => $("[data-package-details]"), "the package list");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -693,7 +495,7 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_accounts = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
@@ -786,31 +588,35 @@
 
     // Ключи: вопрос о последнем ключе не задаётся на другом сервере.
     await switchTo("s1");
-    fake.keys = sampleKeys().slice(0, 1);
+    fake.keys = sampleKeys();
     await showKeys();
-    const keyCalls = fake.argsOf("authorized_key_action").length;
-    await removeKey(fake.keys[0].id);
-    fake.hold("authorized_key_action");
-    await acceptDialog();
+    const keyCalls = keyRemovals().length;
+    fake.hold("remove_authorized_key");
+    await removeKey("alice");
+    // Пока спрашивали, второй ключ удалили на сервере: оставшийся стал последним.
+    fake.keys = fake.keys.slice(0, 1);
+    await confirmYes();
     await switchTo("s2");
-    fake.release("authorized_key_action");
+    fake.release("remove_authorized_key");
     await pause(200);
-    check("keys: the last-key question is not asked on another server", !$("[data-app-dialog]"), text("[data-app-dialog] h2"));
-    check("keys: no confirmed removal is sent after the server changed", fake.argsOf("authorized_key_action").length === keyCalls + 1 && fake.keys.length === 1);
-    if ($("[data-app-dialog]")) await declineDialog();
+    check("keys: the last-key question is not asked on another server", !$('[data-shell="confirm"]'), questionTitle());
+    check("keys: no confirmed removal is sent after the server changed", keyRemovals().length === keyCalls + 1 && fake.keys.length === 1);
+    const keptOutcome = await outcomeWith("riskier than the list showed");
+    check("keys: the key that was not removed is told about, with its server", keptOutcome.includes("Test"), keptOutcome);
+    await clearOutcomes();
 
     await switchTo("s1");
     fake.keys = sampleKeys();
     await showKeys();
-    fake.hold("authorized_key_action");
-    fake.next.authorized_key_action = () => ({ status: "changed" });
-    await removeKey(fake.keys[0].id);
-    await acceptDialog();
+    fake.hold("remove_authorized_key");
+    fake.next.remove_authorized_key = () => ({ status: "changed" });
+    await removeKey("alice");
+    await confirmYes();
     await switchTo("s2");
-    fake.release("authorized_key_action");
+    fake.release("remove_authorized_key");
     await pause(200);
     const keyOutcome = await outcomeWith("key file changed on the server");
-    check("keys: 'key file changed' on another server names the server", keyOutcome.includes("Test") && !notice().includes("key file changed on the server"), keyOutcome);
+    check("keys: 'key file changed' on another server names the server", keyOutcome.includes("Test") && keysNotice() === "", keyOutcome);
     await clearOutcomes();
   }
 
@@ -838,6 +644,8 @@
         element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
         await pause();
       },
+      /** Окно кадра снова видно: экран, который обновляется сам, читает сразу. */
+      wake: async () => { page.dispatchEvent(new Event("visibilitychange")); await pause(100); },
       /** Место элемента в окне кадра. */
       rect: (selector) => page.querySelector(selector).getBoundingClientRect(),
       /** Значение поля; `undefined`, если поля нет. */
@@ -942,12 +750,12 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_accounts");
-    fake.next.get_accounts = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("users");
+    fake.hold("get_packages");
+    fake.next.get_packages = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("packages");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_accounts");
+    fake.release("get_packages");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
@@ -1146,16 +954,15 @@
     await clearOutcomes();
 
     // Вопрос старого экрана закрывает список, но список можно открыть снова.
-    fake.keys = sampleKeys();
     await showFiles();
     fake.hold("upload_path");
     await drop("/local/one.bin");
     await drop("/local/two.bin");
-    await openSection("ssh-keys");
-    await until(() => $("[data-key-remove]"), "the keys");
+    await openSection("maintenance");
+    await until(() => $('[data-quick-action="reboot"]'), "the maintenance actions");
     await showOperations();
-    await click("[data-key-remove]");
-    await until(() => $("[data-app-dialog]"), "the delete question");
+    await click('[data-quick-action="reboot"]');
+    await until(() => $("[data-app-dialog]"), "the question before the restart");
     check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
     await click('[data-shell="operations"]');
     check("operations: the list can be opened and an operation cancelled while a question is open", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')));
@@ -1299,8 +1106,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_accounts = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("users");
+    fake.next.get_packages = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("packages");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -2896,8 +2703,756 @@
     page.close();
   }
 
+  /** «SSH-ключи»: пустит ли каждый ключ, помехи для всех, опасные удаления и форма. */
+  async function keysScenarios() {
+    const page = await openFrame("keys", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-keys="${name}"]`;
+    const row = (name) => `[data-keys-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const shown = () => page.texts(`[data-keys-row] ${at("name")} .text`);
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const title = () => page.text('[data-shell="confirm"] h2');
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const answer = async (agreed) => { await page.click(`[data-shell="confirm-${agreed ? "yes" : "no"}"]`); await calm(); };
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const remove = async (name) => { await pick(name); await page.click(at("remove")); await until(() => page.count('[data-shell="confirm"]') === 1, "the question"); };
+    const formOpen = () => page.count(at("form-text")) === 1;
+    const type = async (value) => { await page.fill(at("form-text"), value); await calm(); };
+    const submitForm = async () => { await page.click(at("submit")); await calm(); };
+    const removals = () => server.argsOf("remove_authorized_key");
+    const pristine = structuredClone(server.keySettings);
+
+    // Прочитанные настройки сами перечитывают список: до проверки они придержаны.
+    server.hold("read_key_settings");
+    server.next.list_authorized_keys = () => { throw server.keyFailure("unreadable", { target: "/home/u/.ssh/authorized_keys", detail: "<b>permission</b> denied" }); };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("keys: a file that cannot be read is not an empty one", page.text(at("failed")).includes("did not give the key file: /home/u/.ssh/authorized_keys") && page.text(at("failed")).includes("<b>permission</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    server.release("read_key_settings");
+    await until(() => page.count(at("table")) === 1, "the list");
+    await calm();
+
+    // Список: порядок файла, вид, пустит ли.
+    check("keys: every key is listed in the order of the file", shown().length === 8 && shown()[0] === "anna@laptop" && shown()[7].startsWith("SHA256:nX0h"), shown().join(" | "));
+    const verdicts = ["anna@laptop", "backup@storage", "contractor", "office ca", "typo", "old rsa", "future"].map((name) => cell(name, "verdict")).join(" | ");
+    check("keys: each says whether it lets its owner in", verdicts === "yes | one command only | expired | with a certificate | error in the options | too short | not known", verdicts);
+    check("keys: the type is shown with its size", cell("backup@storage", "kind") === "RSA 3072" && cell("anna@laptop", "kind") === "Ed25519", cell("backup@storage", "kind"));
+    check("keys: only the key of this connection is marked", page.count(at("own")) === 1 && page.count(`${row("anna@laptop")} ${at("own")}`) === 1);
+    check("keys: lines that are not keys are counted", page.text(at("foot")).includes("2 more lines of the file are not keys"), page.text(at("foot")));
+    check("keys: nothing is said when nothing is wrong", ["obstacle", "program", "settings-unknown", "settings-note", "own-unknown"].every((name) => page.count(at(name)) === 0));
+    check("keys: the list is read again with the settings", server.argsOf("list_authorized_keys").at(-1).settings?.requiredRsaSize === 1024);
+    await page.click(row("backup@storage"));
+    check("keys: the limits are put into words and shown as written", ["only the command", "10.0.0.0/8", "/usr/bin/backup --all", "port forwarding are turned off"].every((part) => page.text(at("selection")).includes(part)) && page.text(at("options")) === 'restrict,command="/usr/bin/backup --all",from="10.0.0.0/8"', page.text(at("selection")));
+    for (const [name, words] of [["contractor", "has expired"], ["office ca", "certificate authority"], ["typo", "space after a comma"], ["old rsa", "at least 2048 bits"], ["future", "does not know these options: brand-new"]]) {
+      await page.click(row(name));
+      check(`keys: the reason is explained: ${name}`, page.text(at("note")).includes(words), page.text(at("note")));
+    }
+    check("keys: the expiry time is shown", (await page.click(row("contractor")), page.text(at("facts")).includes("Jan 1, 2020") && page.text(at("facts")).includes("by the clock of the server")), page.text(at("facts")));
+    await page.click(at("clear"));
+
+    // Поиск сервер не спрашивает.
+    const reads = server.argsOf("list_authorized_keys").length;
+    await page.fill(at("search"), "rsa 3072");
+    const found = shown().join();
+    await page.fill(at("search"), "zzz");
+    check("keys: a search looks at the type too, and an empty one names the query", found === "backup@storage" && page.text(at("empty")).includes("“zzz”") && server.argsOf("list_authorized_keys").length === reads, found);
+    await page.fill(at("search"), "");
+
+    // Помеха для всех ключей и настройки, которых не узнать.
+    server.keyFacts.obstacle = { kind: "writable", path: "/home/u/.ssh" };
+    await refresh();
+    check("keys: an obstacle for every key is named above the list", page.text(at("obstacle")).includes("No key from this file works right now") && page.text(at("obstacle")).includes("/home/u/.ssh"), page.text(at("obstacle")));
+    check("keys: then no key is said to let anyone in", cell("anna@laptop", "verdict") === "all keys are blocked" && cell("contractor", "verdict") === "expired", cell("anna@laptop", "verdict"));
+    check("keys: keys can still be added and removed", page.attr(at("add"), "disabled") === null);
+    server.keySettings = { status: "unknown", reason: "passwordMissing", detail: "" };
+    await refresh();
+    check("keys: a missing sudo password is named in the language of the app", page.text(at("settings-unknown")).includes("the connection has no sudo password") && !page.text(at("settings-unknown")).includes("Message of the server"), page.text(at("settings-unknown")));
+    server.keySettings = { status: "unknown", reason: "needsRoot", detail: "sudo: a password is required" };
+    await refresh();
+    check("keys: settings that could not be read are called unknown", page.text(at("settings-unknown")).includes("Only root can see the sshd settings") && page.text(at("settings-unknown")).includes("sudo: a password"), page.text(at("settings-unknown")));
+    server.keyFacts.obstacle = null;
+    await refresh();
+    check("keys: and no entry is promised", cell("anna@laptop", "verdict") === "should", cell("anna@laptop", "verdict"));
+    server.keyFacts.obstacle = { kind: "writable", path: "/home/u/.ssh" };
+    await refresh();
+    check("keys: without them the obstacle is an assumption", page.text(at("obstacle")).includes("With the usual settings"), page.text(at("obstacle")));
+    const asked = server.argsOf("read_key_settings").length;
+    server.keySettings = structuredClone(pristine);
+    server.keySettings.settings.keyAlone = false;
+    server.keyFacts.obstacle = null;
+    await page.click(at("settings-again"));
+    await calm();
+    check("keys: the settings are read again on request", server.argsOf("read_key_settings").length === asked + 1 && page.count(at("settings-unknown")) === 0 && page.count(at("obstacle")) === 0);
+    check("keys: a second required method is told about", page.text(at("settings-note")).includes("one more method") && cell("anna@laptop", "verdict") === "a key is not enough", page.text(at("settings-note")));
+    for (const [obstacle, words] of [[{ kind: "pubkeyOff" }, "PubkeyAuthentication no"], [{ kind: "otherFile", files: ["/etc/keys/%u"] }, "/etc/keys/%u"], [{ kind: "owner", path: "/home/u" }, "/home/u belongs neither"]]) {
+      server.keyFacts.obstacle = obstacle;
+      await refresh();
+      check(`keys: the obstacle is named: ${obstacle.kind}`, page.text(at("obstacle")).includes(words) && page.count(at("open-folder")) === ("path" in obstacle ? 1 : 0), page.text(at("obstacle")));
+    }
+    server.keySettings = { status: "unknown", reason: "notOpenSsh", detail: "" };
+    Object.assign(server.keyFacts, { obstacle: null, program: "dropbear" });
+    await refresh();
+    check("keys: for Dropbear it is said why there are no verdicts", page.text(at("program")).includes("Dropbear") && page.count(at("settings-unknown")) === 0, page.text(at("program")));
+    Object.assign(server.keyFacts, { program: "openssh" });
+    server.keySettings = structuredClone(pristine);
+    await refresh();
+
+    // Неудачное чтение показанного не стирает, а новый ключ виден сам.
+    server.hold("read_key_settings");
+    server.next.list_authorized_keys = () => { throw { kind: "message", message: "Remote command timed out" }; };
+    await page.click(at("refresh"));
+    await until(() => page.count(at("stale")) === 1, "the stale note");
+    check("keys: a failed reading keeps the list", shown().length === 8 && page.text(at("stale")).includes("timed out"), page.text(at("stale")));
+    server.release("read_key_settings");
+    await calm();
+    await refresh();
+
+    // Удаление: свой ключ, отказ, вопрос шире списка.
+    await remove("anna@laptop");
+    check("keys: the key of the connection has its own question, and staying is the main answer", title().includes("key of this connection") && question().includes("The app itself signed in") && page.attr('[data-shell="confirm-no"]', "class").includes("primary"), `${title()} ${question()}`);
+    await answer(false);
+    check("keys: refusing sends nothing", removals().length === 0 && shown().length === 8);
+    await remove("typo");
+    check("keys: an ordinary key has an ordinary question", title() === "Remove the key?" && question().includes("typo") && page.attr('[data-shell="confirm-yes"]', "class").includes("primary"), title());
+    await answer(true);
+    check("keys: and is removed", shown().length === 7 && removals().at(-1).accepted.length === 0);
+    // На сервере за это время остался один годный ключ.
+    server.keys = server.keys.filter((key) => !["future", ""].includes(key.comment));
+    server.keySettings.settings.password = false;
+    await page.click(at("refresh"));
+    await calm();
+    server.keys = [...server.keys, server.key("temporary")];
+    await refresh();
+    server.keys = server.keys.filter((key) => key.comment !== "temporary");
+    await remove("anna@laptop");
+    check("keys: the list on screen still shows another way in", title().includes("key of this connection"), title());
+    await answer(true);
+    await until(() => title().includes("last key"), "the second question");
+    check("keys: the server found more danger, and the question is asked again with it", question().includes("No key that allows an ordinary sign-in") && question().includes("may not sign in with a password") && question().includes("The app itself signed in"), question());
+    check("keys: nothing was removed yet", server.keys.some((key) => key.comment === "anna@laptop"));
+    await answer(false);
+    check("keys: refusing the wider question keeps the key", server.keys.some((key) => key.comment === "anna@laptop") && removals().at(-1).accepted.join() === "own");
+    server.next.remove_authorized_key = () => { throw server.keyFailure("noSpace", { detail: "write failed" }); };
+    await remove("old rsa");
+    await answer(true);
+    check("keys: a refusal is named and says the keys are the same", page.text(at("notice")).includes("no space left") && page.text(at("notice")).includes("write failed"), page.text(at("notice")));
+    await page.click(at("dismiss-notice"));
+
+    server.keys.push(server.key("elsewhere", { sure: false, options: 'from="10.9.9.9"' }));
+    await refresh();
+    await remove("anna@laptop");
+    check("keys: a key for other addresses does not replace the last sure one", title().includes("last key that is sure") && question().includes("limited to other addresses"), `${title()} ${question()}`);
+    await answer(false);
+    server.keys = server.keys.filter((key) => key.comment !== "elsewhere");
+    await refresh();
+
+    // Форма: проверка до отправки.
+    await page.click(at("add"));
+    check("keys: a new form starts clean and cannot be sent", formOpen() && page.value(at("form-text")) === "" && page.attr(at("submit"), "disabled") !== null);
+    await type("ssh-ed25519 CUT carol");
+    check("keys: a damaged key is named before it is sent", page.text(at("refusal")).includes("not copied whole") && page.attr(at("submit"), "disabled") !== null, page.text(at("refusal")));
+    await type("ssh-rsa carol carol@phone");
+    check("keys: the form shows what key it is", page.text(at("preview")).includes("carol@phone") && page.text(at("preview")).includes("SHA256:carol"), page.text(at("preview")));
+    const calls = server.calls.length;
+    await type("-----BEGIN OPENSSH PRIVATE KEY-----\nc2VjcmV0\n-----END OPENSSH PRIVATE KEY-----");
+    check("keys: a private key is taken out of the field and never sent", page.value(at("form-text")) === "" && server.calls.length === calls && !JSON.stringify(server.calls).includes("c2VjcmV0"), page.value(at("form-text")));
+    check("keys: and it is said what is needed instead", page.text(at("was-private")).includes(".pub") && !page.text(at("form")).includes("c2VjcmV0"), page.text(at("was-private")));
+
+    // Отказ и перемена на сервере формы не закрывают, обновление списка — тоже.
+    await type("ssh-ed25519 carol carol@phone");
+    check("keys: the note about the private key goes with new text", page.count(at("was-private")) === 0);
+    server.next.add_authorized_key = () => ({ status: "changed" });
+    await submitForm();
+    check("keys: a file changed on the server keeps the form and its text", formOpen() && page.value(at("form-text")) === "ssh-ed25519 carol carol@phone" && page.text(at("problem")).includes("Nothing was written"), page.text(at("problem")));
+    server.next.add_authorized_key = () => { throw server.keyFailure("readOnly", { target: "/home/u/.ssh/authorized_keys", detail: "read-only file system" }); };
+    await submitForm();
+    check("keys: a refusal keeps them too", page.value(at("form-text")) === "ssh-ed25519 carol carol@phone" && page.text(at("problem")).includes("can be written: /home/u") && page.text(at("problem")).includes("read-only file system"), page.text(at("problem")));
+    await page.click(at("cancel"));
+    check("keys: closing asks about the text", title().includes("Close the form?"), title());
+    await answer(false);
+    server.next.add_authorized_key = () => { server.keys.push(server.key("carol@phone", { fingerprint: "SHA256:carol" })); throw server.keyFailure("unknown", { detail: "socket closed" }); };
+    await submitForm();
+    check("keys: a write cut off by the connection is looked up, not repeated", !formOpen() && page.text(at("selected")) === "carol@phone" && server.argsOf("add_authorized_key").length === 3, `${page.text(at("selected"))} ${server.argsOf("add_authorized_key").length}`);
+    await page.click(at("add"));
+    await type("ssh-ed25519 dora dora");
+    await submitForm();
+    check("keys: the key that was added is selected", !formOpen() && page.text(at("selected")) === "dora" && server.keys.at(-1).comment === "dora");
+
+    // Две вкладки: у каждой свой поиск и своя помеха; папка открывается в «Файлах».
+    await page.fill(at("search"), "dora");
+    await page.click(tab("s2"));
+    await until(() => page.count('[data-shell="connect"]') === 1 || page.count(at("table")) === 1, "the second server");
+    if (page.count('[data-shell="connect"]')) await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-keys-server="s2"]') === 1 && page.count(at("table")) === 1, "the keys of the second server");
+    check("keys: the search and the choice stay with their server", page.value(at("search")) === "" && page.count(at("selection")) === 0);
+    await page.click(tab("s1"));
+    await until(() => page.count('[data-keys-server="s1"]') === 1, "the first server");
+    check("keys: and are there on the way back", page.value(at("search")) === "dora" && shown().join() === "dora", page.value(at("search")));
+    await page.fill(at("search"), "");
+    server.keyFacts.obstacle = { kind: "writable", path: "/etc/nginx" };
+    await refresh();
+    await page.click(at("open-folder"));
+    await until(() => page.count("[data-files-entry]") > 0, "the folder in Files");
+    check("keys: the folder with the wrong rights opens in Files", server.argsOf("list_remote_folder").at(-1).request.path === "/etc", JSON.stringify(server.argsOf("list_remote_folder").at(-1)));
+    page.close();
+  }
+
+  /** Раздел «Файрвол»: правила, сводка, форма, удаление, включение и чего экран не знает. */
+  async function firewallScenarios() {
+    const page = await openFrame("firewall", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-firewall="${name}"]`;
+    const row = (name) => `[data-firewall-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const note = (id) => page.text(`[data-firewall-note="${id}"]`);
+    const shown = () => page.texts(`[data-firewall-row] ${at("name")} .text`);
+    const said = () => page.text(at("notice"));
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const title = () => page.text('[data-shell="confirm"] h2');
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const asked = () => until(() => page.count('[data-shell="confirm"]') === 1, "the question");
+    const answer = async (agreed) => { await page.click(`[data-shell="confirm-${agreed ? "yes" : "no"}"]`); await calm(); };
+    const mainAnswer = () => page.attr('[data-shell="confirm"] .primary', "data-shell");
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const remove = async (name) => { await pick(name); await page.click(at("remove")); await asked(); };
+    const power = async () => { await page.click(at("power")); await asked(); };
+    const formOpen = () => page.count(at("form-port")) === 1;
+    const type = async (port, source = "") => { await page.fill(at("form-port"), port); await page.fill(at("form-source"), source); await calm(); };
+    const submit = async () => { await page.click(at("submit")); await pause(60); };
+    const added = () => server.argsOf("add_firewall_rule");
+    const removed = () => server.argsOf("remove_firewall_rule");
+    const sample = structuredClone(server.firewall.rules);
+
+    // Первое чтение не удалось: это не «правил нет» и не «выключен».
+    server.next.read_firewall = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("firewall: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0 && page.count(at("status")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the rules");
+    await calm();
+
+    // Правила выключенного файрвола.
+    check("firewall: the rules are shown while the firewall is off", shown().length === 6 && page.text(at("status")).includes("UFW is off"), shown().join(" | "));
+    check("firewall: and it is said when they take effect", note("off").includes("once it is enabled"), note("off"));
+    check("firewall: a rule is shown by its parts", [cell("5432", "action"), cell("5432", "source"), cell("5432", "protocol"), cell("5432", "direction")].join("|") === "Allow|10.0.0.0/8|TCP|incoming", cell("5432", "source"));
+    check("firewall: a profile names its ports", shown()[2] === "WWW Full (80,443/tcp)" && cell("WWW Full (80,443/tcp)", "protocol") === "TCP", shown()[2]);
+    const strange = "allow proto ah from 192.0.2.0/24";
+    check("firewall: a rule the app does not understand is shown as written", shown()[4] === strange && cell(strange, "action") === "—", shown()[4]);
+    check("firewall: only the rule for the SSH port is marked", page.count(at("ssh-badge")) === 1 && page.count(`${row("22")} ${at("ssh-badge")}`) === 1);
+    check("firewall: the summary names what opens the SSH port", note("ssh").includes("port 22") && note("ssh").includes("allow 22/tcp"), note("ssh"));
+    check("firewall: and what happens to ports without a rule", note("unlisted").includes("ports that no rule names are closed"), note("unlisted"));
+    check("firewall: a server with Docker is warned about its ports", note("docker").includes("do not close the ports that containers publish"), note("docker"));
+    check("firewall: it is said what the screen does not show", note("limits").includes("nftables or iptables"), note("limits"));
+    await pick("25");
+    check("firewall: a rule for outgoing connections is shown but not changed", page.count(at("remove")) === 0 && page.text(at("selection")).includes("only shows rules for outgoing"), page.text(at("selection")));
+    await pick("5432");
+    check("firewall: the chosen rule is written in full with its comment", page.text(at("facts")).includes("allow from 10.0.0.0/8 to any port 5432 proto tcp") && page.text(at("facts")).includes("database"), page.text(at("facts")));
+    await page.click(at("clear"));
+
+    // Поиск сервер не спрашивает.
+    const reads = server.argsOf("read_firewall").length;
+    await page.fill(at("search"), "10.0");
+    const byAddress = shown().join();
+    await page.fill(at("search"), "443");
+    const byPort = shown().join();
+    await page.fill(at("search"), "zzz");
+    check("firewall: a search looks at ports and addresses, and an empty one names the query", byAddress === "5432" && byPort === "WWW Full (80,443/tcp)" && page.text(at("empty")).includes("“zzz”") && server.argsOf("read_firewall").length === reads, `${byAddress} ${byPort}`);
+    await page.fill(at("search"), "");
+
+    // Включение: план, отказ, согласие.
+    server.firewall.sshPort = 2222;
+    server.firewall.rules = [];
+    await refresh();
+    check("firewall: a missing rule for the SSH port is not a surprise while it is off", note("ssh").includes("The app adds such a rule") && page.text(at("empty")).includes("no rules"), note("ssh"));
+    await power();
+    check("firewall: enabling asks first", title() === "Enable UFW?", title());
+    check("firewall: the plan names the port of the connection and the rule to add", question().includes("port 2222") && question().includes("ufw allow 2222/tcp"), question());
+    check("firewall: the plan explains the rollback", question().includes("turned off") && question().includes("90 s"), question());
+    await answer(false);
+    check("firewall: declining changes nothing", server.argsOf("enable_firewall").length === 0 && !server.firewall.enabled && page.attr(at("power"), "disabled") === null);
+    await power();
+    server.hold("enable_firewall");
+    await page.click('[data-shell="confirm-yes"]');
+    await pause(60);
+    check("firewall: nothing else can be started meanwhile", page.attr(at("power"), "disabled") !== null && page.attr(at("add"), "disabled") !== null);
+    server.release("enable_firewall");
+    await until(() => said() !== "", "the outcome");
+    await calm();
+    check("firewall: enabling sends the port the plan showed", server.argsOf("enable_firewall").at(-1).expectedSshPort === 2222, JSON.stringify(server.argsOf("enable_firewall").at(-1)));
+    check("firewall: success is announced only after access was confirmed", said().includes("a new connection confirmed SSH access") && page.text(at("status")).includes("UFW is on"), said());
+
+    // Выключение объясняет последствие правдиво.
+    await power();
+    check("firewall: disabling explains that ports become open and the rules stay", question().includes("stops closing the ports") && question().includes("rules are kept"), question());
+    await answer(true);
+    check("firewall: the firewall is off again", page.text(at("status")).includes("UFW is off") && server.argsOf("disable_firewall").length === 1, page.text(at("status")));
+
+    // Порт взят из профиля: план говорит, что это предположение.
+    server.next.firewall_enable_plan = () => ({ provider: "ufw", sshPort: 22, sshPortSource: "profile", ruleExists: true, ruleToAdd: null, rollbackSeconds: 90 });
+    await power();
+    check("firewall: a port taken from the profile is called so", question().includes("did not report the port") && question().includes("connection settings"), question());
+    check("firewall: an existing rule is left as it is", question().includes("already a rule for this port") && !question().includes("ufw allow"), question());
+    server.next.enable_firewall = () => ({ status: "rolledBack", reason: "connection timed out" });
+    await answer(true);
+    check("firewall: a rollback is reported with its reason", said().includes("turned off again") && said().includes("connection timed out") && page.text(at("status")).includes("UFW is off"), said());
+    check("firewall: a rollback is not announced as success", !said().includes("confirmed SSH access") && page.attr(at("notice"), "role") === "alert");
+    await power();
+    server.next.enable_firewall = () => ({ status: "unverified", reason: "connection lost", rollbackSeconds: 90 });
+    await answer(true);
+    check("firewall: an unconfirmed result says when the server undoes it", said().includes("within 90 s") && said().includes("connection lost"), said());
+    await power();
+    server.next.enable_firewall = () => { throw server.firewallFailure("rejected", { detail: "ERROR: problem running ufw-init" }); };
+    await answer(true);
+    check("firewall: a failure to enable is named, with the answer of the firewall apart", said().includes("The firewall rejected the command") && said().includes("ufw-init"), said());
+    await power();
+    server.next.enable_firewall = () => { throw server.firewallFailure("sshPortChanged", { target: "2200" }); };
+    await answer(true);
+    check("firewall: a new SSH port is named", said().includes("is now 2200"), said());
+    await power();
+    server.next.enable_firewall = () => { server.firewall.enabled = true; return { status: "alreadyEnabled" }; };
+    await answer(true);
+    check("firewall: an already enabled firewall is not announced as confirmed", said().includes("already on") && !said().includes("confirmed"), said());
+
+    // Форма: ошибка под своим полем, ничего не отправлено.
+    server.firewall.sshPort = 22;
+    server.firewall.rules = structuredClone(sample);
+    await refresh();
+    await page.click(at("add"));
+    await type("70000", "somewhere");
+    check("firewall: a wrong port and a wrong address are named under their fields", page.text(at("port-error")).includes("from 1 to 65535") && page.text(at("source-answer")).includes("neither an address nor a network"), `${page.text(at("port-error"))} ${page.text(at("source-answer"))}`);
+    await submit();
+    check("firewall: and nothing is sent", added().length === 0 && formOpen());
+    await type("8443", "10.1.2.3/8");
+    check("firewall: the network is shown as it will be written", page.text(at("port-error")) === "" && page.text(at("source-answer")).includes("10.0.0.0/8"), page.text(at("source-answer")));
+
+    // Обновление и отказ сервера введённого не трогают.
+    server.firewall.rules.push(server.rule("allow 3000/tcp"));
+    await refresh();
+    check("firewall: a rule added in the terminal appears, and the form keeps what was typed", shown().includes("3000") && page.value(at("form-port")) === "8443" && page.value(at("form-source")) === "10.1.2.3/8", shown().join());
+    server.next.add_firewall_rule = () => { throw server.firewallFailure("rejected", { detail: "ERROR: Invalid syntax" }); };
+    await submit();
+    await calm();
+    check("firewall: a refusal keeps the form and names the reason", formOpen() && page.value(at("form-port")) === "8443" && page.text(at("problem")).includes("rejected the command") && page.text(at("problem")).includes("Invalid syntax"), page.text(at("problem")));
+    server.next.add_firewall_rule = () => { throw server.firewallFailure("passwordMissing"); };
+    await submit();
+    await calm();
+    check("firewall: a missing sudo password is named", page.text(at("problem")).includes("no saved sudo password"), page.text(at("problem")));
+    server.next.add_firewall_rule = () => { throw server.firewallFailure("notApplied"); };
+    await submit();
+    await calm();
+    check("firewall: a rule that did not appear is not a success", formOpen() && page.text(at("problem")).includes("its rules did not change"), page.text(at("problem")));
+    await page.click(at("cancel"));
+    await asked();
+    check("firewall: closing asks about the text", title() === "Close without saving?", title());
+    await answer(false);
+    await type("443");
+    let before = added().length;
+    await submit();
+    await calm();
+    check("firewall: an allow rule is sent without questions", !formOpen() && page.count('[data-shell="confirm"]') === 0 && added().length === before + 1 && added().at(-1).rule.effect === "allow" && added().at(-1).rule.source === null, JSON.stringify(added().at(-1)));
+    check("firewall: the added rule is selected", page.text(at("selected")) === "443" && said().includes("The rule was added"), said());
+    await page.click(at("add"));
+    check("firewall: the form is empty again after its rule is added", page.value(at("form-port")) === "" && page.value(at("form-source")) === "");
+    await type("443");
+    await submit();
+    await calm();
+    check("firewall: a repeated rule is not called added", !formOpen() && said().includes("already there") && page.text(at("selected")) === "443", said());
+
+    // Запрет: обычный — без второго вопроса, порт SSH — с отдельным согласием.
+    await page.click(at("add"));
+    await page.click(at("effect-deny"));
+    check("firewall: the form says how a deny is checked", page.text(at("hints")).includes("the deny is undone"), page.text(at("hints")));
+    await type("8080", "203.0.113.0/24");
+    await submit();
+    await calm();
+    check("firewall: a deny for another port needs no second question and stands first", !formOpen() && added().at(-1).rule.source === "203.0.113.0/24" && shown()[0] === "8080", shown().join());
+    await page.click(at("add"));
+    await page.click(at("effect-deny"));
+    await type("22");
+    before = added().length;
+    await submit();
+    await asked();
+    check("firewall: denying the SSH port asks and names the port", question().includes("connected through port 22") && page.text('[data-shell="confirm-yes"]').includes("Deny port 22"), question());
+    check("firewall: the main button of this question is the refusal", mainAnswer() === "confirm-no", String(mainAnswer()));
+    await answer(false);
+    check("firewall: declining sends no consent and keeps the form", added().length === before + 1 && !added().at(-1).acceptSshRisk && formOpen() && page.value(at("form-port")) === "22" && server.firewall.rules.every((rule) => rule.id !== "deny 22/tcp"));
+    await submit();
+    await asked();
+    server.next.add_firewall_rule = () => ({ status: "rolledBack", reason: "timed out" });
+    await answer(true);
+    check("firewall: a deny that cuts SSH off is undone, and the form says so", added().at(-1).acceptSshRisk === true && formOpen() && page.text(at("problem")).includes("The change was undone") && page.text(at("problem")).includes("timed out"), page.text(at("problem")));
+    await page.click(at("cancel"));
+    await answer(true);
+
+    // Удаление.
+    await remove("3000");
+    check("firewall: removing a rule asks and explains the check", title() === "Remove the rule?" && question().includes("allow 3000/tcp") && question().includes("the rule comes back"), question());
+    await answer(false);
+    check("firewall: declining removes nothing", removed().length === 0 && shown().includes("3000"));
+    await remove("3000");
+    await answer(true);
+    check("firewall: a plain rule is removed after one question", !shown().includes("3000") && removed().at(-1).id === "allow 3000/tcp" && removed().at(-1).acceptSshRisk === false && said().includes("was removed"), said());
+    await remove("22");
+    check("firewall: the only rule for SSH has a question of its own", title().includes("lets SSH in") && question().includes("Only this rule opens port 22") && mainAnswer() === "confirm-no", question());
+    before = removed().length;
+    await answer(false);
+    check("firewall: without consent nothing is sent", removed().length === before);
+    await remove("22");
+    server.next.remove_firewall_rule = () => ({ status: "rolledBack", reason: "timed out" });
+    await answer(true);
+    check("firewall: a removal that cuts SSH off is undone", removed().at(-1).acceptSshRisk === true && said().includes("rules are as before") && shown().includes("22"), said());
+    server.firewall.rules.push(server.rule("allow 22/udp", { id: "allow 22", protocol: "any", opensSsh: true }));
+    await refresh();
+    await page.click(`${row("22")} ${at("name")}`);
+    await page.click(at("remove"));
+    await asked();
+    check("firewall: one of two rules for SSH needs no consent", question().includes("Port 22 of your SSH connection stays open") && mainAnswer() !== "confirm-no", question());
+    await answer(false);
+    await remove(strange);
+    check("firewall: a rule the app does not understand needs the same consent as SSH", question().includes("does not know what this rule opens") && mainAnswer() === "confirm-no", question());
+    await answer(false);
+    await pick("9090");
+    server.firewall.rules = server.firewall.rules.filter((rule) => rule.id !== "deny 9090/tcp");
+    await remove("9090");
+    await answer(true);
+    check("firewall: a rule that is already gone is refused, and the list is new", said().includes("the list was out of date") && !shown().includes("9090"), said());
+
+    // Неизвестное состояние и отсутствие файрвола.
+    server.firewallGap = { status: "unknown", installed: ["ufw"], reason: "needsRoot", detail: "" };
+    await refresh();
+    check("firewall: without root the state is unknown, not off", page.text(at("unknown")).includes("UFW is installed, but its state is unknown") && page.text(at("unknown")).includes("no root rights") && page.count(at("status")) === 0, page.text(at("unknown")));
+    check("firewall: and no action is offered", page.count(at("power")) === 0 && page.count(at("add")) === 0 && page.count(at("table")) === 0);
+    const readsBefore = server.argsOf("read_firewall").length;
+    await page.wake();
+    check("firewall: a refused sudo is not asked again by itself", server.argsOf("read_firewall").length === readsBefore && page.text(at("unknown-again")).includes("press Refresh"), String(server.argsOf("read_firewall").length - readsBefore));
+    server.firewallGap = { status: "unknown", installed: ["ufw"], reason: "failed", detail: "ERROR: problem running iptables" };
+    await refresh();
+    await page.wake();
+    check("firewall: a failure of the firewall itself is tried again", server.argsOf("read_firewall").length === readsBefore + 2 && page.text(at("unknown")).includes("problem running iptables") && page.count(at("unknown-again")) === 0, String(server.argsOf("read_firewall").length - readsBefore));
+    server.firewallGap = { status: "absent" };
+    await refresh();
+    check("firewall: a server without a firewall says so and offers nothing", page.text(at("absent")).includes("neither UFW nor firewalld") && page.count(at("power")) === 0 && page.count(at("add")) === 0, page.text(at("absent")));
+    server.firewallGap = null;
+
+    // firewalld: зоны, второй файрвол, правила до и после перезапуска.
+    server.firewall = {
+      provider: "firewalld", other: true, enabled: true, unlisted: "deny", zone: { name: "public", others: ["internal"] }, sshPort: 22,
+      rules: [
+        server.rule("service ssh", { protocol: "any", service: { name: "ssh", ports: ["22/tcp"] }, opensSsh: true }),
+        server.rule("port 9090/tcp", { ports: "9090", scope: "runtime" }),
+        server.rule("port 7000/tcp", { ports: "7000", scope: "permanent" }),
+      ],
+    };
+    await refresh();
+    check("firewall: the service that opens SSH is named", note("ssh").includes("opened by the service ssh"), note("ssh"));
+    check("firewall: the second firewall and the other zones are named", note("other").includes("UFW is installed on this server too") && note("zones").includes("public") && note("zones").includes("internal"), note("zones"));
+    check("firewall: rules until and after a restart are marked", cell("9090", "scope") === "until restart" && cell("7000", "scope") === "after restart", cell("9090", "scope"));
+    await pick("9090");
+    check("firewall: and it is explained what the mark means", page.text(at("selection")).includes("only until firewalld restarts"), page.text(at("selection")));
+    await page.click(at("add"));
+    await type("6000");
+    server.next.add_firewall_rule = () => ({ status: "runtimeOnly", detail: "read-only file system" });
+    await submit();
+    await calm();
+    check("firewall: a rule that was not written for good is not a plain success", said().includes("gone after firewalld restarts") && said().includes("read-only file system"), said());
+
+    server.firewall.rules.push(server.rule("port 22/tcp", { ports: "22", opensSsh: true, scope: "runtime" }));
+    await refresh();
+    await remove("ssh (22/tcp)");
+    check("firewall: the last permanent rule for SSH warns about the restart", title().includes("after a restart") && question().includes("After firewalld restarts, new connections fail") && mainAnswer() === "confirm-no", question());
+    server.next.remove_firewall_rule = () => ({ status: "unread", detail: "socket closed" });
+    await answer(true);
+    check("firewall: a change that could not be read back is neither a success nor a refusal", removed().at(-1).acceptSshRisk === true && said().includes("could not be read after it") && said().includes("socket closed"), said());
+    await remove("ssh (22/tcp)");
+    server.next.remove_firewall_rule = () => { throw server.firewallFailure("rollbackPending"); };
+    await answer(true);
+    check("firewall: a change on top of one that may be undone is refused by name", said().includes("the server may still undo it"), said());
+    server.firewall.rules.pop();
+    await refresh();
+
+    // Две вкладки: ответ одного сервера не показан под именем другого.
+    await page.fill(at("search"), "ssh");
+    server.hold("read_firewall");
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("read_firewall");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-firewall-server="s2"]') === 1 && page.count(at("table")) === 1, "the firewall of the second server");
+    await calm();
+    check("firewall: the search and the choice stay with their server", page.value(at("search")) === "" && page.count(at("selection")) === 0 && said() === "");
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count('[data-firewall-server="s1"]') === 1, "the first server");
+    check("firewall: and are there on the way back", page.value(at("search")) === "ssh" && shown().join() === "ssh (22/tcp)", shown().join());
+    page.close();
+  }
+
+  /**
+   * Пользователи и группы: слова о входе, создание, группы с потерей root,
+   * блокировка, пароль, оболочка, удаление и чьи это данные.
+   */
+  async function usersScenarios() {
+    const page = await openFrame("users", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-users="${name}"]`;
+    const row = (name) => `[data-users-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const shown = () => page.texts(`[data-users-row] ${at("name")} .text`);
+    const said = () => page.text(at("notice"));
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const title = () => page.text('[data-shell="confirm"] h2');
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const asked = () => until(() => page.count('[data-shell="confirm"]') === 1, "the question");
+    const answer = async (agreed) => { await page.click(`[data-shell="confirm-${agreed ? "yes" : "no"}"]`); await calm(); };
+    const mainAnswer = () => page.attr('[data-shell="confirm"] .primary', "data-shell");
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const act = async (name, action) => { await pick(name); await page.click(at(action)); await calm(); };
+    const submit = async () => { await page.click(at("submit")); await pause(60); };
+    const send = async () => { await submit(); await calm(); };
+    const formOpen = () => page.count(at("form")) === 1;
+    const errors = () => page.texts(at("field-error")).filter(Boolean).join(" | ");
+    const notes = () => page.texts(at("note")).join(" ");
+    const args = (command) => server.argsOf(command);
+    const filter = (kind) => page.click(`[data-users-filter="${kind}"]`);
+    const tab = (kind) => page.click(`[data-users-tab="${kind}"]`);
+    const tick = (group) => page.click(`[data-users-group="${group}"]`);
+
+    // Первое чтение не удалось: это не «пользователей нет».
+    server.next.read_accounts = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("users: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the users");
+    await calm();
+
+    // Кто показан и что сказано о входе.
+    check("users: services are kept apart from people and root", shown().join() === "root,alice,bob,eve,netuser", shown().join());
+    check("users: the user of the connection and a network user are marked", cell("alice", "you") === "you" && cell("netuser", "network") === "network");
+    check("users: a closed password with a working key is not called locked", cell("bob", "login") === "Key only", cell("bob", "login"));
+    check("users: a missing shell closes the account whatever the password", cell("eve", "login").includes("no such shell"), cell("eve", "login"));
+    check("users: a missing record is not called a missing sign-in", cell("bob", "lastLogin") === "no record" && cell("eve", "lastLogin") === "no data", cell("bob", "lastLogin"));
+    await pick("bob");
+    check("users: the choice explains the state and the log", notes().includes("accepts this user's SSH key") && page.text('[data-users-fact="lastLogin"]').includes("without a terminal"), notes());
+    await pick("alice");
+    check("users: the own user cannot be locked or deleted, and it is said why", page.count(at("lock")) === 0 && page.count(at("remove")) === 0 && notes().includes("connected as this user"), notes());
+    await pick("netuser");
+    check("users: a network user keeps only its groups", page.count(at("open-groups")) === 1 && page.count(at("open-password")) === 0 && page.count(at("open-shell")) === 0 && page.count(at("lock")) === 0 && page.count(at("remove")) === 0 && notes().includes("LDAP"), notes());
+    await filter("system");
+    check("users: the filter shows the services", shown().join() === "www-data" && cell("www-data", "login") === "Closed by the shell", shown().join());
+    await pick("www-data");
+    check("users: a service may be locked but not deleted", page.count(at("lock")) === 1 && page.count(at("remove")) === 0 && notes().includes("package that created it"), notes());
+    await filter("regular");
+    const reads = args("read_accounts").length;
+    await page.fill(at("search"), "docker");
+    const byGroup = shown().join();
+    await page.fill(at("search"), "zzz");
+    check("users: a search looks at groups, names an empty query and asks the server nothing", byGroup === "bob" && page.text(at("empty")).includes("“zzz”") && args("read_accounts").length === reads, byGroup);
+    await page.fill(at("search"), "");
+
+    // Состояние входа неизвестно: список на месте, отвергнутый пароль сам не повторяется.
+    server.loginsGap = { status: "unknown", reason: "passwordRejected", detail: "" };
+    await refresh();
+    check("users: without root the list stays and sign-in is unknown", shown().length === 5 && cell("bob", "login") === "Unknown" && page.text(at("gap")).includes("sudo did not accept"), page.text(at("gap")));
+    const [listsBefore, loginsBefore] = [args("read_accounts").length, args("read_account_logins").length];
+    await page.wake();
+    await calm();
+    check("users: a refused sudo is not asked again by itself, the list is", args("read_account_logins").length === loginsBefore && args("read_accounts").length === listsBefore + 1, `${args("read_account_logins").length - loginsBefore} ${args("read_accounts").length - listsBefore}`);
+    server.loginsGap = null;
+    await page.click(at("gap-again"));
+    await calm();
+    check("users: asking again brings the state back", page.count(at("gap")) === 0 && cell("bob", "login") === "Key only");
+
+    // Создание: ошибка под своим полем, введённое на месте.
+    await page.click(at("add"));
+    check("users: an empty form cannot be sent", page.attr(at("submit"), "disabled") !== null);
+    await page.fill(at("form-name"), "1bad");
+    await page.fill(at("form-password"), "Secret-1x");
+    await page.fill(at("form-repeat"), "Secret-2x");
+    check("users: different passwords are noticed", errors().includes("do not match") && page.attr(at("submit"), "disabled") !== null, errors());
+    await page.fill(at("form-repeat"), "Secret-1x");
+    await send();
+    check("users: a name that does not fit is named under its field and nothing is sent", errors().includes("“1bad” does not fit") && args("create_account").length === 0 && formOpen(), errors());
+    await page.fill(at("form-name"), "bob");
+    check("users: the reason goes away with the old text", errors() === "", errors());
+    await send();
+    check("users: a taken name keeps the form and the rest of it", errors().includes("bob is already taken") && page.value(at("form-password")) === "Secret-1x" && page.count(at("problem")) === 0, errors());
+    await page.fill(at("form-name"), "carol");
+    await page.fill(at("form-home"), "/srv");
+    await send();
+    check("users: an existing folder is refused under the folder field", errors().includes("/srv already exists") && page.value(at("form-name")) === "carol", errors());
+    await page.fill(at("form-home"), "");
+    await tick("docker");
+    check("users: a group with full control is called so", page.text(at("power")).includes("docker"), page.text(at("power")));
+    await page.click(at("cancel"));
+    await asked();
+    check("users: closing asks about the text", title() === "Close the form?", title());
+    await answer(false);
+    server.next.create_account = ({ input }) => { server.accounts.users.push(server.user(input.name, 1100, { supplementaryGroups: input.groups })); return { status: "createdPartly", missing: ["password"], detail: "BAD PASSWORD" }; };
+    await send();
+    const partly = args("create_account").at(-1).input;
+    check("users: a partly created user is neither a success nor a failure", !formOpen() && said().includes("carol was created, but not everything") && said().includes("The password was not set") && said().includes("BAD PASSWORD"), said());
+    check("users: what was typed was sent", partly.name === "carol" && partly.password === "Secret-1x" && partly.groups.join() === "docker" && partly.home === "", JSON.stringify({ ...partly, password: "…" }));
+    check("users: the new user is chosen", page.text(at("selected")) === "carol");
+    await page.click(at("add"));
+    await page.fill(at("form-name"), "dan");
+    await page.click(at("access-key"));
+    check("users: sign-in by key only says what is still to do", page.count(at("form-password")) === 0 && page.text(at("key-hint")).includes("authorized_keys"), page.text(at("key-hint")));
+    await send();
+    check("users: such a user is created without a password", args("create_account").at(-1).input.password === null && said().includes("authorized_keys") && cell("dan", "login") === "Key only", said());
+
+    // Группы: разница до записи, потеря root — отдельный вопрос.
+    await act("bob", "open-groups");
+    check("users: the group form opens with what is on the server", page.text(at("change")).includes("the same") && page.text(at("form")).includes("primary group bob") && page.count('[data-users-group="bob"]') === 0, page.text(at("change")));
+    await tick("sudo");
+    await tick("docker");
+    check("users: the difference is shown before it is sent", page.text(at("change")).includes("To add: sudo") && page.text(at("change")).includes("To remove: docker") && page.text(at("power")).includes("sudo"), page.text(at("change")));
+    server.accounts.users.find((user) => user.name === "bob").shell = "/bin/bash";
+    await page.wake();
+    await calm();
+    check("users: a refresh does not touch the form", page.text(at("change")).includes("To add: sudo"), page.text(at("change")));
+    server.next.change_account_groups = () => { throw server.accountFailure("changed", "bob"); };
+    await send();
+    check("users: a list that is out of date changes nothing and keeps the form", formOpen() && page.text(at("problem")).includes("no longer what the list showed"), page.text(at("problem")));
+    await send();
+    check("users: the shown groups are sent for comparison", !formOpen() && args("change_account_groups").at(-1).expected.join() === "docker" && args("change_account_groups").at(-1).groups.join() === "sudo" && said().includes("groups of bob were changed"), JSON.stringify(args("change_account_groups").at(-1)));
+    await act("alice", "open-groups");
+    await tick("ops");
+    await submit();
+    await asked();
+    check("users: losing root asks again, names the group and offers to keep it", question().includes("ops") && question().includes("connected as alice") && mainAnswer() === "confirm-no", question());
+    await answer(false);
+    check("users: keeping access changes nothing and keeps the form", formOpen() && args("change_account_groups").at(-1).acceptAdminLoss === false && server.accounts.users.find((user) => user.name === "alice").supplementaryGroups.includes("ops"));
+    await submit();
+    await asked();
+    server.next.change_account_groups = () => ({ status: "rolledBack", detail: "connection refused" });
+    await answer(true);
+    check("users: a change that shuts the app out is undone and said so", args("change_account_groups").at(-1).acceptAdminLoss === true && said().includes("alice is as before") && said().includes("connection refused"), said());
+
+    // Блокировка, пароль, разблокировка.
+    await act("bob", "lock");
+    await asked();
+    check("users: locking says what it closes and what it stops", question().includes("both the password and SSH keys") && question().includes("cron"), question());
+    await answer(false);
+    check("users: declining locks nobody", args("set_account_lock").length === 0);
+    await act("bob", "lock");
+    await asked();
+    server.next.set_account_lock = () => ({ status: "passwordOnly" });
+    await answer(true);
+    check("users: a lock that leaves the key working is not a success", said().includes("Only sign-in by password is closed") && page.attr(at("notice"), "role") === "alert", said());
+    await act("bob", "lock");
+    await answer(true);
+    check("users: a locked user is shown so", cell("bob", "login") === "Locked" && page.count(at("unlock")) === 1 && args("set_account_lock").at(-1).uid === 1001, cell("bob", "login"));
+    await act("bob", "open-password");
+    check("users: a new password does not promise to unlock", page.text(at("password-effect")).includes("stays closed"), page.text(at("password-effect")));
+    await page.fill(at("form-password"), "Other-1x");
+    await page.fill(at("form-repeat"), "Other-1x");
+    await send();
+    check("users: and the outcome says so", said().includes("still closed") && cell("bob", "login") === "Locked", said());
+    server.next.set_account_lock = () => { server.logins.bob = { state: "keyOnly" }; return { status: "keyOnly" }; };
+    await act("bob", "unlock");
+    check("users: unlocking somebody without a password says only a key works", said().includes("only an SSH key lets them in") && page.count('[data-shell="confirm"]') === 0, said());
+    server.logins.bob = { state: "keyOnly", passwordLocked: true };
+    await refresh();
+    await pick("bob");
+    check("users: a closed password with a working key can be both unlocked and locked", page.count(at("unlock")) === 1 && page.count(at("lock")) === 1 && notes().includes("The password is locked"), notes());
+    server.logins.bob = { state: "locked" };
+    await refresh();
+    await act("bob", "open-password");
+    check("users: a password that opens a closed account says so", page.text(at("password-effect")).includes("A new password opens it"), page.text(at("password-effect")));
+    await page.click(at("cancel"));
+    server.logins.bob = { state: "keyOnly" };
+    await refresh();
+    await act("alice", "open-password");
+    await page.fill(at("form-password"), "Other-1x");
+    await page.fill(at("form-repeat"), "Other-1x");
+    await submit();
+    await asked();
+    check("users: the own password is asked about", question().includes("server settings") && mainAnswer() === "confirm-no", question());
+    await answer(true);
+    check("users: and the saved one is recalled after it", args("set_account_password").at(-1).acceptOwnPassword === true && said().includes("Update it in the server settings"), said());
+    check("users: no password is left on the page", !document.body.textContent.includes("Other-1x") && !page.text("body").includes("Other-1x"));
+
+    // Оболочка.
+    await act("bob", "open-shell");
+    await page.fill(at("form-shell"), "/no/such");
+    await send();
+    check("users: a shell that is not there is refused under its field", formOpen() && errors().includes("no program /no/such") && page.value(at("form-shell")) === "/no/such", errors());
+    await page.fill(at("form-shell"), "/bin/sh");
+    await send();
+    check("users: the shown shell is sent for comparison", !formOpen() && args("set_account_shell").at(-1).expected === "/bin/bash" && said().includes("shell of bob was changed"), JSON.stringify(args("set_account_shell").at(-1)));
+    server.accounts.canChangeShell = false;
+    await refresh();
+    check("users: a server with nothing to change the shell with offers none", page.count(at("open-shell")) === 0 && notes().includes("neither usermod nor chsh"), notes());
+
+    // Удаление: каталог — отдельное согласие.
+    await act("bob", "remove");
+    check("users: the deletion names the user, the UID and the folder", page.text(at("form")).includes("bob (UID 1001)") && page.text(at("form")).includes("/home/bob") && page.attr('[data-users="form"] .primary', "data-users") === "cancel", page.text(at("form")));
+    check("users: erasing the folder is off until it is ticked", page.text(at("submit")) === "Delete user");
+    await page.click(at("cancel"));
+    check("users: closing deletes nothing", args("remove_account").length === 0 && !formOpen() && page.count('[data-shell="confirm"]') === 0);
+    await act("bob", "remove");
+    await page.click(at("erase-home"));
+    check("users: the button says that the folder goes too", page.text(at("submit")).includes("erase the folder"), page.text(at("submit")));
+    server.next.remove_account = () => { throw server.accountFailure("busy", "bob"); };
+    await send();
+    check("users: a user with running processes stays", formOpen() && page.text(at("problem")).includes("running processes"), page.text(at("problem")));
+    server.next.remove_account = ({ name }) => { server.accounts.users = server.accounts.users.filter((user) => user.name !== name); return { status: "homeKept", path: "/home/bob", reason: "mounted", detail: "" }; };
+    await send();
+    check("users: a folder that stayed is named with the reason", args("remove_account").at(-1).eraseHome === true && args("remove_account").at(-1).uid === 1001 && said().includes("/home/bob stays") && said().includes("mounted") && !shown().includes("bob"), said());
+    await act("eve", "remove");
+    check("users: a folder of somebody else is not offered, and cron jobs are mentioned", page.count(at("erase-home")) === 0 && page.text(at("home-kept")).includes("does not belong to this user") && page.text(at("crontab")).includes("cron jobs stay"), page.text(at("home-kept")));
+    await send();
+    check("users: such a user is deleted without the folder", args("remove_account").at(-1).eraseHome === false && said().includes("eve was deleted"), said());
+
+    // Группы сервера.
+    await tab("groups");
+    await filter("all");
+    check("users: those whose primary group it is are members too", cell("users", "members") === "netuser", cell("users", "members"));
+    await pick("users");
+    check("users: a primary group is not offered for deletion", page.count(at("remove-group")) === 0 && notes().includes("primary group of: netuser"), notes());
+    await act("docker", "remove-group");
+    await asked();
+    check("users: deleting a group names its members and that a package made it", question().includes("bob") && question().includes("a package usually creates it"), question());
+    server.next.delete_account_group = () => { throw server.accountFailure("ownGroup", "docker"); };
+    await answer(true);
+    check("users: a refusal of the server is named", said().includes("Remove them from the group first") && shown().includes("docker"), said());
+    await page.click(at("add"));
+    await page.fill(at("form-name"), "ops");
+    await send();
+    check("users: a taken group name is named under its field", errors().includes("ops is already taken"), errors());
+    await page.fill(at("form-name"), "crew");
+    await send();
+    check("users: a new group is chosen", page.text(at("selected")) === "crew" && said().includes("crew was created"), said());
+
+    // Две вкладки: итог и данные одного сервера не показаны под именем другого.
+    server.hold("delete_account_group");
+    server.next.delete_account_group = () => ({ status: "unverified", detail: "connection reset" });
+    await page.click(at("remove-group"));
+    await asked();
+    await page.click('[data-shell="confirm-yes"]');
+    await pause(60);
+    check("users: nothing else can be started meanwhile", page.attr(at("add"), "disabled") !== null && page.attr(at("remove-group"), "disabled") !== null);
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("delete_account_group");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-users-server="s2"]') === 1 && page.count(at("table")) === 1, "the users of the second server");
+    await calm();
+    check("users: the second server starts with users and says nothing about the first", page.attr('[data-users-tab="users"]', "aria-pressed") === "true" && page.count(at("selection")) === 0 && said() === "", said());
+    if (page.count('[data-shell="operation-list"]') === 0) await page.click('[data-shell="operations"]');
+    const elsewhere = page.texts("[data-result]").join(" ");
+    check("users: the outcome of the first server is kept with its name", elsewhere.includes("not known how the change of crew ended"), elsewhere.slice(0, 80));
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
@@ -2911,9 +3466,8 @@
       await editorScenarios();
       await keyScenarios();
       await otherServerScenarios();
-      await firewallScenarios();
+      await awayScenarios();
       await pathScenarios();
-      await accountScenarios();
       await hostKeyScenarios();
       await shellScenarios();
       await operationScenarios();

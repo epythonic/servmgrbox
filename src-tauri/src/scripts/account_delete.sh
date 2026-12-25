@@ -6,19 +6,24 @@
 # Каталог стирает сам скрипт, а не `userdel -r`: BusyBox не проверяет владельца
 # каталога, а userdel стирает и вложенный каталог другого пользователя.
 #
-# stdout режима plan: строки «uid N», «home PATH», «system yes|no» и
-# «erase yes» либо «erase no ПРИЧИНА».
-# Коды выхода: 0 готово; 10 запись не та, что была показана; 11 такой записи
-# нет; 12 отказ, ничего не изменено (причина в stderr); 13 запись удалена, а
-# каталог остался (причина в stderr).
+# stdout режима plan: строки «uid N», «home PATH», «system yes|no»,
+# «crontab yes|no» и «erase yes» либо «erase no ПРИЧИНА [ИМЯ]».
+# Коды выхода: 0 готово; 10 запись не та, что была показана, или каталог
+# стирать уже нельзя; 11 такой записи нет; 12 отказ, ничего не изменено
+# (stdout: «refused ПРИЧИНА ЦЕЛЬ», stderr — ответ программы); 13 запись
+# удалена, а каталог остался (stdout: «kept ПРИЧИНА [ИМЯ]», stderr — ответ rm).
 # Скрипт рассчитан на root, POSIX sh, BusyBox и GNU coreutils.
 umask 077
 PATH=$PATH:/usr/sbin:/sbin
 mode=$1
 name=$2
 
-# refuse MESSAGE: отказаться, ничего не изменив
-refuse() { printf '%s\n' "$1" >&2; exit 12; }
+# refuse REASON TARGET [MESSAGE]: отказаться, ничего не изменив
+refuse() {
+  printf 'refused %s %s\n' "$1" "$2"
+  [ -z "$3" ] || printf '%s\n' "$3" >&2
+  exit 12
+}
 
 # entry: строка локальной учётной записи; пусто, если её нет
 entry() { NAME=$name awk -F: '$1 == ENVIRON["NAME"] { print; exit }' /etc/passwd; }
@@ -62,29 +67,34 @@ shared_with() {
   done
 }
 
-# why_kept: причина, по которой каталог стирать нельзя; пусто, если можно
+# has_crontab: есть ли у записи свои задания cron; удаление их не убирает
+has_crontab() {
+  [ -s "/var/spool/cron/crontabs/$name" ] || [ -s "/var/spool/cron/$name" ] || [ -s "/etc/crontabs/$name" ]
+}
+
+# why_kept: слово, почему каталог стирать нельзя; пусто, если можно
 why_kept() {
   case $home in
     /*/*) ;;
-    *) echo "it is not a folder inside another folder"; return ;;
+    *) echo shallow; return ;;
   esac
-  if [ -L "$home" ]; then echo "it is a symbolic link"; return; fi
-  if [ ! -e "$home" ]; then echo "it does not exist"; return; fi
-  if [ ! -d "$home" ]; then echo "it is not a folder"; return; fi
+  if [ -L "$home" ]; then echo link; return; fi
+  if [ ! -e "$home" ]; then echo missing; return; fi
+  if [ ! -d "$home" ]; then echo notFolder; return; fi
   if [ "$(cd -P -- "$home" 2>/dev/null && pwd -P)" != "$home" ]; then
-    echo "its path leads through a symbolic link"; return
+    echo pathLink; return
   fi
   case $home in
     /bin/*|/boot/*|/dev/*|/etc/*|/lib*/*|/proc/*|/root/*|/run/*|/sbin/*|/sys/*|/usr/*)
-      echo "it is a system folder"; return ;;
+      echo system; return ;;
   esac
   if [ "$(stat -c %u -- "$home" 2>/dev/null)" != "$uid" ]; then
-    echo "it does not belong to this user"; return
+    echo notOwned; return
   fi
-  if [ ! -r /proc/self/mounts ]; then echo "mount points cannot be checked on this server"; return; fi
-  if has_mount; then echo "a file system is mounted there"; return; fi
+  if [ ! -r /proc/self/mounts ]; then echo mountsUnknown; return; fi
+  if has_mount; then echo mounted; return; fi
   other=$(shared_with)
-  if [ -n "$other" ]; then echo "it is shared with the home folder of $other"; return; fi
+  if [ -n "$other" ]; then echo "shared $other"; return; fi
 }
 
 # is_busy: есть ли процессы этого пользователя
@@ -95,54 +105,55 @@ is_busy() {
 
 line=$(entry)
 if [ -z "$line" ]; then
-  printf 'There is no local account named %s\n' "$name" >&2
+  ! all_accounts | cut -d: -f1 | grep -Fxq -- "$name" || refuse isNetwork "$name"
   exit 11
 fi
 uid=$(printf '%s\n' "$line" | cut -d: -f3)
 home=$(printf '%s\n' "$line" | cut -d: -f6)
-case $uid in ''|*[!0-9]*) refuse "The account $name has no valid UID" ;; esac
+case $uid in ''|*[!0-9]*) refuse rejected "$name" ;; esac
 
 if [ "$mode" = plan ]; then
   printf 'uid %s\nhome %s\n' "$uid" "$home"
   if is_system; then echo "system yes"; else echo "system no"; fi
+  if has_crontab; then echo "crontab yes"; else echo "crontab no"; fi
   reason=$(why_kept)
   if [ -n "$reason" ]; then printf 'erase no %s\n' "$reason"; else echo "erase yes"; fi
   exit 0
 fi
 
-[ "$mode" = delete ] || refuse "Unknown mode"
+[ "$mode" = delete ] || refuse rejected "$name"
 erase=$5
 if [ "$uid" != "$3" ] || [ "$home" != "$4" ]; then
-  echo "The account changed on the server" >&2
   exit 10
 fi
-[ "$uid" -ne 0 ] || refuse "An account with UID 0 cannot be deleted"
-! is_system || refuse "$name is a system account; remove the package that created it instead"
+[ "$uid" -ne 0 ] || refuse isRoot "$name"
+! is_system || refuse isSystem "$name"
 if [ "$erase" = yes ]; then
   reason=$(why_kept)
-  [ -z "$reason" ] || refuse "The home folder $home cannot be erased: $reason"
+  [ -z "$reason" ] || exit 10
 fi
-! is_busy || refuse "$name still has running processes. Stop them first."
+! is_busy || refuse busy "$name"
 
 if command -v userdel >/dev/null 2>&1; then
   message=$(userdel "$name" 2>&1)
 elif command -v deluser >/dev/null 2>&1; then
   message=$(deluser "$name" 2>&1)
 else
-  refuse "Deleting a user requires userdel or deluser"
+  refuse toolMissing userdel
 fi
 # Код выхода у этих программ разный; решает то, осталась ли запись.
-[ -z "$(entry)" ] || refuse "${message:-The account could not be deleted}"
+[ -z "$(entry)" ] || refuse rejected "$name" "$message"
 [ "$erase" = yes ] || exit 0
 
 # Проверка повторяется: за время удаления каталог могли подменить.
 reason=$(why_kept)
 if [ -n "$reason" ]; then
-  printf '%s\n' "$reason" >&2
+  printf 'kept %s\n' "$reason"
   exit 13
 fi
 if ! message=$(rm -rf -- "$home" 2>&1) || [ -e "$home" ]; then
-  printf '%s\n' "${message:-it could not be erased completely}" | head -n 1 >&2
+  echo "kept failed"
+  printf '%s\n' "$message" | head -n 1 >&2
   exit 13
 fi
 exit 0

@@ -17,9 +17,6 @@ import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLo
 import type { ActiveOperation, AdministrationTab, DiskTab, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, ServerToolTab, View } from "./types";
 import type {
   AppStateSnapshot,
-  AccountActionResult,
-  AccountDeletePlan,
-  AccountSnapshot,
   Container,
   ResourceList,
   CredentialStatus,
@@ -29,7 +26,6 @@ import type {
   PackageInfo,
   PackagePage,
   ProcessInfo,
-  KeyActionResult,
   ServerCapabilities,
   ServerProfile,
   ServerSaveResult,
@@ -38,10 +34,6 @@ import type {
   LogStreamStarted,
   TerminalStarted,
   TerminalTab,
-  FirewallActionResult,
-  FirewallEnablePlan,
-  FirewallSnapshot,
-  AuthorizedKey,
   SecuritySnapshot,
   SavedCommand,
   TunnelConfig,
@@ -81,7 +73,7 @@ let credentialStatus: CredentialStatus = { configured: false, unlocked: false };
 let masterPasswordPrompt: { mode: MasterPasswordPromptMode; error: string } | null = null;
 let masterPasswordWaiter: Promise<string | null> | null = null;
 let finishMasterPasswordWaiter: ((value: string | null) => void) | null = null;
-let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string; allowEmpty?: boolean; multiline?: boolean } | null = null;
+let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string } | null = null;
 let finishTextInputWaiter: ((value: string | null) => void) | null = null;
 let appDialogPrompt: { title: string; message: string; kind: "info" | "warning"; confirmLabel: string; cancelLabel?: string } | null = null;
 /** Ответ на вопрос: согласие, вторая кнопка или закрытие окна крестиком и клавишей Escape. */
@@ -109,11 +101,7 @@ let packagePage: PackagePage | null = null;
 let packageQuery = "";
 let packageUpgradesOnly = false;
 let packageDetailsText = "";
-let accounts: AccountSnapshot | null = null;
-let accountTab: "users" | "groups" = "users";
-let administrationTab: AdministrationTab = "firewall";
-let firewallSnapshot: FirewallSnapshot | null = null;
-let authorizedKeys: AuthorizedKey[] = [];
+let administrationTab: AdministrationTab = "security";
 let securitySnapshot: SecuritySnapshot | null = null;
 let savedCommands: SavedCommand[] = [];
 let editingCommand: SavedCommand | null = null;
@@ -122,7 +110,6 @@ let tunnelStatuses: TunnelStatus[] = [];
 let editingTunnel: TunnelConfig | null = null;
 let commandResults: CommandResult[] = [];
 let shouldScrollToCommandResults = false;
-let passwordUser = "";
 let processesHasMore = false;
 let portsHaveMore = false;
 let refreshTimer: number | undefined;
@@ -381,8 +368,6 @@ function normalizedGroupName(groupName?: string): string {
 function subsectionTitle(): [string, string] | null {
   if (activeView === "administration") {
     const titles: Record<AdministrationTab, [string, string]> = {
-      firewall: ["Firewall", "Which ports this server accepts connections on."],
-      keys: ["SSH keys", "Who can sign in to this account without a password."],
       security: ["Security updates", "Pending updates and the security posture of the server."],
       actions: ["Maintenance", "Common actions for the whole server."],
     };
@@ -401,8 +386,7 @@ function renderConnectedContent(): string {
     logs: ["System logs", "The recent story behind what is happening."],
     network: ["Network sockets", "Listening ports and active connections."],
     packages: ["Packages", "Installed software and pending APT upgrades."],
-    accounts: ["Users & groups", "Linux identities, access, and membership."],
-    administration: ["Administration", "Firewall, SSH access, security posture, and maintenance."],
+    administration: ["Administration", "Security posture and maintenance."],
     commands: ["Saved commands", "Reusable commands for this server or your whole workspace."],
     tunnels: ["SSH tunnels", "Local, remote, and SOCKS5 forwarding managed by servmgrbox."],
   };
@@ -423,7 +407,6 @@ function renderViewBody(): string {
     case "logs": return renderLogs();
     case "network": return renderNetwork();
     case "packages": return renderPackages();
-    case "accounts": return renderAccounts();
     case "administration": return renderAdministration();
     case "commands": return renderCommands();
     case "tunnels": return renderTunnels();
@@ -673,27 +656,11 @@ function renderPackages(): string {
   return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(packagePage?.manager ?? "APT")}</div><h2>${packagePage?.pendingUpgrades ?? 0} pending upgrades</h2><p>Search available packages or browse software installed on this machine.</p></div><div class="table-head-actions"><button class="button button-quiet" data-package-action="update">apt update</button><button class="button button-primary" data-package-action="upgrade-all" ${(packagePage?.pendingUpgrades ?? 0) ? "" : "disabled"}>Upgrade all</button></div></div><div class="management-toolbar"><label class="toolbar-search inline-search"><span>${icon("search")}</span><input data-field="package-query" value="${escapeHtml(packageQuery)}" placeholder="Search packages…"/></label><button class="button button-quiet" data-action="search-packages">Search</button><label class="toggle-control"><input type="checkbox" data-field="package-upgrades" ${packageUpgradesOnly ? "checked" : ""}/><span></span>Upgrades only</label></div><div class="table-scroll"><table><thead><tr><th>Package</th><th>Version</th><th>Architecture</th><th>Description</th><th></th></tr></thead><tbody>${items.length ? items.map((pkg) => `<tr><td><strong>${escapeHtml(pkg.name)}</strong>${pkg.upgradeVersion ? `<small class="row-subtitle upgrade-label">${escapeHtml(pkg.upgradeVersion)} available</small>` : ""}</td><td class="mono muted-text">${escapeHtml(pkg.version || "available")}</td><td>${escapeHtml(pkg.architecture || "—")}</td><td class="muted-text package-description">${escapeHtml(pkg.description)}</td><td><div class="row-actions"><button class="row-action" data-package-details="${escapeHtml(pkg.name)}" title="Details">${icon("info")}</button>${pkg.installed ? `${pkg.upgradeVersion ? `<button class="row-action" data-package-action="upgrade" data-package-name="${escapeHtml(pkg.name)}" title="Upgrade">${icon("refresh")}</button>` : ""}<button class="row-action danger" data-package-action="remove" data-package-name="${escapeHtml(pkg.name)}" title="Remove">${icon("trash")}</button>` : `<button class="row-action" data-package-action="install" data-package-name="${escapeHtml(pkg.name)}" title="Install">${icon("download")}</button>`}</div></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No packages match this view.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(packagePage?.packages.hasMore ?? false, items.length, "packages")}</section>`;
 }
 
-function renderAccounts(): string {
-  const users = accounts?.users ?? [];
-  const groups = accounts?.groups ?? [];
-  const userRows = users.map((user) => {
-    const protectedAccount = user.uid === 0 || user.name === activeServer()?.username;
-    return `<tr><td><strong>${escapeHtml(user.name)}</strong><small class="row-subtitle">${user.locked ? "Locked" : (user.lastLogin ?? "Login allowed")}</small></td><td class="mono">${user.uid} / ${user.gid}</td><td class="mono muted-text">${escapeHtml(user.home)}</td><td class="mono muted-text">${escapeHtml(user.shell)}</td><td><span class="command-cell">${escapeHtml(user.groups.join(", ") || "—")}</span></td><td><div class="row-actions"><button class="row-action" data-user-action="shell" data-user-name="${escapeHtml(user.name)}" title="Change shell">${icon("terminalSmall")}</button><button class="row-action" data-user-action="groups" data-user-name="${escapeHtml(user.name)}" title="Set groups">${icon("users")}</button><button class="row-action" data-user-action="password" data-user-name="${escapeHtml(user.name)}" title="Reset password">${icon("key")}</button><button class="row-action" data-user-action="${user.locked ? "unlock" : "lock"}" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : user.locked ? "Unlock" : "Lock"}" ${protectedAccount ? "disabled" : ""}>${user.locked ? icon("play") : icon("pause")}</button><button class="row-action danger" data-user-action="delete-user" data-user-name="${escapeHtml(user.name)}" title="${protectedAccount ? "Protected account" : user.system ? "System account: remove the package that created it" : "Delete"}" ${protectedAccount || user.system ? "disabled" : ""}>${icon("trash")}</button></div></td></tr>`;
-  }).join("");
-  const groupRows = groups.map((group) => `<tr><td><strong>${escapeHtml(group.name)}</strong></td><td class="mono">${group.gid}</td><td class="muted-text">${escapeHtml(group.members.join(", ") || "—")}</td><td><button class="row-action danger" data-group-delete="${escapeHtml(group.name)}" title="Delete group">${icon("trash")}</button></td></tr>`).join("");
-  const table = accountTab === "users"
-    ? `<thead><tr><th>User</th><th>UID / GID</th><th>Home</th><th>Shell</th><th>Groups</th><th></th></tr></thead><tbody>${userRows}</tbody>`
-    : `<thead><tr><th>Group</th><th>GID</th><th>Members</th><th></th></tr></thead><tbody>${groupRows}</tbody>`;
-  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Linux identities</div><h2>${users.length} users · ${groups.length} groups</h2><p>Protected changes use the connection's configured sudo path.</p></div><button class="button button-primary" data-action="${accountTab === "users" ? "new-user" : "new-group"}">${icon("plus")} New ${accountTab === "users" ? "user" : "group"}</button></div><div class="subnav-tabs management-tabs"><button class="subnav-tab ${accountTab === "users" ? "active" : ""}" data-account-tab="users">Users <span>${users.length}</span></button><button class="subnav-tab ${accountTab === "groups" ? "active" : ""}" data-account-tab="groups">Groups <span>${groups.length}</span></button></div><div class="table-scroll"><table>${table}</table></div></section>`;
-}
-
 function renderAdministration(): string {
   return `<section class="administration-workspace">${renderServerTool()}</section>`;
 }
 
 function renderServerTool(tab: ServerToolTab = administrationTab): string {
-  if (tab === "firewall") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(firewallSnapshot?.provider ?? "Firewall")}</div><h2>${firewallSnapshot?.provider ? (firewallSnapshot.enabled ? "Firewall enabled" : "Firewall disabled") : "No supported firewall detected"}</h2><p>UFW and firewalld rules. Enabling keeps the port of your SSH connection open and is undone if access is lost.</p></div>${firewallSnapshot?.provider ? `<button class="button ${firewallSnapshot.enabled ? "button-danger" : "button-primary"}" data-firewall-action="${firewallSnapshot.enabled ? "disable" : "enable"}">${firewallSnapshot.enabled ? "Disable" : "Enable"}</button>` : ""}</div><div class="lockout-warning">${icon("shield")} Firewall changes can lock you out. Keep the current SSH port allowed and an existing session open while testing.</div><form class="inline-tier3-form" data-form="firewall"><input name="port" type="number" min="1" max="65535" required placeholder="Port"/><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select><input name="source" placeholder="Source IP/CIDR (optional)"/><button class="button button-primary" name="effect" value="allow">Allow</button><button class="button button-danger" name="effect" value="deny">Deny</button></form><pre class="tier3-output">${escapeHtml(firewallSnapshot?.rules.join("\n") || "No rules returned.")}</pre></section>`;
-  if (tab === "keys") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">~/.ssh/authorized_keys</div><h2>${authorizedKeys.length} authorized keys</h2><p>Fingerprints are calculated remotely with ssh-keygen.</p></div><button class="button button-primary" data-action="add-authorized-key">${icon("plus")} Add public key</button></div><div class="table-scroll"><table><thead><tr><th>Type</th><th>Fingerprint</th><th>Comment</th><th></th></tr></thead><tbody>${authorizedKeys.length ? authorizedKeys.map((key) => `<tr><td><span class="tag-chip">${escapeHtml(key.kind)}</span></td><td class="mono">${escapeHtml(key.fingerprint)}</td><td>${escapeHtml(key.comment || "—")}</td><td><button class="row-action danger" data-key-remove="${escapeHtml(key.id)}" title="Remove key">${icon("trash")}</button></td></tr>`).join("") : `<tr><td colspan="4"><div class="empty-table">No authorized keys found.</div></td></tr>`}</tbody></table></div></section>`;
   if (tab === "security") return `<div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div>`;
   if (tab === "actions") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
   if (tab === "commands") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Favorites & saved commands</div><h2>${savedCommands.length} reusable actions</h2><p>Global commands are available on every server; server commands stay with this profile.</p></div><button class="button button-primary" data-action="new-command">${icon("plus")} Save command</button></div><div class="command-list">${savedCommands.length ? savedCommands.map((item) => `<article class="command-row"><div><strong>${escapeHtml(item.name)}</strong><code>${escapeHtml(item.command)}</code><small>${item.serverId ? "This server" : "All servers"}</small></div><div class="row-actions"><button class="row-action" data-command-run="${escapeHtml(item.id)}" title="Run">${icon("play")}</button><button class="row-action" data-command-edit="${escapeHtml(item.id)}" title="Edit">${icon("edit")}</button><button class="row-action danger" data-command-delete="${escapeHtml(item.id)}" title="Delete">${icon("trash")}</button></div></article>`).join("") : `<div class="empty-table">No saved commands yet.</div>`}</div>${renderCommandResults()}</section>`;
@@ -797,8 +764,6 @@ function renderModal(): string {
   if (modal === "host-key") return renderHostKeyModal();
   if (modal === "change-password") return renderChangePasswordModal();
   if (modal === "reset-credentials") return renderResetCredentialsModal();
-  if (modal === "user") return renderUserModal();
-  if (modal === "user-password") return renderUserPasswordModal();
   if (modal === "package-details") return renderPackageDetailsModal();
   if (modal === "command") return renderCommandModal();
   return renderTunnelModal();
@@ -811,10 +776,7 @@ function renderModalShell(title: string, subtitle: string, body: string, size = 
 function renderTextInputModal(): string {
   const prompt = textInputPrompt;
   if (!prompt) return "";
-  const required = prompt.allowEmpty ? "" : "required";
-  const control = prompt.multiline
-    ? `<textarea name="value" rows="5" ${required} autofocus placeholder="${escapeHtml(prompt.placeholder ?? "")}">${escapeHtml(prompt.defaultValue)}</textarea>`
-    : `<input name="value" ${required} autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
+  const control = `<input name="value" required autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
   return renderModalShell(escapeHtml(prompt.title), "Enter the value below to continue.", `<form class="modal-body form-stack" data-form="input-prompt"><label class="field"><span>${escapeHtml(prompt.label)}</span>${control}</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Continue</button></div></form>`, "modal-small");
 }
 
@@ -862,14 +824,6 @@ function renderHostKeyModal(): string {
     `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Verify this change before continuing.</strong><p>A changed host key can be expected after a server rebuild, but it can also indicate that another machine is intercepting the connection.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Previously trusted</span>${oldKeys}</div><div><span>Presented now</span><code>${escapeHtml(mismatch.newFingerprint)}</code></div></div><p class="security-footnote">Confirm the new fingerprint through a trusted channel before replacing the saved entry in <code>~/.ssh/known_hosts</code>.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust new key & connect</button></div></div>`,
     "modal-security",
   );
-}
-
-function renderUserModal(): string {
-  return renderModalShell("Create Linux user", "The password is sent through the protected SSH channel and is never saved by servmgrbox.", `<form class="modal-body form-stack" data-form="user"><div class="credential-warning">${icon("info")}<div><strong>Password changes are immediate.</strong><p>Share credentials through a secure channel and require the user to rotate them after first login.</p></div></div><label class="field"><span>Username</span><input name="name" required pattern="[A-Za-z0-9_.+-]+"/></label><div class="form-grid"><label class="field"><span>Home directory</span><input name="home" placeholder="created automatically"/></label><label class="field"><span>Login shell <small>optional</small></span><input name="shell" placeholder="use the server default"/></label></div><label class="field"><span>Supplementary groups <small>comma separated</small></span><input name="groups" placeholder="sudo,docker"/></label><label class="field"><span>Initial password <small>optional</small></span><input name="password" type="password" autocomplete="new-password"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Create user</button></div></form>`, "modal-security");
-}
-
-function renderUserPasswordModal(): string {
-  return renderModalShell("Reset Linux password", `Set a new password for ${escapeHtml(passwordUser)}.`, `<form class="modal-body form-stack" data-form="user-password"><div class="credential-warning">${icon("info")}<div><strong>This takes effect immediately and cannot be undone.</strong><p>The password is sent through SSH stdin, is never saved locally, and should be shared securely.</p></div></div><label class="field"><span>New password</span><input name="password" type="password" required autocomplete="new-password"/></label><label class="field"><span>Confirm password</span><input name="confirmation" type="password" required autocomplete="new-password"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-danger">Reset password</button></div></form>`, "modal-security");
 }
 
 function renderPackageDetailsModal(): string {
@@ -989,7 +943,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-package-action], [data-package-details], [data-account-tab], [data-user-action], [data-group-delete], [data-firewall-action], [data-key-remove], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-package-action], [data-package-details], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1056,11 +1010,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
   }
   if (target.dataset.packageDetails) { await openPackageDetails(target.dataset.packageDetails); return; }
   if (target.dataset.packageAction) { await runPackageAction(target.dataset.packageAction, target.dataset.packageName); return; }
-  if (target.dataset.accountTab) { accountTab = target.dataset.accountTab as typeof accountTab; render(); return; }
-  if (target.dataset.userAction) { await runUserAction(target.dataset.userAction, target.dataset.userName ?? ""); return; }
-  if (target.dataset.groupDelete) { await deleteGroup(target.dataset.groupDelete); return; }
-  if (target.dataset.firewallAction) { await runFirewallAction(target.dataset.firewallAction); return; }
-  if (target.dataset.keyRemove) { await removeAuthorizedKey(target.dataset.keyRemove); return; }
   if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
   if (target.dataset.commandRun) { await runSavedCommand(target.dataset.commandRun); return; }
   if (target.dataset.commandEdit) { editingCommand = savedCommands.find((item) => item.id === target.dataset.commandEdit) ?? null; modal = "command"; render(); return; }
@@ -1091,10 +1040,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "copy-log-viewer": await copyText(logsViewer.text); break;
     case "clear-log-viewer": logsViewer.text = ""; updateLogViewerDom(logsViewer); break;
     case "search-packages": await loadActiveView(true); break;
-    case "new-user": modal = "user"; render(); break;
-    case "new-group": await createGroup(); break;
     case "copy-package-details": await copyText(packageDetailsText); break;
-    case "add-authorized-key": await addAuthorizedKey(); break;
     case "new-command": editingCommand = null; modal = "command"; render(); break;
     case "new-tunnel": editingTunnel = null; modal = "tunnel"; render(); break;
   }
@@ -1180,9 +1126,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "reset-credentials") await resetCredentialsForm(form);
   else if (kind === "server") await saveServerForm(form, false);
   else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
-  else if (kind === "user") await createUserForm(form);
-  else if (kind === "user-password") await resetUserPasswordForm(form);
-  else if (kind === "firewall") await submitFirewallForm(form, event.submitter as HTMLButtonElement | null);
   else if (kind === "command") await saveCommandForm(form);
   else if (kind === "tunnel") await saveTunnelForm(form);
 }
@@ -1325,27 +1268,6 @@ async function duplicateServer(serverId: string): Promise<void> {
   } catch (error) { setError(error); }
 }
 
-/**
- * Сообщает исход действия, начатого на сервере, с которого пользователь уже
- * ушёл. Экран открытого сервера не трогается: сообщение попадает в список
- * операций каркаса вместе с именем своего сервера. Ошибку действия, которую
- * очередь операций уже записала сама, повторять не нужно.
- */
-function reportForOtherServer(serverId: string, outcome: unknown): void {
-  if (outcome instanceof OperationCancelledError || isRecordedFailure(outcome)) return;
-  reportOutcome({ serverId, message: typeof outcome === "string" ? outcome : errorText(outcome), failed: true });
-}
-
-/**
- * Показывает исход действия после перечитывания списка. Пока список читался,
- * могли открыть другой сервер: тогда исход показывается с именем своего.
- */
-function showOutcome(serverId: string, message: string): void {
-  if (activeServerId !== serverId) { reportForOtherServer(serverId, message); return; }
-  errorMessage = message;
-  render();
-}
-
 async function openPackageDetails(name: string): Promise<void> {
   if (!activeServerId) return;
   modal = "package-details"; packageDetailsText = ""; render();
@@ -1360,147 +1282,6 @@ async function runPackageAction(action: string, name?: string): Promise<void> {
     await invokeCommand<string>("package_action", { serverId: activeServerId, action, name });
     await loadActiveView();
   } catch (error) { setError(error); }
-}
-
-async function createUserForm(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId) return;
-  const data = new FormData(form);
-  const input = { name: String(data.get("name") ?? ""), home: String(data.get("home") ?? "") || undefined, shell: String(data.get("shell") ?? "") || undefined, groups: String(data.get("groups") ?? "").split(",").map((item) => item.trim()).filter(Boolean), password: String(data.get("password") ?? "") || undefined };
-  try { await invokeCommand("create_user", { serverId: activeServerId, input }); closeOwnModal("user"); await loadActiveView(); } catch (error) { setError(error); }
-}
-
-/** Текст исхода, о котором нужно сказать отдельно; пустая строка — всё выполнено. */
-function accountOutcomeMessage(name: string, result: AccountActionResult): string {
-  switch (result.status) {
-    case "done": return "";
-    case "changed": return `${name} changed on the server after the list was read, so nothing was done. Check the refreshed list and try again.`;
-    case "adminAccessAtRisk": return "";
-    case "homeKept": return `The user ${name} was deleted, but the home folder ${result.path} stays on the server: ${result.reason}`;
-    case "partlyChanged": return `Only some of the groups were changed. ${name} is now in: ${result.groups.join(", ") || "no supplementary groups"}. (${result.reason})`;
-    case "unknown": return `The server did not report how the change of ${name} ended, so the outcome is not known. Check it on the server. (${result.reason})`;
-  }
-}
-
-/** Открыт ли раздел учётных записей этого сервера: только тогда его можно перечитывать и задавать в нём вопросы. */
-function accountsAreOpen(serverId: string): boolean {
-  return activeServerId === serverId && activeView === "accounts";
-}
-
-/**
- * Выполняет изменение учётной записи или группы и показывает исход. Сервер
- * запоминается вызывающим до первого вопроса, и исход относится к нему, даже
- * если открыт уже другой. `perform` возвращает null, если пользователь
- * отказался.
- */
-async function changeAccount(serverId: string, name: string, done: () => string, perform: () => Promise<AccountActionResult | null>): Promise<void> {
-  try {
-    const result = await perform();
-    if (!result) return;
-    const message = accountOutcomeMessage(name, result);
-    if (activeServerId !== serverId) {
-      if (message) reportForOtherServer(serverId, message);
-      return;
-    }
-    if (accountsAreOpen(serverId)) await loadActiveView();
-    if (message) showOutcome(serverId, message);
-    else if (result.status === "done" && activeServerId === serverId) showToast(done());
-  } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) { reportForOtherServer(serverId, error); return; }
-    setError(error);
-  }
-}
-
-/**
- * Удаляет пользователя по плану с сервера. Согласие на удаление записи и на
- * стирание домашнего каталога — два разных вопроса; без второго каталог
- * остаётся. Закрытие любого из вопросов отменяет удаление целиком.
- */
-async function deleteUser(serverId: string, name: string): Promise<void> {
-  let kept = "";
-  await changeAccount(serverId, name, () => kept ? `User ${name} deleted. The home folder stays at ${kept}` : `User ${name} deleted`, async () => {
-    const plan = await invokeCommand<AccountDeletePlan>("account_delete_plan", { serverId, name });
-    if (!accountsAreOpen(serverId)) return null;
-    const home = plan.homeKeptBecause === null
-      ? `Home folder: ${plan.home}. You will be asked about it separately.`
-      : `The home folder ${plan.home || "(none)"} will not be erased: ${plan.homeKeptBecause}.`;
-    if (!await confirm(`Delete the user "${plan.name}" (UID ${plan.uid})?\n${home}`, { title: "Delete the user?", kind: "warning", confirmLabel: "Delete user" }) || !accountsAreOpen(serverId)) return null;
-    let eraseHome = false;
-    if (plan.homeKeptBecause === null) {
-      const answer = await ask(`Also erase "${plan.home}" with everything in it? This cannot be undone.\nWith either button the user is deleted. Close this window to cancel.`, { title: "Erase the home folder?", kind: "warning", confirmLabel: "Erase folder", cancelLabel: "Keep folder" });
-      if (answer === "dismiss" || !accountsAreOpen(serverId)) return null;
-      eraseHome = answer === "accept";
-      if (!eraseHome) kept = plan.home;
-    }
-    return invokeCommand<AccountActionResult>("delete_account", { serverId, plan, eraseHome });
-  });
-}
-
-/** Меняет дополнительные группы: форма открывается с текущим составом, до записи показывается разница. */
-async function changeUserGroups(serverId: string, name: string): Promise<void> {
-  const user = accounts?.users.find((item) => item.name === name);
-  if (!user) return;
-  const expected = user.supplementaryGroups;
-  const primary = user.groups.find((group) => !expected.includes(group));
-  const value = await requestTextInput({ title: "Change supplementary groups", label: `Groups of ${name}, separated by commas${primary ? ` (the primary group ${primary} is not listed)` : ""}`, defaultValue: expected.join(","), allowEmpty: true, placeholder: "sudo,docker" });
-  if (value === null || !accountsAreOpen(serverId)) return;
-  const groups = [...new Set(value.split(",").map((item) => item.trim()).filter((group) => group && group !== primary))];
-  const added = groups.filter((group) => !expected.includes(group));
-  const removed = expected.filter((group) => !groups.includes(group));
-  if (!added.length && !removed.length) { showToast("The groups are already like that", "info"); return; }
-  const changes = [added.length ? `Add to: ${added.join(", ")}` : "", removed.length ? `Remove from: ${removed.join(", ")}` : ""].filter(Boolean).join("\n");
-  await changeAccount(serverId, name, () => `Groups of ${name} changed`, async () => {
-    if (!await confirm(`Change the groups of "${name}"?\n${changes}`, { title: "Change the groups?", kind: "warning", confirmLabel: "Change groups" }) || !accountsAreOpen(serverId)) return null;
-    const args = { serverId, name, expected, groups };
-    const result = await invokeCommand<AccountActionResult>("set_account_groups", args);
-    if (result.status !== "adminAccessAtRisk") return result;
-    if (!accountsAreOpen(serverId)) return null;
-    // О том, что это пользователь соединения, говорит сервер, а не форма.
-    const proceed = await confirm(`This connection is signed in as ${name}. Without ${result.groups.join(", ")} you can lose administrator access to this server.`, { title: "Give up administrator access?", kind: "warning", confirmLabel: "Remove anyway", cancelLabel: "Keep access" });
-    if (!proceed || !accountsAreOpen(serverId)) return null;
-    return invokeCommand<AccountActionResult>("set_account_groups", { ...args, confirmAdminLoss: true });
-  });
-}
-
-/** Выполняет действие из строки пользователя. */
-async function runUserAction(action: string, name: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  if (action === "password") { passwordUser = name; modal = "user-password"; render(); return; }
-  if (action === "delete-user") { await deleteUser(serverId, name); return; }
-  if (action === "groups") { await changeUserGroups(serverId, name); return; }
-  let value: string | undefined;
-  if (action === "shell") { value = (await requestTextInput({ title: "Change login shell", label: `New login shell for ${name}`, defaultValue: accounts?.users.find((user) => user.name === name)?.shell ?? "", placeholder: "/bin/sh" })) ?? undefined; if (!value) return; }
-  if (action === "lock" && !await confirm(`Lock ${name}?`, { title: "Confirm account change", kind: "warning" })) return;
-  if (!accountsAreOpen(serverId)) return;
-  await changeAccount(serverId, name, () => `${name} updated`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action, name, value }));
-}
-
-async function resetUserPasswordForm(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId) return;
-  const data = new FormData(form);
-  const password = String(data.get("password") ?? "");
-  if (password !== String(data.get("confirmation") ?? "")) { errorMessage = "The passwords do not match."; render(); return; }
-  try { await invokeCommand("reset_user_password", { serverId: activeServerId, name: passwordUser, password }); closeOwnModal("user-password"); passwordUser = ""; await loadActiveView(); } catch (error) { setError(error); }
-}
-
-/** Спрашивает имя и создаёт группу. */
-async function createGroup(): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const name = (await requestTextInput({ title: "Create group", label: "Group name", defaultValue: "" }))?.trim();
-  if (!name || !accountsAreOpen(serverId)) return;
-  await changeAccount(serverId, name, () => `Group ${name} created`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action: "create-group", name }));
-}
-
-/** Удаляет группу; вопрос называет её участников. */
-async function deleteGroup(name: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const members = accounts?.groups.find((group) => group.name === name)?.members ?? [];
-  const who = members.length ? `Its members lose it: ${members.join(", ")}.` : "It has no listed members.";
-  if (!await confirm(`Delete the group "${name}"?\n${who}`, { title: "Delete group", kind: "warning", confirmLabel: "Delete group" }) || !accountsAreOpen(serverId)) return;
-  await changeAccount(serverId, name, () => `Group ${name} deleted`, () => invokeCommand<AccountActionResult>("account_action", { serverId, action: "delete-group", name }));
 }
 
 async function deleteServer(serverId: string): Promise<void> {
@@ -1586,12 +1367,9 @@ function clearServerData(): void {
   logContainers = null;
   ports = [];
   packagePage = null;
-  accounts = null;
   discoveredLogFiles = [];
   diskSnapshot = null;
   diskVarLog = null;
-  firewallSnapshot = null;
-  authorizedKeys = [];
   securitySnapshot = null;
   savedCommands = [];
   tunnels = [];
@@ -1754,11 +1532,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         packagePage = next; break;
       }
-      case "accounts": {
-        const next = await invokeCommand<AccountSnapshot>("get_accounts", { serverId });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        accounts = next; break;
-      }
       case "administration": await loadAdministrationTab(serverId, version); break;
       case "commands": {
         const nextCommands = await invokeCommand<SavedCommand[]>("get_saved_commands", { serverId });
@@ -1796,9 +1569,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
 async function loadAdministrationTab(expectedServerId = activeServerId, expectedVersion = navigationVersion): Promise<void> {
   if (!expectedServerId) return;
   try {
-    if (administrationTab === "firewall") firewallSnapshot = await invokeCommand<FirewallSnapshot>("get_firewall", { serverId: expectedServerId });
-    else if (administrationTab === "keys") authorizedKeys = await invokeCommand<AuthorizedKey[]>("get_authorized_keys", { serverId: expectedServerId });
-    else if (administrationTab === "security") securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
+    if (administrationTab === "security") securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
     if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) render();
   } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
 }
@@ -2006,151 +1777,6 @@ async function loadLogFileChoices(serverId: string, version: number): Promise<vo
 async function copyText(value: string): Promise<void> {
   if (!value) return;
   try { await navigator.clipboard.writeText(value); showToast("Copied to the clipboard."); } catch (error) { setError(error); }
-}
-
-/**
- * Открыта ли сейчас эта вкладка раздела Administration на этом сервере.
- * Только тогда её можно перечитывать и задавать в ней вопросы: результат
- * записи приходит и после того, как пользователь ушёл в другой раздел, и
- * перечитывание отменило бы загрузку, которую он начал там.
- */
-function administrationTabIsOpen(serverId: string, tab: AdministrationTab): boolean {
-  return activeServerId === serverId && activeView === "administration" && administrationTab === tab;
-}
-
-/** Текст подтверждения перед включением файрвола: что будет сделано с портом SSH и как устроен откат. */
-function firewallEnableText(plan: FirewallEnablePlan): string {
-  const port = plan.sshPortSource === "connection"
-    ? `Port ${plan.sshPort} is the port this SSH connection arrived on.`
-    : `Port ${plan.sshPort} is taken from the connection settings: the server did not report its own port, so this is an assumption.`;
-  const rule = plan.ruleToAdd
-    ? `Before the firewall is enabled, a rule is added so that SSH stays reachable: ${plan.ruleToAdd}`
-    : `There already is a rule that allows port ${plan.sshPort}; it is left as it is.`;
-  const name = plan.provider === "ufw" ? "UFW" : plan.provider;
-  return `${name} will be enabled on this server. ${port}\n\n${rule}\n\nThen servmgrbox opens a new SSH connection to check access. If that fails, the firewall is turned off again. The server does this by itself within ${plan.rollbackSeconds} seconds even if the connection is lost.`;
-}
-
-/** Что показать после действия с файрволом, если оно закончилось не простым успехом. */
-function firewallOutcomeMessage(result: FirewallActionResult): string {
-  switch (result.status) {
-    case "rolledBack":
-      return `The firewall was enabled and then turned off again, because a new SSH connection could not be made (${result.reason}). Allow your address on the SSH port and try again.`;
-    case "unverified":
-      return `The firewall may be enabled, but access could not be confirmed (${result.reason}). The server turns it off by itself within ${result.rollbackSeconds} seconds. Wait, then refresh this view.`;
-    default:
-      return "";
-  }
-}
-
-/**
- * Включает или выключает файрвол либо ставит правило. Включение показывает
- * план и идёт с откатом; запрет на порт текущего SSH-соединения сервер
- * выполняет только после отдельного подтверждения. Сервер запоминается до
- * первого вызова: вопросы и исход относятся к нему.
- */
-async function runFirewallAction(action: string, port?: number, protocol?: string, source?: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const here = (): boolean => activeServerId === serverId;
-  const onTab = (): boolean => administrationTabIsOpen(serverId, "firewall");
-  const args: Record<string, unknown> = { serverId, action, port, protocol, source: source || undefined };
-  try {
-    if (action === "enable") {
-      const plan = await invokeCommand<FirewallEnablePlan>("firewall_enable_plan", { serverId });
-      if (!here()) return;
-      if (!await confirm(firewallEnableText(plan), { title: "Enable the firewall?", kind: "warning", confirmLabel: "Enable" }) || !here()) return;
-      args.expectedSshPort = plan.sshPort;
-    } else if (action === "disable") {
-      if (!await confirm("Disabling the firewall opens every port of this server to the network. SSH access is not affected.", { title: "Disable the firewall?", kind: "warning", confirmLabel: "Disable" }) || !here()) return;
-    } else if (action === "deny") {
-      if (!await confirm(`Block incoming ${(protocol ?? "tcp").toUpperCase()} connections to port ${port}${source ? ` from ${source}` : ""}?`, { title: "Add a deny rule?", kind: "warning", confirmLabel: "Block" }) || !here()) return;
-    }
-    let result = await invokeCommand<FirewallActionResult>("firewall_action", args);
-    if (result.status === "sshPortAtRisk") {
-      // О том, что порт относится к SSH-соединению, говорит сервер, а не форма.
-      // Вопрос задаётся только в разделе, где правило ставили; ничего не изменено.
-      if (!onTab()) return;
-      const proceed = await confirm(`Port ${result.port} is the port of your current SSH connection. With this rule the server refuses new SSH connections, and you can be locked out. This rule is not rolled back automatically.`, { title: "Block the SSH port?", kind: "warning", confirmLabel: `Block port ${result.port}`, cancelLabel: "Keep it open" });
-      if (!proceed || !onTab()) return;
-      result = await invokeCommand<FirewallActionResult>("firewall_action", { ...args, confirmSshPort: true });
-    }
-    const message = firewallOutcomeMessage(result);
-    if (!here()) {
-      if (message) reportForOtherServer(serverId, message);
-      return;
-    }
-    if (onTab()) await loadAdministrationTab();
-    if (message) showOutcome(serverId, message);
-    else if (result.status === "alreadyEnabled") showToast("The firewall is already enabled", "info");
-    else if (action === "enable") showToast("Firewall enabled, SSH access confirmed");
-  } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    if (!here()) { reportForOtherServer(serverId, error); return; }
-    // Сначала показываем, что на сервере сейчас, затем причину отказа.
-    if (onTab()) await loadAdministrationTab();
-    if (here()) setError(error); else reportForOtherServer(serverId, error);
-  }
-}
-
-async function submitFirewallForm(form: HTMLFormElement, submitter: HTMLButtonElement | null): Promise<void> {
-  const data = new FormData(form); await runFirewallAction(submitter?.value || "allow", Number(data.get("port")), String(data.get("protocol") ?? "tcp"), String(data.get("source") ?? "").trim());
-}
-
-/** Текст о том, что `authorized_keys` изменился на сервере за время действия и ничего не записано. */
-const keyFileChangedMessage = "The key file changed on the server while it was being edited, so nothing was written. Refresh this view, check the keys and try again.";
-/** Текст о том, что удаляемого ключа в файле на сервере уже нет. */
-const keyGoneMessage = "That key is no longer in the key file on the server. Refresh this view to see the keys that are there now.";
-
-/** Добавляет открытый ключ, который вводит пользователь, в `authorized_keys` активного сервера. */
-async function addAuthorizedKey(): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const key = await requestTextInput({ title: "Add authorized key", label: "OpenSSH public key", defaultValue: "", multiline: true, placeholder: "ssh-ed25519 AAAA…" });
-  if (!key || activeServerId !== serverId) return;
-  try {
-    const result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "add", key: key.trim() });
-    if (activeServerId !== serverId) {
-      if (result.status === "changed") reportForOtherServer(serverId, keyFileChangedMessage);
-      return;
-    }
-    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
-    if (result.status === "alreadyPresent") showToast("That key is already authorized", "info");
-    else if (result.status === "changed") showOutcome(serverId, keyFileChangedMessage);
-  } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
-  }
-}
-
-/** Удаляет ключ после подтверждения; для последнего ключа на сервере спрашивает ещё раз. */
-async function removeAuthorizedKey(id: string): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const key = authorizedKeys.find((item) => item.id === id);
-  if (!key || !await confirm(`Remove ${key.fingerprint}? Make sure another login method works first.`, { title: "Remove authorized key", kind: "warning" })) return;
-  if (activeServerId !== serverId) return;
-  try {
-    let result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id });
-    if (result.status === "lastKey") {
-      // Вопрос о последнем ключе относится к разделу, где начато удаление: на другом экране его не задают.
-      if (!administrationTabIsOpen(serverId, "keys")) return;
-      // О том, что ключ последний, говорит сервер, а не список на экране.
-      const proceed = await confirm(`${key.fingerprint} is the last authorized key on this server. After removing it nobody can sign in with a key, and if password sign-in is off you will be locked out.`, { title: "Remove the last key?", kind: "warning", confirmLabel: "Remove the last key", cancelLabel: "Keep it" });
-      if (!administrationTabIsOpen(serverId, "keys")) return;
-      if (!proceed) { await loadAdministrationTab(); return; }
-      result = await invokeCommand<KeyActionResult>("authorized_key_action", { serverId, action: "remove", id: key.id, confirmLast: true });
-    }
-    const message = result.status === "notFound" ? keyGoneMessage : result.status === "changed" ? keyFileChangedMessage : "";
-    if (activeServerId !== serverId) {
-      if (message) reportForOtherServer(serverId, message);
-      return;
-    }
-    if (administrationTabIsOpen(serverId, "keys")) await loadAdministrationTab();
-    if (message) showOutcome(serverId, message);
-  } catch (error) {
-    if (error instanceof OperationCancelledError) return;
-    if (activeServerId !== serverId) reportForOtherServer(serverId, error); else setError(error);
-  }
 }
 
 async function runQuickAction(action: string): Promise<void> {

@@ -67,11 +67,11 @@ describe("form drafts", () => {
   });
 
   it("tell apart fields that share a name", () => {
-    redraw('<form data-form="firewall"><input type="radio" name="effect" value="allow" checked><input type="radio" name="effect" value="deny"></form>');
+    redraw('<form data-form="tunnel"><input type="radio" name="effect" value="allow" checked><input type="radio" name="effect" value="deny"></form>');
     const [, deny] = [...document.querySelectorAll<HTMLInputElement>('[name="effect"]')];
     if (deny) deny.checked = true;
-    const drafts = captureDrafts(document.body, new Set(["firewall"]));
-    redraw('<form data-form="firewall"><input type="radio" name="effect" value="allow" checked><input type="radio" name="effect" value="deny"></form>');
+    const drafts = captureDrafts(document.body, new Set(["tunnel"]));
+    redraw('<form data-form="tunnel"><input type="radio" name="effect" value="allow" checked><input type="radio" name="effect" value="deny"></form>');
     applyDrafts(document.body, drafts);
     expect([...document.querySelectorAll<HTMLInputElement>('[name="effect"]')].map((item) => item.checked)).toEqual([false, true]);
   });

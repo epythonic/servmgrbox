@@ -9,8 +9,8 @@
 
 use crate::models::ServerProfile;
 use crate::ssh::{
-    command_error, posix_script_command, quote_shell, validate_script_output, ExecOutput,
-    SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
+    command_error, is_control_error, posix_script_command, quote_shell, validate_script_output,
+    ExecOutput, SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use std::time::Duration;
@@ -20,6 +20,12 @@ use zeroize::Zeroizing;
 /// Проба запускает через sudo ту же программу, что и команды: `sudoers` может
 /// разрешать без пароля только её, и тогда пароль отправлять нельзя.
 const PROBE: &str = r#"if [ "$(id -u)" = 0 ]; then echo root; elif sudo -n sh -c : >/dev/null 2>&1; then echo sudo; else echo password; fi"#;
+
+/// Отказ, когда sudo просит пароль, а в подключении его нет.
+pub(crate) const PASSWORD_MISSING: &str = "This action needs sudo. Add a sudo password to the server connection, or use the terminal to authenticate interactively.";
+/// Отказ, когда sudo не принял сохранённый пароль.
+pub(crate) const PASSWORD_REJECTED: &str =
+    "The stored sudo password was rejected. Update it in the server connection settings.";
 
 /// Как пользователь соединения получает root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,8 +160,7 @@ fn password_refusal(output: &ExecOutput) -> String {
     .iter()
     .any(|text| message.contains(text))
     {
-        "The stored sudo password was rejected. Update it in the server connection settings."
-            .to_string()
+        PASSWORD_REJECTED.to_string()
     } else {
         command_error(output)
     }
@@ -183,9 +188,7 @@ fn access(
         .get_secret(&profile.id, "sudo-password")?
         .map(Zeroizing::new)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            "This action needs sudo. Add a sudo password to the server connection, or use the terminal to authenticate interactively.".to_string()
-        })?;
+        .ok_or_else(|| PASSWORD_MISSING.to_string())?;
     let limits = Limits {
         output: Some(64 * 1024),
         idle: COMMAND_TIMEOUT,
@@ -213,6 +216,37 @@ pub(crate) fn root_access(
     store: &Store,
 ) -> Result<RootAccess, String> {
     access(client, profile, store, true)
+}
+
+/// Почему команды от root сейчас недоступны.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootGap {
+    /// Прав нет; ответ sudo.
+    NeedsRoot(String),
+    /// sudo просит пароль, а в подключении он не сохранён.
+    PasswordMissing,
+    /// sudo не принял сохранённый пароль.
+    PasswordRejected,
+}
+
+/// Выясняет, доступен ли root; `None` — доступен. Ошибка — только сбой связи и
+/// служебные вопросы приложения (мастер-пароль, отмена).
+pub(crate) fn root_gap(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<Option<RootGap>, String> {
+    if root_method(client)? != RootMethod::NeedsPassword {
+        return Ok(None);
+    }
+    match root_access(client, profile, store) {
+        Ok(_) => Ok(None),
+        Err(error) if is_control_error(&error) => Err(error),
+        // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
+        Err(error) if error == PASSWORD_MISSING => Ok(Some(RootGap::PasswordMissing)),
+        Err(error) if error == PASSWORD_REJECTED => Ok(Some(RootGap::PasswordRejected)),
+        Err(error) => Ok(Some(RootGap::NeedsRoot(error))),
+    }
 }
 
 /// Запускает команду от root один раз и возвращает её вывод и код как есть.
@@ -316,22 +350,6 @@ pub(crate) fn execute_privileged_bounded(
     .and_then(successful)
 }
 
-/// Выполняет команду от root и передаёт ей `input` через stdin.
-pub(crate) fn execute_privileged_with_input(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-    input: &[u8],
-) -> Result<String, String> {
-    let limits = Limits {
-        output: None,
-        idle: COMMAND_TIMEOUT,
-        cancellable: true,
-    };
-    execute(client, profile, store, command, Some(input), limits).and_then(successful)
-}
-
 /// Команда, которая выполняет POSIX-скрипт из stdin.
 fn script_command(arguments: &[&str]) -> String {
     posix_script_command("env LC_ALL=C sh -s", arguments)
@@ -390,6 +408,46 @@ pub(crate) fn run_root_script(
         Some(script.as_bytes()),
         limits,
     )
+}
+
+/// Как `run_root_script`, но на stdin скрипту достаются `data`: так передают
+/// то, чему нельзя быть среди аргументов.
+///
+/// Скрипт стоит во вводе первым. `dd` забирает его побайтно: оболочка или
+/// `head` прочли бы ввод блоками и съели бы начало данных. Текст скрипта в
+/// команду не ставится: оболочка пользователя бывает csh, а она не понимает
+/// перевод строки в кавычках.
+pub(crate) fn run_root_script_with_data(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+    arguments: &[&str],
+    data: &[u8],
+    idle: Duration,
+) -> Result<ExecOutput, String> {
+    let limits = Limits {
+        output: None,
+        idle,
+        cancellable: false,
+    };
+    let loader = format!(
+        "script=$(dd bs=1 count={} 2>/dev/null); eval \"$script\"",
+        script.len()
+    );
+    let arguments = arguments
+        .iter()
+        .map(|argument| quote_shell(argument))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = format!(
+        "env LC_ALL=C sh -c {} script {arguments}",
+        quote_shell(&loader)
+    );
+    let mut input = Zeroizing::new(Vec::with_capacity(script.len() + data.len()));
+    input.extend_from_slice(script.as_bytes());
+    input.extend_from_slice(data);
+    execute(client, profile, store, &command, Some(&input), limits)
 }
 
 #[cfg(test)]
@@ -561,14 +619,19 @@ pub(crate) mod live_tests {
         let _turn = firewall_server_turn();
         for user in ["fwadmin", "fwpass", "fwshell"] {
             let mut live = LiveAccount::connect(user, PASSWORD);
-            let received = execute_privileged_with_input(
+            // Скрипт длиннее блока, которым читают `head` и оболочка: иначе они
+            // забрали бы с ним и начало данных.
+            let script = format!("# {}\necho \"$1\"; cat", "x".repeat(20_000));
+            let received = run_root_script_with_data(
                 &mut live.client,
                 &live.profile,
                 &live.store,
-                "cat",
+                &script,
+                &["a b"],
                 b"one\ntwo\n",
+                COMMAND_TIMEOUT,
             );
-            assert_eq!(received.unwrap(), "one\ntwo\n", "{user}");
+            assert_eq!(received.unwrap().stdout, "a b\none\ntwo\n", "{user}");
             let ran = live.script("id -u; printf '%s\\n' \"$1\"").unwrap();
             assert_eq!(ran.stdout, "0\na b\n", "{user}");
             assert_eq!(ran.stderr, "", "{user}");
@@ -587,14 +650,16 @@ pub(crate) mod live_tests {
             "deluser acct-pass 2>/dev/null; adduser -D acct-pass",
         );
         let mut live = LiveAccount::connect("fwpass", PASSWORD);
-        execute_privileged_with_input(
+        let ran = run_root_script_with_data(
             &mut live.client,
             &live.profile,
             &live.store,
             "chpasswd",
+            &[],
             b"acct-pass:new-password-1\n",
-        )
-        .unwrap();
+            COMMAND_TIMEOUT,
+        );
+        assert_eq!(ran.unwrap().exit_code, 0);
         let signed_in = SshClient::connect_for_tests(ADDRESS, "acct-pass", "new-password-1");
         sh(&mut root, "deluser --remove-home acct-pass");
         assert!(signed_in.is_ok());

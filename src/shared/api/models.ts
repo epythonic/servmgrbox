@@ -838,61 +838,258 @@ export interface PackagePage {
   pendingUpgrades: number;
 }
 
-export interface LinuxUser {
+/** Пускает ли оболочка: `missing` — такой программы на сервере нет. */
+export type ShellState = "login" | "noLogin" | "missing";
+
+/** Последний вход по журналу сервера. `absent` не значит «не входил»: журнал видит не все входы. */
+export type LastLogin = { status: "unknown" } | { status: "absent" } | { status: "known"; at: string; from: string | null };
+
+/** Учётная запись Linux. */
+export interface AccountUser {
   name: string;
   uid: number;
   gid: number;
   home: string;
   shell: string;
-  /** Основная группа и все дополнительные. */
-  groups: string[];
-  /** Только дополнительные группы. */
+  shellState: ShellState;
+  primaryGroup: string | null;
   supplementaryGroups: string[];
-  lastLogin?: string;
-  locked: boolean;
+  lastLogin: LastLogin;
   /** Системная запись: из приложения не удаляется. */
   system: boolean;
+  /** Есть ли запись в `/etc/passwd`; остальные приходят из LDAP или SSSD. */
+  local: boolean;
+  /** Почему запись нельзя удалить и заблокировать: UID 0 или пользователь соединения. */
+  protection: "root" | "active" | null;
 }
 
-export interface LinuxGroup {
+/** Группа сервера. */
+export interface AccountGroup {
   name: string;
   gid: number;
   members: string[];
+  /** Пользователи, для которых группа основная. */
+  primaryOf: string[];
+  system: boolean;
+  local: boolean;
 }
 
-export interface AccountSnapshot {
-  users: LinuxUser[];
-  groups: LinuxGroup[];
+/** Пользователи и группы сервера; читаются без root. */
+export interface AccountList {
+  users: AccountUser[];
+  groups: AccountGroup[];
+  /** Оболочки, которые есть на сервере. */
+  shells: string[];
+  /** Имя пользователя соединения. */
+  active: string;
+  canChangeShell: boolean;
 }
 
-/** Что удалится вместе с учётной записью; возвращается бэкенду с согласием. */
-export interface AccountDeletePlan {
+/** Пустит ли сервер, если судить по паролю и сроку записи; оболочка сюда не входит. */
+export type LoginState = "open" | "keyOnly" | "locked" | "expired" | "noPassword" | "unknown";
+
+/** Состояние входа одной записи. */
+export interface AccountLogin {
+  name: string;
+  state: LoginState;
+  /** Пароль закрыт блокировкой: разблокировка его вернёт, а новый пароль — нет. Ключ при этом может пускать. */
+  passwordLocked: boolean;
+  /** Срок записи уже истёк. */
+  expired: boolean;
+  /** День, с которого запись закрыта: `ГГГГ-ММ-ДД`. */
+  expiresOn: string | null;
+}
+
+/** Ответ на чтение состояния входа: оно видно только root. */
+export type AccountLogins =
+  | { status: "read"; logins: AccountLogin[] }
+  | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected"; detail: string };
+
+/** Почему домашний каталог останется на сервере. */
+export type HomeObstacle = "shallow" | "link" | "missing" | "notFolder" | "pathLink" | "system" | "notOwned" | "mountsUnknown" | "mounted" | "shared" | "failed";
+
+/** Что удалится вместе с пользователем. */
+export interface AccountRemovalPlan {
   name: string;
   uid: number;
   home: string;
-  system: boolean;
-  /** Почему домашний каталог стирать нельзя; null, если можно. */
-  homeKeptBecause: string | null;
+  /** Почему каталог стирать нельзя; `null`, если можно. */
+  homeKept: HomeObstacle | null;
+  homeSharedWith: string | null;
+  /** Есть ли у пользователя задания cron: они останутся. */
+  crontab: boolean;
 }
 
-/** Результат изменения учётной записи или группы. */
-export type AccountActionResult =
+/** Новый пользователь; пустые каталог и оболочка — как принято на сервере. */
+export interface NewAccount {
+  name: string;
+  home: string;
+  shell: string;
+  groups: string[];
+  /** `null` — вход только по SSH-ключу. */
+  password: string | null;
+}
+
+/** Чего не хватает созданному пользователю. */
+export type NewAccountPart = "password" | "groups" | "home" | "access";
+
+/** Чем кончилось изменение учётной записи или группы. */
+export type AccountOutcome =
   | { status: "done" }
-  /** На сервере уже не то, что показано; ничего не изменено. */
-  | { status: "changed" }
-  /** Пользователь соединения потерял бы эти группы; ничего не изменено. */
+  /** Блокировка закрыла только пароль: по ключу сервер может пускать. */
+  | { status: "passwordOnly" }
+  /** Разблокирован, но пароля не было: вход только по ключу. */
+  | { status: "keyOnly" }
+  /** Пароль сменён, а запись осталась закрытой. */
+  | { status: "stillClosed" }
+  /** Меняется пароль пользователя соединения: нужно согласие, ничего не изменено. */
+  | { status: "ownPassword" }
+  /** Без этих групп пропадают права root: нужно согласие, состав групп прежний. */
   | { status: "adminAccessAtRisk"; groups: string[] }
-  /** Запись удалена, домашний каталог остался. */
-  | { status: "homeKept"; path: string; reason: string }
-  /** Изменена часть групп; `groups` — то, что получилось. */
-  | { status: "partlyChanged"; groups: string[]; reason: string }
-  | { status: "unknown"; reason: string };
+  /** После изменения сервер перестал пускать, поэтому возвращено прежнее. */
+  | { status: "rolledBack"; detail: string }
+  | { status: "homeKept"; path: string; reason: HomeObstacle; detail: string }
+  | { status: "partlyChanged"; groups: string[]; detail: string }
+  | { status: "createdPartly"; missing: NewAccountPart[]; detail: string }
+  /** Что стало после изменения, неизвестно. */
+  | { status: "unverified"; detail: string };
+
+/** Почему действие с учётной записью или группой не выполнено. Причину назначает бэкенд. */
+export type AccountReason =
+  | "needsRoot" | "passwordMissing" | "passwordRejected" | "badName" | "nameTaken" | "groupNameTaken" | "badHome" | "homeExists"
+  | "homeParentMissing" | "badShell" | "shellMissing" | "ownShell" | "badPassword" | "groupMissing" | "isRoot" | "isActive"
+  | "isSystem" | "isNetwork" | "busy" | "primaryGroup" | "ownGroup" | "toolMissing" | "changed" | "notApplied" | "rejected" | "notStarted";
+
+/** Отказ в действии с учётной записью или группой. */
+export interface AccountFailure {
+  kind: "accountFailed";
+  reason: AccountReason;
+  /** Имя, путь или программа, на которые указывает причина. */
+  target: string;
+  /** Ответ сервера как есть; пусто, если его нет. */
+  detail: string;
+}
 
 export interface ContainerExec { command: string; shell: string; }
-export interface FirewallSnapshot { provider?: string; enabled: boolean; rules: string[]; }
+/** Файрвол, с которым умеет работать приложение. */
+export type FirewallProvider = "ufw" | "firewalld";
+
+/** Почему состояние файрвола неизвестно. `failed`: программа файрвола ответила ошибкой. */
+export type FirewallGap = "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Что удалось узнать о файрволе сервера. */
+export type FirewallState =
+  | { status: "read"; firewall: Firewall }
+  /** Файрвол установлен, но его состояние не прочитано. Это не значит, что он выключен. */
+  | { status: "unknown"; installed: FirewallProvider[]; reason: FirewallGap; /** Ответ сервера; пусто, если его нет. */ detail: string }
+  /** Ни UFW, ни firewalld на сервере нет. */
+  | { status: "absent" };
+
+/** Файрвол сервера и его правила. */
+export interface Firewall {
+  provider: FirewallProvider;
+  /** Установлен и второй файрвол; показан работающий. */
+  other: boolean;
+  enabled: boolean;
+  /** Что файрвол делает с входящими соединениями на порты, которых нет в правилах. */
+  unlisted: "allow" | "deny" | "unknown";
+  ssh: FirewallSshPort;
+  /** Зона firewalld, в которую попадает SSH-соединение, и остальные действующие зоны. У UFW зон нет. */
+  zone: { name: string; others: string[] } | null;
+  rules: FirewallRule[];
+}
+
+/** Порт текущего SSH-соединения и то, чем он открыт. */
+export interface FirewallSshPort {
+  port: number;
+  /** `connection`: порт, на который сервер принял соединение; `profile`: порт из профиля, предположение. */
+  source: "connection" | "profile";
+  access: SshAccess;
+}
+
+/**
+ * Открыт ли порт SSH-соединения правилами файрвола: этими правилами
+ * (`rules`), вместе со всеми портами без правил (`policy`), ничем (`closed`)
+ * или сказать нельзя, потому что не все правила разобраны (`unknown`).
+ */
+export type SshAccess = { kind: "rules"; ids: string[] } | { kind: "policy" } | { kind: "closed" } | { kind: "unknown" };
+
+/** Правило файрвола. */
+export interface FirewallRule {
+  /** Правило словами файрвола без комментария; по нему оно ищется перед удалением. */
+  id: string;
+  comment: string | null;
+  /** `limit` разрешает, но ограничивает частоту соединений. */
+  action: "allow" | "deny" | "reject" | "limit" | "other";
+  direction: "in" | "out" | "forward";
+  /** Порты назначения в записи файрвола: `22`, `80,443`, `1000:2000`. */
+  ports: string | null;
+  /** `tcp`, `udp`, `any` или другое имя протокола. */
+  protocol: string;
+  /** Профиль приложения UFW или служба firewalld и порты, которые она называет (`22/tcp`). */
+  service: { name: string; ports: string[] } | null;
+  /** Откуда: адрес или сеть; `null` — правило для всех. */
+  source: string | null;
+  /** Адрес сервера, для которого действует правило. */
+  destination: string | null;
+  interface: string | null;
+  /** В каких настройках firewalld записано правило; у UFW всегда `both`. */
+  scope: "both" | "runtime" | "permanent";
+  /** Приложение разобрало правило; иначе известен только его текст. */
+  parsed: boolean;
+  /** Приложение может удалить правило. */
+  removable: boolean;
+  /** Разрешающее входящее правило, которое называет порт SSH-соединения. */
+  opensSsh: boolean;
+}
+
+/** Правило для порта, которое просит поставить пользователь. Порт и источник проверяет бэкенд. */
+export interface NewFirewallRule {
+  effect: "allow" | "deny";
+  port: number;
+  protocol: "tcp" | "udp";
+  /** Адрес или сеть; `null` — для всех. */
+  source: string | null;
+}
+
+/** Правило, прошедшее проверку до отправки: источник так, как его запишет файрвол. */
+export interface FirewallRuleCheck { source: string | null; }
+
+/** Чем закончилось добавление или удаление правила. */
+export type FirewallRuleResult =
+  /** Изменение найдено в прочитанном заново списке. `shadowed`: разрешение добавлено, но не действует из-за запрета для всех. */
+  | { status: "done"; id: string | null; shadowed: boolean }
+  /** Такое правило уже есть; ничего не изменено. */
+  | { status: "alreadyPresent"; id: string }
+  /** Изменение касается порта текущего SSH-соединения; ничего не изменено, нужно отдельное согласие. */
+  | { status: "needsConsent"; sshPort: number }
+  /** Изменение сделано и отменено: новое SSH-соединение не прошло. */
+  | { status: "rolledBack"; reason: string }
+  /** Подтвердить доступ и отменить изменение не удалось; сервер вернёт прежние правила сам. */
+  | { status: "unverified"; reason: string; rollbackSeconds: number }
+  /** Правило firewalld действует, но в постоянные настройки не записано. */
+  | { status: "runtimeOnly"; detail: string }
+  /** Изменение сделано, но прочитать после него правила не удалось. */
+  | { status: "unread"; detail: string };
+
+/** Почему действие с файрволом не выполнено. Причину назначает бэкенд. */
+export type FirewallReason =
+  | "notInstalled" | "needsRoot" | "passwordMissing" | "passwordRejected" | "badPort" | "badSource" | "sshPortChanged"
+  | "changed" | "notApplied" | "notRemovable" | "rollbackUnavailable" | "rollbackPending" | "rejected" | "notStarted" | "unreadable";
+
+/** Отказ в действии с файрволом. */
+export interface FirewallFailure {
+  kind: "firewallFailed";
+  reason: FirewallReason;
+  /** Порт или правило, на которое указывает причина; пусто, если его нет. */
+  target: string;
+  /** Ответ сервера как есть; пусто, если его нет. */
+  detail: string;
+}
+
 /** Что будет сделано при включении файрвола; показывается до подтверждения. */
 export interface FirewallEnablePlan {
-  provider: string;
+  provider: FirewallProvider;
   sshPort: number;
   /** `connection`: порт, на который сервер принял соединение; `profile`: порт из профиля, предположение. */
   sshPortSource: "connection" | "profile";
@@ -902,18 +1099,147 @@ export interface FirewallEnablePlan {
   /** Через сколько секунд сервер сам выключит файрвол, если доступ не подтвердится. */
   rollbackSeconds: number;
 }
-/** Результат действия с файрволом. */
+/** Программа, которая принимает SSH-соединения сервера. */
+export type SshProgram = "openssh" | "dropbear" | "other";
+
+/** Пустит ли sshd обладателя ключа. */
+export type KeyVerdict =
+  | { kind: "works" }
+  /** Пустит, но выполнит только команду из параметров. */
+  | { kind: "commandOnly" }
+  /** Центр сертификации: пускают подписанные им сертификаты, а не он сам. */
+  | { kind: "authority" }
+  | { kind: "expired" }
+  /** Параметры или срок записаны так, что sshd пропустит строку. */
+  | { kind: "badOptions" }
+  | { kind: "badExpiry" }
+  | { kind: "tooShort"; required: number }
+  /** Настройки sshd не принимают ключи такого вида. */
+  | { kind: "algorithm" }
+  | { kind: "unknown" };
+
+/** Что мешает sshd принять любой ключ из файла. */
+export type KeyObstacle =
+  | { kind: "writable"; path: string }
+  | { kind: "owner"; path: string }
+  | { kind: "otherFile"; files: string[] }
+  | { kind: "pubkeyOff" };
+
+/** Ограничения из параметров ключа. */
+export interface KeyLimits {
+  from: string | null;
+  command: string | null;
+  /** Срок без пояса; `utc` — по UTC, иначе по часам сервера. */
+  expires: { at: string; utc: boolean } | null;
+  authority: boolean;
+  restricted: boolean;
+}
+
+/** Открытый ключ: то, что видно из него самого. */
+export interface KeyPreview {
+  /** Вид, как записан: `ssh-ed25519`. */
+  kind: string;
+  /** Размер; `null` для вида, незнакомого приложению. */
+  bits: number | null;
+  /** Одинаков у строк с одним и тем же ключом. */
+  fingerprint: string;
+  comment: string;
+  /** Параметры, как записаны. */
+  options: string;
+  limits: KeyLimits;
+  /** Параметры, которых приложение не знает. */
+  unknownOptions: string[];
+}
+
+/** Ключ ли это, которым подключено приложение; `unknown` — узнать не удалось. */
+export type OwnKey = "yes" | "no" | "unknown";
+
+/** Ключ из `~/.ssh/authorized_keys`. */
+export interface AuthorizedKey extends KeyPreview {
+  id: string;
+  verdict: KeyVerdict;
+  /** С адреса этого подключения пустит обычным входом, насколько это известно. */
+  sure: boolean;
+  own: OwnKey;
+}
+
+/** Файл ключей пользователя и то, как его поймёт sshd. */
+export interface KeyList {
+  keys: AuthorizedKey[];
+  program: SshProgram;
+  obstacle: KeyObstacle | null;
+  /** Строки, в которых что-то написано, но ключа нет. */
+  otherLines: number;
+  /** Ключи сверх показанных. */
+  hidden: number;
+  /** Файла ключей ещё нет. */
+  missing: boolean;
+}
+
+/**
+ * Настройки sshd, какими они действуют для пользователя. Возвращаются бэкенду
+ * без изменений вместе с чтением и правкой ключей.
+ */
+export interface SshdSettings {
+  keyFiles: string[];
+  /** Ключи выдаёт ещё и программа сервера. */
+  keyCommand: boolean;
+  pubkey: boolean;
+  /** Одного ключа хватает для входа. */
+  keyAlone: boolean;
+  /** Этот пользователь может войти по паролю; `null`, если есть ли у него пароль, не узнать. */
+  password: boolean | null;
+  strictModes: boolean;
+  requiredRsaSize: number;
+  algorithms: string[];
+}
+
+/** Ответ на чтение настроек sshd. */
+export type KeySettings =
+  | { status: "read"; settings: SshdSettings }
+  | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected" | "notOpenSsh" | "failed"; detail: string };
+
+/** Опасность удаления, с которой пользователь соглашается отдельно. */
+export type KeyRisk = "own" | "last";
+
+/** Результат добавления ключа; `changed` — файл изменился, и ничего не записано. */
+export type KeyAddResult = { status: "done"; id: string } | { status: "alreadyPresent"; id: string } | { status: "changed" };
+
+/** Результат удаления ключа; записано что-то только при `done`. */
+export type KeyRemoveResult =
+  | { status: "done" }
+  | { status: "notFound" }
+  | { status: "changed" }
+  /**
+   * `doubtful` — ключи останутся, но пустят ли они отсюда, сказать нельзя;
+   * `password` — пустят ли после этого по паролю, `null`, если неизвестно.
+   */
+  | { status: "needsConsent"; own: OwnKey; last: boolean; doubtful: boolean; password: boolean | null };
+
+/** Почему ключи не прочитаны или не изменены. */
+export type KeyReason =
+  | "notAKey" | "truncated" | "severalLines" | "tooLong" | "privateKey" | "certificate" | "badOptions" | "unreadable"
+  | "tooLarge" | "noSpace" | "readOnly" | "missingTool" | "notWritten" | "restored" | "damaged" | "unknown";
+
+/** Отказ в чтении или изменении файла ключей. */
+export interface KeyFailure {
+  kind: "keyFailed";
+  reason: KeyReason;
+  /** Путь на сервере, на который указывает причина; пусто, если его нет. */
+  target: string;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
+}
+
+/** Результат включения или выключения файрвола. */
 export type FirewallActionResult =
   | { status: "done" }
   /** Файрвол уже был включён: ничего не сделано, доступ не проверялся. */
   | { status: "alreadyEnabled" }
-  /** Запрет касается порта текущего SSH-соединения; ничего не изменено. */
-  | { status: "sshPortAtRisk"; port: number }
   /** Файрвол включён и выключен снова: новое SSH-соединение не прошло. */
   | { status: "rolledBack"; reason: string }
   /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
   | { status: "unverified"; reason: string; rollbackSeconds: number };
-export interface AuthorizedKey { id: string; kind: string; fingerprint: string; comment: string; key: string; }
 export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
 export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }
 export interface TunnelConfig { id: string; serverId: string; name: string; kind: "local" | "remote" | "socks"; bindHost: string; bindPort: number; targetHost: string; targetPort: number; }
@@ -946,11 +1272,6 @@ export type RemoteWriteResult =
 export interface CronWriteResult {
   /** `changed`: crontab изменился на сервере; `gone`: задачи в прежнем виде больше нет. В обоих случаях ничего не записано. */
   status: "done" | "changed" | "gone";
-}
-
-/** Результат добавления или удаления SSH-ключа в `authorized_keys`. */
-export interface KeyActionResult {
-  status: "done" | "alreadyPresent" | "notFound" | "lastKey" | "changed";
 }
 
 /** Открытая вкладка: сервер и раздел, на котором её оставили. */

@@ -49,17 +49,30 @@
     compose: { program: "docker compose", byName: true, projects: [], folders: [], roots: ["/root", "/opt", "/srv", "/var/www"], truncated: false, profiles: {} },
     /** Сведения о контейнерах сверх обычных: имя → изменённые свойства. */
     containerProfiles: {},
+    /** SSH-ключи «сервера»; чего в ключе нет, добавляет `fake.key`. */
     keys: [],
+    /** Что сказано вокруг ключей: программа, помеха, прочие строки файла. */
+    keyFacts: { program: "openssh", obstacle: null, otherLines: 0, hidden: 0, missing: false },
+    /** Ответ на чтение настроек sshd. */
+    keySettings: { status: "read", settings: { keyFiles: [".ssh/authorized_keys"], keyCommand: false, pubkey: true, keyAlone: true, password: true, strictModes: true, requiredRsaSize: 1024, algorithms: ["ssh-ed25519"] } },
     /** Задачи cron «сервера» и то, что сказано вокруг них; чего в задаче нет, добавляет `fake.cronJob`. */
     cron: { clock: "2026-12-24T12:00:00+03:00", program: "debian", daemon: "running", jobs: [], userFailure: null, unread: [], cut: [] },
     /** Сохранённые команды. */
     commands: [],
     /** Что вернёт окно выбора файлов; `null` — пользователь закрыл окно. */
     picked: null,
-    /** Файрвол «сервера» и порт, на который пришло SSH-соединение. */
-    firewall: { provider: "ufw", enabled: false, rules: [], sshPort: 22 },
-    /** Учётные записи «сервера»; `active` — пользователь соединения, `kept` — почему нельзя стереть его каталог. */
-    accounts: { active: "root", users: [], groups: [] },
+    /** Файрвол «сервера» и порт, на который пришло SSH-соединение; чего в правиле нет, добавляет `fake.rule`. */
+    firewall: { provider: "ufw", other: false, enabled: false, unlisted: "deny", zone: null, rules: [], sshPort: 22 },
+    /** Ответ о файрволе вместо прочитанных правил: состояние неизвестно или файрвола нет. */
+    firewallGap: null,
+    /** Учётные записи «сервера»; `active` — пользователь соединения. */
+    accounts: { active: "root", users: [], groups: [], shells: ["/bin/sh", "/bin/bash"], canChangeShell: true },
+    /** Состояние входа по имени; чего здесь нет, то открыто. */
+    logins: {},
+    /** Ответ о входе вместо прочитанного: он неизвестен. */
+    loginsGap: null,
+    /** Что в плане удаления отличается от обычного, по имени. */
+    removal: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
     settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
@@ -122,6 +135,54 @@
         fake.systemJob("/etc/cron.d/broken", 2, "/one", skipped("badLine", 5)),
         fake.systemJob("/etc/cron.d/tokyo", 4, "/market/open", { run: { kind: "otherZone", zone: "Asia/Tokyo" } }),
       ];
+    },
+    /** Правила файрвола, с которыми бывает всякое. */
+    firewall: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "firewall" }, { serverId: "s2", section: "firewall" }], activeServerId: "s1" };
+      fake.firewall.rules = [
+        fake.rule("allow 22/tcp"),
+        fake.rule("allow from 10.0.0.0/8 to any port 5432 proto tcp", { ports: "5432", source: "10.0.0.0/8", comment: "database" }),
+        fake.rule("allow 'WWW Full'", { ports: null, protocol: "any", service: { name: "WWW Full", ports: ["80,443/tcp"] } }),
+        fake.rule("deny 9090/tcp"),
+        fake.rule("allow proto ah from 192.0.2.0/24", { ports: null, protocol: "any", action: "other", parsed: false }),
+        fake.rule("deny out 25/tcp", { ports: "25", direction: "out", removable: false }),
+      ];
+    },
+    /** Пользователи и группы, с которыми бывает всякое. */
+    users: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "users" }, { serverId: "s2", section: "users" }], activeServerId: "s1" };
+      fake.accounts.active = "alice";
+      fake.accounts.users = [
+        fake.user("root", 0, { system: true, home: "/root", shell: "/bin/bash" }),
+        fake.user("www-data", 33, { system: true, home: "/var/www", shell: "/usr/sbin/nologin", shellState: "noLogin" }),
+        fake.user("alice", 1000, { supplementaryGroups: ["ops", "sudo"], lastLogin: { status: "known", at: "2026-12-24T10:00:00+00:00", from: "192.0.2.7" } }),
+        fake.user("bob", 1001, { supplementaryGroups: ["docker"], lastLogin: { status: "absent" } }),
+        fake.user("eve", 1002, { home: "/srv", shell: "/no/such", shellState: "missing" }),
+        fake.user("netuser", 5000, { local: false, primaryGroup: "users" }),
+      ];
+      fake.accounts.groups = [
+        fake.group("root", 0, { system: true, primaryOf: ["root"] }), fake.group("sudo", 27, { system: true, members: ["alice"] }),
+        fake.group("users", 100, { system: true, primaryOf: ["netuser"] }), fake.group("docker", 998, { system: true, members: ["bob"] }),
+        fake.group("alice", 1000, { primaryOf: ["alice"] }), fake.group("bob", 1001, { primaryOf: ["bob"] }), fake.group("ops", 1003, { members: ["alice"] }),
+      ];
+      fake.logins = { bob: { state: "keyOnly" }, "www-data": { state: "keyOnly" } };
+      fake.removal = { eve: { homeKept: "notOwned", crontab: true } };
+    },
+    /** Ключи, с которыми бывает всякое. */
+    keys: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "ssh-keys" }, { serverId: "s2", section: "ssh-keys" }], activeServerId: "s1" };
+      const limits = (change) => ({ from: null, command: null, expires: null, authority: false, restricted: false, ...change });
+      fake.keys = [
+        fake.key("anna@laptop", { own: "yes" }),
+        fake.key("backup@storage", { kind: "ssh-rsa", bits: 3072, options: 'restrict,command="/usr/bin/backup --all",from="10.0.0.0/8"', limits: limits({ from: "10.0.0.0/8", command: "/usr/bin/backup --all", restricted: true }), verdict: { kind: "commandOnly" } }),
+        fake.key("contractor", { options: 'expiry-time="20200101"', limits: limits({ expires: { at: "2020-01-01T00:00:00", utc: false } }), verdict: { kind: "expired" } }),
+        fake.key("office ca", { options: "cert-authority", limits: limits({ authority: true }), verdict: { kind: "authority" } }),
+        fake.key("typo", { options: "no-pty, no-user-rc", verdict: { kind: "badOptions" } }),
+        fake.key("old rsa", { kind: "ssh-rsa", bits: 1024, verdict: { kind: "tooShort", required: 2048 } }),
+        fake.key("future", { options: "brand-new", unknownOptions: ["brand-new"], verdict: { kind: "unknown" } }),
+        fake.key("", { kind: "sk-ssh-ed25519@openssh.com", fingerprint: "SHA256:nX0hpi5mKbTIJ10yBq5/sLQhiI1Y0RBAqN0drDdgJWs" }),
+      ];
+      fake.keyFacts.otherLines = 2;
     },
     /** Две вкладки прошлого запуска, выбрана вторая. */
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
@@ -267,6 +328,53 @@
   };
   /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
   fake.serviceFailure = (reason, unit, detail = "", profile = null) => ({ kind: "serviceFailed", reason, unit, detail, profile });
+  /** SSH-ключ в том виде, в каком его отдаёт бэкенд; строка файла — вид, отпечаток и комментарий. */
+  fake.key = (comment, change = {}) => {
+    const fingerprint = change.fingerprint ?? `SHA256:${comment}`;
+    return {
+      id: `line of ${comment || fingerprint}`, kind: "ssh-ed25519", bits: 256, fingerprint, comment, options: "",
+      limits: { from: null, command: null, expires: null, authority: false, restricted: false }, unknownOptions: [], verdict: { kind: "works" }, sure: (change.verdict?.kind ?? "works") === "works", own: "no", ...change,
+    };
+  };
+  /** Отказ по ключам в том виде, в каком его отдаёт бэкенд. */
+  fake.keyFailure = (reason, change = {}) => ({ kind: "keyFailed", reason, target: "", detail: "", ...change });
+  /** Разбирает «вид данные комментарий»; данными служит слово, а отпечатком — оно же. */
+  fake.parseKey = (text) => {
+    const found = /^(?:(\S+) )?(ssh-ed25519|ssh-rsa) (\S+)(?: (.*))?$/u.exec(text.trim());
+    if (!found) throw fake.keyFailure("notAKey");
+    const [, options = "", kind, data, comment = ""] = found;
+    if (data === "CUT") throw fake.keyFailure("truncated");
+    return { ...fake.key(comment, { kind, options, fingerprint: `SHA256:${data}` }), id: `line of ${text.trim()}` };
+  };
+  /** Отказ в действии с учётной записью: код причины и то, к чему он относится. */
+  fake.accountFailure = (reason, target = "", detail = "") => ({ kind: "accountFailed", reason, target, detail });
+  /** Обычный местный пользователь. */
+  fake.user = (name, uid, change = {}) => ({
+    name, uid, gid: uid, home: `/home/${name}`, shell: "/bin/sh", shellState: "login", primaryGroup: name, supplementaryGroups: [],
+    lastLogin: { status: "unknown" }, system: false, local: true, ...change,
+  });
+  /** Обычная местная группа. */
+  fake.group = (name, gid, change = {}) => ({ name, gid, members: [], primaryOf: [], system: false, local: true, ...change });
+  /** Отказ в действии с файрволом: код причины и то, к чему он относится. */
+  fake.firewallFailure = (reason, change = {}) => ({ kind: "firewallFailed", reason, target: "", detail: "", ...change });
+  /** Правило файрвола; действие и порт короткой записи (`allow 22/tcp`) берутся из неё самой. */
+  fake.rule = (id, change = {}) => {
+    const [, action = "allow", ports = null, protocol = "tcp"] = /^(allow|deny) (\d+)\/(tcp|udp)$/u.exec(id) ?? [];
+    return {
+      id, comment: null, action: id.startsWith("deny") ? "deny" : action, direction: "in", ports, protocol, service: null, source: null, destination: null,
+      interface: null, scope: "both", parsed: true, removable: true, opensSsh: action === "allow" && ports === String(fake.firewall.sshPort), ...change,
+    };
+  };
+  /** Правила, которые сейчас открывают порт SSH. */
+  fake.openingSsh = () => fake.firewall.rules.filter((rule) => rule.opensSsh).map((rule) => rule.id);
+  /** Файрвол так, как его прочитал бы бэкенд. */
+  fake.firewallState = () => {
+    if (fake.firewallGap) return structuredClone(fake.firewallGap);
+    const { sshPort, sshSource = "connection", access, ...firewall } = fake.firewall;
+    const ids = fake.openingSsh();
+    const derived = ids.length ? { kind: "rules", ids } : { kind: firewall.unlisted === "allow" ? "policy" : "closed" };
+    return structuredClone({ status: "read", firewall: { ...firewall, ssh: { port: sshPort, source: sshSource, access: access ?? derived } } });
+  };
   /** Задача cron пользователя в том виде, в каком её отдаёт бэкенд; идентификатор — содержимое строки. */
   fake.cronJob = (command, schedule = "0 2 * * *", change = {}) => ({ id: `user:${schedule} ${command}${change.enabled === false ? ":off" : ""}`, origin: { kind: "user" }, user: "root", schedule, summary: { kind: "daily", times: [120] }, command, enabled: true, run: { kind: "next", at: "2026-12-25T02:00:00+03:00" }, ...change });
   /** Задача системного файла. */
@@ -397,17 +505,29 @@
       fake.files[path] = { content, sha, lineEnding: "lf" };
       return { status: "saved", sha256: sha, inPlace: false };
     },
-    get_authorized_keys: () => fake.keys.map((key) => ({ ...key })),
-    authorized_key_action: ({ action, key, id, confirmLast }) => {
-      if (action === "add") {
-        if (fake.keys.some((item) => item.key === key)) return { status: "alreadyPresent" };
-        fake.keys.push({ id: `k${fake.keys.length + 100}`, kind: key.split(" ")[0], fingerprint: "SHA256:NEW", comment: "", key });
-        return { status: "done" };
-      }
-      const index = fake.keys.findIndex((item) => item.id === id);
-      if (index < 0) return { status: "notFound" };
-      if (fake.keys.length === 1 && !confirmLast) return { status: "lastKey" };
-      fake.keys.splice(index, 1);
+    list_authorized_keys: () => structuredClone({ ...fake.keyFacts, keys: fake.keys }),
+    read_key_settings: () => structuredClone(fake.keySettings),
+    inspect_public_key: ({ text }) => {
+      const { kind, bits, fingerprint, comment, options, limits, unknownOptions } = fake.parseKey(text);
+      return { kind, bits, fingerprint, comment, options, limits, unknownOptions };
+    },
+    add_authorized_key: ({ key }) => {
+      const added = fake.parseKey(key);
+      const present = fake.keys.find((item) => item.fingerprint === added.fingerprint);
+      if (present) return { status: "alreadyPresent", id: present.id };
+      fake.keys.push(added);
+      return { status: "done", id: added.id };
+    },
+    // Как настоящий бэкенд: опасность считается по файлу, а не по списку на экране.
+    remove_authorized_key: ({ id, accepted, settings }) => {
+      const key = fake.keys.find((item) => item.id === id);
+      if (!key) return { status: "notFound" };
+      const others = fake.keys.filter((item) => item !== key);
+      const left = others.filter((item) => item.sure);
+      const own = left.some((item) => item.fingerprint === key.fingerprint) ? "no" : key.own;
+      const last = left.length === 0;
+      if ((last && !accepted.includes("last")) || (own !== "no" && !accepted.includes("own"))) return { status: "needsConsent", own, last, doubtful: last && others.some((item) => ["works", "unknown"].includes(item.verdict.kind)), password: settings?.password ?? null };
+      fake.keys.splice(fake.keys.indexOf(key), 1);
       return { status: "done" };
     },
     // Как настоящий бэкенд: упавшие первыми.
@@ -556,26 +676,93 @@
       if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
       return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
     },
-    get_accounts: () => structuredClone({ users: fake.accounts.users, groups: fake.accounts.groups }),
-    account_delete_plan: ({ name }) => { const user = fake.accounts.users.find((item) => item.name === name); return { name, uid: user.uid, home: user.home, system: user.system, homeKeptBecause: user.kept ?? null }; },
-    delete_account: ({ plan }) => { fake.accounts.users = fake.accounts.users.filter((user) => user.name !== plan.name); return { status: "done" }; },
-    set_account_groups: ({ name, groups, confirmAdminLoss }) => {
-      const user = fake.accounts.users.find((item) => item.name === name);
-      if (name === fake.accounts.active && user.supplementaryGroups.includes("sudo") && !groups.includes("sudo") && !confirmAdminLoss) return { status: "adminAccessAtRisk", groups: ["sudo"] };
-      user.supplementaryGroups = groups; user.groups = [name, ...groups];
+    get_packages: () => ({ manager: "APT", pendingUpgrades: 0, packages: { items: [{ name: "nginx", version: "1.0", architecture: "all", description: "web server", installed: true }], hasMore: false } }),
+    read_accounts: () => structuredClone({ ...fake.accounts, users: fake.accounts.users.map((user) => ({ ...user, protection: user.uid === 0 ? "root" : user.name === fake.accounts.active ? "active" : null })) }),
+    read_account_logins: () => {
+      if (fake.loginsGap) return structuredClone(fake.loginsGap);
+      return { status: "read", logins: fake.accounts.users.map(({ name }) => ({ name, state: "open", passwordLocked: false, expired: false, expiresOn: null, ...fake.logins[name] })) };
+    },
+    check_new_account: ({ input }) => {
+      if (!/^[A-Za-z_][\w.-]*$/u.test(input.name)) throw fake.accountFailure("badName", input.name);
+      if (input.home && !input.home.startsWith("/")) throw fake.accountFailure("badHome", input.home);
+      return null;
+    },
+    create_account: ({ input }) => {
+      const { users } = fake.accounts;
+      if (users.some((user) => user.name === input.name)) throw fake.accountFailure("nameTaken", input.name);
+      if (input.home === "/srv") throw fake.accountFailure("homeExists", input.home);
+      users.push(fake.user(input.name, 1100 + users.length, { supplementaryGroups: input.groups }));
+      fake.logins[input.name] = { state: input.password === null ? "keyOnly" : "open" };
       return { status: "done" };
     },
-    account_action: () => ({ status: "done" }),
+    plan_account_removal: ({ name }) => {
+      const { uid, home } = fake.accounts.users.find((user) => user.name === name);
+      return { name, uid, home, homeKept: null, homeSharedWith: null, crontab: false, ...fake.removal[name] };
+    },
+    remove_account: ({ name }) => { fake.accounts.users = fake.accounts.users.filter((user) => user.name !== name); return { status: "done" }; },
+    set_account_lock: ({ name, locked }) => { fake.logins[name] = { state: locked ? "locked" : "open", passwordLocked: locked }; return { status: "done" }; },
+    set_account_password: ({ name, acceptOwnPassword }) => {
+      if (name === fake.accounts.active && !acceptOwnPassword) return { status: "ownPassword" };
+      return { status: fake.logins[name]?.passwordLocked ? "stillClosed" : "done" };
+    },
+    set_account_shell: ({ name, shell }) => {
+      if (!fake.accounts.shells.includes(shell)) throw fake.accountFailure("shellMissing", shell);
+      fake.accounts.users.find((user) => user.name === name).shell = shell;
+      return { status: "done" };
+    },
+    change_account_groups: ({ name, groups, acceptAdminLoss }) => {
+      const user = fake.accounts.users.find((item) => item.name === name);
+      const lost = user.supplementaryGroups.filter((group) => ["sudo", "ops"].includes(group) && !groups.includes(group));
+      if (name === fake.accounts.active && lost.length && !acceptAdminLoss) return { status: "adminAccessAtRisk", groups: lost };
+      user.supplementaryGroups = groups;
+      return { status: "done" };
+    },
+    create_account_group: ({ name }) => {
+      if (fake.accounts.groups.some((group) => group.name === name)) throw fake.accountFailure("nameTaken", name);
+      fake.accounts.groups.push(fake.group(name, 1200));
+      return { status: "done" };
+    },
+    delete_account_group: ({ name }) => { fake.accounts.groups = fake.accounts.groups.filter((group) => group.name !== name); return { status: "done" }; },
     accept_host_key: () => null,
     replace_host_key: () => null,
-    get_firewall: () => ({ provider: fake.firewall.provider, enabled: fake.firewall.enabled, rules: [...fake.firewall.rules] }),
-    firewall_enable_plan: () => ({ provider: fake.firewall.provider, sshPort: fake.firewall.sshPort, sshPortSource: "connection", ruleExists: false, ruleToAdd: `ufw allow ${fake.firewall.sshPort}/tcp`, rollbackSeconds: 90 }),
-    firewall_action: ({ action, port, protocol, confirmSshPort }) => {
-      if (action === "enable") { fake.firewall.enabled = true; return { status: "done" }; }
-      if (action === "disable") { fake.firewall.enabled = false; return { status: "done" }; }
-      if (action === "deny" && protocol === "tcp" && port === fake.firewall.sshPort && !confirmSshPort) return { status: "sshPortAtRisk", port };
-      fake.firewall.rules.push(`${port}/${protocol} ${action.toUpperCase()}`);
+    read_firewall: () => fake.firewallState(),
+    firewall_enable_plan: () => {
+      const { provider, sshPort } = fake.firewall;
+      const ruleExists = fake.openingSsh().length > 0;
+      return { provider, sshPort, sshPortSource: "connection", ruleExists, ruleToAdd: ruleExists ? null : `ufw allow ${sshPort}/tcp`, rollbackSeconds: 90 };
+    },
+    enable_firewall: () => {
+      const { firewall } = fake;
+      if (!fake.openingSsh().length) firewall.rules.push(fake.rule(`allow ${firewall.sshPort}/tcp`));
+      firewall.enabled = true;
       return { status: "done" };
+    },
+    disable_firewall: () => { fake.firewall.enabled = false; return { status: "done" }; },
+    // Местная проверка: настоящий бэкенд разбирает адрес и обнуляет биты узла.
+    check_firewall_rule: ({ rule }) => {
+      if (rule.port < 1 || rule.port > 65535) throw fake.firewallFailure("badPort");
+      if (rule.source !== null && !/^[\d.]+(?:\/\d+)?$/u.test(rule.source)) throw fake.firewallFailure("badSource");
+      return { source: rule.source === "10.1.2.3/8" ? "10.0.0.0/8" : rule.source };
+    },
+    // Как настоящий бэкенд: повтор не добавляется, порт SSH требует согласия, запрет встаёт первым.
+    add_firewall_rule: ({ rule, acceptSshRisk }) => {
+      const { firewall } = fake;
+      const { effect, port, protocol, source } = rule;
+      const id = source ? `${effect} from ${source} to any port ${port} proto ${protocol}` : `${effect} ${port}/${protocol}`;
+      if (firewall.rules.some((known) => known.id === id)) return { status: "alreadyPresent", id };
+      if (effect === "deny" && protocol === "tcp" && port === firewall.sshPort && !acceptSshRisk) return { status: "needsConsent", sshPort: port };
+      const added = fake.rule(id, { ports: String(port), protocol, source });
+      firewall.rules = effect === "deny" ? [added, ...firewall.rules] : [...firewall.rules, added];
+      return { status: "done", id, shadowed: false };
+    },
+    remove_firewall_rule: ({ id, acceptSshRisk }) => {
+      const { firewall } = fake;
+      const rule = firewall.rules.find((known) => known.id === id);
+      if (!rule) throw fake.firewallFailure("changed", { target: id });
+      const last = rule.opensSsh && fake.openingSsh().length === 1 && firewall.unlisted !== "allow";
+      if ((last || !rule.parsed) && !acceptSshRisk) return { status: "needsConsent", sshPort: firewall.sshPort };
+      firewall.rules = firewall.rules.filter((known) => known !== rule);
+      return { status: "done", id: null, shadowed: false };
     },
   };
 

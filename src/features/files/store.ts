@@ -153,10 +153,11 @@ export const useFiles = defineStore("files", () => {
 
   /**
    * Запоминает папку, которую нужно показать, не читая её: экран прочитает
-   * сам, когда появится. Так папку открывают из другого раздела.
+   * сам, когда появится. Так папку открывают из другого раздела. `entry` — имя
+   * записи, ради которой её открывают: если она скрытая, показываются и скрытые.
    */
-  function prepare(serverId: string, path: string): void {
-    patch(serverId, { path, filter: "", entries: [], total: 0, hasMore: false, truncated: false, loaded: false, error: null, selected: new Set() });
+  function prepare(serverId: string, path: string, entry = ""): void {
+    patch(serverId, { path, showHidden: stateOf(serverId).showHidden || entry.startsWith("."), filter: "", entries: [], total: 0, hasMore: false, truncated: false, loaded: false, error: null, selected: new Set() });
   }
 
   /** Упорядочивает по столбцу; повторный выбор столбца меняет направление. */

@@ -10,7 +10,7 @@
 #
 # Коды выхода: 0 готово, состав прочитан заново и совпал; 10 состав не тот, что
 # был показан; 11 такого пользователя нет; 12 отказ, ничего не изменено
-# (причина в stderr); 13 изменено частично (stdout: что стало, stderr: причина).
+# (stdout: «refused ПРИЧИНА ЦЕЛЬ», stderr — ответ программы); 13 изменено частично (stdout: что стало, stderr: причина).
 # Скрипт рассчитан на root, POSIX sh, BusyBox и GNU coreutils.
 PATH=$PATH:/usr/sbin:/sbin
 # В имени группы бывают пробелы, поэтому списки делятся только по строкам.
@@ -19,8 +19,12 @@ IFS='
 set -f
 name=$1
 
-# refuse MESSAGE: отказаться, ничего не изменив
-refuse() { printf '%s\n' "$1" >&2; exit 12; }
+# refuse REASON TARGET [MESSAGE]: отказаться, ничего не изменив
+refuse() {
+  printf 'refused %s %s\n' "$1" "$2"
+  [ -z "$3" ] || printf '%s\n' "$3" >&2
+  exit 12
+}
 
 # all_groups: все группы сервера
 all_groups() {
@@ -47,7 +51,6 @@ has() { printf '%s\n' "$1" | grep -Fxq -- "$2"; }
 
 gid=$(account | cut -d: -f4)
 if [ -z "$gid" ]; then
-  printf 'There is no account named %s\n' "$name" >&2
   exit 11
 fi
 expected=$(normal "$2")
@@ -55,12 +58,11 @@ primary=$(all_groups | GID=$gid awk -F: '$3 == ENVIRON["GID"] { print $1 }')
 wanted=$(normal "$3" | grep -Fxv -- "$primary")
 before=$(current)
 if [ "$before" != "$expected" ]; then
-  echo "The groups changed on the server" >&2
   exit 10
 fi
 known=$(all_groups | cut -d: -f1)
 for group in $wanted; do
-  has "$known" "$group" || refuse "There is no group named $group on the server"
+  has "$known" "$group" || refuse groupMissing "$group"
 done
 
 message=
@@ -77,12 +79,12 @@ elif command -v addgroup >/dev/null 2>&1 && command -v delgroup >/dev/null 2>&1;
     done
   fi
 else
-  refuse "Changing groups requires usermod or BusyBox addgroup and delgroup"
+  refuse toolMissing usermod
 fi
 
 after=$(current)
 [ "$after" != "$wanted" ] || exit 0
-[ "$after" != "$before" ] || refuse "${message:-The groups could not be changed}"
+[ "$after" != "$before" ] || refuse rejected "$name" "$message"
 printf '%s\n' "$after" | paste -s -d , -
-printf '%s\n' "${message:-not every group could be changed}" >&2
+[ -z "$message" ] || printf '%s\n' "$message" >&2
 exit 13

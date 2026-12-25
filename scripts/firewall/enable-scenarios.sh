@@ -1,6 +1,6 @@
-# Сценарии скрипта включения файрвола с откатом (firewall_enable.sh) на UFW.
+# Сценарии скрипта включения файрвола с откатом (firewall_change.sh) на UFW.
 # Запускаются в контейнере с правом NET_ADMIN через scripts/test-firewall.sh.
-S=/scripts/firewall_enable.sh
+S=/scripts/firewall_change.sh
 failed=0
 export LC_ALL=C
 ok() { printf '  ok    %s\n' "$1"; }
@@ -63,12 +63,12 @@ expect "no rule was added" "ufw allow from 203.0.113.5 to any port 2222 proto tc
 echo "5. an immediate rollback turns the firewall off and disarms the timer"
 reset
 out=$(sh $S enable ufw 22 yes 30); dir=${out#armed }
-out=$(sh $S rollback "$dir" ufw); rc=$?
+out=$(sh $S rollback "$dir"); rc=$?
 expect "answer" "0 rolled-back" "$rc $out"
 expect "firewall is off" inactive "$(state)"
 expect "no rollback directory is left" 0 "$(dirs)"
-out=$(sh $S rollback "$dir" ufw); rc=$?
-expect "a repeated rollback is harmless" "0 rolled-back" "$rc $out"
+out=$(sh $S rollback "$dir"); rc=$?
+expect "a repeated rollback is harmless and says there is nothing left" "11 gone" "$rc $out"
 
 echo "6. a firewall that cannot be enabled is left off with the reason"
 reset
@@ -88,7 +88,7 @@ expect "no rollback directory is left" 0 "$(dirs)"
 
 echo "7. wrong arguments change nothing"
 reset
-for arguments in "enable ufw 22x yes 30" "enable nft 22 yes 30" "enable ufw 22 maybe 30" "enable ufw 22 yes soon" "rollback /tmp/x nft" "status"; do
+for arguments in "enable ufw 22x yes 30" "enable nft 22 yes 30" "enable ufw 22 maybe 30" "enable ufw 22 yes soon" "status"; do
   # shellcheck disable=SC2086
   sh $S $arguments >/dev/null 2>&1; rc=$?
   expect "[$arguments]" "12 inactive 0" "$rc $(state) $(dirs)"
@@ -111,6 +111,26 @@ case "$rc $out $(state)" in
   "0 confirmed active"|"10 expired inactive") ok "the answer matches the state ($out, $(state))" ;;
   *) bad "the answer matches the state" "$rc $out $(state)" ;;
 esac
+
+echo "10. a firewall that cannot be turned off at once is turned off later"
+reset
+cat >/stub/ufw <<'STUB'
+#!/bin/sh
+# Подставной ufw: пока есть /stub/broken, выключение отказывает.
+[ "$1" = disable ] && [ -e /stub/broken ] && { echo "ERROR: problem running iptables" >&2; exit 1; }
+exec /usr/sbin/ufw "$@"
+STUB
+chmod +x /stub/ufw
+out=$(PATH=/stub:$PATH sh $S enable ufw 22 yes 2); dir=${out#armed }
+: >/stub/broken
+out=$(PATH=/stub:$PATH sh $S rollback "$dir" 2>/tmp/err); rc=$?
+expect "the failure is not called a rollback" "17 active" "$rc$out $(state)"
+expect "the reason is reported" yes "$(grep -q 'problem running iptables' /tmp/err && echo yes || cat /tmp/err)"
+sleep 4
+rm -f /stub/broken
+sleep 5
+expect "the server turned it off by itself" inactive "$(state)"
+expect "no rollback directory is left" 0 "$(dirs)"
 
 echo "9. a firewall that comes up after the deadline is not left on without a rollback"
 reset

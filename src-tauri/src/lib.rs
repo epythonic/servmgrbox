@@ -1,3 +1,4 @@
+mod account_failure;
 mod accounts;
 mod authorized_keys;
 mod compose;
@@ -17,6 +18,8 @@ mod file_editor;
 mod file_failure;
 mod file_transfer;
 mod firewall;
+mod firewall_failure;
+mod key_failure;
 mod known_hosts;
 mod log_stream;
 mod logs;
@@ -112,6 +115,13 @@ pub(crate) enum AppError {
     /// Отказ в чтении или изменении crontab; причину назначило приложение. В
     /// `Box` по той же причине, что и сбой подключения.
     CronFailed(Box<cron_failure::CronFailure>),
+    /// Отказ в чтении или изменении SSH-ключей; причину назначило приложение.
+    KeyFailed(Box<key_failure::KeyFailure>),
+    /// Отказ в чтении или изменении файрвола; причину назначило приложение.
+    FirewallFailed(Box<firewall_failure::FirewallFailure>),
+    /// Отказ в чтении или изменении учётной записи или группы; причину
+    /// назначило приложение.
+    AccountFailed(Box<account_failure::AccountFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -164,6 +174,15 @@ impl From<String> for AppError {
         }
         if let Some(failure) = cron_failure::CronFailure::parse(&value) {
             return AppError::CronFailed(Box::new(failure));
+        }
+        if let Some(failure) = key_failure::KeyFailure::parse(&value) {
+            return AppError::KeyFailed(Box::new(failure));
+        }
+        if let Some(failure) = firewall_failure::FirewallFailure::parse(&value) {
+            return AppError::FirewallFailed(Box::new(failure));
+        }
+        if let Some(failure) = account_failure::AccountFailure::parse(&value) {
+            return AppError::AccountFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -534,29 +553,49 @@ fn package_action(
     )?)
 }
 
-/// Читает пользователей и группы сервера.
+/// Пользователи и группы сервера.
 #[tauri::command(async)]
-fn get_accounts(
+fn read_accounts(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<AccountSnapshot, AppError> {
-    Ok(accounts::accounts(
+) -> Result<AccountList, AppError> {
+    Ok(accounts::list(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
-/// Создаёт пользователя и, если задан, ставит ему пароль.
+/// Может ли каждый пользователь войти; без root — «неизвестно» с причиной.
 #[tauri::command(async)]
-fn create_user(
+fn read_account_logins(
     state: State<'_, AppState>,
     server_id: String,
-    input: UserCreateInput,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(accounts::create_user(
+) -> Result<AccountLogins, AppError> {
+    Ok(accounts::logins(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Проверяет поля нового пользователя; к серверу не обращается.
+#[tauri::command]
+fn check_new_account(input: NewAccount) -> Result<(), AppError> {
+    Ok(accounts::check_new(&input)?)
+}
+
+/// Создаёт пользователя; без пароля — со входом только по ключу.
+#[tauri::command(async)]
+fn create_account(
+    state: State<'_, AppState>,
+    server_id: String,
+    input: NewAccount,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::create(
         &state.store,
         &server_id,
         &input,
@@ -564,15 +603,15 @@ fn create_user(
     )?)
 }
 
-/// Описывает, что удалится вместе с учётной записью; ничего не меняет.
+/// Описывает, что удалится вместе с пользователем; ничего не меняет.
 #[tauri::command(async)]
-fn account_delete_plan(
+fn plan_account_removal(
     state: State<'_, AppState>,
     server_id: String,
     name: String,
     operation_id: Option<String>,
-) -> Result<AccountDeletePlan, AppError> {
-    Ok(accounts::delete_plan(
+) -> Result<AccountRemovalPlan, AppError> {
+    Ok(accounts::removal_plan(
         &state.store,
         &server_id,
         &name,
@@ -580,83 +619,146 @@ fn account_delete_plan(
     )?)
 }
 
-/// Удаляет учётную запись по показанному плану; домашний каталог стирает
-/// только с `erase_home`.
+/// Удаляет пользователя, если UID и каталог прежние; каталог стирает только с
+/// `erase_home`.
 #[tauri::command(async)]
-fn delete_account(
+fn remove_account(
     state: State<'_, AppState>,
     server_id: String,
-    plan: AccountDeletePlan,
+    name: String,
+    uid: u32,
+    home: String,
     erase_home: bool,
     operation_id: Option<String>,
-) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::delete_user(
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::remove(
         &state.store,
         &server_id,
-        &plan,
+        &name,
+        uid,
+        &home,
         erase_home,
         operation_id.as_deref(),
     )?)
 }
 
-/// Заменяет дополнительные группы пользователя, если на сервере сейчас
-/// `expected`.
+/// Закрывает пользователю вход или возвращает его.
 #[tauri::command(async)]
-fn set_account_groups(
+fn set_account_lock(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    uid: u32,
+    locked: bool,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::set_lock(
+        &state.store,
+        &server_id,
+        &name,
+        uid,
+        locked,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Меняет пароль; пользователю соединения — только с `accept_own_password`.
+#[tauri::command(async)]
+fn set_account_password(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    uid: u32,
+    password: String,
+    accept_own_password: bool,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(accounts::set_password(
+        &state.store,
+        &server_id,
+        &name,
+        uid,
+        &password,
+        accept_own_password,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Меняет оболочку, если сейчас она `expected`.
+#[tauri::command(async)]
+fn set_account_shell(
+    state: State<'_, AppState>,
+    server_id: String,
+    name: String,
+    uid: u32,
+    expected: String,
+    shell: String,
+    operation_id: Option<String>,
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::set_shell(
+        &state.store,
+        &server_id,
+        &name,
+        uid,
+        &expected,
+        &shell,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Заменяет дополнительные группы, если сейчас их ровно `expected`.
+#[tauri::command(async)]
+fn change_account_groups(
     state: State<'_, AppState>,
     server_id: String,
     name: String,
     expected: Vec<String>,
     groups: Vec<String>,
-    confirm_admin_loss: Option<bool>,
+    accept_admin_loss: bool,
     operation_id: Option<String>,
-) -> Result<AccountActionResult, AppError> {
+) -> Result<AccountOutcome, AppError> {
     Ok(accounts::set_groups(
         &state.store,
         &server_id,
         &name,
         &expected,
         &groups,
-        confirm_admin_loss.unwrap_or(false),
+        accept_admin_loss,
         operation_id.as_deref(),
     )?)
 }
 
-/// Простое действие: блокировка, оболочка входа, создание и удаление группы.
+/// Создаёт обычную группу.
 #[tauri::command(async)]
-fn account_action(
+fn create_account_group(
     state: State<'_, AppState>,
     server_id: String,
-    action: String,
     name: String,
-    value: Option<String>,
     operation_id: Option<String>,
-) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::action(
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::create_group(
         &state.store,
         &server_id,
-        &action,
         &name,
-        value.as_deref(),
         operation_id.as_deref(),
     )?)
 }
 
-/// Ставит пользователю новый пароль.
+/// Удаляет группу, если её GID прежний.
 #[tauri::command(async)]
-fn reset_user_password(
+fn delete_account_group(
     state: State<'_, AppState>,
     server_id: String,
     name: String,
-    password: String,
+    gid: u32,
     operation_id: Option<String>,
-) -> Result<(), AppError> {
-    let password = Zeroizing::new(password);
-    Ok(accounts::reset_user_password(
+) -> Result<AccountOutcome, AppError> {
+    Ok(accounts::delete_group(
         &state.store,
         &server_id,
         &name,
-        password.as_str(),
+        gid,
         operation_id.as_deref(),
     )?)
 }
@@ -721,14 +823,15 @@ fn run_compose_action(
     )?)
 }
 
-/// Состояние файрвола сервера для раздела Firewall.
+/// Файрвол сервера, его правила и то, открыт ли порт SSH-соединения. Без
+/// прав root отвечает, что состояние неизвестно, а не ошибкой.
 #[tauri::command(async)]
-fn get_firewall(
+fn read_firewall(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<FirewallSnapshot, AppError> {
-    Ok(firewall::snapshot(
+) -> Result<FirewallState, AppError> {
+    Ok(firewall::read(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -750,79 +853,154 @@ fn firewall_enable_plan(
     )?)
 }
 
-/// Включает или выключает файрвол либо ставит правило для порта.
-/// `expected_ssh_port` — порт из плана, показанного пользователю;
-/// `confirm_ssh_port` — отдельное согласие на запрет порта SSH.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "аргументы команды Tauri приходят из интерфейса по одному и сразу собираются в firewall::Request"
-)]
+/// Проверяет правило файрвола до отправки. Местная команда: к серверу не
+/// обращается.
+#[tauri::command]
+fn check_firewall_rule(rule: NewFirewallRule) -> Result<FirewallRuleCheck, AppError> {
+    Ok(firewall::check_rule(&rule)?)
+}
+
+/// Добавляет правило файрвола для порта. `accept_ssh_risk` — отдельное
+/// согласие на запрет порта текущего SSH-соединения.
 #[tauri::command(async)]
-fn firewall_action(
+fn add_firewall_rule(
     state: State<'_, AppState>,
     server_id: String,
-    action: String,
-    port: Option<u32>,
-    protocol: Option<String>,
-    source: Option<String>,
+    rule: NewFirewallRule,
+    accept_ssh_risk: Option<bool>,
+    operation_id: Option<String>,
+) -> Result<FirewallRuleResult, AppError> {
+    Ok(firewall::add_rule(
+        &state.store,
+        &server_id,
+        &rule,
+        accept_ssh_risk.unwrap_or(false),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет правило файрвола по его тексту. `accept_ssh_risk` — отдельное
+/// согласие на удаление правила, которое держит открытым порт SSH.
+#[tauri::command(async)]
+fn remove_firewall_rule(
+    state: State<'_, AppState>,
+    server_id: String,
+    id: String,
+    accept_ssh_risk: Option<bool>,
+    operation_id: Option<String>,
+) -> Result<FirewallRuleResult, AppError> {
+    Ok(firewall::remove_rule(
+        &state.store,
+        &server_id,
+        &id,
+        accept_ssh_risk.unwrap_or(false),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Включает файрвол с откатом по сроку. `expected_ssh_port` — порт из плана,
+/// который видел пользователь.
+#[tauri::command(async)]
+fn enable_firewall(
+    state: State<'_, AppState>,
+    server_id: String,
     expected_ssh_port: Option<u32>,
-    confirm_ssh_port: Option<bool>,
     operation_id: Option<String>,
 ) -> Result<FirewallActionResult, AppError> {
-    let request = firewall::Request::parse(
-        &action,
-        port,
-        protocol.as_deref(),
-        source.as_deref(),
+    Ok(firewall::enable_now(
+        &state.store,
+        &server_id,
         expected_ssh_port,
-        confirm_ssh_port.unwrap_or(false),
-    )?;
-    Ok(firewall::action(
-        &state.store,
-        &server_id,
-        &request,
         operation_id.as_deref(),
     )?)
 }
 
+/// Выключает файрвол: все порты сервера становятся открытыми.
 #[tauri::command(async)]
-fn get_authorized_keys(
+fn disable_firewall(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<Vec<AuthorizedKey>, AppError> {
-    Ok(authorized_keys::authorized_keys(
+) -> Result<FirewallActionResult, AppError> {
+    Ok(firewall::disable_now(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
-/// Добавляет или удаляет ключ в `authorized_keys`. Для `add` передаётся
-/// текст ключа в `key`, для `remove` — идентификатор строки в `id`, как он
-/// пришёл в списке ключей. Удаление последнего ключа возвращает `LastKey` и
-/// ничего не пишет, пока вызов не повторён с `confirm_last`: интерфейс обязан
-/// спросить пользователя отдельно.
+/// Ключи подключённого пользователя и то, как их поймёт sshd. `settings` —
+/// настройки, прочитанные `read_key_settings`; без них о части ключей сказать
+/// нечего.
 #[tauri::command(async)]
-fn authorized_key_action(
+fn list_authorized_keys(
     state: State<'_, AppState>,
     server_id: String,
-    action: String,
-    key: Option<String>,
-    id: Option<String>,
-    confirm_last: Option<bool>,
+    settings: Option<SshdSettings>,
     operation_id: Option<String>,
-) -> Result<KeyActionResult, AppError> {
-    let action = match (action.as_str(), key.as_deref(), id.as_deref()) {
-        ("add", Some(key), _) => authorized_keys::KeyAction::Add { key },
-        ("remove", _, Some(id)) => authorized_keys::KeyAction::Remove { id },
-        _ => return Err("Invalid SSH key action".to_string().into()),
-    };
-    Ok(authorized_keys::authorized_key_action(
+) -> Result<KeyList, AppError> {
+    Ok(authorized_keys::list(
         &state.store,
         &server_id,
-        action,
-        confirm_last.unwrap_or(false),
+        settings.as_ref(),
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Настройки sshd для подключённого пользователя. Нужен root; без него ответ —
+/// «неизвестны» с причиной, а не ошибка.
+#[tauri::command(async)]
+fn read_key_settings(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<KeySettings, AppError> {
+    Ok(authorized_keys::settings(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Разбирает ключ, который пользователь ещё вводит. К серверу не обращается.
+#[tauri::command]
+fn inspect_public_key(text: String) -> Result<KeyPreview, AppError> {
+    Ok(authorized_keys::inspect(&text)?)
+}
+
+/// Добавляет ключ в файл подключённого пользователя.
+#[tauri::command(async)]
+fn add_authorized_key(
+    state: State<'_, AppState>,
+    server_id: String,
+    key: String,
+    operation_id: Option<String>,
+) -> Result<KeyAddResult, AppError> {
+    Ok(authorized_keys::add(
+        &state.store,
+        &server_id,
+        &key,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Удаляет ключ по идентификатору строки из списка. `accepted` — опасности, с
+/// которыми пользователь согласился; если их больше, ничего не пишется.
+#[tauri::command(async)]
+fn remove_authorized_key(
+    state: State<'_, AppState>,
+    server_id: String,
+    id: String,
+    accepted: Vec<KeyRisk>,
+    settings: Option<SshdSettings>,
+    operation_id: Option<String>,
+) -> Result<KeyRemoveResult, AppError> {
+    Ok(authorized_keys::remove(
+        &state.store,
+        &server_id,
+        &id,
+        &accepted,
+        settings.as_ref(),
         operation_id.as_deref(),
     )?)
 }
@@ -2039,22 +2217,34 @@ pub fn run() {
             get_packages,
             get_package_details,
             package_action,
-            get_accounts,
-            create_user,
-            account_delete_plan,
-            delete_account,
-            set_account_groups,
-            account_action,
-            reset_user_password,
+            read_accounts,
+            read_account_logins,
+            check_new_account,
+            create_account,
+            plan_account_removal,
+            remove_account,
+            set_account_lock,
+            set_account_password,
+            set_account_shell,
+            change_account_groups,
+            create_account_group,
+            delete_account_group,
             list_compose_projects,
             find_compose_files,
             read_compose_project,
             run_compose_action,
-            get_firewall,
+            read_firewall,
+            check_firewall_rule,
+            add_firewall_rule,
+            remove_firewall_rule,
+            enable_firewall,
+            disable_firewall,
             firewall_enable_plan,
-            firewall_action,
-            get_authorized_keys,
-            authorized_key_action,
+            list_authorized_keys,
+            read_key_settings,
+            inspect_public_key,
+            add_authorized_key,
+            remove_authorized_key,
             get_security_snapshot,
             run_quick_action,
             get_saved_commands,
@@ -2168,6 +2358,44 @@ mod tests {
         assert_eq!(sent["reason"], "changed");
         assert_eq!(sent["target"], "shop");
         let inside = "build: COMPOSE_FAILED:{}".to_string();
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ файрвола приходит интерфейсу с причиной и ответом сервера.
+    #[test]
+    fn a_firewall_refusal_is_typed() {
+        use firewall_failure::{FirewallFailure, FirewallReason};
+        let failure = FirewallFailure::about(FirewallReason::Rejected, "8080", "ERROR: Bad port");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "kind": "firewallFailed",
+                "reason": "rejected",
+                "target": "8080",
+                "detail": "ERROR: Bad port"
+            })
+        );
+        let inside = "ufw: FIREWALL_FAILED:{}".to_string();
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ в действии с учётной записью приходит с причиной и целью.
+    #[test]
+    fn an_account_refusal_is_typed() {
+        use account_failure::{AccountFailure, AccountReason};
+        let failure = AccountFailure::about(AccountReason::PrimaryGroup, "ann,bob", "");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "kind": "accountFailed",
+                "reason": "primaryGroup",
+                "target": "ann,bob",
+                "detail": ""
+            })
+        );
+        let inside = "useradd: ACCOUNT_FAILED:{}".to_string();
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
     }
 

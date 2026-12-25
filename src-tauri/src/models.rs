@@ -1004,90 +1004,246 @@ pub struct PackagePage {
     pub pending_upgrades: usize,
 }
 
-/// Учётная запись Linux в списке раздела.
-#[derive(Debug, Clone, Serialize)]
+/// Пускает ли оболочка учётной записи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LinuxUser {
+pub enum ShellState {
+    Login,
+    /// Программа, которая входа не даёт: `nologin`, `false`.
+    NoLogin,
+    /// Такой программы на сервере нет: sshd не пустит и по ключу.
+    Missing,
+}
+
+/// Последний вход по журналу сервера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum LastLogin {
+    /// Журнала нет или его строка не разобрана.
+    Unknown,
+    /// Журнал есть, записи в нём нет. Это не значит «не входил»: `lastlog`
+    /// пропускает входы без терминала.
+    Absent,
+    /// Время по RFC 3339 и адрес, если он записан.
+    Known { at: String, from: Option<String> },
+}
+
+/// Почему запись нельзя удалить и заблокировать.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountProtection {
+    /// UID 0 под любым именем.
+    Root,
+    /// Пользователь, под которым открыто соединение.
+    Active,
+}
+
+/// Учётная запись Linux в списке раздела.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUser {
     pub name: String,
     pub uid: u32,
     pub gid: u32,
     pub home: String,
     pub shell: String,
-    /// Основная группа и все дополнительные, для показа в списке.
-    pub groups: Vec<String>,
-    /// Только дополнительные группы: с этим списком открывается форма групп.
+    pub shell_state: ShellState,
+    /// Имя основной группы; пусто, если её номеру не соответствует ни одна.
+    pub primary_group: Option<String>,
+    /// С этим списком открывается форма групп.
     pub supplementary_groups: Vec<String>,
-    pub last_login: Option<String>,
-    pub locked: bool,
+    pub last_login: LastLogin,
     /// UID вне диапазона обычных пользователей: из приложения не удаляется.
     pub system: bool,
+    /// Есть ли запись в `/etc/passwd`; остальные приходят из LDAP или SSSD.
+    pub local: bool,
+    pub protection: Option<AccountProtection>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Группа сервера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LinuxGroup {
+pub struct AccountGroup {
     pub name: String,
     pub gid: u32,
     pub members: Vec<String>,
+    /// Пользователи, для которых группа основная: в `members` их обычно нет.
+    pub primary_of: Vec<String>,
+    /// GID вне диапазона обычных групп: такую обычно создаёт пакет.
+    pub system: bool,
+    pub local: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Учётные записи и группы сервера; читаются без root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AccountSnapshot {
-    pub users: Vec<LinuxUser>,
-    pub groups: Vec<LinuxGroup>,
+pub struct AccountList {
+    pub users: Vec<AccountUser>,
+    pub groups: Vec<AccountGroup>,
+    /// Оболочки из `/etc/shells`, которые есть на сервере.
+    pub shells: Vec<String>,
+    /// Имя пользователя соединения.
+    pub active: String,
+    /// Есть ли на сервере программа, которая меняет оболочку.
+    pub can_change_shell: bool,
 }
 
-/// Что будет удалено вместе с учётной записью. Показывается в вопросе и
-/// возвращается с согласием: если запись успела измениться, удаления не будет.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Пустит ли сервер пользователя, если судить по паролю и сроку записи.
+/// Оболочка сюда не входит: она видна и без root (`ShellState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AccountDeletePlan {
+pub enum LoginState {
+    /// Пароль задан. Разрешает ли sshd вход по паролю, это не говорит.
+    Open,
+    /// Пароля нет или он закрыт, а ключ пускает.
+    KeyOnly,
+    /// Закрыт блокировкой и для пароля, и для ключа.
+    Locked,
+    /// Закрыт сроком записи.
+    Expired,
+    /// Поле пароля пустое.
+    NoPassword,
+    /// Неизвестно, пустит ли сервер SSH мимо закрытого пароля.
+    Unknown,
+}
+
+/// Состояние входа одной записи.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLogin {
+    pub name: String,
+    pub state: LoginState,
+    /// Пароль закрыт блокировкой: разблокировка его вернёт, а новый пароль —
+    /// нет. Ключ при этом может пускать.
+    pub password_locked: bool,
+    /// Срок записи уже истёк.
+    pub expired: bool,
+    /// День, с которого запись закрыта: `ГГГГ-ММ-ДД`.
+    pub expires_on: Option<String>,
+}
+
+/// Почему состояние входа неизвестно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountGap {
+    NeedsRoot,
+    PasswordMissing,
+    PasswordRejected,
+}
+
+/// Ответ на чтение состояния входа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum AccountLogins {
+    Read { logins: Vec<AccountLogin> },
+    Unknown { reason: AccountGap, detail: String },
+}
+
+/// Почему домашний каталог останется на сервере.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeObstacle {
+    /// Лежит прямо в корне, как `/srv`.
+    Shallow,
+    Link,
+    Missing,
+    NotFolder,
+    /// Путь к нему ведёт через ссылку.
+    PathLink,
+    System,
+    NotOwned,
+    /// Точки монтирования на сервере не проверить.
+    MountsUnknown,
+    Mounted,
+    /// Общий с другим пользователем, лежит внутри его каталога или содержит его.
+    Shared,
+    /// Стирание началось и не удалось.
+    Failed,
+}
+
+/// Что удалится вместе с учётной записью. Интерфейс возвращает имя, UID и
+/// каталог с согласием: если запись успела измениться, удаления не будет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountRemovalPlan {
     pub name: String,
     pub uid: u32,
     pub home: String,
-    /// Системная запись: удаление будет отклонено.
-    pub system: bool,
-    /// Почему домашний каталог стирать нельзя; пусто, если можно.
-    pub home_kept_because: Option<String>,
+    /// Почему каталог стирать нельзя; пусто, если можно.
+    pub home_kept: Option<HomeObstacle>,
+    /// С кем каталог общий, если дело в этом.
+    pub home_shared_with: Option<String>,
+    /// Есть ли у пользователя задания cron: они останутся.
+    pub crontab: bool,
 }
 
-/// Результат изменения учётной записи или группы. Отказ до начала изменений
-/// приходит обычной ошибкой.
+/// Чего не хватает созданному пользователю.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NewAccountPart {
+    Password,
+    Groups,
+    Home,
+    /// Вход по ключу открыть не удалось.
+    Access,
+}
+
+/// Чем кончилось изменение учётной записи или группы. Отказ до начала
+/// изменений приходит ошибкой `accountFailed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
-    tag = "status",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    tag = "status"
 )]
-pub enum AccountActionResult {
-    /// Выполнено и проверено на сервере.
+pub enum AccountOutcome {
+    /// Выполнено и найдено в прочитанном заново состоянии.
     Done,
-    /// На сервере уже не то, что видел пользователь. Ничего не изменено.
-    Changed,
-    /// Пользователь соединения потерял бы эти группы администраторов. Ничего
-    /// не изменено, нужно отдельное подтверждение.
+    /// Блокировка закрыла только пароль: по ключу сервер может пускать.
+    PasswordOnly,
+    /// Разблокирован, но пароля у записи не было: вход только по ключу.
+    KeyOnly,
+    /// Пароль сменён, а запись осталась закрытой.
+    StillClosed,
+    /// Меняется пароль пользователя соединения: нужно согласие, ничего не
+    /// изменено.
+    OwnPassword,
+    /// Без этих групп пользователь соединения теряет права root. Состав групп
+    /// прежний, нужно согласие.
     AdminAccessAtRisk { groups: Vec<String> },
+    /// После изменения сервер перестал пускать, поэтому возвращено прежнее.
+    RolledBack { detail: String },
     /// Запись удалена, а домашний каталог остался или стёрт не до конца.
-    HomeKept { path: String, reason: String },
+    HomeKept {
+        path: String,
+        reason: HomeObstacle,
+        detail: String,
+    },
     /// Изменена только часть групп; `groups` — то, что получилось.
-    PartlyChanged { groups: Vec<String>, reason: String },
-    /// Связь прервалась после начала изменения.
-    Unknown { reason: String },
+    PartlyChanged { groups: Vec<String>, detail: String },
+    /// Пользователь создан, но чего-то не хватает.
+    CreatedPartly {
+        missing: Vec<NewAccountPart>,
+        detail: String,
+    },
+    /// Связь прервалась после начала изменения, либо вернуть прежнее не
+    /// удалось: что стало, неизвестно.
+    Unverified { detail: String },
 }
 
+/// Новая учётная запись. Пустые каталог и оболочка — как принято на сервере.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UserCreateInput {
+pub struct NewAccount {
     pub name: String,
-    pub home: Option<String>,
-    pub shell: Option<String>,
-    #[serde(default)]
+    pub home: String,
+    pub shell: String,
     pub groups: Vec<String>,
+    /// Пусто — вход только по SSH-ключу.
     pub password: Option<String>,
 }
 
-impl Drop for UserCreateInput {
+impl Drop for NewAccount {
     fn drop(&mut self) {
         self.password.zeroize();
     }
@@ -1260,14 +1416,6 @@ pub enum ComposeOutcome {
     Unknown { detail: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FirewallSnapshot {
-    pub provider: Option<String>,
-    pub enabled: bool,
-    pub rules: Vec<String>,
-}
-
 /// Откуда взят порт SSH, который должен остаться открытым.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1283,8 +1431,7 @@ pub enum SshPortSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FirewallEnablePlan {
-    /// `ufw` или `firewalld`.
-    pub provider: String,
+    pub provider: FirewallProvider,
     pub ssh_port: u16,
     pub ssh_port_source: SshPortSource,
     /// Для порта SSH уже есть разрешающее правило; оно не меняется.
@@ -1296,7 +1443,7 @@ pub struct FirewallEnablePlan {
     pub rollback_seconds: u32,
 }
 
-/// Результат действия с файрволом.
+/// Результат включения или выключения файрвола.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "status",
@@ -1308,9 +1455,6 @@ pub enum FirewallActionResult {
     Done,
     /// Файрвол уже был включён: ничего не сделано и доступ не проверялся.
     AlreadyEnabled,
-    /// Запрет касается порта текущего SSH-соединения. Ничего не изменено,
-    /// нужно отдельное подтверждение.
-    SshPortAtRisk { port: u16 },
     /// Файрвол был включён и снова выключен: новое SSH-соединение не прошло.
     RolledBack { reason: String },
     /// Файрвол включён, но подтвердить доступ и откатить включение не
@@ -1321,14 +1465,492 @@ pub enum FirewallActionResult {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Правило для порта, которое просит поставить пользователь.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewFirewallRule {
+    pub effect: RuleEffect,
+    /// Номер порта; проверяет бэкенд.
+    pub port: u32,
+    pub protocol: RuleProtocol,
+    /// Адрес или сеть, для которых действует правило; без него — для всех.
+    pub source: Option<String>,
+}
+
+/// Что новое правило делает с соединением.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleEffect {
+    Allow,
+    Deny,
+}
+
+/// Протокол нового правила.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleProtocol {
+    Tcp,
+    Udp,
+}
+
+/// Правило, прошедшее проверку до отправки на сервер.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallRuleCheck {
+    /// Источник так, как его запишет файрвол: `10.1.2.3/8` станет
+    /// `10.0.0.0/8`. `None` — правило для всех адресов.
+    pub source: Option<String>,
+}
+
+/// Чем закончилось добавление или удаление правила.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum FirewallRuleResult {
+    /// Изменение сделано и найдено в прочитанном заново списке. `id` —
+    /// добавленное правило. `shadowed`: разрешение добавлено, но не
+    /// действует из-за запрета для всех.
+    Done { id: Option<String>, shadowed: bool },
+    /// Такое правило уже есть; ничего не изменено.
+    AlreadyPresent { id: String },
+    /// Изменение касается порта текущего SSH-соединения. Ничего не изменено,
+    /// нужно отдельное согласие.
+    NeedsConsent { ssh_port: u16 },
+    /// Изменение сделано и отменено: новое SSH-соединение не прошло.
+    RolledBack { reason: String },
+    /// Изменение сделано, но подтвердить доступ и отменить его не удалось.
+    /// Сервер вернёт прежние правила сам не позже чем через
+    /// `rollback_seconds`.
+    Unverified {
+        reason: String,
+        rollback_seconds: u32,
+    },
+    /// Правило firewalld действует, но в постоянные настройки не записано:
+    /// после перезапуска всё будет по-прежнему.
+    RuntimeOnly { detail: String },
+    /// Изменение сделано, но прочитать после него правила не удалось.
+    Unread { detail: String },
+}
+
+/// Файрвол, с которым умеет работать приложение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FirewallProvider {
+    Ufw,
+    Firewalld,
+}
+
+/// Что удалось узнать о файрволе сервера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum FirewallState {
+    /// Состояние и правила прочитаны.
+    Read { firewall: Box<Firewall> },
+    /// Файрвол установлен, но его состояние прочитать не удалось. Это не
+    /// значит, что он выключен.
+    Unknown {
+        installed: Vec<FirewallProvider>,
+        reason: FirewallGap,
+        /// Ответ сервера, если он есть.
+        detail: String,
+    },
+    /// Ни UFW, ни firewalld на сервере нет.
+    Absent,
+}
+
+/// Почему состояние файрвола неизвестно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FirewallGap {
+    /// Файрвол отвечает только root, а прав нет.
+    NeedsRoot,
+    /// sudo просит пароль, а в подключении он не сохранён.
+    PasswordMissing,
+    /// sudo не принял сохранённый пароль.
+    PasswordRejected,
+    /// Программа файрвола ответила ошибкой.
+    Failed,
+}
+
+/// Файрвол сервера и его правила.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Firewall {
+    pub provider: FirewallProvider,
+    /// Установлен и второй файрвол; показан работающий.
+    pub other: bool,
+    pub enabled: bool,
+    pub unlisted: UnlistedPorts,
+    pub ssh: SshPort,
+    /// Зона firewalld, в которую попадает SSH-соединение. У UFW зон нет.
+    pub zone: Option<FirewallZone>,
+    pub rules: Vec<FirewallRule>,
+}
+
+/// Что файрвол делает с входящими соединениями на порты, которых нет в
+/// правилах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnlistedPorts {
+    Allow,
+    Deny,
+    Unknown,
+}
+
+/// Порт текущего SSH-соединения и то, чем он открыт.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshPort {
+    pub port: u16,
+    pub source: SshPortSource,
+    pub access: SshAccess,
+}
+
+/// Открыт ли порт SSH-соединения правилами файрвола. Адрес источника правила
+/// с адресом клиента не сверяется.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SshAccess {
+    /// Открыт этими правилами.
+    Rules { ids: Vec<String> },
+    /// Правила для порта нет, но всё неназванное разрешено.
+    Policy,
+    /// Правила нет или порт запрещён.
+    Closed,
+    /// Есть правила, которые приложение не разобрало.
+    Unknown,
+}
+
+/// Зона firewalld, правила которой показаны.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallZone {
+    pub name: String,
+    /// Остальные действующие зоны сервера.
+    pub others: Vec<String>,
+}
+
+/// Правило файрвола.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallRule {
+    /// Правило словами файрвола без комментария; по нему оно ищется перед
+    /// удалением.
+    pub id: String,
+    pub comment: Option<String>,
+    pub action: RuleAction,
+    pub direction: RuleDirection,
+    /// Порты назначения в записи файрвола: `22`, `80,443`, `1000:2000`.
+    pub ports: Option<String>,
+    /// `tcp`, `udp`, `any` или другое имя протокола.
+    pub protocol: String,
+    /// Профиль приложения UFW или служба firewalld.
+    pub service: Option<RuleService>,
+    /// Откуда: адрес или сеть. Без него правило действует для всех.
+    pub source: Option<String>,
+    /// Адрес сервера, для которого действует правило.
+    pub destination: Option<String>,
+    pub interface: Option<String>,
+    pub scope: RuleScope,
+    /// Приложение разобрало правило; иначе известен только его текст.
+    pub parsed: bool,
+    /// Приложение может удалить правило.
+    pub removable: bool,
+    /// Разрешающее входящее правило, которое называет порт SSH-соединения.
+    pub opens_ssh: bool,
+}
+
+/// Что правило делает с соединением.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleAction {
+    Allow,
+    Deny,
+    Reject,
+    /// Разрешает, но ограничивает частоту соединений.
+    Limit,
+    Other,
+}
+
+/// К каким соединениям относится правило.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleDirection {
+    In,
+    Out,
+    Forward,
+}
+
+/// В каких настройках firewalld записано правило. У UFW всегда `both`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleScope {
+    Both,
+    /// Только в работающих: исчезнет после перезапуска firewalld.
+    Runtime,
+    /// Только в постоянных: начнёт действовать после перезапуска.
+    Permanent,
+}
+
+/// Профиль приложения или служба и порты, которые она называет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleService {
+    pub name: String,
+    /// Порты с протоколом: `22/tcp`, `80,443/tcp`.
+    pub ports: Vec<String>,
+}
+
+/// Программа, которая принимает SSH-соединения сервера. Узнаётся из её
+/// приветствия.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SshProgram {
+    #[serde(rename = "openssh")]
+    OpenSsh,
+    Dropbear,
+    Other,
+}
+
+/// Пустит ли sshd обладателя ключа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum KeyVerdict {
+    /// Пустит обычным входом.
+    Works,
+    /// Пустит, но выполнит только команду из параметров.
+    CommandOnly,
+    /// Это центр сертификации: пускают подписанные им сертификаты, а не он сам.
+    Authority,
+    /// Срок ключа прошёл.
+    Expired,
+    /// Параметры перед ключом записаны с ошибкой.
+    BadOptions,
+    /// Срок записан так, что sshd его не понимает.
+    BadExpiry,
+    /// Ключ RSA короче, чем требует sshd.
+    TooShort { required: u32 },
+    /// Настройки sshd не принимают ключи такого вида.
+    Algorithm,
+    /// Сказать нельзя: не хватает настроек, часов или знания параметра.
+    Unknown,
+}
+
+/// Что мешает sshd принять любой ключ из файла.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum KeyObstacle {
+    /// Писать по этому пути может кто-то ещё.
+    Writable { path: String },
+    /// Путь принадлежит не пользователю и не root.
+    Owner { path: String },
+    /// Настройки называют другие файлы ключей.
+    OtherFile { files: Vec<String> },
+    /// Вход по ключу выключен для этого пользователя.
+    PubkeyOff,
+}
+
+/// Срок ключа, как его прочтёт sshd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyExpiry {
+    /// `2099-01-01T00:00:00` без пояса.
+    pub at: String,
+    /// Время по UTC, а не по часам сервера.
+    pub utc: bool,
+}
+
+/// Ограничения из параметров ключа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyLimits {
+    /// Адреса, с которых ключ принимается, как записаны.
+    pub from: Option<String>,
+    /// Единственная команда, которую выполнит вход этим ключом.
+    pub command: Option<String>,
+    /// Самый ранний из указанных сроков.
+    pub expires: Option<KeyExpiry>,
+    pub authority: bool,
+    /// Терминал и пересылки выключены словом `restrict`.
+    pub restricted: bool,
+}
+
+/// Ключ ли это, которым подключено само приложение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OwnKey {
+    Yes,
+    No,
+    /// Приложение вошло по ключу, но открытую половину его узнать не удалось.
+    Unknown,
+}
+
+/// Ключ из `~/.ssh/authorized_keys`. Порядок в списке — как в файле; одинаковые
+/// строки показаны один раз.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizedKey {
     pub id: String,
+    /// Вид, как записан: `ssh-ed25519`.
     pub kind: String,
+    /// Размер в битах; `None` для вида, незнакомого приложению.
+    pub bits: Option<u32>,
+    /// Одинаков у строк с одним и тем же ключом.
     pub fingerprint: String,
     pub comment: String,
-    pub key: String,
+    /// Параметры, как записаны.
+    pub options: String,
+    pub limits: KeyLimits,
+    /// Параметры, которых приложение не знает.
+    pub unknown_options: Vec<String>,
+    pub verdict: KeyVerdict,
+    /// На ключ можно рассчитывать: с адреса этого подключения он пустит обычным
+    /// входом, насколько это известно.
+    pub sure: bool,
+    pub own: OwnKey,
+}
+
+/// Файл ключей подключённого пользователя и то, как его поймёт sshd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyList {
+    pub keys: Vec<AuthorizedKey>,
+    pub program: SshProgram,
+    pub obstacle: Option<KeyObstacle>,
+    /// Строки, в которых что-то написано, но ключа нет.
+    pub other_lines: usize,
+    /// Ключи сверх показанных.
+    pub hidden: usize,
+    /// Файла ключей ещё нет.
+    pub missing: bool,
+}
+
+/// Настройки sshd, какими они действуют для подключённого пользователя.
+/// Интерфейс возвращает их без изменений вместе с чтением и правкой ключей.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshdSettings {
+    /// Файлы ключей, как записаны: с `%h`, `%u` или от домашнего каталога.
+    pub key_files: Vec<String>,
+    /// Ключи выдаёт ещё и программа (`AuthorizedKeysCommand`).
+    pub key_command: bool,
+    pub pubkey: bool,
+    /// Одного ключа хватает для входа (`AuthenticationMethods`).
+    pub key_alone: bool,
+    /// Этот пользователь может войти по паролю: sshd разрешает, и пароль у него
+    /// есть. `None`, если есть ли пароль, узнать не удалось.
+    pub password: Option<bool>,
+    pub strict_modes: bool,
+    pub required_rsa_size: u32,
+    /// Принимаемые алгоритмы; в именах бывают `*` и `?`. Пусто, если неизвестны.
+    pub algorithms: Vec<String>,
+}
+
+/// Почему настройки sshd неизвестны.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsGap {
+    /// Их видит только root, а получить его не удалось.
+    NeedsRoot,
+    /// То же: sudo просит пароль, а в подключении его нет.
+    PasswordMissing,
+    /// То же: sudo не принял сохранённый пароль.
+    PasswordRejected,
+    /// Сервером SSH работает не OpenSSH.
+    NotOpenSsh,
+    /// Программа sshd не найдена или не ответила.
+    Failed,
+}
+
+/// Ответ на чтение настроек sshd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum KeySettings {
+    Read {
+        settings: SshdSettings,
+    },
+    Unknown {
+        reason: SettingsGap,
+        /// Сообщение сервера без изменений; пусто, если его нет.
+        detail: String,
+    },
+}
+
+/// Ключ, который пользователь ещё не отправил на сервер.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyPreview {
+    pub kind: String,
+    pub bits: Option<u32>,
+    pub fingerprint: String,
+    pub comment: String,
+    pub options: String,
+    pub limits: KeyLimits,
+    pub unknown_options: Vec<String>,
+}
+
+/// Чем опасно удаление ключа. Пользователь соглашается с каждой опасностью.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyRisk {
+    /// Этим ключом подключено само приложение, или узнать это не удалось.
+    Own,
+    /// После удаления не останется ключа, который пустит отсюда наверняка.
+    Last,
+}
+
+/// Результат добавления ключа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum KeyAddResult {
+    Done {
+        id: String,
+    },
+    /// Этот ключ уже есть в строке `id`, может быть с другим комментарием.
+    AlreadyPresent {
+        id: String,
+    },
+    /// Файл изменился на сервере за время правки. Ничего не записано.
+    Changed,
+}
+
+/// Результат удаления ключа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum KeyRemoveResult {
+    Done,
+    /// Такой строки в файле уже нет.
+    NotFound,
+    /// Файл изменился на сервере за время правки. Ничего не записано.
+    Changed,
+    /// Ничего не записано: пользователь согласился не со всем.
+    NeedsConsent {
+        own: OwnKey,
+        last: bool,
+        /// Останутся ключи, но пустят ли они отсюда, сказать нельзя.
+        doubtful: bool,
+        /// Пустят ли после этого по паролю; `None`, если настройки неизвестны.
+        password: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1489,20 +2111,6 @@ pub enum CronWriteResult {
     /// Задачи в том виде, в каком её видел пользователь, больше нет. Ничего
     /// не записано.
     Gone,
-}
-
-/// Результат добавления или удаления SSH-ключа в `authorized_keys`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-pub enum KeyActionResult {
-    Done,
-    AlreadyPresent,
-    NotFound,
-    /// После удаления не осталось бы ни одного ключа. Ничего не записано;
-    /// вызов повторяют с `confirm_last`, когда пользователь согласился.
-    LastKey,
-    /// Файл изменился на сервере за время правки. Ничего не записано.
-    Changed,
 }
 
 /// Открытая вкладка: сервер и раздел, на котором её оставили.

@@ -6,6 +6,7 @@
 #   ./scripts/alpine-ssh-test-servers.sh up            # создать все серверы и проверить вход
 #   ./scripts/alpine-ssh-test-servers.sh up-firewall   # пересоздать только сервер с файрволом
 #   ./scripts/alpine-ssh-test-servers.sh up-systemd    # пересоздать только сервер с systemd
+#   ./scripts/alpine-ssh-test-servers.sh up-firewalld  # пересоздать только сервер с firewalld
 #   ./scripts/alpine-ssh-test-servers.sh up-docker     # создать сервер с настоящим Docker
 #   ./scripts/alpine-ssh-test-servers.sh stop          # остановить, контейнеры остаются
 #   ./scripts/alpine-ssh-test-servers.sh start         # запустить остановленные
@@ -24,6 +25,10 @@
 #                          scripts/debian-systemd/. Нужен Docker, который знает
 #                          writable-cgroups (проверено на 29.10); без него
 #                          остальные серверы работают.
+#   sbx-debian-firewalld   порт 2227. Debian с systemd и firewalld (выключен),
+#                          право NET_ADMIN. Описан в scripts/debian-firewalld/.
+#                          Есть fwadmin с sudo без пароля и plain без прав.
+#                          Требует от Docker того же, что и сервер с systemd.
 #   sbx-docker             порт 2226. Настоящий Docker внутри контейнера, для
 #                          тестов раздела «Контейнеры». Ему нужен --privileged,
 #                          то есть почти полный доступ к Docker этого
@@ -99,7 +104,7 @@ FIREWALL_PORT=2224
 # по UTC+5:30: так заметен прогноз cron, посчитанный по UTC.
 firewall_setup_cmd() {
   cat <<EOF
-apk add --no-cache ufw sudo openssh-server tzdata &&
+apk add --no-cache ufw sudo openssh-server tzdata conntrack-tools &&
 cp /usr/share/zoneinfo/Asia/Kolkata /etc/localtime &&
 adduser -D fwadmin && echo 'fwadmin:${PASSWORD}' | chpasswd &&
 adduser -D fwpass && echo 'fwpass:${PASSWORD}' | chpasswd &&
@@ -142,6 +147,27 @@ up_systemd() {
   fi
 }
 
+# Сервер с firewalld. Ему нужен systemd, а правилам — право NET_ADMIN. Пакеты
+# ставятся при сборке образа, поэтому первый раз нужна сеть.
+FIREWALLD_NAME="sbx-debian-firewalld"
+FIREWALLD_PORT=2227
+FIREWALLD_IMAGE="servmgrbox-test-firewalld"
+
+up_firewalld() {
+  docker rm -f "$FIREWALLD_NAME" >/dev/null 2>&1 || true
+  if docker build -q -t "$FIREWALLD_IMAGE" --build-arg "PASSWORD=${PASSWORD}" \
+      "$(dirname "$0")/debian-firewalld" >/dev/null &&
+    docker run -d --name "$FIREWALLD_NAME" -p "127.0.0.1:${FIREWALLD_PORT}:22" \
+      --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
+      --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$FIREWALLD_IMAGE" >/dev/null; then
+    echo "  [ok] $FIREWALLD_NAME  →  localhost:${FIREWALLD_PORT}  (systemd, firewalld)"
+  else
+    docker rm -f "$FIREWALLD_NAME" >/dev/null 2>&1 || true
+    echo "  [--] $FIREWALLD_NAME did not start; this Docker may not know writable-cgroups." >&2
+    echo "       The live tests of firewalld will be skipped, the others will not." >&2
+  fi
+}
+
 # Сервер с настоящим Docker. Образ alpine:3 копируется внутрь с этого
 # компьютера, чтобы тестам не нужна была сеть. TLS выключен: служба слушает только
 # свой сокет.
@@ -176,6 +202,7 @@ cmd_up() {
   for i in 1 2 3; do up_one "$i"; done
   up_firewall
   up_systemd
+  up_firewalld
 
   echo "Waiting for sshd to come up..."
   sleep 8
@@ -192,7 +219,7 @@ cmd_up() {
 # existing: те из серверов, которые созданы
 existing() {
   local server
-  for server in sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME" "$DOCKER_NAME"; do
+  for server in sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME" "$FIREWALLD_NAME" "$DOCKER_NAME"; do
     if docker container inspect "$server" >/dev/null 2>&1; then echo "$server"; fi
   done
 }
@@ -212,7 +239,8 @@ cmd_stop() { for_existing stop; }
 cmd_start() { for_existing start; }
 
 cmd_status() {
-  docker ps -a --filter "name=sbx-alpine" --filter "name=$SYSTEMD_NAME" --filter "name=$DOCKER_NAME" \
+  docker ps -a --filter "name=sbx-alpine" --filter "name=$SYSTEMD_NAME" --filter "name=$FIREWALLD_NAME" \
+    --filter "name=$DOCKER_NAME" \
     --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 }
 
@@ -247,6 +275,7 @@ case "$cmd" in
   up)     cmd_up ;;
   up-firewall) up_firewall ;;
   up-systemd) up_systemd ;;
+  up-firewalld) up_firewalld ;;
   up-docker) up_docker ;;
   down)   cmd_down ;;
   stop)   cmd_stop ;;
@@ -254,6 +283,6 @@ case "$cmd" in
   status) cmd_status ;;
   test)   cmd_test ;;
   logs)   shift; cmd_logs "${1:-}" ;;
-  help|-h|--help) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "Unknown command: $cmd (see '$0 help')" >&2; exit 1 ;;
 esac

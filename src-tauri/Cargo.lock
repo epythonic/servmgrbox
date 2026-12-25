@@ -3265,6 +3265,7 @@ dependencies = [
  "serde_yaml",
  "sha1",
  "sha2 0.10.9",
+ "socket2",
  "ssh2",
  "tauri",
  "tauri-build",
