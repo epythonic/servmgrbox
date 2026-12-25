@@ -66,7 +66,7 @@ export const useTunnels = defineStore("tunnels", () => {
     const { t } = i18n.global;
     const name = stateOf(serverId).list?.find(({ id }) => id === report.id)?.name;
     const { title, detail } = tunnelFailureText(state.failure);
-    const reason = detail ? `${title} ${t("operations.serverMessage")}: ${detail}` : title;
+    const reason = detail ? `${title} ${t("tunnels.details.more")}: ${detail}` : title;
     reportOutcome({ serverId, failed: true, message: name ? t("tunnels.fell", { name, reason }) : reason });
   }
 

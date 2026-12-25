@@ -67,7 +67,7 @@ async function copy(): Promise<void> {
         {{ t(`tunnels.states.${state.status}`) }}<template v-if="since">, {{ since }}</template>
         <template v-if="failure">
           <p class="bad" data-tunnels="failure">{{ failure.title }}</p>
-          <p v-if="failure.detail" class="muted">{{ t("operations.serverMessage") }}: {{ failure.detail }}</p>
+          <p v-if="failure.detail" class="muted">{{ t("tunnels.details.more") }}: {{ failure.detail }}</p>
         </template>
       </dd>
       <dt>{{ t(tunnel.kind === "remote" ? "tunnels.details.bindRemote" : "tunnels.details.bindLocal") }}</dt>

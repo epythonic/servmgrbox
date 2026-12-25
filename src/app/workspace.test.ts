@@ -283,6 +283,7 @@ describe("workspace", () => {
     await nextTick();
     expect(openConfirm.value?.text).toHaveLength(1);
     expect(openConfirm.value?.text[0]).toContain("db-tunnel");
+    expect(openConfirm.value?.title).not.toMatch(/unfinished|незавершённая/u);
     openConfirm.value?.answer(false);
     await expect(staying).resolves.toBe(false);
     // Туннель другого сервера закрытию вкладки не мешает.

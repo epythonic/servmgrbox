@@ -1632,6 +1632,7 @@ export const en: Messages = {
       copy: "Copy",
       copied: "Copied",
       lastRefusal: "Last refusal",
+      more: "Details",
     },
     refusal: {
       forbidden: "the server forbids forwarding to {target}: its sshd settings decide this.",
@@ -1995,6 +1996,7 @@ export const en: Messages = {
     },
     confirmLeave: {
       title: "{server} has unfinished work",
+      tunnelsTitle: "Stop the tunnels of {server}?",
       running: "Running: {names}.",
       queued: "Waiting: {names}.",
       text: "What is running will be finished, and its result will appear in the list of operations. What is waiting will not start.",

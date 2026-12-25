@@ -181,7 +181,7 @@ export const useWorkspace = defineStore("workspace", () => {
       .join(", ");
     const [running, queued] = [names("running"), names("queued")];
     const agreed = await confirmAction({
-      title: t("operations.confirmLeave.title", { server: activeServerName(serverId) }),
+      title: t(work.length ? "operations.confirmLeave.title" : "operations.confirmLeave.tunnelsTitle", { server: activeServerName(serverId) }),
       text: [
         ...(running ? [t("operations.confirmLeave.running", { names: running })] : []),
         ...(queued ? [t("operations.confirmLeave.queued", { names: queued })] : []),
