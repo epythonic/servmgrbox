@@ -58,7 +58,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Starea serverului</h3>
-      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese, servicii systemd, porturi deschise și conexiuni.
+      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat.
     </td>
     <td valign="top">
       <h3>Loguri</h3>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul și utilizatorii sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele și porturile deschise sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -225,7 +225,7 @@ servmgrbox/
 │   │   ├── package_failure.rs # motivul pentru care o acțiune asupra pachetelor a fost refuzată
 │   │   ├── containers.rs     # containere, imagini, volume și rețele Docker și Podman
 │   │   ├── logs.rs           # jurnale de sistem, containere și fișiere
-│   │   ├── ports.rs          # porturi deschise
+│   │   ├── sockets.rs        # porturi deschise, ale cui sunt, și conexiuni, din /proc/net
 │   │   ├── file_browser.rs   # lista fișierelor și acțiuni asupra lor
 │   │   ├── paging.rs         # împărțirea listelor lungi în pagini
 │   │   ├── firewall.rs       # firewall: starea, regulile, modificări cu revenire automată

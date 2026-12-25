@@ -58,7 +58,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Server state</h3>
-      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes, systemd services, open ports and connections.
+      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected.
     </td>
     <td valign="top">
       <h3>Logs</h3>
@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall and the users are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall, the users, the packages and the open ports are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -225,7 +225,7 @@ servmgrbox/
 │   │   ├── package_failure.rs # the reason an action on packages was refused
 │   │   ├── containers.rs     # Docker and Podman containers, images, volumes, networks
 │   │   ├── logs.rs           # system, container and file logs
-│   │   ├── ports.rs          # open ports
+│   │   ├── sockets.rs        # open ports, whose they are, and connections, from /proc/net
 │   │   ├── file_browser.rs   # the file list and actions on files
 │   │   ├── paging.rs         # splitting long lists into pages
 │   │   ├── firewall.rs       # firewall: the state, rules, changes with a rollback
