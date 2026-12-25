@@ -24,8 +24,8 @@ own() { mkdir -p "$2"; echo data > "$2/file"; chown -R "$1" "$2"; }
 uid() { awk -F: -v n="$1" '$1 == n { print $3 }' /etc/passwd; }
 # erase NAME: строка плана о каталоге
 erase() { sh $D plan "$1" | tail -n 1; }
-# try NAME HOME yes|no: удалить; печатает код выхода, stderr остаётся в /tmp/err
-try() { sh $D delete "$1" "$(uid "$1")" "$2" "$3" 2>/tmp/err; echo $?; }
+# try NAME HOME yes|no: удалить; печатает код выхода, вывод остаётся в /tmp/out и /tmp/err
+try() { sh $D delete "$1" "$(uid "$1")" "$2" "$3" >/tmp/out 2>/tmp/err; echo $?; }
 # there PATH: есть ли что-то по этому пути
 there() { if [ -e "$1" ]; then echo there; else echo gone; fi; }
 # member NAME: дополнительные группы пользователя через запятую
@@ -37,7 +37,7 @@ newgroup() { grep -q "^$1:" /etc/group || groupadd "$1" 2>/dev/null || addgroup 
 
 echo "1. the plan names the UID and the home folder and changes nothing"
 add alice /home/alice; own alice /home/alice
-expect "plan" "uid $(uid alice)|home /home/alice|system no|erase yes" "$(sh $D plan alice | paste -s -d '|' -)"
+expect "plan" "uid $(uid alice)|home /home/alice|system no|crontab no|erase yes" "$(sh $D plan alice | paste -s -d '|' -)"
 expect "alice is still there" there "$(there /home/alice/file)"
 
 echo "2. without consent the home folder stays"
@@ -54,44 +54,44 @@ expect "the folder is gone" gone "$(there "/home/bob smith")"
 echo "4. a folder of somebody else is never erased"
 mkdir -p /srv/data /opt/other; echo keep > /srv/data/file; echo keep > /srv/file
 add svc /srv
-expect "one level deep" "erase no it is not a folder inside another folder" "$(erase svc)"
-expect "refused" 12 "$(try svc /srv yes)"
+expect "one level deep" "erase no shallow" "$(erase svc)"
+expect "refused" 10 "$(try svc /srv yes)"
 expect "the account stays after a refusal" yes "$([ -n "$(uid svc)" ] && echo yes)"
 expect "/srv stays" there "$(there /srv/file)"
 add svc2 /srv/data
-expect "owned by root" "erase no it does not belong to this user" "$(erase svc2)"
-expect "refused" 12 "$(try svc2 /srv/data yes)"
+expect "owned by root" "erase no notOwned" "$(erase svc2)"
+expect "refused" 10 "$(try svc2 /srv/data yes)"
 expect "deleted without the folder" 0 "$(try svc2 /srv/data no)"
 expect "/srv/data stays" there "$(there /srv/data/file)"
 
 echo "5. shared and nested home folders stay"
 add twin1 /home/twin; own twin1 /home/twin; add twin2 /home/twin
-expect "shared" "erase no it is shared with the home folder of twin2" "$(erase twin1)"
-expect "refused" 12 "$(try twin1 /home/twin yes)"
+expect "shared" "erase no shared twin2" "$(erase twin1)"
+expect "refused" 10 "$(try twin1 /home/twin yes)"
 add outer /home/outer; own outer /home/outer
 add inner /home/outer/inner; own inner /home/outer/inner
-expect "another home inside" "erase no it is shared with the home folder of inner" "$(erase outer)"
-expect "inside another home" "erase no it is shared with the home folder of outer" "$(erase inner)"
-expect "refused" 12 "$(try outer /home/outer yes)"
+expect "another home inside" "erase no shared inner" "$(erase outer)"
+expect "inside another home" "erase no shared outer" "$(erase inner)"
+expect "refused" 10 "$(try outer /home/outer yes)"
 expect "the nested folder stays" there "$(there /home/outer/inner/file)"
 
 echo "6. links, missing and system folders"
 mkdir -p /real; echo keep > /real/file
 add linked /home/linked; ln -s /real /home/linked; chown -h linked /home/linked; chown linked /real
-expect "a link" "erase no it is a symbolic link" "$(erase linked)"
+expect "a link" "erase no link" "$(erase linked)"
 ln -s /home /people
 add via /people/via; own via /people/via
-expect "a path through a link" "erase no its path leads through a symbolic link" "$(erase via)"
+expect "a path through a link" "erase no pathLink" "$(erase via)"
 add nohome /home/nothing
-expect "a missing folder" "erase no it does not exist" "$(erase nohome)"
+expect "a missing folder" "erase no missing" "$(erase nohome)"
 add sysdir /usr/local/thing; own sysdir /usr/local/thing
-expect "a system folder" "erase no it is a system folder" "$(erase sysdir)"
+expect "a system folder" "erase no system" "$(erase sysdir)"
 
 echo "7. mount points stay"
 add mounted "/home/mo unted"; own mounted "/home/mo unted"; mkdir "/home/mo unted/disk"
 mount -t tmpfs none "/home/mo unted/disk"
-expect "a mount inside" "erase no a file system is mounted there" "$(erase mounted)"
-expect "refused" 12 "$(try mounted "/home/mo unted" yes)"
+expect "a mount inside" "erase no mounted" "$(erase mounted)"
+expect "refused" 10 "$(try mounted "/home/mo unted" yes)"
 umount "/home/mo unted/disk"
 expect "free again" "erase yes" "$(erase mounted)"
 
@@ -117,8 +117,10 @@ add busy /home/busy; own busy /home/busy
 su -s /bin/sh busy -c 'exec sleep 60' &
 sleep 1
 expect "refused" 12 "$(try busy /home/busy yes)"
-expect "says why" yes "$(grep -q 'running processes' /tmp/err && echo yes)"
+expect "says why" "refused busy busy" "$(cat /tmp/out)"
 expect "the folder stays" there "$(there /home/busy/file)"
+mkdir -p /var/spool/cron/crontabs; echo '* * * * * true' > /var/spool/cron/crontabs/busy
+expect "cron jobs are mentioned" "crontab yes" "$(sh $D plan busy | grep '^crontab')"
 
 echo "11. groups are replaced only when they are what was shown"
 newgroup sudo; newgroup docker; newgroup staff2
@@ -126,8 +128,8 @@ add carol /home/carol
 sh $G carol "" "sudo" ; expect "first group" "0 sudo" "$? $(member carol)"
 sh $G carol "sudo" "docker,sudo"; expect "adding keeps the others" "0 docker,sudo" "$? $(member carol)"
 sh $G carol "sudo" "docker" 2>/dev/null; expect "a stale list is refused" "10 docker,sudo" "$? $(member carol)"
-sh $G carol "sudo,docker" "docker,nosuch" 2>/tmp/err; expect "a missing group is refused" "12 docker,sudo" "$? $(member carol)"
-expect "and named" yes "$(grep -q nosuch /tmp/err && echo yes)"
+sh $G carol "sudo,docker" "docker,nosuch" >/tmp/out; expect "a missing group is refused" "12 docker,sudo" "$? $(member carol)"
+expect "and named" "refused groupMissing nosuch" "$(cat /tmp/out)"
 sh $G carol "docker,sudo" "staff2,docker"; expect "swapping one" "0 docker,staff2" "$? $(member carol)"
 sh $G carol "docker,staff2" ""; expect "clearing" "0 " "$? $(member carol)"
 sh $G ghost "" "sudo" 2>/dev/null; expect "no such account" 11 $?

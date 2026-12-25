@@ -1,6 +1,6 @@
 //! Изменение записей и групп: состав групп, блокировка, оболочка, пароль.
 
-use super::read::{parse_groups, read_groups};
+use super::old_read::{parse_groups, read_groups};
 use super::*;
 
 /// Скрипт смены дополнительных групп.
