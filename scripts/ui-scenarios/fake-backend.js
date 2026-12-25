@@ -81,6 +81,12 @@
     /** Порты и соединения «сервера» и программы, которые видит только root. */
     sockets: { listeners: [], outgoing: [], outgoingTotal: { active: 0, opening: 0, closing: 0, addresses: 0 }, programs: [], allPrograms: false, sshPort: 22 },
     socketOwners: { status: "read", programs: [] },
+    /** Сохранённые туннели, их состояния по идентификатору и номер последней перемены. */
+    tunnels: [],
+    tunnelStates: {},
+    tunnelRevision: 0,
+    /** Чем кончится запуск туннеля, по имени; чего здесь нет, то работает. */
+    tunnelOutcomes: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
     settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
@@ -215,6 +221,17 @@
         owner("tcp 127.0.0.1 5432", "postgres", [99]), owner("tcp :: 7777", "systemd", [1]), owner("tcp 0.0.0.0 8080", "docker-proxy", [88], "docker.service"),
       ];
       fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other", ports: ["127.0.0.1:18080->80/tcp"] }];
+    },
+    /** Туннели всех трёх видов; имя одного похоже на разметку. */
+    tunnels: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "tunnels" }, { serverId: "s2", section: "tunnels" }], activeServerId: "s1" };
+      const tunnel = (id, name, change) => ({ id, serverId: "s1", name, kind: "local", bindHost: "localhost", bindPort: 5432, targetHost: "127.0.0.1", targetPort: 5432, ...change });
+      fake.tunnels = [
+        tunnel("t1", "Database", {}),
+        tunnel("t2", "<b>Proxy</b>", { kind: "socks", bindPort: 1080, targetHost: "", targetPort: 0 }),
+        tunnel("t3", "Preview", { kind: "remote", bindHost: "0.0.0.0", bindPort: 8080, targetHost: "localhost", targetPort: 3000 }),
+      ];
+      fake.sockets.listeners = [fake.listener("0.0.0.0", 80), fake.listener("0.0.0.0", 53, { protocol: "udp" })];
     },
     /** Сотни портов и адресов: по ним видно, что прокручивается. */
     manySockets: () => {
@@ -359,6 +376,18 @@
     const server = fake.servers.find((item) => item.id === serverId);
     return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
   };
+  /** Отказ туннеля в том виде, в каком его отдаёт бэкенд. */
+  fake.tunnelFailure = (reason, change = {}) => ({ reason, field: null, target: "", detail: "", connection: null, ...change });
+  /** Меняет состояние туннеля и сообщает о нём событием. Возвращает то же, что команда запуска. */
+  fake.setTunnel = (id, state) => {
+    fake.tunnelRevision += 1;
+    const report = { id, serverId: fake.tunnels.find((tunnel) => tunnel.id === id).serverId, revision: fake.tunnelRevision, state };
+    fake.tunnelStates[id] = report;
+    fake.emit("tunnel-changed", structuredClone(report));
+    return report;
+  };
+  /** Состояние работающего туннеля. */
+  fake.runningTunnel = (change = {}) => ({ status: "running", since: 1798200000000, connections: 0, listens: null, narrowed: false, lastRefusal: null, ...change });
   /** Отказ в действии с файлом в том виде, в каком его отдаёт бэкенд. */
   fake.fileFailure = (reason, path, detail = "") => ({ kind: "fileFailed", reason, path, detail });
   /** Есть ли на «сервере» запись с таким путём. */
@@ -770,6 +799,26 @@
       return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
     },
     get_processes: () => ({ items: [{ pid: 1, user: "root", cpuPercent: 0.1, memoryPercent: 0.2, rssBytes: 1048576, runtimeSeconds: 60, command: "init" }], hasMore: false }),
+    get_tunnels: ({ serverId }) => structuredClone(fake.tunnels.filter((tunnel) => tunnel.serverId === serverId)),
+    get_tunnel_states: ({ serverId }) => structuredClone(Object.values(fake.tunnelStates).filter((report) => report.serverId === serverId)),
+    // Как настоящий бэкенд: поля проверяются при сохранении, и отказ называет поле.
+    save_tunnel: ({ input }) => {
+      const refuse = (reason, field) => { throw { kind: "tunnelFailed", ...fake.tunnelFailure(reason, { field }) }; };
+      if (!input.name.trim()) refuse("empty", "name");
+      if (!input.bindPort) refuse("badPort", "bindPort");
+      if (input.kind === "socks" && !["localhost", "127.0.0.1", "::1"].includes(input.bindHost)) refuse("notLoopback", "bindHost");
+      if (input.kind !== "socks" && !input.targetHost) refuse("empty", "targetHost");
+      if (input.kind !== "socks" && !input.targetPort) refuse("badPort", "targetPort");
+      const saved = { ...input, id: input.id ?? `t${fake.tunnels.length + 10}`, ...(input.kind === "socks" ? { targetHost: "", targetPort: 0 } : {}) };
+      fake.tunnels = [...fake.tunnels.filter(({ id }) => id !== saved.id), saved].sort((left, right) => left.name.localeCompare(right.name));
+      return saved;
+    },
+    delete_tunnel: ({ id }) => { fake.tunnels = fake.tunnels.filter((tunnel) => tunnel.id !== id); delete fake.tunnelStates[id]; },
+    start_tunnel: ({ id }) => {
+      const { name } = fake.tunnels.find((tunnel) => tunnel.id === id);
+      return fake.setTunnel(id, fake.tunnelOutcomes[name] ?? fake.runningTunnel());
+    },
+    stop_tunnel: ({ id }) => { fake.setTunnel(id, { status: "stopped" }); },
     read_sockets: () => structuredClone(fake.sockets),
     read_socket_owners: () => structuredClone(fake.socketOwners),
     read_packages: () => structuredClone(fake.packages),

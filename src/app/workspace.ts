@@ -11,6 +11,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { useServices } from "@/features/services/store";
+import { useTunnels } from "@/features/tunnels/store";
 import { legacy, onConnectionClosed, onOpenFolder, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
@@ -119,7 +120,7 @@ export const useWorkspace = defineStore("workspace", () => {
     } else if (inside.kind === "services") {
       useServices().setFilter(serverId, "all");
       useServices().search(serverId, inside.query);
-    }
+    } else if (inside.kind === "tunnel") useTunnels().propose(serverId, { host: inside.host, port: inside.port });
   }
 
   /** Открывает вкладку сервера, если её ещё нет, и переходит на неё без подключения. */
@@ -167,7 +168,9 @@ export const useWorkspace = defineStore("workspace", () => {
    */
   async function leaveWork(serverId: string, confirmLabel: string): Promise<boolean> {
     const work = workOf(serverId);
-    if (!work.length) return true;
+    // Отключение остановит туннели, а ими могут пользоваться другие программы.
+    const tunnels = useTunnels().activeOf(serverId);
+    if (!work.length && !tunnels.length) return true;
     const { t } = i18n.global;
     const names = (state: "running" | "queued"): string => work
       .filter((operation) => operation.state === state)
@@ -182,7 +185,8 @@ export const useWorkspace = defineStore("workspace", () => {
       text: [
         ...(running ? [t("operations.confirmLeave.running", { names: running })] : []),
         ...(queued ? [t("operations.confirmLeave.queued", { names: queued })] : []),
-        t("operations.confirmLeave.text"),
+        ...(tunnels.length ? [t("operations.confirmLeave.tunnels", { names: tunnels.join(", ") }, tunnels.length)] : []),
+        ...(work.length ? [t("operations.confirmLeave.text")] : []),
       ],
       confirmLabel,
       cancelLabel: t("operations.confirmLeave.stay"),

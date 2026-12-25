@@ -34,8 +34,6 @@ import type {
   TerminalTab,
   SecuritySnapshot,
   SavedCommand,
-  TunnelConfig,
-  TunnelStatus,
   CommandResult,
 } from "../shared/api/models";
 import "./styles.css";
@@ -98,9 +96,6 @@ let administrationTab: AdministrationTab = "security";
 let securitySnapshot: SecuritySnapshot | null = null;
 let savedCommands: SavedCommand[] = [];
 let editingCommand: SavedCommand | null = null;
-let tunnels: TunnelConfig[] = [];
-let tunnelStatuses: TunnelStatus[] = [];
-let editingTunnel: TunnelConfig | null = null;
 let commandResults: CommandResult[] = [];
 let shouldScrollToCommandResults = false;
 let processesHasMore = false;
@@ -376,7 +371,6 @@ function renderConnectedContent(): string {
     logs: ["System logs", "The recent story behind what is happening."],
     administration: ["Administration", "Security posture and maintenance."],
     commands: ["Saved commands", "Reusable commands for this server or your whole workspace."],
-    tunnels: ["SSH tunnels", "Local, remote, and SOCKS5 forwarding managed by servmgrbox."],
   };
   const [title, subtitle] = subsectionTitle() ?? titles[activeView];
   return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions"><button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
@@ -395,7 +389,6 @@ function renderViewBody(): string {
     case "logs": return renderLogs();
     case "administration": return renderAdministration();
     case "commands": return renderCommands();
-    case "tunnels": return renderTunnels();
   }
 }
 
@@ -636,16 +629,11 @@ function renderAdministration(): string {
 function renderServerTool(tab: ServerToolTab = administrationTab): string {
   if (tab === "security") return `<div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div>`;
   if (tab === "actions") return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
-  if (tab === "commands") return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Favorites & saved commands</div><h2>${savedCommands.length} reusable actions</h2><p>Global commands are available on every server; server commands stay with this profile.</p></div><button class="button button-primary" data-action="new-command">${icon("plus")} Save command</button></div><div class="command-list">${savedCommands.length ? savedCommands.map((item) => `<article class="command-row"><div><strong>${escapeHtml(item.name)}</strong><code>${escapeHtml(item.command)}</code><small>${item.serverId ? "This server" : "All servers"}</small></div><div class="row-actions"><button class="row-action" data-command-run="${escapeHtml(item.id)}" title="Run">${icon("play")}</button><button class="row-action" data-command-edit="${escapeHtml(item.id)}" title="Edit">${icon("edit")}</button><button class="row-action danger" data-command-delete="${escapeHtml(item.id)}" title="Delete">${icon("trash")}</button></div></article>`).join("") : `<div class="empty-table">No saved commands yet.</div>`}</div>${renderCommandResults()}</section>`;
-  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">SSH tunnels</div><h2>${tunnels.length} saved tunnels</h2><p>Local forwarding, remote forwarding, and SOCKS5 proxies run inside servmgrbox.</p></div><button class="button button-primary" data-action="new-tunnel">${icon("plus")} Add tunnel</button></div><div class="table-scroll"><table><thead><tr><th>Name</th><th>Type</th><th>Bind</th><th>Target</th><th>Status</th><th></th></tr></thead><tbody>${tunnels.length ? tunnels.map((tunnel) => { const status = tunnelStatuses.find((item) => item.id === tunnel.id); return `<tr><td><strong>${escapeHtml(tunnel.name)}</strong></td><td><span class="tag-chip">${escapeHtml(tunnel.kind)}</span></td><td class="mono">${escapeHtml(tunnel.bindHost)}:${tunnel.bindPort}</td><td class="mono">${tunnel.kind === "socks" ? "Dynamic SOCKS5" : `${escapeHtml(tunnel.targetHost)}:${tunnel.targetPort}`}</td><td><span class="state-label ${status?.running ? "good" : status?.error ? "bad" : "muted"}">${status?.running ? "Running" : status?.error ? "Failed" : "Stopped"}</span>${status?.error ? `<small class="row-subtitle">${escapeHtml(status.error)}</small>` : ""}</td><td><div class="row-actions"><button class="row-action" data-tunnel-toggle="${escapeHtml(tunnel.id)}" data-tunnel-running="${status?.running ? "true" : "false"}" title="${status?.running ? "Stop" : "Start"}">${icon(status?.running ? "stop" : "play")}</button><button class="row-action" data-tunnel-edit="${escapeHtml(tunnel.id)}">${icon("edit")}</button><button class="row-action danger" data-tunnel-delete="${escapeHtml(tunnel.id)}">${icon("trash")}</button></div></td></tr>`; }).join("") : `<tr><td colspan="6"><div class="empty-table">No tunnels saved.</div></td></tr>`}</tbody></table></div></section>`;
+  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">Favorites & saved commands</div><h2>${savedCommands.length} reusable actions</h2><p>Global commands are available on every server; server commands stay with this profile.</p></div><button class="button button-primary" data-action="new-command">${icon("plus")} Save command</button></div><div class="command-list">${savedCommands.length ? savedCommands.map((item) => `<article class="command-row"><div><strong>${escapeHtml(item.name)}</strong><code>${escapeHtml(item.command)}</code><small>${item.serverId ? "This server" : "All servers"}</small></div><div class="row-actions"><button class="row-action" data-command-run="${escapeHtml(item.id)}" title="Run">${icon("play")}</button><button class="row-action" data-command-edit="${escapeHtml(item.id)}" title="Edit">${icon("edit")}</button><button class="row-action danger" data-command-delete="${escapeHtml(item.id)}" title="Delete">${icon("trash")}</button></div></article>`).join("") : `<div class="empty-table">No saved commands yet.</div>`}</div>${renderCommandResults()}</section>`;
 }
 
 function renderCommands(): string {
   return renderServerTool("commands");
-}
-
-function renderTunnels(): string {
-  return renderServerTool("tunnels");
 }
 
 function renderCommandResults(): string {
@@ -737,8 +725,7 @@ function renderModal(): string {
   if (modal === "host-key") return renderHostKeyModal();
   if (modal === "change-password") return renderChangePasswordModal();
   if (modal === "reset-credentials") return renderResetCredentialsModal();
-  if (modal === "command") return renderCommandModal();
-  return renderTunnelModal();
+  return renderCommandModal();
 }
 
 function renderModalShell(title: string, subtitle: string, body: string, size = ""): string {
@@ -800,11 +787,6 @@ function renderHostKeyModal(): string {
 
 function renderCommandModal(): string {
   return renderModalShell(editingCommand ? "Edit saved command" : "Save a command", "Named commands can belong to this server or be available everywhere.", `<form class="modal-body form-stack" data-form="command"><label class="field"><span>Name</span><input name="name" required value="${escapeHtml(editingCommand?.name ?? "")}" placeholder="Tail API logs"/></label><label class="field"><span>Command</span><textarea name="command" required rows="6" spellcheck="false" placeholder="journalctl -u api.service -f">${escapeHtml(editingCommand?.command ?? "")}</textarea></label><label class="favorite-check"><input type="checkbox" name="global" ${editingCommand && !editingCommand.serverId ? "checked" : ""}/><span></span>Available on every server</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button class="button button-primary">Save command</button></div></form>`, "modal-small");
-}
-
-function renderTunnelModal(): string {
-  const tunnel = editingTunnel;
-  return renderModalShell(tunnel ? "Edit SSH tunnel" : "Add SSH tunnel", "Tunnels remain active while servmgrbox is running or until you stop them.", `<form class="modal-body form-stack" data-form="tunnel"><label class="field"><span>Name</span><input name="name" required value="${escapeHtml(tunnel?.name ?? "")}" placeholder="Production database"/></label><label class="field"><span>Type</span><select name="kind"><option value="local" ${tunnel?.kind === "local" ? "selected" : ""}>Local forwarding</option><option value="remote" ${tunnel?.kind === "remote" ? "selected" : ""}>Remote forwarding</option><option value="socks" ${tunnel?.kind === "socks" ? "selected" : ""}>SOCKS5 proxy</option></select></label><div class="form-grid"><label class="field"><span>Bind host</span><input name="bindHost" required value="${escapeHtml(tunnel?.bindHost ?? "127.0.0.1")}"/></label><label class="field"><span>Bind port</span><input name="bindPort" type="number" min="1" max="65535" required value="${tunnel?.bindPort ?? 5433}"/></label><label class="field"><span>Target host</span><input name="targetHost" value="${escapeHtml(tunnel?.targetHost ?? "127.0.0.1")}" placeholder="Ignored for SOCKS"/></label><label class="field"><span>Target port</span><input name="targetPort" type="number" min="1" max="65535" value="${tunnel?.targetPort ?? 5432}"/></label></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button class="button button-primary">Save tunnel</button></div></form>`, "modal-small");
 }
 
 function renderServerModal(): string {
@@ -911,7 +893,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -980,9 +962,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
   if (target.dataset.commandRun) { await runSavedCommand(target.dataset.commandRun); return; }
   if (target.dataset.commandEdit) { editingCommand = savedCommands.find((item) => item.id === target.dataset.commandEdit) ?? null; modal = "command"; render(); return; }
   if (target.dataset.commandDelete) { await deleteSavedCommand(target.dataset.commandDelete); return; }
-  if (target.dataset.tunnelToggle) { await toggleTunnel(target.dataset.tunnelToggle, target.dataset.tunnelRunning === "true"); return; }
-  if (target.dataset.tunnelEdit) { editingTunnel = tunnels.find((item) => item.id === target.dataset.tunnelEdit) ?? null; modal = "tunnel"; render(); return; }
-  if (target.dataset.tunnelDelete) { await deleteTunnel(target.dataset.tunnelDelete); return; }
   const action = target.dataset.action;
   if (!action) return;
   switch (action) {
@@ -1006,7 +985,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "copy-log-viewer": await copyText(logsViewer.text); break;
     case "clear-log-viewer": logsViewer.text = ""; updateLogViewerDom(logsViewer); break;
     case "new-command": editingCommand = null; modal = "command"; render(); break;
-    case "new-tunnel": editingTunnel = null; modal = "tunnel"; render(); break;
   }
 }
 
@@ -1084,7 +1062,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "server") await saveServerForm(form, false);
   else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
   else if (kind === "command") await saveCommandForm(form);
-  else if (kind === "tunnel") await saveTunnelForm(form);
 }
 
 async function submitMasterPasswordForm(form: HTMLFormElement): Promise<void> {
@@ -1309,8 +1286,6 @@ function clearServerData(): void {
   diskVarLog = null;
   securitySnapshot = null;
   savedCommands = [];
-  tunnels = [];
-  tunnelStatuses = [];
   errorMessage = "";
   logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
   clearCommandResults();
@@ -1464,11 +1439,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         const nextCommands = await invokeCommand<SavedCommand[]>("get_saved_commands", { serverId });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         savedCommands = nextCommands;
-        break;
-      }
-      case "tunnels": {
-        tunnels = await invokeCommand<TunnelConfig[]>("get_tunnels", { serverId });
-        tunnelStatuses = await invokeCommand<TunnelStatus[]>("get_tunnel_statuses", { serverId });
         break;
       }
     }
@@ -1729,22 +1699,6 @@ async function runSavedCommand(id: string): Promise<void> {
 async function deleteSavedCommand(id: string): Promise<void> {
   const item = savedCommands.find((command) => command.id === id); if (!item || !await confirm(`Delete “${item.name}”?`, { title: "Delete saved command", kind: "warning" })) return;
   try { await invokeCommand("delete_saved_command", { id }); await loadActiveView(); } catch (error) { setError(error); }
-}
-
-async function saveTunnelForm(form: HTMLFormElement): Promise<void> {
-  if (!activeServerId) return; const data = new FormData(form);
-  const input = { id: editingTunnel?.id, serverId: activeServerId, name: String(data.get("name") ?? ""), kind: String(data.get("kind") ?? "local"), bindHost: String(data.get("bindHost") ?? "127.0.0.1"), bindPort: Number(data.get("bindPort")), targetHost: String(data.get("targetHost") ?? ""), targetPort: Number(data.get("targetPort") || 1) };
-  if (!["127.0.0.1", "::1", "localhost"].includes(input.bindHost) && !await confirm(`Binding to ${input.bindHost} may expose this tunnel to other machines. Continue?`, { title: "Public tunnel binding", kind: "warning" })) return;
-  try { if (editingTunnel && tunnelStatuses.find((status) => status.id === editingTunnel?.id)?.running) await invokeCommand("stop_tunnel", { id: editingTunnel.id }); await invokeCommand("save_tunnel", { input }); closeOwnModal("tunnel"); editingTunnel = null; await loadActiveView(); } catch (error) { setError(error); }
-}
-
-async function toggleTunnel(id: string, running: boolean): Promise<void> {
-  try { await invokeCommand(running ? "stop_tunnel" : "start_tunnel", { id }); await new Promise((resolve) => window.setTimeout(resolve, 120)); await loadActiveView(); } catch (error) { setError(error); }
-}
-
-async function deleteTunnel(id: string): Promise<void> {
-  if (!await confirm("Delete this saved tunnel?", { title: "Delete tunnel", kind: "warning" })) return;
-  try { await invokeCommand("stop_tunnel", { id }); await invokeCommand("delete_tunnel", { id }); await loadActiveView(); } catch (error) { setError(error); }
 }
 
 function closeModal(): void {

@@ -19,9 +19,10 @@ import FirewallScreen from "@/features/firewall/FirewallScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import PackagesScreen from "@/features/packages/PackagesScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
-import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
-import UsersScreen from "@/features/users/UsersScreen.vue";
 import SocketsScreen from "@/features/sockets/SocketsScreen.vue";
+import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
+import TunnelsScreen from "@/features/tunnels/TunnelsScreen.vue";
+import UsersScreen from "@/features/users/UsersScreen.vue";
 import type { SectionId } from "@/shared/sections";
 
 const screens: Partial<Record<SectionId, Component>> = {
@@ -39,6 +40,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   "ssh-keys": KeysScreen,
   firewall: FirewallScreen,
   sockets: SocketsScreen,
+  tunnels: TunnelsScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

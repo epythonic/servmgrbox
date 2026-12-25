@@ -6,7 +6,7 @@ import { useFormatters } from "@/shared/i18n/format";
 import type { SectionId, SectionTarget } from "@/shared/sections";
 import AppButton from "@/shared/ui/AppButton.vue";
 import PeerTable from "./PeerTable.vue";
-import { allOf, isWide, portTitle, scopeText, serviceOf, unlisted, type PortRow } from "./sockets";
+import { allOf, isWide, portTitle, reachableAddress, scopeText, serviceOf, unlisted, type PortRow } from "./sockets";
 
 const { row, sshPort, programsAt, canOpenServices, canOpenContainers } = defineProps<{
   row: PortRow;
@@ -23,6 +23,7 @@ const { t } = useI18n();
 const format = useFormatters();
 
 const service = computed(() => serviceOf(row));
+const address = computed(() => reachableAddress(row));
 const own = computed(() => row.protocol === "tcp" && row.port === sshPort);
 /** Программы с числом процессов или причина, почему их нет. */
 const programs = computed(() => {
@@ -67,6 +68,7 @@ const facts = computed(() => [
       <strong class="name" data-sockets="selected">{{ portTitle(row) }}</strong>
       <AppButton v-if="service && canOpenServices" icon="services" data-sockets="open-service" @click="emit('open', 'services', { kind: 'services', query: service })">{{ t("sockets.details.openService") }}</AppButton>
       <AppButton v-if="row.container && canOpenContainers" icon="docker" data-sockets="open-container" @click="emit('open', 'containers', { kind: 'containers', query: row.container.id ?? `:${row.port}` })">{{ t("sockets.details.openContainer") }}</AppButton>
+      <AppButton v-if="address" icon="tunnel" data-sockets="open-tunnel" @click="emit('open', 'tunnels', { kind: 'tunnel', host: address, port: row.port })">{{ t("sockets.details.openTunnel") }}</AppButton>
       <AppButton variant="quiet" icon="close" :label="t('sockets.details.clear')" data-sockets="clear" @click="emit('clear')" />
     </div>
     <p v-if="own" data-sockets="own-note">{{ t("sockets.details.own") }}</p>

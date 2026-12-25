@@ -3816,8 +3816,191 @@
     page.close();
   }
 
+  /**
+   * Туннели: состояние словами, причина сбоя, форма и её отказы, согласие на
+   * открытый порт, переход из портов, вопрос при закрытии вкладки и падение
+   * туннеля, пока экран не виден.
+   */
+  async function tunnelsScenarios() {
+    const page = await openFrame("tunnels", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-tunnels="${name}"]`;
+    const field = (name) => `[data-tunnels-field="${name}"]`;
+    const nameOf = { t1: "Database", t2: "<b>Proxy</b>", t3: "Preview" };
+    const row = (id) => `[data-tunnels-row="${nameOf[id]}"]`;
+    const fact = (name) => page.text(`[data-tunnels-fact="${name}"]`).replace(/\s+/g, " ").trim();
+    const names = () => page.texts("[data-tunnels-row] [data-tunnels=name]").join();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const pick = async (id) => { if (page.text(at("selected")) !== nameOf[id]) await page.click(row(id)); };
+    const sent = (command) => server.argsOf(command).length;
+    const yes = () => page.click('[data-shell="confirm-yes"]');
+    const no = () => page.click('[data-shell="confirm-no"]');
+
+    // Список из базы не прочитан: это не «туннелей нет».
+    server.next.get_tunnels = () => { throw { kind: "message", message: "<b>database</b> is locked" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("tunnels: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>database</b>") && page.count(at("none")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("t1")) === 1, "the tunnels");
+    await calm();
+    check("tunnels: a name is plain text and every tunnel is stopped", page.text(row("t2")).includes("<b>Proxy</b>") && page.count(`${row("t2")} b`) === 0 && [..."123"].every((id) => page.text(row(`t${id}`)).includes("stopped")), page.text(row("t2")));
+    check("tunnels: the way of each tunnel is seen in the list", page.text(row("t1")).includes("localhost:5432 → 127.0.0.1:5432") && page.text(row("t2")).includes("wherever the program asks"), page.text(row("t1")));
+
+    // Запуск: ход виден, готовность не раньше ответа.
+    await pick("t1");
+    check("tunnels: the address for programs is given", fact("use").startsWith("localhost:5432"), fact("use"));
+    server.hold("start_tunnel");
+    await page.click(at("start"));
+    server.setTunnel("t1", { status: "starting" });
+    await pause(60);
+    check("tunnels: a tunnel that starts is not called running", page.text(row("t1")).includes("starting") && page.count(at("stop")) === 1, page.text(row("t1")));
+    server.release("start_tunnel");
+    await calm();
+    check("tunnels: a running tunnel says since when", fact("state").startsWith("running, since") && fact("connections") === "0", fact("state"));
+    server.setTunnel("t1", server.runningTunnel({ connections: 3, lastRefusal: { at: 1798200060000, target: "127.0.0.1:5432", reason: "unreachable", detail: "" } }));
+    await pause(60);
+    check("tunnels: a closed target is told while the tunnel runs", fact("connections") === "3" && fact("refusal").includes("could not connect to 127.0.0.1:5432"), fact("refusal"));
+    server.setTunnel("t1", { status: "reconnecting", failure: server.tunnelFailure("lost"), retryAt: 1798200090000 });
+    await pause(60);
+    check("tunnels: a lost connection is not called running and names the next attempt", fact("state").includes("reconnecting, next attempt at") && fact("state").includes("is lost"), fact("state"));
+    server.setTunnel("t1", server.runningTunnel());
+
+    // Причина сбоя остаётся на виду; обратный туннель говорит, где слушает.
+    server.tunnelOutcomes.Preview = { status: "failed", failure: server.tunnelFailure("remoteRefused", { target: "0.0.0.0:8080", detail: "" }) };
+    await pick("t3");
+    check("tunnels: a tunnel on the server has no address for programs here", page.count('[data-tunnels-fact="use"]') === 0 && page.count(at("open")) === 1);
+    await page.click(at("start"));
+    await calm();
+    check("tunnels: the refusal of the server is told where the tunnel is", fact("state").includes("not working") && fact("state").includes("refused to listen on 0.0.0.0:8080") && page.count(at("start")) === 1, fact("state"));
+    server.tunnelOutcomes.Preview = server.runningTunnel({ listens: ["127.0.0.1"], narrowed: true });
+    await page.click(at("start"));
+    await calm();
+    check("tunnels: a port narrower than asked is not called open", fact("place").includes("only the server itself") && fact("place").includes("GatewayPorts") && page.count(at("open")) === 0, fact("place"));
+    server.setTunnel("t3", server.runningTunnel());
+    await pause(60);
+    check("tunnels: what is not known about the addresses is told so", fact("place").includes("could not be found out"), fact("place"));
+
+    // Поиск.
+    await page.fill(at("search"), "1080");
+    check("tunnels: the search looks at the ports", page.count("[data-tunnels-row]") === 1 && page.count(row("t2")) === 1);
+    await page.fill(at("search"), "zzz");
+    check("tunnels: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+
+    // Форма: отказ у своего поля, введённое на месте, закрытие спрашивает.
+    await page.click(at("add"));
+    check("tunnels: the form accepts only on this computer by default", page.value(field("bindHost")) === "localhost");
+    await page.click(at("save"));
+    await calm();
+    check("tunnels: a refusal stands at its field", page.text('[data-tunnels-error="name"]') === "Fill in this field." && page.attr(field("name"), "aria-invalid") === "true", page.text('[data-tunnels-error="name"]'));
+    await page.fill(field("name"), "Admin panel");
+    check("tunnels: a corrected field is no longer called wrong", page.text('[data-tunnels-error="name"]') === "");
+    await page.fill(field("bindPort"), "80a");
+    await page.click(at("save"));
+    await calm();
+    check("tunnels: a text is not a port", page.text('[data-tunnels-error="bind"]').includes("1 to 65535") && page.value(field("bindPort")) === "80a", page.text('[data-tunnels-error="bind"]'));
+    await page.fill(field("bindPort"), "5432");
+    check("tunnels: a port another tunnel has is mentioned at once", page.text(at("neighbour")).includes("“Database”"), page.text(at("neighbour")));
+    await page.click('[data-section="overview"]');
+    check("tunnels: the section does not change behind an open form", page.count(at("form")) === 1);
+    await page.click(at("cancel"));
+    check("tunnels: what was typed is not dropped without asking", page.count('[data-shell="confirm-no"]') === 1);
+    await no();
+    check("tunnels: and it is still there", page.value(field("name")) === "Admin panel");
+
+    // Порт для других компьютеров — только с согласия.
+    const saves = sent("save_tunnel");
+    await page.fill(field("bindPort"), "9000");
+    await page.fill(field("bindHost"), "0.0.0.0");
+    await page.fill(field("targetHost"), "10.0.0.5");
+    await page.fill(field("targetPort"), "443");
+    await page.click(at("save-start"));
+    await no();
+    await calm();
+    check("tunnels: without consent an open port is not saved", sent("save_tunnel") === saves && page.count(at("form")) === 1 && page.value(field("targetHost")) === "10.0.0.5");
+    await page.click(at("save-start"));
+    await yes();
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("tunnels: a saved tunnel is chosen and started", page.text(at("selected")) === "Admin panel" && fact("state").startsWith("running") && page.text(at("open")).includes("Other computers"), fact("state"));
+
+    // Прокси другим компьютерам не открывается вовсе.
+    await page.click(at("add"));
+    await page.click('[data-tunnels-kind="socks"]');
+    check("tunnels: a proxy has no target", page.count(field("targetHost")) === 0);
+    await page.fill(field("name"), "Open proxy");
+    await page.fill(field("bindHost"), "0.0.0.0");
+    await page.fill(field("bindPort"), "1081");
+    await page.click(at("save"));
+    await calm();
+    check("tunnels: a proxy is never opened to others", page.text('[data-tunnels-error="bind"]').includes("no password") && page.count('[data-shell="confirm-yes"]') === 0, page.text('[data-tunnels-error="bind"]'));
+    await page.click(at("cancel"));
+    await yes();
+
+    // Правка работающего туннеля запускает его заново.
+    await pick("t1");
+    await page.click(at("edit"));
+    check("tunnels: a running tunnel can only be saved with a restart", page.count(at("save")) === 0 && page.text(at("save-start")).includes("restart"), page.text(at("save-start")));
+    await page.fill(field("targetPort"), "5433");
+    const starts = sent("start_tunnel");
+    await page.click(at("save-start"));
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("tunnels: the change is in force", sent("start_tunnel") === starts + 1 && fact("target") === "127.0.0.1:5433", fact("target"));
+
+    // Туннель упал, пока пользователь занят другим.
+    await page.click('[data-section="sockets"]');
+    await until(() => page.count("[data-sockets-row]") > 0, "the ports");
+    await calm();
+    server.setTunnel("t3", { status: "failed", failure: server.tunnelFailure("needsUser") });
+    await pause(60);
+    if (page.count('[data-shell="operation-list"]') === 0) await page.click('[data-shell="operations"]');
+    check("tunnels: a tunnel that fell behind the user's back is reported", page.texts("[data-result]").join(" ").includes("“Preview” stopped"), page.texts("[data-result]").join(" "));
+    await page.click('[data-shell="close-operations"]');
+
+    // Туннель к порту сервера — из «Портов», для TCP.
+    await page.click('[data-sockets-row="53 UDP"]');
+    check("tunnels: a UDP port has no way into a tunnel", page.count('[data-sockets="open-tunnel"]') === 0);
+    await page.click('[data-sockets-row="80 TCP"]');
+    await page.click('[data-sockets="open-tunnel"]');
+    await until(() => page.count(at("form")) === 1, "the form of the new tunnel");
+    check("tunnels: the port of the server is already the target", page.value(field("targetHost")) === "127.0.0.1" && page.value(field("targetPort")) === "80" && page.value(field("bindPort")) === "8080", page.value(field("bindPort")));
+    await page.click(at("cancel"));
+    check("tunnels: nothing is created without consent", page.count(at("form")) === 0 && server.tunnels.length === 4, String(server.tunnels.length));
+
+    // Удаление и остановка.
+    await pick("t1");
+    await page.click(at("remove"));
+    await no();
+    check("tunnels: a refusal to delete changes nothing", server.tunnels.length === 4);
+    await page.click(at("stop"));
+    await calm();
+    check("tunnels: a stopped tunnel can be started again", fact("state") === "stopped" && page.count(at("start")) === 1, fact("state"));
+    server.next.delete_tunnel = () => { throw { kind: "message", message: "disk is full" }; };
+    await page.click(at("remove"));
+    await yes();
+    await calm();
+    check("tunnels: a failed deletion is told and the tunnel stays", page.text(at("notice")).includes("disk is full") && page.count(row("t1")) === 1, page.text(at("notice")));
+    await page.click(at("dismiss-notice"));
+    await page.click(at("remove"));
+    await yes();
+    await calm();
+    check("tunnels: a deleted tunnel is gone", page.count(row("t1")) === 0 && page.count(at("selection")) === 0, names());
+
+    // Закрытие вкладки остановит туннель, и об этом спрашивают.
+    await page.click('[data-tab="s1"] .close');
+    check("tunnels: closing the tab names the tunnels it would stop", page.text("[data-shell=confirm]").includes("Admin panel"), page.text("[data-shell=confirm]"));
+    await no();
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("none")) === 1, "the second server");
+    check("tunnels: the second server has its own tunnels", page.count("[data-tunnels-row]") === 0 && page.text(at("none")).includes("SOCKS5"));
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

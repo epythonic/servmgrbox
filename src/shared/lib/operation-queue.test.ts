@@ -58,8 +58,9 @@ describe("command kinds", () => {
     expect(kindOf("run_package_change")).toBe("long");
   });
 
-  it("keeps out a command that only starts background work and names no server", () => {
-    expect(isRemoteCommand("start_tunnel")).toBe(false);
+  it("keeps out a command that never leaves this computer", () => {
+    expect(isRemoteCommand("stop_tunnel")).toBe(false);
+    expect(kindOf("start_tunnel")).toBe("read");
   });
 
   it("never calls a changing command a read", () => {

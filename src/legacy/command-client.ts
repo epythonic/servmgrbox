@@ -86,6 +86,7 @@ export const remoteOperationLabels = {
   run_saved_command: "Running the saved command…",
   read_sockets: "Reading ports and connections…",
   read_socket_owners: "Reading the programs of open ports…",
+  start_tunnel: "Starting the tunnel…",
 } as const satisfies Record<RemoteCommand, string>;
 
 /**

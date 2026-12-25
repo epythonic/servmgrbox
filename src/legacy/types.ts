@@ -1,11 +1,11 @@
 /** Состояние навигации и показа старых экранов. Бэкенд об этих типах не знает. */
 import type { RemoteCommand } from "../shared/lib/operation-queue";
 
-export type View = "terminal" | "processes" | "disk" | "logs" | "administration" | "commands" | "tunnels";
+export type View = "terminal" | "processes" | "disk" | "logs" | "administration" | "commands";
 export type DiskTab = "mounts" | "files" | "dirs" | "docker" | "varlog";
 export type AdministrationTab = "security" | "actions";
-export type ServerToolTab = AdministrationTab | "commands" | "tunnels";
-export type ModalKind = "server" | "input-prompt" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "user" | "user-password" | "command" | "tunnel" | null;
+export type ServerToolTab = AdministrationTab | "commands";
+export type ModalKind = "server" | "input-prompt" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "user" | "user-password" | "command" | null;
 export type MasterPasswordPromptMode = "setup" | "unlock";
 
 export type { HostKeyMismatch, HostKeyUnknown } from "../shared/lib/question-gate";

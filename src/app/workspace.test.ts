@@ -6,6 +6,7 @@ import { connectLegacy, legacy, publish, reportConnectionClosed, reportOpenFolde
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { useServices } from "@/features/services/store";
+import { useTunnels } from "@/features/tunnels/store";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
@@ -204,6 +205,8 @@ describe("workspace", () => {
     useServices().setFilter("a", "failed");
     workspace.openSection("services", { kind: "services", query: "nginx.service" });
     expect(useServices().stateOf("a")).toMatchObject({ filter: "all", query: "nginx.service" });
+    workspace.openSection("tunnels", { kind: "tunnel", host: "127.0.0.1", port: 5432 });
+    expect(useTunnels().takeProposal("a")).toEqual({ host: "127.0.0.1", port: 5432 });
     const release = holdNavigation();
     workspace.openSection("containers", { kind: "containers", query: "other" });
     release();
@@ -270,6 +273,20 @@ describe("workspace", () => {
     expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
     expect(commands.disconnect).toHaveBeenCalledWith("b");
     expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["a", "c"]);
+  });
+
+  it("asks before closing a tab whose server keeps a tunnel", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("b");
+    useTunnels().apply({ id: "db-tunnel", serverId: "b", revision: 1, state: { status: "running", since: 0, connections: 2, listens: null, narrowed: false, lastRefusal: null } });
+    const staying = workspace.closeTab("b");
+    await nextTick();
+    expect(openConfirm.value?.text).toHaveLength(1);
+    expect(openConfirm.value?.text[0]).toContain("db-tunnel");
+    openConfirm.value?.answer(false);
+    await expect(staying).resolves.toBe(false);
+    // Туннель другого сервера закрытию вкладки не мешает.
+    await expect(workspace.closeTab("a")).resolves.toBe(true);
   });
 
   it("asks before disconnecting from a server with unfinished work", async () => {

@@ -5,7 +5,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Listener, SocketList, SocketPeer, SocketProgram } from "@/shared/api/models";
 import { setLanguage } from "@/shared/i18n";
-import { endpoint, holderText, isWide, knowledgeOf, needsOwners, portTitle, rowNamed, rowsOf, scopeText, serviceOf, titleOfKey, unlisted, visiblePeers, visibleRows, type PortRow, type ProgramKnowledge } from "./sockets";
+import { endpoint, holderText, isWide, knowledgeOf, needsOwners, portTitle, reachableAddress, rowNamed, rowsOf, scopeText, serviceOf, titleOfKey, unlisted, visiblePeers, visibleRows, type PortRow, type ProgramKnowledge } from "./sockets";
 
 /** Открытый порт; номер сокета складывается из адреса и порта. */
 function listener(address: string, port: number, change: Partial<Listener> = {}): Listener {
@@ -64,6 +64,17 @@ describe("addresses in words", () => {
     expect(endpoint(peer("fd00::1", 1, { port: 443 }))).toBe("[fd00::1]:443");
     expect(endpoint(peer("10.0.0.1", 1, { port: 443 }))).toBe("10.0.0.1:443");
     expect(endpoint(peer("fd00::1", 1))).toBe("fd00::1");
+  });
+});
+
+describe("target of a tunnel", () => {
+  it("is an address the server itself can reach", () => {
+    const address = (...addresses: string[]): string | null => reachableAddress(only(found(addresses.map((host) => listener(host, 80)))));
+    expect(address("0.0.0.0", "::")).toBe("127.0.0.1");
+    expect(address("::")).toBe("::1");
+    expect(address("192.168.1.5", "127.0.0.53")).toBe("127.0.0.53");
+    expect(address("192.168.1.5")).toBe("192.168.1.5");
+    expect(reachableAddress(only(found([listener("0.0.0.0", 53, { protocol: "udp" })])))).toBeNull();
   });
 });
 

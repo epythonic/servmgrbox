@@ -229,6 +229,19 @@ export function serviceOf({ units }: PortRow): string | null {
   return units.find(({ name, user }) => !user && name.endsWith(".service"))?.name ?? null;
 }
 
+/**
+ * Адрес, к которому серверу подключаться, чтобы попасть на этот порт; `null` у
+ * UDP: туннели SSH его не передают. Порт на всех адресах доступен и по
+ * локальному, а тот, что ждёт только на `::`, — наверняка лишь по `::1`.
+ */
+export function reachableAddress({ protocol, listeners }: PortRow): string | null {
+  if (protocol === "udp") return null;
+  const addresses = listeners.map(({ address }) => address);
+  if (addresses.includes("0.0.0.0")) return "127.0.0.1";
+  if (addresses.includes("::")) return "::1";
+  return addresses.find((address) => address.startsWith("127.")) ?? addresses[0] ?? null;
+}
+
 /** Адрес с портом: IPv6 берётся в скобки. */
 export function endpoint({ address, port }: SocketPeer): string {
   if (port === null) return address;

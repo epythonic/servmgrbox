@@ -1006,6 +1006,91 @@ export interface PackageFailure {
   detail: string;
 }
 
+/**
+ * Куда ведёт туннель: `local` — порт этого компьютера к цели, видной с сервера;
+ * `remote` — порт сервера к цели, видной с этого компьютера; `socks` — прокси,
+ * где цель называет программа.
+ */
+export type TunnelKind = "local" | "remote" | "socks";
+
+/** Сохранённый туннель. */
+export interface TunnelConfig {
+  id: string;
+  serverId: string;
+  name: string;
+  kind: TunnelKind;
+  /** Где принимаются соединения: на этом компьютере, у обратного — на сервере. */
+  bindHost: string;
+  bindPort: number;
+  /** Цель; у прокси пуста. */
+  targetHost: string;
+  targetPort: number;
+}
+
+/** Поля формы туннеля; у нового нет `id`. */
+export type TunnelInput = Omit<TunnelConfig, "id"> & { id: string | null };
+
+/** Почему туннелем нельзя пользоваться. */
+export type TunnelReason =
+  | "empty" | "badPort" | "badHost" | "notLoopback" | "portBusy" | "portForbidden" | "addressUnknown" | "notListening"
+  | "remoteRefused" | "widerThanAsked" | "connection" | "lost" | "needsUser" | "stillStopping" | "other";
+
+/** Поле формы, к которому относится отказ. */
+export type TunnelField = "name" | "bindHost" | "bindPort" | "targetHost" | "targetPort";
+
+/** Отказ туннеля. */
+export interface TunnelFailure {
+  reason: TunnelReason;
+  /** Поле, которое надо исправить; `null`, если дело не в форме. */
+  field: TunnelField | null;
+  /** Адрес, на который указывает причина; пусто, если его нет. */
+  target: string;
+  /** Сообщение системы или сервера как есть; пусто, если его нет. */
+  detail: string;
+  /** На каком шаге прервалось подключение к серверу. */
+  connection: Omit<ConnectionFailure, "kind"> | null;
+}
+
+/** Последнее несостоявшееся соединение туннеля. */
+export interface TunnelRefusal {
+  /** Когда, в миллисекундах от 1970 года. */
+  at: number;
+  target: string;
+  /**
+   * `forbidden` — пересылку запрещает sshd; `unreachable` — сервер не смог
+   * подключиться к цели; `silent` — ответа о цели нет; `local` — не отвечает
+   * цель на этом компьютере.
+   */
+  reason: "forbidden" | "unreachable" | "silent" | "local";
+  detail: string;
+}
+
+/** Можно ли пользоваться туннелем. */
+export type TunnelState =
+  | { status: "stopped" }
+  | { status: "starting" }
+  | {
+    status: "running";
+    since: number;
+    connections: number;
+    /** Адреса, на которых туннель слушает на самом деле; `null` — узнать не удалось. */
+    listens: string[] | null;
+    /** Сервер слушает только у себя, хотя просили шире. */
+    narrowed: boolean;
+    lastRefusal: TunnelRefusal | null;
+  }
+  /** Связь потеряна, попытки продолжаются. */
+  | { status: "reconnecting"; failure: TunnelFailure; retryAt: number }
+  | { status: "failed"; failure: TunnelFailure };
+
+/** Состояние туннеля с номером изменения: больший номер новее. */
+export interface TunnelReport {
+  id: string;
+  serverId: string;
+  revision: number;
+  state: TunnelState;
+}
+
 /** Пускает ли оболочка: `missing` — такой программы на сервере нет. */
 export type ShellState = "login" | "noLogin" | "missing";
 
@@ -1410,8 +1495,6 @@ export type FirewallActionResult =
   | { status: "unverified"; reason: string; rollbackSeconds: number };
 export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
 export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }
-export interface TunnelConfig { id: string; serverId: string; name: string; kind: "local" | "remote" | "socks"; bindHost: string; bindPort: number; targetHost: string; targetPort: number; }
-export interface TunnelStatus { id: string; running: boolean; error?: string; }
 export interface CommandResult { serverId: string; serverName: string; stdout: string; stderr: string; exitCode: number; error?: string; }
 
 /** Вид переводов строки в файле; редактор всегда работает с LF. */

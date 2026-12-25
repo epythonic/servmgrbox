@@ -68,6 +68,8 @@ export const operationKinds = {
   get_disk_snapshot: "read",
   get_disk_varlog: "read",
   start_terminal: "read",
+  // На сервере ничего не меняет, а отмена бросает вход: как и подключение.
+  start_tunnel: "read",
   list_cron_jobs: "read",
   save_cron_job: "action",
   run_cron_action: "action",
