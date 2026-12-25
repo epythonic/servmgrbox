@@ -8,20 +8,18 @@ import { createCommandClient, errorText, OperationCancelledError } from "./comma
 import { failureServer, isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
 import { capabilitiesOf, closeAllSessions, closeSession, disconnectSession, isConnected, openSession, sessionOf } from "../shared/api/sessions";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
-import { connectLegacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved } from "./bridge";
+import { connectLegacy, publish, reportConnectionClosed, reportServerSaved } from "./bridge";
 import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
 import { sectionOf, viewOf } from "./sections";
 import type { SectionId, SectionTarget } from "../shared/sections";
 import { renderErrorView, renderUnsupportedView } from "./static-views";
-import { escapeHtml, formatBytes, formatDate, formatDuration, meter, normalizeLogOutput } from "./format";
-import type { ActionOutput, ActiveOperation, AdministrationTab, DiskTab, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, View } from "./types";
+import { escapeHtml, normalizeLogOutput } from "./format";
+import type { ActionOutput, ActiveOperation, AdministrationTab, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, View } from "./types";
 import type {
   AppStateSnapshot,
   Container,
   ResourceList,
   CredentialStatus,
-  DiskExplorerSnapshot,
-  LargestDirectory,
   ServerCapabilities,
   ServerProfile,
   ServerSaveResult,
@@ -43,7 +41,7 @@ let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConf
 let activeServerId: string | null = null;
 // До первого показа раздела значение ничего не значит: старый код показывает
 // только то, что назвал каркас.
-let activeView: View = "disk";
+let activeView: View = "logs";
 let loading = true;
 let errorMessage = "";
 let modal: ModalKind = null;
@@ -79,10 +77,6 @@ let hostKeyWaiter: Promise<boolean> | null = null;
 let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
 let credentialSettingsError = "";
 let credentialSettingsNotice = "";
-let diskSnapshot: DiskExplorerSnapshot | null = null;
-let diskTab: DiskTab = "mounts";
-let diskVarLog: LargestDirectory[] | null = null;
-let diskVarLogLoading = false;
 /** Имена контейнеров сервера для выбора в «Журналах»; `null` — ещё не прочитаны. */
 let logContainers: string[] | null = null;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
@@ -356,7 +350,6 @@ function renderConnectedContent(): string {
   if (!server) return "";
   const titles: Record<View, [string, string]> = {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
-    disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     logs: ["System logs", "The recent story behind what is happening."],
     administration: ["Administration", "Security posture and maintenance."],
   };
@@ -372,7 +365,6 @@ function renderView(): string {
 function renderViewBody(): string {
   switch (activeView) {
     case "terminal": return renderTerminal();
-    case "disk": return renderDisk();
     case "logs": return renderLogs();
     case "administration": return renderAdministration();
   }
@@ -396,146 +388,6 @@ function renderTerminal(): string {
   const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
   const tabs = activeTerminalTabs();
   return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Command" : "SSH"} session closed` : current.command ? "Command · xterm" : "Interactive SSH · xterm"}</span>${current.closed && !current.once ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
-}
-
-function parentPath(path: string): string { const value = path.replace(/\/$/, ""); const parent = value.slice(0, value.lastIndexOf("/")); return parent || "/"; }
-
-function diskMeterTone(percent: number): "coral" | "amber" | "sage" {
-  if (percent >= 90) return "coral";
-  if (percent >= 80) return "amber";
-  return "sage";
-}
-
-function renderDisk(): string {
-  if (!diskSnapshot) return renderViewLoading();
-  const { mounts, largestFiles, largestDirs, dockerUsage } = diskSnapshot;
-  if (diskTab === "docker" && !dockerUsage) diskTab = "mounts";
-  const tabs = [
-    ["mounts", "Mounts", `${mounts.length}`],
-    ["files", "Largest files", largestFiles.length ? `${largestFiles.length}` : "·"],
-    ["dirs", "Largest directories", largestDirs.length ? `${largestDirs.length}` : "·"],
-    ...(dockerUsage ? [["docker", "Docker disk", ""] as [DiskTab, string, string]] : []),
-    ["varlog", "/var/log", ""],
-  ] as Array<[DiskTab, string, string]>;
-  return `<section class="docker-workspace"><div class="subnav-tabs workspace-tabs container-platform-tabs">${tabs.map(([tab, label, count]) => `<button class="subnav-tab ${diskTab === tab ? "active" : ""}" data-disk-tab="${tab}">${label}${count ? ` <span>${count}</span>` : ""}</button>`).join("")}</div>${renderDiskTab()}</section>`;
-}
-
-function renderDiskTab(): string {
-  if (!diskSnapshot) return "";
-  switch (diskTab) {
-    case "mounts": return renderDiskMounts();
-    case "files": return renderDiskLargestFiles();
-    case "dirs": return renderDiskLargestDirs();
-    case "docker": return diskSnapshot.dockerUsage ? renderDockerDiskPanel(diskSnapshot.dockerUsage) : "";
-    case "varlog": return renderDiskVarLog();
-  }
-}
-
-function renderDiskMounts(): string {
-  const { mounts } = diskSnapshot!;
-  const inodeCell = (mount: (typeof mounts)[number]): string => {
-    if (mount.inodeTotal === undefined || mount.inodeUsed === undefined) return `<td class="muted-text">—</td>`;
-    const percent = mount.inodePercent ?? (mount.inodeTotal ? mount.inodeUsed / mount.inodeTotal * 100 : 0);
-    return `<td><div class="disk-inode-cell"><span class="metric-number ${percent >= 90 ? "hot" : ""}">${percent.toFixed(0)}%</span><small class="muted-text">${formatNumber(mount.inodeUsed)} / ${formatNumber(mount.inodeTotal)}</small></div></td>`;
-  };
-  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Mount overview</div><h2>${mounts.length} mounted filesystem${mounts.length === 1 ? "" : "s"}</h2><p>Sorted by how full each mount is. Inodes appear when the filesystem reports them.</p></div><span class="panel-note">snapshot</span></div>
-    ${mounts.length ? `<div class="table-scroll"><table><thead><tr><th>Mount</th><th>Filesystem</th><th>Usage</th><th>Used</th><th>Available</th><th>Inodes</th></tr></thead><tbody>${mounts.map((mount) => `<tr>
-      <td><div class="process-name wrap-anywhere"><strong title="${escapeHtml(mount.mount)}">${escapeHtml(mount.mount)}</strong><small>${diskMountKind(mount)}</small></div></td>
-      <td class="mono muted-text"><span class="file-path-text">${escapeHtml(mount.filesystem)}</span></td>
-      <td class="disk-usage-cell"><div class="disk-usage-inner">${meter(mount.percent, diskMeterTone(mount.percent))}<strong class="disk-percent ${mount.percent >= 90 ? "hot-text" : ""}">${mount.percent.toFixed(0)}%</strong></div></td>
-      <td class="muted-text">${formatBytes(mount.usedBytes)} <small>of ${formatBytes(mount.totalBytes)}</small></td>
-      <td class="muted-text">${formatBytes(mount.availableBytes)}</td>
-      ${inodeCell(mount)}
-    </tr>`).join("")}</tbody></table></div>` : `<div class="empty-table">Disk usage could not be read on this server.</div>`}
-  </section>`;
-}
-
-function renderDiskLargestFiles(): string {
-  const { largestFiles } = diskSnapshot!;
-  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Largest files</div><h2>${largestFiles.length ? `${largestFiles.length} largest files found` : "No large files reported"}</h2><p>Bounded scan of common high-consumption roots (/var, /opt, /srv, /home, /usr/local), four levels deep. Permission-restricted paths may be missed.</p></div></div>
-    ${largestFiles.length ? `<div class="table-scroll"><table><thead><tr><th>Path</th><th>Size</th><th>Modified</th><th></th></tr></thead><tbody>${largestFiles.map((file) => `<tr>
-      <td class="file-path-cell"><span class="mono file-path-text" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span></td>
-      <td><strong>${formatBytes(file.sizeBytes)}</strong></td>
-      <td class="muted-text">${file.modifiedAt ? formatDate(file.modifiedAt) : "—"}</td>
-      <td><div class="row-actions"><button class="row-action" data-disk-open-path="${escapeHtml(file.path)}" title="Open folder in Files">${icon("folder")}</button></div></td>
-    </tr>`).join("")}</tbody></table></div>` : `<div class="empty-table">No matching files were found in the scanned roots.</div>`}
-  </section>`;
-}
-
-function renderDiskLargestDirs(): string {
-  const { largestDirs } = diskSnapshot!;
-  return `<section class="panel table-panel"><div class="panel-head compact"><div><div class="panel-kicker">Largest directories</div><h2>${largestDirs.length ? `${largestDirs.length} largest directories found` : "No large directories reported"}</h2><p>Disk usage per directory tree, staying on one filesystem and three levels deep.</p></div></div>
-    ${largestDirs.length ? `<div class="table-scroll"><table><thead><tr><th>Path</th><th>Size</th><th>Depth</th><th></th></tr></thead><tbody>${largestDirs.map((dir) => `<tr>
-      <td class="file-path-cell"><span class="mono file-path-text" title="${escapeHtml(dir.path)}">${escapeHtml(dir.path)}</span></td>
-      <td><strong>${formatBytes(dir.sizeBytes)}</strong></td>
-      <td class="muted-text">${dir.depth}</td>
-      <td><div class="row-actions"><button class="row-action" data-disk-open-path="${escapeHtml(dir.path)}" title="Open folder in Files">${icon("folder")}</button></div></td>
-    </tr>`).join("")}</tbody></table></div>` : `<div class="empty-table">No directories over 10 MB were found in the scanned roots.</div>`}
-  </section>`;
-}
-
-function renderDiskVarLog(): string {
-  return `<section class="panel"><div class="panel-head compact"><div><div class="panel-kicker">Log directory</div><h2>/var/log breakdown</h2><p>On-demand view for the classic “why is /var full?” question.</p></div><button class="icon-button" data-disk-varlog title="Reload /var/log usage">${icon("refresh")}</button></div>
-    ${diskVarLogLoading ? `<div class="collection-loading" role="status"><div class="spinner"></div><span>Measuring /var/log…</span></div>` : diskVarLog?.length ? `<div class="varlog-list">${diskVarLog.map((entry) => `<div class="disk-row"><div class="disk-row-name"><span>${icon("folder")}</span><strong title="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}</strong></div><div class="disk-row-meter">${meter(Math.min(100, entry.sizeBytes / Math.max(1, diskVarLog![0].sizeBytes) * 100), "blue")}</div><strong class="disk-percent">${formatBytes(entry.sizeBytes)}</strong></div>`).join("")}</div>` : `<div class="disk-docker-body"><div class="empty-mini">/var/log could not be read or is empty.</div></div>`}
-  </section>`;
-}
-
-function diskMountKind(mount: import("../shared/api/models").DiskMount): string {
-  const fs = mount.filesystem.toLowerCase();
-  if (fs.startsWith("nfs") || fs.includes(":/") || fs.startsWith("cifs") || fs.startsWith("smb")) return "network mount";
-  if (fs.startsWith("tmpfs") || fs.startsWith("devtmpfs") || fs.startsWith("overlay") || fs.startsWith("squashfs")) return "virtual";
-  return "local";
-}
-
-function formatNumber(value: number): string {
-  return new Intl.NumberFormat().format(Math.round(value));
-}
-
-function renderDockerDiskPanel(usage: NonNullable<DiskExplorerSnapshot["dockerUsage"]>): string {
-  const rows = [
-    ["Images", usage.imagesBytes],
-    ["Containers", usage.containersBytes],
-    ["Volumes", usage.volumesBytes],
-    ["Build cache", usage.buildCacheBytes],
-    ...(usage.otherBytes > 0 ? [["Other", usage.otherBytes] as [string, number]] : []),
-  ] as Array<[string, number]>;
-  return `<section class="panel"><div class="panel-head compact"><div><div class="panel-kicker">Container runtime</div><h2>Docker disk usage</h2><p>Reported by docker system df. Reclaimable is what a prune would free.</p></div><button class="button button-quiet small-button" data-disk-open-path="/var/lib/docker" title="Open Docker data root in Files">${icon("folder")} /var/lib/docker</button></div>
-    <div class="disk-docker-body">
-      <div class="disk-stat-cards">${rows.map(([label, bytes]) => `<div class="network-stat"><span class="stat-icon amber">${icon("docker")}</span><div><strong>${formatBytes(bytes)}</strong><span>${label}</span></div></div>`).join("")}</div>
-      <div class="machine-details"><div><span>Total</span><strong>${formatBytes(usage.totalBytes)}</strong></div><div><span>Reclaimable</span><strong>${formatBytes(usage.reclaimableBytes)}</strong></div></div>
-    </div>
-  </section>`;
-}
-
-async function selectDiskTab(tab: DiskTab): Promise<void> {
-  diskTab = tab;
-  errorMessage = "";
-  render();
-  if (tab === "varlog") await ensureDiskVarLog(false);
-}
-
-/// Loads /var/log usage on demand. `force` re-measures even when cached
-/// (the tab's reload button); plain tab switches reuse the cached result.
-async function ensureDiskVarLog(force: boolean): Promise<void> {
-  const serverId = activeServerId;
-  if (!serverId || (diskVarLog && !force) || diskVarLogLoading) return;
-  diskVarLogLoading = true;
-  if (!diskVarLog || force) render();
-  try {
-    const entries = await invokeCommand<LargestDirectory[]>("get_disk_varlog", { serverId });
-    if (activeServerId !== serverId) return;
-    diskVarLog = entries;
-  } catch (error) {
-    setError(error);
-  } finally {
-    diskVarLogLoading = false;
-    if (activeServerId === serverId && activeView === "disk") render();
-  }
-}
-
-/** Просит каркас показать в «Файлах» папку, в которой лежит найденный файл или каталог. */
-function openDiskPathInFiles(path: string): void {
-  if (activeServerId) reportOpenFolder(activeServerId, parentPath(path));
 }
 
 /** Контейнеры сервера в списках выбора журнала. */
@@ -855,7 +707,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-quick-action]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-logs-source], [data-quick-action]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -870,18 +722,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     activeTerminalTabId = target.dataset.terminalTab;
     if (activeServerId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
     render();
-    return;
-  }
-  if (target.dataset.diskVarlog !== undefined) {
-    await ensureDiskVarLog(true);
-    return;
-  }
-  if (target.dataset.diskTab) {
-    await selectDiskTab(target.dataset.diskTab as DiskTab);
-    return;
-  }
-  if (target.dataset.diskOpenPath) {
-    openDiskPathInFiles(target.dataset.diskOpenPath);
     return;
   }
   if (target.dataset.logsSource) {
@@ -1226,8 +1066,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 function clearServerData(): void {
   logContainers = null;
   discoveredLogFiles = [];
-  diskSnapshot = null;
-  diskVarLog = null;
   securitySnapshot = null;
   errorMessage = "";
   logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
@@ -1348,15 +1186,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
     await openSession(serverId);
     if (!viewRequestIsCurrent(serverId, view, version)) return;
     switch (view) {
-      case "disk": {
-        const nextSnapshot = await invokeCommand<DiskExplorerSnapshot>("get_disk_snapshot", { serverId });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        diskSnapshot = nextSnapshot;
-        if (!nextSnapshot.dockerUsage && diskTab === "docker") diskTab = "mounts";
-        diskVarLog = null;
-        diskVarLogLoading = false;
-        break;
-      }
       case "logs": {
         const capabilities = activeCapabilities();
         if (logsViewer.target.source === "system" && !capabilities?.journalctl && !capabilities?.logread) {

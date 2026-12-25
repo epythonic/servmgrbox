@@ -10,6 +10,7 @@ import { useI18n } from "vue-i18n";
 import type { ServerProfile } from "@/shared/api/models";
 import { capabilitiesOf } from "@/shared/api/sessions";
 import { useFormatters } from "@/shared/i18n/format";
+import { fullPercent } from "@/shared/lib/file-systems";
 import { usePolling } from "@/shared/lib/polling";
 import type { SectionId } from "@/shared/sections";
 import AppButton from "@/shared/ui/AppButton.vue";
@@ -21,7 +22,7 @@ import DisksPanel from "./DisksPanel.vue";
 import LoadPanel from "./LoadPanel.vue";
 import MachinePanel from "./MachinePanel.vue";
 import MetricCard from "./MetricCard.vue";
-import { chartSlots, fullDiskPercent, loadShare, pickDisks, refreshPeriodMs, seriesOf } from "./metrics";
+import { chartSlots, loadShare, pickDisks, refreshPeriodMs, seriesOf } from "./metrics";
 import NetworkPanel from "./NetworkPanel.vue";
 import { useOverview } from "./store";
 
@@ -63,7 +64,8 @@ const subtitle = computed(() => [overview.value?.hostname, overview.value?.os].f
 const cores = computed(() => overview.value?.cpu.cores ?? null);
 const memory = computed(() => overview.value?.memory ?? null);
 const swap = computed(() => overview.value?.swap ?? null);
-const rootDisk = computed(() => pickDisks(overview.value?.disks ?? []).root);
+/** Место на диске, смонтированном в «/»; `null` — сервер его не назвал. */
+const rootDisk = computed(() => pickDisks(overview.value?.disks ?? []).root?.space ?? null);
 const load = computed(() => overview.value?.loadAverages?.[0] ?? null);
 const cpuSeries = computed(() => seriesOf(history.value, "cpu"));
 const memorySeries = computed(() => seriesOf(history.value, "memory"));
@@ -114,12 +116,12 @@ const share = computed(() => (load.value === null ? null : loadShare(load.value,
 
         <MetricCard :title="t('overview.disk.title')" :value="rootDisk ? format.percent(rootDisk.percent) : null" data-overview="disk">
           <template v-if="rootDisk" #chart>
-            <MeterBar :share="rootDisk.percent / 100" :tone="rootDisk.percent > fullDiskPercent ? 'warn' : 'normal'" :label="t('overview.disk.meter', { mount: rootDisk.mount })" />
+            <MeterBar :share="rootDisk.percent / 100" :tone="rootDisk.percent > fullPercent ? 'warn' : 'normal'" :label="t('overview.disk.meter', { mount: '/' })" />
           </template>
           <template v-if="rootDisk">
             <span>{{ t("overview.usedOf", { used: format.bytes(rootDisk.usedBytes), total: format.bytes(rootDisk.totalBytes) }) }}</span>
             <span>{{ t("overview.disk.free", { free: format.bytes(rootDisk.availableBytes) }) }}</span>
-            <span v-if="rootDisk.percent > fullDiskPercent" class="warning">{{ t("overview.disk.nearlyFull", { percent: format.percent(fullDiskPercent) }) }}</span>
+            <span v-if="rootDisk.percent > fullPercent" class="warning">{{ t("overview.disk.nearlyFull", { percent: format.percent(fullPercent) }) }}</span>
           </template>
           <span v-else>{{ t("overview.disk.missing") }}</span>
         </MetricCard>

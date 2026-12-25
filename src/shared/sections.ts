@@ -64,6 +64,8 @@ export type SectionTarget =
   | { kind: "containers"; query: string }
   /** Список служб, в котором уже набран поиск. */
   | { kind: "services"; query: string }
+  /** Список процессов, в котором уже набран поиск. */
+  | { kind: "processes"; query: string }
   /** Форма нового локального туннеля, в которой уже названа цель. */
   | { kind: "tunnel"; host: string; port: number }
   /** Папка сервера в разделе «Файлы»; `entry` — имя записи, которую в ней должно быть видно, даже скрытую. */

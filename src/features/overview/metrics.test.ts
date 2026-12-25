@@ -1,6 +1,6 @@
 /** Проверки расчётов обзора: процессор между чтениями, история с разрывами, диски, нагрузка. */
 import { describe, expect, it } from "vitest";
-import type { CpuOverview, DiskUsage } from "@/shared/api/models";
+import type { CpuOverview, FileSystem } from "@/shared/api/models";
 import { appendGap, appendSample, chartSlots, cpuPercent, historyLimit, loadShare, pickDisks, refreshPeriodMs, sampleOf, seriesOf, type Sample } from "./metrics";
 
 /** Процессор со счётчиками и коротким замером. */
@@ -9,8 +9,9 @@ function cpu(busy: number, total: number, percent: number | null = 7): CpuOvervi
 }
 
 /** Файловая система, занятая на столько процентов. */
-function disk(mount: string, percent: number): DiskUsage {
-  return { mount, filesystem: `/dev/${mount}`, usedBytes: percent, availableBytes: 100 - percent, totalBytes: 100, percent };
+function disk(mount: string, percent: number): FileSystem {
+  const space = { usedBytes: percent, availableBytes: 100 - percent, totalBytes: 100, reservedBytes: 0, percent };
+  return { mount, otherMounts: [], source: `/dev/${mount}`, fileSystem: "ext4", kind: "disk", space, inodes: null, silent: false };
 }
 
 /** Точка истории с одним значением для всех величин. */
@@ -100,8 +101,15 @@ describe("disks", () => {
   it("show five fullest of the rest and count the others", () => {
     const many = [disk("/", 10), ...[5, 80, 20, 99, 40, 60, 70].map((percent) => disk(`m${percent}`, percent))];
     const shown = pickDisks(many);
-    expect(shown.others.map((item) => item.percent)).toEqual([99, 80, 70, 60, 40]);
+    expect(shown.others.map((item) => item.space?.percent)).toEqual([99, 80, 70, 60, 40]);
     expect(shown.hidden).toBe(2);
+  });
+
+  it("put a silent one first and one without a size last", () => {
+    const silent = { ...disk("dead", 0), space: null, silent: true };
+    const closed = { ...disk("closed", 0), space: null };
+    const shown = pickDisks([closed, disk("data", 95), silent, { ...silent, mount: "dead2" }]);
+    expect(shown.others.map(({ mount }) => mount)).toEqual(["dead", "dead2", "data", "closed"]);
   });
 
   it("have no system disk when the server did not name one", () => {

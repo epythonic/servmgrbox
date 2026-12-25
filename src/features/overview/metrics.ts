@@ -3,7 +3,7 @@
  * выбор дисков, нагрузка относительно ядер. Чистые функции без Vue и бэкенда.
  * Чего сервер не сообщил, остаётся `null`: нулём неизвестное не заменяется.
  */
-import type { CpuOverview, CpuTicks, DiskUsage, ServerOverview } from "@/shared/api/models";
+import type { CpuOverview, CpuTicks, FileSystem, ServerOverview } from "@/shared/api/models";
 
 /** Как часто обзор перечитывается, пока он на экране. */
 export const refreshPeriodMs = 5000;
@@ -19,8 +19,6 @@ const narrowestChart = 24;
 export function chartSlots(length: number): number {
   return Math.min(historyLimit, Math.max(narrowestChart, length));
 }
-/** Файловая система, занятая больше чем на столько процентов, требует внимания. */
-export const fullDiskPercent = 90;
 /**
  * Между соседними точками прошло больше стольких периодов — значит, чтений в
  * это время не было, и график в этом месте не соединяется.
@@ -106,17 +104,22 @@ export function seriesOf(history: readonly Sample[], metric: Metric): (number | 
 /** Диски для показа: системный и самые заполненные из остальных. */
 export interface ShownDisks {
   /** Файловая система, смонтированная в `/`; `null`, если сервер её не назвал. */
-  root: DiskUsage | null;
-  /** До пяти самых заполненных остальных, по убыванию занятости. */
-  others: DiskUsage[];
+  root: FileSystem | null;
+  /** До пяти остальных: молчащие, за ними самые заполненные. */
+  others: FileSystem[];
   /** Сколько файловых систем не показано. */
   hidden: number;
 }
 
+/** Место в списке: молчащая система важнее любой заполненной, а без размера — последняя. */
+function weight({ silent, space }: FileSystem): number {
+  return silent ? Infinity : (space?.percent ?? -1);
+}
+
 /** Выбирает, какие файловые системы показать. */
-export function pickDisks(disks: readonly DiskUsage[], limit = 5): ShownDisks {
+export function pickDisks(disks: readonly FileSystem[], limit = 5): ShownDisks {
   const root = disks.find((disk) => disk.mount === "/") ?? null;
-  const rest = disks.filter((disk) => disk !== root).sort((left, right) => right.percent - left.percent);
+  const rest = disks.filter((disk) => disk !== root).sort((left, right) => (weight(left) === weight(right) ? 0 : weight(right) - weight(left)));
   return { root, others: rest.slice(0, limit), hidden: Math.max(0, rest.length - limit) };
 }
 

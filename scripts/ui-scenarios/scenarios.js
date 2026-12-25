@@ -462,8 +462,8 @@
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_disk_snapshot = () => { throw error; };
-      await openSection("disk");
+      fake.next.get_security_snapshot = () => { throw error; };
+      await openSection("security");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -483,11 +483,11 @@
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_disk_snapshot = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_security_snapshot = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => $("[data-disk-tab]") && idle(), "the disk usage");
+    await until(() => $(".security-grid") && idle(), "the updates");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -495,7 +495,7 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_disk_snapshot = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_security_snapshot = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
@@ -690,14 +690,6 @@
     await pause(200);
     check("shell: a late answer of one server is not shown on another", !document.body.textContent.includes("only-on-the-first"));
 
-    // Переход внутри старого экрана ведёт за собой дерево.
-    await openSection("disk");
-    await click('[data-disk-tab="files"]');
-    await click("[data-disk-open-path]");
-    await until(folderShown, "the folder the old screen asked for");
-    check("shell: the tree follows a move made inside a screen", section() === "files", section());
-    check("files: the old disk screen opens the folder of what it found", Boolean($('[data-files-part="/var/lib"][aria-current="location"]')) && fake.argsOf("list_remote_folder").at(-1).request.path === "/var/lib", text('[data-files="path"]'));
-
     // Открытый редактор: уйти нельзя, набранное цело.
     await showFiles();
     await openEditor();
@@ -750,12 +742,12 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_disk_snapshot");
-    fake.next.get_disk_snapshot = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("disk");
+    fake.hold("get_security_snapshot");
+    fake.next.get_security_snapshot = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("security");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_disk_snapshot");
+    fake.release("get_security_snapshot");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
@@ -1108,8 +1100,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_disk_snapshot = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("disk");
+    fake.next.get_security_snapshot = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("security");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -1341,6 +1333,9 @@
     check("overview: memory that could not be read is no data, not zero", value("memory") === "no data" && !page.text('[data-overview="memory"]').includes("0\u00a0B of"), page.text('[data-overview="memory"]'));
     check("overview: a server without swap says so", page.text('[data-overview="swap"]').trim() === "No swap", page.text('[data-overview="swap"]'));
     check("overview: an unknown load has no scale and no number", value("load-card") === "no data" && page.count('[data-overview="load"] [role="meter"]') === 0 && page.text('[data-overview="uptime"]') === "no data", page.text('[data-overview="load"]'));
+    server.overviewOf.s1 = { disks: [server.overview.disks[1], { ...server.overview.disks[0], mount: "/mnt/dead", space: null, silent: true }] };
+    await refresh();
+    check("overview: a silent file system is told in words beside the healthy one", page.text('[data-overview-disk="/mnt/dead"] [data-overview="disk-silent"]') === "Does not respond" && page.count('[data-overview-disk="/"]') === 1, page.text('[data-overview="disks"]'));
     server.overviewOf.s1 = { swap: null };
     await refresh();
     check("overview: swap that was not reported is told from no swap", page.text('[data-overview="swap"]').trim() === "Swap: no data", page.text('[data-overview="swap"]'));
@@ -4339,8 +4334,168 @@
     page.close();
   }
 
+  /** «Место на диске»: диски, измерение, дерево, неполнота, удерживаемые файлы, контейнеры. */
+  async function diskScenarios() {
+    const page = await openFrame("disk", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-disk="${name}"]`;
+    const row = (name) => `[data-disk-row="${name}"]`;
+    const entry = (name) => `[data-disk-entry-row="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const mounts = () => page.texts('[data-disk="name"] .text').join();
+    const entries = () => page.texts('[data-disk-entry="name"] .text').join();
+    const cell = (name, column) => flat(`${entry(name)} [data-disk-entry="${column}"]`);
+    const measures = () => server.argsOf("measure_folder");
+    const gaps = () => page.texts(at("gap")).join(" ").replace(/\s+/g, " ");
+
+    // Не прочитано — не «дисков нет».
+    server.next.list_file_systems = () => { throw { kind: "message", message: "<b>df</b> is broken" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("disk: a failed reading is told as text", page.text(at("failed")).includes("<b>df</b>"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("/")) === 1, "the disks");
+    await calm();
+    check("disk: every disk is one row, those in memory are hidden and counted", mounts() === "/,/data,/mnt/dead,/mnt/closed" && flat(at("memory")) === "In memory (1)", `${mounts()} ${flat(at("memory"))}`);
+    check("disk: nothing is measured by itself", measures().length === 0 && page.count(at("invite")) === 1);
+    check("disk: a silent folder and an unknown size are told in words", flat(`${row("/mnt/dead")} ${at("used")}`) === "Does not respond" && flat(`${row("/mnt/closed")} ${at("used")}`) === "no data" && flat(`${row("/data")} ${at("inodes")}`) === "no data", `${flat(row("/mnt/dead"))} ${flat(row("/mnt/closed"))}`);
+    check("disk: the space kept for root is named", flat(at("reserved")).includes("2 GB is kept for root"), flat(at("reserved")));
+    await page.click(at("memory"));
+    check("disk: file systems in memory can be shown", page.count(row("/run")) === 1);
+    await page.click(row("/run"));
+    check("disk: and are not measured", page.count(at("measure")) === 0 && flat(at("details")).includes("take no disk space"), flat(at("details")));
+    await page.click(at("memory"));
+    await page.click(row("/mnt/dead"));
+    check("disk: a silent folder is explained and not measured", page.count(at("measure")) === 0 && flat(at("warning")).includes("did not answer in time"), flat(at("warning")));
+    await page.click(row("/data"));
+    check("disk: a full disk is marked in words", flat(at("warning")).includes("More than 90%"), flat(at("warning")));
+
+    // Измерение идёт, а раздел работает; отмена ничего не портит.
+    await page.click(row("/"));
+    server.hold("measure_folder");
+    await page.click(at("measure"));
+    check("disk: the measuring is told with its folder", flat(at("measuring")).includes("Measuring /.") && page.count(at("cancel")) === 1, flat(at("measuring")));
+    await page.click(at("refresh"));
+    await pause(120);
+    check("disk: the disks are read while a folder is measured", server.argsOf("list_file_systems").length >= 3);
+    await page.click(at("cancel"));
+    server.next.measure_folder = () => { throw { kind: "cancelled", message: "cancelled" }; };
+    server.release("measure_folder");
+    await calm();
+    check("disk: a cancelled measuring leaves no error", page.count(at("measure-failed")) === 0 && page.count(at("result")) === 0 && server.argsOf("cancel_operation").length === 1 && page.count(at("measure")) === 1);
+
+    server.next.measure_folder = () => { throw { kind: "message", message: "the <i>link</i> is lost" }; };
+    await page.click(at("measure"));
+    await calm();
+    check("disk: a failure names the folder", page.text(at("measure-failed")).includes("/ was not measured") && page.text(at("measure-failed")).includes("<i>link</i>"), page.text(at("measure-failed")));
+
+    // Результат.
+    await page.click(at("measure"));
+    await until(() => page.count(at("result")) === 1, "the result");
+    await calm();
+    check("disk: the server is told how much to expect", measures().at(-1).folder === "/" && measures().at(-1).expectedBytes === 30 * 1024 ** 3, JSON.stringify(measures().at(-1)));
+    check("disk: a folder goes from large to small with the rest at the end", entries() === "var,home,swap.img,A name with a line break, starts with “odd”,Small and not shown", entries());
+    check("disk: a sparse file shows what it takes and its length", cell("swap.img", "size") === "2 GB" && flat(entry("swap.img")).includes("length 8 GB"), flat(entry("swap.img")));
+    check("disk: a name with a line break cannot be opened", page.count(`${entry("A name with a line break, starts with “odd”")} [data-disk-entry="open"] button`) === 0 && page.count(`${entry("Small and not shown")} [data-disk-entry="open"] button`) === 0);
+    check("disk: used, found and held are added up and the rest is explained", ["Used 30 GB", "found 22 GB", "held by deleted files 3 GB"].every((part) => flat(at("account")).includes(part)) && flat(at("unexplained")).startsWith("5 GB is not explained") && flat(at("account")).includes("folders that could not be read"), flat(at("account")));
+    check("disk: the unread folders are counted", gaps().includes("2 folders could not be read"), gaps());
+    check("disk: the rights are named", flat(at("rights")).includes("sudo rejected the stored password"), flat(at("rights")));
+
+    // Дерево.
+    await page.click(`${entry("var")} button`);
+    await page.click(`${entry("lib")} button`);
+    check("disk: a click opens a folder, spaces and markup stay as they are", entries() === "two spaces <b>x.bin,Small and not shown" && page.text('[data-disk-entry="name"] .text').startsWith("two  spaces") && page.count(`${at("path")} [aria-current]`) === 1 && page.text(`${at("path")} [aria-current]`) === "lib", `${entries()} ${flat(at("path"))}`);
+    await page.click(at("measure-folder"));
+    await calm();
+    check("disk: a folder is measured again on its own", measures().at(-1).folder === "/var/lib" && measures().at(-1).expectedBytes === 12 * 1024 ** 3 && page.count(at("refreshed")) === 1 && entries() === "left.bin", `${JSON.stringify(measures().at(-1))} ${entries()}`);
+    await page.click('[data-disk-part="/"]');
+    check("disk: and the folders above it follow", cell("var", "size") === "5 GB", cell("var", "size"));
+    server.next.measure_folder = () => ({ status: "noFolder" });
+    await page.click(`${entry("var")} button`);
+    await page.click(`${entry("lib")} button`);
+    await page.click(at("measure-folder"));
+    await calm();
+    check("disk: a folder that is gone leaves the tree", page.text(at("notice")).includes("/var/lib does not exist") && page.text(`${at("path")} [aria-current]`) === "var" && page.count(entry("lib")) === 0, `${page.text(at("notice"))} ${entries()}`);
+    await page.click(at("dismiss-notice"));
+
+    // Файлы и удерживаемые.
+    await page.click(at("measure"));
+    await calm();
+    await page.click('[data-disk-tab="files"]');
+    check("disk: the largest files of every depth are listed", page.texts('[data-disk-file="name"] .text').join() === "/var/lib/two spaces <b>x.bin,/swap.img", page.texts('[data-disk-file="name"] .text').join());
+    await page.click('[data-disk-tab="held"]');
+    check("disk: a deleted file is shown with what holds it", flat('[data-disk-tab="held"]') === "Deleted but open (1)" && flat('[data-disk-held="process"]') === "nginx (80)81" && page.text(at("result")).includes("comes back when the process closes the file"), flat('[data-disk-held="process"]'));
+
+    // Прерванный обход.
+    server.next.measure_folder = () => server.measured("/", { entries: [server.diskEntry("/var/lib/app", 6, "folder"), server.diskEntry("/usr", 3, "folder")], cut: true, capped: true, gap: null, held: [] });
+    await page.click(at("measure"));
+    await calm();
+    await page.click('[data-disk-tab="held"]');
+    check("disk: no deleted files is said in words", page.count(at("no-held")) === 1);
+    await page.click('[data-disk-tab="folders"]');
+    await page.click('[data-disk-part="/"]');
+    check("disk: a walk that was cut says so and gives no size to what it did not finish", gaps().includes("incomplete") && gaps().includes("largest entries") && cell("var", "size") === "not measured in full" && page.count(at("account")) === 0 && page.count(entry("Small and not shown")) === 0, `${gaps()} ${cell("var", "size")}`);
+
+    // Другое место того же диска.
+    await page.click(row("/data"));
+    check("disk: another disk has its own result", page.count(at("result")) === 0 && page.count(at("invite")) === 1);
+    await page.click('[data-disk-place="/srv/data"]');
+    server.next.measure_folder = () => server.measured("/srv/data", { entries: [], whole: false, gap: null, held: [], unread: 0 });
+    await page.click(at("measure"));
+    await calm();
+    check("disk: any place of a disk can be measured", measures().at(-1).folder === "/srv/data" && page.count(at("empty")) === 1, JSON.stringify(measures().at(-1)));
+
+    // Контейнеры.
+    check("disk: the space of containers is read only when asked", server.argsOf("get_container_disk_usage").length === 0);
+    server.next.get_container_disk_usage = () => { throw { kind: "containerFailed", reason: "unavailable", target: "", detail: "docker: not running", container: null }; };
+    await page.click(at("containers-read"));
+    await calm();
+    check("disk: a refusal of Docker is named and the rest works", page.text(at("containers-failed")).includes("docker: not running") && page.count(row("/")) === 1, page.text(at("containers-failed")));
+    await page.click(at("containers-read"));
+    await calm();
+    check("disk: the sizes are the words of the program", flat('[data-disk-usage-row="Images"] [data-disk-usage="size"]') === "1.2GB" && flat('[data-disk-usage-row="Build cache"] [data-disk-usage="count"]') === "no data" && page.text(at("containers-note")).includes("only images without a name"), flat('[data-disk-usage-row="Images"]'));
+    await page.click('[data-disk-usage-row="Images"] button');
+    await until(() => page.count('[data-section="images"][aria-selected=true]') === 1, "the images");
+    check("disk: the images open in their section", true);
+
+    // Переходы в «Процессы» и «Файлы».
+    /** Возвращается в раздел дисков. */
+    const back = async () => { await page.click('[data-section="disk"]'); await until(() => page.count(row("/")) === 1, "the disks again"); await calm(); };
+    await back();
+    await page.click(row("/"));
+    await page.click(at("measure"));
+    await calm();
+    await page.click('[data-disk-tab="held"]');
+    await page.click('[data-disk-process="80"]');
+    await until(() => page.count('[data-processes="search"]') === 1, "the processes");
+    check("disk: the process opens among the processes", page.value('[data-processes="search"]') === "80", page.value('[data-processes="search"]'));
+    await back();
+    check("disk: the result waits while the user is away", page.count(at("result")) === 1);
+    await page.click('[data-disk-tab="files"]');
+    await page.click('[data-disk-file-row="/swap.img"] [data-disk-file="open"] button');
+    await until(() => page.count('[data-files="path"]') === 1, "the files");
+    await calm();
+    check("disk: a file opens in Files, in its folder", server.argsOf("list_remote_folder").at(-1).request.path === "/", JSON.stringify(server.argsOf("list_remote_folder").at(-1).request));
+    await back();
+
+    // Измерение одного сервера не показано у другого.
+    server.hold("measure_folder");
+    await page.click(at("measure"));
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-disk-server="s2"]') === 1 && page.count(row("/")) === 1, "the second server");
+    server.release("measure_folder");
+    await calm();
+    check("disk: another server has no result of the first", page.count(at("result")) === 0 && page.count(at("measuring")) === 0);
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count('[data-disk-server="s1"]') === 1, "the first server");
+    check("disk: which waits on its own tab", page.count(at("result")) === 1 && page.count(at("measuring")) === 0);
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

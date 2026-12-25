@@ -154,6 +154,9 @@ function mark(part: string): Record<string, string> {
     flex: 0 1 auto;
     overflow: hidden;
     text-overflow: ellipsis;
+
+    /* Два пробела подряд — часть имени. */
+    white-space: pre;
   }
 
   .more {

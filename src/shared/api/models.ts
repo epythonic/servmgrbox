@@ -113,13 +113,45 @@ export interface SwapStats {
   percent: number;
 }
 
-export interface DiskUsage {
-  mount: string;
-  filesystem: string;
-  usedBytes: number;
-  availableBytes: number;
+/** Где лежат данные файловой системы; `network` — на другом сервере, `memory` — в оперативной памяти. */
+export type FileSystemKind = "disk" | "network" | "memory";
+
+/** Место на файловой системе. */
+export interface SpaceUsage {
   totalBytes: number;
+  usedBytes: number;
+  /** Доступно обычному пользователю. */
+  availableBytes: number;
+  /** Оставлено для root и служебных данных. */
+  reservedBytes: number;
+  /** Доля занятого, как в `df`: без оставленного для root. */
   percent: number;
+}
+
+/** Сколько файлов файловая система ещё может создать. */
+export interface InodeUsage {
+  total: number;
+  used: number;
+  percent: number;
+}
+
+/** Файловая система сервера: одна запись, сколько бы раз она ни была подключена. */
+export interface FileSystem {
+  /** Главное место подключения. */
+  mount: string;
+  /** Остальные папки, где она подключена. */
+  otherMounts: string[];
+  /** Устройство или папка на другом сервере. */
+  source: string;
+  /** Вид, как его называет ядро: `ext4`, `btrfs`, `nfs4`. */
+  fileSystem: string;
+  kind: FileSystemKind;
+  /** `null` — сервер размера не сообщил. */
+  space: SpaceUsage | null;
+  /** `null` — файловая система inode не считает. */
+  inodes: InodeUsage | null;
+  /** Не ответила в срок. */
+  silent: boolean;
 }
 
 /**
@@ -166,52 +198,105 @@ export interface ServerOverview {
   memory: MemoryStats | null;
   /** `null` — сведений нет; нулевой объём — подкачка не настроена. */
   swap: SwapStats | null;
-  disks: DiskUsage[];
+  disks: FileSystem[];
   uptimeSeconds: number | null;
   /** Средняя нагрузка за 1, 5 и 15 минут. */
   loadAverages: [number, number, number] | null;
   interfaces: OverviewInterface[];
 }
 
-export interface DiskMount {
-  mount: string;
-  filesystem: string;
-  usedBytes: number;
-  availableBytes: number;
-  totalBytes: number;
-  percent: number;
-  inodeUsed?: number;
-  inodeTotal?: number;
-  inodePercent?: number;
-}
+/** Что занимает место; `other` — ни файл, ни папка, или сервер вида не сообщил. */
+export type DiskEntryKind = "folder" | "file" | "other";
 
-export interface LargestFile {
+/** Папка или файл и занятое ими место. */
+export interface DiskEntry {
   path: string;
-  sizeBytes: number;
-  modifiedAt?: number;
+  /** Занятое место; у папки — вместе с содержимым. */
+  bytes: number;
+  kind: DiskEntryKind;
+  /** Секунды эпохи Unix; `null`, если запись исчезла после обхода. */
+  modifiedAt: number | null;
+  /** Длина файла: у разреженного она больше занятого места. */
+  lengthBytes: number | null;
 }
 
-export interface LargestDirectory {
+/** Запись, в имени которой есть перевод строки. */
+export interface UnnamedEntry {
+  /** Папка, где она лежит. */
+  folder: string;
+  /** Путь до перевода строки; он не настоящий. */
+  beginning: string;
+  bytes: number;
+}
+
+/** Процесс, который держит удалённый файл. */
+export interface HeldProcess {
+  pid: number;
+  name: string | null;
+}
+
+/** Удалённый файл, место которого ещё занято. */
+export interface HeldFile {
+  /** Путь до удаления. */
   path: string;
-  sizeBytes: number;
-  depth: number;
+  bytes: number;
+  /** Место подключения его диска; `null`, если соединению его не видно. */
+  mount: string | null;
+  processes: HeldProcess[];
 }
 
-export interface DockerDiskUsage {
-  imagesBytes: number;
-  containersBytes: number;
-  volumesBytes: number;
-  buildCacheBytes: number;
-  otherBytes: number;
-  totalBytes: number;
-  reclaimableBytes: number;
+/** Почему измерение шло с правами пользователя, а не root. */
+export interface MeasureGap {
+  reason: "needsRoot" | "passwordMissing" | "passwordRejected";
+  detail: string;
 }
 
-export interface DiskExplorerSnapshot {
-  mounts: DiskMount[];
-  largestFiles: LargestFile[];
-  largestDirs: LargestDirectory[];
-  dockerUsage?: DockerDiskUsage;
+/** Чем занята папка: самое большое в ней и чего измерить не удалось. */
+export interface DiskMeasurement {
+  folder: string;
+  /** Папки и файлы от больших к меньшим; мелких здесь нет. */
+  entries: DiskEntry[];
+  unnamed: UnnamedEntry[];
+  /** Сколько файлов и папок обойдено. */
+  walked: number;
+  /** Сколько папок не прочитано. */
+  unread: number;
+  /** Обход прерван по сроку: чего в нём нет, то не измерено. */
+  cut: boolean;
+  /** Записей было больше, чем показано. */
+  capped: boolean;
+  /** Измерена вся файловая система, и найденное можно сверить с занятым. */
+  whole: boolean;
+  /** Вид файловой системы, если папка — место подключения. */
+  fileSystem: string | null;
+  /** Занято на файловой системе после обхода. */
+  usedBytes: number | null;
+  /** Удалённые файлы, которые держат процессы, со всех дисков сервера. */
+  held: HeldFile[];
+  /** `null` — обход шёл от root. */
+  gap: MeasureGap | null;
+}
+
+/** Ответ на измерение; `noFolder` — папки нет, или войти в неё нельзя. */
+export type MeasureOutcome = { status: "measured"; measurement: DiskMeasurement } | { status: "noFolder" };
+
+/** Образы, контейнеры, тома или кэш сборки словами программы контейнеров. */
+export interface ContainerUsageKind {
+  /** Название вида, как его пишет программа: `Images`, `Local Volumes`. */
+  name: string;
+  count: number | null;
+  /** Сколько из них используется. */
+  active: number | null;
+  /** Округлённый размер, например `1.2GB`. */
+  size: string;
+  reclaimable: string;
+}
+
+/** Место, занятое контейнерами. */
+export interface ContainerDiskUsage {
+  /** `docker` или `podman`. */
+  program: string;
+  kinds: ContainerUsageKind[];
 }
 
 /**

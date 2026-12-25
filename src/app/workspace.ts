@@ -10,9 +10,10 @@ import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
+import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
-import { legacy, onConnectionClosed, onOpenFolder, onServerSaved, useLegacy } from "@/legacy/bridge";
+import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
 import { navigationHeld } from "@/shared/lib/navigation-lock";
@@ -120,7 +121,8 @@ export const useWorkspace = defineStore("workspace", () => {
     } else if (inside.kind === "services") {
       useServices().setFilter(serverId, "all");
       useServices().search(serverId, inside.query);
-    } else if (inside.kind === "tunnel") useTunnels().propose(serverId, { host: inside.host, port: inside.port });
+    } else if (inside.kind === "processes") useProcesses().show(serverId, { query: inside.query });
+    else if (inside.kind === "tunnel") useTunnels().propose(serverId, { host: inside.host, port: inside.port });
   }
 
   /** Открывает вкладку сервера, если её ещё нет, и переходит на неё без подключения. */
@@ -290,8 +292,6 @@ export const useWorkspace = defineStore("workspace", () => {
       setOpened(serverId, false);
       dropQueuedOperations(serverId);
     });
-    // Старый экран просит показать папку: хранилище запоминает её, а читает экран, когда появится.
-    onOpenFolder((serverId, path) => { go(serverId, "files", { kind: "folder", path }); });
     // Прочитанное состояние не нужно тут же записывать обратно.
     await nextTick();
     restored.value = true;

@@ -15,6 +15,11 @@
  */
 (() => {
   const now = new Date().toISOString();
+  /** Файловая система с этими занятыми и доступными гигабайтами. */
+  const fileSystem = (mount, source, used, available) => ({
+    mount, otherMounts: [], source, fileSystem: "ext4", kind: "disk", silent: false, inodes: { total: 1000000, used: 120000, percent: 12 },
+    space: { totalBytes: (used + available) * 1024 ** 3, usedBytes: used * 1024 ** 3, availableBytes: available * 1024 ** 3, reservedBytes: 0, percent: (used / (used + available)) * 100 },
+  });
   const fake = {
     /** Все вызовы команд по порядку. */
     calls: [],
@@ -60,6 +65,16 @@
     /** Сохранённые команды и то, чем они кончаются на «сервере», по имени; чего здесь нет, то выполнено. */
     commands: [],
     /** Ответ чтения процессов и сведения о них по номеру. */
+    /** Файловые системы, измерения по папкам и место контейнеров. */
+    disk: {
+      systems: [fileSystem("/", "/dev/sda2", 18, 22)],
+      measured: {},
+      containers: { program: "docker", kinds: [
+        { name: "Images", count: 12, active: 3, size: "1.2GB", reclaimable: "900MB (75%)" },
+        { name: "Containers", count: 5, active: 3, size: "4.1MB", reclaimable: "0B (0%)" },
+        { name: "Build Cache", count: null, active: null, size: "300MB", reclaimable: "300MB" },
+      ] },
+    },
     processes: { processes: [], uptimeSeconds: 1000, earlierUptimeSeconds: null, ticksPerSecond: 100, cores: 4, memoryTotalBytes: 8 * 1024 ** 3, ownOnly: false },
     processDetails: {},
     commandRuns: {},
@@ -116,9 +131,9 @@
       memory: { usedBytes: 3 * 1024 ** 3, freeBytes: 5 * 1024 ** 3, totalBytes: 8 * 1024 ** 3, percent: 37.5 },
       swap: { usedBytes: 0, totalBytes: 2 * 1024 ** 3, percent: 0 },
       disks: [
-        { mount: "/boot", filesystem: "/dev/sda1", usedBytes: 200 * 1024 ** 2, availableBytes: 300 * 1024 ** 2, totalBytes: 500 * 1024 ** 2, percent: 40 },
-        { mount: "/", filesystem: "/dev/sda2", usedBytes: 18 * 1024 ** 3, availableBytes: 22 * 1024 ** 3, totalBytes: 40 * 1024 ** 3, percent: 45 },
-        { mount: "/data", filesystem: "/dev/sdb1", usedBytes: 95 * 1024 ** 3, availableBytes: 5 * 1024 ** 3, totalBytes: 100 * 1024 ** 3, percent: 95 },
+        fileSystem("/boot", "/dev/sda1", 0.2, 0.3),
+        fileSystem("/", "/dev/sda2", 18, 22),
+        fileSystem("/data", "/dev/sdb1", 95, 5),
       ],
       uptimeSeconds: 169330,
       loadAverages: [2, 1, 0.5],
@@ -227,6 +242,27 @@
       fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other", ports: ["127.0.0.1:18080->80/tcp"] }];
     },
     /** Процессы: служба, глухой, sshd подключения, поток ядра, зомби и с именем, похожим на разметку. */
+    disk: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "disk" }, { serverId: "s2", section: "disk" }], activeServerId: "s1" };
+      const silent = { space: null, inodes: null, kind: "network" };
+      fake.disk.systems = [
+        { ...fileSystem("/", "/dev/sda2", 30, 8), space: { totalBytes: 40 * 1024 ** 3, usedBytes: 30 * 1024 ** 3, availableBytes: 8 * 1024 ** 3, reservedBytes: 2 * 1024 ** 3, percent: 79 } },
+        { ...fileSystem("/data", "/dev/sdb1", 95, 5), otherMounts: ["/srv/data"], fileSystem: "btrfs", inodes: null },
+        { ...fileSystem("/mnt/dead", "files:/srv", 0, 0), ...silent, fileSystem: "nfs4", silent: true },
+        { ...fileSystem("/mnt/closed", "me@there:/", 0, 0), ...silent, fileSystem: "fuse.sshfs" },
+        { ...fileSystem("/run", "tmpfs", 0.1, 0.9), fileSystem: "tmpfs", kind: "memory" },
+      ];
+      fake.disk.measured = {
+        "/": () => fake.measured("/", {
+          entries: [
+            fake.diskEntry("/", 22, "folder"), fake.diskEntry("/var", 13, "folder"), fake.diskEntry("/var/lib", 12, "folder"),
+            fake.diskEntry("/var/lib/two  spaces <b>x.bin", 10, "file"), fake.diskEntry("/home", 5, "folder"), { ...fake.diskEntry("/swap.img", 2, "file"), lengthBytes: 8 * 1024 ** 3 },
+          ],
+          unnamed: [{ folder: "/", beginning: "/odd", bytes: 1024 ** 3 }],
+        }),
+        "/var/lib": () => fake.measured("/var/lib", { entries: [fake.diskEntry("/var/lib", 4, "folder"), fake.diskEntry("/var/lib/left.bin", 4, "file")], whole: false }),
+      };
+    },
     processes: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "processes" }, { serverId: "s2", section: "processes" }], activeServerId: "s1" };
       fake.processes.processes = [
@@ -582,6 +618,18 @@
   };
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
+  /** Запись измерения: размер в гигабайтах. */
+  fake.diskEntry = (path, gigabytes, kind) => ({ path, bytes: gigabytes * 1024 ** 3, kind, modifiedAt: 1798000000, lengthBytes: kind === "file" ? gigabytes * 1024 ** 3 : 4096 });
+  /** Удачное измерение папки; занято 30 ГБ, две папки закрыты, один файл удалён, но открыт. */
+  fake.measured = (folder, change = {}) => ({
+    status: "measured",
+    measurement: {
+      folder, entries: [], unnamed: [], walked: 120345, unread: 2, cut: false, capped: false, whole: true, fileSystem: "ext4", usedBytes: 30 * 1024 ** 3,
+      held: [{ path: "/var/log/nginx/access.log", bytes: 3 * 1024 ** 3, mount: "/", processes: [{ pid: 80, name: "nginx" }, { pid: 81, name: null }] }],
+      gap: { reason: "passwordRejected", detail: "" },
+      ...change,
+    },
+  });
   // Начальное состояние собирается помощниками, поэтому задаётся после них.
   seeds[new URLSearchParams(location.search).get("seed")]?.();
 
@@ -800,7 +848,10 @@
       return { outcome: { status: "finished", exitCode: 0, background: 0 }, output: `output of ${command} on ${serverId}\n`, dropped: 0, ...fake.commandRuns[name] };
     },
     get_terminal_command: ({ command, asRoot }) => (asRoot ? `sudo sh -c '${command}'` : command),
-    get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),
+    list_file_systems: () => structuredClone(fake.disk.systems),
+    measure_folder: ({ folder }) => (fake.disk.measured[folder]?.() ?? fake.measured(folder)),
+    get_container_disk_usage: () => structuredClone(fake.disk.containers),
+    get_security_snapshot: () => ({ updates: 3, securityUpdates: 1, rebootRequired: false, kernelVersion: "6.1.0", containerUpdateAvailable: false, packageUpdatesAvailable: true }),
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,
     start_log_stream: ({ request }) => ({ sessionId: request.sessionId }),

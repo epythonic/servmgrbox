@@ -2,9 +2,10 @@
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectLegacy, legacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
+import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
+import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
@@ -177,22 +178,6 @@ describe("workspace", () => {
     expect(workspace.active?.serverId).toBe("b");
   });
 
-  it("shows the folder an old screen asked for in the files screen of the shell", async () => {
-    const workspace = await start(threeTabs);
-    workspace.connect("a");
-    await openSession("a");
-    workspace.openSection("disk");
-    reportOpenFolder("a", "/var/lib/docker");
-    expect(workspace.active).toEqual({ serverId: "a", section: "files" });
-    expect(useFiles().stateOf("a").path).toBe("/var/lib/docker");
-    // При открытом окне экрана просьба не выполняется.
-    const release = holdNavigation();
-    workspace.openSection("disk");
-    reportOpenFolder("a", "/etc");
-    expect(useFiles().stateOf("a").path).toBe("/var/lib/docker");
-    release();
-  });
-
   it("prepares a screen of the shell for what it was asked to show, and not when it may not leave", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("a");
@@ -207,6 +192,8 @@ describe("workspace", () => {
     expect(useServices().stateOf("a")).toMatchObject({ filter: "all", query: "nginx.service" });
     workspace.openSection("tunnels", { kind: "tunnel", host: "127.0.0.1", port: 5432 });
     expect(useTunnels().takeProposal("a")).toEqual({ host: "127.0.0.1", port: 5432 });
+    workspace.openSection("processes", { kind: "processes", query: "4120" });
+    expect(useProcesses().stateOf("a").query).toBe("4120");
     const release = holdNavigation();
     workspace.openSection("containers", { kind: "containers", query: "other" });
     release();

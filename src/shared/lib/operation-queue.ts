@@ -66,8 +66,10 @@ export const operationKinds = {
   write_remote_file: "action",
   upload_path: "long",
   download_path: "long",
-  get_disk_snapshot: "read",
-  get_disk_varlog: "read",
+  list_file_systems: "read",
+  // На сервере ничего не меняют, но идут минутами: им нужно второе соединение.
+  measure_folder: "long",
+  get_container_disk_usage: "long",
   start_terminal: "read",
   // На сервере ничего не меняет, а отмена бросает вход: как и подключение.
   start_tunnel: "read",
@@ -147,6 +149,8 @@ const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
   "delete_account_group",
   "run_package_change",
   "run_saved_command",
+  "measure_folder",
+  "get_container_disk_usage",
 ]);
 
 /** Аргументы команды в том виде, в каком их получает бэкенд. */
