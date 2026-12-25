@@ -13,9 +13,11 @@ const USUAL_TICKS: u32 = 100;
 /// Сколько знаков имени хранит ядро; более длинное оно обрезает.
 const KERNEL_NAME: usize = 15;
 
-/// Состояние по букве ядра.
-fn state(letter: &str) -> ProcessState {
+/// Состояние по букве ядра. Она относится к главному потоку: пока работают
+/// остальные, процесс жив, хотя ядро и пишет Z.
+fn state(letter: &str, threads: u32) -> ProcessState {
     match letter {
+        "Z" if threads > 1 => ProcessState::Headless,
         "R" => ProcessState::Running,
         "S" => ProcessState::Sleeping,
         "D" => ProcessState::Waiting,
@@ -183,7 +185,7 @@ pub(super) fn list(output: &str, mark: &str) -> Option<ProcessList> {
                 command: raw.and_then(|raw| readable(raw)),
                 user_id,
                 user: users.get(&user_id).map(|name| name.to_string()),
-                state: state(one.state),
+                state: state(one.state, one.threads),
                 kernel: one.flags & KERNEL_THREAD != 0,
                 threads: one.threads,
                 cpu_ticks: one.cpu_ticks,
@@ -286,6 +288,14 @@ mod tests {
         assert_eq!((zombie.state, &zombie.user), (ProcessState::Zombie, &None));
         // Закончился между чтениями: в части status его уже нет.
         assert!(list.processes.iter().all(|one| one.pid != 99));
+    }
+
+    /// Зомби — это когда не работает ни один поток, а не только главный.
+    #[test]
+    fn a_process_without_its_main_thread_is_alive() {
+        assert_eq!(state("Z", 1), ProcessState::Zombie);
+        assert_eq!(state("Z", 2), ProcessState::Headless);
+        assert_eq!(state("S", 2), ProcessState::Sleeping);
     }
 
     /// Счётчики прежнего процесса с тем же номером новому не достаются.

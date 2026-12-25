@@ -64,6 +64,14 @@ as $name process_list no >/dev/null
 expect "its fields are not shifted" "S $(born $strange)" "$(field $strange 2) $(field $strange 8)"
 expect "every process has one line" "" "$(section counters | sed 1d | awk 'NF != 8')"
 expect "its name is on one line" yes "$(section status | awk -v pid=$strange '$1 == pid { print ($0 ~ /\\n/ ? "yes" : "no") }')"
+# Имя, начало которого похоже на целую запись, а конец — на запись PID 1.
+sh -c 'printf "a) S 1 1 1 \n1 " > /proc/self/comm; while :; do sleep 1; done' &
+hidden=$!
+sleep 0.3
+as $name process_list no >/dev/null
+expect "a process cannot hide behind its name" "S $(born $hidden)" "$(field $hidden 2) $(field $hidden 8)"
+expect "nor take the number of another" 1 "$(section counters | sed 1d | grep -c '^1 ')"
+kill $hidden
 # Командная строка, похожая на заголовок другого процесса.
 sh -c 'sleep 60; :' "$(printf 'x\n==> /proc/1/cmdline <==\nforged')" &
 forger=$!

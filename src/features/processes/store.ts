@@ -11,7 +11,7 @@ import { endSessionAfter, isConnected, sessionOf } from "@/shared/api/sessions";
 import type { Notice } from "@/shared/lib/notice";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { isProcessFailure } from "@/shared/lib/process-failure";
-import { pageSize, rowsOf, staleAfterMs, type ProcessRow, type Sorting } from "./processes";
+import { freshAfterMs, pageSize, rowsOf, staleAfterMs, type ProcessRow, type Sorting } from "./processes";
 
 /** Выбранный процесс: он остаётся на экране и после своего конца. */
 export interface Selection {
@@ -56,6 +56,8 @@ const detailsSlotOf = (serverId: string): string => `process:${serverId}`;
 
 export const useProcesses = defineStore("processes", () => {
   const states = shallowRef<ReadonlyMap<string, ProcessesState>>(new Map());
+  /** Сведения каких процессов читаются сейчас: сервер и ключ. */
+  const fetching = new Map<string, string>();
 
   /** Состояние экрана сервера. */
   function stateOf(serverId: string): ProcessesState {
@@ -87,14 +89,18 @@ export const useProcesses = defineStore("processes", () => {
     const current = sessionCheck(serverId);
     if (!current) return;
     const { list: previous, readAt } = stateOf(serverId);
-    const fresh = readAt !== null && Date.now() - readAt < staleAfterMs;
+    const passed = readAt === null ? Infinity : Date.now() - readAt;
+    const comparable = passed >= freshAfterMs && passed < staleAfterMs;
     try {
-      const list = await runOperation<ProcessList>("list_processes", { serverId, twice: !fresh }, { slot: slotOf(serverId), background });
+      const list = await runOperation<ProcessList>("list_processes", { serverId, twice: !comparable }, { slot: slotOf(serverId), background });
       if (!current()) return;
       const rows = rowsOf(list, previous);
       const { selection } = stateOf(serverId);
       const now = selection && rows.find(({ key }) => key === selection.row.key);
       patch(serverId, { list, rows, readAt: Date.now(), error: null, selection: selection && (now ? { ...selection, row: now } : { ...selection, ended: true }) });
+      // Чтение сведений могли прервать, уйдя с экрана.
+      const chosen = stateOf(serverId).selection;
+      if (chosen && !chosen.ended && !chosen.details && chosen.error === null && fetching.get(serverId) !== chosen.row.key) void readDetails(serverId, chosen.row);
     } catch (error) {
       if (!current() || endSessionAfter(serverId, error) || error instanceof OperationCancelledError) return;
       patch(serverId, { error });
@@ -110,6 +116,12 @@ export const useProcesses = defineStore("processes", () => {
       return;
     }
     patch(serverId, { selection: { row, ended: false, details: null, error: null } });
+    await readDetails(serverId, row);
+  }
+
+  /** Читает сведения о выбранном процессе. Ошибку не бросает: она остаётся при выборе. */
+  async function readDetails(serverId: string, row: ProcessRow): Promise<void> {
+    const { key } = row;
     const current = sessionCheck(serverId);
     if (!current) return;
     /** Дописывает к выбранному, если выбран всё ещё он. */
@@ -117,11 +129,14 @@ export const useProcesses = defineStore("processes", () => {
       const { selection } = stateOf(serverId);
       if (current() && selection?.row.key === key) patch(serverId, { selection: { ...selection, ...change } });
     };
+    fetching.set(serverId, key);
     try {
       add({ details: await runOperation<ProcessDetails>("read_process", { serverId, pid: row.pid, startedTicks: row.startedTicks }, { slot: detailsSlotOf(serverId), background: true }) });
     } catch (error) {
       if (!current() || endSessionAfter(serverId, error) || error instanceof OperationCancelledError) return;
       add(isProcessFailure(error) && error.reason === "gone" ? { ended: true } : { error });
+    } finally {
+      if (fetching.get(serverId) === key) fetching.delete(serverId);
     }
   }
 

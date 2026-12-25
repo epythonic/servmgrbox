@@ -85,11 +85,17 @@ beforeEach(() => {
 describe("the list of processes", () => {
   it("asks the server to read twice only when there is nothing to compare with", async () => {
     const { read } = await setup();
+    const began = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(began);
     expect((await read([process(5)])).twice).toBe(true);
+    // Сразу после чтения сравнивать рано, а через минуту — поздно.
+    clock.mockReturnValue(began + 50);
+    expect((await read([process(5)])).twice).toBe(true);
+    clock.mockReturnValue(began + 5050);
     expect((await read([process(5)])).twice).toBe(false);
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    clock.mockReturnValue(began + 65_000);
     expect((await read([process(5)])).twice).toBe(true);
-    vi.restoreAllMocks();
+    clock.mockRestore();
   });
 
   it("keeps what was read when the next reading fails", async () => {
@@ -130,6 +136,25 @@ describe("the chosen process", () => {
     expect(state().selection).toMatchObject({ ended: false, row: { pid: 5, cpuTicks: 7 }, details: { command: "p5 --all" } });
     await read([process(5, { startedTicks: 900, name: "other" })]);
     expect(state().selection).toMatchObject({ ended: true, row: { name: "p5" } });
+  });
+
+  it("gets its details later when leaving the page broke the reading", async () => {
+    const { store, read, state } = await setup();
+    await read([process(5)]);
+    void store.select("a", "5:100");
+    await settle();
+    // Пока чтение идёт, список его не повторяет.
+    await read([process(5)]);
+    expect(pending.filter(({ command }) => command === "read_process")).toHaveLength(1);
+    store.leave("a");
+    waiting("read_process").fail({ kind: "cancelled", message: "Operation cancelled" });
+    await settle();
+    expect(state().selection).toMatchObject({ details: null, error: null });
+    await read([process(5)]);
+    await settle();
+    waiting("read_process").answer({ command: "p5", folder: null, program: null, unit: null, container: null });
+    await settle();
+    expect(state().selection?.details?.command).toBe("p5");
   });
 
   it("does not get the details of the one chosen before", async () => {

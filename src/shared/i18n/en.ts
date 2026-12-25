@@ -1814,6 +1814,7 @@ export const en: Messages = {
       waiting: "waiting for a disk or the network",
       stopped: "paused",
       zombie: "already ended, its record remains",
+      headless: "the main thread has ended, the others are running",
       idle: "idle",
       other: "unknown",
     },

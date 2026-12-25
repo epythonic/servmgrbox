@@ -214,8 +214,11 @@ export interface DiskExplorerSnapshot {
   dockerUsage?: DockerDiskUsage;
 }
 
-/** Состояние процесса; `waiting` — ждёт диска или сети и до конца ожидания не замечает даже KILL. */
-export type ProcessState = "running" | "sleeping" | "waiting" | "stopped" | "zombie" | "idle" | "other";
+/**
+ * Состояние процесса; `waiting` — ждёт диска или сети и до конца ожидания не
+ * замечает даже KILL, `headless` — завершился только главный поток.
+ */
+export type ProcessState = "running" | "sleeping" | "waiting" | "stopped" | "zombie" | "headless" | "idle" | "other";
 
 /** Процесс сервера. Узнаётся по паре «номер, время запуска». */
 export interface ProcessInfo {

@@ -12,10 +12,9 @@ use crate::process_failure::{ProcessFailure, ProcessReason};
 use crate::script_output::new_mark;
 use crate::ssh::{
     command_error, is_control_error, posix_script_command, with_client, ExecOutput, SshClient,
-    COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
-use crate::sudo::{run_root_script, PASSWORD_MISSING, PASSWORD_REJECTED};
+use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
 
 /// Скрипты раздела; те же файлы проверяют сценарии в `scripts/access/`.
 const LIST_SCRIPT: &str = include_str!("scripts/process_list.sh");
@@ -124,21 +123,14 @@ fn send(
         if force { "KILL" } else { "TERM" },
         if access_loss_accepted { "yes" } else { "no" },
     ];
-    let mut output = client.exec_with_input(
-        &posix_script_command("env LC_ALL=C sh -s", &arguments),
-        Some(SIGNAL_SCRIPT.as_bytes()),
-    )?;
+    let command = posix_script_command("env LC_ALL=C sh -s", &arguments);
+    let mut output = client.exec_with_input(&command, Some(SIGNAL_SCRIPT.as_bytes()))?;
     if output.exit_code == NEEDS_ROOT {
-        client.check_cancelled()?;
-        output = run_root_script(
-            client,
-            profile,
-            store,
-            SIGNAL_SCRIPT,
-            &arguments,
-            COMMAND_TIMEOUT,
-        )
-        .map_err(root_refusal)?;
+        // Отказ — только то, что случилось до запуска скрипта. Ошибка самого
+        // запуска остаётся как есть: сигнал мог дойти и оборвать связь.
+        let access = root_access(client, profile, store).map_err(root_refusal)?;
+        let (command, input) = access.wrap(&command, Some(SIGNAL_SCRIPT.as_bytes()));
+        output = client.exec_with_input(&command, input.as_ref().map(|input| input.as_slice()))?;
     }
     outcome(&output).map_err(ProcessFailure::into_error)
 }
@@ -175,6 +167,74 @@ fn outcome(output: &ExecOutput) -> Result<SignalOutcome, ProcessFailure> {
             ProcessReason::Failed,
             &command_error(output),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::OPERATION_CANCELLED;
+
+    /// Ответ скрипта с этим кодом.
+    fn answer(exit_code: i32) -> ExecOutput {
+        ExecOutput {
+            stdout: String::new(),
+            stderr: "kill: no".to_string(),
+            exit_code,
+        }
+    }
+
+    /// Каждый код скрипта назван своим исходом или отказом, а незнакомый — не
+    /// успехом.
+    #[test]
+    fn every_code_of_the_script_has_its_meaning() {
+        for (code, wanted) in [
+            (0, SignalOutcome::Ended),
+            (46, SignalOutcome::Running),
+            (47, SignalOutcome::Zombie),
+        ] {
+            assert_eq!(outcome(&answer(code)), Ok(wanted));
+        }
+        for (code, wanted) in [
+            (43, ProcessReason::Gone),
+            (48, ProcessReason::Init),
+            (49, ProcessReason::Kernel),
+            (50, ProcessReason::CutsAccess),
+            (51, ProcessReason::Zombie),
+        ] {
+            assert_eq!(outcome(&answer(code)), Err(ProcessFailure::new(wanted, "")));
+        }
+        for code in [1, 44, 127] {
+            assert_eq!(
+                outcome(&answer(code)),
+                Err(ProcessFailure::new(ProcessReason::Failed, "kill: no"))
+            );
+        }
+    }
+
+    /// Отказ sudo получает причину, а отмена остаётся отменой.
+    #[test]
+    fn a_refusal_of_sudo_has_its_reason() {
+        let reason = |error: &str| ProcessFailure::parse(&root_refusal(error.to_string()));
+        assert_eq!(
+            reason(PASSWORD_MISSING),
+            Some(ProcessFailure::new(ProcessReason::PasswordMissing, ""))
+        );
+        assert_eq!(
+            reason(PASSWORD_REJECTED),
+            Some(ProcessFailure::new(ProcessReason::PasswordRejected, ""))
+        );
+        assert_eq!(
+            reason("not in sudoers"),
+            Some(ProcessFailure::new(
+                ProcessReason::NeedsRoot,
+                "not in sudoers"
+            ))
+        );
+        assert_eq!(
+            root_refusal(OPERATION_CANCELLED.to_string()),
+            OPERATION_CANCELLED
+        );
     }
 }
 

@@ -4239,6 +4239,8 @@
     // Следующее чтение сравнивается с этим.
     for (const one of server.processes.processes) { one.earlierCpuTicks = null; if (one.pid === 81) one.cpuTicks += 500; }
     server.processes.uptimeSeconds += 5;
+    // Чтение, которому меньше секунды, для сравнения не годится.
+    await pause(1100);
     await refresh();
     check("processes: the next load is counted since the reading before", cell("nginx", "cpu") === "100%" && server.argsOf("list_processes").at(-1).twice === false, cell("nginx", "cpu"));
 

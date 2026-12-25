@@ -294,6 +294,8 @@ pub enum ProcessState {
     Stopped,
     /// Уже завершён; запись уберёт родитель.
     Zombie,
+    /// Главный поток завершился, остальные работают.
+    Headless,
     Idle,
     Other,
 }

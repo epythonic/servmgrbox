@@ -10,6 +10,8 @@ export const refreshPeriodMs = 5000;
 export const pageSize = 200;
 /** С чтением старше этого нагрузка вышла бы средней за всё время, пока на экран не смотрели. */
 export const staleAfterMs = 3 * refreshPeriodMs;
+/** С чтением новее этого сравнивать рано: тик процессора — сотая доля секунды, и нагрузка вышла бы случайной. */
+export const freshAfterMs = 1000;
 
 /** По чему упорядочен список. */
 export const sortings = ["cpu", "memory", "started", "name"] as const;
