@@ -11,6 +11,7 @@ import { shallowRef } from "vue";
 import { i18n } from "../i18n";
 import { describeAccountFailure } from "../lib/account-failure";
 import { describePackageFailure } from "../lib/package-failure";
+import { describeCleanupFailure } from "../lib/cleanup-failure";
 import { describeCommandFailure } from "../lib/command-failure";
 import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
@@ -18,6 +19,7 @@ import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
 import { describeFirewallFailure } from "../lib/firewall-failure";
 import { describeKeyFailure } from "../lib/key-failure";
+import { describePowerFailure } from "../lib/power-failure";
 import { describeProcessFailure } from "../lib/process-failure";
 import { describeServiceFailure } from "../lib/service-failure";
 import { whileAsking } from "../lib/open-questions";
@@ -76,6 +78,10 @@ function describeError(error: unknown): string {
   if (packages.coded) return joined(t(packages.key, packages.params), packages.detail);
   const process = describeProcessFailure(error);
   if (process.coded) return joined(t(process.key, { process: t("processes.failure.it") }), process.detail);
+  const power = describePowerFailure(error);
+  if (power.coded) return joined(t(power.key), power.detail);
+  const cleanup = describeCleanupFailure(error);
+  if (cleanup.coded) return joined(t(cleanup.key), cleanup.detail);
   const command = describeCommandFailure(error);
   return command.coded ? joined(t(command.key), command.detail) : command.detail;
 }

@@ -78,6 +78,10 @@ pub(crate) const TUNNEL_FAILED: &str = "TUNNEL_FAILED:";
 pub(crate) const COMMAND_FAILED: &str = "COMMAND_FAILED:";
 /// Пометка отказа в действии с процессом (`process_failure::ProcessFailure`).
 pub(crate) const PROCESS_FAILED: &str = "PROCESS_FAILED:";
+/// Пометка отказа в перезагрузке или выключении (`power_failure::PowerFailure`).
+pub(crate) const POWER_FAILED: &str = "POWER_FAILED:";
+/// Пометка отказа в очистке (`cleanup_failure::CleanupFailure`).
+pub(crate) const CLEANUP_FAILED: &str = "CLEANUP_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -1944,7 +1948,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 18] = [
+const CONTROL_MARKERS: [&str; 20] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -1960,6 +1964,8 @@ const CONTROL_MARKERS: [&str; 18] = [
     TUNNEL_FAILED,
     COMMAND_FAILED,
     PROCESS_FAILED,
+    POWER_FAILED,
+    CLEANUP_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -2793,6 +2799,32 @@ pub(crate) mod live_tests {
         forget_connections(2227);
         let live = Live::new();
         let server = live.trusted_server(2227);
+        Some((live, server.id, turn))
+    }
+
+    /// Очередь к `sbx-debian-logind`: тесты назначают на нём перезагрузку и
+    /// перезагружают его.
+    static LOGIND_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Сервер, который держит срок перезагрузки и возвращается после неё; план
+    /// прошлых тестов снят. `None` — сервера нет: ему нужен Docker, который умеет
+    /// запускать systemd в контейнере.
+    pub(crate) fn logind_server() -> Option<(Live, String, std::sync::MutexGuard<'static, ()>)> {
+        if TcpStream::connect(("127.0.0.1", 2228)).is_err() {
+            eprintln!(
+                "SKIPPED: start sbx-debian-logind with ./scripts/alpine-ssh-test-servers.sh up-logind"
+            );
+            return None;
+        }
+        let turn = LOGIND_SERVER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = Live::new();
+        let server = live.trusted_server(2228);
+        with_client(&live.store, &server.id, None, |client, _| {
+            client.exec_ok("shutdown -c 2>&1; systemctl enable ssh.service 2>&1; rm -f /etc/ssh/sshd_config.d/zz-broken.conf")
+        })
+        .unwrap();
         Some((live, server.id, turn))
     }
 

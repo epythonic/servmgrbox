@@ -14,7 +14,11 @@ no_line() { if grep -q -- "$2" "$3"; then bad "$1" "found [$(grep -m1 -- "$2" "$
 # section NAME FILE: часть вывода скрипта без метки
 section() { awk -v name="MM $1" '/^MM / { on = ($0 == name); next } on && $0 != ""' "$2"; }
 # script NAME: скрипт вместе с общей частью, как его собирает приложение
-script() { cat "$S/package_common.sh" "$S/package_$1.sh"; }
+script() {
+  cat "$S/package_common.sh"
+  if [ "$1" = state ]; then cat "$S/reboot_need.sh"; fi
+  cat "$S/package_$1.sh"
+}
 # state: состояние от обычного пользователя, ответ в /tmp/state
 state() { script state > /tmp/run.sh; su -s /bin/sh nobody -c 'sh -s -- MM < /tmp/run.sh' > /tmp/state 2>/tmp/err; }
 # row PACKAGE: версия и состояние установленного пакета

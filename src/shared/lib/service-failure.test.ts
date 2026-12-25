@@ -4,7 +4,7 @@ import type { ServiceReason } from "../api/models";
 import { i18n, setLanguage } from "../i18n";
 import { describeServiceFailure } from "./service-failure";
 
-const reasons: ServiceReason[] = ["notFound", "masked", "failed", "accessUnit", "invalidName", "noSystemd"];
+const reasons: ServiceReason[] = ["notFound", "masked", "failed", "accessUnit", "configInvalid", "invalidName", "noSystemd"];
 
 /** Название причины на языке интерфейса. */
 function title(error: unknown, language: "ru" | "en"): string {

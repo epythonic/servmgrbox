@@ -1391,8 +1391,253 @@ pub struct PackageState {
     pub unfinished: Vec<String>,
     /// Работа менеджера оборвана: без её окончания он ничего не изменит.
     pub interrupted: bool,
-    /// Сервер отметил, что нужна перезагрузка. `false` не значит, что не нужна.
-    pub reboot_required: bool,
+    /// Нужна ли серверу перезагрузка.
+    pub reboot: RebootNeed,
+}
+
+/// Нужна ли серверу перезагрузка. `running` — версия работающего ядра; пусто,
+/// если сервер её не назвал.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RebootNeed {
+    Needed {
+        running: String,
+        reason: RebootReason,
+    },
+    /// Так сказал сам сервер.
+    NotNeeded { running: String },
+    /// Признаков нет, но и узнать наверняка нечем.
+    Unknown { running: String },
+}
+
+/// Почему серверу нужна перезагрузка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RebootReason {
+    /// Сервер отметил это сам; `packages` — кто попросил, если известно.
+    Flag { packages: Vec<String> },
+    /// Установлено ядро того же вида новее работающего.
+    NewerKernel { installed: String },
+    /// Файлов работающего ядра больше нет: на его месте другое.
+    KernelRemoved,
+    /// Так ответила программа `needs-restarting`.
+    Tool,
+}
+
+/// Запустится ли сервер SSH со своими настройками.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum SshConfigVerdict {
+    Valid,
+    /// Не запустится; `detail` — слова sshd.
+    Invalid {
+        detail: String,
+    },
+    /// Проверить нечем: соединение обслуживает другая программа.
+    Unknown,
+}
+
+/// Что сделать с питанием сервера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PowerKind {
+    Reboot,
+    PowerOff,
+}
+
+/// Назначенное на сервере, кем бы оно ни было назначено.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerPlan {
+    /// Вид; `None` — незнакомый приложению, его имя в `word`.
+    pub kind: Option<PowerKind>,
+    /// Вид словом logind.
+    pub word: String,
+    /// Срок в микросекундах Unix по часам сервера.
+    pub at_micros: u64,
+    /// Сообщение тому, кто работает на сервере; пусто, если его нет.
+    pub message: String,
+}
+
+/// Что известно о назначенном.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum PlanReading {
+    Planned {
+        plan: PowerPlan,
+    },
+    Nothing,
+    /// Узнать не у кого: срок на этом сервере держит не logind.
+    Unknown,
+}
+
+/// Признак загрузки: у новой загрузки он другой.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootSign {
+    /// `boot_id` ядра. В контейнере он общий с хозяином.
+    pub boot_id: String,
+    /// Когда запущен PID 1, в тактах ядра; пусто, если сервер это скрывает.
+    pub init_started: String,
+}
+
+/// Кто работает на сервере за терминалом.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedIn {
+    pub name: String,
+    pub terminal: String,
+    /// Откуда подключён; пусто, если сервер не сказал.
+    pub from: String,
+}
+
+/// Программа, которая просит не выключать сервер.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownHolder {
+    pub who: String,
+    pub why: String,
+}
+
+/// Запустится ли служба доступа сама.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccessAutostart {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Всё, что нужно знать до перезагрузки или выключения.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerState {
+    /// Часы сервера, секунды Unix.
+    pub server_time: i64,
+    pub boot: BootSign,
+    /// Может ли сервер держать срок.
+    pub keeps_time: bool,
+    pub plan: PlanReading,
+    /// Обычным пользователям вход уже закрыт.
+    pub login_closed: bool,
+    /// `None` — сервер не умеет этого сказать.
+    pub people: Option<Vec<SignedIn>>,
+    pub holders: Vec<ShutdownHolder>,
+    pub work: PackageWork,
+    /// Установка пакетов оборвана.
+    pub interrupted: bool,
+    /// Служба, через которую пришло соединение; `None`, если не узнать.
+    pub access_unit: Option<String>,
+    pub autostart: AccessAutostart,
+    pub reboot: RebootNeed,
+}
+
+/// Вернётся ли доступ к серверу после перезагрузки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessForecast {
+    pub config: SshConfigVerdict,
+    pub access_unit: Option<String>,
+    pub autostart: AccessAutostart,
+}
+
+/// Просьба перезагрузить или выключить сервер.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerRequest {
+    pub kind: PowerKind,
+    /// Через сколько минут; `None` — сразу.
+    pub minutes: Option<u32>,
+    /// Пользователь согласен, что доступ к серверу может пропасть.
+    #[serde(default)]
+    pub access_loss_accepted: bool,
+}
+
+/// Чем закончилась просьба.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum PowerOutcome {
+    /// Назначено: это прочитано с сервера.
+    Planned { state: Box<PowerState> },
+    /// Сервер начал перезагрузку или выключение, связь с ним прервётся.
+    Started,
+    /// Связь пропала раньше ответа. Команда не повторяется.
+    Unknown { detail: String },
+}
+
+/// Готовая очистка.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CleanupJob {
+    /// Журнал systemd, кроме последних записей.
+    Journal { keep_megabytes: u32 },
+    /// Скачанные файлы пакетов.
+    Packages,
+    /// Образы без имени и кэш сборки.
+    Containers,
+}
+
+/// Сколько места могут освободить очистки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupSizes {
+    /// Почему не прочитано то, что закрыто для пользователя соединения.
+    pub gap: Option<MeasureGap>,
+    /// `None` — журнала systemd здесь нет или он не прочитан.
+    pub journal_bytes: Option<u64>,
+    /// Менеджер пакетов; пусто, если его нет или он не прочитан.
+    pub manager: String,
+    /// `None` — менеджер не хранит скачанное, не поддержан или не прочитан.
+    pub packages_bytes: Option<u64>,
+    /// `None` — на сервере нет ни Docker, ни Podman, или они не ответили.
+    pub containers: Option<ContainerLeftovers>,
+    /// Почему не ответили Docker и Podman; пусто, если их нет.
+    pub containers_detail: String,
+}
+
+/// Что осталось от сборок и замен образов.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerLeftovers {
+    pub program: String,
+    /// Сколько образов без имени; `None`, если программа не ответила.
+    pub images: Option<u32>,
+    /// Размер кэша сборки словами программы; `None`, если его нет.
+    pub build_cache: Option<String>,
+}
+
+/// Чем закончилась очистка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CleanupOutcome {
+    /// Журнал или файлы пакетов: занятое до и после.
+    Measured { before_bytes: u64, after_bytes: u64 },
+    /// Образы и кэш сборки: освобождённое словами программы.
+    Containers {
+        images_removed: Option<u32>,
+        images_freed: Option<String>,
+        cache_freed: Option<String>,
+        /// Что программа не смогла удалить; пусто, если ошибок не было.
+        problem: String,
+    },
+    /// Связь пропала раньше ответа. Очистка не повторяется.
+    Unknown { detail: String },
 }
 
 /// Пакет, найденный в репозиториях.

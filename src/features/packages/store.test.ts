@@ -28,7 +28,7 @@ let logins = 0;
 /** Состояние с этими пакетами версии 1.0. */
 function packages(names: string[], change: Partial<PackageState> = {}): PackageState {
   const items = names.map((name): Package => ({ name, version: "1.0", architecture: "all", description: "", held: false, upgrade: null }));
-  return { manager: "apt", packages: items, upgradesKnown: true, detail: "", listsUpdatedAt: 1, work: { status: "idle" }, unfinished: [], interrupted: false, rebootRequired: false, ...change };
+  return { manager: "apt", packages: items, upgradesKnown: true, detail: "", listsUpdatedAt: 1, work: { status: "idle" }, unfinished: [], interrupted: false, reboot: { state: "unknown", running: "" }, ...change };
 }
 
 /** План установки этого пакета. */

@@ -93,7 +93,7 @@
     /** Что в плане удаления отличается от обычного, по имени. */
     removal: {},
     /** Пакеты «сервера» и то, что есть в его репозиториях. */
-    packages: { manager: "apt", packages: [], upgradesKnown: true, detail: "", listsUpdatedAt: 1798195328, work: { status: "idle" }, unfinished: [], interrupted: false, rebootRequired: false },
+    packages: { manager: "apt", packages: [], upgradesKnown: true, detail: "", listsUpdatedAt: 1798195328, work: { status: "idle" }, unfinished: [], interrupted: false, reboot: { state: "unknown", running: "6.1.0-9-amd64" } },
     repository: [],
     /** Что уйдёт вместе с пакетом, по имени. */
     needs: {},

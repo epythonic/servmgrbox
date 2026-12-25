@@ -429,7 +429,7 @@ export interface ServiceProfile {
 export type ServiceAction = "start" | "stop" | "restart" | "reload" | "enable" | "disable";
 
 /** Почему действие со службой не выполнено или сведения не прочитаны. */
-export type ServiceReason = "notFound" | "masked" | "failed" | "accessUnit" | "invalidName" | "noSystemd";
+export type ServiceReason = "notFound" | "masked" | "failed" | "accessUnit" | "configInvalid" | "invalidName" | "noSystemd";
 
 /** Отказ в действии со службой: ошибка бэкенда с `kind: "serviceFailed"`. */
 export interface ServiceFailure {
@@ -1087,8 +1087,130 @@ export interface PackageState {
   unfinished: string[];
   /** Работа менеджера оборвана: без её окончания он ничего не изменит. */
   interrupted: boolean;
-  /** Сервер отметил, что нужна перезагрузка. `false` не значит, что не нужна. */
-  rebootRequired: boolean;
+  reboot: RebootNeed;
+}
+
+/**
+ * Нужна ли серверу перезагрузка. `notNeeded` говорит только сам сервер, а без
+ * признаков ответ — `unknown`. `running` — версия работающего ядра.
+ */
+export type RebootNeed =
+  | { state: "needed"; running: string; reason: RebootReason }
+  | { state: "notNeeded"; running: string }
+  | { state: "unknown"; running: string };
+
+/** Почему нужна перезагрузка: отметка сервера, ядро новее работающего, прежнее ядро удалено, ответ `needs-restarting`. */
+export type RebootReason =
+  | { kind: "flag"; packages: string[] }
+  | { kind: "newerKernel"; installed: string }
+  | { kind: "kernelRemoved" }
+  | { kind: "tool" };
+
+/** Запустится ли сервер SSH со своими настройками; `detail` — слова sshd. */
+export type SshConfigVerdict = { state: "valid" } | { state: "invalid"; detail: string } | { state: "unknown" };
+
+/** Что сделать с питанием сервера. */
+export type PowerKind = "reboot" | "powerOff";
+
+/** Назначенное на сервере, кем бы оно ни было назначено. */
+export interface PowerPlan {
+  /** `null` — вид, незнакомый приложению; его имя в `word`. */
+  kind: PowerKind | null;
+  word: string;
+  /** Срок в микросекундах Unix по часам сервера. */
+  atMicros: number;
+  /** Сообщение тому, кто работает на сервере; пусто, если его нет. */
+  message: string;
+}
+
+/** Что известно о назначенном; `unknown` — узнать не у кого. */
+export type PlanReading = { state: "planned"; plan: PowerPlan } | { state: "nothing" } | { state: "unknown" };
+
+/** Признак загрузки: у новой загрузки он другой. */
+export interface BootSign { bootId: string; initStarted: string }
+
+/** Запустится ли служба доступа сама. */
+export type AccessAutostart = "yes" | "no" | "unknown";
+
+/** Всё, что нужно знать до перезагрузки или выключения. */
+export interface PowerState {
+  /** Часы сервера, секунды Unix. */
+  serverTime: number;
+  boot: BootSign;
+  /** Может ли сервер держать срок. */
+  keepsTime: boolean;
+  plan: PlanReading;
+  /** Обычным пользователям вход уже закрыт. */
+  loginClosed: boolean;
+  /** Кто работает за терминалом; `null` — сервер не умеет этого сказать. */
+  people: { name: string; terminal: string; from: string }[] | null;
+  /** Программы, которые просят не выключать сервер. */
+  holders: { who: string; why: string }[];
+  work: PackageWork;
+  /** Установка пакетов оборвана. */
+  interrupted: boolean;
+  /** Служба, через которую пришло соединение. */
+  accessUnit: string | null;
+  autostart: AccessAutostart;
+  reboot: RebootNeed;
+}
+
+/** Вернётся ли доступ к серверу после перезагрузки. */
+export interface AccessForecast { config: SshConfigVerdict; accessUnit: string | null; autostart: AccessAutostart }
+
+/** Просьба перезагрузить или выключить; `minutes: null` — сразу. */
+export interface PowerRequest { kind: PowerKind; minutes: number | null; accessLossAccepted: boolean }
+
+/** Чем закончилась просьба. `started` — сервер начал, связь с ним прервётся. */
+export type PowerOutcome =
+  | { outcome: "planned"; state: PowerState }
+  | { outcome: "started" }
+  | { outcome: "unknown"; detail: string };
+
+/** Почему перезагрузка или выключение не назначены, не отменены или не начаты. */
+export type PowerReason = "busy" | "occupied" | "changed" | "noTimer" | "held" | "accessAtRisk" | "badDelay" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в действии с питанием сервера. */
+export interface PowerFailure {
+  kind: "powerFailed";
+  reason: PowerReason;
+  /** Слова сервера как есть; у `busy` — имя программы. */
+  detail: string;
+}
+
+/** Готовая очистка. */
+export type CleanupJob = { kind: "journal"; keepMegabytes: number } | { kind: "packages" } | { kind: "containers" };
+
+/** Сколько места могут освободить очистки. */
+export interface CleanupSizes {
+  /** Почему не прочитано то, что закрыто для пользователя соединения. */
+  gap: MeasureGap | null;
+  /** `null` — журнала systemd здесь нет или он не прочитан. */
+  journalBytes: number | null;
+  /** Менеджер пакетов; пусто, если его нет или он не прочитан. */
+  manager: string;
+  /** `null` — менеджер не хранит скачанное, не поддержан или не прочитан. */
+  packagesBytes: number | null;
+  /** `null` — Docker и Podman нет, или они не ответили (`containersDetail`). */
+  containers: { program: string; images: number | null; buildCache: string | null } | null;
+  containersDetail: string;
+}
+
+/** Чем закончилась очистка; у контейнеров размеры — слова программы. */
+export type CleanupOutcome =
+  | { outcome: "measured"; beforeBytes: number; afterBytes: number }
+  | { outcome: "containers"; imagesRemoved: number | null; imagesFreed: string | null; cacheFreed: string | null; problem: string }
+  | { outcome: "unknown"; detail: string };
+
+/** Почему очистки не было. */
+export type CleanupReason = "busy" | "absent" | "unavailable" | "badKeep" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в очистке. */
+export interface CleanupFailure {
+  kind: "cleanupFailed";
+  reason: CleanupReason;
+  /** Слова сервера как есть; у `busy` — имя программы. */
+  detail: string;
 }
 
 /** Итог поиска в репозиториях; `more` — найдено больше, чем показано. */

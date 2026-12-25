@@ -1,5 +1,5 @@
-# Состояние пакетов сервера. Перед ним стоит package_common.sh. Ничего не
-# меняет, root не нужен.
+# Состояние пакетов сервера. Перед ним стоят package_common.sh и
+# reboot_need.sh. Ничего не меняет, root не нужен.
 #
 #   MARK    метка строк, делящих вывод на части (script_output.rs)
 #
@@ -17,7 +17,7 @@
 #   lists       время обновления списков в секундах Unix или «missing»
 #   work        «idle», «busy ПРОГРАММА», «unknown»
 #   interrupted есть, если dpkg оборван на середине
-#   reboot      есть, если сервер отметил, что нужна перезагрузка
+#   и части reboot_need.sh: нужна ли перезагрузка
 #
 # Код выхода 0. Непрочитанная база установленных пакетов — код 1.
 mark=$1
@@ -102,5 +102,5 @@ case $manager in
 esac
 part work
 if [ "$before" = idle ]; then work; else echo "$before"; fi
-if [ -e /run/reboot-required ] || [ -e /var/run/reboot-required ]; then part reboot; fi
+reboot_need
 exit 0

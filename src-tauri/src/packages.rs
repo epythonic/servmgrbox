@@ -153,7 +153,9 @@ pub fn refresh(
 /// Общие данные модульных тестов.
 #[cfg(test)]
 mod testing {
-    use crate::models::{Package, PackageManager, PackageState, PackageUpgrade, PackageWork};
+    use crate::models::{
+        Package, PackageManager, PackageState, PackageUpgrade, PackageWork, RebootNeed,
+    };
 
     /// Установленный пакет.
     pub(super) fn package(name: &str, version: &str, upgrade: Option<&str>, held: bool) -> Package {
@@ -181,7 +183,9 @@ mod testing {
             work: PackageWork::Idle,
             unfinished: Vec::new(),
             interrupted: false,
-            reboot_required: false,
+            reboot: RebootNeed::Unknown {
+                running: String::new(),
+            },
         }
     }
 }

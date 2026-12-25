@@ -3602,7 +3602,7 @@
 
     // Занятый сервер, репозитории и перезагрузка.
     server.packages.work = { status: "busy", program: "unattended-upgr" };
-    server.packages.rebootRequired = true;
+    server.packages.reboot = { state: "needed", running: "6.1.0-9-amd64", reason: { kind: "flag", packages: ["libc6"] } };
     await refresh();
     await tab("installed");
     await pick("nginx");

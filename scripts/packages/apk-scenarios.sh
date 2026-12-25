@@ -107,4 +107,21 @@ sed -i '/127.0.0.1/d' /etc/apk/repositories
 sh /tmp/refresh.sh > /tmp/out 2>&1; expect "a refresh" 0 $?
 expect "no traces are left" "" "$(ls /tmp | grep servmgrbox)"
 
+. /scenarios/cleanup-scenarios.sh
+
+echo "C2. downloaded files of apk"
+rm -rf /etc/apk/cache
+clean sizes
+expect "the manager" apk "$(section manager /tmp/clean)"
+expect "without a cache there is nothing to clean" "" "$(grep 'MM packages' /tmp/clean)"
+clean run packages
+expect "and a cleanup says so" "refused absent" "$(answer)"
+mkdir -p /srv/cache; ln -s /srv/cache /etc/apk/cache
+dd if=/dev/zero of=/srv/cache/pt-app-0.1-r0.12345678.apk bs=1024 count=500 2>/dev/null
+clean sizes
+expect "a cache behind a link is measured" yes "$([ "$(section packages /tmp/clean)" -ge 500 ] && echo yes)"
+clean run packages
+expect "old files are removed" "before N;after N;code 0" "$(answer)"
+expect "the old version is gone" no "$([ -e /srv/cache/pt-app-0.1-r0.12345678.apk ] && echo yes || echo no)"
+
 exit $failed

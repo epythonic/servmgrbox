@@ -1,6 +1,8 @@
 mod account_failure;
 mod accounts;
 mod authorized_keys;
+mod cleanup;
+mod cleanup_failure;
 mod command_failure;
 mod compose;
 mod compose_failure;
@@ -8,6 +10,7 @@ mod compose_target;
 mod container_failure;
 mod container_items;
 mod container_runtime;
+mod container_usage;
 mod containers;
 mod credentials;
 mod cron_failure;
@@ -30,16 +33,21 @@ mod migrations;
 mod models;
 mod overview;
 mod package_failure;
+mod package_manager;
 mod packages;
+mod power;
+mod power_failure;
 mod process_failure;
 mod process_group;
 mod processes;
+mod reboot_need;
 mod remote_write;
 mod saved_commands;
 mod script_output;
 mod services;
 mod sockets;
 mod ssh;
+mod ssh_config_check;
 mod storage;
 mod sudo;
 mod terminal;
@@ -139,6 +147,11 @@ pub(crate) enum AppError {
     CommandFailed(command_failure::CommandFailure),
     /// Отказ в действии с процессом; причину назначило приложение.
     ProcessFailed(process_failure::ProcessFailure),
+    /// Отказ в перезагрузке, выключении или их отмене; причину назначило
+    /// приложение.
+    PowerFailed(power_failure::PowerFailure),
+    /// Отказ в очистке; причину назначило приложение.
+    CleanupFailed(cleanup_failure::CleanupFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -212,6 +225,12 @@ impl From<String> for AppError {
         }
         if let Some(failure) = process_failure::ProcessFailure::parse(&value) {
             return AppError::ProcessFailed(failure);
+        }
+        if let Some(failure) = power_failure::PowerFailure::parse(&value) {
+            return AppError::PowerFailed(failure);
+        }
+        if let Some(failure) = cleanup_failure::CleanupFailure::parse(&value) {
+            return AppError::CleanupFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1115,6 +1134,110 @@ fn run_quick_action(
         &state.store,
         &server_id,
         &action,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Что назначено на сервере, что ему помешает и нужна ли перезагрузка.
+#[tauri::command(async)]
+fn get_power_state(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<PowerState, AppError> {
+    Ok(power::state(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Вернётся ли доступ к серверу после перезагрузки. Ничего не меняет, нужен root.
+#[tauri::command(async)]
+fn check_access_after_reboot(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<AccessForecast, AppError> {
+    Ok(power::forecast(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Назначает или сразу начинает перезагрузку или выключение сервера.
+#[tauri::command(async)]
+fn change_power(
+    state: State<'_, AppState>,
+    server_id: String,
+    request: PowerRequest,
+    operation_id: Option<String>,
+) -> Result<PowerOutcome, AppError> {
+    Ok(power::change(
+        &state.store,
+        &server_id,
+        &request,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Отменяет назначенное, если на сервере всё ещё назначено `plan`.
+#[tauri::command(async)]
+fn cancel_power(
+    state: State<'_, AppState>,
+    server_id: String,
+    plan: PowerPlan,
+    operation_id: Option<String>,
+) -> Result<PowerState, AppError> {
+    Ok(power::cancel(
+        &state.store,
+        &server_id,
+        &plan,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Подключается к серверу отдельным соединением и читает признак загрузки.
+#[tauri::command(async)]
+fn probe_boot(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<BootSign, AppError> {
+    Ok(power::probe(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Сколько места могут освободить готовые очистки.
+#[tauri::command(async)]
+fn get_cleanup_sizes(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<CleanupSizes, AppError> {
+    Ok(cleanup::sizes(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Выполняет готовую очистку и измеряет, что она освободила.
+#[tauri::command(async)]
+fn run_cleanup(
+    state: State<'_, AppState>,
+    server_id: String,
+    job: CleanupJob,
+    operation_id: Option<String>,
+) -> Result<CleanupOutcome, AppError> {
+    Ok(cleanup::run(
+        &state.store,
+        &server_id,
+        &job,
         operation_id.as_deref(),
     )?)
 }
@@ -2432,6 +2555,13 @@ pub fn run() {
             remove_authorized_key,
             get_security_snapshot,
             run_quick_action,
+            get_power_state,
+            check_access_after_reboot,
+            change_power,
+            cancel_power,
+            probe_boot,
+            get_cleanup_sizes,
+            run_cleanup,
             get_saved_commands,
             save_saved_command,
             delete_saved_command,

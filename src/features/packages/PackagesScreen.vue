@@ -11,6 +11,7 @@ import type { PackageChange, ServerProfile } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
 import { describePackageFailure } from "@/shared/lib/package-failure";
 import { usePolling } from "@/shared/lib/polling";
+import type { SectionId } from "@/shared/sections";
 import AppButton from "@/shared/ui/AppButton.vue";
 import FailureReason from "@/shared/ui/FailureReason.vue";
 import ListFrame from "@/shared/ui/ListFrame.vue";
@@ -27,6 +28,10 @@ import { usePackages } from "./store";
 const { server } = defineProps<{
   /** Сервер вкладки. Каркас создаёт экран заново для каждого сервера. */
   server: ServerProfile;
+}>();
+const emit = defineEmits<{
+  /** Пользователь просит другой раздел; его открывает каркас. */
+  open: [section: SectionId];
 }>();
 /** Сколько ждать после нажатия клавиши, прежде чем спросить репозитории. */
 const typingPauseMs = 350;
@@ -98,7 +103,7 @@ const emptyText = computed(() => {
   <ListFrame scope="packages" :title="t('sections.packages')" :ready="packages !== null" :incomplete="null" :read-at="state.readAt" :period-ms="refreshPeriodMs" :failed="state.error !== null" :error="failure.detail" :error-title="failure.coded ? t(failure.key, failure.params) : null" :failed-title="t('packages.failed')" :notice="state.notice" :data-packages-server="server.id" @refresh="refreshNow" @dismiss="store.setNotice(server.id, null)">
     <template v-if="packages">
       <PackagesSummary :packages="packages" :occupied="occupied" @refresh-lists="refreshLists(server.id)" @upgrade-all="ask({ kind: 'upgradeAll' })" />
-      <PackagesNotes :packages="packages" :awaited="state.awaited" :occupied="occupied" :planning="state.planning" @finish="ask({ kind: 'finish' })" />
+      <PackagesNotes :packages="packages" :awaited="state.awaited" :occupied="occupied" :planning="state.planning" @finish="ask({ kind: 'finish' })" @maintenance="emit('open', 'maintenance')" />
       <PackagesToolbar :tab="state.tab" :query="query" :upgrades="countUpgrades(packages).all" @tab="store.setTab(server.id, $event)" @search="store.search(server.id, $event)" />
 
       <FailureReason v-if="state.tab === 'repositories' && state.searchError" :error="searchFailure.detail" :title="searchFailure.coded ? t(searchFailure.key, searchFailure.params) : t('packages.search.failed')" data-packages="search-failed">

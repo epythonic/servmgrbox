@@ -28,7 +28,7 @@ touch -d '2 days ago' /var/lib/apt/lists/partial /var/lib/apt/lists; state; old=
 quiet apt-get update; state
 expect "a refresh moves the date" yes "$([ "$(section lists /tmp/state)" -gt "$old" ] && echo yes)"
 touch /run/reboot-required; state
-expect "a reboot is asked for" "MM reboot" "$(grep '^MM reboot' /tmp/state)"
+expect "a reboot is asked for" "MM reboot-flag" "$(grep '^MM reboot' /tmp/state)"
 rm /run/reboot-required
 
 echo "2. a plan names everything and changes nothing"
@@ -170,5 +170,30 @@ sh /tmp/refresh.sh > /tmp/out 2>&1; expect "a refresh" 0 $?
 rm -r /var/lib/apt/lists; mkdir -p /var/lib/apt/lists/partial; state
 expect "no lists" missing "$(section lists /tmp/state)"
 expect "no traces are left" "" "$(ls /tmp | grep servmgrbox)"
+
+. /scenarios/cleanup-scenarios.sh
+
+echo "C2. downloaded files of APT"
+sh /tmp/refresh.sh > /tmp/out 2>&1
+# lists: списки пакетов, которые прочитал APT
+lists() { ls /var/lib/apt/lists | grep Packages | sort; }
+clean sizes
+expect "the manager" apt "$(section manager /tmp/clean)"
+dd if=/dev/zero of=/var/cache/apt/archives/pt-old_1.0_all.deb bs=1024 count=2000 2>/dev/null
+clean sizes
+expect "their size" yes "$([ "$(section packages /tmp/clean)" -ge 2000 ] && echo yes)"
+before_lists=$(lists)
+expect "there are lists" yes "$([ -n "$before_lists" ] && echo yes)"
+clean run packages
+expect "they are removed" "before N;after N;code 0" "$(answer)"
+expect "the space is back" yes "$([ $(($(size before) - $(size after))) -ge 2000 ] && echo yes)"
+expect "the lists stay" "$before_lists" "$(lists)"
+expect "the packages stay" "1.0 ii" "$(state; row pt-half)"
+dd if=/dev/zero of=/var/cache/apt/archives/pt-old_1.0_all.deb bs=1024 count=20 2>/dev/null
+perl -e 'use Fcntl ":flock"; open F, ">", "/var/lib/dpkg/lock-frontend"; flock F, LOCK_EX or die; sleep 20' & holder=$!
+sleep 1; clean run packages
+expect "a busy manager is left alone" "refused busy perl" "$(answer)"
+expect "nothing is removed" yes "$([ -e /var/cache/apt/archives/pt-old_1.0_all.deb ] && echo yes)"
+kill $holder
 
 exit $failed

@@ -239,13 +239,23 @@ pub(crate) fn root_gap(
     if root_method(client)? != RootMethod::NeedsPassword {
         return Ok(None);
     }
+    Ok(root_or_gap(client, profile, store)?.err())
+}
+
+/// Способ запускать команды от root или причина, по которой его нет. Ошибка —
+/// то же, что у `root_gap`.
+pub(crate) fn root_or_gap(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<Result<RootAccess, RootGap>, String> {
     match root_access(client, profile, store) {
-        Ok(_) => Ok(None),
+        Ok(access) => Ok(Ok(access)),
         Err(error) if is_control_error(&error) => Err(error),
         // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-        Err(error) if error == PASSWORD_MISSING => Ok(Some(RootGap::PasswordMissing)),
-        Err(error) if error == PASSWORD_REJECTED => Ok(Some(RootGap::PasswordRejected)),
-        Err(error) => Ok(Some(RootGap::NeedsRoot(error))),
+        Err(error) if error == PASSWORD_MISSING => Ok(Err(RootGap::PasswordMissing)),
+        Err(error) if error == PASSWORD_REJECTED => Ok(Err(RootGap::PasswordRejected)),
+        Err(error) => Ok(Err(RootGap::NeedsRoot(error))),
     }
 }
 

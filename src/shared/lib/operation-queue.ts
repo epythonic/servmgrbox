@@ -110,6 +110,14 @@ export const operationKinds = {
   remove_authorized_key: "action",
   get_security_snapshot: "read",
   run_quick_action: "long",
+  get_power_state: "read",
+  check_access_after_reboot: "read",
+  change_power: "action",
+  cancel_power: "action",
+  probe_boot: "read",
+  // Ничего не меняет, но у Docker на большом сервере идёт минутами.
+  get_cleanup_sizes: "long",
+  run_cleanup: "long",
   run_saved_command: "long",
 } as const satisfies Record<string, OperationKind>;
 
@@ -151,6 +159,10 @@ const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
   "run_saved_command",
   "measure_folder",
   "get_container_disk_usage",
+  "change_power",
+  "cancel_power",
+  "get_cleanup_sizes",
+  "run_cleanup",
 ]);
 
 /** Аргументы команды в том виде, в каком их получает бэкенд. */

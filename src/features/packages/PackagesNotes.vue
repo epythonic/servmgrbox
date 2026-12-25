@@ -6,6 +6,7 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { PackageState } from "@/shared/api/models";
+import { rebootText } from "@/shared/lib/reboot-need";
 import AppButton from "@/shared/ui/AppButton.vue";
 import { changeTitle, listNames } from "./packages";
 import type { PlannedChange } from "./store";
@@ -18,7 +19,7 @@ const { packages, awaited, occupied, planning } = defineProps<{
   /** Сервер составляет план. */
   planning: boolean;
 }>();
-const emit = defineEmits<{ finish: [] }>();
+const emit = defineEmits<{ finish: []; maintenance: [] }>();
 const { t } = useI18n();
 
 /** Кто работает с пакетами или почему это неизвестно. */
@@ -34,6 +35,8 @@ const cut = computed(() => {
   if (packages.work.status === "unknown") return t("packages.work.interruptedOrGoing");
   return packages.interrupted ? t("packages.work.interrupted") : "";
 });
+/** Почему нужна перезагрузка. */
+const reboot = computed(() => rebootText(packages.reboot));
 /** Есть что доводить до конца. */
 const broken = computed(() => packages.interrupted || packages.unfinished.length > 0);
 </script>
@@ -45,7 +48,10 @@ const broken = computed(() => packages.interrupted || packages.unfinished.length
     <p>{{ cut }} {{ packages.unfinished.length ? t("packages.work.unfinished", { names: listNames(packages.unfinished) }) : "" }}</p>
     <AppButton :disabled="occupied" data-packages="finish" @click="emit('finish')">{{ t("packages.work.finish") }}</AppButton>
   </div>
-  <p v-if="packages.rebootRequired" class="note warn" role="status" data-packages="reboot">{{ t("packages.work.reboot") }}</p>
+  <div v-if="packages.reboot.state === 'needed'" class="note warn" role="status" data-packages="reboot">
+    <p>{{ t(`rebootNeed.${reboot.key}`, reboot.params) }}</p>
+    <AppButton data-packages="to-maintenance" @click="emit('maintenance')">{{ t("rebootNeed.open") }}</AppButton>
+  </div>
 </template>
 
 <style scoped>

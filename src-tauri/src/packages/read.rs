@@ -7,12 +7,12 @@ use crate::models::{
     PackageUpgrade, PackageWork,
 };
 use crate::package_failure::{PackageFailure, PackageReason};
+use crate::package_manager;
+use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{sanitize_remote_message, SshClient};
 use std::collections::{HashMap, HashSet};
 
-/// Общая часть скриптов; стоит перед каждым из них.
-const COMMON: &str = include_str!("../scripts/package_common.sh");
 /// Скрипты раздела; те же файлы проверяют сценарии в `scripts/packages/`.
 const STATE_SCRIPT: &str = include_str!("../scripts/package_state.sh");
 const SEARCH_SCRIPT: &str = include_str!("../scripts/package_search.sh");
@@ -26,7 +26,7 @@ const SHORTEST_QUERY: usize = 2;
 
 /// Скрипт вместе с общей частью.
 pub(super) fn script(body: &str) -> String {
-    format!("{COMMON}\n{body}")
+    format!("{}\n{body}", package_manager::COMMON_SCRIPT)
 }
 
 /// Строка об установленном пакете до того, как к ней приписано обновление.
@@ -61,18 +61,6 @@ pub(super) fn manager_of(word: &str) -> Result<PackageManager, String> {
                     .into_error(),
             )
         }
-    }
-}
-
-/// Кто работает с пакетами, по строке части `work`.
-fn work_of(line: Option<&&str>) -> PackageWork {
-    match line {
-        Some(&"idle") => PackageWork::Idle,
-        Some(line) if line.starts_with("busy") => PackageWork::Busy {
-            program: Some(line["busy".len()..].trim().to_string())
-                .filter(|program| !program.is_empty()),
-        },
-        _ => PackageWork::Unknown,
     }
 }
 
@@ -116,7 +104,7 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
     let manager = manager_of(first("manager"))?;
     let native = first("native");
     let pinned: HashSet<&str> = lines("held").iter().copied().collect();
-    let work = work_of(lines("work").first());
+    let work = package_manager::work(first("work"));
 
     let (mut upgrades, detail, read) = match parts.get("failed") {
         Some(answer) => (HashMap::new(), answer.join("\n"), false),
@@ -164,14 +152,19 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
         work,
         unfinished,
         interrupted: !busy && parts.contains_key("interrupted"),
-        reboot_required: parts.contains_key("reboot"),
+        reboot: reboot_need::judge(&parts),
     })
+}
+
+/// Скрипт состояния: перед ним стоит и проверка, нужна ли перезагрузка.
+fn state_script() -> String {
+    script(&format!("{}\n{STATE_SCRIPT}", reboot_need::SCRIPT))
 }
 
 /// Читает состояние пакетов.
 pub(super) fn state(client: &mut SshClient) -> Result<PackageState, String> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(&script(STATE_SCRIPT), &[&mark], OUTPUT_LIMIT)?;
+    let output = client.exec_posix_script_bounded(&state_script(), &[&mark], OUTPUT_LIMIT)?;
     parse_state(&output, &mark)
 }
 
@@ -277,10 +270,11 @@ pub(super) fn details(client: &mut SshClient, name: &str) -> Result<PackageDetai
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::RebootNeed;
 
     /// Ответ скрипта на Debian: чужая архитектура, удержанный пакет, остатки
     /// настроек и сломанный пакет.
-    const DEBIAN: &str = "M manager\napt\nM native\namd64\nM installed\nlibc6\tamd64\t2.36-9\tii \tGNU C Library\nlibc6\ti386\t2.36-9\tii \tGNU C Library\nnginx\tamd64\t1.22\thi \tserver\nold\tall\t1\trc \tgone\npt-bad\tall\t1.0\tiF \tbad\nM upgrades\nListing...\nlibc6/stable-security 2.36-10 amd64 [upgradable from: 2.36-9]\nW: no key\nM lists\n1798195328\nM interrupted\nM work\nidle\nM reboot\n";
+    const DEBIAN: &str = "M manager\napt\nM native\namd64\nM installed\nlibc6\tamd64\t2.36-9\tii \tGNU C Library\nlibc6\ti386\t2.36-9\tii \tGNU C Library\nnginx\tamd64\t1.22\thi \tserver\nold\tall\t1\trc \tgone\npt-bad\tall\t1.0\tiF \tbad\nM upgrades\nListing...\nlibc6/stable-security 2.36-10 amd64 [upgradable from: 2.36-9]\nW: no key\nM lists\n1798195328\nM interrupted\nM work\nidle\nM kernel-running\n6.1.0-9-amd64\nM reboot-flag\nlibc6\n";
 
     /// Обновление достаётся своему пакету, а не соседу с тем же именем.
     #[test]
@@ -299,7 +293,8 @@ mod tests {
         assert_eq!(state.packages[1].upgrade, None);
         assert!(state.packages[2].held);
         assert_eq!(state.unfinished, ["pt-bad"]);
-        assert!(state.interrupted && state.reboot_required && state.upgrades_known);
+        assert!(state.interrupted && state.upgrades_known);
+        assert!(matches!(state.reboot, RebootNeed::Needed { .. }));
         assert_eq!(state.detail, "W: no key");
         assert_eq!(state.lists_updated_at, Some(1_798_195_328));
     }
@@ -353,7 +348,7 @@ mod tests {
             "2.0-r0"
         );
         assert_eq!(state.unfinished, ["pt-bad"]);
-        assert!(!state.reboot_required);
+        assert!(matches!(state.reboot, RebootNeed::Unknown { .. }));
     }
 
     /// Чужой менеджер назван, а не принят за сбой.

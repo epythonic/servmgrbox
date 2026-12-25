@@ -11,7 +11,7 @@ function item(name: string, change: Partial<Package> = {}): Package {
 
 /** Состояние с этими пакетами. */
 function state(packages: Package[], change: Partial<PackageState> = {}): PackageState {
-  return { manager: "apt", packages, upgradesKnown: true, detail: "", listsUpdatedAt: 1, work: { status: "idle" }, unfinished: [], interrupted: false, rebootRequired: false, ...change };
+  return { manager: "apt", packages, upgradesKnown: true, detail: "", listsUpdatedAt: 1, work: { status: "idle" }, unfinished: [], interrupted: false, reboot: { state: "unknown", running: "" }, ...change };
 }
 
 /** Пакет плана. */

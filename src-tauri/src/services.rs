@@ -6,6 +6,7 @@ use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, with_long_work_client, SshClient,
     LONG_COMMAND_TIMEOUT, SERVICE_FAILED,
 };
+use crate::ssh_config_check;
 use crate::storage::Store;
 use crate::sudo::run_as;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,9 @@ pub(crate) enum ServiceReason {
     /// Остановка или выключение службы, через которую подключено приложение,
     /// без согласия на потерю доступа.
     AccessUnit,
+    /// С нынешними настройками служба доступа не запустится; слова sshd в
+    /// `detail`.
+    ConfigInvalid,
     InvalidName,
     NoSystemd,
 }
@@ -361,6 +365,12 @@ fn verb(action: ServiceAction) -> &'static str {
     }
 }
 
+/// Прочтёт ли служба свои настройки заново. С ошибкой в них сервер SSH после
+/// этого не поднимется.
+fn rereads_settings(action: ServiceAction) -> bool {
+    matches!(action, ServiceAction::Restart | ServiceAction::Reload)
+}
+
 /// Отказ, который виден по состоянию службы до действия; `None` — действие
 /// можно выполнять. Проверка ничего не меняет на сервере.
 fn refusal(
@@ -390,7 +400,8 @@ fn refusal(
 /// состояние после него.
 ///
 /// До действия проба выясняет, что служба есть, не замаскирована и что это не
-/// служба доступа без согласия `access_loss_accepted`. Идёт по соединению для
+/// служба доступа без согласия `access_loss_accepted`. Перед перезапуском службы
+/// доступа проверяются её настройки. Идёт по соединению для
 /// долгой работы и ждёт службу, которая останавливается дольше обычного срока
 /// команды. Успех — systemctl ответил нулём, а после запуска, перезапуска и
 /// перечитывания служба ещё и не упала; иначе отказ `Failed` с сообщением
@@ -409,6 +420,16 @@ pub fn run_service_action(
         let before = profile_on(client, service)?;
         if let Some(reason) = refusal(&before, action, access_loss_accepted) {
             return Err(ServiceFailure::new(reason, service).into_error());
+        }
+        if before.unit.guards_access && rereads_settings(action) {
+            let verdict = ssh_config_check::check(client, profile, store)?;
+            if let SshConfigVerdict::Invalid { detail } = verdict {
+                return Err(ServiceFailure {
+                    detail,
+                    ..ServiceFailure::new(ServiceReason::ConfigInvalid, service)
+                }
+                .into_error());
+            }
         }
         client.check_cancelled()?;
         // Автозапуск до перезагрузки обычный `disable` не трогает и всё равно
@@ -1159,6 +1180,37 @@ mod live_tests {
             reason(act("zz-fell.service", ServiceAction::Start)).reason,
             ServiceReason::NotFound
         );
+    }
+
+    /// С ошибкой в настройках служба SSH не перезапускается: она продолжает
+    /// работать, и новое подключение проходит. Чужой службе это не мешает.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_access_service_keeps_running_with_broken_settings() {
+        let (live, id, _turn) = systemd_server();
+        let broken = "/etc/ssh/sshd_config.d/zz-broken.conf";
+        let sh = |command: &str| {
+            with_client(&live.store, &id, None, |client, _| client.exec_ok(command)).unwrap()
+        };
+        let act =
+            |name: &str, action| run_service_action(&live.store, &id, name, action, true, None);
+        let before = read_service(&live.store, &id, "ssh.service", None).unwrap();
+        sh(&format!("echo 'Nonsense yes' > {broken}"));
+        let refused = [ServiceAction::Restart, ServiceAction::Reload]
+            .map(|action| act("ssh.service", action));
+        let other = act("zz-running.service", ServiceAction::Restart);
+        sh(&format!("rm {broken}"));
+        for answer in refused {
+            let failure = reason(answer);
+            assert_eq!(failure.reason, ServiceReason::ConfigInvalid);
+            assert!(failure.detail.contains("Nonsense"), "{}", failure.detail);
+        }
+        assert_eq!(other.unwrap().unit.active, ActiveState::Active);
+        crate::ssh::disconnect_server(&id).unwrap();
+        let after = read_service(&live.store, &id, "ssh.service", None).unwrap();
+        assert_eq!(after.main_pid, before.main_pid);
+        let restarted = act("ssh.service", ServiceAction::Restart).unwrap();
+        assert!(restarted.main_pid.is_some() && restarted.main_pid != before.main_pid);
     }
 
     /// Службу, через которую подключено приложение, без согласия не
