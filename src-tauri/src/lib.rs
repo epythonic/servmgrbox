@@ -17,6 +17,7 @@ mod disk;
 mod file_browser;
 mod file_editor;
 mod file_failure;
+mod file_systems;
 mod file_transfer;
 mod firewall;
 mod firewall_failure;
@@ -1293,26 +1294,47 @@ fn get_overview(
     )?)
 }
 
+/// Файловые системы сервера; каждая названа один раз.
 #[tauri::command(async)]
-fn get_disk_snapshot(
+fn list_file_systems(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<DiskExplorerSnapshot, AppError> {
-    Ok(disk::disk_snapshot(
+) -> Result<Vec<FileSystem>, AppError> {
+    Ok(disk::list(
         &state.store,
         &server_id,
         operation_id.as_deref(),
     )?)
 }
 
+/// Обходит папку сервера и называет самое большое в ней. Идёт минутами; отмена
+/// операции останавливает обход на сервере.
 #[tauri::command(async)]
-fn get_disk_varlog(
+fn measure_folder(
+    state: State<'_, AppState>,
+    server_id: String,
+    folder: String,
+    expected_bytes: u64,
+    operation_id: Option<String>,
+) -> Result<MeasureOutcome, AppError> {
+    Ok(disk::measure(
+        &state.store,
+        &server_id,
+        &folder,
+        expected_bytes,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Место, занятое образами, контейнерами, томами и кэшем сборки.
+#[tauri::command(async)]
+fn get_container_disk_usage(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<Vec<LargestDirectory>, AppError> {
-    Ok(disk::varlog_usage(
+) -> Result<ContainerDiskUsage, AppError> {
+    Ok(disk::container_usage(
         &state.store,
         &server_id,
         operation_id.as_deref(),
@@ -2360,8 +2382,9 @@ pub fn run() {
             replace_host_key,
             accept_host_key,
             get_overview,
-            get_disk_snapshot,
-            get_disk_varlog,
+            list_file_systems,
+            measure_folder,
+            get_container_disk_usage,
             list_processes,
             read_process,
             signal_process,

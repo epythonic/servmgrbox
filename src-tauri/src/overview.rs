@@ -5,11 +5,12 @@
 //! и нулей вместо неизвестного здесь нет, текст для этого случая пишет
 //! интерфейс на своём языке.
 
+use crate::file_systems;
 use crate::models::*;
 use crate::ssh::{command_error, detect_capabilities, with_client};
 use crate::storage::Store;
 use chrono::Utc;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Предел вывода `OVERVIEW_SCRIPT`.
 const MAX_OVERVIEW_OUTPUT_BYTES: usize = 256 * 1024;
@@ -17,6 +18,9 @@ const MAX_OVERVIEW_OUTPUT_BYTES: usize = 256 * 1024;
 const OVERVIEW_SECTION_MARKER: &str = "__SERVMGRBOX_OVERVIEW_V1__";
 /// Скрипт сбора сведений.
 const OVERVIEW_SCRIPT: &str = include_str!("scripts/overview.sh");
+/// Сколько секунд ждать одну сетевую файловую систему: обзор читается каждые пять
+/// секунд, и молчащая задерживала бы его каждый раз.
+const DISK_PATIENCE: u8 = 1;
 
 /// Подключается к серверу и выясняет, что на нём есть. Ответ запоминается у
 /// соединения, поэтому остальные разделы возможности заново не выясняют.
@@ -47,7 +51,8 @@ pub fn overview(
 ) -> Result<ServerOverview, String> {
     with_client(store, server_id, operation_id, |client, profile| {
         let capabilities = detect_capabilities(client)?;
-        let output = client.exec_posix_survey(OVERVIEW_SCRIPT, MAX_OVERVIEW_OUTPUT_BYTES)?;
+        let script = format!("{OVERVIEW_SCRIPT}\n{}", file_systems::script(DISK_PATIENCE));
+        let output = client.exec_posix_survey(&script, MAX_OVERVIEW_OUTPUT_BYTES)?;
         if !output.stdout.contains(OVERVIEW_SECTION_MARKER) {
             return Err(command_error(&output));
         }
@@ -90,7 +95,11 @@ fn parse_overview(
         },
         memory: parse_memory(section(&sections, "memory")),
         swap: parse_swap(section(&sections, "memory")),
-        disks: parse_disks(section(&sections, "storage"), section(&sections, "images")),
+        disks: file_systems::parse(&section(&sections, "disks").lines().collect::<Vec<_>>())
+            .into_iter()
+            // Файлы в памяти видны в карточке памяти, диска они не занимают.
+            .filter(|system| system.kind != FileSystemKind::Memory || system.mount == "/")
+            .collect(),
         uptime_seconds,
         load_averages,
         interfaces: parse_network(section(&sections, "network")),
@@ -266,53 +275,6 @@ fn parse_swap(value: &str) -> Option<SwapStats> {
     })
 }
 
-/// Читает `df -P`: файловые системы ненулевого размера, кроме готовых образов.
-/// `images` — точки монтирования образов в записи `/proc/mounts`. Список не
-/// обрезается: что показать, выбирает интерфейс, и ему нужно их число.
-fn parse_disks(value: &str, images: &str) -> Vec<DiskUsage> {
-    let images = images.lines().map(unescape_mount).collect::<HashSet<_>>();
-    value
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 6 {
-                return None;
-            }
-            let total = fields[1].parse::<u64>().ok()? * 1024;
-            let used = fields[2].parse::<u64>().ok()? * 1024;
-            let available = fields[3].parse::<u64>().ok()? * 1024;
-            let percent = fields[4].trim_end_matches('%').parse().unwrap_or(0.0);
-            Some(DiskUsage {
-                filesystem: fields[0].to_string(),
-                total_bytes: total,
-                used_bytes: used,
-                available_bytes: available,
-                percent,
-                mount: fields[5..].join(" "),
-            })
-        })
-        .filter(|disk: &DiskUsage| disk.total_bytes > 0)
-        // Корень показывается всегда, даже если сервер запущен с образа.
-        .filter(|disk| disk.mount == "/" || !images.contains(&disk.mount))
-        .collect()
-}
-
-/// Точка монтирования из `/proc/mounts`: пробел, табуляция, перевод строки и
-/// обратная черта записаны там восьмеричными кодами.
-fn unescape_mount(value: &str) -> String {
-    [
-        ("\\040", " "),
-        ("\\011", "\t"),
-        ("\\012", "\n"),
-        ("\\134", "\\"),
-    ]
-    .iter()
-    .fold(value.to_string(), |value, (code, character)| {
-        value.replace(code, character)
-    })
-}
-
 /// Сетевые интерфейсы сервера. Вывод `ip -o addr` даёт имена; без программы
 /// `ip` скрипт печатает одни адреса (`hostname -I`), и они идут без имени.
 fn parse_network(value: &str) -> Vec<OverviewInterface> {
@@ -456,42 +418,6 @@ mod tests {
         assert_eq!(parse_cpu_utilization("9 9 9 9 9", "1 2 3 4 5"), None);
     }
 
-    /// Диски из `df -P` BusyBox и GNU: пустые пропускаются, пробел в точке
-    /// монтирования сохраняется.
-    #[test]
-    fn disks_are_read_from_df() {
-        let disks = parse_disks(
-            "Filesystem           1024-blocks    Used Available Capacity Mounted on\noverlay              128676020  24829456  97264036  20% /\nproc                         0         0         0   0% /proc\n/dev/sdb1                 1000       250       750      25% /mnt/my disk\nbroken line\n",
-            "",
-        );
-        assert_eq!(disks.len(), 2);
-        assert_eq!(disks[0].filesystem, "overlay");
-        assert_eq!(disks[0].total_bytes, 128_676_020 * 1024);
-        assert_eq!(disks[0].used_bytes, 24_829_456 * 1024);
-        assert_eq!(disks[0].available_bytes, 97_264_036 * 1024);
-        assert_eq!((disks[0].percent, disks[0].mount.as_str()), (20.0, "/"));
-        assert_eq!(disks[1].mount, "/mnt/my disk");
-    }
-
-    /// Образы snap всегда заняты целиком: среди дисков их нет, сколько бы их
-    /// ни было, а настоящий диск из-за них не теряется. Корень остаётся, даже
-    /// если это образ.
-    #[test]
-    fn mounted_images_are_not_disks() {
-        let mut df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/loop9 900 900 0 100% /\n".to_string();
-        let mut images = "/\n/media/my\\040disc\n".to_string();
-        for number in 0..30 {
-            df += &format!("/dev/loop{number} 128 128 0 100% /snap/core/{number}\n");
-            images += &format!("/snap/core/{number}\n");
-        }
-        df += "/dev/sr0 700 700 0 100% /media/my disc\n/dev/sda2 1000 880 120 88% /var\n";
-        let mounts = parse_disks(&df, &images)
-            .into_iter()
-            .map(|disk| disk.mount)
-            .collect::<Vec<_>>();
-        assert_eq!(mounts, ["/", "/var"]);
-    }
-
     /// Адреса одного интерфейса собираются вместе; вывод `hostname -I` не
     /// похож на `ip -o addr` и здесь ничего не даёт.
     #[test]
@@ -552,7 +478,7 @@ mod tests {
     /// Полный вывод скрипта даёт обзор со всеми сведениями.
     #[test]
     fn a_full_overview_is_put_together() {
-        let output = "\n__SERVMGRBOX_OVERVIEW_V1__profile\nhostname\tweb-1\nkernel\t6.1.0-18-amd64\n\n__SERVMGRBOX_OVERVIEW_V1__memory\nMemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n\n__SERVMGRBOX_OVERVIEW_V1__storage\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 250 750 25% /\n\n__SERVMGRBOX_OVERVIEW_V1__uptime\n169330\n0.19 0.22 0.46 11/495 21\n\n__SERVMGRBOX_OVERVIEW_V1__network\n2: eth0    inet 10.0.0.2/24 scope global eth0\n\n__SERVMGRBOX_OVERVIEW_V1__cpu\nbefore\t100 0 100 700 100 0 0 0\nafter\t150 0 110 720 120 0 0 0\ncores\t4\nmodel\tAMD EPYC 7B13\n";
+        let output = "\n__SERVMGRBOX_OVERVIEW_V1__profile\nhostname\tweb-1\nkernel\t6.1.0-18-amd64\n\n__SERVMGRBOX_OVERVIEW_V1__memory\nMemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n\n__SERVMGRBOX_OVERVIEW_V1__disks\nmount\t8:1\text4\t/dev/sda1\t/\t/\t\nmount\t0:9\ttmpfs\ttmpfs\t/\t/run\t\nspace\t8:1\t1000\t250\t750\nspace\t0:9\t10\t10\t0\n\n__SERVMGRBOX_OVERVIEW_V1__uptime\n169330\n0.19 0.22 0.46 11/495 21\n\n__SERVMGRBOX_OVERVIEW_V1__network\n2: eth0    inet 10.0.0.2/24 scope global eth0\n\n__SERVMGRBOX_OVERVIEW_V1__cpu\nbefore\t100 0 100 700 100 0 0 0\nafter\t150 0 110 720 120 0 0 0\ncores\t4\nmodel\tAMD EPYC 7B13\n";
         let overview = parse_overview(
             "s1",
             &capabilities(Some("Debian GNU/Linux 12"), Some("x86_64")),
@@ -577,7 +503,9 @@ mod tests {
         );
         assert_eq!(overview.memory.unwrap().used_bytes, 600 * 1024);
         assert_eq!(overview.swap.unwrap().total_bytes, 0);
+        assert_eq!(overview.disks.len(), 1);
         assert_eq!(overview.disks[0].mount, "/");
+        assert_eq!(overview.disks[0].space.as_ref().unwrap().percent, 25.0);
         assert_eq!(overview.uptime_seconds, Some(169_330));
         assert_eq!(overview.load_averages, Some([0.19, 0.22, 0.46]));
         assert_eq!(overview.interfaces[0].name.as_deref(), Some("eth0"));
@@ -587,7 +515,7 @@ mod tests {
     /// ни «unknown», ни нулей на месте неизвестного.
     #[test]
     fn an_overview_of_a_silent_server_has_no_placeholders() {
-        let output = "\n__SERVMGRBOX_OVERVIEW_V1__profile\nhostname\t\nkernel\t\n\n__SERVMGRBOX_OVERVIEW_V1__memory\n\n__SERVMGRBOX_OVERVIEW_V1__storage\n\n__SERVMGRBOX_OVERVIEW_V1__uptime\n\n\n\n__SERVMGRBOX_OVERVIEW_V1__network\n\n\n__SERVMGRBOX_OVERVIEW_V1__cpu\nbefore\t\nafter\t\ncores\t0\nmodel\t\n";
+        let output = "\n__SERVMGRBOX_OVERVIEW_V1__profile\nhostname\t\nkernel\t\n\n__SERVMGRBOX_OVERVIEW_V1__memory\n\n__SERVMGRBOX_OVERVIEW_V1__disks\n\n__SERVMGRBOX_OVERVIEW_V1__uptime\n\n\n\n__SERVMGRBOX_OVERVIEW_V1__network\n\n\n__SERVMGRBOX_OVERVIEW_V1__cpu\nbefore\t\nafter\t\ncores\t0\nmodel\t\n";
         for overview in [
             parse_overview("s1", &capabilities(None, None), output),
             parse_overview("s1", &capabilities(None, None), "garbage\n"),

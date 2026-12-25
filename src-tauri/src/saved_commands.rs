@@ -7,7 +7,7 @@
 
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
 use crate::models::{CommandOutcome, CommandOutput, CommandRun, SavedCommandInput, ServerProfile};
-use crate::script_output::new_mark;
+use crate::script_output::{new_mark, over_stdin};
 use crate::ssh::{is_control_error, quote_shell, with_command_client, LiveStep, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
@@ -273,26 +273,6 @@ impl Reply {
     }
 }
 
-/// Команда для сервера и её ввод: метка, скрипт и текст пользователя.
-///
-/// Всё идёт через ввод, а не в самой команде: оболочка входа бывает csh, а она
-/// не понимает перевод строки в кавычках, и метку из аргументов напечатал бы
-/// `ps`. `dd` забирает ввод побайтно: оболочка прочла бы его блоками и съела бы
-/// слово `stop`. Метка в конце текста подтверждает, что он дошёл целиком:
-/// начало оборванной команды могло бы удалить не то.
-fn launch(text: &str, mark: &str) -> (String, Vec<u8>) {
-    let loader = format!(
-        "take() {{ dd bs=1 count=$1 2>/dev/null; }}; mark=$(take {}); script=$(take {}); work=$(take {}); case $work in *\"$mark\") work=${{work%\"$mark\"}}; eval \"$script\";; esac",
-        mark.len(),
-        SCRIPT.len(),
-        text.len() + mark.len()
-    );
-    (
-        format!("sh -c {}", quote_shell(&loader)),
-        [mark, SCRIPT, text, mark].concat().into_bytes(),
-    )
-}
-
 /// Строка, которой ту же команду запускает терминал: там она получает ввод и
 /// экран. От root её запускает sudo, и пароль он спрашивает у пользователя сам.
 /// Обычная команда идёт как есть, в оболочке входа. У root оболочка та же, что и
@@ -360,7 +340,7 @@ pub(crate) fn run(
     let text = check_text(text).map_err(CommandFailure::into_error)?;
     with_command_client(store, server_id, operation_id, |client, profile| {
         let mark = new_mark();
-        let (command, input) = launch(&text, &mark);
+        let (command, input) = over_stdin(SCRIPT, &text, &mark);
         let (command, input) = if as_root {
             launch_as_root(client, profile, store, &command, &input)?
         } else {
@@ -657,7 +637,7 @@ mod tests {
     /// Текст пользователя не попадает в саму команду: там он сломал бы csh.
     #[test]
     fn the_text_travels_in_the_input() {
-        let (command, input) = launch("echo 'a\nb'; rm x", "m1");
+        let (command, input) = over_stdin(SCRIPT, "echo 'a\nb'; rm x", "m1");
         assert!(!command.contains("rm x") && !command.contains('\n'));
         assert!(input.ends_with(b"echo 'a\nb'; rm xm1"));
         // Метку из аргументов напечатал бы `ps`, и вывод на ней оборвался бы.
@@ -670,7 +650,7 @@ mod tests {
     #[cfg(unix)]
     fn a_cut_text_is_not_run() {
         use std::io::Write;
-        let (command, input) = launch("echo привет; echo removed /srv/app/cache", "m1");
+        let (command, input) = over_stdin(SCRIPT, "echo привет; echo removed /srv/app/cache", "m1");
         let answer = |input: &[u8]| {
             let mut shell = std::process::Command::new("sh")
                 .args(["-c", &command])

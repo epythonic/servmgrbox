@@ -15,15 +15,16 @@ part() { awk -v name="$1" '/^__SERVMGRBOX_OVERVIEW_V1__/ { on = ($0 == "__SERVMG
 value() { part "$1" | awk -F '\t' -v key="$2" '$1 == key { print $2; exit }'; }
 
 echo "1. the overview"
-sh -s <$O >/tmp/overview 2>/tmp/err
+# Диски дописывает приложение; сам file_systems.sh проверяют disk-scenarios.sh
+{ cat $O; echo patience=1; cat /scripts/file_systems.sh; } | sh -s >/tmp/overview 2>/tmp/err
 expect "nothing in stderr" "" "$(cat /tmp/err)"
-expect "every section" "profile memory storage images uptime network cpu" \
+expect "every section" "profile memory uptime network cpu disks" \
   "$(sed -n 's/^__SERVMGRBOX_OVERVIEW_V1__//p' /tmp/overview | paste -s -d ' ' -)"
 expect "hostname" "$(hostname)" "$(value profile hostname)"
 expect "kernel" "$(uname -r)" "$(value profile kernel)"
 expect "no placeholder" 0 "$(part profile | grep -ci 'unknown')"
 expect "memory" 1 "$(part memory | grep -c '^MemTotal:')"
-expect "the root disk" 1 "$(part storage | awk '$6 == "/"' | wc -l | tr -d ' ')"
+expect "the root disk" 1 "$(part disks | awk -F '\t' '$1 == "mount" && $6 == "/"' | wc -l | tr -d ' ')"
 expect "uptime is a number" 1 "$(part uptime | sed -n 1p | grep -Ec '^[0-9]+$')"
 expect "two readings of the processor" 2 "$(part cpu | grep -Ec '^(before|after)	[0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+')"
 expect "processor cores" 1 "$(value cpu cores | grep -Ec '^[1-9][0-9]*$')"

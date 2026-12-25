@@ -157,14 +157,58 @@ pub struct SwapStats {
     pub percent: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Файловая система сервера: одна запись, сколько бы раз она ни была подключена.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DiskUsage {
+pub struct FileSystem {
+    /// Главное место подключения.
     pub mount: String,
-    pub filesystem: String,
-    pub used_bytes: u64,
-    pub available_bytes: u64,
+    /// Остальные папки, где она подключена.
+    pub other_mounts: Vec<String>,
+    /// Устройство, папка на другом сервере или другое имя источника.
+    pub source: String,
+    /// Вид, как его называет ядро: `ext4`, `btrfs`, `nfs4`.
+    pub file_system: String,
+    pub kind: FileSystemKind,
+    /// `None` — сервер размера не сообщил.
+    pub space: Option<SpaceUsage>,
+    /// `None` — файловая система inode не считает.
+    pub inodes: Option<InodeUsage>,
+    /// Не ответила в срок.
+    pub silent: bool,
+}
+
+/// Где лежат данные файловой системы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileSystemKind {
+    Disk,
+    /// На другом сервере: чтение идёт через сеть и может не закончиться.
+    Network,
+    /// В оперативной памяти.
+    Memory,
+}
+
+/// Место на файловой системе.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceUsage {
     pub total_bytes: u64,
+    pub used_bytes: u64,
+    /// Доступно обычному пользователю.
+    pub available_bytes: u64,
+    /// Оставлено для root и служебных данных: размер минус занятое и доступное.
+    pub reserved_bytes: u64,
+    /// Доля занятого, как в `df`: без оставленного для root.
+    pub percent: f64,
+}
+
+/// Число файлов, которое файловая система ещё может создать.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InodeUsage {
+    pub total: u64,
+    pub used: u64,
     pub percent: f64,
 }
 
@@ -217,7 +261,7 @@ pub struct ServerOverview {
     pub memory: Option<MemoryStats>,
     /// `None` — сведений нет; нулевой объём — подкачка не настроена.
     pub swap: Option<SwapStats>,
-    pub disks: Vec<DiskUsage>,
+    pub disks: Vec<FileSystem>,
     pub uptime_seconds: Option<u64>,
     /// Средняя нагрузка за 1, 5 и 15 минут.
     pub load_averages: Option<[f64; 3]>,
@@ -227,60 +271,133 @@ pub struct ServerOverview {
 /// Ограниченный по объёму снимок для раздела «Диск»: точки монтирования
 /// (вместе с занятостью inode), самые большие файлы и каталоги в обычно
 /// разрастающихся местах и место, занятое Docker, если он доступен.
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DiskExplorerSnapshot {
-    pub mounts: Vec<DiskMount>,
-    pub largest_files: Vec<LargestFile>,
-    pub largest_dirs: Vec<LargestDirectory>,
-    pub docker_usage: Option<DockerDiskUsage>,
+/// Ответ на измерение папки.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum MeasureOutcome {
+    Measured {
+        measurement: Box<DiskMeasurement>,
+    },
+    /// Папки нет, или войти в неё нельзя.
+    NoFolder,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DiskMount {
-    pub mount: String,
-    pub filesystem: String,
-    pub used_bytes: u64,
-    pub available_bytes: u64,
-    pub total_bytes: u64,
-    pub percent: f64,
-    /// Данные об inode заполняются, только если `df -i` сработал для устройства:
-    /// многие сетевые и виртуальные файловые системы их не сообщают.
-    pub inode_used: Option<u64>,
-    pub inode_total: Option<u64>,
-    pub inode_percent: Option<f64>,
-}
-
+/// Чем занята папка: самое большое в ней и чего измерить не удалось.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LargestFile {
+pub struct DiskMeasurement {
+    pub folder: String,
+    /// Папки и файлы от больших к меньшим. Мелких здесь нет; сама папка есть,
+    /// если обход закончен.
+    pub entries: Vec<DiskEntry>,
+    /// Записи, имя которых нельзя передать одной строкой.
+    pub unnamed: Vec<UnnamedEntry>,
+    /// Сколько файлов и папок обойдено.
+    pub walked: u64,
+    /// Сколько папок не прочитано.
+    pub unread: u64,
+    /// Обход прерван по сроку: чего в нём нет, то не измерено.
+    pub cut: bool,
+    /// Записей было больше, чем показано.
+    pub capped: bool,
+    /// Измерена вся файловая система, и найденное можно сверить с занятым.
+    pub whole: bool,
+    /// Вид файловой системы, если папка — место подключения.
+    pub file_system: Option<String>,
+    /// Занято на файловой системе после обхода.
+    pub used_bytes: Option<u64>,
+    /// Удалённые файлы, которые держат процессы, со всех дисков сервера.
+    pub held: Vec<HeldFile>,
+    /// Почему обход шёл без root; `None` — он шёл от root.
+    pub gap: Option<MeasureGap>,
+}
+
+/// Почему измерение шло с правами пользователя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasureGap {
+    pub reason: RightsGap,
+    /// Слова sudo; пусто, если их нет.
+    pub detail: String,
+}
+
+/// Папка или файл и занятое ими место.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskEntry {
     pub path: String,
-    pub size_bytes: u64,
-    /// Секунды эпохи Unix; отсутствует на запасном пути без GNU find или stat.
+    /// Занятое место; у папки — вместе с содержимым.
+    pub bytes: u64,
+    pub kind: DiskEntryKind,
+    /// Секунды эпохи Unix; `None`, если запись исчезла после обхода.
     pub modified_at: Option<i64>,
+    /// Длина файла: у разреженного она больше занятого места.
+    pub length_bytes: Option<u64>,
 }
 
+/// Что занимает место.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiskEntryKind {
+    Folder,
+    File,
+    /// Ни файл, ни папка, или сервер вида не сообщил.
+    Other,
+}
+
+/// Запись, в имени которой есть перевод строки.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LargestDirectory {
-    pub path: String,
-    pub size_bytes: u64,
-    /// Число компонентов пути ниже корня (у `/var/log` глубина 1).
-    pub depth: u32,
+pub struct UnnamedEntry {
+    /// Папка, где она лежит.
+    pub folder: String,
+    /// Путь до перевода строки; он не настоящий.
+    pub beginning: String,
+    pub bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+/// Удалённый файл, место которого ещё занято.
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DockerDiskUsage {
-    pub images_bytes: u64,
-    pub containers_bytes: u64,
-    pub volumes_bytes: u64,
-    pub build_cache_bytes: u64,
-    /// Размеры всех прочих типов, чтобы сумма сходилась.
-    pub other_bytes: u64,
-    pub total_bytes: u64,
-    pub reclaimable_bytes: u64,
+pub struct HeldFile {
+    /// Путь до удаления.
+    pub path: String,
+    pub bytes: u64,
+    /// Место подключения его диска; `None`, если соединению его не видно.
+    pub mount: Option<String>,
+    /// Процессы, у которых он открыт.
+    pub processes: Vec<HeldProcess>,
+}
+
+/// Процесс, который держит удалённый файл.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldProcess {
+    pub pid: u32,
+    pub name: Option<String>,
+}
+
+/// Место, занятое контейнерами, словами самой программы.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerDiskUsage {
+    /// `docker` или `podman`.
+    pub program: String,
+    pub kinds: Vec<ContainerUsageKind>,
+}
+
+/// Образы, контейнеры, тома или кэш сборки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerUsageKind {
+    /// Название вида, как его пишет программа: `Images`, `Local Volumes`.
+    pub name: String,
+    pub count: Option<u64>,
+    /// Сколько из них используется.
+    pub active: Option<u64>,
+    /// Округлённый размер, например `1.2GB`.
+    pub size: String,
+    pub reclaimable: String,
 }
 
 /// Состояние процесса по букве ядра.
