@@ -5,46 +5,61 @@ use super::*;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::Live;
 use crate::sudo::live_tests::root_client;
-use std::io::Read;
-use std::net::Shutdown;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::Command;
 
 /// Запущенный туннель; останавливается вместе со значением.
 struct Running {
     config: TunnelConfig,
-    _live: Live,
+    live: Live,
+    /// Ответ на запуск.
+    started: Result<TunnelReport, String>,
 }
 
 impl Running {
     /// Запускает туннель к `sbx-alpine-fw`. `target` — порт цели на
     /// `127.0.0.1` с той стороны, куда он ведёт.
-    fn start(kind: &str, target: u16) -> Self {
+    fn start(kind: TunnelKind, target: u16) -> Self {
         Self::start_on(kind, free_port(), target)
     }
 
     /// То же с заданным портом приёма.
-    fn start_on(kind: &str, port: u16, target: u16) -> Self {
+    fn start_on(kind: TunnelKind, port: u16, target: u16) -> Self {
         Self::start_via(2224, kind, port, target)
     }
 
     /// То же через порт SSH на этом компьютере.
-    fn start_via(ssh_port: u16, kind: &str, port: u16, target: u16) -> Self {
+    fn start_via(ssh_port: u16, kind: TunnelKind, port: u16, target: u16) -> Self {
         let live = Live::new();
         let server = live.trusted_server(ssh_port);
+        Self::start_at(live, &server.id, kind, "127.0.0.1", port, target)
+    }
+
+    /// То же к серверу из хранилища и с заданным адресом приёма.
+    fn start_at(
+        live: Live,
+        server_id: &str,
+        kind: TunnelKind,
+        bind: &str,
+        port: u16,
+        target: u16,
+    ) -> Self {
         let config = TunnelConfig {
             id: uuid::Uuid::new_v4().to_string(),
-            server_id: server.id,
-            name: kind.to_string(),
-            kind: kind.to_string(),
-            bind_host: "127.0.0.1".to_string(),
+            server_id: server_id.to_string(),
+            name: "test".to_string(),
+            kind,
+            bind_host: bind.to_string(),
             bind_port: port,
             target_host: "127.0.0.1".to_string(),
             target_port: target,
         };
-        start(live.store.clone(), config.clone()).unwrap();
+        let started = start(&live.store, config.clone(), None);
         Self {
             config,
-            _live: live,
+            live,
+            started,
         }
     }
 
@@ -54,31 +69,61 @@ impl Running {
     }
 
     /// Текущее состояние.
-    fn status(&self) -> TunnelStatus {
-        statuses(std::slice::from_ref(&self.config.id)).remove(0)
+    fn state(&self) -> TunnelState {
+        states(std::slice::from_ref(&self.config)).remove(0).state
     }
 
-    /// Подключается к порту на этом компьютере, дождавшись его.
-    fn connect(&self) -> TcpStream {
-        for _ in 0..100 {
-            if let Ok(stream) = TcpStream::connect(("127.0.0.1", self.port())) {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(8)))
-                    .unwrap();
-                return stream;
-            }
+    /// Работает ли туннель.
+    fn is_running(&self) -> bool {
+        matches!(self.state(), TunnelState::Running { .. })
+    }
+
+    /// Причина, по которой туннель не работает.
+    fn failure(&self) -> TunnelFailure {
+        match self.state() {
+            TunnelState::Failed { failure } => failure,
+            other => panic!("the tunnel has not failed: {other:?}"),
+        }
+    }
+
+    /// Ждёт состояния, но не дольше `seconds`; возвращает, сколько ждал.
+    fn wait_for(&self, seconds: u64, what: &str, done: impl Fn(&TunnelState) -> bool) -> Duration {
+        let since = Instant::now();
+        while !done(&self.state()) {
+            assert!(
+                since.elapsed() < Duration::from_secs(seconds),
+                "no {what}: {:?}",
+                self.state()
+            );
             thread::sleep(Duration::from_millis(50));
         }
-        panic!("the tunnel does not listen: {:?}", self.status().error);
+        since.elapsed()
+    }
+
+    /// Подключается к порту на этом компьютере. Туннель уже запущен, поэтому
+    /// порт обязан отвечать сразу.
+    fn connect(&self) -> TcpStream {
+        assert!(self.is_running(), "{:?}", self.state());
+        let stream = TcpStream::connect(("127.0.0.1", self.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream
+    }
+
+    /// Всё, что ответила цель.
+    fn answer(&self) -> std::io::Result<String> {
+        let mut text = String::new();
+        self.connect().read_to_string(&mut text)?;
+        Ok(text.trim().to_string())
     }
 
     /// Запрос через прокси. Возвращает ответ и ошибку `curl`.
-    fn curl(&self, port: u16) -> (String, String) {
-        drop(self.connect());
+    fn curl(&self, url: &str) -> (String, String) {
         let output = Command::new("curl")
-            .args(["-sS", "-m", "8", "--socks5-hostname"])
+            .args(["-sS", "-m", "20", "--http0.9", "--socks5-hostname"])
             .arg(format!("127.0.0.1:{}", self.port()))
-            .arg(format!("http://localhost:{port}/"))
+            .arg(url)
             .output()
             .unwrap();
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
@@ -150,7 +195,7 @@ fn counting_service(root: &mut SshClient) -> u16 {
 fn live_a_local_tunnel_delivers_the_answer_after_a_half_close() {
     let _turn = firewall_server_turn();
     let mut root = root_client();
-    let tunnel = Running::start("local", counting_service(&mut root));
+    let tunnel = Running::start(TunnelKind::Local, counting_service(&mut root));
     let mut client = tunnel.connect();
     // Больше буфера туннеля: проверяется и передача по частям.
     client.write_all(&vec![7; 1024 * 1024]).unwrap();
@@ -173,17 +218,20 @@ fn live_a_socks_proxy_serves_clients_independently() {
         &mut root,
         "nc -lk -p 18081 -s 127.0.0.1 -e sh -c 'read -r line; printf \"HTTP/1.0 200 OK\r\n\r\nhello\"' >/dev/null 2>&1 & sleep 0.3",
     );
-    let tunnel = Running::start("socks", 0);
+    let tunnel = Running::start(TunnelKind::Socks, 0);
     let _silent = tunnel.connect();
     for _ in 0..3 {
         let started = Instant::now();
-        assert_eq!(tunnel.curl(18081), ("hello".to_string(), String::new()));
+        assert_eq!(
+            tunnel.curl("http://localhost:18081/"),
+            ("hello".to_string(), String::new())
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
     }
-    let (_, error) = tunnel.curl(9);
+    let (_, error) = tunnel.curl("http://localhost:9/");
     assert!(error.contains("(97)") && error.contains("(5)"), "{error}");
-    assert_eq!(tunnel.curl(18081).0, "hello");
-    assert!(tunnel.status().running);
+    assert_eq!(tunnel.curl("http://localhost:18081/").0, "hello");
+    assert!(tunnel.is_running());
     sh(&mut root, "pkill -f '[n]c -lk' || true");
 }
 
@@ -206,7 +254,7 @@ fn live_a_remote_tunnel_answers_and_frees_its_port() {
             });
         }
     });
-    let tunnel = Running::start_on("remote", 18082, target_port);
+    let tunnel = Running::start_on(TunnelKind::Remote, 18082, target_port);
     let listening = "netstat -tln | grep -c '127.0.0.1:18082 ' || true";
     let wait_for = |root: &mut SshClient, count: &str| {
         (0..50).any(|_| {
@@ -214,7 +262,7 @@ fn live_a_remote_tunnel_answers_and_frees_its_port() {
             sh(root, listening) == count
         })
     };
-    assert!(wait_for(&mut root, "1"), "{:?}", tunnel.status().error);
+    assert!(wait_for(&mut root, "1"), "{:?}", tunnel.state());
     let answers = sh(
         &mut root,
         "for i in 1 2 3; do (echo $i | nc -w 5 127.0.0.1 18082 > /tmp/tunnel-$i) & done; wait; for i in 1 2 3; do cat /tmp/tunnel-$i; echo; rm /tmp/tunnel-$i; done",
@@ -222,14 +270,10 @@ fn live_a_remote_tunnel_answers_and_frees_its_port() {
     assert_eq!(answers, "you said 1\nyou said 2\nyou said 3");
 
     // Второй туннель на тот же порт сервер не разрешает, и причина видна.
-    let second = Running::start_on("remote", 18082, target_port);
-    assert!((0..50).any(|_| {
-        thread::sleep(Duration::from_millis(100));
-        !second.status().running
-    }));
-    assert!(second.status().error.unwrap().contains("remote forwarding"));
+    let second = Running::start_on(TunnelKind::Remote, 18082, target_port);
+    assert_eq!(second.failure().reason, TunnelReason::RemoteRefused);
 
-    assert!(tunnel.status().running);
+    assert!(tunnel.is_running());
     drop(tunnel);
     assert!(wait_for(&mut root, "0"), "the port is still taken");
 }
@@ -261,7 +305,7 @@ fn live_a_connection_broken_while_sending_does_not_block_the_others() {
         write!(second, "you said {}", request.trim()).unwrap();
     });
     let ssh_port = freezable_link(frozen.clone());
-    let tunnel = Running::start_via(ssh_port, "remote", 18083, target_port);
+    let tunnel = Running::start_via(ssh_port, TunnelKind::Remote, 18083, target_port);
     for _ in 0..50 {
         thread::sleep(Duration::from_millis(100));
         if sh(
@@ -283,6 +327,390 @@ fn live_a_connection_broken_while_sending_does_not_block_the_others() {
         sh(&mut root, "echo hi | nc -w 8 127.0.0.1 18083"),
         "you said hi"
     );
-    assert!(tunnel.status().running);
+    assert!(tunnel.is_running());
     target.join().unwrap();
+}
+
+/// Как посредник обращается со связью.
+const PASSES: u8 = 0;
+/// Данные не идут ни в одну сторону, но соединение не закрыто: так выглядит
+/// выдернутый кабель.
+const SILENT: u8 = 1;
+/// Соединения закрыты, новые не принимаются: так выглядит перезагрузка.
+const CUT: u8 = 2;
+
+/// Посредник перед сервером, который умеет портить связь. Возвращает свой порт.
+fn middleman(server_port: u16, mood: Arc<std::sync::atomic::AtomicU8>) -> u16 {
+    /// Копирует данные в одну сторону, пока связь не оборвана.
+    fn copy(mut from: TcpStream, mut to: TcpStream, mood: &std::sync::atomic::AtomicU8) {
+        from.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut chunk = [0; 32 * 1024];
+        loop {
+            match mood.load(Ordering::SeqCst) {
+                CUT => break,
+                SILENT => {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                _ => {}
+            }
+            match from.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(size) if to.write_all(&chunk[..size]).is_err() => break,
+                Ok(_) => {}
+                Err(error) if pump::is_not_ready(&error) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+        let _ = from.shutdown(Shutdown::Both);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for app in listener.incoming().flatten() {
+            if mood.load(Ordering::SeqCst) == CUT {
+                continue;
+            }
+            let server = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            let (app_out, server_out) = (app.try_clone().unwrap(), server.try_clone().unwrap());
+            let (one, other) = (mood.clone(), mood.clone());
+            thread::spawn(move || copy(app, server, &one));
+            thread::spawn(move || copy(server_out, app_out, &other));
+        }
+    });
+    port
+}
+
+/// Служба на сервере, которая здоровается с каждым; возвращает её порт.
+fn greeting(root: &mut SshClient) -> u16 {
+    sh(root, "pkill -f '[n]c -lk' || true");
+    sh(
+        root,
+        "nc -lk -p 18081 -s 127.0.0.1 -e echo hello >/dev/null 2>&1 & sleep 0.3",
+    );
+    18081
+}
+
+/// Сорок соединений сразу обслужены, а входов на сервере — единицы: раньше
+/// лишние входы отбрасывал sshd.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_many_connections_share_a_few_logins() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    let tunnel = Running::start(TunnelKind::Local, greeting(&mut root));
+    let sessions = "ps | grep -c '[s]shd-session: root@notty' || true";
+    let before: usize = sh(&mut root, sessions).trim().parse().unwrap();
+    thread::scope(|scope| {
+        let answers: Vec<_> = (0..40).map(|_| scope.spawn(|| tunnel.answer())).collect();
+        for answer in answers {
+            assert_eq!(answer.join().unwrap().unwrap(), "hello");
+        }
+    });
+    let after: usize = sh(&mut root, sessions).trim().parse().unwrap();
+    assert!(after < before + sessions::MAX_LINKS, "{before} -> {after}");
+    // Соединения закончились, и счёт это заметил.
+    tunnel.wait_for(5, "empty count", |state| {
+        matches!(state, TunnelState::Running { connections: 0, .. })
+    });
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
+}
+
+/// Адрес, который не отвечает, не задерживает другие цели прокси, а отказ
+/// назван.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_silent_target_does_not_hold_the_others() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    greeting(&mut root);
+    let tunnel = Running::start(TunnelKind::Socks, 1);
+    thread::scope(|scope| {
+        // Адреса для документации: ответа от них не будет.
+        let silent: Vec<_> = (1..=3)
+            .map(|last| {
+                let tunnel = &tunnel;
+                scope.spawn(move || tunnel.curl(&format!("http://192.0.2.{last}/")))
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(500));
+        for _ in 0..5 {
+            let since = Instant::now();
+            assert_eq!(
+                tunnel.curl("http://localhost:18081/"),
+                ("hello".to_string(), String::new()),
+                "{:?}",
+                tunnel.state()
+            );
+            assert!(
+                since.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                since.elapsed()
+            );
+        }
+        for answer in silent {
+            assert!(!answer.join().unwrap().1.is_empty());
+        }
+    });
+    tunnel.wait_for(3, "refusal", |state| {
+        matches!(state, TunnelState::Running { last_refusal: Some(refusal), .. }
+            if refusal.reason == TunnelRefusalReason::Silent && refusal.target.starts_with("192.0.2."))
+    });
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
+}
+
+/// Туннель, которым нельзя пользоваться, работающим не назван, и причина своя у
+/// каждого случая.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_tunnel_that_cannot_work_says_why() {
+    // Сервера по этому адресу нет.
+    let live = Live::new();
+    let profile = |port: u16, password: &str| {
+        serde_json::from_value(serde_json::json!({
+            "name": "server", "host": "127.0.0.1", "username": "root", "port": port, "password": password,
+        }))
+        .unwrap()
+    };
+    let gone = live.store.save_server(&profile(free_port(), "x")).unwrap();
+    let tunnel = Running::start_at(
+        live,
+        &gone.id,
+        TunnelKind::Local,
+        "127.0.0.1",
+        free_port(),
+        22,
+    );
+    let failure = tunnel.failure();
+    assert_eq!(failure.reason, TunnelReason::Connection);
+    assert_eq!(failure.connection.unwrap().step, ConnectionStep::Refused);
+
+    // Незнакомый ключ — вопрос пользователю, а не состояние.
+    let live = Live::new();
+    let stranger = live
+        .store
+        .save_server(&profile(2224, "servmgrbox123"))
+        .unwrap();
+    let tunnel = Running::start_at(
+        live,
+        &stranger.id,
+        TunnelKind::Local,
+        "127.0.0.1",
+        free_port(),
+        22,
+    );
+    assert!(tunnel
+        .started
+        .as_ref()
+        .unwrap_err()
+        .starts_with("HOST_KEY_UNKNOWN:"));
+    assert_eq!(tunnel.state(), TunnelState::Stopped);
+
+    // Порт этого компьютера занят.
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let tunnel = Running::start_on(TunnelKind::Local, port, 22);
+    assert_eq!(tunnel.failure().reason, TunnelReason::PortBusy);
+
+    // Пересылку запрещает sshd (`AllowTcpForwarding no`): туннель работает, а
+    // соединение отклонено.
+    let tunnel = Running::start_via(2221, TunnelKind::Local, free_port(), 22);
+    let _ = tunnel.answer();
+    tunnel.wait_for(5, "refusal", |state| {
+        matches!(state, TunnelState::Running { last_refusal: Some(refusal), .. }
+            if refusal.reason == TunnelRefusalReason::Forbidden)
+    });
+    let tunnel = Running::start_via(2221, TunnelKind::Remote, 18095, 22);
+    assert_eq!(tunnel.failure().reason, TunnelReason::RemoteRefused);
+
+    // Порт цели закрыт — на сервере и на этом компьютере.
+    let _turn = firewall_server_turn();
+    let tunnel = Running::start(TunnelKind::Local, 9);
+    let _ = tunnel.answer();
+    tunnel.wait_for(5, "refusal", |state| {
+        matches!(state, TunnelState::Running { last_refusal: Some(refusal), .. }
+            if refusal.reason == TunnelRefusalReason::Unreachable && refusal.target == "127.0.0.1:9")
+    });
+    let tunnel = Running::start_on(TunnelKind::Remote, 18096, free_port());
+    sh(
+        &mut root_client(),
+        "echo x | nc -w 5 127.0.0.1 18096 || true",
+    );
+    tunnel.wait_for(5, "refusal", |state| {
+        matches!(state, TunnelState::Running { last_refusal: Some(refusal), .. }
+            if refusal.reason == TunnelRefusalReason::Local)
+    });
+}
+
+/// Связь оборвалась и вернулась: туннель поднимается сам, порт этого компьютера
+/// всё это время его. Обрыв без закрытия тоже замечен.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_tunnel_comes_back_after_the_connection() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    let target = greeting(&mut root);
+    let reconnecting = |state: &TunnelState| matches!(state, TunnelState::Reconnecting { .. });
+    let running = |state: &TunnelState| matches!(state, TunnelState::Running { .. });
+    for (kind, port) in [
+        (TunnelKind::Local, free_port()),
+        (TunnelKind::Remote, 18097),
+    ] {
+        let mood = Arc::new(std::sync::atomic::AtomicU8::new(PASSES));
+        let tunnel = Running::start_via(middleman(2224, mood.clone()), kind, port, target);
+        assert!(tunnel.is_running(), "{:?}", tunnel.state());
+        mood.store(CUT, Ordering::SeqCst);
+        let noticed = tunnel.wait_for(5, "loss", reconnecting);
+        if kind == TunnelKind::Local {
+            assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
+        }
+        // Первая попытка не удаётся, вторая удаётся.
+        thread::sleep(Duration::from_millis(1500));
+        mood.store(PASSES, Ordering::SeqCst);
+        let returned = tunnel.wait_for(20, "return", running);
+        println!("{kind:?}: a closed connection noticed in {noticed:?}, back in {returned:?}");
+        if kind == TunnelKind::Local {
+            assert_eq!(tunnel.answer().unwrap(), "hello");
+        }
+    }
+    let mood = Arc::new(std::sync::atomic::AtomicU8::new(PASSES));
+    let tunnel = Running::start_via(
+        middleman(2224, mood.clone()),
+        TunnelKind::Local,
+        free_port(),
+        target,
+    );
+    mood.store(SILENT, Ordering::SeqCst);
+    let noticed = tunnel.wait_for(45, "loss", reconnecting);
+    println!("a silent connection noticed in {noticed:?}");
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
+}
+
+/// После отклонённого входа туннель сам больше не пробует.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_rejected_login_ends_the_attempts() {
+    let _turn = firewall_server_turn();
+    let mood = Arc::new(std::sync::atomic::AtomicU8::new(PASSES));
+    let link = middleman(2224, mood.clone());
+    let tunnel = Running::start_via(link, TunnelKind::Local, free_port(), 22);
+    assert!(tunnel.is_running(), "{:?}", tunnel.state());
+    let draft = serde_json::from_value(serde_json::json!({
+        "id": tunnel.config.server_id, "name": "server", "host": "127.0.0.1", "username": "root",
+        "port": link, "password": "wrong",
+    }))
+    .unwrap();
+    tunnel.live.store.save_server(&draft).unwrap();
+    mood.store(CUT, Ordering::SeqCst);
+    tunnel.wait_for(5, "loss", |state| {
+        matches!(state, TunnelState::Reconnecting { .. })
+    });
+    mood.store(PASSES, Ordering::SeqCst);
+    tunnel.wait_for(20, "failure", |state| {
+        matches!(state, TunnelState::Failed { .. })
+    });
+    assert_eq!(
+        tunnel.failure().connection.unwrap().step,
+        ConnectionStep::Authentication
+    );
+    // Порт свободен, и новых попыток нет.
+    drop(TcpListener::bind(("127.0.0.1", tunnel.port())).unwrap());
+    thread::sleep(Duration::from_secs(3));
+    assert!(matches!(tunnel.state(), TunnelState::Failed { .. }));
+}
+
+/// Перезапуск на том же порту удаётся каждый раз, `localhost` отвечает на обоих
+/// адресах.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_tunnel_restarts_on_its_own_port() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    let target = greeting(&mut root);
+    let live = Live::new();
+    let server = live.trusted_server(2224);
+    let tunnel = Running::start_at(
+        live,
+        &server.id,
+        TunnelKind::Local,
+        "localhost",
+        free_port(),
+        target,
+    );
+    for _ in 0..20 {
+        let report = start(&tunnel.live.store, tunnel.config.clone(), None).unwrap();
+        assert!(
+            matches!(report.state, TunnelState::Running { .. }),
+            "{report:?}"
+        );
+    }
+    assert_eq!(tunnel.answer().unwrap(), "hello");
+    TcpStream::connect(("::1", tunnel.port())).unwrap();
+    let remote = Running::start_on(TunnelKind::Remote, 18098, 22);
+    for _ in 0..10 {
+        let report = start(&remote.live.store, remote.config.clone(), None).unwrap();
+        assert!(
+            matches!(report.state, TunnelState::Running { .. }),
+            "{report:?}"
+        );
+    }
+    stop(&remote.config.id).unwrap();
+    assert_eq!(
+        sh(&mut root, "netstat -tln | grep -c :18098 || true").trim(),
+        "0"
+    );
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
+}
+
+/// Экран узнаёт, где сервер слушает на самом деле. Шире запрошенного — отказ.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_remote_tunnel_tells_where_the_server_listens() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    let listens = |tunnel: &Running| match tunnel.state() {
+        TunnelState::Running {
+            listens, narrowed, ..
+        } => (listens.unwrap().join(" "), narrowed),
+        other => panic!("{other:?}"),
+    };
+    let at = |ssh_port: u16, bind: &str, port: u16| {
+        let live = Live::new();
+        let server = live.trusted_server(ssh_port);
+        Running::start_at(live, &server.id, TunnelKind::Remote, bind, port, 22)
+    };
+    // У этого сервера `GatewayPorts no`.
+    assert_eq!(
+        listens(&at(2224, "0.0.0.0", 18101)),
+        ("127.0.0.1 ::1".to_string(), true)
+    );
+    assert_eq!(
+        listens(&at(2224, "127.0.0.1", 18102)),
+        ("127.0.0.1".to_string(), false)
+    );
+    // Ещё два sshd на том же сервере, до них ведут туннели.
+    sh(
+        &mut root,
+        "for mode in clientspecified:2301 yes:2302; do /usr/sbin/sshd -p ${mode#*:} -o PidFile=/run/tunnel-${mode#*:}.pid -o GatewayPorts=${mode%:*}; done; sleep 0.5",
+    );
+    let chosen = Running::start(TunnelKind::Local, 2301);
+    let always = Running::start(TunnelKind::Local, 2302);
+    let (open, own) = (
+        at(chosen.port(), "0.0.0.0", 18103),
+        at(chosen.port(), "127.0.0.1", 18104),
+    );
+    assert_eq!(listens(&open), ("0.0.0.0".to_string(), false));
+    assert_eq!(listens(&own), ("127.0.0.1".to_string(), false));
+    let wider = at(always.port(), "127.0.0.1", 18105);
+    assert_eq!(wider.failure().reason, TunnelReason::WiderThanAsked);
+    assert_eq!(
+        sh(&mut root, "netstat -tln | grep -c :18105 || true").trim(),
+        "0"
+    );
+    sh(
+        &mut root,
+        "for port in 2301 2302; do kill $(cat /run/tunnel-$port.pid); done",
+    );
 }

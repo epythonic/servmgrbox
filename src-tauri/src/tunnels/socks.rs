@@ -125,7 +125,7 @@ pub(super) fn socks_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tunnels::{accept_client, loopback_bind_addresses};
+    use crate::tunnels::local::accept_client;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
@@ -228,14 +228,5 @@ mod tests {
         }
         assert!(server.join().unwrap().unwrap_err().contains("in time"));
         assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    /// SOCKS5 слушает только локальные адреса.
-    #[test]
-    fn socks_is_bound_to_loopback_only() {
-        assert!(loopback_bind_addresses("127.0.0.1", 1080).is_ok());
-        assert!(loopback_bind_addresses("::1", 1080).is_ok());
-        assert!(loopback_bind_addresses("0.0.0.0", 1080).is_err());
-        assert!(loopback_bind_addresses("192.0.2.1", 1080).is_err());
     }
 }

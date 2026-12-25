@@ -19,6 +19,7 @@ mod file_failure;
 mod file_transfer;
 mod firewall;
 mod firewall_failure;
+mod kernel_address;
 mod key_failure;
 mod known_hosts;
 mod log_stream;
@@ -39,6 +40,7 @@ mod storage;
 mod sudo;
 mod terminal;
 mod tier3;
+mod tunnel_failure;
 mod tunnels;
 mod workspace;
 
@@ -125,6 +127,8 @@ pub(crate) enum AppError {
     AccountFailed(Box<account_failure::AccountFailure>),
     /// Отказ в чтении или изменении пакетов; причину назначило приложение.
     PackageFailed(Box<package_failure::PackageFailure>),
+    /// Отказ туннеля; причину назначило приложение.
+    TunnelFailed(Box<tunnel_failure::TunnelFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -189,6 +193,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = package_failure::PackageFailure::parse(&value) {
             return AppError::PackageFailed(Box::new(failure));
+        }
+        if let Some(failure) = tunnel_failure::TunnelFailure::parse(&value) {
+            return AppError::TunnelFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -423,9 +430,7 @@ fn affected_server_ids(
 
 fn close_server_activity(state: &AppState, server_ids: &[String]) -> Result<(), AppError> {
     for server_id in server_ids {
-        for tunnel in state.store.list_tunnels(server_id)? {
-            tunnels::stop(&tunnel.id)?;
-        }
+        tunnels::stop_server(server_id)?;
         log_stream::close_server(&state.log_streams, server_id);
         terminal::close_server(&state.terminals, server_id);
         ssh::disconnect_server(server_id)?;
@@ -1134,6 +1139,7 @@ fn run_saved_command(
     )?)
 }
 
+/// Сохранённые туннели сервера.
 #[tauri::command(async)]
 fn get_tunnels(
     state: State<'_, AppState>,
@@ -1142,36 +1148,50 @@ fn get_tunnels(
     Ok(state.store.list_tunnels(&server_id)?)
 }
 
+/// Состояния туннелей сервера. Дальше о переменах сообщает событие
+/// `tunnel-changed`.
 #[tauri::command(async)]
-fn save_tunnel(state: State<'_, AppState>, input: TunnelInput) -> Result<TunnelConfig, AppError> {
-    Ok(state.store.save_tunnel(&input)?)
+fn get_tunnel_states(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<TunnelReport>, AppError> {
+    Ok(tunnels::states(&state.store.list_tunnels(&server_id)?))
 }
 
+/// Проверяет и сохраняет туннель. Работающий продолжает работать с прежними
+/// настройками, пока его не запустят снова.
+#[tauri::command(async)]
+fn save_tunnel(state: State<'_, AppState>, input: TunnelInput) -> Result<TunnelConfig, AppError> {
+    let tunnel =
+        tunnels::check(&input).map_err(|failure| AppError::TunnelFailed(Box::new(failure)))?;
+    state.store.save_tunnel(&tunnel)?;
+    Ok(tunnel)
+}
+
+/// Останавливает туннель и удаляет его.
 #[tauri::command(async)]
 fn delete_tunnel(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    tunnels::forget(&id)?;
     Ok(state.store.delete_tunnel(&id)?)
 }
 
+/// Запускает туннель; работающий запускается заново. Отвечает, когда им можно
+/// пользоваться или стало ясно, что нельзя.
 #[tauri::command(async)]
-fn get_tunnel_statuses(
+fn start_tunnel(
     state: State<'_, AppState>,
-    server_id: String,
-) -> Result<Vec<TunnelStatus>, AppError> {
-    let ids = state
-        .store
-        .list_tunnels(&server_id)?
-        .into_iter()
-        .map(|tunnel| tunnel.id)
-        .collect::<Vec<_>>();
-    Ok(tunnels::statuses(&ids))
-}
-
-#[tauri::command(async)]
-fn start_tunnel(state: State<'_, AppState>, id: String) -> Result<TunnelStatus, AppError> {
+    id: String,
+    operation_id: Option<String>,
+) -> Result<TunnelReport, AppError> {
     let tunnel = state.store.get_tunnel(&id)?;
-    Ok(tunnels::start(state.store.clone(), tunnel)?)
+    let operation = ssh::begin_operation(operation_id.as_deref());
+    let cancelled = operation.as_ref().map(ssh::OperationHandle::cancellation);
+    let result = tunnels::start(&state.store, tunnel, cancelled.as_deref());
+    ssh::finish_operation(operation);
+    Ok(result?)
 }
 
+/// Останавливает туннель; отвечает, когда порт свободен.
 #[tauri::command(async)]
 fn stop_tunnel(id: String) -> Result<(), AppError> {
     Ok(tunnels::stop(&id)?)
@@ -1847,9 +1867,7 @@ fn cancel_operation(operation_id: String) -> Result<(), AppError> {
 fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<(), AppError> {
     // Явное отключение закрывает и отдельные сеансы проброса портов этого
     // профиля. Описания туннелей остаются сохранёнными, их можно запустить снова.
-    for tunnel in state.store.list_tunnels(&server_id)? {
-        tunnels::stop(&tunnel.id)?;
-    }
+    tunnels::stop_server(&server_id)?;
     log_stream::close_server(&state.log_streams, &server_id);
     terminal::close_server(&state.terminals, &server_id);
     Ok(ssh::disconnect_server(&server_id)?)
@@ -2251,6 +2269,10 @@ pub fn run() {
                 Err(error) => Some(error),
             };
             app.manage(StartupStatus(startup_error));
+            let window = app.handle().clone();
+            tunnels::on_change(move |report| {
+                let _ = window.emit("tunnel-changed", report);
+            });
             #[cfg(target_os = "macos")]
             install_app_menu(app)?;
             if let Some(window) = app.get_webview_window("main") {
@@ -2335,7 +2357,7 @@ pub fn run() {
             get_tunnels,
             save_tunnel,
             delete_tunnel,
-            get_tunnel_statuses,
+            get_tunnel_states,
             start_tunnel,
             stop_tunnel,
             list_containers,

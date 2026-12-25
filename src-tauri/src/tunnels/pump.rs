@@ -4,16 +4,20 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Сколько непереданных данных копить в одну сторону.
 const BUFFER_LIMIT: usize = 256 * 1024;
+/// Соединение, которое столько молчит, опрашивается реже.
+const IDLE_AFTER: Duration = Duration::from_secs(1);
+/// Как часто опрашивать молчащее соединение.
+const IDLE_PAUSE: Duration = Duration::from_millis(20);
 /// Код libssh2 «операция ещё не завершена» в неблокирующем режиме.
 pub(super) const SSH_WOULD_BLOCK: ssh2::ErrorCode = ssh2::ErrorCode::Session(-37);
 
 /// Одно направление передачи.
 #[derive(Default)]
-pub(super) struct Flow {
+struct Flow {
     /// Прочитано, но ещё не отдано.
     buffer: Vec<u8>,
     /// Последняя отправка не прошла: получатель пока не готов.
@@ -62,37 +66,37 @@ pub(super) fn is_not_ready(error: &std::io::Error) -> bool {
 }
 
 /// Передаёт данные между каналом SSH и сокетом, пока обе стороны не закончат,
-/// сервер не закроет канал или туннель не остановят. Сессия канала уже
-/// неблокирующая. `sent` поднимается, когда в канал ушли данные.
+/// сервер не закроет канал или сеанс не закончится (`alive`). Сессия канала уже
+/// неблокирующая. `heard` поднимается, когда от сервера пришли данные.
 ///
 /// Направления независимы: клиент, закончивший отправку, всё равно получает
 /// ответ целиком.
 pub(super) fn pump(
     mut channel: ssh2::Channel,
     mut socket: TcpStream,
-    running: &AtomicBool,
-    sent: &AtomicBool,
+    alive: &AtomicBool,
+    heard: &AtomicBool,
 ) -> Result<(), String> {
     socket
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
     let mut to_ssh = Flow::default();
-    let result = exchange(&mut channel, &mut socket, &mut to_ssh, running, sent);
+    let result = exchange(&mut channel, &mut socket, &mut to_ssh, alive, heard);
     // Клиент не должен ждать, пока закроется канал.
     drop(socket);
-    release(&mut channel, &mut to_ssh, running);
+    release(&mut channel, &mut to_ssh, alive);
     result
 }
 
-/// Закрывает канал и ждёт подтверждения сервера, пока туннель работает.
+/// Закрывает канал и ждёт подтверждения сервера, пока сеанс жив.
 ///
-/// В обратном туннеле все каналы делят одну сессию. Пакет, отправленный не
+/// Каналы делят одну сессию. Пакет, отправленный не
 /// целиком, libssh2 хранит до повтора той же операции, а остальным каналам до
 /// этого отказывает, поэтому бросить канал на полпути нельзя: туннель встал бы
 /// целиком. Канал без подтверждения остался бы в памяти до конца сессии.
-pub(super) fn release(channel: &mut ssh2::Channel, to_ssh: &mut Flow, running: &AtomicBool) {
+fn release(channel: &mut ssh2::Channel, to_ssh: &mut Flow, alive: &AtomicBool) {
     let mut scratch = [0u8; 32 * 1024];
-    while running.load(Ordering::SeqCst) {
+    while alive.load(Ordering::SeqCst) {
         // Чтение тоже отправляет пакеты, и начатый надо закончить. Сами данные
         // уже никому не нужны.
         let _ = channel.read(&mut scratch);
@@ -109,17 +113,23 @@ pub(super) fn release(channel: &mut ssh2::Channel, to_ssh: &mut Flow, running: &
     }
 }
 
+/// Закрывает канал, который не понадобился.
+pub(super) fn abandon(mut channel: ssh2::Channel, alive: &AtomicBool) {
+    release(&mut channel, &mut Flow::default(), alive);
+}
+
 /// Цикл передачи для `pump`.
 fn exchange(
     channel: &mut ssh2::Channel,
     socket: &mut TcpStream,
     to_ssh: &mut Flow,
-    running: &AtomicBool,
-    sent: &AtomicBool,
+    alive: &AtomicBool,
+    heard: &AtomicBool,
 ) -> Result<(), String> {
     let mut chunk = [0u8; 32 * 1024];
     let mut to_socket = Flow::default();
-    while running.load(Ordering::SeqCst) && !(to_ssh.finished && to_socket.finished) {
+    let mut last_progress = Instant::now();
+    while alive.load(Ordering::SeqCst) && !(to_ssh.finished && to_socket.finished) {
         let mut progressed = false;
         if to_ssh.wants_more() {
             match socket.read(&mut chunk) {
@@ -136,7 +146,6 @@ fn exchange(
             .drain_into(channel)
             .map_err(|error| format!("Tunnel SSH write failed: {error}"))?
         {
-            sent.store(true, Ordering::SeqCst);
             progressed = true;
         }
         if to_ssh.is_drained() {
@@ -151,6 +160,7 @@ fn exchange(
                 // Ноль байт бывает и без конца данных, поэтому решает `eof`.
                 Ok(0) => to_socket.source_done = channel.eof(),
                 Ok(size) => {
+                    heard.store(true, Ordering::SeqCst);
                     to_socket.buffer.extend_from_slice(&chunk[..size]);
                     progressed = true;
                 }
@@ -171,8 +181,12 @@ fn exchange(
         if to_socket.finished && channel.wait_close().is_ok() {
             break;
         }
-        if !progressed {
+        if progressed {
+            last_progress = Instant::now();
+        } else if last_progress.elapsed() < IDLE_AFTER {
             thread::sleep(Duration::from_millis(4));
+        } else {
+            thread::sleep(IDLE_PAUSE);
         }
     }
     Ok(())

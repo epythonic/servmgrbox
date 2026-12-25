@@ -1,317 +1,521 @@
 //! Туннели через SSH: локальная и обратная пересылка порта, прокси SOCKS5.
 //!
-//! У каждого запущенного туннеля свой поток, который только принимает
-//! соединения. Каждое соединение обслуживает отдельный поток, поэтому
-//! медленный клиент не задерживает остальных.
+//! У каждого запущенного туннеля свой поток: он принимает соединения, следит
+//! за связью и меняет состояние. Каждое соединение обслуживает отдельный
+//! поток, поэтому медленный клиент не задерживает остальных. Работающим туннель
+//! назван, только когда порт слушается и вход на сервер выполнен.
 
+mod check;
+mod local;
 mod pump;
+mod remote;
+mod sessions;
 mod socks;
 
-use self::pump::{pump, release, Flow, SSH_WOULD_BLOCK};
-use self::socks::{
-    refuse, socks_message, socks_target, SOCKS_CONNECTION_REFUSED, SOCKS_GENERAL_FAILURE,
-    SOCKS_HANDSHAKE_TIMEOUT, SOCKS_SUCCEEDED,
+pub use self::check::check;
+
+use self::sessions::lock;
+use crate::models::{
+    TunnelConfig, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport, TunnelState,
 };
-use crate::models::{TunnelConfig, TunnelStatus};
-use crate::ssh::{SshClient, KEEPALIVE_INTERVAL_SECONDS};
+use crate::ssh::{
+    is_control_error, ConnectionFailure, ConnectionStep, SshClient, OPERATION_CANCELLED,
+};
 use crate::storage::Store;
+use crate::tunnel_failure::{TunnelFailure, TunnelReason};
+use chrono::Utc;
 use std::collections::HashMap;
-use std::io::{ErrorKind, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock,
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Пауза между проверками, нет ли нового соединения.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(40);
+/// Как часто сообщать, сколько соединений открыто.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// Сколько ждать, пока туннель освободит порт.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Паузы перед попытками восстановить связь; последняя повторяется.
+const RETRY_PAUSES: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+/// Связь, прожившая столько, снова начинает с короткой паузы.
+const STEADY_AFTER: Duration = Duration::from_secs(60);
 
-/// Состояние запущенного или остановившегося туннеля.
-struct Runtime {
-    /// Снимается, чтобы остановить туннель, и самим туннелем при сбое.
-    running: Arc<AtomicBool>,
-    /// Почему туннель остановился сам.
-    error: Arc<Mutex<Option<String>>>,
-}
-
+/// Кому сообщать о переменах.
+type Listener = Box<dyn Fn(TunnelReport) + Send + Sync>;
+static LISTENER: OnceLock<Listener> = OnceLock::new();
+/// Номер последнего изменения.
+static REVISION: AtomicU64 = AtomicU64::new(0);
 /// Туннели, которые запускались с начала работы приложения, по идентификатору.
-static RUNTIMES: OnceLock<Mutex<HashMap<String, Runtime>>> = OnceLock::new();
+static TUNNELS: OnceLock<Mutex<HashMap<String, Arc<Shared>>>> = OnceLock::new();
+/// Замена прежнего запуска новым: две сразу перепутали бы, кто держит порт.
+static REPLACING: Mutex<()> = Mutex::new(());
 
 /// Общий список туннелей.
-fn runtimes() -> &'static Mutex<HashMap<String, Runtime>> {
-    RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()))
+fn tunnels() -> &'static Mutex<HashMap<String, Arc<Shared>>> {
+    TUNNELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Запускает туннель в отдельном потоке; прежний с тем же идентификатором
-/// останавливается. Сбой запуска виден потом в `statuses`.
-pub fn start(store: Store, tunnel: TunnelConfig) -> Result<TunnelStatus, String> {
-    stop(&tunnel.id)?;
-    let running = Arc::new(AtomicBool::new(true));
-    let error = Arc::new(Mutex::new(None));
-    runtimes()
-        .lock()
-        .map_err(|_| "Tunnel state lock was poisoned".to_string())?
-        .insert(
-            tunnel.id.clone(),
-            Runtime {
-                running: running.clone(),
-                error: error.clone(),
-            },
-        );
-    let id = tunnel.id.clone();
-    thread::spawn(move || {
-        let result = if tunnel.kind == "remote" {
-            run_remote(&store, &tunnel, &running)
-        } else {
-            run_local(&store, &tunnel, &running)
-        };
-        if let Err(message) = result {
-            if let Ok(mut current) = error.lock() {
-                // Состояние туннеля хранит причину текстом, без пометок.
-                *current = Some(crate::ssh::error_text(&message));
-            }
-        }
-        running.store(false, Ordering::SeqCst);
-    });
-    Ok(TunnelStatus {
-        id,
-        running: true,
-        error: None,
-    })
+/// Назначает того, кому сообщать о каждой перемене состояния. Вызывается один
+/// раз при запуске приложения.
+pub(crate) fn on_change(listener: impl Fn(TunnelReport) + Send + Sync + 'static) {
+    let _ = LISTENER.set(Box::new(listener));
 }
 
-/// Просит туннель остановиться. Его соединения закрываются вместе с ним.
-pub fn stop(id: &str) -> Result<(), String> {
-    if let Some(runtime) = runtimes()
-        .lock()
-        .map_err(|_| "Tunnel state lock was poisoned".to_string())?
-        .get(id)
-    {
-        runtime.running.store(false, Ordering::SeqCst);
+/// Время в миллисекундах от 1970 года.
+fn now() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+/// Адрес с портом: IPv6 берётся в скобки.
+fn endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
+}
+
+/// Почему туннель закончился не по просьбе пользователя.
+#[derive(Debug)]
+enum End {
+    Failed(TunnelFailure),
+    /// Нужен ответ пользователя: ключ сервера или мастер-пароль. Ошибка с
+    /// пометкой уходит в интерфейс, и он задаёт вопрос.
+    Question(String),
+}
+
+impl From<TunnelFailure> for End {
+    fn from(failure: TunnelFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+impl End {
+    /// Разбирает ошибку подключения.
+    fn question_or_failure(error: String) -> Self {
+        if is_control_error(&error) && ConnectionFailure::parse(&error).is_none() {
+            Self::Question(error)
+        } else {
+            Self::Failed(TunnelFailure::from_connection(&error))
+        }
+    }
+}
+
+/// Где туннель слушает на самом деле.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listening {
+    addresses: Option<Vec<String>>,
+    narrowed: bool,
+}
+
+/// Состояние, каким его меняет поток туннеля. Число соединений и последний
+/// отказ лежат отдельно: их меняют потоки соединений.
+#[derive(Clone, Debug)]
+enum Phase {
+    Stopped,
+    Starting,
+    Running {
+        since: i64,
+        listening: Listening,
+    },
+    Reconnecting {
+        failure: TunnelFailure,
+        retry_at: i64,
+    },
+    Failed(TunnelFailure),
+}
+
+/// Что меняется вместе под одним замком.
+struct Progress {
+    phase: Phase,
+    revision: u64,
+    /// Поток туннеля закончился, порт свободен.
+    finished: bool,
+    /// Вопрос, без ответа на который запуск не состоялся.
+    question: Option<String>,
+    last_refusal: Option<TunnelRefusal>,
+    /// Когда о туннеле сообщали последний раз.
+    told_at: Instant,
+    /// С тех пор изменилось число соединений или последний отказ.
+    changed: bool,
+}
+
+/// Один запуск туннеля: настройки, просьба остановиться и состояние.
+struct Shared {
+    config: TunnelConfig,
+    wanted: AtomicBool,
+    connections: AtomicUsize,
+    progress: Mutex<Progress>,
+    /// Будит тех, кто ждёт перемены состояния.
+    moved: Condvar,
+}
+
+impl Shared {
+    /// Новый запуск.
+    fn new(config: TunnelConfig) -> Self {
+        Self {
+            config,
+            wanted: AtomicBool::new(true),
+            connections: AtomicUsize::new(0),
+            progress: Mutex::new(Progress {
+                phase: Phase::Starting,
+                revision: next_revision(),
+                finished: false,
+                question: None,
+                last_refusal: None,
+                told_at: Instant::now(),
+                changed: false,
+            }),
+            moved: Condvar::new(),
+        }
+    }
+
+    /// Нужен ли туннель ещё.
+    fn is_wanted(&self) -> bool {
+        self.wanted.load(Ordering::SeqCst)
+    }
+
+    /// Состояние для интерфейса.
+    fn report(&self, progress: &Progress) -> TunnelReport {
+        TunnelReport {
+            id: self.config.id.clone(),
+            server_id: self.config.server_id.clone(),
+            revision: progress.revision,
+            state: match progress.phase.clone() {
+                Phase::Stopped => TunnelState::Stopped,
+                Phase::Starting => TunnelState::Starting,
+                Phase::Running { since, listening } => TunnelState::Running {
+                    since,
+                    connections: self.connections.load(Ordering::SeqCst),
+                    listens: listening.addresses,
+                    narrowed: listening.narrowed,
+                    last_refusal: progress.last_refusal.clone(),
+                },
+                Phase::Reconnecting { failure, retry_at } => {
+                    TunnelState::Reconnecting { failure, retry_at }
+                }
+                Phase::Failed(failure) => TunnelState::Failed { failure },
+            },
+        }
+    }
+
+    /// Меняет состояние и сообщает о нём.
+    fn change(&self, change: impl FnOnce(&mut Progress)) {
+        let report = {
+            let mut progress = lock(&self.progress);
+            change(&mut progress);
+            progress.revision = next_revision();
+            progress.told_at = Instant::now();
+            progress.changed = false;
+            self.report(&progress)
+        };
+        self.moved.notify_all();
+        if let Some(listener) = LISTENER.get() {
+            listener(report);
+        }
+    }
+
+    /// Туннелем можно пользоваться.
+    fn running(&self, listening: Listening) {
+        self.change(|progress| {
+            progress.phase = Phase::Running {
+                since: now(),
+                listening,
+            };
+        });
+    }
+
+    /// Сообщает о числе соединений и последнем отказе, если они изменились, но
+    /// не чаще раза в секунду. Вызывает поток туннеля.
+    fn refresh(&self) {
+        let due = {
+            let progress = lock(&self.progress);
+            progress.changed && progress.told_at.elapsed() >= REFRESH_INTERVAL
+        };
+        if due {
+            self.change(|_| {});
+        }
+    }
+
+    /// Считает соединение открытым, пока живо возвращённое значение.
+    fn connection(&self) -> OpenConnection<'_> {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        lock(&self.progress).changed = true;
+        OpenConnection(self)
+    }
+
+    /// Запоминает соединение, которое не состоялось.
+    fn refused(&self, host: &str, port: u16, reason: TunnelRefusalReason, detail: String) {
+        let mut progress = lock(&self.progress);
+        progress.last_refusal = Some(TunnelRefusal {
+            at: now(),
+            target: endpoint(host, port),
+            reason,
+            detail,
+        });
+        progress.changed = true;
+    }
+
+    /// Ждёт, пока `done` не станет верным, но не дольше `limit`; возвращает,
+    /// дождался ли.
+    fn wait(&self, limit: Duration, done: impl Fn(&Progress) -> bool) -> bool {
+        let (_guard, outcome) = self
+            .moved
+            .wait_timeout_while(lock(&self.progress), limit, |progress| !done(progress))
+            .unwrap_or_else(PoisonError::into_inner);
+        !outcome.timed_out()
+    }
+
+    /// Просит остановиться и ждёт, пока порт освободится.
+    fn stop(&self) -> Result<(), String> {
+        self.wanted.store(false, Ordering::SeqCst);
+        if self.wait(STOP_TIMEOUT, |progress| progress.finished) {
+            Ok(())
+        } else {
+            Err(TunnelFailure::at(
+                TunnelReason::StillStopping,
+                endpoint(&self.config.bind_host, self.config.bind_port),
+                "",
+            )
+            .into_error())
+        }
+    }
+}
+
+/// Открытое соединение в счёте туннеля.
+struct OpenConnection<'a>(&'a Shared);
+
+impl Drop for OpenConnection<'_> {
+    /// Соединение закончилось.
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+        lock(&self.0.progress).changed = true;
+    }
+}
+
+/// Следующий номер изменения.
+fn next_revision() -> u64 {
+    REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Запускает туннель и отвечает, когда им можно пользоваться или стало ясно,
+/// что нельзя. Прежний запуск останавливается. Ошибка — только вопрос
+/// пользователю, отмена и порт, который не освободился.
+pub(crate) fn start(
+    store: &Store,
+    config: TunnelConfig,
+    cancelled: Option<&AtomicBool>,
+) -> Result<TunnelReport, String> {
+    let shared = {
+        let _turn = lock(&REPLACING);
+        stop(&config.id)?;
+        let shared = Arc::new(Shared::new(config));
+        lock(tunnels()).insert(shared.config.id.clone(), shared.clone());
+        shared
+    };
+    shared.change(|_| {});
+    let (thread_shared, thread_store) = (shared.clone(), store.clone());
+    thread::spawn(move || {
+        let result = match thread_shared.config.kind {
+            TunnelKind::Remote => remote::run(&thread_shared, &thread_store),
+            TunnelKind::Local | TunnelKind::Socks => local::run(&thread_shared, &thread_store),
+        };
+        thread_shared.change(|progress| {
+            progress.phase = match result {
+                // Причина сбоя, случившегося во время остановки, уже не нужна.
+                Err(End::Failed(failure)) if thread_shared.is_wanted() => Phase::Failed(failure),
+                Err(End::Question(question)) => {
+                    progress.question = Some(question);
+                    Phase::Stopped
+                }
+                _ => Phase::Stopped,
+            };
+            progress.finished = true;
+        });
+    });
+    while !shared.wait(ACCEPT_PAUSE, |progress| {
+        !matches!(progress.phase, Phase::Starting)
+    }) {
+        if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst)) {
+            shared.stop()?;
+            return Err(OPERATION_CANCELLED.to_string());
+        }
+    }
+    let mut progress = lock(&shared.progress);
+    match progress.question.take() {
+        Some(question) => Err(question),
+        None => Ok(shared.report(&progress)),
+    }
+}
+
+/// Останавливает туннель и ждёт, пока освободится порт. Его соединения
+/// закрываются вместе с ним. Не запущенный туннель — не ошибка.
+pub fn stop(id: &str) -> Result<(), String> {
+    let shared = lock(tunnels()).get(id).cloned();
+    shared.map_or(Ok(()), |shared| shared.stop())
+}
+
+/// Останавливает туннель, который удаляют, и забывает о нём.
+pub fn forget(id: &str) -> Result<(), String> {
+    stop(id)?;
+    lock(tunnels()).remove(id);
     Ok(())
 }
 
-/// Просит остановиться все туннели.
-pub fn stop_all() {
-    if let Ok(states) = runtimes().lock() {
-        for runtime in states.values() {
-            runtime.running.store(false, Ordering::SeqCst);
-        }
+/// Останавливает туннели, подходящие под условие: сначала просит всех, потом
+/// ждёт каждый.
+fn stop_where(matching: impl Fn(&TunnelConfig) -> bool) -> Result<(), String> {
+    let found: Vec<Arc<Shared>> = lock(tunnels())
+        .values()
+        .filter(|shared| matching(&shared.config))
+        .cloned()
+        .collect();
+    for shared in &found {
+        shared.wanted.store(false, Ordering::SeqCst);
     }
+    found.iter().try_for_each(|shared| shared.stop())
 }
 
-/// Состояния туннелей в порядке `ids`. Не запускавшийся туннель остановлен.
-pub fn statuses(ids: &[String]) -> Vec<TunnelStatus> {
-    let Ok(states) = runtimes().lock() else {
-        return vec![];
-    };
-    ids.iter()
-        .map(|id| {
-            states
-                .get(id)
-                .map(|runtime| TunnelStatus {
-                    id: id.clone(),
-                    running: runtime.running.load(Ordering::SeqCst),
-                    error: runtime.error.lock().ok().and_then(|value| value.clone()),
-                })
-                .unwrap_or(TunnelStatus {
-                    id: id.clone(),
-                    running: false,
-                    error: None,
-                })
+/// Останавливает туннели сервера.
+pub fn stop_server(server_id: &str) -> Result<(), String> {
+    stop_where(|config| config.server_id == server_id)
+}
+
+/// Останавливает все туннели. Порт, который не освободился, забывается: его
+/// отдаст конец приложения.
+pub fn stop_all() {
+    let _ = stop_where(|_| true);
+}
+
+/// Состояния туннелей в том же порядке. Не запускавшийся туннель остановлен.
+pub(crate) fn states(configs: &[TunnelConfig]) -> Vec<TunnelReport> {
+    let known = lock(tunnels()).clone();
+    configs
+        .iter()
+        .map(|config| match known.get(&config.id) {
+            Some(shared) => shared.report(&lock(&shared.progress)),
+            None => TunnelReport {
+                id: config.id.clone(),
+                server_id: config.server_id.clone(),
+                revision: 0,
+                state: TunnelState::Stopped,
+            },
         })
         .collect()
 }
 
-/// Принимает соединение, если оно есть, и возвращает его в блокирующий режим:
-/// на macOS оно наследует неблокирующий режим слушающего сокета, на Linux — нет.
-fn accept_client(listener: &TcpListener) -> std::io::Result<Option<TcpStream>> {
-    match listener.accept() {
-        Ok((socket, _)) => {
-            // Клиент мог уже отключиться: это не повод останавливать туннель.
-            Ok(socket.set_nonblocking(false).is_ok().then_some(socket))
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::WouldBlock | ErrorKind::ConnectionAborted | ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Слушает порт на этом компьютере: пересылка к одной цели или SOCKS5.
-fn run_local(
+/// Входит на сервер в отдельном потоке, чтобы остановка туннеля не ждала сети.
+/// Пока вход идёт, вызывает `idle`. `None` — туннель остановили.
+fn connect(
+    shared: &Shared,
     store: &Store,
-    tunnel: &TunnelConfig,
-    running: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let listener = if tunnel.kind == "socks" {
-        let addresses = loopback_bind_addresses(&tunnel.bind_host, tunnel.bind_port)?;
-        TcpListener::bind(addresses.as_slice())
-    } else {
-        TcpListener::bind((tunnel.bind_host.as_str(), tunnel.bind_port))
-    }
-    .map_err(|error| {
-        format!(
-            "Could not bind {}:{}: {error}",
-            tunnel.bind_host, tunnel.bind_port
-        )
-    })?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("Could not configure tunnel listener: {error}"))?;
-    while running.load(Ordering::SeqCst) {
-        let Some(socket) =
-            accept_client(&listener).map_err(|error| format!("Tunnel listener failed: {error}"))?
-        else {
-            thread::sleep(ACCEPT_PAUSE);
-            continue;
-        };
-        let store = store.clone();
-        let tunnel = tunnel.clone();
-        let running = running.clone();
-        thread::spawn(move || {
-            if let Err(error) = serve_local(&store, &tunnel, socket, &running) {
-                eprintln!("servmgrbox tunnel connection failed: {error}");
-            }
+    mut idle: impl FnMut(),
+) -> Result<Option<SshClient>, End> {
+    let (sender, answer) = channel();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let (store, server_id, token) = (
+        store.clone(),
+        shared.config.server_id.clone(),
+        abandoned.clone(),
+    );
+    thread::spawn(move || {
+        let result = store.get_server(&server_id).and_then(|profile| {
+            SshClient::connect_with_cancellation(&profile, Some(&token), &store)
         });
-    }
-    Ok(())
-}
-
-/// Обслуживает одного клиента локального туннеля или SOCKS5 до конца.
-fn serve_local(
-    store: &Store,
-    tunnel: &TunnelConfig,
-    mut socket: TcpStream,
-    running: &AtomicBool,
-) -> Result<(), String> {
-    let is_socks = tunnel.kind == "socks";
-    let (host, port) = if is_socks {
-        socks_target(&mut socket, SOCKS_HANDSHAKE_TIMEOUT)?
-    } else {
-        (tunnel.target_host.clone(), tunnel.target_port)
-    };
-    let mut fail = |code: u8, error: String| {
-        if is_socks {
-            refuse(&mut socket, &socks_message(code));
+        // Если ответа уже не ждут, соединение закрывается вместе со значением.
+        let _ = sender.send(result);
+    });
+    while shared.is_wanted() {
+        match answer.recv_timeout(ACCEPT_PAUSE) {
+            Ok(Ok(client)) => return Ok(Some(client)),
+            Ok(Err(error)) => return Err(End::question_or_failure(error)),
+            Err(RecvTimeoutError::Timeout) => idle(),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(TunnelFailure::new(TunnelReason::Other).into())
+            }
         }
-        error
-    };
-    // Пока клиент присылал запрос, туннель могли остановить.
-    if !running.load(Ordering::SeqCst) {
-        return Ok(());
     }
-    let mut client = store
-        .get_server(&tunnel.server_id)
-        .and_then(|profile| SshClient::connect_with_cancellation(&profile, None, store))
-        .map_err(|error| fail(SOCKS_GENERAL_FAILURE, error))?;
-    if !running.load(Ordering::SeqCst) {
-        return Ok(());
-    }
-    let channel = client
-        .direct_tcpip(&host, port)
-        .map_err(|error| fail(SOCKS_CONNECTION_REFUSED, error))?;
-    if is_socks {
-        socket
-            .write_all(&socks_message(SOCKS_SUCCEEDED))
-            .map_err(|error| error.to_string())?;
-    }
-    client.set_nonblocking()?;
-    pump(channel, socket, running, &AtomicBool::new(false))
+    abandoned.store(true, Ordering::SeqCst);
+    Ok(None)
 }
 
-/// Просит сервер слушать порт и передаёт соединения с него цели, доступной с
-/// этого компьютера.
-fn run_remote(
-    store: &Store,
-    tunnel: &TunnelConfig,
-    running: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let profile = store.get_server(&tunnel.server_id)?;
-    let mut client = SshClient::connect_with_cancellation(&profile, None, store)?;
-    // Запрос ждёт ответа сервера, поэтому сессия становится неблокирующей
-    // только после него. Дальше на ней сидят и приём, и все каналы.
-    let (mut listener, _) = client
-        .session_mut()
-        .channel_forward_listen(tunnel.bind_port, Some(&tunnel.bind_host), None)
-        .map_err(|error| format!("Could not request remote forwarding: {error}"))?;
-    client.set_nonblocking()?;
-    let keepalive_interval = Duration::from_secs(KEEPALIVE_INTERVAL_SECONDS.into());
-    let mut next_keepalive = Instant::now() + keepalive_interval;
-    let sent = Arc::new(AtomicBool::new(false));
-    while running.load(Ordering::SeqCst) {
-        if Instant::now() >= next_keepalive {
-            next_keepalive = Instant::now() + keepalive_interval;
-            // Без этого обрыв простаивающего туннеля никто не заметит. Если
-            // каналы недавно отправляли данные, проверка не нужна и опасна:
-            // при полном буфере libssh2 начала бы пакет и бросила его, а он
-            // задержал бы все каналы.
-            if !sent.swap(false, Ordering::SeqCst) {
-                match client.session_mut().keepalive_send() {
-                    Err(error) if error.code() != SSH_WOULD_BLOCK => {
-                        return Err(format!("The connection to the server was lost: {error}"));
-                    }
-                    _ => {}
+/// Имеет ли смысл пробовать ещё раз без пользователя. Отклонённый вход не
+/// повторяется: новые sshd после неудачных попыток закрывают адрес на время.
+fn may_retry(failure: &TunnelFailure) -> bool {
+    match &failure.connection {
+        Some(connection) => !matches!(
+            connection.step,
+            ConnectionStep::Authentication | ConnectionStep::PrivateKey
+        ),
+        None => failure.reason != TunnelReason::NeedsUser,
+    }
+}
+
+/// Восстановление связи: паузы растут, пока связь не продержится.
+#[derive(Default)]
+struct Reconnection {
+    failures: usize,
+    connected_at: Option<Instant>,
+}
+
+impl Reconnection {
+    /// Связь есть.
+    fn connected(&mut self) {
+        self.connected_at = Some(Instant::now());
+    }
+
+    /// Пробует войти снова, пока не выйдет или туннель не остановят (`None`).
+    /// Пока ждёт, вызывает `idle`. Отказ, который без пользователя не
+    /// исправить, останавливает туннель.
+    fn wait(
+        &mut self,
+        shared: &Shared,
+        store: &Store,
+        mut failure: TunnelFailure,
+        mut idle: impl FnMut(),
+    ) -> Result<Option<SshClient>, End> {
+        if self
+            .connected_at
+            .take()
+            .is_some_and(|since| since.elapsed() >= STEADY_AFTER)
+        {
+            self.failures = 0;
+        }
+        loop {
+            let pause = RETRY_PAUSES[self.failures.min(RETRY_PAUSES.len() - 1)];
+            self.failures += 1;
+            shared.change(|progress| {
+                progress.phase = Phase::Reconnecting {
+                    failure: failure.clone(),
+                    retry_at: now() + pause.as_millis() as i64,
+                };
+            });
+            let until = Instant::now() + pause;
+            while Instant::now() < until {
+                if !shared.is_wanted() {
+                    return Ok(None);
                 }
+                idle();
+                thread::sleep(ACCEPT_PAUSE);
+            }
+            match connect(shared, store, &mut idle) {
+                Err(End::Failed(next)) if may_retry(&next) => failure = next,
+                // Спросить пользователя из фонового потока некому.
+                Err(End::Question(question)) => {
+                    return Err(TunnelFailure::from_connection(&question).into())
+                }
+                answer => return answer,
             }
         }
-        match listener.accept() {
-            Ok(mut channel) => {
-                let target_host = tunnel.target_host.clone();
-                let target_port = tunnel.target_port;
-                let running = running.clone();
-                let sent = sent.clone();
-                thread::spawn(move || {
-                    let result = match TcpStream::connect((target_host.as_str(), target_port)) {
-                        Ok(socket) => pump(channel, socket, &running, &sent),
-                        Err(error) => {
-                            release(&mut channel, &mut Flow::default(), &running);
-                            Err(format!("Could not reach local tunnel target: {error}"))
-                        }
-                    };
-                    if let Err(error) = result {
-                        eprintln!("servmgrbox remote tunnel connection failed: {error}");
-                    }
-                });
-            }
-            Err(error) if error.code() == SSH_WOULD_BLOCK => thread::sleep(ACCEPT_PAUSE),
-            Err(error) => return Err(format!("Remote tunnel failed: {error}")),
-        }
     }
-    Ok(())
-}
-
-/// Адреса для прокси SOCKS5. Он работает без аутентификации, поэтому слушать
-/// может только локальный адрес: иначе им пользовались бы другие компьютеры.
-/// Для обычной пересылки такого запрета нет, о нелокальном адресе интерфейс
-/// спрашивает при сохранении.
-fn loopback_bind_addresses(bind_host: &str, bind_port: u16) -> Result<Vec<SocketAddr>, String> {
-    let addresses = match bind_host.parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, bind_port)],
-        Err(_) => (bind_host, bind_port)
-            .to_socket_addrs()
-            .map_err(|error| format!("Could not resolve tunnel bind host {bind_host}: {error}"))?
-            .collect::<Vec<_>>(),
-    };
-    if addresses.is_empty() {
-        return Err(format!(
-            "Tunnel bind host {bind_host} did not resolve to an address"
-        ));
-    }
-    if addresses.iter().any(|address| !address.ip().is_loopback()) {
-        return Err(format!(
-            "SOCKS5 proxies must bind to a loopback address (127.0.0.1 or ::1). Binding {bind_host} would expose an unauthenticated proxy to other machines."
-        ));
-    }
-    Ok(addresses)
 }
 
 #[cfg(test)]

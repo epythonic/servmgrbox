@@ -1,6 +1,8 @@
 use crate::credentials::CredentialStore;
 use crate::migrations::{self, UpgradeError};
-use crate::models::{AuthMethod, ServerDraft, ServerProfile, StartupError};
+use crate::models::{
+    AuthMethod, ServerDraft, ServerProfile, StartupError, TunnelConfig, TunnelKind,
+};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -390,83 +392,46 @@ impl Store {
         Ok(())
     }
 
-    pub fn list_tunnels(
-        &self,
-        server_id: &str,
-    ) -> Result<Vec<crate::models::TunnelConfig>, String> {
+    /// Сохранённые туннели сервера по имени.
+    pub fn list_tunnels(&self, server_id: &str) -> Result<Vec<TunnelConfig>, String> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port FROM tunnels WHERE server_id=?1 ORDER BY name COLLATE NOCASE")
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT {TUNNEL_COLUMNS} FROM tunnels WHERE server_id=?1 ORDER BY name COLLATE NOCASE"
+            ))
             .map_err(|error| format!("Could not read tunnels: {error}"))?;
         let rows = statement
-            .query_map([server_id], |row| {
-                Ok(crate::models::TunnelConfig {
-                    id: row.get(0)?,
-                    server_id: row.get(1)?,
-                    name: row.get(2)?,
-                    kind: row.get(3)?,
-                    bind_host: row.get(4)?,
-                    bind_port: row.get(5)?,
-                    target_host: row.get(6)?,
-                    target_port: row.get(7)?,
-                })
-            })
+            .query_map([server_id], tunnel_from)
             .map_err(|error| format!("Could not read tunnels: {error}"))?;
         rows.map(|row| row.map_err(|error| format!("Could not decode tunnel: {error}")))
             .collect()
     }
 
-    pub fn get_tunnel(&self, id: &str) -> Result<crate::models::TunnelConfig, String> {
+    /// Туннель по идентификатору; ошибка, если его уже удалили.
+    pub fn get_tunnel(&self, id: &str) -> Result<TunnelConfig, String> {
         let connection = self.connection()?;
         connection
             .query_row(
-                "SELECT id, server_id, name, kind, bind_host, bind_port, target_host, target_port FROM tunnels WHERE id=?1",
+                &format!("SELECT {TUNNEL_COLUMNS} FROM tunnels WHERE id=?1"),
                 [id],
-                |row| Ok(crate::models::TunnelConfig { id: row.get(0)?, server_id: row.get(1)?, name: row.get(2)?, kind: row.get(3)?, bind_host: row.get(4)?, bind_port: row.get(5)?, target_host: row.get(6)?, target_port: row.get(7)? }),
+                tunnel_from,
             )
             .optional()
             .map_err(|error| format!("Could not read tunnel: {error}"))?
             .ok_or_else(|| "That tunnel no longer exists".to_string())
     }
 
-    pub fn save_tunnel(
-        &self,
-        input: &crate::models::TunnelInput,
-    ) -> Result<crate::models::TunnelConfig, String> {
-        self.get_server(&input.server_id)?;
-        if !["local", "remote", "socks"].contains(&input.kind.as_str()) {
-            return Err("Tunnel kind must be local, remote, or socks".to_string());
-        }
-        if !(1..=65535).contains(&input.bind_port) || !(1..=65535).contains(&input.target_port) {
-            return Err("Tunnel ports must be between 1 and 65535".to_string());
-        }
-        let name = required(&input.name, "tunnel name")?;
-        let bind_host = required(&input.bind_host, "bind host")?;
-        let target_host = if input.kind == "socks" {
-            input.target_host.trim().to_string()
-        } else {
-            required(&input.target_host, "target host")?
-        };
-        let id = input
-            .id
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let tunnel = crate::models::TunnelConfig {
-            id: id.clone(),
-            server_id: input.server_id.clone(),
-            name,
-            kind: input.kind.clone(),
-            bind_host,
-            bind_port: input.bind_port as u16,
-            target_host,
-            target_port: input.target_port as u16,
-        };
+    /// Записывает туннель, уже проверенный `tunnels::check`. Туннель с тем же
+    /// идентификатором заменяется, но к другому серверу не переходит.
+    pub fn save_tunnel(&self, tunnel: &TunnelConfig) -> Result<(), String> {
+        self.get_server(&tunnel.server_id)?;
         let connection = self.connection()?;
-        connection.execute("INSERT INTO tunnels(id,server_id,name,kind,bind_host,bind_port,target_host,target_port) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,bind_host=excluded.bind_host,bind_port=excluded.bind_port,target_host=excluded.target_host,target_port=excluded.target_port", params![tunnel.id,tunnel.server_id,tunnel.name,tunnel.kind,tunnel.bind_host,tunnel.bind_port,tunnel.target_host,tunnel.target_port])
+        connection.execute("INSERT INTO tunnels(id,server_id,name,kind,bind_host,bind_port,target_host,target_port) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,bind_host=excluded.bind_host,bind_port=excluded.bind_port,target_host=excluded.target_host,target_port=excluded.target_port", params![tunnel.id,tunnel.server_id,tunnel.name,tunnel.kind.word(),tunnel.bind_host,tunnel.bind_port,tunnel.target_host,tunnel.target_port])
             .map_err(|error| format!("Could not save tunnel: {error}"))?;
-        Ok(tunnel)
+        Ok(())
     }
 
+    /// Удаляет туннель; работающий надо остановить раньше.
     pub fn delete_tunnel(&self, id: &str) -> Result<(), String> {
         let connection = self.connection()?;
         connection
@@ -474,6 +439,32 @@ impl Store {
             .map_err(|error| format!("Could not delete tunnel: {error}"))?;
         Ok(())
     }
+}
+
+/// Столбцы туннеля в порядке, который читает `tunnel_from`.
+const TUNNEL_COLUMNS: &str =
+    "id, server_id, name, kind, bind_host, bind_port, target_host, target_port";
+
+/// Туннель из строки таблицы.
+fn tunnel_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelConfig> {
+    let word: String = row.get(3)?;
+    let kind = TunnelKind::from_word(&word).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            format!("unknown tunnel kind {word}").into(),
+        )
+    })?;
+    Ok(TunnelConfig {
+        id: row.get(0)?,
+        server_id: row.get(1)?,
+        name: row.get(2)?,
+        kind,
+        bind_host: row.get(4)?,
+        bind_port: row.get(5)?,
+        target_host: row.get(6)?,
+        target_port: row.get(7)?,
+    })
 }
 
 fn required(value: &str, label: &str) -> Result<String, String> {
@@ -554,6 +545,40 @@ pub(crate) mod tests {
             "favorite": true,
         }))
         .unwrap()
+    }
+
+    /// Туннели, записанные прежними версиями, читаются, а незнакомый вид не
+    /// выдаётся за известный.
+    #[test]
+    fn tunnels_of_every_kind_are_kept() {
+        let temp = TempStore::new();
+        let draft = serde_json::from_value(serde_json::json!({
+            "name": "server", "host": "h", "username": "u", "port": 22,
+        }))
+        .unwrap();
+        let server = temp.store.save_server(&draft).unwrap().id;
+        let insert = |id: &str, kind: &str| {
+            temp.store
+                .connection()
+                .unwrap()
+                .execute(
+                    "INSERT INTO tunnels VALUES(?1,?2,?1,?3,'127.0.0.1',1080,'',1)",
+                    params![id, server, kind],
+                )
+                .unwrap();
+        };
+        for kind in ["local", "remote", "socks"] {
+            insert(kind, kind);
+        }
+        let read = temp.store.list_tunnels(&server).unwrap();
+        let words: Vec<&str> = read.iter().map(|tunnel| tunnel.kind.word()).collect();
+        assert_eq!(words, ["local", "remote", "socks"]);
+        let mut changed = read[0].clone();
+        changed.bind_port = 8080;
+        temp.store.save_tunnel(&changed).unwrap();
+        assert_eq!(temp.store.get_tunnel("local").unwrap(), changed);
+        insert("odd", "udp");
+        assert!(temp.store.get_tunnel("odd").is_err());
     }
 
     /// Сервер сохраняется, читается после повторного открытия базы и удаляется.

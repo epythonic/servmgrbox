@@ -2,37 +2,14 @@
 //! порты из вида ядра, службы и контейнеры по группам процессов. Только текст,
 //! без обращения к серверу.
 
+use crate::kernel_address::kernel_address;
 use crate::models::{
     ContainerEngine, ListenScope, Listener, Peer, PeerState, SocketContainer, SocketCount,
     SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState, SocketUnit,
 };
 use crate::script_output::sections;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-/// Читает адрес так, как его печатает ядро: словами по четыре байта в порядке
-/// процессора. Адрес IPv4 внутри IPv6 становится обычным IPv4.
-fn address(hex: &str, big_endian: bool) -> Option<IpAddr> {
-    let word = |from: usize| {
-        let word = u32::from_str_radix(hex.get(from..from + 8)?, 16).ok()?;
-        Some(if big_endian {
-            word.to_be_bytes()
-        } else {
-            word.to_le_bytes()
-        })
-    };
-    match hex.len() {
-        8 => Some(IpAddr::V4(Ipv4Addr::from(word(0)?))),
-        32 => {
-            let mut bytes = [0u8; 16];
-            for part in 0..4 {
-                bytes[part * 4..part * 4 + 4].copy_from_slice(&word(part * 8)?);
-            }
-            Some(Ipv6Addr::from(bytes).to_canonical())
-        }
-        _ => None,
-    }
-}
+use std::net::{IpAddr, Ipv6Addr};
 
 /// Порт из шестнадцатеричного вида.
 fn port(hex: &str) -> Option<u16> {
@@ -210,7 +187,7 @@ fn peer(protocol: SocketProtocol, fields: &[&str], big_endian: bool) -> Option<P
     };
     Some(Peer {
         protocol,
-        address: address(remote, big_endian)?.to_string(),
+        address: kernel_address(remote, big_endian)?.to_string(),
         port: match remote_port {
             "-" => None,
             hex => Some(port(hex)?),
@@ -288,7 +265,7 @@ pub(super) fn list(output: &str, mark: &str) -> SocketList {
         };
         let (Some(protocol), Some(ip), Some(number), Ok(owner)) = (
             protocol(word),
-            address(hex_address, big_endian),
+            kernel_address(hex_address, big_endian),
             port(hex_port),
             owner.parse(),
         ) else {
@@ -386,30 +363,6 @@ mod tests {
             .iter()
             .find(|listener| listener.port == port)
             .unwrap()
-    }
-
-    /// Адреса ядра: порядок байт процессора, полный IPv6, IPv4 внутри IPv6.
-    #[test]
-    fn kernel_addresses_are_read() {
-        let read = |hex: &str, big: bool| address(hex, big).map(|address| address.to_string());
-        assert_eq!(read("0100007F", false).as_deref(), Some("127.0.0.1"));
-        assert_eq!(read("7F000001", true).as_deref(), Some("127.0.0.1"));
-        let full = "fd12:3456:789a:bcde:f012:3456:789a:bcde";
-        assert_eq!(
-            read("563412FDDEBC9A78563412F0DEBC9A78", false).as_deref(),
-            Some(full)
-        );
-        assert_eq!(
-            read("FD123456789ABCDEF0123456789ABCDE", true).as_deref(),
-            Some(full)
-        );
-        assert_eq!(
-            read("0000000000000000FFFF00000900007F", false).as_deref(),
-            Some("127.0.0.9")
-        );
-        for odd in ["", "0100", "ZZ00007F", "0100007F0100007F", "é00007F"] {
-            assert_eq!(read(odd, false), None, "{odd}");
-        }
     }
 
     /// Открытые порты: адреса, владельцы, службы, контейнер и соединения.
