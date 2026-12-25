@@ -43,6 +43,10 @@ const ANSWER_MARGIN: Duration = Duration::from_secs(90);
 const STOP_PATIENCE: Duration = Duration::from_secs(10);
 /// Самая мелкая запись, которую показывать, килобайт.
 const SMALLEST: u64 = 1024;
+/// Во сколько раз запись может быть меньше ожидаемого размера папки. Занято на
+/// диске бывает намного больше, чем лежит в папке, поэтому запас большой, а длину
+/// списка ограничивает сам скрипт.
+const FINEST_SHARE: u64 = 100_000;
 
 /// Файловые системы сервера. Root не нужен.
 pub(crate) fn list(
@@ -76,7 +80,7 @@ pub(crate) fn measure(
     }
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let (mark, spelled) = (new_mark(), spelled(folder));
-        let floor = (expected_bytes / 1024 / 1000).max(SMALLEST);
+        let floor = (expected_bytes / 1024 / FINEST_SHARE).max(SMALLEST);
         let work = format!("{folder}\n{spelled}\n{floor}\n{}", WALK_LIMIT.as_secs());
         let (command, input) = over_stdin(MEASURE_SCRIPT, &work, &mark);
         let Launch {

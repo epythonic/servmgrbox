@@ -85,6 +85,11 @@ pub(crate) fn parse(lines: &[&str]) -> Vec<FileSystem> {
             places.sort_by_key(Place::order);
             let mut places = places.into_iter();
             let main = places.next()?;
+            // От этой файловой системы видны только отдельные файлы: так контейнеру
+            // дают `/etc/hosts`, диска за ними он не видит.
+            if main.file {
+                return None;
+            }
             if main.path != "/" && is_image(&main.kind) {
                 return None;
             }
@@ -211,7 +216,8 @@ mod tests {
     }
 
     /// Диск, подключённый в нескольких местах, — одна строка. Главным местом
-    /// считается корень, а отдельные файлы местами не считаются.
+    /// считается корень, а отдельные файлы местами не считаются: система, от которой
+    /// видны только они, не показана.
     #[test]
     fn a_disk_is_told_once_with_all_its_places() {
         let found = read(&[
@@ -220,6 +226,8 @@ mod tests {
             "mount,8:1,ext4,/dev/sda1,/,/mnt/my\\040disk,",
             "mount,8:2,xfs,/dev/sdb1,/home,/home,",
             "mount,8:2,xfs,/dev/sdb1,/@,/,",
+            "mount,8:3,ext4,/dev/sdc1,/run/hosts,/etc/hosts,file",
+            "space,8:3,10,1,9",
             "space,8:1,1000,250,700",
             "space,8:2,10,1,9",
         ]);
