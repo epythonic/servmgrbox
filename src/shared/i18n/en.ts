@@ -1516,7 +1516,7 @@ export const en: Messages = {
       groupFiles: "Files of the group keep its number {gid}.",
       removeGroup: "Delete group",
       adminTitle: "Give up administrator access?",
-      adminText: "The app is connected as {name}. Without the groups {names} this user loses root access, and it cannot be restored from here.",
+      adminText: "The app is connected as {name}. Without membership in {names} this user loses root access, and it cannot be restored from here.",
       adminNow: "The groups are unchanged for now.",
       adminAgree: "Remove anyway",
       adminKeep: "Keep access",
