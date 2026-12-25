@@ -75,6 +75,14 @@
         { name: "Build Cache", count: null, active: null, size: "300MB", reclaimable: "300MB" },
       ] },
     },
+    /** Питание «сервера»: что назначено, кто работает и вернётся ли доступ. */
+    power: {
+      serverTime: 1798200000, boot: { bootId: "one", initStarted: "5" }, keepsTime: true, plan: { state: "nothing" }, loginClosed: false,
+      people: [], holders: [], work: { status: "idle" }, interrupted: false, accessUnit: "ssh.service", autostart: "yes", reboot: { state: "unknown", running: "6.1.0-9-amd64" },
+    },
+    forecast: { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" },
+    /** Размеры для очистки. */
+    cleanup: { gap: null, journalBytes: 900 * 1024 ** 2, manager: "apt", packagesBytes: 50 * 1024 ** 2, containers: { program: "docker", images: 2, buildCache: "49.15kB" }, containersDetail: "" },
     processes: { processes: [], uptimeSeconds: 1000, earlierUptimeSeconds: null, ticksPerSecond: 100, cores: 4, memoryTotalBytes: 8 * 1024 ** 3, ownOnly: false },
     processDetails: {},
     commandRuns: {},
@@ -242,6 +250,9 @@
       fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other", ports: ["127.0.0.1:18080->80/tcp"] }];
     },
     /** Процессы: служба, глухой, sshd подключения, поток ядра, зомби и с именем, похожим на разметку. */
+    maintenance: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "maintenance" }, { serverId: "s2", section: "maintenance" }], activeServerId: "s1" };
+    },
     disk: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "disk" }, { serverId: "s2", section: "disk" }], activeServerId: "s1" };
       const silent = { space: null, inodes: null, kind: "network" };
@@ -851,6 +862,35 @@
     list_file_systems: () => structuredClone(fake.disk.systems),
     measure_folder: ({ folder }) => (fake.disk.measured[folder]?.() ?? fake.measured(folder)),
     get_container_disk_usage: () => structuredClone(fake.disk.containers),
+    get_power_state: () => structuredClone(fake.power),
+    check_access_after_reboot: () => structuredClone(fake.forecast),
+    // Как настоящий бэкенд: занятое не заменяется, а риск без согласия — отказ.
+    change_power: ({ request }) => {
+      const refuse = (reason, detail = "") => { throw { kind: "powerFailed", reason, detail }; };
+      if ((fake.forecast.config.state === "invalid" || fake.forecast.autostart === "no") && !request.accessLossAccepted) refuse("accessAtRisk");
+      if (fake.power.plan.state === "planned") refuse("occupied");
+      if (request.minutes === null) return { outcome: "started" };
+      const word = request.kind === "reboot" ? "reboot" : "poweroff";
+      fake.power.plan = { state: "planned", plan: { kind: request.kind, word, atMicros: (fake.power.serverTime + request.minutes * 60) * 1e6, message: "Scheduled by servmgrbox" } };
+      return { outcome: "planned", state: structuredClone(fake.power) };
+    },
+    cancel_power: ({ plan }) => {
+      if (fake.power.plan.plan?.atMicros !== plan.atMicros) throw { kind: "powerFailed", reason: "changed", detail: "" };
+      fake.power.plan = { state: "nothing" };
+      return structuredClone(fake.power);
+    },
+    probe_boot: () => structuredClone(fake.power.boot),
+    get_cleanup_sizes: () => structuredClone(fake.cleanup),
+    run_cleanup: ({ job }) => {
+      if (job.kind === "containers") {
+        fake.cleanup.containers = { program: "docker", images: 0, buildCache: "0B" };
+        return { outcome: "containers", imagesRemoved: 2, imagesFreed: "12.5MB", cacheFreed: "49.15kB", problem: "" };
+      }
+      const key = job.kind === "journal" ? "journalBytes" : "packagesBytes";
+      const beforeBytes = fake.cleanup[key];
+      fake.cleanup[key] = job.kind === "journal" ? Math.min(beforeBytes, job.keepMegabytes * 1024 ** 2) : 0;
+      return { outcome: "measured", beforeBytes, afterBytes: fake.cleanup[key] };
+    },
     get_security_snapshot: () => ({ updates: 3, securityUpdates: 1, rebootRequired: false, kernelVersion: "6.1.0", containerUpdateAvailable: false, packageUpdatesAvailable: true }),
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,

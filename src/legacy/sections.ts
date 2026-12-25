@@ -1,44 +1,27 @@
 /**
- * Соответствие разделов дерева старым экранам и их внутренним вкладкам.
+ * Соответствие разделов дерева старым экранам.
  * Разделов, которые уже показывает каркас (`src/app/screens.ts`), здесь нет.
  */
 import type { SectionId } from "../shared/sections";
-import type { AdministrationTab, View } from "./types";
+import type { View } from "./types";
 
-/** Старый экран и вкладки внутри него. */
-export interface LegacyLocation {
-  view: View;
-  administrationTab?: AdministrationTab;
-}
+/** Разделы, которые ещё показывает старый код; старый экран называется так же. */
+type LegacySection = Extract<SectionId, View>;
 
-/** Разделы, которые ещё показывает старый код. */
-type LegacySection = Exclude<SectionId, "overview" | "processes" | "files" | "disk" | "services" | "containers" | "images" | "volumes" | "container-networks" | "compose" | "cron" | "ssh-keys" | "firewall" | "users" | "packages" | "sockets" | "tunnels" | "commands">;
-
-const locations: Record<LegacySection, LegacyLocation> = {
-  terminal: { view: "terminal" },
-  maintenance: { view: "administration", administrationTab: "actions" },
-  security: { view: "administration", administrationTab: "security" },
-  logs: { view: "logs" },
-};
+const views = { terminal: true, security: true, logs: true } as const satisfies Record<LegacySection, true>;
 
 /** Показывает ли раздел старый код. */
 export function isLegacySection(section: SectionId): section is LegacySection {
-  return Object.hasOwn(locations, section);
+  return Object.hasOwn(views, section);
 }
 
 /** Старый экран для раздела. Просьба показать раздел каркаса — ошибка в каркасе. */
-export function viewOf(section: SectionId): LegacyLocation {
+export function viewOf(section: SectionId): View {
   if (!isLegacySection(section)) throw new Error(`The old interface has no screen for ${section}`);
-  return locations[section];
+  return section;
 }
 
 /** Раздел для старого экрана: нужен, когда переход сделал сам старый код. */
-export function sectionOf(current: Required<LegacyLocation>): SectionId {
-  for (const id of Object.keys(locations) as LegacySection[]) {
-    const location = locations[id];
-    if (location.view !== current.view) continue;
-    if (location.administrationTab && location.administrationTab !== current.administrationTab) continue;
-    return id;
-  }
-  throw new Error(`No section shows the old screen ${current.view}`);
+export function sectionOf(view: View): SectionId {
+  return view;
 }

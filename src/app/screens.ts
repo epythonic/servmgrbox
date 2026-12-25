@@ -18,6 +18,7 @@ import CronScreen from "@/features/cron/CronScreen.vue";
 import DiskScreen from "@/features/disk/DiskScreen.vue";
 import FilesScreen from "@/features/files/FilesScreen.vue";
 import FirewallScreen from "@/features/firewall/FirewallScreen.vue";
+import MaintenanceScreen from "@/features/maintenance/MaintenanceScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import PackagesScreen from "@/features/packages/PackagesScreen.vue";
 import ProcessesScreen from "@/features/processes/ProcessesScreen.vue";
@@ -36,6 +37,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   services: ServicesScreen,
   cron: CronScreen,
   packages: PackagesScreen,
+  maintenance: MaintenanceScreen,
   containers: ContainersScreen,
   images: ImagesScreen,
   volumes: VolumesScreen,

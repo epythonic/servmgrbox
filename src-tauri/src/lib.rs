@@ -1123,21 +1123,6 @@ fn get_security_snapshot(
     )?)
 }
 
-#[tauri::command(async)]
-fn run_quick_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    action: String,
-    operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(tier3::quick_action(
-        &state.store,
-        &server_id,
-        &action,
-        operation_id.as_deref(),
-    )?)
-}
-
 /// Что назначено на сервере, что ему помешает и нужна ли перезагрузка.
 #[tauri::command(async)]
 fn get_power_state(
@@ -2554,7 +2539,6 @@ pub fn run() {
             add_authorized_key,
             remove_authorized_key,
             get_security_snapshot,
-            run_quick_action,
             get_power_state,
             check_access_after_reboot,
             change_power,

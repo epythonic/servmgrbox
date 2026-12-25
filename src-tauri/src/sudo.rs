@@ -320,26 +320,6 @@ pub(crate) fn execute_privileged(
     run_as(client, profile, store, true, command, None, COMMAND_TIMEOUT).and_then(successful)
 }
 
-/// Как `execute_privileged`, но терпит долгие паузы в выводе (сборки,
-/// загрузки, обновления пакетов). Отмена по-прежнему прерывает сразу.
-pub(crate) fn execute_privileged_long(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-) -> Result<String, String> {
-    run_as(
-        client,
-        profile,
-        store,
-        true,
-        command,
-        None,
-        LONG_COMMAND_TIMEOUT,
-    )
-    .and_then(successful)
-}
-
 /// Как `execute_privileged`, но сохраняет не больше `max_output_bytes`.
 pub(crate) fn execute_privileged_bounded(
     client: &mut SshClient,

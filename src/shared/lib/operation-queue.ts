@@ -109,7 +109,6 @@ export const operationKinds = {
   add_authorized_key: "action",
   remove_authorized_key: "action",
   get_security_snapshot: "read",
-  run_quick_action: "long",
   get_power_state: "read",
   check_access_after_reboot: "read",
   change_power: "action",

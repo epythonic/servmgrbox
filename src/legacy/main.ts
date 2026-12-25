@@ -14,7 +14,7 @@ import { sectionOf, viewOf } from "./sections";
 import type { SectionId, SectionTarget } from "../shared/sections";
 import { renderErrorView, renderUnsupportedView } from "./static-views";
 import { escapeHtml, normalizeLogOutput } from "./format";
-import type { ActionOutput, ActiveOperation, AdministrationTab, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, View } from "./types";
+import type { ActiveOperation, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, View } from "./types";
 import type {
   AppStateSnapshot,
   Container,
@@ -81,11 +81,7 @@ let credentialSettingsNotice = "";
 let logContainers: string[] | null = null;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
-let administrationTab: AdministrationTab = "security";
 let securitySnapshot: SecuritySnapshot | null = null;
-/** Вывод последнего действия «Обслуживания». */
-let commandResults: ActionOutput[] = [];
-let shouldScrollToCommandResults = false;
 let refreshTimer: number | undefined;
 let terminalTabs: TerminalTab[] = [];
 let activeTerminalTabId: string | null = null;
@@ -260,32 +256,6 @@ function viewTransitionIsCurrent(): boolean {
   return Boolean(viewTransition && viewRequestIsCurrent(viewTransition.serverId, viewTransition.view, viewTransition.version));
 }
 
-function scrollPanelIntoView(selector: string): boolean {
-  const content = root.querySelector<HTMLElement>(".content-area");
-  const panel = root.querySelector<HTMLElement>(selector);
-  if (!content || !panel) return false;
-  const contentRect = content.getBoundingClientRect();
-  const panelRect = panel.getBoundingClientRect();
-  const targetTop = content.scrollTop + panelRect.top - contentRect.top - 18;
-  content.scrollTo({
-    top: Math.max(0, targetTop),
-    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-  });
-  return true;
-}
-
-function scrollCommandResultsIntoView(): boolean { return scrollPanelIntoView("[data-command-results]"); }
-
-function setCommandResults(results: ActionOutput[], focus = true): void {
-  commandResults = results;
-  shouldScrollToCommandResults = focus && results.length > 0;
-}
-
-function clearCommandResults(): void {
-  commandResults = [];
-  shouldScrollToCommandResults = false;
-}
-
 function render(): void {
   captureMountedTerminal();
   const previousContent = root.querySelector<HTMLElement>(".content-area");
@@ -301,11 +271,6 @@ function render(): void {
   if (!modalsBehind.length) for (const name of changedForms) if (!kept.has(name)) changedForms.delete(name);
   const nextContent = root.querySelector<HTMLElement>(".content-area");
   if (nextContent) nextContent.scrollTop = viewScrollPositions.get(nextLocation) ?? 0;
-  if (shouldScrollToCommandResults && nextContent) {
-    window.setTimeout(() => {
-      if (scrollCommandResultsIntoView()) shouldScrollToCommandResults = false;
-    }, 0);
-  }
   enhanceSelects(root);
   restoreFocus(root, focus);
   renderedLocation = nextLocation;
@@ -320,7 +285,7 @@ function publishState(): void {
     error: activeServerId ? "" : errorMessage,
     servers: snapshot.servers,
     dialogOpen: Boolean(modal || appDialogPrompt),
-    location: activeServerId ? { serverId: activeServerId, section: sectionOf({ view: activeView, administrationTab }) } : null,
+    location: activeServerId ? { serverId: activeServerId, section: sectionOf(activeView) } : null,
   });
 }
 
@@ -333,27 +298,15 @@ function normalizedGroupName(groupName?: string): string {
   return groupName?.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/gu, "").trim().replace(/\s+/gu, " ") ?? "";
 }
 
-/** Заголовок подраздела, который выбран в дереве каркаса; `null` для обычного раздела. */
-function subsectionTitle(): [string, string] | null {
-  if (activeView === "administration") {
-    const titles: Record<AdministrationTab, [string, string]> = {
-      security: ["Security updates", "Pending updates and the security posture of the server."],
-      actions: ["Maintenance", "Common actions for the whole server."],
-    };
-    return titles[administrationTab];
-  }
-  return null;
-}
-
 function renderConnectedContent(): string {
   const server = activeServer();
   if (!server) return "";
   const titles: Record<View, [string, string]> = {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
     logs: ["System logs", "The recent story behind what is happening."],
-    administration: ["Administration", "Security posture and maintenance."],
+    security: ["Security updates", "Pending updates and the security posture of the server."],
   };
-  const [title, subtitle] = subsectionTitle() ?? titles[activeView];
+  const [title, subtitle] = titles[activeView];
   return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions"><button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
 }
 
@@ -366,7 +319,7 @@ function renderViewBody(): string {
   switch (activeView) {
     case "terminal": return renderTerminal();
     case "logs": return renderLogs();
-    case "administration": return renderAdministration();
+    case "security": return renderSecurity();
   }
 }
 
@@ -446,18 +399,8 @@ function countLogLines(value: string): number {
   return value ? value.replace(/\n$/, "").split("\n").length : 0;
 }
 
-function renderAdministration(): string {
-  return `<section class="administration-workspace">${renderServerTool()}</section>`;
-}
-
-function renderServerTool(tab: AdministrationTab = administrationTab): string {
-  if (tab === "security") return `<div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div>`;
-  return `<section class="panel"><div class="panel-head"><div><div class="panel-kicker">One-click actions</div><h2>Common server maintenance</h2><p>Destructive and connectivity-sensitive actions always ask for confirmation.</p></div></div><div class="action-grid">${[["update-index", "Update package indexes", "refresh"], ["restart-docker", "Restart Docker", "docker"], ["restart-ssh", "Restart SSH", "key"], ["install-tools", "Install common tooling", "packages"], ["clear-cache", "Clear page cache", "memory"], ["reboot", "Schedule reboot", "restart"], ["shutdown", "Schedule shutdown", "stop"]].map(([action, label, iconName]) => `<button class="action-card ${["reboot", "shutdown", "restart-ssh"].includes(action) ? "sensitive" : ""}" data-quick-action="${action}"><span>${icon(iconName)}</span><strong>${label}</strong></button>`).join("")}</div>${renderCommandResults()}</section>`;
-}
-
-function renderCommandResults(): string {
-  if (!commandResults.length) return "";
-  return `<div class="command-results" data-command-results><div class="panel-kicker">Latest output</div>${commandResults.map((result) => `<details open><summary><strong>${escapeHtml(result.serverName)}</strong><span class="state-label good">exit 0</span></summary><pre>${escapeHtml(result.output || "Command completed without output.")}</pre></details>`).join("")}</div>`;
+function renderSecurity(): string {
+  return `<section class="administration-workspace"><div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "No"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div></section>`;
 }
 
 function renderUnsupported(title: string, copy: string): string {
@@ -707,7 +650,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-logs-source], [data-quick-action]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-logs-source]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -753,7 +696,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     }
     return;
   }
-  if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
   const action = target.dataset.action;
   if (!action) return;
   switch (action) {
@@ -1069,7 +1011,6 @@ function clearServerData(): void {
   securitySnapshot = null;
   errorMessage = "";
   logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-  clearCommandResults();
   viewTransition = null;
   clearRefreshTimer();
 }
@@ -1127,9 +1068,7 @@ function showSection(serverId: string, section: SectionId, target?: SectionTarge
     logsViewer = createLogViewer({ source: "compose", label: target.project, composeProject: target.project, service: target.service }, 300);
     logsViewer.following = true;
   }
-  if (next.view === "administration") clearCommandResults();
-  if (next.administrationTab) administrationTab = next.administrationTab;
-  void setView(next.view);
+  void setView(next);
   return true;
 }
 
@@ -1152,7 +1091,6 @@ async function setView(view: View): Promise<void> {
   if (!activeServerId) return;
   cancelCurrentOperation();
   navigationVersion += 1;
-  if (activeView !== view) clearCommandResults();
   if (activeView === "logs" && view !== "logs") {
     logsViewer.following = false;
     // Без ожидания: пока поток закрывается, пользователь может уйти ещё дальше.
@@ -1200,7 +1138,7 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         await loadLogViewer(logsViewer, false);
         break;
       }
-      case "administration": await loadAdministrationTab(serverId, version); break;
+      case "security": await loadSecurity(serverId, version); break;
     }
   } catch (error) {
     // Причину сбоя подключения здесь не повторяют: она лежит в сеансе, и её
@@ -1223,12 +1161,11 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
   }
 }
 
-async function loadAdministrationTab(expectedServerId = activeServerId, expectedVersion = navigationVersion): Promise<void> {
-  if (!expectedServerId) return;
+async function loadSecurity(expectedServerId: string, expectedVersion: number): Promise<void> {
   try {
-    if (administrationTab === "security") securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
-    if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) render();
-  } catch (error) { if (viewRequestIsCurrent(expectedServerId, "administration", expectedVersion)) setError(error); }
+    securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
+    if (viewRequestIsCurrent(expectedServerId, "security", expectedVersion)) render();
+  } catch (error) { if (viewRequestIsCurrent(expectedServerId, "security", expectedVersion)) setError(error); }
 }
 
 /** Читает имена контейнеров для выбора журнала. Имя, которое уже выбрано, остаётся, если такой контейнер есть. */
@@ -1400,20 +1337,6 @@ async function loadLogFileChoices(serverId: string, version: number): Promise<vo
 async function copyText(value: string): Promise<void> {
   if (!value) return;
   try { await navigator.clipboard.writeText(value); showToast("Copied to the clipboard."); } catch (error) { setError(error); }
-}
-
-async function runQuickAction(action: string): Promise<void> {
-  if (!activeServerId) return;
-  if (["reboot", "shutdown", "restart-ssh", "clear-cache"].includes(action) && !await confirm(`Run ${action.replaceAll("-", " ")} on ${activeServer()?.name}?`, { title: "Confirm server action", kind: "warning" })) return;
-  const serverId = activeServerId;
-  const serverName = activeServer()?.name ?? "Server";
-  try {
-    const output = await invokeCommand<string>("run_quick_action", { serverId, action });
-    // Вывод относится к своему серверу; если открыт уже другой, итог остаётся в списке операций.
-    if (activeServerId !== serverId) return;
-    setCommandResults([{ serverName, output }]);
-    render();
-  } catch (error) { setError(error); }
 }
 
 function closeModal(): void {

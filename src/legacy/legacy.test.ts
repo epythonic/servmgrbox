@@ -14,10 +14,9 @@ describe("sections", () => {
   });
 
   it("survive the way to the old screen and back", () => {
-    for (const id of ids.filter(isLegacySection)) {
-      const location = viewOf(id);
-      expect(sectionOf({ administrationTab: "security", ...location }), id).toBe(id);
-    }
+    const old = ids.filter(isLegacySection);
+    expect(old).toHaveLength(3);
+    for (const id of old) expect(sectionOf(viewOf(id)), id).toBe(id);
   });
 });
 

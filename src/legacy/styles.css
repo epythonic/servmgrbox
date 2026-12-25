@@ -91,9 +91,6 @@
     .machine-details span, .machine-details strong { display: block; }
     .machine-details span { margin-bottom: 6px; color: var(--faint); font-size: 12.5px; }
     .machine-details strong { overflow: hidden; color: var(--ink); font: 600 13.5px/1.25 var(--font); text-overflow: ellipsis; white-space: nowrap; }
-    .state-label { font-size: 12.5px; }
-    .state-label.good { color: var(--sage); }
-    .state-label.bad { color: var(--err); }
     .terminal-workspace { min-height: calc(100vh - 260px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid #234539; border-radius: 16px; background: #0b1f1a; box-shadow: var(--shadow); }
     .terminal-toolbar { min-height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-bottom: 1px solid #234539; background: #10291f; }
     .terminal-toolbar .button-quiet { border-color: #3a6354; background: rgba(255,255,255,.07); color: #e8f1ec; }
@@ -319,16 +316,6 @@
     .tier3-wide { grid-column: 1 / -1; }
     .update-posture-details { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 0; padding: 15px 23px; }
     .tier3-word { font-size: 34px; }
-    .action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; padding: 0 18px 18px; }
-    .action-card { min-height: 92px; display: flex; align-items: center; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--canvas); color: var(--ink); cursor: pointer; text-align: left; }
-    .action-card:hover { border-color: var(--sage); transform: translateY(-1px); }
-    .action-card.sensitive { border-color: color-mix(in srgb, var(--coral) 28%, var(--line)); }
-    .action-card > span { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 9px; background: var(--sage-soft); color: var(--sage); }
-    .action-card .icon { width: 19px; }
-    .command-results { margin: 0 18px 18px; display: grid; gap: 8px; }
-    .command-results details { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-    .command-results summary { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; cursor: pointer; background: var(--canvas); }
-    .command-results pre { max-height: 320px; margin: 0; padding: 12px; overflow: auto; background: var(--canvas-deep); color: var(--muted); font-size: 13px; white-space: pre-wrap; }
     .log-output { min-height: 0; height: clamp(220px, calc(100vh - 300px), 600px); max-height: none; }
     @media (max-width: 600px) {
       .security-grid, .update-posture-details { grid-template-columns: 1fr; }

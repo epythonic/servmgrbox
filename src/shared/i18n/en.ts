@@ -2182,7 +2182,7 @@ export const en: Messages = {
     },
   },
   rebootNeed: {
-    flag: "The server says that a reboot is needed. It is asked for by: {packages}.",
+    flag: "The server says that a reboot is needed. It is asked for by: {packages}",
     flagUnnamed: "The server says that a reboot is needed.",
     newerKernel: "A reboot is needed: kernel {installed} is installed, and {running} is running.",
     kernelRemoved: "A reboot is needed: the files of the running kernel {running} have been replaced, and some of its modules will no longer load.",
@@ -2247,8 +2247,8 @@ export const en: Messages = {
         cancel: "Leave it as it is",
       },
       outcome: {
-        reboot: "The reboot is planned: {time}.",
-        powerOff: "The shutdown is planned: {time}.",
+        reboot: "The reboot is planned.",
+        powerOff: "The shutdown is planned.",
         cancelled: "The plan is cancelled.",
         unknown: "The connection was lost before the answer. Whether the command was carried out is unknown; it was not sent again.",
         returned: "The server has booted again and accepts connections.",
@@ -2529,7 +2529,6 @@ export const en: Messages = {
       add_authorized_key: "Adding an SSH key",
       remove_authorized_key: "Removing an SSH key",
       get_security_snapshot: "Checking for updates",
-      run_quick_action: "Server maintenance",
       get_power_state: "Reading the state of the server",
       check_access_after_reboot: "Checking the access after a reboot",
       change_power: "Reboot or shutdown",

@@ -945,20 +945,21 @@
     check("operations: after one answer both operations go on", fake.argsOf("unlock_credentials").length === unlocks + 1 && uploads().length === lockedUploads + 2 && !$("[data-app-dialog]"), `${fake.argsOf("unlock_credentials").length - unlocks} unlocks, ${uploads().length - lockedUploads} upload calls`);
     await clearOutcomes();
 
-    // Вопрос старого экрана закрывает список, но список можно открыть снова.
+    // Вопрос старого кода закрывает список, но список можно открыть снова.
     await showFiles();
     fake.hold("upload_path");
     await drop("/local/one.bin");
     await drop("/local/two.bin");
-    await openSection("maintenance");
-    await until(() => $('[data-quick-action="reboot"]'), "the maintenance actions");
+    await click('[data-shell="server-list"]');
+    await until(() => $('[data-server="s2"] [data-server-action="delete"]'), "the list of servers");
     await showOperations();
-    await click('[data-quick-action="reboot"]');
-    await until(() => $("[data-app-dialog]"), "the question before the restart");
+    await click('[data-server="s2"] [data-server-action="delete"]');
+    await until(() => $("[data-app-dialog]"), "the question before the removal");
     check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
     await click('[data-shell="operations"]');
     check("operations: the list can be opened and an operation cancelled while a question is open", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')));
     await declineDialog();
+    await switchTo("s1");
 
     // Закрытие вкладки при незавершённой работе.
     await click(`${tab("s1")} .close`);
@@ -3607,7 +3608,7 @@
     await tab("installed");
     await pick("nginx");
     check("packages: who works with packages is named and changes wait", page.text(at("work")).includes("unattended-upgr") && disabled("upgrade-all") && disabled("refresh-lists") && page.attr('[data-packages-change="remove"]', "disabled") !== null, page.text(at("work")));
-    check("packages: a needed reboot is told", page.text(at("reboot")).includes("reboot is needed"));
+    check("packages: a needed reboot is told with who asks for it", page.text(at("reboot")).includes("reboot is needed") && page.text(at("reboot")).includes("libc6") && page.count(at("to-maintenance")) === 1, page.text(at("reboot")));
     server.packages.work = { status: "idle" };
     Object.assign(server.packages, { upgradesKnown: false, listsUpdatedAt: null, packages: server.packages.packages.map((item) => ({ ...item, upgrade: null })) });
     await refresh();
@@ -4494,8 +4495,207 @@
     page.close();
   }
 
+  /** Обслуживание: срок, чужой план, риск для доступа, ожидание сервера и очистки. */
+  async function maintenanceScenarios() {
+    const page = await openFrame("maintenance", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-maintenance="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const disabled = (name) => page.attr(at(name), "disabled") !== null;
+    const notes = () => page.texts("[data-maintenance-note]").join(" ");
+    const cleanup = (kind, part) => `[data-maintenance-cleanup="${kind}"] ${at(part)}`;
+    const changes = () => server.argsOf("change_power");
+    /** Открывает вопрос и ждёт проверки доступа. */
+    const ask = async (kind) => { await page.click(at(`ask-${kind}`)); await calm(); };
+
+    server.next.get_power_state = () => { throw { kind: "message", message: "<b>no</b> answer" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("maintenance: a failed reading is told as text", page.text(at("failed")).includes("<b>no</b>"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("power")) === 1, "the state");
+    await calm();
+    check("maintenance: nothing planned is said, sizes and access are not read by themselves", flat(at("no-plan")) === "Nothing is planned." && server.argsOf("get_cleanup_sizes").length === 0 && server.argsOf("check_access_after_reboot").length === 0 && page.count(at("sizes-invite")) === 1);
+    check("maintenance: without a sign the need of a reboot is not denied", flat(at("reboot-need")).includes("does not say so for certain") && flat(at("reboot-need")).includes("6.1.0-9-amd64"), flat(at("reboot-need")));
+    server.power.reboot = { state: "needed", running: "6.1.0-9-amd64", reason: { kind: "newerKernel", installed: "6.1.0-59-amd64" } };
+    await refresh();
+    check("maintenance: a newer kernel is named", flat(at("reboot-need")).includes("6.1.0-59-amd64 is installed"), flat(at("reboot-need")));
+
+    // Вопрос: что известно до согласия.
+    server.power.people = [{ name: "ann", terminal: "pts/0", from: "" }, { name: "ann", terminal: "pts/1", from: "" }, { name: "root", terminal: "tty1", from: "" }];
+    server.power.holders = [{ who: "<b>backup</b>", why: "nightly copy" }];
+    server.power.interrupted = true;
+    await refresh();
+    server.hold("check_access_after_reboot");
+    await page.click(at("ask-reboot"));
+    check("maintenance: consent waits for the check of the access", page.count(at("forecast-reading")) === 1 && disabled("accept"));
+    server.release("check_access_after_reboot");
+    await calm();
+    check("maintenance: the question names the server and what is known", flat(`${at("dialog")} h2`) === "Reboot Test?" && flat(at("forecast-safe")).includes("ssh.service starts with the server"), flat(at("dialog")));
+    check("maintenance: people and programs are named once, as text", notes().includes("now: ann, root.") && notes().includes("<b>backup</b> (nightly copy)") && notes().includes("cut short") && page.count(`${at("dialog")} b`) === 0, notes());
+    check("maintenance: the shortest delay is ten minutes and it is chosen first", page.count(`${at("delay-10")}:checked`) === 1 && flat(at("delay")).includes("Less than ten minutes cannot be planned") && flat(at("accept")) === "Plan the reboot", flat(at("accept")));
+    check("maintenance: the section cannot be left while the question is open", (await page.click('[data-section="disk"]'), page.count(at("dialog"))) === 1);
+    await page.click(at("delay-custom"));
+    await page.fill(at("delay-minutes"), "5");
+    check("maintenance: a shorter one cannot be sent", disabled("accept") && page.attr(at("delay-minutes"), "aria-invalid") === "true");
+    await page.click(at("decline"));
+    check("maintenance: a refusal sends nothing", page.count(at("dialog")) === 0 && changes().length === 0);
+
+    // Срок, отмена и чужой план.
+    Object.assign(server.power, { people: [], holders: [], interrupted: false });
+    await refresh();
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: a delay is sent in minutes", JSON.stringify(changes().at(-1).request) === JSON.stringify({ kind: "reboot", minutes: 10, accessLossAccepted: false }), JSON.stringify(changes().at(-1)));
+    check("maintenance: the plan is shown with the time left, and nothing else is offered", flat(at("plan")).includes("A reboot is planned") && /(9|10) minutes left/.test(flat(at("plan-time"))) && flat(at("plan-message")).includes("Scheduled by servmgrbox") && page.count(at("ask-reboot")) === 0 && page.count(at("ask-power-off")) === 0, flat(at("plan")));
+    server.power.plan.plan.atMicros += 5;
+    await page.click(at("cancel-plan"));
+    await calm();
+    check("maintenance: a plan that changed is not cancelled", flat(at("notice")).includes("no longer the one that was shown") && page.attr(at("notice"), "role") === "alert" && page.count(at("plan")) === 1, flat(at("notice")));
+    await page.click(at("cancel-plan"));
+    await calm();
+    check("maintenance: the shown one is", flat(at("notice")).includes("is cancelled") && page.count(at("plan")) === 0, flat(at("notice")));
+    server.power.plan = { state: "planned", plan: { kind: null, word: "kexec", atMicros: (server.power.serverTime + 200) * 1e6, message: "<i>by hand</i>" } };
+    server.power.loginClosed = true;
+    await refresh();
+    check("maintenance: a plan of someone else is shown in its words", flat(at("plan")).includes("Planned: kexec") && flat(at("plan-message")).includes("<i>by hand</i>") && page.count(`${at("plan")} i`) === 0 && flat(at("login-closed")).includes("no longer lets ordinary users in"), flat(at("plan")));
+    server.power.plan = { state: "nothing" };
+    server.power.loginClosed = false;
+    await refresh();
+    await ask("power-off");
+    server.next.change_power = () => { throw { kind: "powerFailed", reason: "held", detail: "Access denied" }; };
+    check("maintenance: a shutdown is told apart and its main button is the refusal", flat(at("dialog")).includes("The app cannot turn it on again") && page.attr(at("decline"), "class").includes("primary") && !page.attr(at("accept"), "class").includes("primary"));
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: a refusal of the server is named with its words", flat(at("notice")).includes("a program asks not to shut it down") && flat(at("notice")).includes("Access denied"), flat(at("notice")));
+
+    // Риск для доступа.
+    server.forecast = { config: { state: "invalid", detail: "/etc/ssh/sshd_config: line 7: <b>Bad</b> option" }, accessUnit: "ssh.service", autostart: "no" };
+    await ask("reboot");
+    check("maintenance: a risk is named with the words of sshd", flat(at("risk")).includes("mistake in the SSH settings") && flat(at("risk")).includes("ssh.service does not start") && flat(at("risk")).includes("line 7: <b>Bad</b>") && page.count(`${at("risk")} b`) === 0, flat(at("risk")));
+    check("maintenance: and needs a consent of its own", disabled("accept") && page.attr(at("decline"), "class").includes("primary"));
+    await page.click(at("consent"));
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: which goes to the server", changes().at(-1).request.accessLossAccepted === true, JSON.stringify(changes().at(-1)));
+    await page.click(at("cancel-plan"));
+    await calm();
+    server.next.check_access_after_reboot = () => { throw { kind: "powerFailed", reason: "needsRoot", detail: "sudo: no" }; };
+    await ask("reboot");
+    check("maintenance: without root nothing can be sent", flat(at("forecast-failed")).includes("needs root rights") && disabled("accept"), flat(at("forecast-failed")));
+    server.forecast = { config: { state: "unknown" }, accessUnit: null, autostart: "unknown" };
+    await page.click(at("forecast-again"));
+    await calm();
+    check("maintenance: what is not known is said and does not forbid", page.count(at("forecast-unknown")) === 2 && page.count(at("risk")) === 0 && !disabled("accept"));
+    await page.click(at("decline"));
+
+    // Без logind — только сразу; занятый менеджер — никак.
+    server.forecast = { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" };
+    Object.assign(server.power, { keepsTime: false, plan: { state: "unknown" }, work: { status: "busy", program: "apt-get" } });
+    await refresh();
+    check("maintenance: a server that keeps no time says so", flat(at("no-timer")).includes("only be rebooted or shut down at once"), flat(at("no-timer")));
+    await ask("reboot");
+    check("maintenance: working packages forbid a reboot", disabled("accept") && notes().includes("half installed") && page.count(at("delay")) === 0 && flat(at("accept")) === "Reboot", notes());
+    await page.click(at("decline"));
+    server.power.work = { status: "idle" };
+    await refresh();
+
+    // Очистки.
+    await page.click(at("read-sizes"));
+    await calm();
+    check("maintenance: every cleanup has its size", flat(cleanup("journal", "taken")) === "900 MB taken" && flat(cleanup("packages", "taken")) === "50 MB taken" && flat(cleanup("containers", "taken")) === "2 images without a name, build cache 49.15kB", page.texts(at("taken")).join());
+    await page.click(cleanup("journal", "clean"));
+    check("maintenance: the question tells what stays", flat('[data-shell="confirm"]').includes("last 200 MB will stay") && flat('[data-shell="confirm"]').includes("deleted for good"), flat('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-no"]');
+    check("maintenance: a refusal cleans nothing", server.argsOf("run_cleanup").length === 0);
+    await page.click(cleanup("journal", "clean"));
+    server.hold("run_cleanup");
+    await page.click('[data-shell="confirm-yes"]');
+    check("maintenance: one cleanup at a time", flat(cleanup("journal", "cleaning")) === "Cleaning up…" && page.attr(cleanup("packages", "clean"), "disabled") !== null);
+    // Приложение ещё работает на сервере: сразу перезагрузить нельзя.
+    await ask("reboot");
+    check("maintenance: a reboot at once waits for the work of the app", disabled("accept") && notes().includes("still doing other work"), notes());
+    await page.click(at("decline"));
+    server.release("run_cleanup");
+    await calm();
+    check("maintenance: the freed space is measured", flat(cleanup("journal", "clean-outcome")) === "700 MB freed. 200 MB left." && flat(cleanup("journal", "taken")) === "200 MB taken" && server.argsOf("run_cleanup").at(-1).job.keepMegabytes === 200, flat(cleanup("journal", "clean-outcome")));
+    server.next.run_cleanup = () => ({ outcome: "measured", beforeBytes: 4096, afterBytes: 4096 });
+    await page.click(cleanup("packages", "clean"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: a cleanup without a gain is not a success", flat(cleanup("packages", "clean-outcome")).startsWith("No space was freed"), flat(cleanup("packages", "clean-outcome")));
+    server.next.run_cleanup = () => { throw { kind: "cleanupFailed", reason: "busy", detail: "unattended-upgr" }; };
+    await page.click(cleanup("packages", "clean"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: a refusal is named", flat(cleanup("packages", "clean-failed")).includes("nothing was deleted") && flat(cleanup("packages", "clean-failed")).includes("unattended-upgr"), flat(cleanup("packages", "clean-failed")));
+    await page.click(cleanup("containers", "clean"));
+    check("maintenance: what of the images stays is told", flat('[data-shell="confirm"]').includes("Named images, containers, volumes and networks stay") && flat('[data-shell="confirm"]').includes("next build will take longer"), flat('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: the words of Docker are kept and the sizes read again", flat(cleanup("containers", "clean-outcome")).includes("The images freed 12.5MB") && flat(cleanup("containers", "taken")).startsWith("0 images") && server.argsOf("get_cleanup_sizes").length === 2, flat(cleanup("containers", "clean-outcome")));
+    server.next.run_cleanup = () => ({ outcome: "unknown", detail: "broken pipe" });
+    await page.click(cleanup("containers", "clean"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: a lost answer is unknown and nothing is sent again", flat(cleanup("containers", "clean-outcome")).includes("is unknown") && server.argsOf("run_cleanup").length === 5, flat(cleanup("containers", "clean-outcome")));
+    server.cleanup = { gap: { reason: "needsRoot", detail: "sudo: no" }, journalBytes: null, manager: "", packagesBytes: null, containers: null, containersDetail: "docker: <b>down</b>" };
+    await page.click(at("read-sizes"));
+    await calm();
+    check("maintenance: what was not read is not empty", flat(at("sizes-gap")).includes("needs root rights") && page.text(at("containers-silent")).includes("<b>down</b>") && page.count(at("no-cleanups")) === 0 && page.count(at("clean")) === 0, flat(at("cleanup")));
+
+    // Перезагрузка сразу: ожидание у своего сервера и новая загрузка.
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: the app waits for the server that left", page.attr(at("away"), "data-maintenance-phase") === "waiting" && page.count(at("power")) === 0, flat(at("away")));
+    const reads = server.argsOf("get_power_state").length;
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-maintenance-server="s2"]') === 1 && page.count(at("power")) === 1, "the second server");
+    check("maintenance: another server is not waited for", page.count(at("away")) === 0);
+    await until(() => server.argsOf("probe_boot").length >= 1, "the first question to the server", 9000);
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count('[data-maintenance-server="s1"]') === 1, "the first server");
+    check("maintenance: the same boot is not a return", page.attr(at("away"), "data-maintenance-phase") === "waiting" && server.argsOf("probe_boot").every(({ serverId }) => serverId === "s1") && server.argsOf("get_power_state").filter(({ serverId }) => serverId === "s1").length <= reads);
+    server.power.boot = { bootId: "one", initStarted: "77" };
+    await until(() => page.count(at("power")) === 1, "the server to come back", 9000);
+    check("maintenance: a new boot is", flat(at("notice")).includes("has booted again") && page.count(at("away")) === 0, flat(at("notice")));
+
+    // Не ждать; выключение; связь по просьбе.
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    await page.click(at("away-stop"));
+    server.next.probe_boot = () => { throw server.connectionFailure("timeout", "s1", "timed out"); };
+    await page.click(at("away-check"));
+    await calm();
+    check("maintenance: a silent server is told as silent", page.attr(at("away"), "data-maintenance-phase") === "stopped" && flat(at("away-silent")).includes("does not answer"), flat(at("away-silent")));
+    await page.click(at("away-check"));
+    await calm();
+    check("maintenance: the old boot answers and is called so", flat(at("notice")).includes("has not booted again") && page.count(at("away")) === 1, flat(at("notice")));
+    server.power.boot = { bootId: "two", initStarted: "5" };
+    await page.click(at("away-check"));
+    await calm();
+    check("maintenance: a check finds the new one", page.count(at("power")) === 1, flat(at("body")));
+    await ask("power-off");
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: a server that is turned off is not waited for", page.attr(at("away"), "data-maintenance-phase") === "off" && page.count(at("away-wait")) === 0 && flat(at("away-text")).includes("When it is turned on again"), flat(at("away")));
+    server.power.boot = { bootId: "three", initStarted: "5" };
+    await page.click(at("away-check"));
+    await calm();
+    await page.click(at("to-services"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    check("maintenance: services are restarted in their own section", true);
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

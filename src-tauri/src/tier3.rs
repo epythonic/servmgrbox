@@ -1,9 +1,8 @@
+//! Раздел «Обновления безопасности»: старый экран, сводка об обновлениях.
+
 use crate::models::*;
-use crate::ssh::{
-    command_error, with_client, with_long_work_client, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
-};
+use crate::ssh::{command_error, with_client, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES};
 use crate::storage::Store;
-use crate::sudo::execute_privileged_long;
 
 const SECURITY_SCRIPT: &str = r#"
 updates=0
@@ -92,26 +91,5 @@ pub fn security(
             container_update_available: fields.get(5) == Some(&"1"),
             package_updates_available: fields.get(6) == Some(&"1"),
         })
-    })
-}
-
-pub fn quick_action(
-    store: &Store,
-    server_id: &str,
-    action: &str,
-    operation_id: Option<&str>,
-) -> Result<String, String> {
-    let command = match action {
-        "reboot" => "if command -v shutdown >/dev/null 2>&1; then shutdown -r +1 'Scheduled by servmgrbox'; elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl reboot; elif command -v reboot >/dev/null 2>&1; then reboot; else echo 'No supported reboot command is installed' >&2; exit 69; fi",
-        "shutdown" => "if command -v shutdown >/dev/null 2>&1; then shutdown -h +1 'Scheduled by servmgrbox'; elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl poweroff; elif command -v poweroff >/dev/null 2>&1; then poweroff; else echo 'No supported shutdown command is installed' >&2; exit 69; fi",
-        "clear-cache" => "sync; echo 3 > /proc/sys/vm/drop_caches",
-        "restart-ssh" => "if ! { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; } && ! command -v rc-service >/dev/null 2>&1 && ! command -v service >/dev/null 2>&1; then echo 'No supported service manager is available to restart SSH' >&2; exit 69; fi; nohup sh -c 'sleep 1; if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl restart ssh.service 2>/dev/null || systemctl restart sshd.service; elif command -v rc-service >/dev/null 2>&1; then rc-service sshd restart 2>/dev/null || rc-service ssh restart; else service ssh restart 2>/dev/null || service sshd restart; fi' >/dev/null 2>&1 &",
-        "restart-docker" => "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then systemctl restart docker.service 2>/dev/null || systemctl restart podman.service; elif command -v rc-service >/dev/null 2>&1; then rc-service docker restart 2>/dev/null || rc-service podman restart; elif command -v service >/dev/null 2>&1; then service docker restart 2>/dev/null || service podman restart; else echo 'No supported service manager is available to restart the container runtime' >&2; exit 69; fi",
-        "update-index" => "if command -v apt-get >/dev/null 2>&1; then apt-get update; elif command -v dnf >/dev/null 2>&1; then dnf makecache; elif command -v yum >/dev/null 2>&1; then yum makecache; elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive refresh; elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm; elif command -v apk >/dev/null 2>&1; then apk update; else echo 'No supported package manager is installed (APT, DNF, YUM, Zypper, Pacman, or APK)' >&2; exit 69; fi",
-        "install-tools" => "if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y curl git htop jq; elif command -v dnf >/dev/null 2>&1; then dnf install -y curl git htop jq; elif command -v yum >/dev/null 2>&1; then yum install -y curl git htop jq; elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install curl git htop jq; elif command -v pacman >/dev/null 2>&1; then pacman -S --needed --noconfirm curl git htop jq; elif command -v apk >/dev/null 2>&1; then apk add curl git htop jq; else echo 'No supported package manager is installed (APT, DNF, YUM, Zypper, Pacman, or APK)' >&2; exit 69; fi",
-        _ => return Err("Unsupported server action".to_string()),
-    };
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        execute_privileged_long(client, profile, store, command)
     })
 }

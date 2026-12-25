@@ -1,14 +1,7 @@
 /** Состояние навигации и показа старых экранов. Бэкенд об этих типах не знает. */
 import type { RemoteCommand } from "../shared/lib/operation-queue";
 
-export type View = "terminal" | "logs" | "administration";
-export type AdministrationTab = "security" | "actions";
-
-/** Вывод действия «Обслуживания» и сервер, на котором оно выполнено. */
-export interface ActionOutput {
-  serverName: string;
-  output: string;
-}
+export type View = "terminal" | "logs" | "security";
 
 export type ModalKind = "server" | "input-prompt" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "user" | "user-password" | null;
 export type MasterPasswordPromptMode = "setup" | "unlock";
