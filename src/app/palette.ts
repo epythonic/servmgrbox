@@ -44,7 +44,7 @@ const aliases: Partial<Record<SectionId, string>> = {
   volumes: "docker podman",
   "container-networks": "docker podman",
   compose: "docker podman",
-  sockets: "ports ss netstat порты",
+  sockets: "ports sockets connections ss netstat порты сокеты соединения",
   firewall: "ufw firewalld брандмауэр порты",
   tunnels: "forwarding socks5 проброс портов",
   users: "accounts sudo passwd учётные записи",

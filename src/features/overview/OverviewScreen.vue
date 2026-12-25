@@ -135,7 +135,7 @@ const share = computed(() => (load.value === null ? null : loadShare(load.value,
         <MachinePanel :overview="overview" :capabilities="capabilities" />
         <LoadPanel :load-averages="overview.loadAverages" :cores="cores" :uptime-seconds="overview.uptimeSeconds" />
         <DisksPanel :disks="overview.disks" @more="emit('open', 'disk')" />
-        <NetworkPanel :interfaces="overview.interfaces" :ports-available="Boolean(capabilities?.networkTool)" @ports="emit('open', 'sockets')" />
+        <NetworkPanel :interfaces="overview.interfaces" @ports="emit('open', 'sockets')" />
       </div>
     </template>
   </div>

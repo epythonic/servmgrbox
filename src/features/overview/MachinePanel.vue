@@ -35,7 +35,6 @@ const facts = computed(() => {
     { key: "cron", label: t("overview.machine.cron"), value: capabilities.cron ? present : null },
     { key: "packages", label: t("overview.machine.packages"), value: capabilities.packageManager },
     { key: "containers", label: t("overview.machine.containers"), value: containers || null },
-    { key: "ports", label: t("overview.machine.ports"), value: capabilities.networkTool },
     { key: "journal", label: t("overview.machine.journal"), value: capabilities.journalctl ? "journalctl" : capabilities.logread ? "logread" : null },
     { key: "rights", label: t("overview.machine.rights"), value: capabilities.root ? t("overview.machine.root") : capabilities.sudo ? t("overview.machine.sudo") : null },
   ];

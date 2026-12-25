@@ -26,6 +26,8 @@ const { scope } = defineProps<{
   nameOf: (row: T) => string;
   selected: string | null;
   hasMore: boolean;
+  /** Имена короткие: столбец занимает столько, сколько нужно им, и не обрезает их. */
+  shortNames?: boolean;
 }>();
 const emit = defineEmits<{ select: [key: string]; details: [key: string]; more: [] }>();
 defineSlots<{ cell: (props: { row: T; column: string }) => unknown; name?: (props: { row: T }) => unknown }>();
@@ -50,7 +52,7 @@ function mark(part: string): Record<string, string> {
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="keyOf(row)" :class="{ selected: keyOf(row) === selected }" :[rowMark]="nameOf(row)" @click="emit('select', keyOf(row))" @dblclick="emit('details', keyOf(row))">
-          <th scope="row" class="name">
+          <th scope="row" class="name" :class="{ short: shortNames }">
             <!-- Щелчок обрабатывает строка: кнопка нужна клавиатуре и экранному диктору. -->
             <button type="button" class="pick" :title="nameOf(row)" :aria-pressed="keyOf(row) === selected" v-bind="mark('name')">
               <span class="text">{{ nameOf(row) }}</span>
@@ -132,6 +134,11 @@ function mark(part: string): Record<string, string> {
   .name {
     width: 40%;
     max-width: 0;
+
+    &.short {
+      width: 1px;
+      max-width: none;
+    }
   }
 
   .pick {

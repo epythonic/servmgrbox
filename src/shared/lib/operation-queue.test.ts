@@ -79,11 +79,11 @@ describe("reads", () => {
   it("replaces the earlier read of the same slot and leaves other reads alone", async () => {
     const { queue, cancelled, calls, states } = setup();
     const first = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
-    const other = queue.run("get_ports", { serverId: "a" }, { slot: "side" });
+    const other = queue.run("read_sockets", { serverId: "a" }, { slot: "side" });
     const free = queue.run("get_logs", { serverId: "a" });
     const second = queue.run("get_processes", { serverId: "a" }, { slot: "screen" });
     expect(cancelled).toEqual(["op-1"]);
-    expect(states()).toEqual(["get_ports:running", "get_logs:running", "get_processes:running"]);
+    expect(states()).toEqual(["read_sockets:running", "get_logs:running", "get_processes:running"]);
     expect(calls[0]?.wanted()).toBe(false);
 
     calls[0]?.answer("late");
@@ -139,7 +139,7 @@ describe("reads", () => {
     queue.cancel("op-1");
     await expect(cancelled).rejects.toBeInstanceOf(OperationCancelledError);
     const replaced = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
-    const fresh = queue.run("get_ports", { serverId: "a" }, { slot: "screen" });
+    const fresh = queue.run("read_sockets", { serverId: "a" }, { slot: "screen" });
     await expect(replaced).rejects.toBeInstanceOf(OperationCancelledError);
     // Опоздавший ответ отменённого чтения ничего не меняет.
     calls[0]?.answer("late");

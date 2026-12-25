@@ -21,6 +21,7 @@ import PackagesScreen from "@/features/packages/PackagesScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
 import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
 import UsersScreen from "@/features/users/UsersScreen.vue";
+import SocketsScreen from "@/features/sockets/SocketsScreen.vue";
 import type { SectionId } from "@/shared/sections";
 
 const screens: Partial<Record<SectionId, Component>> = {
@@ -37,6 +38,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   users: UsersScreen,
   "ssh-keys": KeysScreen,
   firewall: FirewallScreen,
+  sockets: SocketsScreen,
 };
 
 /** Экран каркаса для раздела; `null` — раздел показывает старый код. */

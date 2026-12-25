@@ -33,7 +33,6 @@ export const remoteOperationLabels = {
   container_exec: "Preparing the container shell…",
   get_logs: "Fetching the latest logs…",
   get_log_files: "Discovering log files…",
-  get_ports: "Reading network connections…",
   list_remote_folder: "Browsing the remote folder…",
   create_remote_folder: "Creating the folder…",
   create_remote_file: "Creating the file…",
@@ -85,6 +84,8 @@ export const remoteOperationLabels = {
   get_security_snapshot: "Checking updates and security status…",
   run_quick_action: "Running the server action…",
   run_saved_command: "Running the saved command…",
+  read_sockets: "Reading ports and connections…",
+  read_socket_owners: "Reading the programs of open ports…",
 } as const satisfies Record<RemoteCommand, string>;
 
 /**

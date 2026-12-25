@@ -10,6 +10,7 @@ import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
+import { useServices } from "@/features/services/store";
 import { legacy, onConnectionClosed, onOpenFolder, onServerSaved, useLegacy } from "@/legacy/bridge";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerProfile } from "@/shared/api/models";
@@ -115,6 +116,9 @@ export const useWorkspace = defineStore("workspace", () => {
     else if (inside.kind === "containers") {
       useContainers().setFilter(serverId, "all");
       useContainers().search(serverId, "containers", inside.query);
+    } else if (inside.kind === "services") {
+      useServices().setFilter(serverId, "all");
+      useServices().search(serverId, inside.query);
     }
   }
 

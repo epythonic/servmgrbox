@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectLegacy, legacy, publish, reportConnectionClosed, reportOpenFolder, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
+import { useServices } from "@/features/services/store";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
@@ -112,6 +113,11 @@ describe("workspace", () => {
     expect(commands.show).not.toHaveBeenCalled();
   });
 
+  it("opens a tab with the ports saved by an earlier version", async () => {
+    const workspace = await start({ tabs: [{ serverId: "a", section: "sockets" }], activeServerId: "a" });
+    expect(workspace.active?.section).toBe("sockets");
+  });
+
   it("opens an unknown section on the overview", async () => {
     const workspace = await start({ tabs: [{ serverId: "a", section: "holograms" }], activeServerId: "a" });
     expect(workspace.active?.section).toBe("overview");
@@ -195,6 +201,9 @@ describe("workspace", () => {
     expect(useContainers().stateOf("a")).toMatchObject({ filter: "all", lists: { containers: { query: "shop" } } });
     workspace.openSection("files", { kind: "folder", path: "/srv/shop" });
     expect(useFiles().stateOf("a").path).toBe("/srv/shop");
+    useServices().setFilter("a", "failed");
+    workspace.openSection("services", { kind: "services", query: "nginx.service" });
+    expect(useServices().stateOf("a")).toMatchObject({ filter: "all", query: "nginx.service" });
     const release = holdNavigation();
     workspace.openSection("containers", { kind: "containers", query: "other" });
     release();

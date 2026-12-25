@@ -104,7 +104,7 @@ echo "4. IPv6"
 if [ $six = yes ]; then
   look > /dev/null
   expect "a port on all addresses" "tcp 6 00000000000000000000000000000000 0" "$(waiting 5003)"
-  expect "a client over IPv4 belongs to it" yes "$(section peers | grep -q '^tcp 6 00000000000000000000000000000000 138B 0000000000000000FFFF0000' && echo yes)"
+  expect "a client over IPv4 belongs to it under its own address" yes "$(section peers | grep -q '^tcp 6 00000000000000000000000000000000 138B 0[19]00007F ' && echo yes)"
 else
   echo "  SKIPPED: this container has no IPv6"
 fi

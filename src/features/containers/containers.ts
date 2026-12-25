@@ -73,7 +73,7 @@ function rank(container: Container): number {
 /** Контейнеры, подходящие под поиск и отбор, по порядку показа. */
 export function visibleContainers(containers: readonly Container[], query: string, filter: ContainerFilter): Container[] {
   return containers
-    .filter((item) => fits(item, filter) && mentions(query, [item.name, item.image, item.project, item.id]))
+    .filter((item) => fits(item, filter) && mentions(query, [item.name, item.image, item.project, item.id, ...item.ports]))
     .sort((left, right) => rank(left) - rank(right) || left.name.localeCompare(right.name));
 }
 

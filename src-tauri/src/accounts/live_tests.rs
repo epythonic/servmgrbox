@@ -6,7 +6,7 @@
 use super::testing::{list as names, reason_of};
 use super::*;
 use crate::models::{
-    AccountGap, AccountProtection, LoginState, NewAccountPart, ServerProfile, ShellState,
+    AccountProtection, LoginState, NewAccountPart, RightsGap, ServerProfile, ShellState,
 };
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{firewalld_server, fw_server, Live};
@@ -296,7 +296,7 @@ fn live_a_user_without_root_sees_the_list_only() {
             matches!(
                 unknown,
                 AccountLogins::Unknown {
-                    reason: AccountGap::NeedsRoot,
+                    reason: RightsGap::NeedsRoot,
                     ..
                 }
             ),

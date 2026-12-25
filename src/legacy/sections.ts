@@ -12,14 +12,13 @@ export interface LegacyLocation {
 }
 
 /** Разделы, которые ещё показывает старый код. */
-type LegacySection = Exclude<SectionId, "overview" | "files" | "services" | "containers" | "images" | "volumes" | "container-networks" | "compose" | "cron" | "ssh-keys" | "firewall" | "users" | "packages">;
+type LegacySection = Exclude<SectionId, "overview" | "files" | "services" | "containers" | "images" | "volumes" | "container-networks" | "compose" | "cron" | "ssh-keys" | "firewall" | "users" | "packages" | "sockets">;
 
 const locations: Record<LegacySection, LegacyLocation> = {
   terminal: { view: "terminal" },
   processes: { view: "processes" },
   maintenance: { view: "administration", administrationTab: "actions" },
   disk: { view: "disk" },
-  sockets: { view: "network" },
   tunnels: { view: "tunnels" },
   security: { view: "administration", administrationTab: "security" },
   logs: { view: "logs" },

@@ -94,7 +94,6 @@ let diskVarLogLoading = false;
 let logContainers: string[] | null = null;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
-let ports: import("../shared/api/models").PortInfo[] = [];
 let administrationTab: AdministrationTab = "security";
 let securitySnapshot: SecuritySnapshot | null = null;
 let savedCommands: SavedCommand[] = [];
@@ -105,7 +104,6 @@ let editingTunnel: TunnelConfig | null = null;
 let commandResults: CommandResult[] = [];
 let shouldScrollToCommandResults = false;
 let processesHasMore = false;
-let portsHaveMore = false;
 let refreshTimer: number | undefined;
 let terminalTabs: TerminalTab[] = [];
 let activeTerminalTabId: string | null = null;
@@ -122,7 +120,6 @@ let renderedLocation = "";
 const viewScrollPositions = new Map<string, number>();
 
 const PROCESS_PAGE_SIZE = 100;
-const PORT_PAGE_SIZE = 150;
 const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
 
 function renderLogLineOptions(selected: number): string {
@@ -270,7 +267,6 @@ function clearRefreshTimer(): void {
 
 function resetPaginationState(): void {
   processesHasMore = false;
-  portsHaveMore = false;
 }
 
 function createLogViewer(target: LogTarget, lines: number): LogViewerState {
@@ -378,7 +374,6 @@ function renderConnectedContent(): string {
     processes: ["Processes", "See what is using the machine right now."],
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     logs: ["System logs", "The recent story behind what is happening."],
-    network: ["Network sockets", "Listening ports and active connections."],
     administration: ["Administration", "Security posture and maintenance."],
     commands: ["Saved commands", "Reusable commands for this server or your whole workspace."],
     tunnels: ["SSH tunnels", "Local, remote, and SOCKS5 forwarding managed by servmgrbox."],
@@ -398,7 +393,6 @@ function renderViewBody(): string {
     case "processes": return renderProcesses();
     case "disk": return renderDisk();
     case "logs": return renderLogs();
-    case "network": return renderNetwork();
     case "administration": return renderAdministration();
     case "commands": return renderCommands();
     case "tunnels": return renderTunnels();
@@ -633,13 +627,6 @@ function filteredLogs(viewer: LogViewerState): string {
 
 function countLogLines(value: string): number {
   return value ? value.replace(/\n$/, "").split("\n").length : 0;
-}
-
-function renderNetwork(): string {
-  const listening = ports.filter((port) => port.state.toLowerCase().includes("listen"));
-  const active = ports.filter((port) => !port.state.toLowerCase().includes("listen"));
-  const networkTool = activeCapabilities()?.networkTool ?? "network";
-  return `<section class="network-workspace"><div class="network-cards"><div class="network-stat"><span class="stat-icon coral">${icon("network")}</span><div><strong>${listening.length}</strong><span>listening sockets loaded</span></div></div><div class="network-stat"><span class="stat-icon sage">${icon("network")}</span><div><strong>${active.length}</strong><span>active connections loaded</span></div></div><div class="network-stat"><span class="stat-icon blue">${icon("shield")}</span><div><strong>${new Set(ports.map((port) => port.protocol)).size}</strong><span>protocols loaded</span></div></div></div><section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(networkTool)} network sockets</div><h2>${ports.length} ports & connections loaded</h2><p>Process mapping depends on the remote user's permissions.</p></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="table-scroll"><table><thead><tr><th>Protocol</th><th>State</th><th>Local address</th><th>Remote address</th><th>Process</th></tr></thead><tbody>${ports.length ? ports.map((port) => `<tr><td><span class="protocol-chip">${escapeHtml(port.protocol)}</span></td><td><span class="state-label ${port.state.toLowerCase().includes("listen") ? "good" : "muted"}">${escapeHtml(port.state)}</span></td><td class="mono">${escapeHtml(port.localAddress)}</td><td class="mono muted-text">${escapeHtml(port.remoteAddress)}</td><td><span class="process-inline">${escapeHtml(port.process || "—")}</span></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No sockets returned. Refresh after connecting.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(portsHaveMore, ports.length, "connections")}</section></section>`;
 }
 
 function renderAdministration(): string {
@@ -1135,7 +1122,6 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
     forgetAllConnections();
     processes = [];
     logContainers = null;
-    ports = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     resetPaginationState();
     errorMessage = "";
@@ -1167,7 +1153,6 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
     credentialStatus = { configured: false, unlocked: false };
     processes = [];
     logContainers = null;
-    ports = [];
     logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     resetPaginationState();
     errorMessage = "";
@@ -1319,7 +1304,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 function clearServerData(): void {
   processes = [];
   logContainers = null;
-  ports = [];
   discoveredLogFiles = [];
   diskSnapshot = null;
   diskVarLog = null;
@@ -1475,11 +1459,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         await loadLogViewer(logsViewer, false);
         break;
       }
-      case "network": {
-        const nextPorts = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: Math.max(PORT_PAGE_SIZE, ports.length) });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        ports = nextPorts.items; portsHaveMore = nextPorts.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 8_000); break;
-      }
       case "administration": await loadAdministrationTab(serverId, version); break;
       case "commands": {
         const nextCommands = await invokeCommand<SavedCommand[]>("get_saved_commands", { serverId });
@@ -1533,11 +1512,6 @@ async function loadMoreActiveView(): Promise<void> {
         const next = await invokeCommand<Page<ProcessInfo>>("get_processes", { serverId, offset: 0, limit: processes.length + PROCESS_PAGE_SIZE });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         processes = next.items; processesHasMore = next.hasMore; break;
-      }
-      case "network": {
-        const next = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        ports = next.items; portsHaveMore = next.hasMore; break;
       }
       default: return;
     }

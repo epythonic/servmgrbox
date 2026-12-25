@@ -29,11 +29,11 @@ mod overview;
 mod package_failure;
 mod packages;
 mod paging;
-mod ports;
 mod processes;
 mod remote_write;
 mod script_output;
 mod services;
+mod sockets;
 mod ssh;
 mod storage;
 mod sudo;
@@ -1611,19 +1611,31 @@ fn close_log_stream(state: State<'_, AppState>, session_id: String) -> Result<()
     Ok(log_stream::close(&state.log_streams, &session_id)?)
 }
 
+/// Открытые порты и соединения сервера. Root не нужен.
 #[tauri::command(async)]
-fn get_ports(
+fn read_sockets(
     state: State<'_, AppState>,
     server_id: String,
-    offset: usize,
-    limit: usize,
     operation_id: Option<String>,
-) -> Result<Page<PortInfo>, AppError> {
-    Ok(ports::ports(
+) -> Result<SocketList, AppError> {
+    Ok(sockets::list(
         &state.store,
         &server_id,
-        offset,
-        limit,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Программы открытых портов, прочитанные от root; без него — «неизвестно» с
+/// причиной.
+#[tauri::command(async)]
+fn read_socket_owners(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<SocketOwners, AppError> {
+    Ok(sockets::owners(
+        &state.store,
+        &server_id,
         operation_id.as_deref(),
     )?)
 }
@@ -2343,7 +2355,8 @@ pub fn run() {
             get_log_files,
             start_log_stream,
             close_log_stream,
-            get_ports,
+            read_sockets,
+            read_socket_owners,
             read_remote_file,
             write_remote_file,
             list_remote_folder,

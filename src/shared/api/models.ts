@@ -66,7 +66,6 @@ export interface ServerCapabilities {
   docker: boolean;
   podman: boolean;
   sudo: boolean;
-  networkTool: string | null;
   journalctl: boolean;
   logread: boolean;
   cron: boolean;
@@ -684,14 +683,90 @@ export interface ComposeFailure {
   project: ComposeProject | null;
 }
 
-export interface PortInfo {
-  protocol: string;
-  state: string;
-  localAddress: string;
-  remoteAddress: string;
-  process: string;
-  pid?: number;
+/** Протокол открытого порта или соединения. */
+export type SocketProtocol = "tcp" | "udp";
+
+/** На каких адресах ждёт порт: только сам сервер, один адрес или все. Пускает ли файрвол, отсюда не видно. */
+export type ListenScope = "loopback" | "address" | "all";
+
+/** Состояние соединения TCP. */
+export type SocketState = "established" | "synSent" | "synReceived" | "finWait1" | "finWait2" | "timeWait" | "closeWait" | "lastAck" | "closing" | "closed";
+
+/** Соединения с одним удалённым адресом, сложенные вместе. */
+export interface SocketPeer {
+  protocol: SocketProtocol;
+  address: string;
+  /** Удалённый порт; у клиентов открытого порта он случайный и не назван. */
+  port: number | null;
+  count: number;
+  states: { state: SocketState; count: number }[];
 }
+
+/** Полный счёт соединений, даже если адреса перечислены не все. */
+export interface SocketCount {
+  active: number;
+  opening: number;
+  closing: number;
+  /** Число разных удалённых адресов. */
+  addresses: number;
+}
+
+/** Контейнер, которому принадлежит порт. */
+export interface SocketContainer {
+  engine: "docker" | "podman";
+  /** Начало идентификатора; известно, если контейнер живёт в сети сервера. */
+  id: string | null;
+  /** Порт внутри контейнера; известен, если порт опубликовал Docker. */
+  port: number | null;
+}
+
+/** Открытый порт на одном адресе. */
+export interface Listener {
+  protocol: SocketProtocol;
+  address: string;
+  port: number;
+  scope: ListenScope;
+  /** Принимает ли порт на `::` и IPv4; `null` — узнать не удалось. */
+  alsoIpv4: boolean | null;
+  /** Номер сокета в ядре: пока порт открыт, он не меняется. */
+  socket: string;
+  owner: { id: number; name: string | null };
+  /** Служба или сокет systemd. */
+  unit: string | null;
+  container: SocketContainer | null;
+  total: SocketCount;
+  /** Самые частые адреса; все посчитаны в `total`. */
+  peers: SocketPeer[];
+}
+
+/** Программа, которая держит открытый порт. */
+export interface SocketProgram {
+  socket: string;
+  name: string;
+  /** Процессы программы: один и тот же может держать несколько сокетов порта. */
+  pids: number[];
+  unit: string | null;
+  container: SocketContainer | null;
+}
+
+/** Открытые порты и соединения сервера. */
+export interface SocketList {
+  listeners: Listener[];
+  /** Куда подключается сам сервер; самые частые первыми. */
+  outgoing: SocketPeer[];
+  outgoingTotal: SocketCount;
+  /** Программы, которые видит пользователь соединения. */
+  programs: SocketProgram[];
+  /** Читал root: других программ уже не узнать. */
+  allPrograms: boolean;
+  /** Порт, через который подключено приложение. */
+  sshPort: number | null;
+}
+
+/** Программы открытых портов, прочитанные от root. */
+export type SocketOwners =
+  | { status: "read"; programs: SocketProgram[] }
+  | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected"; detail: string };
 
 export interface TerminalStarted {
   sessionId: string;

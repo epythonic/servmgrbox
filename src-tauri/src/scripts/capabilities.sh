@@ -25,7 +25,7 @@ printf '\n'
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   printf 'command\tsystemctl\n'
 fi
-for name in docker podman sudo ss netstat journalctl crontab; do
+for name in docker podman sudo journalctl crontab; do
   if command -v "$name" >/dev/null 2>&1; then printf 'command\t%s\n' "$name"; fi
 done
 printf 'root\t'

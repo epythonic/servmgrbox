@@ -462,8 +462,8 @@
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_ports = () => { throw error; };
-      await openSection("sockets");
+      fake.next.get_processes = () => { throw error; };
+      await openSection("processes");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -483,11 +483,11 @@
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_ports = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_processes = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => $(".network-workspace"), "the list of ports");
+    await until(() => text(".table-panel").includes("processes loaded"), "the list of processes");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -495,7 +495,7 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_ports = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_processes = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
@@ -750,12 +750,12 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_ports");
-    fake.next.get_ports = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("sockets");
+    fake.hold("get_processes");
+    fake.next.get_processes = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("processes");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_ports");
+    fake.release("get_processes");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
@@ -1106,8 +1106,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_ports = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("sockets");
+    fake.next.get_processes = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("processes");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -1369,10 +1369,10 @@
     await pause(100);
     check("overview: after the answer the overview is still there and reports no failure", page.count('[data-overview="cpu"]') === 1 && page.count('[data-overview="stale"]') === 0 && page.count(".screen[inert]") === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
 
-    // В старый раздел и обратно: подключение и история на месте, а пока обзора нет на экране, он не читается.
+    // В другой раздел и обратно: подключение и история на месте, а пока обзора нет на экране, он не читается.
     const connects = server.argsOf("connect_server").length;
     await page.click('[data-overview="open-ports"]');
-    await until(() => page.count('[data-section="sockets"][aria-selected=true]') === 1 && server.argsOf("get_ports").length === 1, "the ports section");
+    await until(() => page.count('[data-section="sockets"][aria-selected=true]') === 1 && server.argsOf("read_sockets").length === 1, "the ports section");
     check("overview: the link to the ports opens the section through the shell", page.count(".overview") === 0);
     const away = reads();
     await pause(5600);
@@ -3658,8 +3658,156 @@
     page.close();
   }
 
+  /**
+   * Порты и соединения: слова об адресах, чей порт, программы без root и с ним,
+   * клиенты, переходы, закрывшийся порт и чьи это данные.
+   */
+  async function socketsScenarios() {
+    const page = await openFrame("sockets", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-sockets="${name}"]`;
+    const row = (port) => `[data-sockets-row="${port}"]`;
+    const cell = (port, what) => page.text(`${row(port)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const fact = (name) => page.text(`[data-sockets-fact="${name}"]`);
+    const shown = () => page.texts(`[data-sockets-row] ${at("name")} .text`).join();
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const pick = async (port) => { if (page.text(at("selected")) !== port) await page.click(row(port)); };
+    const asks = () => server.argsOf("read_socket_owners").length;
+    const socketRemoved = (port) => { server.sockets.listeners = server.sockets.listeners.filter((listener) => listener.port !== port); };
+
+    // Первое чтение не удалось: это не «портов нет».
+    server.next.read_sockets = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("sockets: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    server.hold("read_socket_owners");
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the ports");
+    await pause(60);
+    check("sockets: the ports are shown before the programs are known", cell("80 TCP", "program") === "nginx.service" && cell("5432 TCP", "program") === "reading…", cell("5432 TCP", "program"));
+    server.release("read_socket_owners");
+    await calm();
+
+    // Кто ждёт и на каких адресах.
+    check("sockets: a port on two addresses is one row and nothing is lost", shown() === "22 TCP,80 TCP,5432 TCP,5353 UDP,7777 TCP,8080 TCP,9000 TCP", shown());
+    check("sockets: the summary counts the ports and mentions the firewall", page.text(at("headline")).includes("7 ports are open") && page.text(at("headline")).includes("6 wait not only") && page.text(at("firewall-note")).includes("firewall"), page.text(at("headline")));
+    check("sockets: both directions are counted in full", page.text(at("totals")).includes("1,202 to the server, 7 from it"), page.text(at("totals")));
+    check("sockets: the addresses are told in words", cell("22 TCP", "scope") === "All addresses" && cell("80 TCP", "scope") === "All IPv4 addresses" && cell("5432 TCP", "scope") === "Only the server itself", cell("80 TCP", "scope"));
+    check("sockets: what is not known about IPv4 is not denied", cell("7777 TCP", "scope") === "All IPv6 addresses, perhaps IPv4 too", cell("7777 TCP", "scope"));
+    const long = "fd12:3456:789a:bcde:f012:3456:789a:bcde";
+    check("sockets: a long address is whole", cell("9000 TCP", "scope") === long, cell("9000 TCP", "scope"));
+    check("sockets: a strange program name is plain text", cell("9000 TCP", "program") === '<b>my</b> "odd) app' && page.count(`${row("9000 TCP")} b`) === 0, cell("9000 TCP", "program"));
+    check("sockets: the port of the app and the port of a container are marked", page.count(`${row("22 TCP")} ${at("own")}`) === 1 && page.count(at("own")) === 1 && page.count(`${row("8080 TCP")} ${at("container")}`) === 1);
+    check("sockets: a program the server did not name is not left empty", cell("5353 UDP", "program") === "the server did not say" && cell("5353 UDP", "owner") === "110", cell("5353 UDP", "program"));
+
+    // Сведения о порте.
+    await pick("80 TCP");
+    check("sockets: the details name the program, its processes and the unit", fact("program").includes("nginx (3 processes)") && fact("unit") === "nginx.service", fact("program"));
+    check("sockets: the connections are complete and the closing ones are apart", fact("connections") === "1,200 active, 3 opening; from 300 addresses", fact("connections"));
+    check("sockets: the busiest address is first and the rest is counted", page.attr("[data-sockets-peer]", "data-sockets-peer") === "198.51.100.20" && page.text(at("rest")).startsWith("403 more"), page.text(at("rest")));
+    await pick("22 TCP");
+    check("sockets: the port of the app says so", page.text(at("own-note")).includes("connected through this port") && fact("addresses") === "0.0.0.0, ::" && fact("connections").includes("1 closing"), fact("connections"));
+    await pick("7777 TCP");
+    check("sockets: a socket of systemd is not called a service", fact("unit").includes("late.socket: systemd waits") && page.count(at("open-service")) === 0, fact("unit"));
+    await pick("5432 TCP");
+    check("sockets: a port of the server itself is told so", fact("scope").includes("cannot be reached from the network") && fact("connections") === "none", fact("scope"));
+
+    // Поиск и отбор сервер не спрашивают.
+    const reads = server.argsOf("read_sockets").length;
+    await page.fill(at("search"), "80");
+    check("sockets: the exact port comes first", shown() === "80 TCP,8080 TCP", shown());
+    await page.fill(at("search"), "zzz");
+    check("sockets: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+    await page.click(at("wide-only"));
+    check("sockets: the ports of the server itself can be left out", !shown().includes("5432") && shown().split(",").length === 6 && server.argsOf("read_sockets").length === reads, shown());
+    await page.click(at("wide-only"));
+
+    // Исходящие — отдельным списком.
+    await page.click('[data-sockets-tab="outgoing"]');
+    check("sockets: outgoing connections are apart, with what is not listed", page.texts("[data-sockets-peer] code").join() === "10.0.0.3:5432,[fd00::53]:53" && page.text(at("rest")).startsWith("2 more"), page.text(at("rest")));
+    await page.fill(at("search"), ":53");
+    check("sockets: the search of the other list is its own", page.texts("[data-sockets-peer] code").join() === "[fd00::53]:53", page.texts("[data-sockets-peer] code").join());
+    await page.click('[data-sockets-tab="ports"]');
+    check("sockets: and does not touch the ports", page.value(at("search")) === "" && shown().split(",").length === 7, shown());
+
+    // Root спрашивается о новом порте, а не каждый раз; закрывшийся порт назван.
+    const before = asks();
+    await page.wake();
+    await calm();
+    await page.wake();
+    await calm();
+    check("sockets: root is not asked again while the ports are the same", asks() === before && server.argsOf("read_sockets").length > reads, `${asks() - before}`);
+    server.sockets.listeners.push(server.listener("0.0.0.0", 8000));
+    server.socketOwners.programs.push({ socket: "tcp 0.0.0.0 8000", name: "python3", pids: [900], unit: null, container: null });
+    await page.wake();
+    await until(() => cell("8000 TCP", "program") === "python3", "the program of the new port");
+    check("sockets: a new port appears by itself with its program", asks() === before + 1, `${asks() - before}`);
+    await pick("8000 TCP");
+    socketRemoved(8000);
+    await page.wake();
+    await until(() => page.count(at("closed")) === 1, "the closed port");
+    check("sockets: a port that closed is called closed and shows no old connections", page.text(at("closed")).includes("Port 8000 TCP is no longer open") && page.count(at("selection")) === 0, page.text(at("closed")));
+    await page.click(at("clear"));
+
+    // Сбой обновления: показанное остаётся.
+    server.next.read_sockets = () => { throw { kind: "message", message: "timed out" }; };
+    await refresh();
+    check("sockets: a failed refresh keeps the ports and says when they were read", page.count(at("stale")) === 1 && shown().split(",").length === 7, page.text(at("stale")));
+
+    // Отказ sudo: порты на месте, причина названа, сам не повторяется.
+    server.socketOwners = { status: "unknown", reason: "passwordRejected", detail: "" };
+    await refresh();
+    check("sockets: without root the ports stay and the reason is told", page.text(at("gap")).includes("sudo did not accept") && cell("5432 TCP", "program") === "only root can see it" && cell("80 TCP", "program") === "nginx.service", page.text(at("gap")));
+    const refused = asks();
+    server.sockets.listeners.push(server.listener("0.0.0.0", 8001));
+    await page.wake();
+    await calm();
+    check("sockets: a refused sudo is not repeated by itself", asks() === refused && shown().includes("8001"), `${asks() - refused}`);
+    server.socketOwners = { status: "read", programs: [{ socket: "tcp 0.0.0.0 8001", name: "python3", pids: [901], unit: null, container: null }] };
+    await page.click(at("gap-again"));
+    await calm();
+    check("sockets: the user can ask again", page.count(at("gap")) === 0 && cell("8001 TCP", "program") === "python3", cell("8001 TCP", "program"));
+
+    // Переходы: контейнер по порту, служба по имени, файрвол.
+    await pick("8080 TCP");
+    check("sockets: the port of a container says where it leads", fact("container") === "Docker, port 80 inside the container", fact("container"));
+    await page.click(at("open-container"));
+    await until(() => page.count("[data-containers-row]") > 0, "the containers");
+    await calm();
+    check("sockets: the container of the port is found by the port", page.count("[data-containers-row]") === 1 && page.text("[data-containers-row]").includes("shop-web-1"), String(page.count("[data-containers-row]")));
+    await page.click('[data-section="sockets"]');
+    await calm();
+    await pick("80 TCP");
+    await page.click(at("open-service"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    await calm();
+    check("sockets: the service is opened by its name", page.value('[data-services="search"]') === "nginx.service", page.value('[data-services="search"]'));
+    await page.click('[data-section="sockets"]');
+    await calm();
+    await page.click(at("open-firewall"));
+    check("sockets: the firewall is one step away", page.count('[data-section="firewall"][aria-selected=true]') === 1);
+    await page.click('[data-section="sockets"]');
+    await calm();
+    check("sockets: the choice is kept on return", page.text(at("selected")) === "80 TCP", page.text(at("selected")));
+
+    // Две вкладки: опоздавший ответ одного сервера не показан под именем другого.
+    server.hold("read_sockets");
+    server.next.read_sockets = () => ({ ...structuredClone(server.sockets), listeners: [server.listener("0.0.0.0", 6666)] });
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("read_sockets");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-sockets-server="s2"]') === 1 && page.count(at("table")) === 1, "the ports of the second server");
+    await calm();
+    check("sockets: the second server starts afresh and shows only its own ports", !shown().includes("6666") && page.count(at("selection")) === 0 && page.value(at("search")) === "", shown());
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

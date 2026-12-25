@@ -3,7 +3,7 @@
 //! настоящими соединениями (таблица в `openspec`, изменение `users-screen`).
 
 use super::server::Server;
-use crate::models::{AccountGap, AccountLogin, AccountLogins, LoginState};
+use crate::models::{AccountLogin, AccountLogins, LoginState, RightsGap};
 use crate::script_output::{new_mark, sections};
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
 use chrono::{Days, NaiveDate};
@@ -120,9 +120,9 @@ pub(super) fn read(server: &mut Server) -> Result<AccountLogins, String> {
         None => Ok(AccountLogins::Read {
             logins: server.logins()?,
         }),
-        Some(RootGap::NeedsRoot(detail)) => unknown(AccountGap::NeedsRoot, detail),
-        Some(RootGap::PasswordMissing) => unknown(AccountGap::PasswordMissing, String::new()),
-        Some(RootGap::PasswordRejected) => unknown(AccountGap::PasswordRejected, String::new()),
+        Some(RootGap::NeedsRoot(detail)) => unknown(RightsGap::NeedsRoot, detail),
+        Some(RootGap::PasswordMissing) => unknown(RightsGap::PasswordMissing, String::new()),
+        Some(RootGap::PasswordRejected) => unknown(RightsGap::PasswordRejected, String::new()),
     }
 }
 

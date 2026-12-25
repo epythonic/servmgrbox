@@ -70,6 +70,8 @@ folded=$(awk '
     next
   }
   waits { next }
+  # Клиент IPv4 на сокете IPv6: тот же узел, что и на сокете IPv4.
+  substr(there[1], 1, 24) ~ /^0000000000000000(FFFF0000|0000FFFF)$/ { there[1] = substr(there[1], 25) }
   {
     whose = protocol " " family " " here[1] " " here[2]
     port = "-"

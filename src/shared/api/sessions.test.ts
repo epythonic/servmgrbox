@@ -16,7 +16,7 @@ async function load() {
   return { ...sessions, OperationCancelledError };
 }
 
-const capabilities: ServerCapabilities = { distro: "Alpine Linux v3.21", packageManager: "apk", initSystem: null, systemd: false, docker: false, podman: false, sudo: false, networkTool: "ss", journalctl: false, logread: true, cron: true, architecture: "x86_64", coreutilsVariant: "BusyBox", root: true };
+const capabilities: ServerCapabilities = { distro: "Alpine Linux v3.21", packageManager: "apk", initSystem: null, systemd: false, docker: false, podman: false, sudo: false, journalctl: false, logread: true, cron: true, architecture: "x86_64", coreutilsVariant: "BusyBox", root: true };
 
 /** Ответ бэкенда на подключение, которым управляет тест. */
 function heldConnection() {

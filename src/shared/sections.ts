@@ -8,7 +8,7 @@ import type { ServerCapabilities } from "./api/models";
 import type { IconName } from "./ui/icon-paths";
 
 /** Чего может не быть на сервере, чтобы раздел работал. */
-export type Requirement = "systemd" | "cron" | "packageManager" | "containers" | "networkTool";
+export type Requirement = "systemd" | "cron" | "packageManager" | "containers";
 
 /** Описание раздела: значок и то, без чего он не открывается. */
 interface SectionDefinition {
@@ -32,7 +32,7 @@ export const sections = {
   volumes: { icon: "drum", needs: "containers" },
   "container-networks": { icon: "network", needs: "containers" },
   compose: { icon: "stack", needs: "containers" },
-  sockets: { icon: "network", needs: "networkTool" },
+  sockets: { icon: "network" },
   firewall: { icon: "shield" },
   tunnels: { icon: "tunnel" },
   users: { icon: "users" },
@@ -58,6 +58,8 @@ export type SectionTarget =
   | { kind: "composeLogs"; project: string; service?: string }
   /** Список контейнеров, в котором уже набран поиск. */
   | { kind: "containers"; query: string }
+  /** Список служб, в котором уже набран поиск. */
+  | { kind: "services"; query: string }
   /** Папка сервера в разделе «Файлы»; `entry` — имя записи, которую в ней должно быть видно, даже скрытую. */
   | { kind: "folder"; path: string; entry?: string };
 
@@ -104,7 +106,6 @@ const available: Record<Requirement, (capabilities: ServerCapabilities) => boole
   cron: (capabilities) => capabilities.cron,
   packageManager: (capabilities) => capabilities.packageManager === "apt-get" || capabilities.packageManager === "apk",
   containers: (capabilities) => capabilities.docker || capabilities.podman,
-  networkTool: (capabilities) => Boolean(capabilities.networkTool),
 };
 
 /**

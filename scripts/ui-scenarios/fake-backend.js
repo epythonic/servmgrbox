@@ -78,6 +78,9 @@
     repository: [],
     /** Что уйдёт вместе с пакетом, по имени. */
     needs: {},
+    /** Порты и соединения «сервера» и программы, которые видит только root. */
+    sockets: { listeners: [], outgoing: [], outgoingTotal: { active: 0, opening: 0, closing: 0, addresses: 0 }, programs: [], allPrograms: false, sshPort: 22 },
+    socketOwners: { status: "read", programs: [] },
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
     settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
@@ -92,7 +95,7 @@
     /** Сохранённые серверы. */
     servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
     /** Возможности «сервера»: они приходят с подключением. */
-    capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
+    capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     /**
      * Обзор «сервера». Сценарий меняет поля, чтобы показать сервер, который
      * чего-то не сообщил; `overviewOf[serverId]` задаёт отличия одного сервера.
@@ -188,6 +191,37 @@
       ];
       fake.repository = [["nginx", "Web server"], ["nginx-doc", "Documentation"], ["jq", "JSON processor"], ["exim4", "Mail server"]].map(([name, description]) => ({ name, description }));
       fake.needs = { libssl3: ["curl", "nginx"] };
+    },
+    /** Порты, с которыми бывает всякое: служба, база, контейнер, сокет systemd, чужая программа. */
+    sockets: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "sockets" }, { serverId: "s2", section: "sockets" }], activeServerId: "s1" };
+      const clients = (address, count, states) => ({ protocol: "tcp", address, port: null, count, states });
+      fake.sockets.listeners = [
+        fake.listener("0.0.0.0", 22, { unit: "ssh.service", total: { active: 2, opening: 0, closing: 1, addresses: 2 }, peers: [clients("10.0.0.1", 2, [{ state: "established", count: 1 }, { state: "timeWait", count: 1 }]), clients("192.0.2.7", 1, [{ state: "established", count: 1 }])] }),
+        fake.listener("::", 22, { unit: "ssh.service" }),
+        fake.listener("0.0.0.0", 80, { unit: "nginx.service", total: { active: 1200, opening: 3, closing: 0, addresses: 300 }, peers: [clients("198.51.100.20", 700, [{ state: "established", count: 700 }]), clients("198.51.100.21", 100, [{ state: "established", count: 97 }, { state: "synReceived", count: 3 }])] }),
+        fake.listener("127.0.0.1", 5432, { owner: { id: 999, name: "postgres" } }),
+        fake.listener("0.0.0.0", 5353, { protocol: "udp", owner: { id: 110, name: null } }),
+        fake.listener("::", 7777, { unit: "late.socket", alsoIpv4: null }),
+        fake.listener("0.0.0.0", 8080, { container: { engine: "docker", id: null, port: 80 } }),
+        fake.listener("fd12:3456:789a:bcde:f012:3456:789a:bcde", 9000, { owner: { id: 1000, name: "admin" } }),
+      ];
+      fake.sockets.programs = [{ socket: "tcp fd12:3456:789a:bcde:f012:3456:789a:bcde 9000", name: "<b>my</b> \"odd) app", pids: [500], unit: null, container: null }];
+      fake.sockets.outgoing = [{ protocol: "tcp", address: "10.0.0.3", port: 5432, count: 4, states: [{ state: "established", count: 4 }] }, { protocol: "udp", address: "fd00::53", port: 53, count: 1, states: [{ state: "established", count: 1 }] }];
+      fake.sockets.outgoingTotal = { active: 7, opening: 0, closing: 0, addresses: 4 };
+      const owner = (socket, name, pids, unit = null) => ({ socket, name, pids, unit, container: null });
+      fake.socketOwners.programs = [
+        owner("tcp 0.0.0.0 22", "sshd", [70], "ssh.service"), owner("tcp :: 22", "sshd", [70], "ssh.service"), owner("tcp 0.0.0.0 80", "nginx", [80, 81, 82], "nginx.service"),
+        owner("tcp 127.0.0.1 5432", "postgres", [99]), owner("tcp :: 7777", "systemd", [1]), owner("tcp 0.0.0.0 8080", "docker-proxy", [88], "docker.service"),
+      ];
+      fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other" }];
+    },
+    /** Сотни портов и адресов: по ним видно, что прокручивается. */
+    manySockets: () => {
+      seeds.sockets();
+      fake.sockets.listeners.push(...Array.from({ length: 700 }, (_, index) => fake.listener("0.0.0.0", 20_000 + index, { owner: { id: 1000, name: "admin" } })));
+      fake.sockets.listeners[0].peers = Array.from({ length: 200 }, (_, index) => ({ protocol: "tcp", address: `10.9.${index}.7`, port: null, count: 1, states: [{ state: "established", count: 1 }] }));
+      fake.sockets.listeners[0].total = { active: 230, opening: 0, closing: 0, addresses: 230 };
     },
     /** Две тысячи пакетов: по ним видно, не запаздывает ли список. */
     manyPackages: () => {
@@ -374,6 +408,12 @@
   };
   /** Отказ в действии с учётной записью: код причины и то, к чему он относится. */
   fake.packageFailure = (reason, names = [], detail = "") => ({ kind: "packageFailed", reason, names, detail });
+  /** Открытый порт с соединениями; чего не сказано, то обычное. */
+  fake.listener = (address, port, change = {}) => {
+    const protocol = change.protocol ?? "tcp";
+    const scope = ["0.0.0.0", "::"].includes(address) ? "all" : address.startsWith("127.") ? "loopback" : "address";
+    return { protocol, address, port, scope, alsoIpv4: false, socket: `${protocol} ${address} ${port}`, owner: { id: 0, name: "root" }, unit: null, container: null, total: { active: 0, opening: 0, closing: 0, addresses: 0 }, peers: [], ...change };
+  };
   /** Установленный пакет «сервера». */
   fake.package = (name, description, change = {}) => ({ name, version: "1.0", architecture: "all", description, held: false, upgrade: null, ...change });
   /** План изменения: как настоящий, он называет всех, кого заденет. */
@@ -729,7 +769,9 @@
       if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
       return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
     },
-    get_ports: () => ({ items: [{ protocol: "tcp", state: "LISTEN", localAddress: "0.0.0.0:22", remoteAddress: "0.0.0.0:*", process: "sshd", pid: 1 }], hasMore: false }),
+    get_processes: () => ({ items: [{ pid: 1, user: "root", cpuPercent: 0.1, memoryPercent: 0.2, rssBytes: 1048576, runtimeSeconds: 60, command: "init" }], hasMore: false }),
+    read_sockets: () => structuredClone(fake.sockets),
+    read_socket_owners: () => structuredClone(fake.socketOwners),
     read_packages: () => structuredClone(fake.packages),
     search_packages: ({ query }) => ({ packages: fake.repository.filter(({ name }) => name.includes(query)), more: false }),
     read_package: ({ name }) => ({ version: "1.0", description: `All about ${name}`, homepage: `https://example.com/${name}`, installedBytes: 1048576, depends: ["libc6"] }),

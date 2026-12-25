@@ -2033,7 +2033,6 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
     let mut docker = false;
     let mut podman = false;
     let mut sudo = false;
-    let mut network_tool = None;
     let mut journalctl = false;
     let mut logread = false;
     let mut cron = false;
@@ -2054,9 +2053,6 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
                 "docker" => docker = true,
                 "podman" => podman = true,
                 "sudo" => sudo = true,
-                "ss" | "netstat" if network_tool.is_none() => {
-                    network_tool = Some(value.trim().to_string())
-                }
                 "journalctl" => journalctl = true,
                 "crontab" => cron = true,
                 _ => {}
@@ -2082,7 +2078,6 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
         docker,
         podman,
         sudo,
-        network_tool,
         journalctl,
         logread,
         cron,
@@ -2139,7 +2134,7 @@ mod tests {
     /// Вывод пробы возможностей на Debian с systemd и Docker.
     #[test]
     fn capabilities_are_read_from_the_probe() {
-        let probe = "distro\tDebian GNU/Linux 12 (bookworm)\narchitecture\tx86_64\ncommand\tsystemctl\ncommand\tdocker\ncommand\tsudo\ncommand\tss\ncommand\tnetstat\ncommand\tjournalctl\ncommand\tcrontab\nroot\tfalse\nlogread\tfalse\ncoreutils\tGNU\npackageManager\tapt-get\n";
+        let probe = "distro\tDebian GNU/Linux 12 (bookworm)\narchitecture\tx86_64\ncommand\tsystemctl\ncommand\tdocker\ncommand\tsudo\ncommand\tjournalctl\ncommand\tcrontab\nroot\tfalse\nlogread\tfalse\ncoreutils\tGNU\npackageManager\tapt-get\n";
         let capabilities = parse_capabilities_probe(probe);
         assert_eq!(
             capabilities.distro.as_deref(),
@@ -2150,8 +2145,6 @@ mod tests {
         assert!(capabilities.journalctl && capabilities.cron);
         assert!(!capabilities.podman && !capabilities.root && !capabilities.logread);
         assert_eq!(capabilities.init_system.as_deref(), Some("systemd"));
-        // Из двух программ для портов берётся первая названная.
-        assert_eq!(capabilities.network_tool.as_deref(), Some("ss"));
         assert_eq!(capabilities.package_manager.as_deref(), Some("apt-get"));
         assert_eq!(capabilities.coreutils_variant, "GNU");
     }
@@ -2164,7 +2157,6 @@ mod tests {
         assert_eq!(capabilities.distro, None);
         assert_eq!(capabilities.architecture, None);
         assert_eq!(capabilities.package_manager, None);
-        assert_eq!(capabilities.network_tool, None);
         assert_eq!(capabilities.init_system, None);
         assert!(capabilities.root && !capabilities.systemd);
 
