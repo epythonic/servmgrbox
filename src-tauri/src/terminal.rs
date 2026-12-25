@@ -1,6 +1,7 @@
 use crate::models::{TerminalEvent, TerminalRequest, TerminalResize, TerminalStarted};
 use crate::ssh::{begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
+use crate::utf8_stream::{take_rest, take_text};
 use ssh2::{ErrorCode, ExtendedData};
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
@@ -398,45 +399,24 @@ fn reserve_input_bytes(pending: &AtomicUsize, length: usize) -> Result<(), Strin
     }
 }
 
+/// Отправляет интерфейсу полученный текст. Символ, пришедший не целиком, ждёт в
+/// `pending` следующей порции.
 fn emit_utf8_data(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>, data: &[u8]) {
     pending.extend_from_slice(data);
-    let mut output = String::new();
-    let mut consumed = 0;
-    loop {
-        match std::str::from_utf8(&pending[consumed..]) {
-            Ok(valid) => {
-                output.push_str(valid);
-                consumed = pending.len();
-                break;
-            }
-            Err(error) => {
-                let valid_end = consumed + error.valid_up_to();
-                output.push_str(
-                    std::str::from_utf8(&pending[consumed..valid_end]).unwrap_or_default(),
-                );
-                let Some(invalid_length) = error.error_len() else {
-                    consumed = valid_end;
-                    break;
-                };
-                output.push('\u{FFFD}');
-                consumed = valid_end + invalid_length;
-            }
-        }
-    }
-    pending.drain(..consumed);
+    let output = take_text(pending);
     if !output.is_empty() {
         emit_data(app, session_id, output);
     }
 }
 
+/// Отправляет остаток `pending` в конце сеанса.
 fn flush_utf8_data(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>) {
     if !pending.is_empty() {
-        let output = String::from_utf8_lossy(pending).into_owned();
-        pending.clear();
-        emit_data(app, session_id, output);
+        emit_data(app, session_id, take_rest(pending));
     }
 }
 
+/// Отправляет текст терминала событием.
 fn emit_data(app: &AppHandle, session_id: &str, data: String) {
     let _ = app.emit(
         "terminal-output",

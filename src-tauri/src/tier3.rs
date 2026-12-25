@@ -1,7 +1,6 @@
 use crate::models::*;
 use crate::ssh::{
-    bounded_output, command_error, with_client, with_long_work_client, LONG_COMMAND_TIMEOUT,
-    MAX_LOG_OUTPUT_BYTES,
+    command_error, with_client, with_long_work_client, LONG_COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
 };
 use crate::storage::Store;
 use crate::sudo::execute_privileged_long;
@@ -114,27 +113,5 @@ pub fn quick_action(
     };
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         execute_privileged_long(client, profile, store, command)
-    })
-}
-
-pub fn run_command(
-    store: &Store,
-    server_id: &str,
-    command: &str,
-    operation_id: Option<&str>,
-) -> Result<CommandResult, String> {
-    if command.trim().is_empty() || command.len() > 20_000 {
-        return Err("Enter a command no larger than 20 KB".to_string());
-    }
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let output = client.exec(command)?;
-        Ok(CommandResult {
-            server_id: server_id.to_string(),
-            server_name: profile.name.clone(),
-            stdout: bounded_output(output.stdout),
-            stderr: bounded_output(output.stderr),
-            exit_code: output.exit_code,
-            error: None,
-        })
     })
 }

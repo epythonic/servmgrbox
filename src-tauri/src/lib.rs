@@ -1,6 +1,7 @@
 mod account_failure;
 mod accounts;
 mod authorized_keys;
+mod command_failure;
 mod compose;
 mod compose_failure;
 mod compose_target;
@@ -32,6 +33,7 @@ mod packages;
 mod paging;
 mod processes;
 mod remote_write;
+mod saved_commands;
 mod script_output;
 mod services;
 mod sockets;
@@ -42,6 +44,7 @@ mod terminal;
 mod tier3;
 mod tunnel_failure;
 mod tunnels;
+mod utf8_stream;
 mod workspace;
 
 use log_stream::LogSessions;
@@ -129,6 +132,9 @@ pub(crate) enum AppError {
     PackageFailed(Box<package_failure::PackageFailure>),
     /// Отказ туннеля; причину назначило приложение.
     TunnelFailed(Box<tunnel_failure::TunnelFailure>),
+    /// Сохранённая команда не записана или не запускалась; причину назначило
+    /// приложение.
+    CommandFailed(command_failure::CommandFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -196,6 +202,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = tunnel_failure::TunnelFailure::parse(&value) {
             return AppError::TunnelFailed(Box::new(failure));
+        }
+        if let Some(failure) = command_failure::CommandFailure::parse(&value) {
+            return AppError::CommandFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1103,39 +1112,53 @@ fn run_quick_action(
     )?)
 }
 
+/// Сохранённые команды сервера вместе с общими для всех.
 #[tauri::command(async)]
 fn get_saved_commands(
     state: State<'_, AppState>,
-    server_id: Option<String>,
+    server_id: String,
 ) -> Result<Vec<SavedCommand>, AppError> {
-    Ok(state.store.list_saved_commands(server_id.as_deref())?)
+    Ok(state.store.list_saved_commands(&server_id)?)
 }
 
+/// Проверяет и сохраняет команду.
 #[tauri::command(async)]
 fn save_saved_command(
     state: State<'_, AppState>,
     input: SavedCommandInput,
 ) -> Result<SavedCommand, AppError> {
+    let input = saved_commands::check(&input).map_err(AppError::CommandFailed)?;
     Ok(state.store.save_saved_command(&input)?)
 }
 
+/// Удаляет сохранённую команду. Идущий запуск не прерывается.
 #[tauri::command(async)]
 fn delete_saved_command(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
     Ok(state.store.delete_saved_command(&id)?)
 }
 
+/// Выполняет на сервере текст команды, который видел пользователь, и отвечает,
+/// чем она закончилась. Вывод по ходу приходит событием `command-output`;
+/// отмена операции останавливает команду.
 #[tauri::command(async)]
 fn run_saved_command(
+    app: AppHandle,
     state: State<'_, AppState>,
     server_id: String,
     command: String,
+    as_root: bool,
     operation_id: Option<String>,
-) -> Result<CommandResult, AppError> {
-    Ok(tier3::run_command(
+) -> Result<CommandRun, AppError> {
+    Ok(saved_commands::run(
         &state.store,
         &server_id,
         &command,
+        as_root,
         operation_id.as_deref(),
+        // Потерянное событие ничего не портит: итог принесёт весь вывод.
+        &|output| {
+            let _ = app.emit("command-output", output);
+        },
     )?)
 }
 

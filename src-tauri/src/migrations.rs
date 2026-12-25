@@ -11,7 +11,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 type Step = fn(&Transaction) -> rusqlite::Result<()>;
 
 /// Шаги по порядку: первый даёт версию 1, второй версию 2 и так далее.
-const STEPS: &[Step] = &[create_profiles, add_workspace];
+const STEPS: &[Step] = &[create_profiles, add_workspace, mark_commands];
 
 /// Почему базу не удалось привести к нужной схеме.
 #[derive(Debug)]
@@ -161,6 +161,14 @@ fn add_workspace(transaction: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Версия 3: у сохранённой команды есть отметки «от root» и «спрашивать».
+fn mark_commands(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "ALTER TABLE saved_commands ADD COLUMN as_root INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE saved_commands ADD COLUMN ask INTEGER NOT NULL DEFAULT 0;",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +245,25 @@ mod tests {
             assert!(has_table(&connection, table).unwrap(), "{table}");
         }
         assert_eq!(count(&connection, "SELECT COUNT(*) FROM servers"), 1);
+    }
+
+    /// Команды, сохранённые раньше, остаются как были: не от root, без вопроса.
+    #[test]
+    fn old_commands_get_no_marks() {
+        let mut connection = first_release();
+        run(&mut connection, &STEPS[..2]).unwrap();
+        connection
+            .execute_batch("INSERT INTO saved_commands VALUES ('c1', NULL, 'Диск', 'df -h');")
+            .unwrap();
+        upgrade(&mut connection).unwrap();
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM saved_commands
+                 WHERE command = 'df -h' AND as_root = 0 AND ask = 0"
+            ),
+            1
+        );
     }
 
     /// Сломавшийся шаг отменяет и те, что выполнились до него.

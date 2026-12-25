@@ -332,13 +332,14 @@ impl Store {
         Ok(())
     }
 
+    /// Команды этого сервера и общие для всех, по имени.
     pub fn list_saved_commands(
         &self,
-        server_id: Option<&str>,
+        server_id: &str,
     ) -> Result<Vec<crate::models::SavedCommand>, String> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT id, server_id, name, command FROM saved_commands WHERE server_id IS NULL OR server_id = ?1 ORDER BY name COLLATE NOCASE"
+            "SELECT id, server_id, name, command, as_root, ask FROM saved_commands WHERE server_id IS NULL OR server_id = ?1 ORDER BY name COLLATE NOCASE"
         ).map_err(|error| format!("Could not read saved commands: {error}"))?;
         let rows = statement
             .query_map([server_id], |row| {
@@ -347,6 +348,8 @@ impl Store {
                     server_id: row.get(1)?,
                     name: row.get(2)?,
                     command: row.get(3)?,
+                    as_root: row.get(4)?,
+                    ask: row.get(5)?,
                 })
             })
             .map_err(|error| format!("Could not read saved commands: {error}"))?;
@@ -354,15 +357,11 @@ impl Store {
             .collect()
     }
 
+    /// Записывает команду; поля уже проверил `saved_commands::check`.
     pub fn save_saved_command(
         &self,
         input: &crate::models::SavedCommandInput,
     ) -> Result<crate::models::SavedCommand, String> {
-        let name = required(&input.name, "command name")?;
-        let command = required(&input.command, "command")?;
-        if command.len() > 20_000 {
-            return Err("Saved commands are limited to 20 KB".to_string());
-        }
         if let Some(server_id) = input.server_id.as_deref() {
             self.get_server(server_id)?;
         }
@@ -373,17 +372,20 @@ impl Store {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let connection = self.connection()?;
         connection.execute(
-            "INSERT INTO saved_commands(id, server_id, name, command) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, name=excluded.name, command=excluded.command",
-            params![id, input.server_id, name, command],
+            "INSERT INTO saved_commands(id, server_id, name, command, as_root, ask) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, name=excluded.name, command=excluded.command, as_root=excluded.as_root, ask=excluded.ask",
+            params![id, input.server_id, input.name, input.command, input.as_root, input.ask],
         ).map_err(|error| format!("Could not save command: {error}"))?;
         Ok(crate::models::SavedCommand {
             id,
             server_id: input.server_id.clone(),
-            name,
-            command,
+            name: input.name.clone(),
+            command: input.command.clone(),
+            as_root: input.as_root,
+            ask: input.ask,
         })
     }
 
+    /// Удаляет команду у всех серверов, где она видна.
     pub fn delete_saved_command(&self, id: &str) -> Result<(), String> {
         let connection = self.connection()?;
         connection

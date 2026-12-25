@@ -555,12 +555,9 @@ mod live_tests {
     fn live_the_journal_is_filtered() {
         let (live, id, _turn) = systemd_server();
         let mark = uuid::Uuid::new_v4().simple().to_string();
-        crate::tier3::run_command(
-            &live.store,
-            &id,
-            &format!("echo 'plain {mark} a.b' | systemd-cat -p info; echo 'broken {mark} axb' | systemd-cat -p err; journalctl --sync"),
-            None,
-        )
+        with_client(&live.store, &id, None, |client, _| {
+            client.exec_ok(&format!("echo 'plain {mark} a.b' | systemd-cat -p info; echo 'broken {mark} axb' | systemd-cat -p err; journalctl --sync"))
+        })
         .unwrap();
         let read = |fields: serde_json::Value| {
             let mut request = serde_json::json!({ "source": "system", "lines": 200 });

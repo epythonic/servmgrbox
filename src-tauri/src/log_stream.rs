@@ -9,6 +9,7 @@ use crate::models::{LogStreamEvent, LogStreamRequest, LogStreamStarted};
 use crate::ssh::{command_error, is_permission_error, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
 use crate::sudo::root_access;
+use crate::utf8_stream::{take_rest, take_text};
 use ssh2::{ErrorCode, ExtendedData};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -224,56 +225,27 @@ pub fn close_all(sessions: &LogSessions) {
 }
 
 /// Отправляет интерфейсу полученный текст. Символ, пришедший не целиком, ждёт в
-/// `pending` следующей порции; неверные байты заменяются.
+/// `pending` следующей порции.
 fn emit_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>, data: &[u8]) {
     pending.extend_from_slice(data);
-    let mut output = String::new();
-    let mut consumed = 0;
-    loop {
-        match std::str::from_utf8(&pending[consumed..]) {
-            Ok(valid) => {
-                output.push_str(valid);
-                consumed = pending.len();
-                break;
-            }
-            Err(error) => {
-                let valid_end = consumed + error.valid_up_to();
-                output.push_str(
-                    std::str::from_utf8(&pending[consumed..valid_end]).unwrap_or_default(),
-                );
-                let Some(invalid_length) = error.error_len() else {
-                    consumed = valid_end;
-                    break;
-                };
-                output.push('\u{FFFD}');
-                consumed = valid_end + invalid_length;
-            }
-        }
-    }
-    pending.drain(..consumed);
-    if !output.is_empty() {
-        let _ = app.emit(
-            "log-stream-output",
-            LogStreamEvent {
-                session_id: session_id.to_string(),
-                data: output,
-            },
-        );
-    }
+    emit_text(app, session_id, take_text(pending));
 }
 
 /// Отправляет остаток `pending` в конце просмотра.
 fn flush_utf8(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>) {
-    if pending.is_empty() {
+    emit_text(app, session_id, take_rest(pending));
+}
+
+/// Отправляет текст событием; пустой не отправляется.
+fn emit_text(app: &AppHandle, session_id: &str, data: String) {
+    if data.is_empty() {
         return;
     }
-    let output = String::from_utf8_lossy(pending).into_owned();
-    pending.clear();
     let _ = app.emit(
         "log-stream-output",
         LogStreamEvent {
             session_id: session_id.to_string(),
-            data: output,
+            data,
         },
     );
 }

@@ -345,9 +345,9 @@ fn live_a_connection_broken_while_sending_does_not_block_the_others() {
 const PASSES: u8 = 0;
 /// Данные не идут ни в одну сторону, но соединение не закрыто: так выглядит
 /// выдернутый кабель.
-const SILENT: u8 = 1;
+pub(crate) const SILENT: u8 = 1;
 /// Соединения закрыты, новые не принимаются: так выглядит перезагрузка.
-const CUT: u8 = 2;
+pub(crate) const CUT: u8 = 2;
 /// К серверу проходит 40 КБ в секунду: так выглядит узкий исходящий канал.
 const NARROW: u8 = 3;
 /// Новое соединение доходит до сервера через `LOGIN_DELAY`, прежние работают.
@@ -356,9 +356,9 @@ const LATE_LOGIN: u8 = 4;
 const LOGIN_DELAY: Duration = Duration::from_secs(18);
 
 /// Связь с сервером через посредника.
-struct Wire {
+pub(crate) struct Wire {
     /// Порт посредника.
-    port: u16,
+    pub(crate) port: u16,
     mood: Arc<std::sync::atomic::AtomicU8>,
     /// Сколько соединений он принял.
     accepted: Arc<AtomicUsize>,
@@ -366,7 +366,7 @@ struct Wire {
 
 impl Wire {
     /// Меняет обращение со связью.
-    fn set(&self, mood: u8) {
+    pub(crate) fn set(&self, mood: u8) {
         self.mood.store(mood, Ordering::SeqCst);
     }
 
@@ -377,7 +377,7 @@ impl Wire {
 }
 
 /// Посредник перед сервером, который умеет портить связь.
-fn middleman(server_port: u16) -> Wire {
+pub(crate) fn middleman(server_port: u16) -> Wire {
     /// Копирует данные в одну сторону, пока связь не оборвана.
     fn copy(
         mut from: TcpStream,

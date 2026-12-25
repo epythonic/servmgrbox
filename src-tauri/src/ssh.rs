@@ -73,6 +73,9 @@ pub(crate) const ACCOUNT_FAILED: &str = "ACCOUNT_FAILED:";
 pub(crate) const PACKAGE_FAILED: &str = "PACKAGE_FAILED:";
 /// Пометка отказа туннеля (`tunnel_failure::TunnelFailure`).
 pub(crate) const TUNNEL_FAILED: &str = "TUNNEL_FAILED:";
+/// Пометка отказа сохранить или запустить команду пользователя
+/// (`command_failure::CommandFailure`).
+pub(crate) const COMMAND_FAILED: &str = "COMMAND_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -751,6 +754,70 @@ impl SshClient {
         })
     }
 
+    /// Выполняет команду, отдавая её stdout и stderr по мере прихода. После
+    /// каждого чтения, в том числе пустого, `watch` решает, что делать дальше.
+    /// Срока ожидания и отмены здесь нет: за ними следит вызывающий.
+    ///
+    /// Канал открывает вызывающий: пока его нет, команда точно не отправлена.
+    /// Ввод остаётся открытым до конца. `Ok` — `watch` закончил сам или сервер
+    /// закрыл вывод; ошибка — связь оборвалась, и что стало с командой,
+    /// неизвестно.
+    pub(crate) fn exec_live(
+        &mut self,
+        mut channel: Channel,
+        command: &str,
+        input: &[u8],
+        mut watch: impl FnMut(&[u8], &[u8]) -> LiveStep,
+    ) -> Result<(), String> {
+        channel
+            .exec(command)
+            .map_err(|error| format!("Could not execute remote command: {error}"))?;
+        channel
+            .write_all(input)
+            .map_err(|error| format!("Could not send command input: {error}"))?;
+        let mut aside = channel.stderr();
+        let (mut output, mut complaint) = ([0u8; 32 * 1024], [0u8; 32 * 1024]);
+        let mut unsent: Vec<u8> = Vec::new();
+        self.set_nonblocking()?;
+        let result = loop {
+            // Конец вывода проверяется до чтения: после него новых данных нет.
+            let finished = channel.eof();
+            let sizes = read_available(&mut channel, &mut output)
+                .and_then(|size| Ok((size, read_available(&mut aside, &mut complaint)?)));
+            let (printed, said) = match sizes {
+                Ok(sizes) => sizes,
+                Err(error) => break Err(format!("Could not read remote output: {error}")),
+            };
+            match watch(&output[..printed], &complaint[..said]) {
+                LiveStep::Finish => break Ok(()),
+                LiveStep::Send(bytes) => unsent.extend_from_slice(bytes),
+                LiveStep::Wait => {}
+            }
+            if !unsent.is_empty() {
+                match channel.write(&unsent) {
+                    Ok(size) => {
+                        unsent.drain(..size);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    // Команда могла закончиться раньше, чем дошло слово.
+                    Err(_) => unsent.clear(),
+                }
+            }
+            if printed == 0 && said == 0 {
+                if finished {
+                    break Ok(());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        // Канал закрывается, пока сессия не ждёт: на сервере его могут держать
+        // процессы, оставшиеся в фоне.
+        drop(aside);
+        drop(channel);
+        self.set_blocking()?;
+        result
+    }
+
     /// Маска прав (umask) подключённого пользователя. Команда `umask` есть и
     /// в `sh`, и в `csh`; обе печатают восьмеричное число.
     pub(crate) fn umask(&mut self) -> Result<u32, String> {
@@ -827,6 +894,26 @@ impl SshClient {
         self.session
             .disconnect(None, "Disconnected by servmgrbox", None)
             .map_err(|error| format!("Could not disconnect SSH session: {error}"))
+    }
+}
+
+/// Что делать дальше команде, вывод которой читается по ходу (`exec_live`).
+pub(crate) enum LiveStep {
+    /// Читать дальше.
+    Wait,
+    /// Дописать это во ввод команды и читать дальше.
+    Send(&'static [u8]),
+    /// Закончить, не дожидаясь конца вывода.
+    Finish,
+}
+
+/// Читает то, что уже пришло; ноль, если ничего.
+fn read_available(stream: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    match stream.read(buffer) {
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+            Ok(0)
+        }
+        answer => answer,
     }
 }
 
@@ -1828,7 +1915,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 16] = [
+const CONTROL_MARKERS: [&str; 17] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -1842,6 +1929,7 @@ const CONTROL_MARKERS: [&str; 16] = [
     ACCOUNT_FAILED,
     PACKAGE_FAILED,
     TUNNEL_FAILED,
+    COMMAND_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
