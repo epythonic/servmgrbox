@@ -48,7 +48,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Fișiere și discuri</h3>
-      Răsfoirea și editarea fișierelor prin SFTP, încărcarea și descărcarea dosarelor, permisiuni și proprietari. Un ecran separat arată ce ocupă spațiul: fișiere și directoare mari, inode-uri, Docker, <code>/var/log</code>.
+      Răsfoirea și editarea fișierelor prin SFTP, încărcarea și descărcarea dosarelor, permisiuni și proprietari. Un ecran separat arată fiecare disc o singură dată și, la cerere, măsoară ce ocupă spațiul: dosare de orice adâncime, fișiere mari, fișiere șterse pe care un proces le mai ține deschise, Docker.
     </td>
     <td valign="top">
       <h3>Containere</h3>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise, tunelurile, comenzile salvate și procesele sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise, tunelurile, comenzile salvate, procesele și spațiul pe disc sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -241,7 +241,8 @@ servmgrbox/
 │   │   ├── account_failure.rs # motivul pentru care citirea sau modificarea utilizatorilor a fost refuzată
 │   │   ├── compose.rs        # proiecte Docker Compose
 │   │   ├── tier3.rs          # actualizări, acțiuni rapide
-│   │   ├── disk.rs           # analiza spațiului pe disc
+│   │   ├── disk.rs           # spațiul pe disc: măsurarea unui dosar, fișiere șterse încă deschise, containere
+│   │   ├── file_systems.rs   # sistemele de fișiere, fiecare o singură dată; comune cu sumarul
 │   │   ├── terminal.rs       # terminale
 │   │   ├── log_stream.rs     # loguri în timp real
 │   │   ├── tunnels.rs        # tuneluri și SOCKS5: sesiuni SSH comune, stare, reconectare
