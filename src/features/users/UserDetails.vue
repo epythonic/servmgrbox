@@ -48,15 +48,26 @@ const facts = computed(() => {
 
 <template>
   <RecordDetails :name="user.name" :notes="notes" :facts="facts" @clear="emit('clear')">
-    <AppButton icon="users" :disabled="acting" data-users="groups" @click="emit('groups')">{{ t("accounts.details.groups") }}</AppButton>
+    <AppButton icon="users" :disabled="acting" :title="t('accounts.details.groups')" :aria-label="t('accounts.details.groups')" data-users="open-groups" @click="emit('groups')"><span class="label">{{ t("accounts.details.groups") }}</span></AppButton>
     <template v-if="user.local">
-      <AppButton icon="key" :disabled="acting" data-users="password" @click="emit('password')">{{ t("accounts.details.password") }}</AppButton>
-      <AppButton v-if="canChangeShell" icon="terminalSmall" :disabled="acting" data-users="shell" @click="emit('shell')">{{ t("accounts.details.shell") }}</AppButton>
+      <AppButton icon="key" :disabled="acting" :title="t('accounts.details.password')" :aria-label="t('accounts.details.password')" data-users="open-password" @click="emit('password')"><span class="label">{{ t("accounts.details.password") }}</span></AppButton>
+      <AppButton v-if="canChangeShell" icon="terminalSmall" :disabled="acting" :title="t('accounts.details.shell')" :aria-label="t('accounts.details.shell')" data-users="open-shell" @click="emit('shell')"><span class="label">{{ t("accounts.details.shell") }}</span></AppButton>
     </template>
     <template v-if="lockable">
       <AppButton v-if="closed" :disabled="acting" data-users="unlock" @click="emit('unlock')">{{ t("accounts.details.unlock") }}</AppButton>
       <AppButton v-else :disabled="acting" data-users="lock" @click="emit('lock')">{{ t("accounts.details.lock") }}</AppButton>
     </template>
-    <AppButton v-if="limit === null" icon="trash" :disabled="acting" data-users="remove" @click="emit('remove')">{{ t("accounts.details.remove") }}</AppButton>
+    <AppButton v-if="limit === null" icon="trash" :disabled="acting" :title="t('accounts.details.remove')" :aria-label="t('accounts.details.remove')" data-users="remove" @click="emit('remove')"><span class="label">{{ t("accounts.details.remove") }}</span></AppButton>
   </RecordDetails>
 </template>
+
+<style scoped>
+@layer components {
+  /* Уже этого подписи кнопок не оставляют места имени; у значков остаются подсказки. */
+  @container users-under (width < 620px) {
+    .label {
+      display: none;
+    }
+  }
+}
+</style>

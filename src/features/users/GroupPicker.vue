@@ -21,7 +21,7 @@ const power = computed(() => powerOf(chosen.value));
 <template>
   <fieldset class="picker" :disabled="disabled">
     <legend>{{ t("accounts.form.groups") }}</legend>
-    <SearchField v-model="query" :label="t('accounts.form.findGroup')" data-users="group-search" />
+    <div class="search"><SearchField v-model="query" :label="t('accounts.form.findGroup')" data-users="group-search" /></div>
     <div class="options" data-users="group-options">
       <p v-if="!visible.length" class="muted">{{ t("accounts.form.noGroups") }}</p>
       <label v-for="group in visible" :key="group.name" class="option">
@@ -51,9 +51,13 @@ const power = computed(() => powerOf(chosen.value));
     }
   }
 
+  .search {
+    display: flex;
+  }
+
   .options {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
     align-content: start;
     gap: 2px 12px;
     height: 132px;

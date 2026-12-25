@@ -137,6 +137,7 @@ function setLock(locked: boolean): void {
     display: flex;
     flex: 0 1 auto;
     min-height: 80px;
+    container: users-under / inline-size;
   }
 }
 </style>

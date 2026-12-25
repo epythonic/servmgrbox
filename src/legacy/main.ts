@@ -1268,27 +1268,6 @@ async function duplicateServer(serverId: string): Promise<void> {
   } catch (error) { setError(error); }
 }
 
-/**
- * Сообщает исход действия, начатого на сервере, с которого пользователь уже
- * ушёл. Экран открытого сервера не трогается: сообщение попадает в список
- * операций каркаса вместе с именем своего сервера. Ошибку действия, которую
- * очередь операций уже записала сама, повторять не нужно.
- */
-function reportForOtherServer(serverId: string, outcome: unknown): void {
-  if (outcome instanceof OperationCancelledError || isRecordedFailure(outcome)) return;
-  reportOutcome({ serverId, message: typeof outcome === "string" ? outcome : errorText(outcome), failed: true });
-}
-
-/**
- * Показывает исход действия после перечитывания списка. Пока список читался,
- * могли открыть другой сервер: тогда исход показывается с именем своего.
- */
-function showOutcome(serverId: string, message: string): void {
-  if (activeServerId !== serverId) { reportForOtherServer(serverId, message); return; }
-  errorMessage = message;
-  render();
-}
-
 async function openPackageDetails(name: string): Promise<void> {
   if (!activeServerId) return;
   modal = "package-details"; packageDetailsText = ""; render();

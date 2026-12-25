@@ -456,129 +456,14 @@
     await until(folderShown, "the folder after the refresh");
   }
 
-  /**
-   * Пользователи и группы: что стирается и какие группы меняются, видно до
-   * записи, а исход относится к серверу, на котором действие начато.
-   */
-  async function accountScenarios() {
-    const account = (name, uid, supplementaryGroups, extra = {}) => ({ name, uid, gid: uid, home: `/home/${name}`, shell: "/bin/sh", groups: [name, ...supplementaryGroups], supplementaryGroups, locked: false, system: false, ...extra });
-    fake.accounts = {
-      active: "alice",
-      users: [account("alice", 1000, ["docker", "sudo"]), account("bob", 1001, []), account("eve", 1002, [], { home: "/srv", kept: "it does not belong to this user" }), account("www-data", 33, [], { home: "/var/www", system: true })],
-      groups: [{ name: "sudo", gid: 27, members: ["alice"] }, { name: "docker", gid: 998, members: ["alice"] }],
-    };
-    const act = (action, name) => `[data-user-action="${action}"][data-user-name="${name}"]`;
-    const deletions = () => fake.argsOf("delete_account");
-    const changes = () => fake.argsOf("set_account_groups");
-    const groupField = '[data-form="input-prompt"] input';
-    await switchTo("s1");
-    await openSection("users");
-    await until(() => $(act("delete-user", "bob")), "the user list");
-    check("accounts: a system account cannot be deleted", $(act("delete-user", "www-data")).disabled && !$(act("delete-user", "bob")).disabled);
-
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    check("accounts: the delete question names the UID and the home folder", dialogText().includes("UID 1001") && dialogText().includes("/home/bob"), dialogText());
-    await declineDialog();
-    check("accounts: declining deletes nothing", deletions().length === 0);
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
-    check("accounts: erasing the home folder is a separate question", dialogText().includes('"/home/bob"'), dialogText());
-    await click('[data-app-dialog] .close-button');
-    check("accounts: closing the home folder question deletes nothing", deletions().length === 0 && !$("[data-app-dialog]"));
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
-    await pressEscape();
-    check("accounts: Escape on that question deletes nothing", deletions().length === 0 && !$("[data-app-dialog]"));
-    await click(act("delete-user", "bob"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Erase the home folder?"), "the home folder question");
-    await declineDialog();
-    await until(() => deletions().length === 1, "the deletion");
-    check("accounts: keeping the folder deletes only the account", deletions()[0].eraseHome === false && deletions()[0].plan.uid === 1001, JSON.stringify(deletions()[0]));
-    await until(() => text(".app-toast").includes("/home/bob"), "the toast");
-    check("accounts: the outcome names the folder that stays", true);
-
-    await click(act("delete-user", "eve"));
-    await until(() => $("[data-app-dialog]"), "the delete question");
-    check("accounts: a folder that is not theirs is said to stay", dialogText().includes("/srv will not be erased") && dialogText().includes("does not belong"), dialogText());
-    fake.next.delete_account = () => ({ status: "homeKept", path: "/srv", reason: "a file system is mounted there" });
-    await acceptDialog();
-    await until(() => deletions().length === 2, "the deletion");
-    check("accounts: such a folder is not offered for erasing", deletions()[1].eraseHome === false);
-    await until(() => notice().includes("was deleted, but the home folder /srv stays"), "the partial outcome");
-    check("accounts: a partial outcome is called partial", true);
-
-    await click(act("groups", "alice"));
-    await until(() => $(groupField), "the group form");
-    check("accounts: the group form opens with the current groups", $(groupField).value === "docker,sudo", $(groupField).value);
-    await fill(groupField, "docker,sudo,audio");
-    await submit('[data-form="input-prompt"]');
-    await until(() => dialogTitle().includes("Change the groups?"), "the group question");
-    check("accounts: only the added group is listed", dialogText().includes("Add to: audio") && !dialogText().includes("Remove from"), dialogText());
-    await acceptDialog();
-    await until(() => changes().length === 1, "the group change");
-    check("accounts: the shown groups are sent for comparison", changes()[0].expected.join() === "docker,sudo" && changes()[0].groups.join() === "docker,sudo,audio", JSON.stringify(changes()[0]));
-
-    await until(() => $(act("groups", "alice")) && idle(), "the refreshed list");
-    await click(act("groups", "alice"));
-    await until(() => $(groupField), "the group form");
-    await fill(groupField, "docker");
-    await submit('[data-form="input-prompt"]');
-    await until(() => dialogTitle().includes("Change the groups?"), "the group question");
-    check("accounts: removed groups are listed", dialogText().includes("Remove from: sudo, audio"), dialogText());
-    await acceptDialog();
-    await until(() => dialogTitle().includes("Give up administrator access?"), "the administrator question");
-    check("accounts: losing sudo asks again and names the group", dialogText().includes("sudo") && dialogText().includes("alice"), dialogText());
-    await declineDialog();
-    check("accounts: keeping access changes nothing", changes().length === 2 && fake.accounts.users[0].supplementaryGroups.includes("sudo"));
-
-    fake.hold("account_action");
-    fake.next.account_action = () => ({ status: "unknown", reason: "connection reset" });
-    await click('[data-account-tab="groups"]');
-    await click('[data-group-delete="docker"]');
-    await until(() => $("[data-app-dialog]"), "the group deletion question");
-    check("accounts: deleting a group names its members", dialogText().includes("alice"), dialogText());
-    await acceptDialog();
-    await switchTo("s2");
-    fake.release("account_action");
-    const groupOutcome = await outcomeWith("outcome is not known");
-    check("accounts: an outcome on another server names the server", groupOutcome.includes("Test") && !notice().includes("outcome is not known"), groupOutcome);
-    await clearOutcomes();
-    await switchTo("s1");
-
-    // Сервер меняют, пока после действия перечитывается список.
-    await openSection("users");
-    await until(() => $(act("delete-user", "eve")) || $('[data-account-tab="users"]'), "the accounts view");
-    await click('[data-account-tab="users"]');
-    await until(() => $(act("lock", "alice")), "the user list");
-    fake.next.account_action = () => ({ status: "unknown", reason: "connection reset" });
-    await click(act("lock", "alice"));
-    await until(() => $("[data-app-dialog]"), "the lock question");
-    fake.hold("get_accounts");
-    await acceptDialog();
-    await until(() => fake.argsOf("account_action").length === 2, "the lock");
-    await switchTo("s2");
-    fake.release("get_accounts");
-    const lockOutcome = await outcomeWith("outcome is not known");
-    check("accounts: an outcome that arrives during the refresh names its server", lockOutcome.includes("Test") && !notice().includes("outcome is not known"), lockOutcome);
-    await clearOutcomes();
-    await switchTo("s1");
-  }
-
   /** Вопросы о ключе сервера: новый, изменившийся и отозванный. */
   async function hostKeyScenarios() {
     /** Кнопка согласия, если вопрос о ключе открыт. */
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_accounts = () => { throw error; };
-      await openSection("users");
+      fake.next.get_packages = () => { throw error; };
+      await openSection("packages");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -598,11 +483,11 @@
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_accounts = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => $("[data-user-action]"), "the user list");
+    await until(() => $("[data-package-details]"), "the package list");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -610,7 +495,7 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_accounts = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
@@ -865,12 +750,12 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_accounts");
-    fake.next.get_accounts = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("users");
+    fake.hold("get_packages");
+    fake.next.get_packages = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("packages");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_accounts");
+    fake.release("get_packages");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
@@ -1221,8 +1106,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_accounts = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("users");
+    fake.next.get_packages = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("packages");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -3306,8 +3191,257 @@
     page.close();
   }
 
+  /**
+   * Пользователи и группы: слова о входе, создание, группы с потерей root,
+   * блокировка, пароль, оболочка, удаление и чьи это данные.
+   */
+  async function usersScenarios() {
+    const page = await openFrame("users", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-users="${name}"]`;
+    const row = (name) => `[data-users-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const shown = () => page.texts(`[data-users-row] ${at("name")} .text`);
+    const said = () => page.text(at("notice"));
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const title = () => page.text('[data-shell="confirm"] h2');
+    const question = () => page.texts('[data-shell="confirm"] p').join(" ");
+    const asked = () => until(() => page.count('[data-shell="confirm"]') === 1, "the question");
+    const answer = async (agreed) => { await page.click(`[data-shell="confirm-${agreed ? "yes" : "no"}"]`); await calm(); };
+    const mainAnswer = () => page.attr('[data-shell="confirm"] .primary', "data-shell");
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const act = async (name, action) => { await pick(name); await page.click(at(action)); await calm(); };
+    const submit = async () => { await page.click(at("submit")); await pause(60); };
+    const send = async () => { await submit(); await calm(); };
+    const formOpen = () => page.count(at("form")) === 1;
+    const errors = () => page.texts(at("field-error")).filter(Boolean).join(" | ");
+    const notes = () => page.texts(at("note")).join(" ");
+    const args = (command) => server.argsOf(command);
+    const filter = (kind) => page.click(`[data-users-filter="${kind}"]`);
+    const tab = (kind) => page.click(`[data-users-tab="${kind}"]`);
+    const tick = (group) => page.click(`[data-users-group="${group}"]`);
+
+    // Первое чтение не удалось: это не «пользователей нет».
+    server.next.read_accounts = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("users: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the users");
+    await calm();
+
+    // Кто показан и что сказано о входе.
+    check("users: services are kept apart from people and root", shown().join() === "root,alice,bob,eve,netuser", shown().join());
+    check("users: the user of the connection and a network user are marked", cell("alice", "you") === "you" && cell("netuser", "network") === "network");
+    check("users: a closed password with a working key is not called locked", cell("bob", "login") === "Key only", cell("bob", "login"));
+    check("users: a missing shell closes the account whatever the password", cell("eve", "login").includes("no such shell"), cell("eve", "login"));
+    check("users: a missing record is not called a missing sign-in", cell("bob", "lastLogin") === "no record" && cell("eve", "lastLogin") === "no data", cell("bob", "lastLogin"));
+    await pick("bob");
+    check("users: the choice explains the state and the log", notes().includes("accepts this user's SSH key") && page.text('[data-users-fact="lastLogin"]').includes("without a terminal"), notes());
+    await pick("alice");
+    check("users: the own user cannot be locked or deleted, and it is said why", page.count(at("lock")) === 0 && page.count(at("remove")) === 0 && notes().includes("connected as this user"), notes());
+    await pick("netuser");
+    check("users: a network user keeps only its groups", page.count(at("open-groups")) === 1 && page.count(at("open-password")) === 0 && page.count(at("open-shell")) === 0 && page.count(at("lock")) === 0 && page.count(at("remove")) === 0 && notes().includes("LDAP"), notes());
+    await filter("system");
+    check("users: the filter shows the services", shown().join() === "www-data" && cell("www-data", "login") === "Closed by the shell", shown().join());
+    await pick("www-data");
+    check("users: a service may be locked but not deleted", page.count(at("lock")) === 1 && page.count(at("remove")) === 0 && notes().includes("package that created it"), notes());
+    await filter("regular");
+    const reads = args("read_accounts").length;
+    await page.fill(at("search"), "docker");
+    const byGroup = shown().join();
+    await page.fill(at("search"), "zzz");
+    check("users: a search looks at groups, names an empty query and asks the server nothing", byGroup === "bob" && page.text(at("empty")).includes("“zzz”") && args("read_accounts").length === reads, byGroup);
+    await page.fill(at("search"), "");
+
+    // Состояние входа неизвестно: список на месте, отвергнутый пароль сам не повторяется.
+    server.loginsGap = { status: "unknown", reason: "passwordRejected", detail: "" };
+    await refresh();
+    check("users: without root the list stays and sign-in is unknown", shown().length === 5 && cell("bob", "login") === "Unknown" && page.text(at("gap")).includes("sudo did not accept"), page.text(at("gap")));
+    const [listsBefore, loginsBefore] = [args("read_accounts").length, args("read_account_logins").length];
+    await page.wake();
+    await calm();
+    check("users: a refused sudo is not asked again by itself, the list is", args("read_account_logins").length === loginsBefore && args("read_accounts").length === listsBefore + 1, `${args("read_account_logins").length - loginsBefore} ${args("read_accounts").length - listsBefore}`);
+    server.loginsGap = null;
+    await page.click(at("gap-again"));
+    await calm();
+    check("users: asking again brings the state back", page.count(at("gap")) === 0 && cell("bob", "login") === "Key only");
+
+    // Создание: ошибка под своим полем, введённое на месте.
+    await page.click(at("add"));
+    check("users: an empty form cannot be sent", page.attr(at("submit"), "disabled") !== null);
+    await page.fill(at("form-name"), "1bad");
+    await page.fill(at("form-password"), "Secret-1x");
+    await page.fill(at("form-repeat"), "Secret-2x");
+    check("users: different passwords are noticed", errors().includes("do not match") && page.attr(at("submit"), "disabled") !== null, errors());
+    await page.fill(at("form-repeat"), "Secret-1x");
+    await send();
+    check("users: a name that does not fit is named under its field and nothing is sent", errors().includes("“1bad” does not fit") && args("create_account").length === 0 && formOpen(), errors());
+    await page.fill(at("form-name"), "bob");
+    check("users: the reason goes away with the old text", errors() === "", errors());
+    await send();
+    check("users: a taken name keeps the form and the rest of it", errors().includes("bob is already taken") && page.value(at("form-password")) === "Secret-1x" && page.count(at("problem")) === 0, errors());
+    await page.fill(at("form-name"), "carol");
+    await page.fill(at("form-home"), "/srv");
+    await send();
+    check("users: an existing folder is refused under the folder field", errors().includes("/srv already exists") && page.value(at("form-name")) === "carol", errors());
+    await page.fill(at("form-home"), "");
+    await tick("docker");
+    check("users: a group with full control is called so", page.text(at("power")).includes("docker"), page.text(at("power")));
+    await page.click(at("cancel"));
+    await asked();
+    check("users: closing asks about the text", title() === "Close the form?", title());
+    await answer(false);
+    server.next.create_account = ({ input }) => { server.accounts.users.push(server.user(input.name, 1100, { supplementaryGroups: input.groups })); return { status: "createdPartly", missing: ["password"], detail: "BAD PASSWORD" }; };
+    await send();
+    const partly = args("create_account").at(-1).input;
+    check("users: a partly created user is neither a success nor a failure", !formOpen() && said().includes("carol was created, but not everything") && said().includes("The password was not set") && said().includes("BAD PASSWORD"), said());
+    check("users: what was typed was sent", partly.name === "carol" && partly.password === "Secret-1x" && partly.groups.join() === "docker" && partly.home === "", JSON.stringify({ ...partly, password: "…" }));
+    check("users: the new user is chosen", page.text(at("selected")) === "carol");
+    await page.click(at("add"));
+    await page.fill(at("form-name"), "dan");
+    await page.click(at("access-key"));
+    check("users: sign-in by key only says what is still to do", page.count(at("form-password")) === 0 && page.text(at("key-hint")).includes("authorized_keys"), page.text(at("key-hint")));
+    await send();
+    check("users: such a user is created without a password", args("create_account").at(-1).input.password === null && said().includes("authorized_keys") && cell("dan", "login") === "Key only", said());
+
+    // Группы: разница до записи, потеря root — отдельный вопрос.
+    await act("bob", "open-groups");
+    check("users: the group form opens with what is on the server", page.text(at("change")).includes("the same") && page.text(at("form")).includes("primary group bob") && page.count('[data-users-group="bob"]') === 0, page.text(at("change")));
+    await tick("sudo");
+    await tick("docker");
+    check("users: the difference is shown before it is sent", page.text(at("change")).includes("To add: sudo") && page.text(at("change")).includes("To remove: docker") && page.text(at("power")).includes("sudo"), page.text(at("change")));
+    server.accounts.users.find((user) => user.name === "bob").shell = "/bin/bash";
+    await page.wake();
+    await calm();
+    check("users: a refresh does not touch the form", page.text(at("change")).includes("To add: sudo"), page.text(at("change")));
+    server.next.change_account_groups = () => { throw server.accountFailure("changed", "bob"); };
+    await send();
+    check("users: a list that is out of date changes nothing and keeps the form", formOpen() && page.text(at("problem")).includes("no longer what the list showed"), page.text(at("problem")));
+    await send();
+    check("users: the shown groups are sent for comparison", !formOpen() && args("change_account_groups").at(-1).expected.join() === "docker" && args("change_account_groups").at(-1).groups.join() === "sudo" && said().includes("groups of bob were changed"), JSON.stringify(args("change_account_groups").at(-1)));
+    await act("alice", "open-groups");
+    await tick("ops");
+    await submit();
+    await asked();
+    check("users: losing root asks again, names the group and offers to keep it", question().includes("ops") && question().includes("connected as alice") && mainAnswer() === "confirm-no", question());
+    await answer(false);
+    check("users: keeping access changes nothing and keeps the form", formOpen() && args("change_account_groups").at(-1).acceptAdminLoss === false && server.accounts.users.find((user) => user.name === "alice").supplementaryGroups.includes("ops"));
+    await submit();
+    await asked();
+    server.next.change_account_groups = () => ({ status: "rolledBack", detail: "connection refused" });
+    await answer(true);
+    check("users: a change that shuts the app out is undone and said so", args("change_account_groups").at(-1).acceptAdminLoss === true && said().includes("alice is as before") && said().includes("connection refused"), said());
+
+    // Блокировка, пароль, разблокировка.
+    await act("bob", "lock");
+    await asked();
+    check("users: locking says what it closes and what it stops", question().includes("both the password and SSH keys") && question().includes("cron"), question());
+    await answer(false);
+    check("users: declining locks nobody", args("set_account_lock").length === 0);
+    await act("bob", "lock");
+    await asked();
+    server.next.set_account_lock = () => ({ status: "passwordOnly" });
+    await answer(true);
+    check("users: a lock that leaves the key working is not a success", said().includes("Only sign-in by password is closed") && page.attr(at("notice"), "role") === "alert", said());
+    await act("bob", "lock");
+    await answer(true);
+    check("users: a locked user is shown so", cell("bob", "login") === "Locked" && page.count(at("unlock")) === 1 && args("set_account_lock").at(-1).uid === 1001, cell("bob", "login"));
+    await act("bob", "open-password");
+    check("users: a new password does not promise to unlock", page.text(at("password-locked")).includes("stays closed"), page.text(at("password-locked")));
+    await page.fill(at("form-password"), "Other-1x");
+    await page.fill(at("form-repeat"), "Other-1x");
+    await send();
+    check("users: and the outcome says so", said().includes("still closed") && cell("bob", "login") === "Locked", said());
+    server.next.set_account_lock = () => { server.logins.bob = { state: "keyOnly" }; return { status: "keyOnly" }; };
+    await act("bob", "unlock");
+    check("users: unlocking somebody without a password says only a key works", said().includes("only an SSH key lets them in") && page.count('[data-shell="confirm"]') === 0, said());
+    await act("alice", "open-password");
+    await page.fill(at("form-password"), "Other-1x");
+    await page.fill(at("form-repeat"), "Other-1x");
+    await submit();
+    await asked();
+    check("users: the own password is asked about", question().includes("server settings") && mainAnswer() === "confirm-no", question());
+    await answer(true);
+    check("users: and the saved one is recalled after it", args("set_account_password").at(-1).acceptOwnPassword === true && said().includes("Update it in the server settings"), said());
+    check("users: no password is left on the page", !document.body.textContent.includes("Other-1x") && !page.text("body").includes("Other-1x"));
+
+    // Оболочка.
+    await act("bob", "open-shell");
+    await page.fill(at("form-shell"), "/no/such");
+    await send();
+    check("users: a shell that is not there is refused under its field", formOpen() && errors().includes("no program /no/such") && page.value(at("form-shell")) === "/no/such", errors());
+    await page.fill(at("form-shell"), "/bin/sh");
+    await send();
+    check("users: the shown shell is sent for comparison", !formOpen() && args("set_account_shell").at(-1).expected === "/bin/bash" && said().includes("shell of bob was changed"), JSON.stringify(args("set_account_shell").at(-1)));
+    server.accounts.canChangeShell = false;
+    await refresh();
+    check("users: a server with nothing to change the shell with offers none", page.count(at("open-shell")) === 0 && notes().includes("neither usermod nor chsh"), notes());
+
+    // Удаление: каталог — отдельное согласие.
+    await act("bob", "remove");
+    check("users: the deletion names the user, the UID and the folder", page.text(at("form")).includes("bob (UID 1001)") && page.text(at("form")).includes("/home/bob") && page.attr('[data-users="form"] .primary', "data-users") === "cancel", page.text(at("form")));
+    check("users: erasing the folder is off until it is ticked", page.text(at("submit")) === "Delete user");
+    await page.click(at("cancel"));
+    check("users: closing deletes nothing", args("remove_account").length === 0 && !formOpen() && page.count('[data-shell="confirm"]') === 0);
+    await act("bob", "remove");
+    await page.click(at("erase-home"));
+    check("users: the button says that the folder goes too", page.text(at("submit")).includes("erase the folder"), page.text(at("submit")));
+    server.next.remove_account = () => { throw server.accountFailure("busy", "bob"); };
+    await send();
+    check("users: a user with running processes stays", formOpen() && page.text(at("problem")).includes("running processes"), page.text(at("problem")));
+    server.next.remove_account = ({ name }) => { server.accounts.users = server.accounts.users.filter((user) => user.name !== name); return { status: "homeKept", path: "/home/bob", reason: "mounted", detail: "" }; };
+    await send();
+    check("users: a folder that stayed is named with the reason", args("remove_account").at(-1).eraseHome === true && args("remove_account").at(-1).uid === 1001 && said().includes("/home/bob stays") && said().includes("mounted") && !shown().includes("bob"), said());
+    await act("eve", "remove");
+    check("users: a folder of somebody else is not offered, and cron jobs are mentioned", page.count(at("erase-home")) === 0 && page.text(at("home-kept")).includes("does not belong to this user") && page.text(at("crontab")).includes("cron jobs stay"), page.text(at("home-kept")));
+    await send();
+    check("users: such a user is deleted without the folder", args("remove_account").at(-1).eraseHome === false && said().includes("eve was deleted"), said());
+
+    // Группы сервера.
+    await tab("groups");
+    await filter("all");
+    check("users: those whose primary group it is are members too", cell("users", "members") === "netuser", cell("users", "members"));
+    await pick("users");
+    check("users: a primary group is not offered for deletion", page.count(at("remove-group")) === 0 && notes().includes("primary group of: netuser"), notes());
+    await act("docker", "remove-group");
+    await asked();
+    check("users: deleting a group names its members and that a package made it", question().includes("bob") && question().includes("a package usually creates it"), question());
+    server.next.delete_account_group = () => { throw server.accountFailure("adminGroup", "docker"); };
+    await answer(true);
+    check("users: a refusal of the server is named", said().includes("gives administrator access") && shown().includes("docker"), said());
+    await page.click(at("add"));
+    await page.fill(at("form-name"), "ops");
+    await send();
+    check("users: a taken group name is named under its field", errors().includes("ops is already taken"), errors());
+    await page.fill(at("form-name"), "crew");
+    await send();
+    check("users: a new group is chosen", page.text(at("selected")) === "crew" && said().includes("crew was created"), said());
+
+    // Две вкладки: итог и данные одного сервера не показаны под именем другого.
+    server.hold("delete_account_group");
+    server.next.delete_account_group = () => ({ status: "unverified", detail: "connection reset" });
+    await page.click(at("remove-group"));
+    await asked();
+    await page.click('[data-shell="confirm-yes"]');
+    await pause(60);
+    check("users: nothing else can be started meanwhile", page.attr(at("add"), "disabled") !== null && page.attr(at("remove-group"), "disabled") !== null);
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("delete_account_group");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-users-server="s2"]') === 1 && page.count(at("table")) === 1, "the users of the second server");
+    await calm();
+    check("users: the second server starts with users and says nothing about the first", page.attr('[data-users-tab="users"]', "aria-pressed") === "true" && page.count(at("selection")) === 0 && said() === "", said());
+    if (page.count('[data-shell="operation-list"]') === 0) await page.click('[data-shell="operations"]');
+    const elsewhere = page.texts("[data-result]").join(" ");
+    check("users: the outcome of the first server is kept with its name", elsewhere.includes("not known how the change of crew ended"), elsewhere.slice(0, 80));
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
@@ -3323,7 +3457,6 @@
       await otherServerScenarios();
       await awayScenarios();
       await pathScenarios();
-      await accountScenarios();
       await hostKeyScenarios();
       await shellScenarios();
       await operationScenarios();

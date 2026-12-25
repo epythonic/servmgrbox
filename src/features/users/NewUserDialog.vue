@@ -58,7 +58,7 @@ function refuse(error: unknown): void {
 /** Проверяет поля и создаёт пользователя. */
 async function submit(): Promise<void> {
   if (saving.value || !ready.value) return;
-  const input: NewAccount = { name: name.value.trim(), home: home.value.trim(), shell: shell.value, groups: groups.value, password: byPassword.value ? password.value : null };
+  const input: NewAccount = { name: name.value.trim(), home: home.value.trim(), shell: shell.value, groups: [...groups.value], password: byPassword.value ? password.value : null };
   saving.value = true;
   [wrong.value, problem.value] = [{}, []];
   try {

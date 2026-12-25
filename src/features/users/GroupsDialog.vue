@@ -34,7 +34,7 @@ async function submit(): Promise<void> {
   if (saving.value || !dirty.value) return;
   saving.value = true;
   problem.value = [];
-  const result = await changeGroups(serverId, user, chosen.value);
+  const result = await changeGroups(serverId, user, [...chosen.value]);
   saving.value = false;
   if (result.status === "failed") problem.value = failureLines(result.error);
   else if (result.status === "cancelled") problem.value = [t("accounts.outcome.cancelled")];

@@ -74,7 +74,7 @@ async function close(): Promise<void> {
     display: flex;
     flex: 0 1 auto;
     flex-direction: column;
-    gap: 14px;
+    gap: 8px;
     min-height: 0;
     margin-inline: -4px;
     padding-inline: 4px;

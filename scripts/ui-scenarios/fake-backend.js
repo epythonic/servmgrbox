@@ -65,8 +65,14 @@
     firewall: { provider: "ufw", other: false, enabled: false, unlisted: "deny", zone: null, rules: [], sshPort: 22 },
     /** Ответ о файрволе вместо прочитанных правил: состояние неизвестно или файрвола нет. */
     firewallGap: null,
-    /** Учётные записи «сервера»; `active` — пользователь соединения, `kept` — почему нельзя стереть его каталог. */
-    accounts: { active: "root", users: [], groups: [] },
+    /** Учётные записи «сервера»; `active` — пользователь соединения. */
+    accounts: { active: "root", users: [], groups: [], shells: ["/bin/sh", "/bin/bash"], canChangeShell: true },
+    /** Состояние входа по имени; чего здесь нет, то открыто. */
+    logins: {},
+    /** Ответ о входе вместо прочитанного: он неизвестен. */
+    loginsGap: null,
+    /** Что в плане удаления отличается от обычного, по имени. */
+    removal: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
     settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
@@ -141,6 +147,26 @@
         fake.rule("allow proto ah from 192.0.2.0/24", { ports: null, protocol: "any", action: "other", parsed: false }),
         fake.rule("deny out 25/tcp", { ports: "25", direction: "out", removable: false }),
       ];
+    },
+    /** Пользователи и группы, с которыми бывает всякое. */
+    users: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "users" }, { serverId: "s2", section: "users" }], activeServerId: "s1" };
+      fake.accounts.active = "alice";
+      fake.accounts.users = [
+        fake.user("root", 0, { system: true, home: "/root", shell: "/bin/bash" }),
+        fake.user("www-data", 33, { system: true, home: "/var/www", shell: "/usr/sbin/nologin", shellState: "noLogin" }),
+        fake.user("alice", 1000, { supplementaryGroups: ["ops", "sudo"], lastLogin: { status: "known", at: "2026-12-24T10:00:00+00:00", from: "192.0.2.7" } }),
+        fake.user("bob", 1001, { supplementaryGroups: ["docker"], lastLogin: { status: "absent" } }),
+        fake.user("eve", 1002, { home: "/srv", shell: "/no/such", shellState: "missing" }),
+        fake.user("netuser", 5000, { local: false, primaryGroup: "users" }),
+      ];
+      fake.accounts.groups = [
+        fake.group("root", 0, { system: true, primaryOf: ["root"] }), fake.group("sudo", 27, { system: true, members: ["alice"] }),
+        fake.group("users", 100, { system: true, primaryOf: ["netuser"] }), fake.group("docker", 998, { system: true, members: ["bob"] }),
+        fake.group("alice", 1000, { primaryOf: ["alice"] }), fake.group("bob", 1001, { primaryOf: ["bob"] }), fake.group("ops", 1003, { members: ["alice"] }),
+      ];
+      fake.logins = { bob: { state: "keyOnly" }, "www-data": { state: "keyOnly" } };
+      fake.removal = { eve: { homeKept: "notOwned", crontab: true } };
     },
     /** Ключи, с которыми бывает всякое. */
     keys: () => {
@@ -320,6 +346,15 @@
     if (data === "CUT") throw fake.keyFailure("truncated");
     return { ...fake.key(comment, { kind, options, fingerprint: `SHA256:${data}` }), id: `line of ${text.trim()}` };
   };
+  /** Отказ в действии с учётной записью: код причины и то, к чему он относится. */
+  fake.accountFailure = (reason, target = "", detail = "") => ({ kind: "accountFailed", reason, target, detail });
+  /** Обычный местный пользователь. */
+  fake.user = (name, uid, change = {}) => ({
+    name, uid, gid: uid, home: `/home/${name}`, shell: "/bin/sh", shellState: "login", primaryGroup: name, supplementaryGroups: [],
+    lastLogin: { status: "unknown" }, system: false, local: true, ...change,
+  });
+  /** Обычная местная группа. */
+  fake.group = (name, gid, change = {}) => ({ name, gid, members: [], primaryOf: [], system: false, local: true, ...change });
   /** Отказ в действии с файрволом: код причины и то, к чему он относится. */
   fake.firewallFailure = (reason, change = {}) => ({ kind: "firewallFailed", reason, target: "", detail: "", ...change });
   /** Правило файрвола; действие и порт короткой записи (`allow 22/tcp`) берутся из неё самой. */
@@ -641,16 +676,53 @@
       if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
       return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
     },
-    get_accounts: () => structuredClone({ users: fake.accounts.users, groups: fake.accounts.groups }),
-    account_delete_plan: ({ name }) => { const user = fake.accounts.users.find((item) => item.name === name); return { name, uid: user.uid, home: user.home, system: user.system, homeKeptBecause: user.kept ?? null }; },
-    delete_account: ({ plan }) => { fake.accounts.users = fake.accounts.users.filter((user) => user.name !== plan.name); return { status: "done" }; },
-    set_account_groups: ({ name, groups, confirmAdminLoss }) => {
-      const user = fake.accounts.users.find((item) => item.name === name);
-      if (name === fake.accounts.active && user.supplementaryGroups.includes("sudo") && !groups.includes("sudo") && !confirmAdminLoss) return { status: "adminAccessAtRisk", groups: ["sudo"] };
-      user.supplementaryGroups = groups; user.groups = [name, ...groups];
+    get_packages: () => ({ manager: "APT", pendingUpgrades: 0, packages: { items: [{ name: "nginx", version: "1.0", architecture: "all", description: "web server", installed: true }], hasMore: false } }),
+    read_accounts: () => structuredClone({ ...fake.accounts, users: fake.accounts.users.map((user) => ({ ...user, protection: user.uid === 0 ? "root" : user.name === fake.accounts.active ? "active" : null })) }),
+    read_account_logins: () => {
+      if (fake.loginsGap) return structuredClone(fake.loginsGap);
+      return { status: "read", logins: fake.accounts.users.map(({ name }) => ({ name, state: "open", expiresOn: null, ...fake.logins[name] })) };
+    },
+    check_new_account: ({ input }) => {
+      if (!/^[A-Za-z_][\w.-]*$/u.test(input.name)) throw fake.accountFailure("badName", input.name);
+      if (input.home && !input.home.startsWith("/")) throw fake.accountFailure("badHome", input.home);
+      return null;
+    },
+    create_account: ({ input }) => {
+      const { users } = fake.accounts;
+      if (users.some((user) => user.name === input.name)) throw fake.accountFailure("nameTaken", input.name);
+      if (input.home === "/srv") throw fake.accountFailure("homeExists", input.home);
+      users.push(fake.user(input.name, 1100 + users.length, { supplementaryGroups: input.groups }));
+      fake.logins[input.name] = { state: input.password === null ? "keyOnly" : "open" };
       return { status: "done" };
     },
-    account_action: () => ({ status: "done" }),
+    plan_account_removal: ({ name }) => {
+      const { uid, home } = fake.accounts.users.find((user) => user.name === name);
+      return { name, uid, home, homeKept: null, homeSharedWith: null, crontab: false, ...fake.removal[name] };
+    },
+    remove_account: ({ name }) => { fake.accounts.users = fake.accounts.users.filter((user) => user.name !== name); return { status: "done" }; },
+    set_account_lock: ({ name, locked }) => { fake.logins[name] = { state: locked ? "locked" : "open" }; return { status: "done" }; },
+    set_account_password: ({ name, acceptOwnPassword }) => {
+      if (name === fake.accounts.active && !acceptOwnPassword) return { status: "ownPassword" };
+      return { status: fake.logins[name]?.state === "locked" ? "stillClosed" : "done" };
+    },
+    set_account_shell: ({ name, shell }) => {
+      if (!fake.accounts.shells.includes(shell)) throw fake.accountFailure("shellMissing", shell);
+      fake.accounts.users.find((user) => user.name === name).shell = shell;
+      return { status: "done" };
+    },
+    change_account_groups: ({ name, groups, acceptAdminLoss }) => {
+      const user = fake.accounts.users.find((item) => item.name === name);
+      const lost = user.supplementaryGroups.filter((group) => ["sudo", "ops"].includes(group) && !groups.includes(group));
+      if (name === fake.accounts.active && lost.length && !acceptAdminLoss) return { status: "adminAccessAtRisk", groups: lost };
+      user.supplementaryGroups = groups;
+      return { status: "done" };
+    },
+    create_account_group: ({ name }) => {
+      if (fake.accounts.groups.some((group) => group.name === name)) throw fake.accountFailure("nameTaken", name);
+      fake.accounts.groups.push(fake.group(name, 1200));
+      return { status: "done" };
+    },
+    delete_account_group: ({ name }) => { fake.accounts.groups = fake.accounts.groups.filter((group) => group.name !== name); return { status: "done" }; },
     accept_host_key: () => null,
     replace_host_key: () => null,
     read_firewall: () => fake.firewallState(),
