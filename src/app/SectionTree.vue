@@ -9,6 +9,7 @@ import type { ServerCapabilities } from "@/shared/api/models";
 import { groupOf, missingRequirement, navigation, sections, type GroupId, type Requirement, type SectionId } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import type { IconName } from "@/shared/ui/icon-paths";
+import { missingText } from "./missing";
 
 const { current, expanded, capabilities } = defineProps<{
   current: SectionId;
@@ -99,7 +100,7 @@ function onKeydown(event: KeyboardEvent, row: Row): void {
       <AppIcon :name="row.icon" />
       <span class="text">
         <span class="label">{{ row.kind === "group" ? t(`groups.${row.id}`) : t(`sections.${row.id}`) }}</span>
-        <small v-if="row.missing && (row.kind === 'group' || row.level === 1 || !rows.some((item) => item.kind === 'group' && item.id === row.group && item.missing))">{{ t(`missing.${row.missing}`) }}</small>
+        <small v-if="row.missing && (row.kind === 'group' || row.level === 1 || !rows.some((item) => item.kind === 'group' && item.id === row.group && item.missing))">{{ missingText(row.missing, capabilities) }}</small>
       </span>
       <AppIcon v-if="row.kind === 'group'" name="chevron" :size="14" :class="['chevron', { open: row.open }]" />
     </li>

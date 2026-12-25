@@ -17,6 +17,7 @@ import CronScreen from "@/features/cron/CronScreen.vue";
 import FilesScreen from "@/features/files/FilesScreen.vue";
 import FirewallScreen from "@/features/firewall/FirewallScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
+import PackagesScreen from "@/features/packages/PackagesScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
 import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
 import UsersScreen from "@/features/users/UsersScreen.vue";
@@ -27,6 +28,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   files: FilesScreen,
   services: ServicesScreen,
   cron: CronScreen,
+  packages: PackagesScreen,
   containers: ContainersScreen,
   images: ImagesScreen,
   volumes: VolumesScreen,

@@ -23,8 +23,6 @@ import type {
   DiskExplorerSnapshot,
   LargestDirectory,
   Page,
-  PackageInfo,
-  PackagePage,
   ProcessInfo,
   ServerCapabilities,
   ServerProfile,
@@ -97,10 +95,6 @@ let logContainers: string[] | null = null;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
 let ports: import("../shared/api/models").PortInfo[] = [];
-let packagePage: PackagePage | null = null;
-let packageQuery = "";
-let packageUpgradesOnly = false;
-let packageDetailsText = "";
 let administrationTab: AdministrationTab = "security";
 let securitySnapshot: SecuritySnapshot | null = null;
 let savedCommands: SavedCommand[] = [];
@@ -385,7 +379,6 @@ function renderConnectedContent(): string {
     disk: ["Disk usage", "Find what is consuming space before it becomes an outage."],
     logs: ["System logs", "The recent story behind what is happening."],
     network: ["Network sockets", "Listening ports and active connections."],
-    packages: ["Packages", "Installed software and pending APT upgrades."],
     administration: ["Administration", "Security posture and maintenance."],
     commands: ["Saved commands", "Reusable commands for this server or your whole workspace."],
     tunnels: ["SSH tunnels", "Local, remote, and SOCKS5 forwarding managed by servmgrbox."],
@@ -406,7 +399,6 @@ function renderViewBody(): string {
     case "disk": return renderDisk();
     case "logs": return renderLogs();
     case "network": return renderNetwork();
-    case "packages": return renderPackages();
     case "administration": return renderAdministration();
     case "commands": return renderCommands();
     case "tunnels": return renderTunnels();
@@ -650,12 +642,6 @@ function renderNetwork(): string {
   return `<section class="network-workspace"><div class="network-cards"><div class="network-stat"><span class="stat-icon coral">${icon("network")}</span><div><strong>${listening.length}</strong><span>listening sockets loaded</span></div></div><div class="network-stat"><span class="stat-icon sage">${icon("network")}</span><div><strong>${active.length}</strong><span>active connections loaded</span></div></div><div class="network-stat"><span class="stat-icon blue">${icon("shield")}</span><div><strong>${new Set(ports.map((port) => port.protocol)).size}</strong><span>protocols loaded</span></div></div></div><section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(networkTool)} network sockets</div><h2>${ports.length} ports & connections loaded</h2><p>Process mapping depends on the remote user's permissions.</p></div><button class="icon-button" data-action="refresh">${icon("refresh")}</button></div><div class="table-scroll"><table><thead><tr><th>Protocol</th><th>State</th><th>Local address</th><th>Remote address</th><th>Process</th></tr></thead><tbody>${ports.length ? ports.map((port) => `<tr><td><span class="protocol-chip">${escapeHtml(port.protocol)}</span></td><td><span class="state-label ${port.state.toLowerCase().includes("listen") ? "good" : "muted"}">${escapeHtml(port.state)}</span></td><td class="mono">${escapeHtml(port.localAddress)}</td><td class="mono muted-text">${escapeHtml(port.remoteAddress)}</td><td><span class="process-inline">${escapeHtml(port.process || "—")}</span></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No sockets returned. Refresh after connecting.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(portsHaveMore, ports.length, "connections")}</section></section>`;
 }
 
-function renderPackages(): string {
-  if (activeCapabilities()?.packageManager && activeCapabilities()?.packageManager !== "apt-get") return renderUnsupported("APT is required", "Tier-2 package management currently targets Debian and Ubuntu servers using APT.");
-  const items = packagePage?.packages.items ?? [];
-  return `<section class="panel table-panel"><div class="panel-head"><div><div class="panel-kicker">${escapeHtml(packagePage?.manager ?? "APT")}</div><h2>${packagePage?.pendingUpgrades ?? 0} pending upgrades</h2><p>Search available packages or browse software installed on this machine.</p></div><div class="table-head-actions"><button class="button button-quiet" data-package-action="update">apt update</button><button class="button button-primary" data-package-action="upgrade-all" ${(packagePage?.pendingUpgrades ?? 0) ? "" : "disabled"}>Upgrade all</button></div></div><div class="management-toolbar"><label class="toolbar-search inline-search"><span>${icon("search")}</span><input data-field="package-query" value="${escapeHtml(packageQuery)}" placeholder="Search packages…"/></label><button class="button button-quiet" data-action="search-packages">Search</button><label class="toggle-control"><input type="checkbox" data-field="package-upgrades" ${packageUpgradesOnly ? "checked" : ""}/><span></span>Upgrades only</label></div><div class="table-scroll"><table><thead><tr><th>Package</th><th>Version</th><th>Architecture</th><th>Description</th><th></th></tr></thead><tbody>${items.length ? items.map((pkg) => `<tr><td><strong>${escapeHtml(pkg.name)}</strong>${pkg.upgradeVersion ? `<small class="row-subtitle upgrade-label">${escapeHtml(pkg.upgradeVersion)} available</small>` : ""}</td><td class="mono muted-text">${escapeHtml(pkg.version || "available")}</td><td>${escapeHtml(pkg.architecture || "—")}</td><td class="muted-text package-description">${escapeHtml(pkg.description)}</td><td><div class="row-actions"><button class="row-action" data-package-details="${escapeHtml(pkg.name)}" title="Details">${icon("info")}</button>${pkg.installed ? `${pkg.upgradeVersion ? `<button class="row-action" data-package-action="upgrade" data-package-name="${escapeHtml(pkg.name)}" title="Upgrade">${icon("refresh")}</button>` : ""}<button class="row-action danger" data-package-action="remove" data-package-name="${escapeHtml(pkg.name)}" title="Remove">${icon("trash")}</button>` : `<button class="row-action" data-package-action="install" data-package-name="${escapeHtml(pkg.name)}" title="Install">${icon("download")}</button>`}</div></td></tr>`).join("") : `<tr><td colspan="5"><div class="empty-table">No packages match this view.</div></td></tr>`}</tbody></table></div>${renderCollectionFooter(packagePage?.packages.hasMore ?? false, items.length, "packages")}</section>`;
-}
-
 function renderAdministration(): string {
   return `<section class="administration-workspace">${renderServerTool()}</section>`;
 }
@@ -764,7 +750,6 @@ function renderModal(): string {
   if (modal === "host-key") return renderHostKeyModal();
   if (modal === "change-password") return renderChangePasswordModal();
   if (modal === "reset-credentials") return renderResetCredentialsModal();
-  if (modal === "package-details") return renderPackageDetailsModal();
   if (modal === "command") return renderCommandModal();
   return renderTunnelModal();
 }
@@ -824,10 +809,6 @@ function renderHostKeyModal(): string {
     `<div class="modal-body form-stack"><div class="credential-warning">${icon("shield")}<div><strong>Verify this change before continuing.</strong><p>A changed host key can be expected after a server rebuild, but it can also indicate that another machine is intercepting the connection.</p></div></div>${prompt.error ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(prompt.error)}</span></div>` : ""}<div class="host-key-comparison"><div><span>Previously trusted</span>${oldKeys}</div><div><span>Presented now</span><code>${escapeHtml(mismatch.newFingerprint)}</code></div></div><p class="security-footnote">Confirm the new fingerprint through a trusted channel before replacing the saved entry in <code>~/.ssh/known_hosts</code>.</p><div class="modal-actions"><button type="button" class="button button-quiet" data-action="reject-host-key">Cancel</button><button type="button" class="button button-danger" data-action="trust-host-key">Trust new key & connect</button></div></div>`,
     "modal-security",
   );
-}
-
-function renderPackageDetailsModal(): string {
-  return renderModalShell("Package details", "APT metadata reported by the remote server.", `<div class="modal-body"><pre class="inspect-output package-details-output">${escapeHtml(packageDetailsText || "Loading…")}</pre><div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Close</button><button class="button button-primary" data-action="copy-package-details">${icon("copy")} Copy</button></div></div>`, "modal-inspect");
 }
 
 function renderCommandModal(): string {
@@ -943,7 +924,7 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-package-action], [data-package-details], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-disk-tab], [data-disk-varlog], [data-disk-open-path], [data-logs-source], [data-process-action], [data-quick-action], [data-command-run], [data-command-edit], [data-command-delete], [data-tunnel-toggle], [data-tunnel-edit], [data-tunnel-delete]");
   if (!target) return;
   if (target.dataset.terminalClose) {
     event.stopPropagation();
@@ -1008,8 +989,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     if (proceed) await runProcessAction(pid, force);
     return;
   }
-  if (target.dataset.packageDetails) { await openPackageDetails(target.dataset.packageDetails); return; }
-  if (target.dataset.packageAction) { await runPackageAction(target.dataset.packageAction, target.dataset.packageName); return; }
   if (target.dataset.quickAction) { await runQuickAction(target.dataset.quickAction); return; }
   if (target.dataset.commandRun) { await runSavedCommand(target.dataset.commandRun); return; }
   if (target.dataset.commandEdit) { editingCommand = savedCommands.find((item) => item.id === target.dataset.commandEdit) ?? null; modal = "command"; render(); return; }
@@ -1039,8 +1018,6 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "load-log-viewer": await loadLogViewer(logsViewer); break;
     case "copy-log-viewer": await copyText(logsViewer.text); break;
     case "clear-log-viewer": logsViewer.text = ""; updateLogViewerDom(logsViewer); break;
-    case "search-packages": await loadActiveView(true); break;
-    case "copy-package-details": await copyText(packageDetailsText); break;
     case "new-command": editingCommand = null; modal = "command"; render(); break;
     case "new-tunnel": editingTunnel = null; modal = "tunnel"; render(); break;
   }
@@ -1058,18 +1035,11 @@ function handleInput(event: Event): void {
   } else if (input.dataset.field === "log-query") {
     logsViewer.query = input.value;
     updateLogViewerDom(logsViewer);
-  } else if (input.dataset.field === "package-query") {
-    packageQuery = input.value;
   }
 }
 
 function handleChange(event: Event): void {
   const input = event.target as HTMLInputElement | HTMLSelectElement;
-  if (input.dataset.field === "package-upgrades") {
-    packageUpgradesOnly = (input as HTMLInputElement).checked;
-    void loadActiveView(true);
-    return;
-  }
   if (input.dataset.field === "ssh-config") {
     const entry = snapshot.sshConfigEntries.find((item) => item.alias === input.value);
     const form = input.closest<HTMLFormElement>('form[data-form="server"]');
@@ -1268,22 +1238,6 @@ async function duplicateServer(serverId: string): Promise<void> {
   } catch (error) { setError(error); }
 }
 
-async function openPackageDetails(name: string): Promise<void> {
-  if (!activeServerId) return;
-  modal = "package-details"; packageDetailsText = ""; render();
-  try { packageDetailsText = await invokeCommand<string>("get_package_details", { serverId: activeServerId, name }); render(); } catch (error) { setError(error); }
-}
-
-async function runPackageAction(action: string, name?: string): Promise<void> {
-  if (!activeServerId) return;
-  const destructive = action === "remove" || action === "upgrade-all";
-  if (destructive && !await confirm(action === "remove" ? `Remove ${name}?` : "Install every pending upgrade?", { title: "Confirm package operation", kind: "warning" })) return;
-  try {
-    await invokeCommand<string>("package_action", { serverId: activeServerId, action, name });
-    await loadActiveView();
-  } catch (error) { setError(error); }
-}
-
 async function deleteServer(serverId: string): Promise<void> {
   const server = snapshot.servers.find((item) => item.id === serverId);
   if (!server) return;
@@ -1366,7 +1320,6 @@ function clearServerData(): void {
   processes = [];
   logContainers = null;
   ports = [];
-  packagePage = null;
   discoveredLogFiles = [];
   diskSnapshot = null;
   diskVarLog = null;
@@ -1527,11 +1480,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         ports = nextPorts.items; portsHaveMore = nextPorts.hasMore; refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadActiveView(); }, 8_000); break;
       }
-      case "packages": {
-        const next = await invokeCommand<PackagePage>("get_packages", { serverId, query: packageQuery, upgradesOnly: packageUpgradesOnly, offset: 0, limit: Math.max(100, packagePage?.packages.items.length ?? 0) });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        packagePage = next; break;
-      }
       case "administration": await loadAdministrationTab(serverId, version); break;
       case "commands": {
         const nextCommands = await invokeCommand<SavedCommand[]>("get_saved_commands", { serverId });
@@ -1590,12 +1538,6 @@ async function loadMoreActiveView(): Promise<void> {
         const next = await invokeCommand<Page<import("../shared/api/models").PortInfo>>("get_ports", { serverId, offset: 0, limit: ports.length + PORT_PAGE_SIZE });
         if (!viewRequestIsCurrent(serverId, view, version)) return;
         ports = next.items; portsHaveMore = next.hasMore; break;
-      }
-      case "packages": {
-        const loaded = packagePage?.packages.items.length ?? 0;
-        const next = await invokeCommand<PackagePage>("get_packages", { serverId, query: packageQuery, upgradesOnly: packageUpgradesOnly, offset: 0, limit: loaded + 100 });
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        packagePage = next; break;
       }
       default: return;
     }

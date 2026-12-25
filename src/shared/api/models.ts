@@ -823,19 +823,102 @@ export interface CronFailure {
   hint: { kind: "sundayIsZero" } | { kind: "stepNeedsRange"; suggestion: string } | null;
 }
 
-export interface PackageInfo {
+/** Менеджер пакетов, с которым умеет работать приложение. */
+export type PackageManager = "apt" | "apk";
+
+/** Установленный пакет. */
+export interface Package {
+  /** Имя, которое понимает менеджер: у пакета чужой архитектуры — вместе с ней. */
   name: string;
   version: string;
   architecture: string;
   description: string;
-  installed: boolean;
-  upgradeVersion?: string;
+  /** Администратор удержал пакет на этой версии. */
+  held: boolean;
+  /** `security`: `null` — менеджер не говорит, закрывает ли обновление уязвимость. */
+  upgrade: { version: string; security: boolean | null } | null;
 }
 
-export interface PackagePage {
-  manager: string;
-  packages: Page<PackageInfo>;
-  pendingUpgrades: number;
+/** Работает ли с пакетами какая-нибудь программа. `unknown`: сервер этого не показывает. */
+export type PackageWork = { status: "idle" } | { status: "busy"; program: string | null } | { status: "unknown" };
+
+/** Состояние пакетов сервера. */
+export interface PackageState {
+  manager: PackageManager;
+  packages: Package[];
+  /** Прочитаны ли обновления. Если нет, то `upgrade: null` ничего не значит. */
+  upgradesKnown: boolean;
+  /** Что менеджер сказал о репозиториях; пусто, если всё в порядке. */
+  detail: string;
+  /** Когда сервер обновлял списки репозиториев, секунды Unix; `null` — ни разу. */
+  listsUpdatedAt: number | null;
+  work: PackageWork;
+  /** Ненастроенные пакеты. */
+  unfinished: string[];
+  /** Работа менеджера оборвана: без её окончания он ничего не изменит. */
+  interrupted: boolean;
+  /** Сервер отметил, что нужна перезагрузка. `false` не значит, что не нужна. */
+  rebootRequired: boolean;
+}
+
+/** Итог поиска в репозиториях; `more` — найдено больше, чем показано. */
+export interface PackageSearch { packages: { name: string; description: string }[]; more: boolean }
+
+/** Сведения о пакете. */
+export interface PackageDetails {
+  version: string;
+  description: string;
+  homepage: string | null;
+  installedBytes: number | null;
+  depends: string[];
+}
+
+/** Что сделать с пакетами. `finish` — довести до конца оборванную установку. */
+export type PackageChange = { kind: "install" | "remove" | "upgrade"; name: string } | { kind: "upgradeAll" } | { kind: "finish" };
+
+/** Пакет в плане: `from` нет у нового, `to` — у удаляемого. */
+export interface PlannedPackage { name: string; from: string | null; to: string | null; security: boolean | null }
+
+/** План изменения: что с пакетами сделает менеджер сервера. */
+export interface PackagePlan {
+  installs: PlannedPackage[];
+  upgrades: PlannedPackage[];
+  removals: PlannedPackage[];
+  /** Что «Обновить всё» оставит на прежней версии. */
+  staying: { name: string; held: boolean }[];
+  /** Менеджер сначала обновит себя, и состав обновлений может измениться. */
+  approximate: boolean;
+  /** Не удалось узнать, чей SSH-сервер или оболочка: удаление может отрезать доступ. */
+  accessUnknown: boolean;
+  downloadBytes: number | null;
+  /** Строки менеджера: с ними сервер сверяет план перед изменением. */
+  lines: string[];
+}
+
+/** Чем закончилось изменение. `newSettings: null` — ответ сервера потерян. */
+export type PackageOutcome =
+  | { status: "done"; newSettings: string[] | null }
+  | { status: "partly"; remaining: string[]; detail: string; newSettings: string[] | null }
+  /** Приложение перестало ждать, а менеджер на сервере ещё работает. */
+  | { status: "continues" }
+  | { status: "unknown"; detail: string };
+
+/** Итог обновления списков репозиториев. */
+export interface ListsRefresh { complete: boolean; detail: string }
+
+/** Почему пакеты не прочитаны или не изменены. Причину назначает бэкенд. */
+export type PackageReason =
+  | "needsRoot" | "passwordMissing" | "passwordRejected" | "unsupported" | "busy" | "interrupted" | "changed" | "badName"
+  | "notFound" | "held" | "needed" | "protected" | "wouldRemove" | "noSpace" | "listsUnavailable" | "rejected";
+
+/** Отказ в чтении или изменении пакетов. */
+export interface PackageFailure {
+  kind: "packageFailed";
+  reason: PackageReason;
+  /** Пакеты или программа, на которые указывает причина. */
+  names: string[];
+  /** Ответ сервера как есть; пусто, если его нет. */
+  detail: string;
 }
 
 /** Пускает ли оболочка: `missing` — такой программы на сервере нет. */

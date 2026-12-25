@@ -241,7 +241,7 @@ describe("workspace", () => {
   it("asks before closing a tab whose server has unfinished work", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
-    queue.workOf.mockReturnValue([work("package_action", "running"), work("upload_path", "queued", "site.tar")]);
+    queue.workOf.mockReturnValue([work("run_package_change", "running"), work("upload_path", "queued", "site.tar")]);
 
     const staying = workspace.closeTab("b");
     await nextTick();

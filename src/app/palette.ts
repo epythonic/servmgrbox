@@ -35,7 +35,7 @@ const aliases: Partial<Record<SectionId, string>> = {
   processes: "top htop kill",
   services: "systemd systemctl демоны",
   cron: "crontab расписание планировщик",
-  packages: "apt пакетный менеджер",
+  packages: "apt apk пакетный менеджер установка программ",
   maintenance: "reboot перезагрузка выключение кэш",
   files: "sftp папки файлы",
   disk: "df du диск",

@@ -7,6 +7,7 @@ import { capabilitiesOf } from "@/shared/api/sessions";
 import { groupOf } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
+import { missingText } from "./missing";
 import { searchPalette, type PaletteEntry } from "./palette";
 import { useWorkspace } from "./workspace";
 
@@ -48,7 +49,7 @@ function label(entry: PaletteEntry): string {
 function hint(entry: PaletteEntry): string {
   if (entry.kind === "server") return entry.server.id === workspace.activeId ? t("palette.current") : `${entry.server.username}@${entry.server.host}`;
   if (entry.kind === "app") return "";
-  if (entry.missing) return t(`missing.${entry.missing}`);
+  if (entry.missing) return missingText(entry.missing, workspace.activeId ? capabilitiesOf(workspace.activeId) : null);
   const group = groupOf(entry.id);
   return group ? t(`groups.${group}`) : "";
 }

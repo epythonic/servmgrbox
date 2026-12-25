@@ -73,6 +73,11 @@
     loginsGap: null,
     /** Что в плане удаления отличается от обычного, по имени. */
     removal: {},
+    /** Пакеты «сервера» и то, что есть в его репозиториях. */
+    packages: { manager: "apt", packages: [], upgradesKnown: true, detail: "", listsUpdatedAt: 1798195328, work: { status: "idle" }, unfinished: [], interrupted: false, rebootRequired: false },
+    repository: [],
+    /** Что уйдёт вместе с пакетом, по имени. */
+    needs: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
     settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
@@ -167,6 +172,27 @@
       ];
       fake.logins = { bob: { state: "keyOnly" }, "www-data": { state: "keyOnly" } };
       fake.removal = { eve: { homeKept: "notOwned", crontab: true } };
+    },
+    /** Пакеты, с которыми бывает всякое. */
+    packages: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "packages" }, { serverId: "s2", section: "packages" }], activeServerId: "s1" };
+      const upgrade = (version, security = false) => ({ upgrade: { version, security } });
+      fake.packages.packages = [
+        fake.package("bash", "Shell <b>of</b> the server"),
+        fake.package("curl", "Command line tool for URLs", upgrade("8.1")),
+        fake.package("libssl3", "TLS library", upgrade("3.0.15", true)),
+        fake.package("mysql-server", "Database", { ...upgrade("8.4"), held: true }),
+        fake.package("nginx", "Web server", upgrade("1.26")),
+        fake.package("openssh-server", "SSH server"),
+        fake.package("shop", "Our shop"),
+      ];
+      fake.repository = [["nginx", "Web server"], ["nginx-doc", "Documentation"], ["jq", "JSON processor"], ["exim4", "Mail server"]].map(([name, description]) => ({ name, description }));
+      fake.needs = { libssl3: ["curl", "nginx"] };
+    },
+    /** Две тысячи пакетов: по ним видно, не запаздывает ли список. */
+    manyPackages: () => {
+      seeds.packages();
+      fake.packages.packages.push(...Array.from({ length: 2000 }, (_, index) => fake.package(`lib-number-${String(index).padStart(4, "0")}`, "One of many libraries with a rather long description of what it is for", index % 40 ? {} : { upgrade: { version: "2.0", security: index % 80 === 0 } })));
     },
     /** Ключи, с которыми бывает всякое. */
     keys: () => {
@@ -347,6 +373,33 @@
     return { ...fake.key(comment, { kind, options, fingerprint: `SHA256:${data}` }), id: `line of ${text.trim()}` };
   };
   /** Отказ в действии с учётной записью: код причины и то, к чему он относится. */
+  fake.packageFailure = (reason, names = [], detail = "") => ({ kind: "packageFailed", reason, names, detail });
+  /** Установленный пакет «сервера». */
+  fake.package = (name, description, change = {}) => ({ name, version: "1.0", architecture: "all", description, held: false, upgrade: null, ...change });
+  /** План изменения: как настоящий, он называет всех, кого заденет. */
+  fake.packagePlan = (change) => {
+    const { packages } = fake.packages;
+    const planned = ({ name, version, upgrade }, kind) => ({ name, from: kind === "install" ? null : version, to: kind === "remove" ? null : (upgrade?.version ?? "1.0"), security: kind === "upgrade" ? upgrade.security : null });
+    const plan = { installs: [], upgrades: [], removals: [], staying: [], approximate: false, accessUnknown: false, downloadBytes: null };
+    if (change.kind === "install") {
+      plan.installs.push(planned({ name: change.name, version: null }, "install"));
+      plan.downloadBytes = 2048;
+    }
+    if (change.kind === "remove") plan.removals = packages.filter(({ name }) => name === change.name || fake.needs[change.name]?.includes(name)).map((item) => planned(item, "remove"));
+    if (change.kind === "upgrade" || change.kind === "upgradeAll") {
+      plan.upgrades = packages.filter((item) => item.upgrade && !item.held && (change.kind === "upgradeAll" || item.name === change.name)).map((item) => planned(item, "upgrade"));
+      if (change.kind === "upgradeAll") plan.staying = packages.filter((item) => item.upgrade && item.held).map(({ name, held }) => ({ name, held }));
+    }
+    plan.lines = [...plan.installs, ...plan.upgrades, ...plan.removals].map(({ name, from, to }) => `${name} ${from} ${to}`);
+    return plan;
+  };
+  /** Делает с пакетами «сервера» то, что обещал план. */
+  fake.applyPlan = (plan) => {
+    const gone = new Set(plan.removals.map(({ name }) => name));
+    fake.packages.packages = fake.packages.packages.filter(({ name }) => !gone.has(name));
+    for (const { name, to } of plan.upgrades) Object.assign(fake.packages.packages.find((item) => item.name === name), { version: to, upgrade: null });
+    for (const { name } of plan.installs) fake.packages.packages.push(fake.package(name, fake.repository.find((item) => item.name === name)?.description ?? ""));
+  };
   fake.accountFailure = (reason, target = "", detail = "") => ({ kind: "accountFailed", reason, target, detail });
   /** Обычный местный пользователь. */
   fake.user = (name, uid, change = {}) => ({
@@ -676,7 +729,32 @@
       if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
       return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
     },
-    get_packages: () => ({ manager: "APT", pendingUpgrades: 0, packages: { items: [{ name: "nginx", version: "1.0", architecture: "all", description: "web server", installed: true }], hasMore: false } }),
+    get_ports: () => ({ items: [{ protocol: "tcp", state: "LISTEN", localAddress: "0.0.0.0:22", remoteAddress: "0.0.0.0:*", process: "sshd", pid: 1 }], hasMore: false }),
+    read_packages: () => structuredClone(fake.packages),
+    search_packages: ({ query }) => ({ packages: fake.repository.filter(({ name }) => name.includes(query)), more: false }),
+    read_package: ({ name }) => ({ version: "1.0", description: `All about ${name}`, homepage: `https://example.com/${name}`, installedBytes: 1048576, depends: ["libc6"] }),
+    // Как настоящий бэкенд: занятый менеджер и доступ к серверу проверяются до плана.
+    plan_package_change: ({ change }) => {
+      const { work } = fake.packages;
+      if (work.status === "busy") throw fake.packageFailure("busy", work.program ? [work.program] : []);
+      const plan = fake.packagePlan(change);
+      if (plan.removals.some(({ name }) => name === "openssh-server")) throw fake.packageFailure("protected", ["openssh-server"]);
+      return plan;
+    },
+    // Как настоящий бэкенд: другой план останавливает изменение.
+    run_package_change: ({ change, lines }) => {
+      const plan = fake.packagePlan(change);
+      if (plan.lines.join() !== lines.join()) throw fake.packageFailure("changed", [change.name ?? ""]);
+      fake.applyPlan(plan);
+      if (change.kind === "finish") Object.assign(fake.packages, { interrupted: false, unfinished: [] });
+      return { status: "done", newSettings: [] };
+    },
+    check_package_change: ({ plan }) => {
+      const names = new Set(fake.packages.packages.map(({ name }) => name));
+      const remaining = plan.installs.map(({ name }) => name).filter((name) => !names.has(name));
+      return remaining.length ? { status: "partly", remaining, detail: "", newSettings: null } : { status: "done", newSettings: null };
+    },
+    refresh_package_lists: () => { Object.assign(fake.packages, { upgradesKnown: true, detail: "", listsUpdatedAt: 1798200000 }); return { complete: true, detail: "" }; },
     read_accounts: () => structuredClone({ ...fake.accounts, users: fake.accounts.users.map((user) => ({ ...user, protection: user.uid === 0 ? "root" : user.name === fake.accounts.active ? "active" : null })) }),
     read_account_logins: () => {
       if (fake.loginsGap) return structuredClone(fake.loginsGap);

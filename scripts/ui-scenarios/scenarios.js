@@ -462,8 +462,8 @@
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_packages = () => { throw error; };
-      await openSection("packages");
+      fake.next.get_ports = () => { throw error; };
+      await openSection("sockets");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -483,11 +483,11 @@
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_ports = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => $("[data-package-details]"), "the package list");
+    await until(() => $(".network-workspace"), "the list of ports");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -495,7 +495,7 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_ports = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
@@ -750,12 +750,12 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_packages");
-    fake.next.get_packages = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("packages");
+    fake.hold("get_ports");
+    fake.next.get_ports = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("sockets");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_packages");
+    fake.release("get_ports");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
@@ -1106,8 +1106,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_packages = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("packages");
+    fake.next.get_ports = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("sockets");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -3451,8 +3451,178 @@
     page.close();
   }
 
+  /**
+   * Пакеты: списки и поиск, план до согласия, отказы, занятый сервер, работа,
+   * которой приложение не дождалось, и чьи это данные.
+   */
+  async function packagesScenarios() {
+    const page = await openFrame("packages", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-packages="${name}"]`;
+    const row = (name) => `[data-packages-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const shown = () => page.texts(`[data-packages-row] ${at("name")} .text`).join();
+    const said = () => page.text(at("notice"));
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const tab = (kind) => page.click(`[data-packages-tab="${kind}"]`);
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); await calm(); };
+    const act = async (name, kind) => { await pick(name); await page.click(`[data-packages-change="${kind}"]`); await calm(); };
+    const planOpen = () => page.count(at("plan")) === 1;
+    const planned = (kind) => page.texts(`[data-packages-plan="${kind}"] .name`).join();
+    const plan = () => page.text(at("plan")).replace(/\s+/g, " ");
+    const mainAnswer = () => page.attr(`${at("plan")} .primary`, "data-packages");
+    const accept = async () => { await page.click(at("accept")); await calm(); };
+    const disabled = (name) => page.attr(at(name), "disabled") !== null;
+    const args = (command) => server.argsOf(command);
+
+    // Первое чтение не удалось: это не «пакетов нет».
+    server.next.read_packages = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("packages: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the packages");
+    await calm();
+
+    // Списки.
+    check("packages: updates come first, security ones on top", shown() === "libssl3,curl,mysql-server,nginx" && cell("libssl3", "security") === "security", shown());
+    check("packages: the summary counts the updates and dates the lists", page.text(at("headline")).includes("4 updates are available, security updates among them: 1") && page.text(at("headline")).includes("APT") && page.text(at("lists")).includes("2026"), page.text(at("headline")));
+    check("packages: both versions are in the row", cell("curl", "version") === "1.0" && cell("curl", "upgrade") === "8.1");
+    await tab("installed");
+    check("packages: all installed packages are listed and the text of the server is not markup", shown().split(",").length === 7 && cell("bash", "description").includes("<b>of</b>") && page.count(`${row("bash")} b`) === 0, shown());
+    const reads = args("read_packages").length;
+    await page.fill(at("search"), "server web");
+    const found = shown();
+    await page.fill(at("search"), "zzz");
+    check("packages: a search looks at descriptions, names an empty query and asks the server nothing", found === "nginx" && page.text(at("empty")).includes("“zzz”") && args("read_packages").length === reads, found);
+    await page.fill(at("search"), "");
+
+    // Поиск в репозиториях спрашивает сервер, но не на каждую букву.
+    await tab("repositories");
+    check("packages: the search in repositories says what to type", page.text(at("empty")).includes("two letters"), page.text(at("empty")));
+    for (const text of ["n", "ng", "ngi"]) await page.fill(at("search"), text);
+    await until(() => shown() !== "", "the found packages");
+    check("packages: the server is asked once after the typing stops", args("search_packages").map(({ query }) => query).join() === "ngi" && shown() === "nginx,nginx-doc", JSON.stringify(args("search_packages")));
+    check("packages: what is installed already is marked", cell("nginx", "installed") === "installed" && page.count(`${row("nginx-doc")} ${at("installed")}`) === 0);
+    await page.fill(at("search"), "jq");
+    await until(() => shown() === "jq", "the other package");
+    await pick("jq");
+    check("packages: the details come from the server and the site is plain text", page.text('[data-packages-fact="homepage"]') === "https://example.com/jq" && page.count(`${at("facts")} a`) === 0 && page.text('[data-packages-fact="description"]') === "All about jq", page.text(at("facts")));
+
+    // Установка: план, согласие, исход.
+    await act("jq", "install");
+    check("packages: nothing is installed before the plan is agreed to", planOpen() && planned("installs") === "jq" && args("run_package_change").length === 0 && mainAnswer() === "accept", plan());
+    check("packages: the plan says how much to download and that the work cannot be stopped", plan().includes("2 KB will be downloaded") && plan().includes("cannot be stopped"), plan());
+    await page.click(at("decline"));
+    check("packages: a refusal sends nothing", !planOpen() && args("run_package_change").length === 0);
+    await act("jq", "install");
+    await accept();
+    check("packages: the package is installed once with the shown plan", args("run_package_change").length === 1 && args("run_package_change")[0].lines.join() === "jq null 1.0" && said().includes("jq is installed"), JSON.stringify(args("run_package_change")));
+
+    // Удаление забирает других: об этом сказано, и главная кнопка — отказ.
+    await tab("installed");
+    await act("libssl3", "remove");
+    check("packages: everyone who goes along is named", planned("removals") === "curl,libssl3,nginx" && page.count(at("others")) === 1 && page.texts('[data-packages-plan="removals"] .marked .name').join() === "curl,nginx", plan());
+    check("packages: the main answer to such a plan is a refusal", mainAnswer() === "decline", mainAnswer());
+    await page.click(at("decline"));
+    await act("shop", "remove");
+    check("packages: a removal that takes nobody else is an ordinary question", planned("removals") === "shop" && page.count(at("others")) === 0 && mainAnswer() === "accept", plan());
+    await accept();
+    check("packages: the removed package leaves the list and the choice", !shown().includes("shop") && page.count(at("selection")) === 0 && said().includes("shop is removed"), said());
+
+    // Доступ к серверу.
+    await act("openssh-server", "remove");
+    check("packages: the SSH server is not removed and it is said why", !planOpen() && said().includes("openssh-server") && said().includes("the app refuses") && shown().includes("openssh-server"), said());
+    await pick("mysql-server");
+    check("packages: a held package offers no update and says who holds it", page.count('[data-packages-change="upgrade"]') === 0 && page.count('[data-packages-change="remove"]') === 1 && page.text(at("held-note")).includes("administrator"), page.text(at("held-note")));
+
+    // План устарел, пока пользователь решал.
+    await act("curl", "upgrade");
+    check("packages: an update of one package shows both versions", planned("upgrades") === "curl" && plan().includes("1.0 → 8.1") && plan().includes("Settings you have edited will stay"), plan());
+    server.packages.packages.find(({ name }) => name === "curl").upgrade.version = "8.2";
+    await accept();
+    await until(planOpen, "the new plan");
+    check("packages: another plan stops the change and is asked about anew", page.count(at("plan-changed")) === 1 && plan().includes("1.0 → 8.2") && server.packages.packages.find(({ name }) => name === "curl").version === "1.0", plan());
+    server.next.run_package_change = ({ change }) => { server.applyPlan(server.packagePlan(change)); return { status: "done", newSettings: ["/etc/curl/curlrc.dpkg-dist"] }; };
+    await accept();
+    check("packages: the new settings files are named", said().includes("curl is updated") && said().includes("/etc/curl/curlrc.dpkg-dist"), said());
+
+    // Обновить всё; часть остаётся.
+    await page.click(at("upgrade-all"));
+    await calm();
+    check("packages: an update of everything names what stays", planned("upgrades") === "libssl3,nginx" && page.text(at("staying")).includes("mysql-server (held)"), plan());
+    server.next.run_package_change = () => ({ status: "partly", remaining: ["nginx"], detail: "dpkg: <i>error</i>", newSettings: [] });
+    await accept();
+    check("packages: an incomplete update is not called a success", page.attr(at("notice"), "role") === "alert" && said().includes("Left: nginx") && said().includes("<i>error</i>") && page.count(`${at("notice")} i`) === 0, said());
+
+    // Прерванная установка.
+    Object.assign(server.packages, { interrupted: true, unfinished: ["nginx"] });
+    await refresh();
+    check("packages: a cut installation is told and stops the update of everything", page.text(at("broken")).includes("cut short") && page.text(at("broken")).includes("nginx") && disabled("upgrade-all"), page.text(at("broken")));
+    await page.click(at("finish"));
+    await calm();
+    check("packages: it is finished only after a question", planOpen() && plan().includes("Nothing will be removed") && args("run_package_change").at(-1).change.kind === "upgradeAll", plan());
+    await accept();
+    check("packages: and the warning goes away", page.count(at("broken")) === 0 && said().includes("installation is finished"), said());
+
+    // Занятый сервер, репозитории и перезагрузка.
+    server.packages.work = { status: "busy", program: "unattended-upgr" };
+    server.packages.rebootRequired = true;
+    await refresh();
+    await tab("installed");
+    await pick("nginx");
+    check("packages: who works with packages is named and changes wait", page.text(at("work")).includes("unattended-upgr") && disabled("upgrade-all") && disabled("refresh-lists") && page.attr('[data-packages-change="remove"]', "disabled") !== null, page.text(at("work")));
+    check("packages: a needed reboot is told", page.text(at("reboot")).includes("reboot is needed"));
+    server.packages.work = { status: "idle" };
+    Object.assign(server.packages, { upgradesKnown: false, listsUpdatedAt: null, packages: server.packages.packages.map((item) => ({ ...item, upgrade: null })) });
+    await refresh();
+    await tab("upgrades");
+    check("packages: unknown updates are not called no updates", page.text(at("headline")).includes("not known") && page.text(at("empty")).includes("did not say") && page.text(at("lists")).includes("never"), `${page.text(at("headline"))} ${page.text(at("empty"))}`);
+    server.next.refresh_package_lists = () => ({ complete: false, detail: "E: 127.0.0.1:9 unreachable" });
+    await page.click(at("refresh-lists"));
+    await calm();
+    check("packages: a partial refresh of the lists is not a success", page.attr(at("notice"), "role") === "alert" && said().includes("Not all repository lists") && said().includes("127.0.0.1:9"), said());
+    await page.click(at("refresh-lists"));
+    await calm();
+    check("packages: a full one is", page.text(at("headline")).includes("No updates") && said().includes("lists are refreshed"), said());
+
+    // Приложение не дождалось: исход узнаётся, когда сервер освободится.
+    await tab("repositories");
+    await page.fill(at("search"), "exim");
+    await until(() => shown() === "exim4", "the mail server");
+    await act("exim4", "install");
+    server.next.run_package_change = () => { server.packages.work = { status: "busy", program: "apt-get" }; return { status: "continues" }; };
+    await accept();
+    check("packages: work that goes on without the app is not called a failure", page.text(at("work")).includes("Installing exim4: the server is still working") && said() === "" && disabled("refresh-lists"), `${page.text(at("work"))} ${said()}`);
+    server.packages.work = { status: "idle" };
+    server.applyPlan(server.packagePlan({ kind: "install", name: "exim4" }));
+    await refresh();
+    check("packages: its outcome is told when the server is free", page.count(at("work")) === 0 && said().includes("exim4 is installed") && args("run_package_change").filter(({ change }) => change.name === "exim4").length === 1, said());
+
+    // Две вкладки: исход одного сервера не показан под именем другого.
+    await tab("installed");
+    await act("nginx", "remove");
+    server.hold("run_package_change");
+    server.next.run_package_change = () => ({ status: "unknown", detail: "connection reset" });
+    await page.click(at("accept"));
+    await pause(60);
+    check("packages: nothing else can be started meanwhile", disabled("refresh-lists") && page.attr('[data-packages-change="remove"]', "disabled") !== null);
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("run_package_change");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-packages-server="s2"]') === 1 && page.count(at("headline")) === 1, "the packages of the second server");
+    await calm();
+    check("packages: the second server starts afresh and says nothing about the first", page.attr('[data-packages-tab="upgrades"]', "aria-pressed") === "true" && page.count(at("selection")) === 0 && said() === "", said());
+    if (page.count('[data-shell="operation-list"]') === 0) await page.click('[data-shell="operations"]');
+    const elsewhere = page.texts("[data-result]").join(" ");
+    check("packages: the outcome of the first server is kept with its name", elsewhere.includes("Removing nginx: the outcome is unknown"), elsewhere.slice(0, 120));
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

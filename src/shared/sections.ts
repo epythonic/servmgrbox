@@ -8,7 +8,7 @@ import type { ServerCapabilities } from "./api/models";
 import type { IconName } from "./ui/icon-paths";
 
 /** Чего может не быть на сервере, чтобы раздел работал. */
-export type Requirement = "systemd" | "cron" | "apt" | "containers" | "networkTool";
+export type Requirement = "systemd" | "cron" | "packageManager" | "containers" | "networkTool";
 
 /** Описание раздела: значок и то, без чего он не открывается. */
 interface SectionDefinition {
@@ -23,7 +23,7 @@ export const sections = {
   processes: { icon: "processes" },
   services: { icon: "services", needs: "systemd" },
   cron: { icon: "cron", needs: "cron" },
-  packages: { icon: "packages", needs: "apt" },
+  packages: { icon: "packages", needs: "packageManager" },
   maintenance: { icon: "wrench" },
   files: { icon: "folder" },
   disk: { icon: "disk" },
@@ -102,7 +102,7 @@ export function groupOf(section: SectionId): GroupId | null {
 const available: Record<Requirement, (capabilities: ServerCapabilities) => boolean> = {
   systemd: (capabilities) => capabilities.systemd,
   cron: (capabilities) => capabilities.cron,
-  apt: (capabilities) => capabilities.packageManager === "apt-get",
+  packageManager: (capabilities) => capabilities.packageManager === "apt-get" || capabilities.packageManager === "apk",
   containers: (capabilities) => capabilities.docker || capabilities.podman,
   networkTool: (capabilities) => Boolean(capabilities.networkTool),
 };

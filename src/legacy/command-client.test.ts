@@ -32,7 +32,7 @@ describe("command client of the old screens", () => {
   it("is busy with its read or with an action of the shown server, but not with long work", async () => {
     const { invokeCommand, screenOperation } = await setup();
     void invokeCommand("upload_path", { serverId: "a" });
-    void invokeCommand("package_action", { serverId: "a" });
+    void invokeCommand("run_package_change", { serverId: "a" });
     expect(screenOperation("a")).toBeNull();
 
     void invokeCommand("signal_process", { serverId: "a" });
@@ -49,7 +49,7 @@ describe("command client of the old screens", () => {
     // но её успех не значит, что сервер снова подключён: сеанс открывает
     // только просьба пользователя.
     const { invokeCommand, sessionOf } = await setup();
-    const outlived = invokeCommand("package_action", { serverId: "a" });
+    const outlived = invokeCommand("run_package_change", { serverId: "a" });
     pending[0]?.answer("ok");
     await expect(outlived).resolves.toBe("ok");
     expect(sessionOf("a")).toBeNull();

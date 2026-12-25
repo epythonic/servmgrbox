@@ -13,6 +13,7 @@ import { groupOf, missingRequirement, navigation, sections, type SectionId } fro
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import PopupMenu, { type MenuItem } from "@/shared/ui/PopupMenu.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
+import { missingText } from "./missing";
 import SectionTree from "./SectionTree.vue";
 import { useWorkspace } from "./workspace";
 
@@ -60,14 +61,14 @@ function run(action: ServerAction): void {
 function groupItems(children: readonly SectionId[]): MenuItem<SectionId>[] {
   return children.map((id) => {
     const missing = missingRequirement(id, capabilities.value);
-    return { id, label: t(`sections.${id}`), icon: sections[id].icon, selected: id === section, unavailable: missing ? t(`missing.${missing}`) : undefined };
+    return { id, label: t(`sections.${id}`), icon: sections[id].icon, selected: id === section, unavailable: missing ? missingText(missing, capabilities.value) : undefined };
   });
 }
 
 /** Подпись раздела верхнего уровня в узком виде вместе с причиной недоступности. */
 function title(id: SectionId): string {
   const missing = missingRequirement(id, capabilities.value);
-  return missing ? `${t(`sections.${id}`)}. ${t(`missing.${missing}`)}` : t(`sections.${id}`);
+  return missing ? `${t(`sections.${id}`)}. ${missingText(missing, capabilities.value)}` : t(`sections.${id}`);
 }
 </script>
 

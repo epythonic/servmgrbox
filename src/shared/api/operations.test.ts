@@ -96,7 +96,7 @@ describe("operations", () => {
   it("drops the queue of a server and keeps what the screens report", async () => {
     const { operations, runOperation, dropQueuedOperations, reportOutcome, dismissResult, markResultsSeen } = await load();
     tauri.invoke.mockImplementation(() => new Promise(() => undefined));
-    void runOperation("package_action", { serverId: "a" });
+    void runOperation("run_package_change", { serverId: "a" });
     const upload = runOperation("upload_path", { serverId: "a" });
     dropQueuedOperations("a");
     await expect(upload).rejects.toThrow("Operation cancelled");

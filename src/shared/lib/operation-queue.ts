@@ -70,9 +70,13 @@ export const operationKinds = {
   list_cron_jobs: "read",
   save_cron_job: "action",
   run_cron_action: "action",
-  get_packages: "read",
-  get_package_details: "read",
-  package_action: "long",
+  read_packages: "read",
+  search_packages: "read",
+  read_package: "read",
+  plan_package_change: "read",
+  check_package_change: "read",
+  refresh_package_lists: "long",
+  run_package_change: "long",
   read_accounts: "read",
   read_account_logins: "read",
   create_account: "action",
@@ -137,6 +141,7 @@ const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
   "change_account_groups",
   "create_account_group",
   "delete_account_group",
+  "run_package_change",
 ]);
 
 /** Аргументы команды в том виде, в каком их получает бэкенд. */

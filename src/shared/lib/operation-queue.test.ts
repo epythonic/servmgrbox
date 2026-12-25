@@ -55,7 +55,7 @@ describe("command kinds", () => {
     expect(kindOf("brand_new_command")).toBe("action");
     expect(isRemoteCommand("brand_new_command")).toBe(false);
     expect(kindOf("list_services")).toBe("read");
-    expect(kindOf("package_action")).toBe("long");
+    expect(kindOf("run_package_change")).toBe("long");
   });
 
   it("keeps out a command that only starts background work and names no server", () => {
@@ -176,8 +176,8 @@ describe("actions", () => {
     const { queue, calls } = setup();
     void queue.run("signal_process", { serverId: "a" });
     void queue.run("signal_process", { serverId: "b" });
-    void queue.run("package_action", { serverId: "a" });
-    expect(calls.map((call) => call.command)).toEqual(["signal_process", "signal_process", "package_action"]);
+    void queue.run("run_package_change", { serverId: "a" });
+    expect(calls.map((call) => call.command)).toEqual(["signal_process", "signal_process", "run_package_change"]);
   });
 
   it("go on after an earlier one failed, and the failure stays in the results", async () => {
@@ -204,7 +204,7 @@ describe("actions", () => {
 
   it("never reach the server when cancelled in the queue", async () => {
     const { queue, cancelled, calls, outcomes, sent } = setup();
-    const first = queue.run("package_action", { serverId: "a" });
+    const first = queue.run("run_package_change", { serverId: "a" });
     const waiting = queue.run("upload_path", { serverId: "a" }, { subject: "a.txt" });
     queue.cancel("op-2");
     await expect(waiting).rejects.toBeInstanceOf(OperationCancelledError);
@@ -212,7 +212,7 @@ describe("actions", () => {
     calls[0]?.answer("done");
     await first;
     expect(sent("upload_path")).toEqual([]);
-    expect(outcomes()).toEqual(["package_action:done"]);
+    expect(outcomes()).toEqual(["run_package_change:done"]);
   });
 
   it("are called interrupted when the backend only says it stopped the command", async () => {
@@ -262,14 +262,14 @@ describe("actions", () => {
 describe("the queue of a server", () => {
   it("is dropped without reaching the server, while the running operation goes on", async () => {
     const { queue, cancelled, calls, outcomes, states } = setup();
-    const upgrade = queue.run("package_action", { serverId: "a" });
+    const upgrade = queue.run("run_package_change", { serverId: "a" });
     const upload = queue.run("upload_path", { serverId: "a" });
     const elsewhere = queue.run("upload_path", { serverId: "b" });
     void queue.run("upload_path", { serverId: "b" }).catch(() => undefined);
     queue.dropQueued("a");
     await expect(upload).rejects.toBeInstanceOf(OperationCancelledError);
     expect(cancelled).toEqual([]);
-    expect(states()).toEqual(["package_action:running", "upload_path:running", "upload_path:queued"]);
+    expect(states()).toEqual(["run_package_change:running", "upload_path:running", "upload_path:queued"]);
     expect(outcomes()).toEqual(["upload_path:notStarted"]);
     calls[0]?.answer("upgraded");
     await expect(upgrade).resolves.toBe("upgraded");
