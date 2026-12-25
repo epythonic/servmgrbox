@@ -1868,6 +1868,7 @@ export const en: Messages = {
       process: "Process",
       disk: "Disk",
       open: "Show the process {name}",
+      more: "and {count} more",
     },
     containers: {
       title: "Space used by containers",

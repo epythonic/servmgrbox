@@ -6,7 +6,7 @@ import type { DiskMeasurement } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
 import AppButton from "@/shared/ui/AppButton.vue";
 import RecordTable, { type RecordColumn } from "@/shared/ui/RecordTable.vue";
-import { largestFiles } from "./disk";
+import { isExact, largestFiles } from "./disk";
 
 const { result } = defineProps<{ result: DiskMeasurement }>();
 const emit = defineEmits<{ openEntry: [path: string] }>();
@@ -28,7 +28,7 @@ const columns = computed((): RecordColumn[] => [
       <template #cell="{ row, column }">
         <span v-if="column === 'size'">{{ format.bytes(row.bytes) }}</span>
         <span v-else-if="column === 'modified'" class="muted">{{ row.modifiedAt === null ? t("disk.unknown") : format.dateTime(row.modifiedAt * 1000) }}</span>
-        <AppButton v-else variant="quiet" icon="files" :label="t('disk.tree.open')" @click.stop="emit('openEntry', row.path)" />
+        <AppButton v-else-if="isExact(row.path)" variant="quiet" icon="files" :label="t('disk.tree.open')" @click.stop="emit('openEntry', row.path)" />
       </template>
     </RecordTable>
     <p class="muted">{{ t("disk.files.limit", { count: format.number(files.length) }) }}</p>

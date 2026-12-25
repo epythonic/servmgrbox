@@ -37,8 +37,9 @@ function titleOf({ name, pid }: HeldProcess): string {
         <span v-if="column === 'size'">{{ format.bytes(row.bytes) }}</span>
         <span v-else-if="column === 'process'" class="processes">
           <button v-for="process in row.processes" :key="process.pid" type="button" class="link" :aria-label="t('disk.held.open', { name: titleOf(process) })" :data-disk-process="process.pid" @click.stop="emit('openProcess', process.pid)">{{ titleOf(process) }}</button>
+          <span v-if="row.holders > row.processes.length" class="muted">{{ t("disk.held.more", { count: format.number(row.holders - row.processes.length) }) }}</span>
         </span>
-        <span v-else class="muted">{{ row.mount ?? t("disk.unknown") }}</span>
+        <span v-else class="muted">{{ row.mounts[0] ?? t("disk.unknown") }}</span>
       </template>
     </RecordTable>
   </template>

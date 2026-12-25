@@ -62,6 +62,14 @@ export function nameOf(path: string): string {
   return path === "/" ? "/" : path.slice(path.lastIndexOf("/") + 1);
 }
 
+/**
+ * Знает ли приложение путь точно. Имя не в UTF-8 приходит с заменёнными знаками:
+ * по такому пути сервер ничего не найдёт, хотя запись на месте.
+ */
+export function isExact(path: string): boolean {
+  return !path.includes("\uFFFD");
+}
+
 /** Лежит ли путь внутри папки. */
 function isInside(path: string, folder: string): boolean {
   return path !== folder && path.startsWith(folder === "/" ? "/" : `${folder}/`);
@@ -102,7 +110,7 @@ export function rowsIn(tree: Tree, { unnamed }: DiskMeasurement, folder: string)
   const rows = (tree.children.get(folder) ?? []).map((entry): FolderRow => {
     const bytes = tree.partly.has(entry.path) ? null : entry.bytes;
     const sparse = entry.kind === "file" && entry.lengthBytes !== null && entry.lengthBytes > entry.bytes * 1.5;
-    return { key: entry.path, name: nameOf(entry.path), path: entry.path, kind: entry.kind, bytes, share: shareOf(bytes), modifiedAt: entry.modifiedAt, sparseLength: sparse ? entry.lengthBytes : null };
+    return { key: entry.path, name: nameOf(entry.path), path: isExact(entry.path) ? entry.path : null, kind: entry.kind, bytes, share: shareOf(bytes), modifiedAt: entry.modifiedAt, sparseLength: sparse ? entry.lengthBytes : null };
   });
   for (const { folder: home, beginning, bytes } of unnamed) {
     if (home !== folder) continue;
@@ -173,7 +181,7 @@ export interface Account {
 export function accountOf({ whole, cut, usedBytes, entries, folder, held, unread, fileSystem }: DiskMeasurement): Account | null {
   const foundBytes = entries.find(({ path }) => path === folder)?.bytes;
   if (!whole || cut || usedBytes === null || foundBytes === undefined) return null;
-  const heldBytes = held.filter(({ mount }) => mount === folder).reduce((sum, { bytes }) => sum + bytes, 0);
+  const heldBytes = held.filter(({ mounts }) => mounts.includes(folder)).reduce((sum, { bytes }) => sum + bytes, 0);
   const gap = usedBytes - foundBytes - heldBytes;
   const reasons: Reason[] = [
     ...(unread ? ["unread" as const] : []),

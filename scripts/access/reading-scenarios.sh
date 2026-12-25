@@ -16,7 +16,7 @@ value() { part "$1" | awk -F '\t' -v key="$2" '$1 == key { print $2; exit }'; }
 
 echo "1. the overview"
 # Диски дописывает приложение; сам file_systems.sh проверяют disk-scenarios.sh
-{ cat $O; echo patience=1; cat /scripts/file_systems.sh; } | sh -s >/tmp/overview 2>/tmp/err
+{ cat $O; echo patience=1; echo disks_only=yes; cat /scripts/file_systems.sh; } | sh -s >/tmp/overview 2>/tmp/err
 expect "nothing in stderr" "" "$(cat /tmp/err)"
 expect "every section" "profile memory uptime network cpu disks" \
   "$(sed -n 's/^__SERVMGRBOX_OVERVIEW_V1__//p' /tmp/overview | paste -s -d ' ' -)"

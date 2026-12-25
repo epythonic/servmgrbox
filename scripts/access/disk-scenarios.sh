@@ -134,7 +134,22 @@ if [ -n "$excludes" ]; then
   expect "a folder mounted again is left out" "" "$(section entries | grep again)"
 fi
 
-echo "4. another user, other folders"
+echo "4. folders mounted more than once"
+folder=/m
+real /m/own/big 20; real /m/other/x 3; real /away/y 6; mkdir -p /m/in /m/in2 /m/copy
+mount --bind /m/own /m/own; mount --bind /away /m/in; mount --bind /away /m/in2; mount --bind /m/own /m/copy
+measure root $folder
+expect "one mounted on itself is counted, and every other once" yes "$(near 29700 "$(size "")")"
+if [ -n "$excludes" ]; then
+  expect "in its own place" "20480 6144" "$(size /own/big) $(size /in/y)"
+  expect "and not in the others" " " "$(size /copy/big) $(size /in2/y)"
+fi
+mkdir /few; echo x > /few/a; folder=/few
+measure root $folder
+expect "a small folder is told by its size" "yes 1" "$(near 8 "$(size "")") $(section entries | wc -l | tr -d ' ')"
+
+echo "5. another user, other folders"
+folder=/t
 measure plain $folder
 expect "a closed folder is counted" "1 1" "$(section walk | awk '{ print $1, $3 }')"
 expect "and not shown" "" "$(size /closed)"
@@ -153,7 +168,7 @@ folder='/t/we ird%s\x'
 measure root "$folder"
 expect "an odd name of the folder" "/	tmpfs yes" "$(section place) $(near 2048 "$(size /in)")"
 
-echo "5. the end of the walk"
+echo "6. the end of the walk"
 # Обход, который не кончается сам: программа du печатает и ждёт.
 cat > /tmp/fake/du <<'EOF'
 #!/bin/sh
@@ -185,7 +200,7 @@ expect "all of them are counted" 20201 "$(section walk | cut -d ' ' -f 2)"
 expect "no walk is left" 0 "$(walkers)"
 expect "nor a walk that would not end itself" "" "$(cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' ' | grep -o 'sleep 3[0]')"
 
-echo "6. deleted files"
+echo "7. deleted files"
 folder=/t
 sh -c 'exec 7>/t/gone.log; dd if=/dev/zero bs=1M count=3 >&7 2>/dev/null; rm /t/gone.log; sleep 60 & exec sleep 60' &
 holder=$!
@@ -193,12 +208,23 @@ mkdir -p /mem; mount -t tmpfs none /mem
 sh -c 'exec 7>/mem/gone; dd if=/dev/zero bs=1M count=2 >&7 2>/dev/null; rm /mem/gone; exec sleep 60' &
 sleep 1
 measure root $folder
-expect "a held file is told" "6144 /t/gone.log" "$(section held | awk -F '\t' -v pid=$holder '$4 == pid { print $3, $5 }')"
+expect "a held file is told" "6144 /t/gone.log 2" "$(section held | awk -F '\t' -v pid=$holder '$5 == pid { print $3, $7, $4 }')"
 expect "with every process that holds it" 2 "$(section held | grep -c '/t/gone.log')"
 expect "it is one file" 1 "$(section held | grep '/t/gone.log' | cut -f 1,2 | sort -u | wc -l | tr -d ' ')"
 expect "the name of the process" sleep "$(section names | awk -F '\t' -v pid=$holder '$1 == pid { print $2 }')"
-number=$(section held | awk -F '\t' '$5 == "/mem/gone" { print $1 }')
-expect "a file in memory is told by its device" tmpfs "$(section devices | awk -F '\t' -v number="$number" '{ split($1, d, ":") } d[1] * 256 + d[2] % 256 + int(d[2] / 256) * 1048576 == number { print $2; exit }')"
+number=$(section held | awk -F '\t' '$7 == "/mem/gone" { print $1 }')
+expect "a file in memory is told by its device" tmpfs "$(section devices | awk -F '\t' -v number="$number" '{ split($2, d, ":") } d[1] * 256 + d[2] % 256 + int(d[2] / 256) * 1048576 == number { print $3; exit }')"
+mount=$(section held | awk -F '\t' -v pid=$holder '$5 == pid { print $6 }')
+expect "and by the number of its mount" / "$(section devices | awk -F '\t' -v mount="$mount" '$1 == mount { print $5 }')"
+# Один файл у множества процессов не вытесняет другие.
+real /h/one 9; real /h/two 5
+sleep 60 7< /h/two &
+exec 7< /h/one
+i=0; while [ $i -lt 230 ]; do sleep 60 & i=$((i + 1)); done
+exec 7<&-
+unlink /h/one; unlink /h/two
+measure root $folder
+expect "a file of many processes does not push out the others" "20 230 1 1" "$(section held | awk -F '\t' '$7 == "/h/one" { one++; all = $4 } $7 == "/h/two" { two++; its = $4 } END { print one, all, two, its }')"
 measure plain $folder
 expect "a user sees no processes of others" "" "$(section held)"
 expect "the answer has its end" "MM end" "$(tail -1 /tmp/out)"

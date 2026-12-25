@@ -11,9 +11,17 @@ use std::collections::{HashMap, HashSet};
 const SCRIPT: &str = include_str!("scripts/file_systems.sh");
 
 /// Скрипт для дописывания к скрипту раздела. `patience` — сколько секунд ждать
-/// одну сетевую файловую систему; все вместе ждут вдвое дольше.
-pub(crate) fn script(patience: u8) -> String {
-    format!("patience={patience}\n{SCRIPT}")
+/// одну сетевую файловую систему; все вместе ждут вдвое дольше. С `disks_only` в
+/// ответе нет файловых систем в памяти и inode.
+pub(crate) fn script(patience: u8, disks_only: bool) -> String {
+    let disks_only = if disks_only { "yes" } else { "" };
+    format!("patience={patience}\ndisks_only={disks_only}\n{SCRIPT}")
+}
+
+/// Насколько место подключения представляет свою файловую систему: чем меньше,
+/// тем лучше. `whole` — подключён её корень, а не папка внутри неё.
+pub(crate) fn rank(path: &str, whole: bool) -> (bool, bool, usize) {
+    (path != "/", !whole, path.chars().count())
 }
 
 /// Место подключения из ответа скрипта.
@@ -29,13 +37,8 @@ struct Place {
 
 impl Place {
     /// Чем меньше, тем лучше место представляет свою файловую систему.
-    fn order(&self) -> (bool, bool, bool, usize) {
-        (
-            self.path != "/",
-            self.file,
-            !self.whole,
-            self.path.chars().count(),
-        )
+    fn order(&self) -> (bool, (bool, bool, usize)) {
+        (self.file, rank(&self.path, self.whole))
     }
 }
 

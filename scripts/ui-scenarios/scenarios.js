@@ -4425,7 +4425,7 @@
     await page.click('[data-disk-tab="files"]');
     check("disk: the largest files of every depth are listed", page.texts('[data-disk-file="name"] .text').join() === "/var/lib/two spaces <b>x.bin,/swap.img", page.texts('[data-disk-file="name"] .text').join());
     await page.click('[data-disk-tab="held"]');
-    check("disk: a deleted file is shown with what holds it", flat('[data-disk-tab="held"]') === "Deleted but open (1)" && flat('[data-disk-held="process"]') === "nginx (80)81" && page.text(at("result")).includes("comes back when the process closes the file"), flat('[data-disk-held="process"]'));
+    check("disk: a deleted file is shown with what holds it", flat('[data-disk-tab="held"]') === "Deleted but open (1)" && flat('[data-disk-held="process"]') === "nginx (80)81and 21 more" && page.text(at("result")).includes("comes back when the process closes the file"), flat('[data-disk-held="process"]'));
 
     // Прерванный обход.
     server.next.measure_folder = () => server.measured("/", { entries: [server.diskEntry("/var/lib/app", 6, "folder"), server.diskEntry("/usr", 3, "folder")], cut: true, capped: true, gap: null, held: [] });

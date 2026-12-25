@@ -1873,6 +1873,7 @@ export const ru = {
       process: "Процесс",
       disk: "Диск",
       open: "Показать процесс {name}",
+      more: "и ещё {count}",
     },
     containers: {
       title: "Место контейнеров",

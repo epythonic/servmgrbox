@@ -4,7 +4,9 @@
 #
 # Перед скриптом приложение ставит строку `patience=…`: сколько секунд ждать одну
 # сетевую файловую систему. Все сетевые вместе ждут вдвое дольше: `df`,
-# спросивший молчащую, сам не вернётся.
+# спросивший молчащую, сам не вернётся. Строка `disks_only=yes` убирает из ответа
+# файловые системы в памяти и inode: на сервере с контейнерами таких систем
+# десятки, а «Обзор» читается каждые пять секунд и их не показывает.
 #
 # Каждая строка — слово и поля через табуляцию. Устройство везде записано как
 # «старший:младший» из mountinfo, а в путях и именах пробел, табуляция, перевод
@@ -44,6 +46,7 @@ ask() {
   code=$?
   case $code in 124 | 137 | 143) return 1 ;; esac
   printf '%s\n' "$answer" | numbers space "$device" 3 || return 0
+  [ -z "$disks_only" ] || return 0
   answer=$("$@" df -Pi "$path" 2>/dev/null) && printf '%s\n' "$answer" | numbers inodes "$device" 2
   return 0
 }
@@ -54,12 +57,13 @@ if timeout -s KILL 1 true 2>/dev/null; then guard=yes; fi
 spent=0
 asked=' '
 # Подключённое последним закрывает прежнее на том же месте.
-awk '
+awk -v disks_only="$disks_only" '
   {
     for (i = 7; i < NF; i++) if ($i == "-") break
     type = $(i+1)
     if ($5 != "/") {
       if (type ~ /^(overlay|aufs|proc|sysfs|devtmpfs|devpts|mqueue|cgroup2?|debugfs|tracefs|securityfs|selinuxfs|smackfs|pstore|bpf|configfs|binfmt_misc|nsfs|hugetlbfs|autofs|efivarfs|fusectl|rpc_pipefs|nfsd|ramfs|fuse\.(lxcfs|portal|gvfsd-fuse))$/) next
+      if (disks_only && type == "tmpfs") next
       if ($5 == "/dev" || $5 ~ /^\/(proc|sys)\//) next
     }
     if (!($5 in line)) order[++count] = $5
@@ -69,7 +73,10 @@ awk '
 ' /proc/self/mountinfo 2>/dev/null | while IFS='	' read -r device type source folder place; do
   # printf понимает коды ядра; знак процента для него особый, а буква в конце
   # не даёт подстановке срезать перевод строки.
-  path=$(printf "$(printf '%s' "$place" | sed 's/%/%%/g')x"); path=${path%x}
+  case $place in
+    *\\*) path=$(printf "$(printf '%s' "$place" | sed 's/%/%%/g')x"); path=${path%x} ;;
+    *) path=$place ;;
+  esac
   case $type in
     nfs | nfs4 | cifs | smb3 | smbfs | ceph | glusterfs | 9p | afs | lustre | beegfs | virtiofs | fuse | fuse.*) network=yes ;;
     *) network= ;;

@@ -55,8 +55,11 @@ pub(crate) fn list(
     operation_id: Option<&str>,
 ) -> Result<Vec<FileSystem>, String> {
     with_client(store, server_id, operation_id, |client, _| {
-        let output =
-            client.exec_posix_script_bounded(&file_systems::script(PATIENCE), &[], LIST_LIMIT)?;
+        let output = client.exec_posix_script_bounded(
+            &file_systems::script(PATIENCE, false),
+            &[],
+            LIST_LIMIT,
+        )?;
         let found = file_systems::parse(&output.lines().collect::<Vec<_>>());
         if found.is_empty() {
             return Err("The server did not report its file systems".to_string());

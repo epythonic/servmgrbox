@@ -185,7 +185,8 @@ fn live_a_whole_disk_and_its_deleted_files() {
         .iter()
         .find(|one| one.path == "/var/sbx-gone.log")
         .unwrap();
-    assert_eq!((gone.bytes, gone.mount.as_deref()), (3 << 20, Some("/")));
+    assert_eq!((gone.bytes, gone.holders), (3 << 20, 1));
+    assert_eq!(gone.mounts[0], "/");
     assert_eq!(gone.processes[0].name.as_deref(), Some("sleep"));
 }
 

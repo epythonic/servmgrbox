@@ -11,7 +11,7 @@ import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import MeterBar from "@/shared/ui/MeterBar.vue";
 import RecordTable, { type RecordColumn } from "@/shared/ui/RecordTable.vue";
-import { pageSize, rowsIn, treeOf, type FolderRow, type Measured } from "./disk";
+import { isExact, pageSize, rowsIn, treeOf, type FolderRow, type Measured } from "./disk";
 
 const { measured, folder } = defineProps<{ measured: Measured; folder: string; busy: boolean }>();
 const emit = defineEmits<{ enter: [folder: string]; measure: [folder: string]; openEntry: [path: string, folder: boolean] }>();
@@ -54,7 +54,7 @@ function pick(key: string): void {
       <span v-if="index > (parts[0]?.path === '/' ? 1 : 0)" class="muted">/</span>
       <button type="button" class="part" :aria-current="part.path === folder ? 'location' : undefined" :data-disk-part="part.path" @click="emit('enter', part.path)">{{ part.name }}</button>
     </template>
-    <AppButton v-if="folder !== measured.result.folder" icon="refresh" :disabled="busy" data-disk="measure-folder" @click="emit('measure', folder)">{{ t("disk.againFolder") }}</AppButton>
+    <AppButton v-if="folder !== measured.result.folder && isExact(folder)" icon="refresh" :disabled="busy" data-disk="measure-folder" @click="emit('measure', folder)">{{ t("disk.againFolder") }}</AppButton>
   </nav>
   <p v-if="refreshedAt" class="muted" data-disk="refreshed">{{ t("disk.tree.refreshed", { time: format.time(refreshedAt) }) }}</p>
   <p v-if="!rows.length" class="muted" data-disk="empty">{{ t("disk.tree.empty") }}</p>

@@ -51,7 +51,10 @@ pub fn overview(
 ) -> Result<ServerOverview, String> {
     with_client(store, server_id, operation_id, |client, profile| {
         let capabilities = detect_capabilities(client)?;
-        let script = format!("{OVERVIEW_SCRIPT}\n{}", file_systems::script(DISK_PATIENCE));
+        let script = format!(
+            "{OVERVIEW_SCRIPT}\n{}",
+            file_systems::script(DISK_PATIENCE, true)
+        );
         let output = client.exec_posix_survey(&script, MAX_OVERVIEW_OUTPUT_BYTES)?;
         if !output.stdout.contains(OVERVIEW_SECTION_MARKER) {
             return Err(command_error(&output));

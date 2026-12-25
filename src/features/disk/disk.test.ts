@@ -66,6 +66,11 @@ describe("the tree", () => {
     expect(nameOf("/")).toBe("/");
   });
 
+  it("does not open a name that is not UTF-8", () => {
+    const broken = measurement("/", [folder("/", 9), folder("/old\uFFFD\uFFFD", 9)]);
+    expect(rowsIn(treeOf(broken), broken, "/")).toMatchObject([{ name: "old\uFFFD\uFFFD", path: null, kind: "folder", bytes: 9 }]);
+  });
+
   it("lists files of every depth", () => {
     expect(largestFiles(result).map(({ path }) => path)).toEqual(["/var/lib/big", "/swap"]);
   });
@@ -83,6 +88,12 @@ describe("a folder measured again", () => {
     expect([...after.refreshed]).toEqual([["/var/lib", 9]]);
     // Папка выше измерена заново: время её части больше не нужно.
     expect([...withPart(after, "/var", measurement("/var", [folder("/var", 5)]), 12).refreshed]).toEqual([["/var", 12]]);
+  });
+
+  it("stays in the tree when little is left in it", () => {
+    const after = withPart(before, "/var/lib", measurement("/var/lib", [folder("/var/lib", 1)]), 9);
+    expect(shown(after.result, "/var")).toEqual([["lib", "folder", 1], ["", "rest", 100]]);
+    expect(shown(after.result, "/var/lib")).toEqual([["", "rest", 1]]);
   });
 
   it("disappears when the server has it no more", () => {
@@ -103,7 +114,7 @@ describe("the account of a disk", () => {
   const entries = [folder("/", 25_000)];
 
   it("names what is not explained and why", () => {
-    const held = [{ path: "/a", bytes: 5_000, mount: "/", processes: [] }, { path: "/b", bytes: 900, mount: "/data", processes: [] }];
+    const held = [{ path: "/a", bytes: 5_000, mounts: ["/mnt/main", "/"], processes: [], holders: 1 }, { path: "/b", bytes: 900, mounts: ["/data"], processes: [], holders: 1 }];
     expect(accountOf(measurement("/", entries, { usedBytes: 40_000, held, unread: 3 }))).toEqual({ usedBytes: 40_000, foundBytes: 25_000, heldBytes: 5_000, gapBytes: 10_000, reasons: ["unread", "general"] });
     expect(accountOf(measurement("/", entries, { usedBytes: 40_000, fileSystem: "overlay" }))?.reasons).toEqual(["container", "general"]);
     expect(accountOf(measurement("/", entries, { usedBytes: 40_000, fileSystem: "btrfs" }))?.reasons).toEqual(["volumes", "general"]);

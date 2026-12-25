@@ -1,6 +1,6 @@
 //! Разбор ответа обхода: `scripts/disk_measure.sh` и `scripts/disk_held_files.sh`.
 
-use crate::file_systems::{kind_of, unescape};
+use crate::file_systems::{kind_of, rank, unescape};
 use crate::models::{
     DiskEntry, DiskEntryKind, DiskMeasurement, FileSystemKind, HeldFile, HeldProcess, UnnamedEntry,
 };
@@ -156,28 +156,12 @@ fn held(parts: &HashMap<&str, Vec<&str>>) -> Vec<HeldFile> {
     let names: HashMap<&str, &str> = lines("names")
         .filter_map(|line| line.split_once('\t'))
         .collect();
-    let mut devices: HashMap<u64, (FileSystemKind, String)> = HashMap::new();
-    for line in lines("devices") {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [device, kind, path] = fields.as_slice() else {
-            continue;
-        };
-        let Some(device) = device_number(device) else {
-            continue;
-        };
-        let path = unescape(path);
-        let known = devices
-            .entry(device)
-            .or_insert_with(|| (kind_of(kind), path.clone()));
-        if path.len() < known.1.len() {
-            known.1 = path;
-        }
-    }
+    let mounts = Mounts::read(lines("devices"));
     let mut order: Vec<(&str, &str)> = Vec::new();
     let mut files: HashMap<(&str, &str), HeldFile> = HashMap::new();
     for line in lines("held") {
-        let fields: Vec<&str> = line.splitn(5, '\t').collect();
-        let [device, inode, blocks, pid, path] = fields.as_slice() else {
+        let fields: Vec<&str> = line.splitn(7, '\t').collect();
+        let [device, inode, blocks, holders, pid, mount, path] = fields.as_slice() else {
             continue;
         };
         let (Ok(number), Ok(blocks), Ok(pid)) = (
@@ -187,8 +171,8 @@ fn held(parts: &HashMap<&str, Vec<&str>>) -> Vec<HeldFile> {
         ) else {
             continue;
         };
-        let home = devices.get(&number);
-        if home.is_some_and(|(kind, _)| *kind == FileSystemKind::Memory) || in_memory(path) {
+        let home = mounts.of(number, mount);
+        if home.is_some_and(|disk| disk.kind == FileSystemKind::Memory) || in_memory(path) {
             continue;
         }
         let file = files.entry((device, inode)).or_insert_with(|| {
@@ -196,24 +180,77 @@ fn held(parts: &HashMap<&str, Vec<&str>>) -> Vec<HeldFile> {
             HeldFile {
                 path: (*path).to_string(),
                 bytes: blocks.saturating_mul(512),
-                mount: home.map(|(_, mount)| mount.clone()),
+                mounts: Vec::new(),
                 processes: Vec::new(),
+                holders: holders.parse().unwrap_or(0),
             }
         });
-        if !file.processes.iter().any(|process| process.pid == pid) {
-            file.processes.push(HeldProcess {
-                pid,
-                name: names
-                    .get(pid.to_string().as_str())
-                    .map(|name| (*name).to_string())
-                    .filter(|name| !name.is_empty()),
-            });
+        if let Some(disk) = home.filter(|_| file.mounts.is_empty()) {
+            file.mounts = disk.places.iter().map(|(place, _)| place.clone()).collect();
         }
+        file.processes.push(HeldProcess {
+            pid,
+            name: names
+                .get(pid.to_string().as_str())
+                .map(|name| (*name).to_string())
+                .filter(|name| !name.is_empty()),
+        });
     }
     order
         .into_iter()
         .filter_map(|key| files.remove(&key))
         .collect()
+}
+
+/// Диск, на котором лежит удерживаемый файл.
+struct Home {
+    kind: FileSystemKind,
+    /// Места подключения, главное первым, и подключён ли там корень.
+    places: Vec<(String, bool)>,
+}
+
+/// Подключения сервера: по номеру подключения и по номеру устройства.
+struct Mounts<'a> {
+    homes: HashMap<u64, Home>,
+    devices: HashMap<&'a str, u64>,
+}
+
+impl<'a> Mounts<'a> {
+    /// Читает строки части `devices`.
+    fn read(lines: impl Iterator<Item = &'a str>) -> Self {
+        let mut homes: HashMap<u64, Home> = HashMap::new();
+        let mut devices = HashMap::new();
+        for line in lines {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [id, device, kind, folder, path] = fields.as_slice() else {
+                continue;
+            };
+            let Some(device) = device_number(device) else {
+                continue;
+            };
+            devices.insert(*id, device);
+            homes
+                .entry(device)
+                .or_insert_with(|| Home {
+                    kind: kind_of(kind),
+                    places: Vec::new(),
+                })
+                .places
+                .push((unescape(path), *folder == "/"));
+        }
+        for home in homes.values_mut() {
+            home.places.sort_by_key(|(path, whole)| rank(path, *whole));
+        }
+        Self { homes, devices }
+    }
+
+    /// Диск файла. Номер устройства надёжнее, но на btrfs он принадлежит подтому,
+    /// и тогда диск узнаётся по номеру подключения.
+    fn of(&self, device: u64, mount: &str) -> Option<&Home> {
+        self.homes
+            .get(&device)
+            .or_else(|| self.homes.get(self.devices.get(mount)?))
+    }
 }
 
 /// Файл, которого на диске никогда не было: ядро держит его в памяти и пишет
@@ -344,12 +381,14 @@ mod tests {
     #[test]
     fn a_held_file_is_counted_once() {
         let found = read(
-            "MM held\n2049,7,100,10,/var/log/a,b (old)\n2049,7,100,11,/var/log/a\n2049,7,100,10,/var/log/a\n40,3,900,10,/run/x\n1,5,900,12,/memfd:wayland\n66306,7,20,12,/lost\nMM names\n10,nginx\n11,\nMM devices\n8:1,ext4,/mnt/long\n8:1,ext4,/\n0:40,tmpfs,/run\n",
+            "MM held\n2049,7,100,30,10,21,/var/log/a,b (old)\n2049,7,100,30,11,21,/var/log/a\n40,3,900,1,10,23,/run/x\n1,5,900,1,12,1,/memfd:wayland\n66306,7,20,1,12,-,/lost\nMM names\n10,nginx\n11,\nMM devices\n20,8:1,ext4,/srv,/srv\n21,8:1,ext4,/,/mnt/storage\n23,0:40,tmpfs,/,/run\n",
         );
         assert_eq!(found.held.len(), 2);
         let log = &found.held[0];
         assert_eq!(log.path, "/var/log/a\tb (old)");
-        assert_eq!((log.bytes, log.mount.as_deref()), (51_200, Some("/")));
+        assert_eq!((log.bytes, log.holders), (51_200, 30));
+        // Главное место то же, что и в списке дисков: где подключён корень.
+        assert_eq!(log.mounts, ["/mnt/storage", "/srv"]);
         assert_eq!(
             log.processes,
             [
@@ -363,7 +402,17 @@ mod tests {
                 }
             ]
         );
-        assert_eq!(found.held[1].mount, None);
+        assert!(found.held[1].mounts.is_empty());
+    }
+
+    /// На btrfs устройство файла в mountinfo не встречается: диск узнаётся по номеру
+    /// подключения. Числа взяты с настоящего btrfs.
+    #[test]
+    fn a_held_file_on_a_subvolume_has_its_disk() {
+        let found = read(
+            "MM held\n166,257,100,1,10,401,/b/sub/log\nMM names\nMM devices\n401,0:130,btrfs,/,/b\n633,0:130,btrfs,/sub,/again\n",
+        );
+        assert_eq!(found.held[0].mounts, ["/b", "/again"]);
     }
 
     /// Номер устройства складывается так же, как в ядре.

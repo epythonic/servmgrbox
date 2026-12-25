@@ -60,7 +60,9 @@ awk "$coded"'
   END { if (found != "") print found }' /proc/self/mountinfo 2>/dev/null
 
 # Та же файловая система бывает подключена ещё раз внутри папки. GNU du посчитал
-# бы её дважды; du из BusyBox повторы узнаёт сам и такого ключа не имеет.
+# бы её дважды; du из BusyBox повторы узнаёт сам и такого ключа не имеет. Место
+# пропускается, только если то же содержимое обход встретит по другому пути:
+# папку подключают и саму на себя, и снаружи, и тогда другого пути нет.
 set --
 if du --exclude=x -s /dev/null >/dev/null 2>&1; then
   while IFS= read -r again; do
@@ -69,13 +71,37 @@ if du --exclude=x -s /dev/null >/dev/null 2>&1; then
     set -- "$@" "--exclude=$(printf '%s' "$spelled/$again" | sed 's/[][*?\\]/\\&/g')"
   done <<EOF
 $(awk "$coded"'
-  BEGIN { folder = coded(ENVIRON["folder"]); inside = folder == "/" ? "/" : folder "/" }
-  { place[NR] = $5; device[NR] = $3 }
-  index(folder "/", $5 == "/" ? "/" : $5 "/") == 1 && length($5) >= longest { longest = length($5); own = $3 }
+  # Лежит ли путь в папке или совпадает с ней.
+  function within(path, home) { return home == "/" || path == home || index(path, home "/") == 1 }
+  # Путь внутри одной папки, перенесённый в другую.
+  function moved(path, from, to) {
+    path = from == "/" ? path : substr(path, length(from) + 1)
+    if (path == "/") path = ""
+    return to == "/" ? (path == "" ? "/" : path) : to path
+  }
+  # Место подключения, которому принадлежит путь.
+  function cover(path,   place, best) {
+    best = ""
+    for (place in device) if (within(path, place) && length(place) > length(best)) best = place
+    return best
+  }
+  { if (!($5 in device)) order[++count] = $5; device[$5] = $3; source[$5] = $4 }
   END {
-    for (i = 1; i <= NR; i++)
-      if (device[i] == own && place[i] != folder && index(place[i], inside) == 1)
-        print substr(place[i], length(inside) + 1)
+    folder = coded(ENVIRON["folder"]); home = cover(folder)
+    # Папка в самой файловой системе, а не в дереве сервера.
+    inner = moved(folder, home, source[home])
+    for (i = 1; i <= count; i++) {
+      place = order[i]; from = source[place]
+      if (device[place] != device[home] || place == folder || !within(place, folder)) continue
+      twice = 0
+      if (within(from, inner)) {
+        other = moved(from, inner, folder); above = cover(other)
+        twice = other != place && device[above] == device[home] && moved(other, above, source[above]) == from
+      }
+      for (kept in taken) if (within(from, kept)) twice = 1
+      if (twice) print substr(place, folder == "/" ? 2 : length(folder) + 2)
+      else if (!within(from, inner)) taken[from] = 1
+    }
   }' /proc/self/mountinfo 2>/dev/null)
 EOF
 fi
@@ -100,17 +126,18 @@ walk() {
 }
 
 # Жалобы du идут отдельно от записей: иначе они разрезали бы строки посередине.
+# Файл, исчезнувший во время обхода, непрочитанной папкой не считается.
 # Запись печатается, когда пришла следующая: только тогда ясно, что имя кончилось.
 # Если обход прерван, последняя строка может быть обрезана, и её здесь нет.
 # Размер печатается как есть: большое число awk записал бы как 2.1e+09.
 found=$(
   {
-    walk "$@" 2>&1 >&4 | awk -v word="$mark" '/^du: / { count++ } END { printf "\n%s unread %d\n", word, count }' >&4
+    walk "$@" 2>&1 >&4 | awk -v word="$mark" '/^du: / && !/No such file or directory$/ { count++ } END { printf "\n%s unread %d\n", word, count }' >&4
   } 4>&1 | awk -v floor="$floor" -v word="$mark" '
     BEGIN { spelled = ENVIRON["spelled"] }
-    # Отдаёт запись, которая ждала своего конца.
+    # Отдаёт запись, которая ждала своего конца. Сама папка нужна и маленькой.
     function release() {
-      if (held && size + 0 >= floor + 0) print size "\t" (broken ? "broken" : "whole") "\t" path
+      if (held && (size + 0 >= floor + 0 || path == spelled)) print size "\t" (broken ? "broken" : "whole") "\t" path
       held = 0
     }
     index($0, word " code ") == 1 {

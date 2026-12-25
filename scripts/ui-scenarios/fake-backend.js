@@ -625,7 +625,7 @@
     status: "measured",
     measurement: {
       folder, entries: [], unnamed: [], walked: 120345, unread: 2, cut: false, capped: false, whole: true, fileSystem: "ext4", usedBytes: 30 * 1024 ** 3,
-      held: [{ path: "/var/log/nginx/access.log", bytes: 3 * 1024 ** 3, mount: "/", processes: [{ pid: 80, name: "nginx" }, { pid: 81, name: null }] }],
+      held: [{ path: "/var/log/nginx/access.log", bytes: 3 * 1024 ** 3, mounts: ["/"], processes: [{ pid: 80, name: "nginx" }, { pid: 81, name: null }], holders: 23 }],
       gap: { reason: "passwordRejected", detail: "" },
       ...change,
     },
