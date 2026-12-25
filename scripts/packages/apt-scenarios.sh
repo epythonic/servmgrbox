@@ -40,8 +40,13 @@ expect "a name that ends with a sign" "Inst pt-c++ (1.0 localhost [all])" "$(pla
 expect "an action hidden in a name is seen in the plan" "Remv pt-app [1.0]" "$(plan install pt-app-)"
 expect "a missing package" "" "$(plan install no-such)"
 expect "its code" 100 "$(section code /tmp/plan)"
+expect "it is unknown" "" "$(grep '^MM known' /tmp/plan)"
 expect "a parameter instead of a name" "" "$(plan install -y)"
 expect "nothing has changed" "$before" "$(snapshot)"
+script search > /tmp/run.sh
+expect "a search" "pt-c++ - Test package - with a dash" "$(sh -s -- 'pt-c\+\+' < /tmp/run.sh)"
+script details > /tmp/run.sh
+expect "details" "Homepage: https://example.com/pt-lib" "$(sh -s -- pt-lib < /tmp/run.sh | grep Homepage)"
 
 echo "3. what must not be removed is named"
 plan remove pt-ess > /dev/null; section guard /tmp/plan > /tmp/guard

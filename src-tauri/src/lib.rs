@@ -26,6 +26,7 @@ mod logs;
 mod migrations;
 mod models;
 mod overview;
+mod package_failure;
 mod packages;
 mod paging;
 mod ports;
@@ -122,6 +123,8 @@ pub(crate) enum AppError {
     /// Отказ в чтении или изменении учётной записи или группы; причину
     /// назначило приложение.
     AccountFailed(Box<account_failure::AccountFailure>),
+    /// Отказ в чтении или изменении пакетов; причину назначило приложение.
+    PackageFailed(Box<package_failure::PackageFailure>),
 }
 
 #[derive(serde::Deserialize)]
@@ -183,6 +186,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = account_failure::AccountFailure::parse(&value) {
             return AppError::AccountFailed(Box::new(failure));
+        }
+        if let Some(failure) = package_failure::PackageFailure::parse(&value) {
+            return AppError::PackageFailed(Box::new(failure));
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -500,35 +506,45 @@ fn run_cron_action(
     )?)
 }
 
+/// Установленные пакеты, обновления и занятость менеджера.
 #[tauri::command(async)]
-fn get_packages(
+fn read_packages(
     state: State<'_, AppState>,
     server_id: String,
-    query: String,
-    upgrades_only: bool,
-    offset: usize,
-    limit: usize,
     operation_id: Option<String>,
-) -> Result<PackagePage, AppError> {
-    Ok(packages::packages(
+) -> Result<PackageState, AppError> {
+    Ok(packages::state(
         &state.store,
         &server_id,
-        &query,
-        upgrades_only,
-        offset,
-        limit,
         operation_id.as_deref(),
     )?)
 }
 
+/// Пакеты репозиториев, в имени которых есть текст запроса.
 #[tauri::command(async)]
-fn get_package_details(
+fn search_packages(
+    state: State<'_, AppState>,
+    server_id: String,
+    query: String,
+    operation_id: Option<String>,
+) -> Result<PackageSearch, AppError> {
+    Ok(packages::search(
+        &state.store,
+        &server_id,
+        &query,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Сведения о пакете.
+#[tauri::command(async)]
+fn read_package(
     state: State<'_, AppState>,
     server_id: String,
     name: String,
     operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(packages::package_details(
+) -> Result<PackageDetails, AppError> {
+    Ok(packages::details(
         &state.store,
         &server_id,
         &name,
@@ -536,19 +552,68 @@ fn get_package_details(
     )?)
 }
 
+/// План изменения пакетов для вопроса; ничего не меняет.
 #[tauri::command(async)]
-fn package_action(
+fn plan_package_change(
     state: State<'_, AppState>,
     server_id: String,
-    action: String,
-    name: Option<String>,
+    change: PackageChange,
     operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(packages::package_action(
+) -> Result<PackagePlan, AppError> {
+    Ok(packages::plan(
         &state.store,
         &server_id,
-        &action,
-        name.as_deref(),
+        &change,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Изменяет пакеты, если план сервера состоит из тех же строк, что `lines`.
+#[tauri::command(async)]
+fn run_package_change(
+    state: State<'_, AppState>,
+    server_id: String,
+    change: PackageChange,
+    lines: Vec<String>,
+    operation_id: Option<String>,
+) -> Result<PackageOutcome, AppError> {
+    Ok(packages::change(
+        &state.store,
+        &server_id,
+        &change,
+        &lines,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Исход изменения, которого приложение не дождалось; только читает.
+#[tauri::command(async)]
+fn check_package_change(
+    state: State<'_, AppState>,
+    server_id: String,
+    change: PackageChange,
+    plan: PackagePlan,
+    operation_id: Option<String>,
+) -> Result<PackageOutcome, AppError> {
+    Ok(packages::check(
+        &state.store,
+        &server_id,
+        &change,
+        &plan,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Обновляет на сервере списки репозиториев.
+#[tauri::command(async)]
+fn refresh_package_lists(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<ListsRefresh, AppError> {
+    Ok(packages::refresh(
+        &state.store,
+        &server_id,
         operation_id.as_deref(),
     )?)
 }
@@ -2214,9 +2279,13 @@ pub fn run() {
             forecast_cron_schedule,
             save_cron_job,
             run_cron_action,
-            get_packages,
-            get_package_details,
-            package_action,
+            read_packages,
+            search_packages,
+            read_package,
+            plan_package_change,
+            run_package_change,
+            check_package_change,
+            refresh_package_lists,
             read_accounts,
             read_account_logins,
             check_new_account,
@@ -2396,6 +2465,25 @@ mod tests {
             })
         );
         let inside = "useradd: ACCOUNT_FAILED:{}".to_string();
+        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
+    }
+
+    /// Отказ менять пакеты приходит с причиной и именами.
+    #[test]
+    fn a_package_refusal_is_typed() {
+        use package_failure::{PackageFailure, PackageReason};
+        let failure = PackageFailure::of(PackageReason::Protected, "openssh-server");
+        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "kind": "packageFailed",
+                "reason": "protected",
+                "names": ["openssh-server"],
+                "detail": ""
+            })
+        );
+        let inside = "E: PACKAGE_FAILED:{}".to_string();
         assert!(matches!(AppError::from(inside), AppError::Message { .. }));
     }
 

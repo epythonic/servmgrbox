@@ -19,7 +19,8 @@
 # Серверы:
 #   sbx-alpine-1, -2, -3   порты 2221, 2222, 2223. Alpine с OpenSSH.
 #   sbx-alpine-fw          порт 2224. Ещё UFW, sudo и право NET_ADMIN: тесты
-#                          включают на нём файрвол, поэтому он отдельный.
+#                          включают на нём файрвол, поэтому он отдельный. Пакеты
+#                          берёт только из местных репозиториев.
 #   sbx-debian-systemd     порт 2225. Debian с systemd, APT и журналом для тестов
 #                          служб, пакетов и журналов. Описан в
 #                          scripts/debian-systemd/. Нужен Docker, который знает
@@ -119,10 +120,15 @@ printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nHostKey /etc/ssh/ssh_host_ecdsa_k
 EOF
 }
 
+# packages_setup_cmd: местные репозитории apk для тестов раздела «Пакеты».
+# Выполняется последней: внешние репозитории после неё отключены.
+packages_setup_cmd() { echo "apk add --no-cache abuild && sh /make-apk-repo.sh"; }
+
 up_firewall() {
   docker rm -f "$FIREWALL_NAME" >/dev/null 2>&1 || true
   docker run -d --name "$FIREWALL_NAME" --cap-add NET_ADMIN -p "127.0.0.1:${FIREWALL_PORT}:22" \
-    alpine:latest /bin/sh -c "$(server_cmd "$(firewall_setup_cmd) && $(setup_cmd)")" >/dev/null
+    -v "$(cd "$(dirname "$0")" && pwd)/packages/make-apk-repo.sh:/make-apk-repo.sh:ro" \
+    alpine:latest /bin/sh -c "$(server_cmd "$(firewall_setup_cmd) && $(setup_cmd) && $(packages_setup_cmd)")" >/dev/null
   echo "  [ok] $FIREWALL_NAME  →  localhost:${FIREWALL_PORT}  (UFW, NET_ADMIN)"
 }
 
@@ -135,7 +141,7 @@ SYSTEMD_IMAGE="servmgrbox-test-systemd"
 up_systemd() {
   docker rm -f "$SYSTEMD_NAME" >/dev/null 2>&1 || true
   if docker build -q -t "$SYSTEMD_IMAGE" --build-arg "PASSWORD=${PASSWORD}" \
-      "$(dirname "$0")/debian-systemd" >/dev/null &&
+      -f "$(dirname "$0")/debian-systemd/Dockerfile" "$(dirname "$0")" >/dev/null &&
     docker run -d --name "$SYSTEMD_NAME" -p "127.0.0.1:${SYSTEMD_PORT}:22" \
       --cap-add SYS_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
       --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$SYSTEMD_IMAGE" >/dev/null; then
@@ -205,7 +211,13 @@ cmd_up() {
   up_firewalld
 
   echo "Waiting for sshd to come up..."
-  sleep 8
+  # Дольше всех готовится сервер с файрволом: он ещё собирает пакеты.
+  local tries=0
+  until docker exec "$FIREWALL_NAME" test -e /ready >/dev/null 2>&1 || [ "$tries" -ge 90 ]; do
+    tries=$((tries + 1))
+    sleep 1
+  done
+  sleep 3
 
   if command -v sshpass >/dev/null; then
     cmd_test
@@ -283,6 +295,6 @@ case "$cmd" in
   status) cmd_status ;;
   test)   cmd_test ;;
   logs)   shift; cmd_logs "${1:-}" ;;
-  help|-h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "Unknown command: $cmd (see '$0 help')" >&2; exit 1 ;;
 esac

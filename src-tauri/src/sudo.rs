@@ -412,11 +412,6 @@ pub(crate) fn run_root_script(
 
 /// Как `run_root_script`, но на stdin скрипту достаются `data`: так передают
 /// то, чему нельзя быть среди аргументов.
-///
-/// Скрипт стоит во вводе первым. `dd` забирает его побайтно: оболочка или
-/// `head` прочли бы ввод блоками и съели бы начало данных. Текст скрипта в
-/// команду не ставится: оболочка пользователя бывает csh, а она не понимает
-/// перевод строки в кавычках.
 pub(crate) fn run_root_script_with_data(
     client: &mut SshClient,
     profile: &ServerProfile,
@@ -431,6 +426,43 @@ pub(crate) fn run_root_script_with_data(
         idle,
         cancellable: false,
     };
+    execute_script_with_data(client, profile, store, script, arguments, data, limits)
+}
+
+/// То же для работы, которая на сервере дойдёт до конца и без приложения:
+/// отмена операции прекращает ожидание, но не скрипт. Терпит долгие паузы в
+/// выводе.
+pub(crate) fn await_root_script_with_data(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+    arguments: &[&str],
+    data: &[u8],
+) -> Result<ExecOutput, String> {
+    let limits = Limits {
+        output: None,
+        idle: LONG_COMMAND_TIMEOUT,
+        cancellable: true,
+    };
+    execute_script_with_data(client, profile, store, script, arguments, data, limits)
+}
+
+/// Запускает скрипт от root и отдаёт ему `data` на stdin.
+///
+/// Скрипт стоит во вводе первым. `dd` забирает его побайтно: оболочка или
+/// `head` прочли бы ввод блоками и съели бы начало данных. Текст скрипта в
+/// команду не ставится: оболочка пользователя бывает csh, а она не понимает
+/// перевод строки в кавычках.
+fn execute_script_with_data(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+    arguments: &[&str],
+    data: &[u8],
+    limits: Limits,
+) -> Result<ExecOutput, String> {
     let loader = format!(
         "script=$(dd bs=1 count={} 2>/dev/null); eval \"$script\"",
         script.len()

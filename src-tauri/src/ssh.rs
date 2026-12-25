@@ -68,6 +68,9 @@ pub(crate) const FIREWALL_FAILED: &str = "FIREWALL_FAILED:";
 /// Пометка отказа в чтении или изменении учётных записей и групп
 /// (`account_failure::AccountFailure`).
 pub(crate) const ACCOUNT_FAILED: &str = "ACCOUNT_FAILED:";
+/// Пометка отказа в чтении или изменении пакетов
+/// (`package_failure::PackageFailure`).
+pub(crate) const PACKAGE_FAILED: &str = "PACKAGE_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -709,9 +712,16 @@ impl SshClient {
             }
             Ok(())
         })();
-        let blocking_result = self.set_blocking();
-        read_result?;
-        blocking_result?;
+        if let Err(error) = read_result {
+            // Канал закрывается, пока сессия не ждёт: ждущая простояла бы, пока
+            // на сервере жив процесс, а он после отмены может работать ещё
+            // долго (установка пакетов идёт до конца).
+            drop(stderr_channel);
+            drop(channel);
+            self.set_blocking()?;
+            return Err(error);
+        }
+        self.set_blocking()?;
         if cancellable {
             self.check_cancelled()?;
         }
@@ -1816,7 +1826,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 14] = [
+const CONTROL_MARKERS: [&str; 15] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -1828,6 +1838,7 @@ const CONTROL_MARKERS: [&str; 14] = [
     KEY_FAILED,
     FIREWALL_FAILED,
     ACCOUNT_FAILED,
+    PACKAGE_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",

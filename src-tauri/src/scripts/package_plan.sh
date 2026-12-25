@@ -7,6 +7,7 @@
 #
 #   code      код менеджера
 #   lines     строки плана: `Inst`, `Remv` у APT, `Installing`, `Purging` у apk
+#   known     есть, если пакет NAME знаком менеджеру
 #   answer    весь ответ менеджера: по нему видно, кому нужен пакет
 #   guard     «sshd ИМЯ», «shell ИМЯ», «sudo ИМЯ», «manager ИМЯ»,
 #             «essential ИМЯ»: пакеты, без которых на сервер не попасть.
@@ -66,6 +67,13 @@ part code
 echo "$code"
 part lines
 printf '%s\n' "$answer" | plan_lines
+if [ -n "$name" ]; then
+  case $manager in
+    apt) seen=$(apt-cache show --no-all-versions -- "$name" 2>/dev/null) ;;
+    apk) seen=$(apk search -x -- "$name" 2>/dev/null) ;;
+  esac
+  if [ -n "$seen" ]; then part known; fi
+fi
 part answer
 printf '%s\n' "$answer" | tail -n 200
 

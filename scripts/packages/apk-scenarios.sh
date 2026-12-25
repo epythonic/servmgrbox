@@ -32,7 +32,13 @@ expect "an upgrade brings what it needs" "Installing pt-extra (1.0-r0);Upgrading
 expect "a name that ends with a sign" "Installing pt-c++ (1.0-r0)" "$(plan install pt-c++)"
 expect "a missing package" "" "$(plan install no-such)"
 expect "its code" 1 "$(section code /tmp/plan)"
+expect "it is unknown" "" "$(grep '^MM known' /tmp/plan)"
 expect "nothing has changed" "$before" "$(snapshot)"
+script search > /tmp/run.sh
+expect "a search" "pt-c++-1.0-r0 - Test package - with a dash" "$(sh -s -- 'c++' < /tmp/run.sh)"
+script details > /tmp/run.sh
+expect "details" "https://example.com/pt-app" "$(sh -s -- pt-app < /tmp/run.sh | grep -m1 example)"
+plan install pt-c++ > /dev/null
 
 echo "3. what must not be removed is named"
 section guard /tmp/plan > /tmp/guard
