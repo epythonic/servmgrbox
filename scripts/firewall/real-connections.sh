@@ -12,6 +12,11 @@
 # его. Всё созданное удаляется при выходе. Серверу с firewalld нужен systemd;
 # если такой контейнер не запускается, его часть пропускается со словом
 # SKIPPED.
+#
+# Отдельно проверяется, почему приложение подтверждает изменение двумя
+# соединениями (verify в src-tauri/src/firewall/enable.rs): соединение, которое
+# закрылось при выключенном файрволе, ядро помнит открытым, и новое с того же
+# порта проходит мимо правил.
 set -uo pipefail
 
 ufw_image="$1"
@@ -48,6 +53,34 @@ expect() {
     failed=1
   fi
 }
+
+# hold ADDRESS PORT FROM: открыть с порта FROM соединение на три секунды
+hold() {
+  docker exec "$tag-a" sh -c "sleep 3 | nc -p $3 $1 $2" >/dev/null 2>&1 &
+  held=$!
+  sleep 1
+}
+# expect_from NAME ADDRESS PORT FROM open|closed: соединиться с порта FROM
+expect_from() {
+  local got=closed
+  if docker exec "$tag-a" nc -z -w 2 -p "$4" "$2" "$3" >/dev/null 2>&1; then got=open; fi
+  if [ "$got" = "$5" ]; then
+    echo "  ok    $1"
+  else
+    echo "  FAIL  $1: port $3 is $got from port $4, wanted $5"
+    failed=1
+  fi
+}
+# forgotten ADDRESS PORT: порт уже закрыт правилами, а соединение с порта 50001
+# закрылось, пока файрвол был выключен
+forgotten() {
+  expect_from "a new connection does not pass a closed port" "$1" "$2" 50002 closed
+  expect_from "but passes from the port of a connection the kernel still remembers" "$1" "$2" 50001 open
+  expect_from "and only once" "$1" "$2" 50001 closed
+}
+# untrack CONTAINER COMMAND: убрать таблицу NAT, которую Docker держит в
+# контейнере для своего DNS: из-за неё ядро следит за соединениями и без файрвола
+untrack() { run docker exec "$tag-$1" sh -c "$2"; }
 
 if ! docker network create --internal "$net" >/dev/null; then
   echo "  FAIL  the closed network could not be created"
@@ -96,6 +129,16 @@ ufw allow from "$a" to any port 6060 proto tcp
 expect "an allow for an address opens the port for it" a "$u" 6060 open
 expect "and for nobody else" b "$u" 6060 closed
 
+untrack ufw 'iptables -t nat -F; iptables -t nat -X'
+docker exec -d "$tag-ufw" nc -lk -p 5050 -e /bin/cat
+ufw allow 5050/tcp
+hold "$u" 5050 50001
+ufw disable
+wait "$held"
+ufw --force enable
+ufw delete allow 5050/tcp
+forgotten "$u" 5050
+
 echo
 echo "== real connections to a server with firewalld"
 started=no
@@ -143,6 +186,15 @@ else
   fw --add-rich-rule="$allow_for_a"
   expect "an allow for an address opens the port for it" a "$f" 9090 open
   expect "and for nobody else" b "$f" 9090 closed
+
+  untrack fwd 'nft delete table ip nat'
+  fw --add-port=8080/tcp
+  hold "$f" 8080 50001
+  run docker exec "$tag-fwd" systemctl stop firewalld
+  wait "$held"
+  # После перезапуска действуют постоянные настройки: порта 8080 в них нет.
+  run docker exec "$tag-fwd" systemctl start firewalld
+  forgotten "$f" 8080
 fi
 
 exit "$failed"
