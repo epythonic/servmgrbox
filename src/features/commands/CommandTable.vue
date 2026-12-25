@@ -1,19 +1,29 @@
 <!-- Таблица команд: имя, начало текста, где доступна и чем закончился последний запуск. -->
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { SavedCommand } from "@/shared/api/models";
 import RecordTable, { type RecordColumn } from "@/shared/ui/RecordTable.vue";
 import { isGood } from "./commands";
 import type { Run } from "./store";
 
-const { commands, runs } = defineProps<{
+const { commands, runs, selected } = defineProps<{
   commands: readonly SavedCommand[];
   runs: ReadonlyMap<string, Run>;
   selected: string | null;
 }>();
 const emit = defineEmits<{ select: [id: string]; edit: [command: SavedCommand] }>();
 const { t } = useI18n();
+const table = useTemplateRef<HTMLElement>("table");
+
+/** Возвращает выбранную строку на вид. */
+function reveal(): void {
+  table.value?.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
+}
+// Сведения о команде и вывод запуска укорачивают таблицу, а новая команда
+// встаёт по имени: выбранная строка иначе ушла бы из вида.
+watch(() => [selected, selected !== null && runs.get(selected)?.id], reveal, { flush: "post" });
+onMounted(reveal);
 
 const columns = computed((): RecordColumn[] => [
   { key: "text", label: t("commands.columns.text") },
@@ -40,17 +50,25 @@ function edit(id: string): void {
 </script>
 
 <template>
-  <RecordTable scope="commands" :name-label="t('commands.columns.name')" :columns="columns" :rows="commands" :key-of="(row) => row.id" :name-of="(row) => row.name" :selected="selected" :has-more="false" @select="emit('select', $event)" @details="edit">
-    <template #cell="{ row, column }">
-      <code v-if="column === 'text'" class="text" :title="row.command">{{ row.command.split("\n", 1)[0] }}<template v-if="row.command.includes('\n')"> …</template></code>
-      <span v-else-if="column === 'scope'" class="muted">{{ t(row.serverId === null ? "commands.scope.everywhere" : "commands.scope.here") }}</span>
-      <span v-else-if="lastOf(row)" :class="lastOf(row)?.tone">{{ lastOf(row)?.text }}</span>
-    </template>
-  </RecordTable>
+  <div ref="table" class="table">
+    <RecordTable scope="commands" :name-label="t('commands.columns.name')" :columns="columns" :rows="commands" :key-of="(row) => row.id" :name-of="(row) => row.name" :selected="selected" :has-more="false" @select="emit('select', $event)" @details="edit">
+      <template #cell="{ row, column }">
+        <code v-if="column === 'text'" class="text" :title="row.command">{{ row.command.split("\n", 1)[0] }}<template v-if="row.command.includes('\n')"> …</template></code>
+        <span v-else-if="column === 'scope'" class="muted">{{ t(row.serverId === null ? "commands.scope.everywhere" : "commands.scope.here") }}</span>
+        <span v-else-if="lastOf(row)" :class="lastOf(row)?.tone">{{ lastOf(row)?.text }}</span>
+      </template>
+    </RecordTable>
+  </div>
 </template>
 
 <style scoped>
 @layer components {
+  .table {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
   .text {
     font-family: var(--mono);
   }

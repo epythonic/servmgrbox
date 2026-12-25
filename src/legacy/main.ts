@@ -104,6 +104,8 @@ let terminal: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
 let serializeAddon: SerializeAddon | null = null;
 let terminalMountTabId: string | null = null;
+/** Сколько порций xterm ещё не разобрал: до этого его экран отстаёт от `buffer` вкладки. */
+let terminalUnparsed = 0;
 let terminalUnlisteners: UnlistenFn[] = [];
 const terminalInputChains = new Map<string, Promise<void>>();
 let navigationVersion = 0;
@@ -409,7 +411,7 @@ function renderCollectionFooter(hasMore: boolean, loaded: number, noun: string):
 function renderTerminal(): string {
   const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
   const tabs = activeTerminalTabs();
-  return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Container" : "SSH"} session closed` : current.command ? "Container exec · xterm" : "Interactive SSH · xterm"}</span>${current.closed ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
+  return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Command" : "SSH"} session closed` : current.command ? "Command · xterm" : "Interactive SSH · xterm"}</span>${current.closed ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
 }
 
 function renderProcesses(): string {
@@ -1736,11 +1738,29 @@ function clearActiveTerminal(): void {
   terminal?.clear();
 }
 
+/** Отдаёт текст показанному терминалу. xterm разбирает его позже, а не сразу. */
+function writeTerminal(data: string, parsed?: () => void): void {
+  const target = terminal;
+  if (!target) return;
+  terminalUnparsed += 1;
+  target.write(data, () => {
+    // Порции снятого терминала уже не в счёте: новый начал его заново.
+    if (terminal !== target) return;
+    terminalUnparsed -= 1;
+    parsed?.();
+  });
+}
+
+/**
+ * Запоминает экран терминала перед перерисовкой раздела. Если xterm ещё не
+ * разобрал последний вывод, остаётся `buffer`: в нём этот вывод есть, а на
+ * экране его пока нет, и снимок стёр бы, например, вопрос sudo о пароле.
+ */
 function captureMountedTerminal(): void {
   if (!terminal || !serializeAddon || !terminalMountTabId) return;
   const tab = terminalTabs.find((item) => item.id === terminalMountTabId);
   if (!tab) return;
-  tab.buffer = serializeAddon.serialize({ scrollback: 5000 });
+  if (!terminalUnparsed) tab.buffer = serializeAddon.serialize({ scrollback: 5000 });
   tab.cols = terminal.cols;
   tab.rows = terminal.rows;
 }
@@ -1782,6 +1802,7 @@ function mountTerminal(): void {
   if (!current || !surface) return;
   if (terminal) { terminal.dispose(); terminal = null; fitAddon = null; serializeAddon = null; }
   terminalMountTabId = current.id;
+  terminalUnparsed = 0;
   fitAddon = new FitAddon();
   serializeAddon = new SerializeAddon();
   terminal = new Terminal({
@@ -1805,7 +1826,7 @@ function mountTerminal(): void {
   terminal.onResize(({ cols, rows }) => {
     if (current.sessionId) void invokeCommand("terminal_resize", { request: { sessionId: current.sessionId, cols, rows } }).catch(() => undefined);
   });
-  if (current.buffer) terminal.write(current.buffer, () => fitAddon?.fit());
+  if (current.buffer) writeTerminal(current.buffer, () => fitAddon?.fit());
   else fitAddon.fit();
   surface.addEventListener("click", () => terminal?.focus());
   terminal.focus();
@@ -1827,7 +1848,8 @@ async function installEventListeners(): Promise<void> {
     const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);
     if (!tab) return;
     tab.buffer = `${tab.buffer}${event.payload.data}`.slice(-200_000);
-    if (tab.serverId === activeServerId && tab.id === activeTerminalTabId && terminal) terminal.write(event.payload.data);
+    // Показан может быть ещё терминал прежней вкладки: новый возьмёт вывод из `buffer`.
+    if (tab.id === terminalMountTabId) writeTerminal(event.payload.data);
   }));
   terminalUnlisteners.push(await listen<TerminalEvent>("terminal-closed", (event) => {
     const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);

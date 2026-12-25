@@ -50,7 +50,7 @@ function edit(command: SavedCommand): void {
 
 /** Открывает команду в терминале этого сервера. */
 async function toTerminal(command: SavedCommand): Promise<void> {
-  const target = await prepareTerminal(server.id, command);
+  const target = await prepareTerminal(server.id, server.name, command);
   if (target && onPage) emit("open", "terminal", target);
 }
 </script>

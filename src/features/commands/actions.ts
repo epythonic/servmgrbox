@@ -32,20 +32,23 @@ export function isActive(serverId: string, commandId: string): boolean {
   return useCommands().stateOf(serverId).runs.get(commandId)?.finishedAt === null;
 }
 
-/** Запускает команду с тем текстом, который показан. Если у неё стоит отметка, сначала спрашивает. */
-export async function start(serverId: string, serverName: string, { id: commandId, name, command, asRoot, ask }: SavedCommand): Promise<void> {
+/** Можно ли запускать: у команды нет отметки «спрашивать» или пользователь согласился. */
+async function mayRun(serverName: string, { name, command, asRoot, ask }: SavedCommand): Promise<boolean> {
+  if (!ask) return true;
   const { t } = i18n.global;
+  return confirmAction({
+    title: t("commands.confirm.runTitle", { name, server: serverName }),
+    text: [...(asRoot ? [t("commands.confirm.runRoot")] : []), command],
+    confirmLabel: t("commands.confirm.run"),
+    cancelLabel: t("commands.confirm.cancel"),
+  });
+}
+
+/** Запускает команду с тем текстом, который показан. Если у неё стоит отметка, сначала спрашивает. */
+export async function start(serverId: string, serverName: string, saved: SavedCommand): Promise<void> {
+  const { id: commandId, name, command, asRoot } = saved;
   const store = useCommands();
-  if (isActive(serverId, commandId)) return;
-  if (ask) {
-    const agreed = await confirmAction({
-      title: t("commands.confirm.runTitle", { name, server: serverName }),
-      text: [...(asRoot ? [t("commands.confirm.runRoot")] : []), command],
-      confirmLabel: t("commands.confirm.run"),
-      cancelLabel: t("commands.confirm.cancel"),
-    });
-    if (!agreed || isActive(serverId, commandId)) return;
-  }
+  if (isActive(serverId, commandId) || !(await mayRun(serverName, saved)) || isActive(serverId, commandId)) return;
   const id = crypto.randomUUID();
   store.show(serverId, { notice: null });
   store.begin(serverId, commandId, { id, command, asRoot });
@@ -103,8 +106,14 @@ export async function remove(serverId: string, { id, name, serverId: owner }: Sa
   await store.load(serverId);
 }
 
-/** Готовит команду для терминала; `null` — не вышло, причина уже на экране. */
-export async function prepareTerminal(serverId: string, { name, command, asRoot }: SavedCommand): Promise<SectionTarget | null> {
+/**
+ * Готовит команду для терминала. Там она запускается сразу, поэтому отметка
+ * «спрашивать» действует и здесь. `null` — пользователь отказался или не вышло,
+ * и причина уже на экране.
+ */
+export async function prepareTerminal(serverId: string, serverName: string, saved: SavedCommand): Promise<SectionTarget | null> {
+  if (!(await mayRun(serverName, saved))) return null;
+  const { name, command, asRoot } = saved;
   try {
     return { kind: "terminal", command: await terminalCommand(command, asRoot), title: name };
   } catch (error) {

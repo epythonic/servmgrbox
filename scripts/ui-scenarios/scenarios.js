@@ -4095,6 +4095,11 @@
     await no();
     await calm();
     check("commands: without consent nothing is sent", runs().length === 7);
+    await page.click(at("terminal"));
+    check("commands: the terminal asks the same question", page.count('[data-shell="confirm"]') === 1 && page.text('[data-shell="confirm"]').includes("docker system prune -f"));
+    await no();
+    await calm();
+    check("commands: and opens nothing without consent", server.argsOf("start_terminal").length === 0 && page.count(at("run")) === 1);
     await page.click(at("run"));
     await yes();
     await calm();
@@ -4149,6 +4154,20 @@
     await calm();
     check("commands: a deleted command is gone", page.count(row("Clean up")) === 0 && page.count(at("selection")) === 0);
 
+    // Выбранная строка видна и тогда, когда список длинный, а вывод его укоротил.
+    for (let i = 10; i < 30; i += 1) server.commands.push({ ...server.commands[0], id: `many-${i}`, name: `Many ${i}`, serverId: "s1", asRoot: false, ask: false });
+    await page.click(at("add"));
+    await page.fill(field("name"), "Zebra");
+    await page.fill(field("command"), "id");
+    await page.click(at("save"));
+    await until(() => page.count(at("form")) === 0 && page.text(at("selected")) === "Zebra", "the last command");
+    const inView = () => { const box = page.rect(".commands .scroll"); const line = page.rect(row("Zebra")); return line.top >= box.top && line.bottom <= box.bottom + 1; };
+    await pause(60);
+    check("commands: a new command is seen in a long list", inView());
+    await page.click(at("run"));
+    await calm();
+    check("commands: and stays seen when its output takes the place", inView() && page.count(at("last-run")) === 1);
+
     // Команда закончилась, пока пользователь смотрел на другой сервер.
     await pick("<b>Disk</b>");
     server.hold("run_saved_command");
@@ -4165,9 +4184,17 @@
     await until(() => page.count(at("output")) === 1, "the first server");
     check("commands: and waits under its own", page.text(at("output")) === "behind the back\n" && outcome().startsWith("Done."), page.text(at("output")));
 
-    // Терминал получает тот же текст.
+    // Терминал получает тот же текст. Вопрос sudo приходит один раз, и
+    // перерисовка раздела сразу после него не должна его стереть.
+    server.next.start_terminal = async ({ request }) => {
+      await until(() => page.count(".xterm-rows") === 1, "the empty terminal");
+      server.emit("terminal-output", { sessionId: request.sessionId, data: "[sudo] password for ops: " });
+      return { sessionId: request.sessionId };
+    };
     await page.click(at("terminal"));
     await until(() => page.count('[data-section="terminal"][aria-selected=true]') === 1 && server.argsOf("start_terminal").length > 0, "the terminal");
+    await pause(400);
+    check("commands: the first output of the terminal survives its redrawing", page.text(".xterm-rows").includes("password for ops"), JSON.stringify(page.text(".xterm-rows").trim().slice(0, 80)));
     check("commands: the terminal gets the same text", server.argsOf("start_terminal").at(-1).request.command === "df -i", JSON.stringify(server.argsOf("start_terminal").at(-1)));
     page.close();
   }
