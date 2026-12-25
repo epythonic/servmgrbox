@@ -3,8 +3,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { AccountGroup, AccountLogin, AccountOutcome, AccountUser, LoginState } from "@/shared/api/models";
 import { i18n, setLanguage } from "@/shared/i18n";
 import {
-  consentQuestion, groupChange, groupRemovalQuestion, isClosed, lockQuestion, loginNote, loginOf, loginWord, membersOf, needsUser, obstacleWords,
-  outcomeNotice, powerOf, userLimit, visibleGroups, visibleUsers, type LoginWord,
+  canLock, canUnlock, consentQuestion, groupChange, groupRemovalQuestion, lockQuestion, loginNote, loginOf, loginWord, membersOf, needsUser, obstacleWords,
+  outcomeNotice, passwordEffect, powerOf, userLimit, visibleGroups, visibleUsers, type LoginWord,
 } from "./accounts";
 
 /** Обычный местный пользователь. */
@@ -21,7 +21,8 @@ function group(name: string, change: Partial<AccountGroup> = {}): AccountGroup {
 }
 
 /** Состояние входа `ann`. */
-const login = (state: LoginState, expiresOn: string | null = null): AccountLogin => ({ name: "ann", state, expiresOn });
+const login = (state: LoginState, expiresOn: string | null = null, change: Partial<AccountLogin> = {}): AccountLogin =>
+  ({ name: "ann", state, passwordLocked: false, expired: false, expiresOn, ...change });
 
 /** Абзацы одной строкой. */
 const words = (text: readonly string[]): string => text.join(" ");
@@ -93,10 +94,23 @@ describe("sign-in", () => {
     expect(needsUser(null)).toBe(false);
   });
 
-  it("offers to unlock only what the account itself closes", () => {
-    expect((["locked", "expired", "noPassword"] as const).every((state) => isClosed(login(state)))).toBe(true);
-    expect((["open", "keyOnly", "unknown"] as const).some((state) => isClosed(login(state)))).toBe(false);
-    expect(isClosed(null)).toBe(false);
+  it("offers to unlock what the account itself closes and to lock what is still open", () => {
+    for (const state of ["locked", "expired", "noPassword"] as const) expect([canUnlock(login(state)), canLock(login(state))]).toEqual([true, false]);
+    for (const state of ["open", "keyOnly", "unknown"] as const) expect([canUnlock(login(state)), canLock(login(state))]).toEqual([false, true]);
+    expect([canUnlock(null), canLock(null)]).toEqual([false, true]);
+    // `passwd -l` на сервере с PAM: пароль закрыт, а ключ пускает.
+    const half = login("keyOnly", null, { passwordLocked: true });
+    expect([canUnlock(half), canLock(half)]).toEqual([true, true]);
+  });
+
+  it("promises that a new password opens nothing only where that is so", () => {
+    expect(passwordEffect(login("locked", null, { passwordLocked: true }))).toBe("staysClosed");
+    expect(passwordEffect(login("keyOnly", null, { passwordLocked: true }))).toBe("staysClosed");
+    expect(passwordEffect(login("expired", "2026-01-01", { expired: true }))).toBe("staysClosed");
+    // Пароль не задавали, а sshd без PAM не пускает и по ключу.
+    expect(passwordEffect(login("locked"))).toBe("opens");
+    for (const state of ["open", "keyOnly", "noPassword"] as const) expect(passwordEffect(login(state))).toBeNull();
+    expect(passwordEffect(null)).toBeNull();
   });
 });
 

@@ -158,4 +158,10 @@ chmod +x /fake/getent /fake/usermod
 PATH=/fake:$PATH sh $G netuser "" "docker" 2>/tmp/err; expect "added" "0 docker" "$? $(member netuser)"
 PATH=/fake:$PATH sh $G ghost "" "docker" 2>/dev/null; expect "an unknown one is still refused" 11 $?
 
+echo "14. a server without the tools"
+add plain /home/plain
+for tool in userdel deluser; do path=$(command -v $tool) && mv "$path" "$path.off"; done
+expect "the missing program is named" "12 refused toolMissing userdel" "$(try plain /home/plain no) $(cat /tmp/out)"
+expect "nothing was deleted" yes "$([ -n "$(uid plain)" ] && echo yes)"
+
 exit $failed

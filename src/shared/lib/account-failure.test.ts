@@ -7,7 +7,7 @@ import { describeAccountFailure } from "./account-failure";
 const reasons: AccountReason[] = [
   "needsRoot", "passwordMissing", "passwordRejected", "badName", "nameTaken", "groupNameTaken", "badHome", "homeExists",
   "homeParentMissing", "badShell", "shellMissing", "ownShell", "badPassword", "groupMissing", "isRoot", "isActive",
-  "isSystem", "isNetwork", "busy", "primaryGroup", "adminGroup", "toolMissing", "changed", "notApplied", "rejected", "notStarted",
+  "isSystem", "isNetwork", "busy", "primaryGroup", "ownGroup", "toolMissing", "changed", "notApplied", "rejected", "notStarted",
 ];
 
 /** Отказ с этой причиной. */

@@ -75,7 +75,7 @@ async function perform(serverId: string, change: Change): Promise<ChangeResult> 
   const result = await send(serverId, change);
   store.setActing(serverId, false);
   // И после отказа: список на экране мог устареть.
-  if (result.status !== "cancelled" && result.status !== "declined") await store.refresh(serverId);
+  if (result.status !== "cancelled" && result.status !== "declined") await store.refresh(serverId, !isUnfinished(result));
   if (!isUnfinished(result)) store.tell(serverId, outcomeNotice(result, change.done, change.name));
   return result;
 }
@@ -113,9 +113,10 @@ export function changeGroups(serverId: string, user: AccountUser, groups: readon
   return perform(serverId, { command: "change_account_groups", args: { name: user.name, expected: user.supplementaryGroups, groups }, name: user.name, done: "groups", consent: "acceptAdminLoss" });
 }
 
-/** Меняет пароль. */
+/** Меняет пароль. Своя запись узнаётся по имени: root защищён как root, даже если подключён он. */
 export function changePassword(serverId: string, user: AccountUser, password: string): Promise<ChangeResult> {
-  return perform(serverId, { command: "set_account_password", args: { name: user.name, uid: user.uid, password }, name: user.name, done: user.protection === "active" ? "ownPassword" : "password", consent: "acceptOwnPassword" });
+  const own = useAccounts().stateOf(serverId).list?.active === user.name;
+  return perform(serverId, { command: "set_account_password", args: { name: user.name, uid: user.uid, password }, name: user.name, done: own ? "ownPassword" : "password", consent: "acceptOwnPassword" });
 }
 
 /** Меняет оболочку, если на сервере она ещё прежняя. */
@@ -149,7 +150,7 @@ export async function planRemoval(serverId: string, user: AccountUser): Promise<
   } catch (error) {
     if (!(error instanceof OperationCancelledError)) {
       store.setNotice(serverId, { text: failureLines(error), failed: true });
-      await store.refresh(serverId);
+      await store.refresh(serverId, false);
     }
     return null;
   } finally {

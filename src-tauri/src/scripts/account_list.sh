@@ -17,8 +17,10 @@
 #
 # Ничего не меняет и не требует root. Рассчитан на POSIX sh, BusyBox и GNU.
 mark=$1
+# part NAME: начать часть ответа
 part() { printf '%s %s\n' "$mark" "$1"; }
 PATH=$PATH:/usr/sbin:/sbin
+# has COMMAND: есть ли такая программа
 has() { command -v "$1" >/dev/null 2>&1; }
 # base NAME: база записей или групп целиком
 base() { if has getent; then getent "$1"; else cat "/etc/$1"; fi; }

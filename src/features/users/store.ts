@@ -11,7 +11,7 @@ import { cancelRead, reportOutcome, runOperation } from "@/shared/api/operations
 import { endSessionAfter, isConnected, sessionOf } from "@/shared/api/sessions";
 import type { Notice } from "@/shared/lib/notice";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
-import type { AccountFilter, AccountTab } from "./accounts";
+import { needsUser, type AccountFilter, type AccountTab } from "./accounts";
 
 /** Экран одного сервера. Объект каждый раз новый. */
 export interface AccountsState {
@@ -127,9 +127,15 @@ export const useAccounts = defineStore("accounts", () => {
     }
   }
 
-  /** Перечитывает всё, если на экран смотрят; иначе это сделает следующий показ. */
-  async function refresh(serverId: string): Promise<void> {
-    if (watched.has(serverId)) await Promise.all([read(serverId, true), readLogins(serverId)]);
+  /**
+   * Перечитывает всё после изменения, если на экран смотрят; иначе это сделает
+   * следующий показ. `rootWorked` — изменение прошло, значит, root доступен.
+   * Без этого отвергнутый пароль sudo второй раз не отправляется.
+   */
+  async function refresh(serverId: string, rootWorked: boolean): Promise<void> {
+    if (!watched.has(serverId)) return;
+    const skip = !rootWorked && needsUser(stateOf(serverId).logins);
+    await Promise.all([read(serverId, true), ...(skip ? [] : [readLogins(serverId)])]);
   }
 
   /** Меняет то, что решает пользователь экрана: вкладку, поиск, отбор. Сервер не спрашивается. */

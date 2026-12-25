@@ -348,6 +348,85 @@ fn live_groups_are_created_and_deleted() {
     });
 }
 
+/// Свой пароль, которым открывается и sudo: сохранённый после смены уже не
+/// подходит, но исход известен.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_the_own_password_is_changed_with_a_known_outcome() {
+    on_both(|stand| {
+        let store = &stand.live.store;
+        let made = stand.create("ann", Some(PASSWORD), &[]);
+        assert_eq!(made, Ok(AccountOutcome::Done));
+        stand.sh("echo 'ann ALL=(ALL) ALL' >> /etc/sudoers.d/ops");
+        let (ann, uid) = (stand.user("ann").id, stand.uid("ann"));
+        let changed = set_password(store, &ann, "ann", uid, "Other-1x", true, None);
+        assert_eq!(changed, Ok(AccountOutcome::Done));
+        assert!(stand.enters("ann", "Other-1x") && !stand.enters("ann", PASSWORD));
+    });
+}
+
+/// Оболочка входа tcsh не понимает `$(…)`, а изменения всё равно проходят.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_changes_work_for_a_user_whose_login_shell_is_tcsh() {
+    let _turn = firewall_server_turn();
+    let (live, root) = fw_server();
+    let stand = Stand::new(live, root, 2224);
+    let store = &stand.live.store;
+    stand.sh("echo 'cshuser ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers.d/ops");
+    stand.create("ann", Some(PASSWORD), &[]).unwrap();
+    let (user, uid) = (stand.user("cshuser").id, stand.uid("ann"));
+    let locked = set_lock(store, &user, "ann", uid, true, None);
+    assert_eq!(locked, Ok(AccountOutcome::Done));
+    assert_eq!(stand.state("ann"), LoginState::Locked);
+}
+
+/// Пустое поле оболочки значит `/bin/sh`, и вернуть его тоже надо уметь.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_an_empty_own_shell_is_put_back() {
+    let Some((live, root, _turn)) = firewalld_server() else {
+        return;
+    };
+    let stand = Stand::new(live, root, 2227);
+    stand.sh("sed -i 's#^\\(boss:.*:\\)[^:]*$#\\1#' /etc/passwd");
+    let (boss, uid) = (stand.user("boss").id, stand.uid("boss"));
+    let useless = set_shell(&stand.live.store, &boss, "boss", uid, "", "/bin/cat", None);
+    assert!(
+        matches!(useless, Ok(AccountOutcome::RolledBack { .. })),
+        "{useless:?}"
+    );
+    assert_eq!(stand.sh("grep ^boss: /etc/passwd | cut -d: -f7"), "");
+}
+
+/// Группу, в которой состоит пользователь соединения, удалить нельзя: без неё
+/// сервер может его не пустить. Выйти из неё можно, это проверяет соединение,
+/// и тогда удаление проходит, хотя сеанс группу ещё помнит.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_the_own_group_is_left_before_it_is_deleted() {
+    on_both(|stand| {
+        let store = &stand.live.store;
+        let boss = stand.user("boss").id;
+        let gid = stand
+            .sh("getent group doors | cut -d: -f3")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            reason_of(delete_group(store, &boss, "doors", gid, None)),
+            AccountReason::OwnGroup
+        );
+        assert_eq!(stand.groups("boss"), ["doors", "ops"]);
+        let both = names(&["doors", "ops"]);
+        let left = set_groups(store, &boss, "boss", &both, &names(&["ops"]), false, None);
+        assert_eq!(left, Ok(AccountOutcome::Done));
+        assert_eq!(
+            delete_group(store, &boss, "doors", gid, None),
+            Ok(AccountOutcome::Done)
+        );
+    });
+}
+
 /// Отмена в любой миг: либо «отменено» и на сервере прежнее, либо исход, и на
 /// сервере новое.
 #[test]

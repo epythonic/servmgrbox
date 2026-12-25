@@ -680,7 +680,7 @@
     read_accounts: () => structuredClone({ ...fake.accounts, users: fake.accounts.users.map((user) => ({ ...user, protection: user.uid === 0 ? "root" : user.name === fake.accounts.active ? "active" : null })) }),
     read_account_logins: () => {
       if (fake.loginsGap) return structuredClone(fake.loginsGap);
-      return { status: "read", logins: fake.accounts.users.map(({ name }) => ({ name, state: "open", expiresOn: null, ...fake.logins[name] })) };
+      return { status: "read", logins: fake.accounts.users.map(({ name }) => ({ name, state: "open", passwordLocked: false, expired: false, expiresOn: null, ...fake.logins[name] })) };
     },
     check_new_account: ({ input }) => {
       if (!/^[A-Za-z_][\w.-]*$/u.test(input.name)) throw fake.accountFailure("badName", input.name);
@@ -700,10 +700,10 @@
       return { name, uid, home, homeKept: null, homeSharedWith: null, crontab: false, ...fake.removal[name] };
     },
     remove_account: ({ name }) => { fake.accounts.users = fake.accounts.users.filter((user) => user.name !== name); return { status: "done" }; },
-    set_account_lock: ({ name, locked }) => { fake.logins[name] = { state: locked ? "locked" : "open" }; return { status: "done" }; },
+    set_account_lock: ({ name, locked }) => { fake.logins[name] = { state: locked ? "locked" : "open", passwordLocked: locked }; return { status: "done" }; },
     set_account_password: ({ name, acceptOwnPassword }) => {
       if (name === fake.accounts.active && !acceptOwnPassword) return { status: "ownPassword" };
-      return { status: fake.logins[name]?.state === "locked" ? "stillClosed" : "done" };
+      return { status: fake.logins[name]?.passwordLocked ? "stillClosed" : "done" };
     },
     set_account_shell: ({ name, shell }) => {
       if (!fake.accounts.shells.includes(shell)) throw fake.accountFailure("shellMissing", shell);

@@ -10,8 +10,8 @@ import FormField from "./FormField.vue";
 const { serverId, user } = defineProps<{
   serverId: string;
   user: AccountUser;
-  /** Вход закрыт: новый пароль его не откроет. */
-  closed: boolean;
+  /** Что новый пароль сделает с закрытым входом. */
+  effect: "staysClosed" | "opens" | null;
 }>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
@@ -42,7 +42,7 @@ async function submit(): Promise<void> {
 <template>
   <AccountForm :title="t('accounts.form.passwordTitle', { name: user.name })" :submit-label="t('accounts.form.passwordSubmit')" :dirty="password !== ''" :saving="saving" :ready="ready" :problem="problem" @submit="submit" @close="emit('close')">
     <p class="muted">{{ t("accounts.form.passwordHint") }}</p>
-    <p v-if="closed" class="warning" data-users="password-locked">{{ t("accounts.form.passwordLocked") }}</p>
+    <p v-if="effect" class="warning" data-users="password-effect">{{ t(`accounts.form.passwordEffect.${effect}`) }}</p>
     <FormField ref="field" v-model="password" type="password" :label="t('accounts.form.newPassword')" :readonly="saving" autocomplete="new-password" data-users="form-password" />
     <FormField v-model="repeated" type="password" :label="t('accounts.form.repeat')" :error="mismatch ? t('accounts.form.mismatch') : ''" :readonly="saving" autocomplete="new-password" data-users="form-repeat" />
   </AccountForm>

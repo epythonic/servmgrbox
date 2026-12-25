@@ -18,10 +18,10 @@ PATH=$PATH:/usr/sbin:/sbin
 mode=$1
 name=$2
 
-# refuse REASON [MESSAGE]: отказаться, ничего не изменив
+# refuse REASON TARGET [MESSAGE]: отказаться, ничего не изменив
 refuse() {
-  printf 'refused %s %s\n' "$1" "$name"
-  [ -z "$2" ] || printf '%s\n' "$2" >&2
+  printf 'refused %s %s\n' "$1" "$2"
+  [ -z "$3" ] || printf '%s\n' "$3" >&2
   exit 12
 }
 
@@ -105,12 +105,12 @@ is_busy() {
 
 line=$(entry)
 if [ -z "$line" ]; then
-  ! all_accounts | cut -d: -f1 | grep -Fxq -- "$name" || refuse isNetwork
+  ! all_accounts | cut -d: -f1 | grep -Fxq -- "$name" || refuse isNetwork "$name"
   exit 11
 fi
 uid=$(printf '%s\n' "$line" | cut -d: -f3)
 home=$(printf '%s\n' "$line" | cut -d: -f6)
-case $uid in ''|*[!0-9]*) refuse rejected ;; esac
+case $uid in ''|*[!0-9]*) refuse rejected "$name" ;; esac
 
 if [ "$mode" = plan ]; then
   printf 'uid %s\nhome %s\n' "$uid" "$home"
@@ -121,28 +121,28 @@ if [ "$mode" = plan ]; then
   exit 0
 fi
 
-[ "$mode" = delete ] || refuse rejected
+[ "$mode" = delete ] || refuse rejected "$name"
 erase=$5
 if [ "$uid" != "$3" ] || [ "$home" != "$4" ]; then
   exit 10
 fi
-[ "$uid" -ne 0 ] || refuse isRoot
-! is_system || refuse isSystem
+[ "$uid" -ne 0 ] || refuse isRoot "$name"
+! is_system || refuse isSystem "$name"
 if [ "$erase" = yes ]; then
   reason=$(why_kept)
   [ -z "$reason" ] || exit 10
 fi
-! is_busy || refuse busy
+! is_busy || refuse busy "$name"
 
 if command -v userdel >/dev/null 2>&1; then
   message=$(userdel "$name" 2>&1)
 elif command -v deluser >/dev/null 2>&1; then
   message=$(deluser "$name" 2>&1)
 else
-  refuse toolMissing
+  refuse toolMissing userdel
 fi
 # Код выхода у этих программ разный; решает то, осталась ли запись.
-[ -z "$(entry)" ] || refuse rejected "$message"
+[ -z "$(entry)" ] || refuse rejected "$name" "$message"
 [ "$erase" = yes ] || exit 0
 
 # Проверка повторяется: за время удаления каталог могли подменить.

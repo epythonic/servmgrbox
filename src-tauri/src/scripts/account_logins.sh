@@ -18,8 +18,10 @@
 #
 # Хеши наружу не выходят. Ничего не меняет. Рассчитан на POSIX sh, BusyBox и GNU.
 mark=$1
+# part NAME: начать часть ответа
 part() { printf '%s %s\n' "$mark" "$1"; }
 PATH=$PATH:/usr/sbin:/usr/local/sbin:/sbin
+# base FILE: база целиком, вместе с сетевыми записями
 base() { if command -v getent >/dev/null 2>&1; then getent "$1"; else cat "/etc/$1"; fi; }
 
 part passwords

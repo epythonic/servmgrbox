@@ -1113,6 +1113,11 @@ pub enum LoginState {
 pub struct AccountLogin {
     pub name: String,
     pub state: LoginState,
+    /// Пароль закрыт блокировкой: разблокировка его вернёт, а новый пароль —
+    /// нет. Ключ при этом может пускать.
+    pub password_locked: bool,
+    /// Срок записи уже истёк.
+    pub expired: bool,
     /// День, с которого запись закрыта: `ГГГГ-ММ-ДД`.
     pub expires_on: Option<String>,
 }

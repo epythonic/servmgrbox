@@ -68,7 +68,7 @@ for user in ann kim; do
 done
 case $tools in shadow) wanted="locked 1" ;; *) wanted="locked -" ;; esac
 expect "the state" "$wanted" "$(state ann)"
-expect "a new password does not unlock" "0 out out" "$(set_password ann Second-1x) $(by_password ann Second-1x) $(by_key ann)"
+expect "a new password does not unlock" "0 closed out out" "$(set_password ann Second-1x) $(cat /tmp/out) $(by_password ann Second-1x) $(by_key ann)"
 expect "the state stays" "$wanted" "$(state ann)"
 for user in ann kim; do expect "unlock $user" 0 "$(change unlock $user "$(uid $user)")"; done
 expect "ann enters with the new password" "in in" "$(by_password ann Second-1x) $(by_key ann)"
@@ -86,6 +86,10 @@ expect "the key works" in "$(by_key old)"
 sed -i 's/^old:[^:]*:/old::/' /etc/shadow
 expect "an empty field is noticed" "empty -" "$(state old)"
 expect "and closed by unlocking" "0 none -" "$(change unlock old "$(uid old)") $(state old)"
+sed -i 's/^old:[^:]*:/old:!:/' /etc/shadow
+expect "a password given to such a user opens the account" "0  set - in in" "$(set_password old Third-1x) $(cat /tmp/out) $(state old) $(by_password old Third-1x) $(by_key old)"
+mkdir /quiet; printf '#!/bin/sh\ncat >/dev/null\n' > /quiet/chpasswd; chmod +x /quiet/chpasswd
+expect "a tool that did nothing is not a success" "12 refused notApplied old" "$(PATH=/quiet:$PATH set_password old Fourth-1x) $(cat /tmp/out)"
 
 echo "5. no hash leaves the server"
 expect "the output has none" no "$(sh $S/account_logins.sh M | grep -q '\$' && echo yes || echo no)"
@@ -103,6 +107,9 @@ if [ $tools = shadow ]; then
   expect "a stale shell" 10 "$(change shell ann "$(uid ann)" /bin/other /bin/bash)"
   expect "nothing changed" /bin/sh "$(field ann 7 /etc/passwd)"
   expect "changed" "0 /bin/bash" "$(change shell ann "$(uid ann)" /bin/sh /bin/bash) $(field ann 7 /etc/passwd)"
+  expect "an empty field is replaced" "0 /bin/sh" "$(usermod -s '' ann; change shell ann "$(uid ann)" "" /bin/sh) $(field ann 7 /etc/passwd)"
+  expect "and put back" "0 " "$(change shell ann "$(uid ann)" /bin/sh "") $(field ann 7 /etc/passwd)"
+  expect "which lets in" in "$(by_key ann)"
   expect "the tool is reported" shell "$(part tools)"
 else
   expect "nothing to change it with" "12 refused toolMissing usermod" "$(change shell ann "$(uid ann)" /bin/sh /bin/ash) $(cat /tmp/out)"

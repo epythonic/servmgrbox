@@ -77,6 +77,8 @@ fn parse_logins(output: &str, mark: &str) -> Vec<AccountLogin> {
             Some(AccountLogin {
                 name: fields.next()?.to_string(),
                 state: state(field, expired, pam),
+                password_locked: field == PasswordField::Locked,
+                expired,
                 expires_on: expires
                     .and_then(|day| NaiveDate::default().checked_add_days(Days::new(day)))
                     .map(|date| date.format("%Y-%m-%d").to_string()),
@@ -172,5 +174,12 @@ mod tests {
         assert_eq!(of("tomorrow").0, LoginState::Open);
         assert_eq!(of("a b"), (LoginState::KeyOnly, None));
         assert_eq!(logins.len(), 6);
+        let closed = |name: &str| {
+            let login = logins.iter().find(|login| login.name == name).unwrap();
+            (login.password_locked, login.expired)
+        };
+        assert_eq!(closed("ann"), (false, false));
+        assert_eq!(closed("bob"), (true, true));
+        assert_eq!(closed("today"), (false, true));
     }
 }

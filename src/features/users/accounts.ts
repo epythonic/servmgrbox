@@ -57,9 +57,20 @@ export function loginNote(user: AccountUser, login: AccountLogin | null): string
   return t(`accounts.loginNote.${word}`, { shell: user.shell, date: login?.expiresOn ?? "" });
 }
 
-/** Закрыт ли вход самой записью: тогда предлагается разблокировать её, иначе — заблокировать. */
-export function isClosed(login: AccountLogin | null): boolean {
-  return login?.state === "locked" || login?.state === "expired" || login?.state === "noPassword";
+/** Закрывает ли блокировка ещё что-нибудь: нет, если запись уже закрыта целиком. */
+export function canLock(login: AccountLogin | null): boolean {
+  return !["locked", "expired", "noPassword"].includes(login?.state ?? "");
+}
+
+/** Вернёт ли что-нибудь разблокировка: и запись целиком, и один пароль, когда ключ пускает. */
+export function canUnlock(login: AccountLogin | null): boolean {
+  return !canLock(login) || login?.passwordLocked === true;
+}
+
+/** Что новый пароль сделает со входом: оставит закрытым, откроет закрытый или ничего особенного. */
+export function passwordEffect(login: AccountLogin | null): "staysClosed" | "opens" | null {
+  if (login?.passwordLocked || login?.expired) return "staysClosed";
+  return login?.state === "locked" ? "opens" : null;
 }
 
 /** Все группы пользователя, основная первой. */

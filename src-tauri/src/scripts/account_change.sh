@@ -2,8 +2,9 @@
 #
 #   lock NAME UID               закрыть вход: и по паролю, и сроком записи
 #   unlock NAME UID             вернуть вход; поле пароля пустым не остаётся
-#   password NAME UID           новый пароль; stdin — строка «имя:пароль»
-#   shell NAME UID OLD NEW      сменить оболочку OLD на NEW
+#   password NAME UID           новый пароль; stdin — строка «имя:пароль»;
+#                               stdout «closed», если блокировка осталась
+#   shell NAME UID OLD NEW      сменить оболочку OLD на NEW; пустое поле — /bin/sh
 #   create-group NAME           создать обычную группу
 #   delete-group NAME GID       удалить группу
 #
@@ -19,6 +20,7 @@ mode=$1
 name=$2
 known=$3
 
+# has COMMAND: есть ли такая программа
 has() { command -v "$1" >/dev/null 2>&1; }
 # refuse REASON TARGET [MESSAGE]: отказаться, ничего не изменив
 refuse() {
@@ -87,15 +89,21 @@ case $mode in
     known_id passwd
     has chpasswd || refuse toolMissing "chpasswd"
     before=$(word)
+    fields=$(line shadow; line passwd)
     message=$(chpasswd 2>&1) || refuse rejected "$name" "$message"
+    # Соль у нового хеша своя, поэтому прежнее поле значит, что пароль не сменён.
+    [ "$(line shadow; line passwd)" != "$fields" ] || refuse notApplied "$name" "$message"
     # chpasswd снимает «!» вместе со старым паролем: блокировку ставим снова.
-    if [ "$before" = locked ]; then close_password >/dev/null; fi
+    if [ "$before" = locked ]; then close_password >/dev/null; echo closed; fi
     ;;
   shell)
     known_id passwd
     [ "$(printf '%s\n' "$entry" | cut -d: -f7)" = "$4" ] || exit 10
-    case $5 in /*[!/]) ;; *) refuse badShell "$5" ;; esac
-    { [ -f "$5" ] && [ -x "$5" ]; } || refuse shellMissing "$5"
+    # Пустое поле бывает прежним значением: откат возвращает и его.
+    if [ -n "$5" ]; then
+      case $5 in /*[!/]) ;; *) refuse badShell "$5" ;; esac
+      { [ -f "$5" ] && [ -x "$5" ]; } || refuse shellMissing "$5"
+    fi
     if has usermod; then message=$(usermod -s "$5" "$name" 2>&1)
     elif has chsh; then message=$(chsh -s "$5" "$name" 2>&1)
     else refuse toolMissing "usermod"

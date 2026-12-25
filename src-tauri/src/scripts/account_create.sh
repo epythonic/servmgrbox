@@ -21,15 +21,19 @@ shell=$3
 groups=$(printf '%s\n' "$4" | tr ',' '\n' | sed '/^$/d' | sort -u)
 access=$5
 
+# has COMMAND: есть ли такая программа
 has() { command -v "$1" >/dev/null 2>&1; }
+# refuse REASON TARGET [MESSAGE]: отказаться, ничего не изменив
 refuse() {
   printf 'refused %s %s\n' "$1" "$2"
   [ -z "$3" ] || printf '%s\n' "$3" >&2
   exit 12
 }
+# base FILE: база целиком, вместе с сетевыми записями
 base() { if has getent; then getent "$1"; else cat "/etc/$1"; fi; }
 # taken FILE ITEM: есть ли такое имя в базе
 taken() { base "$1" | cut -d: -f1 | grep -Fxq -- "$2"; }
+# entry: строка этой записи из местного файла; пусто, если её нет
 entry() { NAME=$name awk -F: '$1 == ENVIRON["NAME"] { print; exit }' /etc/passwd; }
 
 ! taken passwd "$name" || refuse nameTaken "$name"

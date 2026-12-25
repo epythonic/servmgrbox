@@ -5,7 +5,7 @@ import { useI18n } from "vue-i18n";
 import type { AccountLogin, AccountUser } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
 import AppButton from "@/shared/ui/AppButton.vue";
-import { isClosed, loginNote, userLimit } from "./accounts";
+import { canLock, canUnlock, loginNote, userLimit } from "./accounts";
 import RecordDetails from "./RecordDetails.vue";
 
 const { user, login, canChangeShell } = defineProps<{
@@ -23,10 +23,12 @@ const format = useFormatters();
 const limit = computed(() => userLimit(user));
 /** Системную запись не удаляют, но закрыть ей вход можно. */
 const lockable = computed(() => limit.value === null || limit.value === "isSystem");
-const closed = computed(() => isClosed(login));
+/** Пароль закрыт, а вход ещё нет: предлагаются и блокировка, и разблокировка. */
+const halfClosed = computed(() => lockable.value && canLock(login) && canUnlock(login));
 
 const notes = computed(() => [
   loginNote(user, login),
+  ...(halfClosed.value ? [t("accounts.details.halfClosed")] : []),
   ...(limit.value ? [t(`accounts.details.${limit.value}`)] : []),
   ...(user.local && !canChangeShell ? [t("accounts.details.noShellTool")] : []),
 ]);
@@ -54,8 +56,8 @@ const facts = computed(() => {
       <AppButton v-if="canChangeShell" icon="terminalSmall" :disabled="acting" :title="t('accounts.details.shell')" :aria-label="t('accounts.details.shell')" data-users="open-shell" @click="emit('shell')"><span class="label">{{ t("accounts.details.shell") }}</span></AppButton>
     </template>
     <template v-if="lockable">
-      <AppButton v-if="closed" :disabled="acting" data-users="unlock" @click="emit('unlock')">{{ t("accounts.details.unlock") }}</AppButton>
-      <AppButton v-else :disabled="acting" data-users="lock" @click="emit('lock')">{{ t("accounts.details.lock") }}</AppButton>
+      <AppButton v-if="canUnlock(login)" :disabled="acting" data-users="unlock" @click="emit('unlock')">{{ t("accounts.details.unlock") }}</AppButton>
+      <AppButton v-if="canLock(login)" :disabled="acting" data-users="lock" @click="emit('lock')">{{ t("accounts.details.lock") }}</AppButton>
     </template>
     <AppButton v-if="limit === null" icon="trash" :disabled="acting" :title="t('accounts.details.remove')" :aria-label="t('accounts.details.remove')" data-users="remove" @click="emit('remove')"><span class="label">{{ t("accounts.details.remove") }}</span></AppButton>
   </RecordDetails>

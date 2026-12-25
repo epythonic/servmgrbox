@@ -9,7 +9,7 @@ import { errorText } from "./error-text";
 const reasons: ReadonlySet<string> = new Set<AccountReason>([
   "needsRoot", "passwordMissing", "passwordRejected", "badName", "nameTaken", "groupNameTaken", "badHome", "homeExists",
   "homeParentMissing", "badShell", "shellMissing", "ownShell", "badPassword", "groupMissing", "isRoot", "isActive",
-  "isSystem", "isNetwork", "busy", "primaryGroup", "adminGroup", "toolMissing", "changed", "notApplied", "rejected", "notStarted",
+  "isSystem", "isNetwork", "busy", "primaryGroup", "ownGroup", "toolMissing", "changed", "notApplied", "rejected", "notStarted",
 ]);
 
 /** Отличает отказ бэкенда по учётным записям с известной причиной от любой другой ошибки. */

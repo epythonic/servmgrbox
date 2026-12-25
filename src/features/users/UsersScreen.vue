@@ -13,7 +13,7 @@ import { describeAccountFailure } from "@/shared/lib/account-failure";
 import { usePolling } from "@/shared/lib/polling";
 import AppButton from "@/shared/ui/AppButton.vue";
 import ListFrame from "@/shared/ui/ListFrame.vue";
-import { isClosed, loginOf, needsUser, refreshPeriodMs, visibleGroups, visibleUsers } from "./accounts";
+import { loginOf, needsUser, passwordEffect, refreshPeriodMs, visibleGroups, visibleUsers } from "./accounts";
 import AccountsToolbar from "./AccountsToolbar.vue";
 import { lockUser, planRemoval, removeGroup, unlockUser } from "./actions";
 import GroupDetails from "./GroupDetails.vue";
@@ -114,8 +114,8 @@ function setLock(locked: boolean): void {
       <NewUserDialog v-if="form?.kind === 'newUser'" :server-id="server.id" :list="list" @close="form = null" />
       <NewGroupDialog v-else-if="form?.kind === 'newGroup'" :server-id="server.id" @close="form = null" />
       <GroupsDialog v-else-if="form?.kind === 'groups'" :server-id="server.id" :user="form.user" :groups="list.groups" @close="form = null" />
-      <PasswordDialog v-else-if="form?.kind === 'password'" :server-id="server.id" :user="form.user" :closed="isClosed(loginOf(form.user, state.logins))" @close="form = null" />
-      <ShellDialog v-else-if="form?.kind === 'shell'" :server-id="server.id" :user="form.user" :shells="list.shells" @close="form = null" />
+      <PasswordDialog v-else-if="form?.kind === 'password'" :server-id="server.id" :user="form.user" :effect="passwordEffect(loginOf(form.user, state.logins))" @close="form = null" />
+      <ShellDialog v-else-if="form?.kind === 'shell'" :server-id="server.id" :user="form.user" :own="form.user.name === list.active" :shells="list.shells" @close="form = null" />
       <RemoveUserDialog v-else-if="form?.kind === 'remove'" :server-id="server.id" :plan="form.plan" @close="form = null" />
     </template>
   </ListFrame>

@@ -103,7 +103,7 @@ state         open | keyOnly | locked | expired | noPassword | unknown
 
 Строка `имя:пароль` идёт в stdin `chpasswd` вслед за самим скриптом: `dd` забирает скрипт побайтно, остальное достаётся программе. Закрытый пароль закрывается снова той же командой; между двумя командами он мгновение открыт. На серверах с `usermod` вход всё это время держит закрытым срок записи. Перевод строки в пароле отклоняется.
 
-Для пользователя соединения нужно `acceptOwnPassword`; без него — `ownPassword`, и ничего не меняется. Приложение не переписывает сохранённый пароль само: он может быть паролем входа, sudo или обоими. Исход предлагает обновить его в свойствах сервера.
+Для пользователя соединения нужно `acceptOwnPassword`; без него — `ownPassword`, и ничего не меняется. После смены состояние его записи от root не читается: сохранённый пароль sudo мог стать прежним. Исход называет сам скрипт: он сверяет поле пароля до и после. Приложение не переписывает сохранённый пароль само: он может быть паролем входа, sudo или обоими. Исход предлагает обновить его в свойствах сервера.
 
 ### 5. Создание
 
@@ -133,7 +133,7 @@ state         open | keyOnly | locked | expired | noPassword | unknown
 
 Каждое действие несёт показанный UID (у группы — GID); не совпал — `changed`. Оболочка сверяется с прежней, группы — со списком, как сейчас. Изменения идут по второму соединению и после начала не отменяются (`commitTracked`).
 
-`AccountFailure { reason, target, detail }` в `account_failure.rs`, пометка `ACCOUNT_FAILED:`, `AppError::AccountFailed`. Причины: `needsRoot`, `passwordMissing`, `passwordRejected`, `badName`, `nameTaken`, `groupNameTaken`, `badHome`, `homeExists`, `homeParentMissing`, `badShell`, `shellMissing`, `ownShell`, `badPassword`, `groupMissing`, `isRoot`, `isActive`, `isSystem`, `isNetwork`, `busy`, `primaryGroup` (имена в `target`), `adminGroup`, `toolMissing`, `changed`, `notApplied`, `rejected` (ответ программы в `detail`), `notStarted`. Причины, по которым каталог остаётся, тоже становятся кодами.
+`AccountFailure { reason, target, detail }` в `account_failure.rs`, пометка `ACCOUNT_FAILED:`, `AppError::AccountFailed`. Причины: `needsRoot`, `passwordMissing`, `passwordRejected`, `badName`, `nameTaken`, `groupNameTaken`, `badHome`, `homeExists`, `homeParentMissing`, `badShell`, `shellMissing`, `ownShell`, `badPassword`, `groupMissing`, `isRoot`, `isActive`, `isSystem`, `isNetwork`, `busy`, `primaryGroup` (имена в `target`), `ownGroup`, `toolMissing`, `changed`, `notApplied`, `rejected` (ответ программы в `detail`), `notStarted`. Причины, по которым каталог остаётся, тоже становятся кодами.
 
 ### 8. Команды
 
@@ -165,6 +165,14 @@ state         open | keyOnly | locked | expired | noPassword | unknown
 - `scripts/accounts/` получает сценарии создания, блокировки, разблокировки, пароля, оболочки и групп на Alpine и Debian.
 - Набор «вход»: контейнер с sshd, скрипт приложения меняет запись, а настоящее соединение по паролю и по ключу подтверждает состояние. Ответ чистой функции сравнивается с фактом.
 - Живые тесты — на `sbx-alpine-fw` и `sbx-debian-systemd`: своя запись с группой `ops`, `AllowGroups`, оболочка.
+
+### 11. Что изменило ревью
+
+- Запись с закрытым паролем и работающим ключом предлагает и разблокировку, и блокировку: ответ о входе получил признаки `passwordLocked` и `expired`. По ним же форма пароля говорит, откроет ли он вход.
+- Удалить нельзя любую группу пользователя соединения, а не только `sudo`, `wheel` и `admin`: `AllowGroups` и `sudoers` называют группы как угодно. Состав берётся из базы, а не из сеанса, поэтому после выхода из группы её удалить можно.
+- Команда, которая узнаёт пользователя соединения, идёт через `sh`: оболочка входа csh не понимает `$(…)`.
+- Пустое поле оболочки возвращается откатом: оно значит `/bin/sh`.
+- После отклонённого изменения отвергнутый пароль sudo второй раз не отправляется.
 
 ## Риски / компромиссы
 

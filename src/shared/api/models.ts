@@ -892,6 +892,10 @@ export type LoginState = "open" | "keyOnly" | "locked" | "expired" | "noPassword
 export interface AccountLogin {
   name: string;
   state: LoginState;
+  /** Пароль закрыт блокировкой: разблокировка его вернёт, а новый пароль — нет. Ключ при этом может пускать. */
+  passwordLocked: boolean;
+  /** Срок записи уже истёк. */
+  expired: boolean;
   /** День, с которого запись закрыта: `ГГГГ-ММ-ДД`. */
   expiresOn: string | null;
 }
@@ -954,7 +958,7 @@ export type AccountOutcome =
 export type AccountReason =
   | "needsRoot" | "passwordMissing" | "passwordRejected" | "badName" | "nameTaken" | "groupNameTaken" | "badHome" | "homeExists"
   | "homeParentMissing" | "badShell" | "shellMissing" | "ownShell" | "badPassword" | "groupMissing" | "isRoot" | "isActive"
-  | "isSystem" | "isNetwork" | "busy" | "primaryGroup" | "adminGroup" | "toolMissing" | "changed" | "notApplied" | "rejected" | "notStarted";
+  | "isSystem" | "isNetwork" | "busy" | "primaryGroup" | "ownGroup" | "toolMissing" | "changed" | "notApplied" | "rejected" | "notStarted";
 
 /** Отказ в действии с учётной записью или группой. */
 export interface AccountFailure {

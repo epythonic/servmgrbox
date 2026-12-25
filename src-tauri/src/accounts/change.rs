@@ -115,12 +115,20 @@ pub(super) fn set_password(
 ) -> Result<AccountOutcome, String> {
     check_known_name(name)?;
     check_password(password)?;
-    if !accept_own && server.active()?.is(name, uid) {
+    let own = server.active()?.is(name, uid);
+    if own && !accept_own {
         return Ok(AccountOutcome::OwnPassword);
     }
     server.begin()?;
     match send_password(server, name, uid, password)? {
         Change::Lost(reason) => Ok(unverified(&reason)),
+        // Сохранённый пароль мог быть и паролем sudo: теперь он не подойдёт, и
+        // состояние от root уже не прочитать. Что стало, сказал сам скрипт.
+        Change::Made(output) if own => Ok(if output.stdout.trim() == "closed" {
+            AccountOutcome::StillClosed
+        } else {
+            AccountOutcome::Done
+        }),
         Change::Made(_) => {
             let found = server.login_of(name);
             login_outcome("password", name, found)
@@ -284,11 +292,12 @@ pub(super) fn create_group(server: &mut Server, name: &str) -> Result<AccountOut
     run_plain(server, &["create-group", name], name)
 }
 
-/// Отказывает в удалении группы администраторов, в которой состоит
-/// пользователь соединения.
+/// Отказывает в удалении группы, в которой состоит пользователь соединения: от
+/// неё могут зависеть его вход (`AllowGroups`) и права sudo, а вернуть группу
+/// было бы уже некому. Выйти из группы можно: это проверяет новое соединение.
 fn check_group_deletion(name: &str, active: &ActiveUser) -> Result<(), String> {
-    if ADMIN_GROUPS.contains(&name) && active.groups.iter().any(|group| group == name) {
-        return refuse(AccountReason::AdminGroup, name);
+    if active.groups.iter().any(|group| group == name) {
+        return refuse(AccountReason::OwnGroup, name);
     }
     Ok(())
 }
@@ -375,17 +384,18 @@ mod tests {
         assert!(admin_groups_lost(&root, "root", &list(&["wheel"]), &[]).is_empty());
     }
 
-    /// Свою группу администраторов удалить нельзя; чужую и обычную — можно.
+    /// Свою группу удалить нельзя, как бы она ни называлась; чужую — можно.
     #[test]
-    fn a_group_that_carries_admin_access_is_not_deleted() {
+    fn a_group_of_the_active_user_is_not_deleted() {
         let mut admin = alice();
-        admin.groups.push("sudo".to_string());
-        assert_eq!(
-            reason_of(check_group_deletion("sudo", &admin)),
-            AccountReason::AdminGroup
-        );
+        admin.groups = list(&["sudo", "ssh-users"]);
+        for name in ["sudo", "ssh-users"] {
+            assert_eq!(
+                reason_of(check_group_deletion(name, &admin)),
+                AccountReason::OwnGroup
+            );
+        }
         assert!(check_group_deletion("wheel", &admin).is_ok());
-        assert!(check_group_deletion("docker", &alice()).is_ok());
     }
 
     /// Необычные имена с сервера проходят, разделители списка — нет.

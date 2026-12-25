@@ -39,7 +39,7 @@ function found(users: AccountUser[]): AccountList {
   return { users, groups: [crew], shells: ["/bin/sh"], active: "admin", canChangeShell: true };
 }
 /** Состояние входа: у всех пароль. */
-const open: AccountLogins = { status: "read", logins: [{ name: "ann", state: "open", expiresOn: null }] };
+const open: AccountLogins = { status: "read", logins: [{ name: "ann", state: "open", passwordLocked: false, expired: false, expiresOn: null }] };
 const rejected: AccountLogins = { status: "unknown", reason: "passwordRejected", detail: "" };
 
 /** Даёт очереди и хранилищу обработать ответы. */
@@ -86,7 +86,7 @@ async function setup(users: AccountUser[] = [user("ann"), user("admin", { uid: 1
   for (const serverId of ["a", "b"]) await sessions.openSession(serverId);
   const store = useAccounts();
   store.enter("a");
-  const reading = store.refresh("a");
+  const reading = store.refresh("a", true);
   await settle();
   await answer("read_accounts", found(users));
   await answer("read_account_logins", open);
@@ -130,7 +130,7 @@ describe("accounts store", () => {
 
   it("drops the answers of a closed session and forgets the server", async () => {
     const { store, state, closeSession } = await setup();
-    void store.refresh("a");
+    void store.refresh("a", true);
     await settle();
     const [list, logins] = [waiting("read_accounts"), waiting("read_account_logins")];
     await closeSession("a");
@@ -142,7 +142,7 @@ describe("accounts store", () => {
 
   it("keeps what was read when the next reading fails", async () => {
     const { store, state } = await setup();
-    void store.refresh("a");
+    void store.refresh("a", true);
     await settle();
     await refuse("read_accounts", { kind: "message", message: "timed out" });
     await refuse("read_account_logins", { kind: "message", message: "sudo broke" });
@@ -154,7 +154,7 @@ describe("accounts store", () => {
 
   it("reads the list even when nobody may see who can sign in", async () => {
     const { store, state } = await setup();
-    void store.refresh("a");
+    void store.refresh("a", true);
     await settle();
     await answer("read_account_logins", rejected);
     await answer("read_accounts", found([user("new")]));
@@ -253,6 +253,46 @@ describe("account changes", () => {
     await locking;
     expect(notice()).toContain("ann уже не такой");
     expect(state().notice?.failed).toBe(true);
+  });
+
+  it("does not send a refused sudo password again after a refused change", async () => {
+    const { unlockUser, store, state } = await setup();
+    void store.readLogins("a");
+    await settle();
+    await answer("read_account_logins", rejected);
+    const before = sent("read_account_logins");
+    const unlocking = unlockUser("a", user("ann"));
+    await settle();
+    await refuse("set_account_lock", { kind: "accountFailed", reason: "passwordRejected", target: "", detail: "" });
+    await answer("read_accounts", found([user("ann")]));
+    await unlocking;
+    expect(sent("read_account_logins")).toBe(before);
+    expect(state().logins).toEqual(rejected);
+    // Изменение прошло: root доступен, и состояние входа читается снова.
+    const again = unlockUser("a", user("ann"));
+    await settle();
+    await answer("set_account_lock", { status: "done" });
+    await answer("read_accounts", found([user("ann")]));
+    await answer("read_account_logins", open);
+    await again;
+    expect(state().logins).toEqual(open);
+  });
+
+  it("recalls the saved password of root too when the app is connected as root", async () => {
+    const { changePassword, store, openConfirm, reread, notice } = await setup();
+    const root = user("root", { uid: 0, protection: "root" });
+    void store.read("a", true);
+    await settle();
+    await answer("read_accounts", { ...found([root]), active: "root" });
+    const changing = changePassword("a", root, "Secret-1x");
+    await settle();
+    await answer("set_account_password", { status: "ownPassword" });
+    openConfirm.value?.answer(true);
+    await settle();
+    await answer("set_account_password", { status: "done" });
+    await reread([root]);
+    await changing;
+    expect(notice()).toContain("свойствах сервера");
   });
 
   it("keeps the second change waiting for the first", async () => {

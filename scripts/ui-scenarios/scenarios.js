@@ -3349,7 +3349,7 @@
     await answer(true);
     check("users: a locked user is shown so", cell("bob", "login") === "Locked" && page.count(at("unlock")) === 1 && args("set_account_lock").at(-1).uid === 1001, cell("bob", "login"));
     await act("bob", "open-password");
-    check("users: a new password does not promise to unlock", page.text(at("password-locked")).includes("stays closed"), page.text(at("password-locked")));
+    check("users: a new password does not promise to unlock", page.text(at("password-effect")).includes("stays closed"), page.text(at("password-effect")));
     await page.fill(at("form-password"), "Other-1x");
     await page.fill(at("form-repeat"), "Other-1x");
     await send();
@@ -3357,6 +3357,17 @@
     server.next.set_account_lock = () => { server.logins.bob = { state: "keyOnly" }; return { status: "keyOnly" }; };
     await act("bob", "unlock");
     check("users: unlocking somebody without a password says only a key works", said().includes("only an SSH key lets them in") && page.count('[data-shell="confirm"]') === 0, said());
+    server.logins.bob = { state: "keyOnly", passwordLocked: true };
+    await refresh();
+    await pick("bob");
+    check("users: a closed password with a working key can be both unlocked and locked", page.count(at("unlock")) === 1 && page.count(at("lock")) === 1 && notes().includes("The password is locked"), notes());
+    server.logins.bob = { state: "locked" };
+    await refresh();
+    await act("bob", "open-password");
+    check("users: a password that opens a closed account says so", page.text(at("password-effect")).includes("A new password opens it"), page.text(at("password-effect")));
+    await page.click(at("cancel"));
+    server.logins.bob = { state: "keyOnly" };
+    await refresh();
     await act("alice", "open-password");
     await page.fill(at("form-password"), "Other-1x");
     await page.fill(at("form-repeat"), "Other-1x");
@@ -3408,9 +3419,9 @@
     await act("docker", "remove-group");
     await asked();
     check("users: deleting a group names its members and that a package made it", question().includes("bob") && question().includes("a package usually creates it"), question());
-    server.next.delete_account_group = () => { throw server.accountFailure("adminGroup", "docker"); };
+    server.next.delete_account_group = () => { throw server.accountFailure("ownGroup", "docker"); };
     await answer(true);
-    check("users: a refusal of the server is named", said().includes("gives administrator access") && shown().includes("docker"), said());
+    check("users: a refusal of the server is named", said().includes("Remove them from the group first") && shown().includes("docker"), said());
     await page.click(at("add"));
     await page.fill(at("form-name"), "ops");
     await send();

@@ -7,7 +7,13 @@ import AccountForm from "./AccountForm.vue";
 import { changeShell, failureLines, isUnfinished, reasonOf } from "./actions";
 import FormField from "./FormField.vue";
 
-const { serverId, user } = defineProps<{ serverId: string; user: AccountUser; shells: readonly string[] }>();
+const { serverId, user } = defineProps<{
+  serverId: string;
+  user: AccountUser;
+  /** Под этим пользователем приложение подключено. */
+  own: boolean;
+  shells: readonly string[];
+}>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
 
@@ -40,7 +46,7 @@ async function submit(): Promise<void> {
 <template>
   <AccountForm :title="t('accounts.form.shellTitle', { name: user.name })" :submit-label="t('accounts.form.shellSubmit')" :dirty="dirty" :saving="saving" :ready="dirty && shell.trim() !== ''" :problem="problem" @submit="submit" @close="emit('close')">
     <FormField ref="field" v-model="shell" :label="t('accounts.form.shell')" :hint="t('accounts.form.shellHint')" :error="wrong" :options="shells" :readonly="saving" data-users="form-shell" />
-    <p v-if="user.protection === 'active'" class="muted" data-users="shell-own">{{ t("accounts.form.shellOwn") }}</p>
+    <p v-if="own" class="muted" data-users="shell-own">{{ t("accounts.form.shellOwn") }}</p>
   </AccountForm>
 </template>
 
