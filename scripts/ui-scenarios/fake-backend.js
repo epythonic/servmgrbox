@@ -197,24 +197,24 @@
       fake.workspace = { tabs: [{ serverId: "s1", section: "sockets" }, { serverId: "s2", section: "sockets" }], activeServerId: "s1" };
       const clients = (address, count, states) => ({ protocol: "tcp", address, port: null, count, states });
       fake.sockets.listeners = [
-        fake.listener("0.0.0.0", 22, { unit: "ssh.service", total: { active: 2, opening: 0, closing: 1, addresses: 2 }, peers: [clients("10.0.0.1", 2, [{ state: "established", count: 1 }, { state: "timeWait", count: 1 }]), clients("192.0.2.7", 1, [{ state: "established", count: 1 }])] }),
-        fake.listener("::", 22, { unit: "ssh.service" }),
-        fake.listener("0.0.0.0", 80, { unit: "nginx.service", total: { active: 1200, opening: 3, closing: 0, addresses: 300 }, peers: [clients("198.51.100.20", 700, [{ state: "established", count: 700 }]), clients("198.51.100.21", 100, [{ state: "established", count: 97 }, { state: "synReceived", count: 3 }])] }),
+        fake.listener("0.0.0.0", 22, { unit: { name: "ssh.service", user: false }, total: { active: 2, opening: 0, closing: 1, addresses: 2 }, peers: [clients("10.0.0.1", 2, [{ state: "established", count: 1 }, { state: "timeWait", count: 1 }]), clients("192.0.2.7", 1, [{ state: "established", count: 1 }])] }),
+        fake.listener("::", 22, { unit: { name: "ssh.service", user: false } }),
+        fake.listener("0.0.0.0", 80, { unit: { name: "nginx.service", user: false }, total: { active: 1200, opening: 3, closing: 0, addresses: 300 }, peers: [clients("198.51.100.20", 700, [{ state: "established", count: 700 }]), clients("198.51.100.21", 100, [{ state: "established", count: 97 }, { state: "synReceived", count: 3 }])] }),
         fake.listener("127.0.0.1", 5432, { owner: { id: 999, name: "postgres" } }),
         fake.listener("0.0.0.0", 5353, { protocol: "udp", owner: { id: 110, name: null } }),
-        fake.listener("::", 7777, { unit: "late.socket", alsoIpv4: null }),
-        fake.listener("0.0.0.0", 8080, { container: { engine: "docker", id: null, port: 80 } }),
+        fake.listener("::", 7777, { unit: { name: "late.socket", user: false }, alsoIpv4: null }),
+        fake.listener("0.0.0.0", 8080, { container: { engine: "docker", id: null, address: "172.18.0.2", port: 80 } }),
         fake.listener("fd12:3456:789a:bcde:f012:3456:789a:bcde", 9000, { owner: { id: 1000, name: "admin" } }),
       ];
       fake.sockets.programs = [{ socket: "tcp fd12:3456:789a:bcde:f012:3456:789a:bcde 9000", name: "<b>my</b> \"odd) app", pids: [500], unit: null, container: null }];
       fake.sockets.outgoing = [{ protocol: "tcp", address: "10.0.0.3", port: 5432, count: 4, states: [{ state: "established", count: 4 }] }, { protocol: "udp", address: "fd00::53", port: 53, count: 1, states: [{ state: "established", count: 1 }] }];
       fake.sockets.outgoingTotal = { active: 7, opening: 0, closing: 0, addresses: 4 };
-      const owner = (socket, name, pids, unit = null) => ({ socket, name, pids, unit, container: null });
+      const owner = (socket, name, pids, unit = null) => ({ socket, name, pids, unit: unit && { name: unit, user: false }, container: null });
       fake.socketOwners.programs = [
         owner("tcp 0.0.0.0 22", "sshd", [70], "ssh.service"), owner("tcp :: 22", "sshd", [70], "ssh.service"), owner("tcp 0.0.0.0 80", "nginx", [80, 81, 82], "nginx.service"),
         owner("tcp 127.0.0.1 5432", "postgres", [99]), owner("tcp :: 7777", "systemd", [1]), owner("tcp 0.0.0.0 8080", "docker-proxy", [88], "docker.service"),
       ];
-      fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other" }];
+      fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other", ports: ["127.0.0.1:18080->80/tcp"] }];
     },
     /** Сотни портов и адресов: по ним видно, что прокручивается. */
     manySockets: () => {

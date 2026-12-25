@@ -177,6 +177,7 @@ mod live_tests {
             let container = at(&list, port, address).container.as_ref().unwrap();
             assert_eq!(container.engine, ContainerEngine::Docker);
             assert_eq!(container.port, Some(inside));
+            assert!(container.address.is_some());
         }
         let host = list
             .listeners

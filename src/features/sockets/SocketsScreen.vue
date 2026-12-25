@@ -37,7 +37,9 @@ const store = useSockets();
 
 const state = computed(() => store.stateOf(server.id));
 const list = computed(() => state.value.list);
-const knowledge = computed(() => list.value && knowledgeOf(list.value, state.value.programs, state.value.asked, state.value.denied !== null || state.value.programsError !== null, state.value.readingPrograms));
+const knowledge = computed(() => list.value && knowledgeOf(list.value, state.value.programs, state.value.asked, {
+  denied: state.value.denied !== null, failed: state.value.programsError !== null, reading: state.value.readingPrograms,
+}));
 const rows = computed(() => (list.value && knowledge.value ? rowsOf(list.value, knowledge.value) : []));
 const query = computed(() => state.value.queries[state.value.tab]);
 const matching = computed(() => visibleRows(rows.value, query.value, state.value.wideOnly));

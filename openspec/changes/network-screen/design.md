@@ -79,12 +79,13 @@
 SocketList   { listeners: Listener[], outgoing: Peer[], outgoingTotal: Count,
                programs: Program[], allPrograms: boolean, sshPort: number|null }
 Listener     { protocol: tcp|udp, address, port, scope: loopback|address|all, alsoIpv4: true|false|null,
-               socket: string, owner: { id, name|null }, unit: string|null, container: Container|null,
+               socket: string, owner: { id, name|null }, unit: Unit|null, container: Container|null,
                total: Count, peers: Peer[] }
 Peer         { protocol, address, port: number|null, count, states: { state, count }[] }
 Count        { active, opening, closing, addresses }
-Program      { socket, name, pids: number[], unit: string|null, container: Container|null }
-Container    { engine: docker|podman, id: string|null, port: number|null }
+Program      { socket, name, pids: number[], unit: Unit|null, container: Container|null }
+Unit         { name, user: boolean }
+Container    { engine: docker|podman, id: string|null, address: string|null, port: number|null }
 SocketOwners = { status: read, programs: Program[] } | { status: unknown, reason: RightsGap, detail }
 ```
 
@@ -110,7 +111,7 @@ SocketOwners = { status: read, programs: Program[] } | { status: unknown, reason
 
 ### 5. Контейнеры
 
-Порт связан с контейнером по командной строке `docker-proxy`: `-host-ip`, `-host-port`, `-container-ip`, `-container-port`. Переход — `SectionTarget` `containers` с поиском по порту. Имя контейнера экран не называет: для него нужны права на Docker, и это работа «Контейнеров».
+Порт связан с контейнером по командной строке `docker-proxy`: `-host-ip`, `-host-port`, `-container-ip`, `-container-port`. Переход — `SectionTarget` `containers` с поиском по порту. Поиск вида `:8080` понимает и промежутки портов, которыми Docker сокращает список. Командная строка берётся только у процесса root: назваться `docker-proxy` может любой. По адресу контейнера различаются два контейнера на одном порту разных адресов. Имя контейнера экран не называет: для него нужны права на Docker, и это работа «Контейнеров».
 
 Контейнер в сети сервера узнаётся по группе процесса: `/docker/<id>` или `docker-<id>.scope`. Тогда известен его номер, и поиск идёт по нему.
 
@@ -118,7 +119,7 @@ SocketOwners = { status: read, programs: Program[] } | { status: unknown, reason
 
 ### 6. Службы
 
-Имя службы — последняя из частей группы, которая кончается на `.service` или `.socket`: у `user@1000.service/…/x.service` это `x.service`. `.socket` показывается словами «ждёт за службу». Из `docker-<id>.scope` имя службы не делается.
+Имя службы — последняя из частей группы, которая кончается на `.service` или `.socket`: у `user@1000.service/…/x.service` это `x.service`, помеченная как служба пользователя. Сам `user@1000.service` службой порта не называется: под ним живёт всё, что запустил пользователь, и его перезапуск закрыл бы сеанс. `.socket` показывается словами «ждёт за службу». Из `docker-<id>.scope` имя службы не делается.
 
 Переход в «Службы» требует новой цели `{ kind: "services", query }`: её принимает `src/app/workspace.ts`, как для контейнеров.
 

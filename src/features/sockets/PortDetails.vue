@@ -12,7 +12,7 @@ const { row, sshPort, programsAt, canOpenServices, canOpenContainers } = defineP
   row: PortRow;
   /** Порт, через который подключено приложение. */
   sshPort: number | null;
-  /** Когда программы прочитаны от root; `null`, если их видит сам пользователь. */
+  /** Когда программы последний раз прочитаны от root. */
   programsAt: number | null;
   /** Есть ли на сервере эти разделы. */
   canOpenServices: boolean;
@@ -28,10 +28,13 @@ const own = computed(() => row.protocol === "tcp" && row.port === sshPort);
 const programs = computed(() => {
   if (row.gap) return t(`sockets.programGap.${row.gap}`);
   const names = row.programs.map(({ name, processes }) => (processes > 1 ? t("sockets.details.processes", { name, count: format.number(processes) }, processes) : name)).join(", ");
-  return programsAt === null ? names : `${names} ${t("sockets.details.readAt", { time: format.time(programsAt) })}`;
+  return programsAt === null || !row.readAsRoot ? names : `${names} ${t("sockets.details.readAt", { time: format.time(programsAt) })}`;
 });
-/** Единицы systemd: сокет ждёт подключений вместо службы. */
-const units = computed(() => row.units.map((unit) => (unit.endsWith(".socket") ? t("sockets.details.socketUnit", { unit }) : unit)).join(", "));
+/** Единицы systemd: сокет ждёт подключений вместо службы, служба пользователя живёт в его сеансе. */
+const units = computed(() => row.units.map(({ name, user }) => {
+  if (user) return t("sockets.details.userUnit", { unit: name });
+  return name.endsWith(".socket") ? t("sockets.details.socketUnit", { unit: name }) : name;
+}).join(", "));
 /** Куда ведёт порт контейнера. */
 const container = computed(() => {
   if (!row.container) return "";
@@ -63,7 +66,7 @@ const facts = computed(() => [
     <div class="line" role="toolbar" :aria-label="t('sockets.details.selected', { port: portTitle(row) })">
       <strong class="name" data-sockets="selected">{{ portTitle(row) }}</strong>
       <AppButton v-if="service && canOpenServices" icon="services" data-sockets="open-service" @click="emit('open', 'services', { kind: 'services', query: service })">{{ t("sockets.details.openService") }}</AppButton>
-      <AppButton v-if="row.container && canOpenContainers" icon="docker" data-sockets="open-container" @click="emit('open', 'containers', { kind: 'containers', query: row.container.id ?? String(row.port) })">{{ t("sockets.details.openContainer") }}</AppButton>
+      <AppButton v-if="row.container && canOpenContainers" icon="docker" data-sockets="open-container" @click="emit('open', 'containers', { kind: 'containers', query: row.container.id ?? `:${row.port}` })">{{ t("sockets.details.openContainer") }}</AppButton>
       <AppButton variant="quiet" icon="close" :label="t('sockets.details.clear')" data-sockets="clear" @click="emit('clear')" />
     </div>
     <p v-if="own" data-sockets="own-note">{{ t("sockets.details.own") }}</p>

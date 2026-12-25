@@ -130,7 +130,24 @@ printf '#!/bin/sh\nsleep 60\n' > /usr/local/bin/docker-proxy; chmod 755 /usr/loc
 sleep 1; look > /dev/null
 expect "the port of a container is told" yes "$(section proxies | grep -q -- '-host-port 8080 -container-ip 172.18.0.2 -container-port 80' && echo yes)"
 
-echo "6. a closed port"
+cat > /tmp/fake-proxy <<'PROXY'
+#!/bin/sh
+sleep 60
+PROXY
+mkdir -p /tmp/fake; cp /tmp/fake-proxy /tmp/fake/docker-proxy; chmod 755 /tmp/fake /tmp/fake/docker-proxy
+su u -s /bin/sh -c '/tmp/fake/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 22 -container-ip 172.18.0.2 -container-port 80' &
+sleep 1; look > /dev/null
+expect "a process that only calls itself docker-proxy is running" 2 "$(grep -lx docker-proxy /proc/[0-9]*/comm | wc -l | tr -d ' ')"
+expect "and is not taken for Docker" "" "$(section proxies | grep -e '-host-port 22 ')"
+
+echo "6. what could not be read is a failure"
+for tool in awk sort; do
+  mkdir -p "/tmp/no-$tool"; printf '#!/bin/sh\necho "%s: out of memory" >&2\nexit 2\n' $tool > "/tmp/no-$tool/$tool"; chmod -R 755 "/tmp/no-$tool"
+  PATH="/tmp/no-$tool:$PATH" sh -s -- MM < /tmp/run.sh > /tmp/out 2>/tmp/err; expect "without $tool" 1 $?
+  expect "and the reason is told" yes "$(grep -q 'could not be read' /tmp/err && echo yes)"
+done
+
+echo "7. a closed port"
 look > /dev/null
 kill $(section owners | awk -F '\t' -v ino="$(socket 6001)" '$1 == ino { print $2 }'); sleep 1; look > /dev/null
 expect "disappears" "" "$(waiting 6001)"

@@ -1609,6 +1609,7 @@ export const en: Messages = {
     },
     programGap: {
       rootOnly: "only root can see it",
+      failed: "not read",
       unseen: "the server did not say",
       reading: "reading…",
       notAsked: "refresh to find out",
@@ -1633,6 +1634,7 @@ export const en: Messages = {
       readAt: "— read at {time}",
       unit: "systemd unit",
       socketUnit: "{unit}: systemd waits for a connection to start the service",
+      userUnit: "{unit}: a service of the user, not listed in Services",
       containerLabel: "Container",
       container: "A port of a {engine} container",
       containerPort: "{engine}, port {port} inside the container",

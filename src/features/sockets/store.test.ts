@@ -139,6 +139,40 @@ describe("programs of the ports", () => {
   });
 });
 
+describe("a refresh asked for by the user", () => {
+  it("reads everything again even when a reading by schedule is under way", async () => {
+    const { store, poll, state } = await setup();
+    await poll(found([22]));
+    void store.poll("a");
+    await settle();
+    const refreshing = store.refresh("a");
+    await settle();
+    waiting("read_sockets").answer(found([]));
+    await settle();
+    waiting("read_sockets").answer(found([22]));
+    await settle();
+    waiting("read_socket_owners").answer(read);
+    await refreshing;
+    expect(state()).toMatchObject({ error: null, reading: false, readingPrograms: false });
+    expect(state().list?.listeners).toHaveLength(1);
+    expect(sent("read_socket_owners")).toBe(2);
+  });
+
+  it("is not pushed out by the schedule", async () => {
+    const { store, poll, state } = await setup();
+    await poll(found([22]));
+    const refreshing = store.refresh("a");
+    await settle();
+    await store.poll("a");
+    expect(sent("read_sockets")).toBe(2);
+    waiting("read_sockets").answer(found([22, 80]));
+    await settle();
+    waiting("read_socket_owners").answer(read);
+    await refreshing;
+    expect(state().list?.listeners).toHaveLength(2);
+  });
+});
+
 describe("the list of ports", () => {
   it("keeps what was read when the next reading fails", async () => {
     const { store, poll, state } = await setup();

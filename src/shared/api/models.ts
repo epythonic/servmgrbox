@@ -716,8 +716,19 @@ export interface SocketContainer {
   engine: "docker" | "podman";
   /** Начало идентификатора; известно, если контейнер живёт в сети сервера. */
   id: string | null;
-  /** Порт внутри контейнера; известен, если порт опубликовал Docker. */
+  /**
+   * Адрес и порт контейнера; известны, если порт опубликовал Docker. По адресу
+   * различаются контейнеры на одном порту разных адресов сервера.
+   */
+  address: string | null;
   port: number | null;
+}
+
+/** Служба или сокет systemd, которым принадлежит порт. */
+export interface SocketUnit {
+  name: string;
+  /** Служба пользователя, а не системы: в «Службах» её нет. */
+  user: boolean;
 }
 
 /** Открытый порт на одном адресе. */
@@ -731,8 +742,7 @@ export interface Listener {
   /** Номер сокета в ядре: пока порт открыт, он не меняется. */
   socket: string;
   owner: { id: number; name: string | null };
-  /** Служба или сокет systemd. */
-  unit: string | null;
+  unit: SocketUnit | null;
   container: SocketContainer | null;
   total: SocketCount;
   /** Самые частые адреса; все посчитаны в `total`. */
@@ -745,7 +755,7 @@ export interface SocketProgram {
   name: string;
   /** Процессы программы: один и тот же может держать несколько сокетов порта. */
   pids: number[];
-  unit: string | null;
+  unit: SocketUnit | null;
   container: SocketContainer | null;
 }
 

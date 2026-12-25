@@ -2,7 +2,7 @@
  * Открытые порты и соединения для показа: строки списка, слова об адресах и
  * программах, поиск и порядок. К серверу не обращается.
  */
-import type { Listener, SocketContainer, SocketCount, SocketList, SocketPeer, SocketProgram, SocketProtocol } from "@/shared/api/models";
+import type { Listener, SocketContainer, SocketCount, SocketList, SocketPeer, SocketProgram, SocketProtocol, SocketUnit } from "@/shared/api/models";
 import { i18n } from "@/shared/i18n";
 
 /** Через сколько экран перечитывает порты сам. */
@@ -19,14 +19,18 @@ export interface ProgramKnowledge {
   programs: ReadonlyMap<string, readonly SocketProgram[]>;
   /** Сокеты, о которых уже спросили root: чего нет в `programs`, того сервер не сообщил. */
   asked: ReadonlySet<string>;
+  /** Сокеты, программы которых прочитал root: это было не в последнее чтение. */
+  asRoot: ReadonlySet<string>;
   /** Root недоступен: чужих программ не узнать. */
   denied: boolean;
+  /** Чтение от root не удалось: доступен ли он, неизвестно. */
+  failed: boolean;
   /** Идёт чтение от root. */
   reading: boolean;
 }
 
 /** Почему программа не названа. */
-export type ProgramGap = "rootOnly" | "unseen" | "reading" | "notAsked";
+export type ProgramGap = "rootOnly" | "failed" | "unseen" | "reading" | "notAsked";
 
 /** Строка списка: порт со всеми адресами, на которых его ждёт одна программа. */
 export interface PortRow {
@@ -38,7 +42,9 @@ export interface PortRow {
   programs: { name: string; processes: number }[];
   /** Почему программ нет; `null`, если хоть одна названа. */
   gap: ProgramGap | null;
-  units: string[];
+  /** Программы названы по чтению от root, которое не повторяется каждый раз. */
+  readAsRoot: boolean;
+  units: SocketUnit[];
   owners: string[];
   container: SocketContainer | null;
   total: SocketCount;
@@ -52,13 +58,21 @@ function unique<T>(values: readonly T[]): T[] {
   return [...new Set(values)];
 }
 
+/** Единицы systemd без повторов. */
+function distinctUnits(holders: readonly { unit: SocketUnit | null }[]): SocketUnit[] {
+  const met = new Map<string, SocketUnit>();
+  for (const { unit } of holders) if (unit) met.set(`${unit.name} ${String(unit.user)}`, unit);
+  return [...met.values()];
+}
+
 /** Программы, прочитанные от имени пользователя соединения и от root, вместе. */
-export function knowledgeOf(list: SocketList, asRoot: ReadonlyMap<string, readonly SocketProgram[]>, asked: ReadonlySet<string>, denied: boolean, reading: boolean): ProgramKnowledge {
+export function knowledgeOf(list: SocketList, asRoot: ReadonlyMap<string, readonly SocketProgram[]>, asked: ReadonlySet<string>, root: Pick<ProgramKnowledge, "denied" | "failed" | "reading">): ProgramKnowledge {
   const programs = new Map(asRoot);
   const own = new Map<string, SocketProgram[]>();
   for (const program of list.programs) own.set(program.socket, [...(own.get(program.socket) ?? []), program]);
   for (const [socket, found] of own) if (!programs.has(socket) || list.allPrograms) programs.set(socket, found);
-  return { programs, asked: list.allPrograms ? new Set(list.listeners.map(({ socket }) => socket)) : asked, denied: denied && !list.allPrograms, reading };
+  if (list.allPrograms) return { programs, asRoot: new Set(), asked: new Set(list.listeners.map(({ socket }) => socket)), denied: false, failed: false, reading: root.reading };
+  return { programs, asRoot: new Set(asRoot.keys()), asked, ...root };
 }
 
 /**
@@ -73,11 +87,12 @@ export function needsOwners(list: SocketList, asked: ReadonlySet<string>): boole
 }
 
 /** Почему о программе сокета нечего сказать; `null`, если она известна. */
-function gapOf(socket: string, { programs, asked, denied, reading }: ProgramKnowledge): ProgramGap | null {
+function gapOf(socket: string, { programs, asked, denied, failed, reading }: ProgramKnowledge): ProgramGap | null {
   if (programs.has(socket)) return null;
   if (asked.has(socket)) return "unseen";
+  if (reading) return "reading";
   if (denied) return "rootOnly";
-  return reading ? "reading" : "notAsked";
+  return failed ? "failed" : "notAsked";
 }
 
 /** Складывает программы нескольких сокетов: процесс, который держит и IPv4, и IPv6, считается один раз. */
@@ -111,19 +126,32 @@ function addCounts(listeners: readonly Listener[], peers: readonly SocketPeer[])
   return { total, addressesAtMost: listeners.filter((listener) => listener.total.addresses).length > 1 };
 }
 
+/** Ведут ли порты в разные контейнеры: у одного контейнера бывает по адресу IPv4 и IPv6. */
+function apart(one: Listener, other: Listener): boolean {
+  const [here, there] = [one.container?.address, other.container?.address];
+  return Boolean(here && there && here !== there && here.includes(":") === there.includes(":"));
+}
+
 /**
  * Строки списка по номеру порта. Адреса одного порта — одна строка, если всё
  * известное о них совпадает: иначе программа одного адреса досталась бы другому.
  */
 export function rowsOf(list: SocketList, knowledge: ProgramKnowledge): PortRow[] {
-  const groups = new Map<string, Listener[]>();
+  const groups: Listener[][] = [];
+  /** Строки с одинаковыми сведениями; больше одной бывает только у разных контейнеров. */
+  const alike = new Map<string, Listener[][]>();
   for (const listener of list.listeners) {
     const names = (knowledge.programs.get(listener.socket) ?? []).map(({ name }) => name).sort();
-    const same = JSON.stringify([listener.protocol, listener.port, listener.owner.id, listener.unit, listener.container, names]);
-    groups.set(same, [...(groups.get(same) ?? []), listener]);
+    const same = JSON.stringify([listener.protocol, listener.port, listener.owner.id, listener.unit, listener.container?.id, listener.container?.port, names]);
+    const known = alike.get(same) ?? [];
+    const group = known.find((listeners) => !listeners.some((met) => apart(met, listener)));
+    if (group) { group.push(listener); continue; }
+    const fresh = [listener];
+    groups.push(fresh);
+    alike.set(same, [...known, fresh]);
   }
   const taken = new Set<string>();
-  return [...groups.values()].flatMap((listeners): PortRow[] => {
+  return groups.flatMap((listeners): PortRow[] => {
     const [first] = listeners;
     if (!first) return [];
     const known = listeners.map(({ socket }) => knowledge.programs.get(socket) ?? []);
@@ -138,7 +166,8 @@ export function rowsOf(list: SocketList, knowledge: ProgramKnowledge): PortRow[]
       key,
       protocol: first.protocol, port: first.port, listeners, programs,
       gap: programs.length ? null : gapOf(first.socket, knowledge),
-      units: unique([...listeners.map(({ unit }) => unit), ...known.flat().map(({ unit }) => unit)].filter((unit) => unit !== null)),
+      readAsRoot: listeners.some(({ socket }) => knowledge.asRoot.has(socket)),
+      units: distinctUnits([...listeners, ...known.flat()]),
       owners: unique(listeners.map(({ owner }) => owner.name ?? String(owner.id))),
       container: first.container ?? known.flat().find(({ container }) => container)?.container ?? null,
       ...addCounts(listeners, peers),
@@ -192,12 +221,12 @@ export function scopeText({ listeners }: PortRow): string {
 /** Кто держит порт, одной строкой; `null`, если назвать некого. */
 export function holderText({ programs, units }: PortRow): string | null {
   const names = programs.map(({ name }) => name).join(", ");
-  return names || units.join(", ") || null;
+  return names || units.map(({ name }) => name).join(", ") || null;
 }
 
-/** Служба systemd, которую можно открыть в «Службах»; сокет — не служба. */
+/** Служба systemd, которую можно открыть в «Службах»: там нет ни сокетов, ни служб пользователей. */
 export function serviceOf({ units }: PortRow): string | null {
-  return units.find((unit) => unit.endsWith(".service")) ?? null;
+  return units.find(({ name, user }) => !user && name.endsWith(".service"))?.name ?? null;
 }
 
 /** Адрес с портом: IPv6 берётся в скобки. */
@@ -220,7 +249,7 @@ export function unlisted(total: SocketCount, peers: readonly SocketPeer[]): numb
 export function visibleRows(rows: readonly PortRow[], query: string, wideOnly: boolean): PortRow[] {
   const needle = query.trim().toLowerCase();
   const fits = (row: PortRow): boolean => needle === "" || [
-    portTitle(row), scopeText(row), ...row.programs.map(({ name }) => name), ...row.units, ...row.owners, ...row.listeners.map(({ address }) => address),
+    portTitle(row), scopeText(row), ...row.programs.map(({ name }) => name), ...row.units.map(({ name }) => name), ...row.owners, ...row.listeners.map(({ address }) => address),
   ].some((text) => text.toLowerCase().includes(needle));
   const exact = (row: PortRow): number => Number(String(row.port) === needle);
   return rows.filter((row) => (!wideOnly || isWide(row)) && fits(row)).sort((one, other) => exact(other) - exact(one));

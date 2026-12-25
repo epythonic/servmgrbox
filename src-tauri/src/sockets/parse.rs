@@ -4,7 +4,7 @@
 
 use crate::models::{
     ContainerEngine, ListenScope, Listener, Peer, PeerState, SocketContainer, SocketCount,
-    SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState,
+    SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState, SocketUnit,
 };
 use crate::script_output::sections;
 use std::collections::HashMap;
@@ -97,6 +97,7 @@ fn container_of(group: &str) -> Option<SocketContainer> {
             return Some(SocketContainer {
                 engine,
                 id: Some(id[..12].to_string()),
+                address: None,
                 port: None,
             });
         }
@@ -106,15 +107,27 @@ fn container_of(group: &str) -> Option<SocketContainer> {
 }
 
 /// Единица systemd, которой принадлежит группа процессов: `ssh.service`,
-/// `late.socket`. У процессов контейнера её нет: служба там своя.
-fn unit_of(group: &str) -> Option<String> {
+/// `late.socket`. У процессов контейнера её нет: служба там своя. Менеджер
+/// сеанса `user@1000.service` — тоже не служба порта: под ним живёт всё, что
+/// запустил пользователь, и его перезапуск закрыл бы весь сеанс.
+fn unit_of(group: &str) -> Option<SocketUnit> {
     if container_of(group).is_some() {
         return None;
     }
-    group
-        .rsplit('/')
-        .find(|part| part.ends_with(".service") || part.ends_with(".socket"))
-        .map(str::to_string)
+    let mut found = None;
+    let mut user = false;
+    for part in group.split('/') {
+        if part.starts_with("user@") && part.ends_with(".service") {
+            user = true;
+            found = None;
+        } else if part.ends_with(".service") || part.ends_with(".socket") {
+            found = Some(part);
+        }
+    }
+    found.map(|name| SocketUnit {
+        name: name.to_string(),
+        user,
+    })
 }
 
 /// Порт контейнера, который держит `docker-proxy`.
@@ -122,6 +135,7 @@ struct Proxy {
     protocol: SocketProtocol,
     address: IpAddr,
     port: u16,
+    container_address: Option<String>,
     container_port: Option<u16>,
 }
 
@@ -136,6 +150,7 @@ fn proxy(line: &str) -> Option<Proxy> {
         protocol: protocol(value("-proto")?)?,
         address: value("-host-ip")?.parse().ok()?,
         port: value("-host-port")?.parse().ok()?,
+        container_address: value("-container-ip").map(str::to_string),
         container_port: value("-container-port").and_then(|port| port.parse().ok()),
     })
 }
@@ -155,6 +170,7 @@ pub(super) fn programs(lines: &[&str]) -> Vec<SocketProgram> {
             matches!(name, "conmon" | "rootlessport").then_some(SocketContainer {
                 engine: ContainerEngine::Podman,
                 id: None,
+                address: None,
                 port: None,
             })
         });
@@ -286,6 +302,7 @@ pub(super) fn list(output: &str, mark: &str) -> SocketList {
             .map(|proxy| SocketContainer {
                 engine: ContainerEngine::Docker,
                 id: None,
+                address: proxy.container_address.clone(),
                 port: proxy.container_port,
             })
             .or_else(|| container_of(group));
@@ -355,6 +372,14 @@ mod tests {
     /// Ответ собран из строк, снятых в Debian 12 и Docker 29.
     const ANSWER: &str = "M order\nlittle\nM listeners\ntcp 4 00000000 0016 0 101\ntcp 6 00000000000000000000000000000000 0016 0 102\ntcp 4 0100007F 1538 999 103\nudp 4 00000000 0035 7 104\ntcp 4 00000000 1F90 0 105\ntcp 6 00000000000000000000000000000000 1E61 0 106\ntcp 6 5634 0 0 0\ntcp 6 5634 12FDDEBC9A78563412F0DEBC9A78 20FB 0 107\nM totals\ntcp 4 00000000 0016 2 0 1 2\nall out - - 4 1 0 2\nM peers\ntcp 4 00000000 0016 0100000A - 2 01=1,06=1\ntcp 4 00000000 0016 0200000A - 1 01=1\ntcp out - - 0300000A 01BB 4 01=3,02=1\nudp out - - 08080808 0035 1 01=1\ntcp 6 00000000000000000000000000000000 1E61 0000000000000000FFFF00000900007F - 1 01=1\nM users\n0 root\n999 postgres\nM units\n101 /system.slice/ssh.service -\n102 /system.slice/ssh.service 1\n106 /system.slice/late.socket 0\nM proxies\n/usr/local/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 8080 -container-ip 172.18.0.2 -container-port 80 -use-listen-fd \nM connection\n10.0.0.1 50000 10.0.0.9 22\nM user\n1000\nM owners\n103\t70\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n103\t71\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n";
 
+    /// Единица systemd с этим именем.
+    fn unit(name: &str, user: bool) -> Option<SocketUnit> {
+        Some(SocketUnit {
+            name: name.to_string(),
+            user,
+        })
+    }
+
     /// Порт по номеру.
     fn at(list: &SocketList, port: u16) -> &Listener {
         list.listeners
@@ -400,7 +425,7 @@ mod tests {
         assert_eq!(ports, [22, 22, 53, 5432, 7777, 8080]);
         let ssh = at(&list, 22);
         assert_eq!(ssh.scope, ListenScope::All);
-        assert_eq!(ssh.unit.as_deref(), Some("ssh.service"));
+        assert_eq!(ssh.unit, unit("ssh.service", false));
         assert_eq!(ssh.total.active, 2);
         assert_eq!(ssh.total.addresses, 2);
         assert_eq!(ssh.peers[0].address, "10.0.0.1");
@@ -429,6 +454,7 @@ mod tests {
             Some(SocketContainer {
                 engine: ContainerEngine::Docker,
                 id: None,
+                address: Some("172.18.0.2".to_string()),
                 port: Some(80)
             })
         );
@@ -442,7 +468,7 @@ mod tests {
         let read = list(ANSWER, "M");
         let late = at(&read, 7777);
         assert_eq!(late.also_ipv4, Some(true));
-        assert_eq!(late.unit.as_deref(), Some("late.socket"));
+        assert_eq!(late.unit, unit("late.socket", false));
         assert_eq!(late.peers[0].address, "127.0.0.9");
         let silent = ANSWER
             .replace("102 /system.slice/ssh.service 1\n", "")
@@ -497,7 +523,7 @@ mod tests {
             (read[0].name.as_str(), read[0].pids.as_slice()),
             ("postgres", [70, 71].as_slice())
         );
-        assert_eq!(read[0].unit.as_deref(), Some("postgresql@15-main.service"));
+        assert_eq!(read[0].unit, unit("postgresql@15-main.service", false));
         let odd = programs(&["1\t2\t/\tmy \"odd) app\tx", "broken"]);
         assert_eq!(odd.len(), 1);
         assert_eq!(odd[0].name, "my \"odd) app\tx");
@@ -526,10 +552,14 @@ mod tests {
         }
         assert_eq!(container_of("/docker/short"), None);
         assert_eq!(unit_of("/user.slice/session-1.scope"), None);
+        let session = "/user.slice/user-1000.slice/user@1000.service";
         assert_eq!(
-            unit_of("/user.slice/user@1000.service/app.slice/web.service").as_deref(),
-            Some("web.service")
+            unit_of(&format!("{session}/app.slice/web.service")),
+            unit("web.service", true)
         );
+        for part in ["", "/init.scope", "/tmux-spawn-5f0c.scope"] {
+            assert_eq!(unit_of(&format!("{session}{part}")), None);
+        }
         let podman = programs(&["1\t2\t/system.slice/x.service\tconmon"]);
         assert_eq!(
             podman[0].container.as_ref().unwrap().engine,

@@ -1,12 +1,12 @@
 <!-- Таблица открытых портов: кто держит порт, на каких адресах и сколько соединений. -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, useTemplateRef } from "vue";
+import { computed, onMounted, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useFormatters } from "@/shared/i18n/format";
 import RecordTable, { type RecordColumn } from "@/shared/ui/RecordTable.vue";
 import { holderText, isWide, portTitle, scopeText, type PortRow } from "./sockets";
 
-defineProps<{ rows: readonly PortRow[]; sshPort: number | null; selected: string | null; hasMore: boolean }>();
+const { selected } = defineProps<{ rows: readonly PortRow[]; sshPort: number | null; selected: string | null; hasMore: boolean }>();
 const emit = defineEmits<{ select: [key: string]; more: [] }>();
 const { t } = useI18n();
 const format = useFormatters();
@@ -16,10 +16,10 @@ const table = useTemplateRef<HTMLElement>("table");
 function reveal(): void {
   table.value?.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
 }
-// Сведения о порте укорачивают таблицу: выбранная внизу строка иначе ушла бы из вида.
-const resizing = new ResizeObserver(reveal);
-onMounted(() => { if (table.value) resizing.observe(table.value); });
-onBeforeUnmount(() => { resizing.disconnect(); });
+// Сведения о порте укорачивают таблицу: выбранная внизу строка иначе ушла бы из
+// вида. Только при выборе: сведения растут и сами, когда меняются соединения.
+watch(() => selected, reveal, { flush: "post" });
+onMounted(reveal);
 
 const columns = computed((): RecordColumn[] => [
   { key: "program", label: t("sockets.columns.program") },

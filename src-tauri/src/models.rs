@@ -843,8 +843,19 @@ pub struct SocketContainer {
     pub engine: ContainerEngine,
     /// Начало идентификатора; известно, если контейнер живёт в сети сервера.
     pub id: Option<String>,
-    /// Порт внутри контейнера; известен, если порт опубликовал Docker.
+    /// Адрес и порт контейнера; известны, если порт опубликовал Docker. По
+    /// адресу различаются контейнеры на одном порту разных адресов сервера.
+    pub address: Option<String>,
     pub port: Option<u16>,
+}
+
+/// Служба или сокет systemd, которым принадлежит порт.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketUnit {
+    pub name: String,
+    /// Служба пользователя, а не системы: в «Службах» её нет.
+    pub user: bool,
 }
 
 /// Учётная запись, от имени которой открыт порт.
@@ -868,8 +879,7 @@ pub struct Listener {
     /// Номер сокета в ядре: пока порт открыт, он не меняется.
     pub socket: String,
     pub owner: SocketOwner,
-    /// Служба или сокет systemd.
-    pub unit: Option<String>,
+    pub unit: Option<SocketUnit>,
     pub container: Option<SocketContainer>,
     pub total: SocketCount,
     /// Самые частые адреса; все посчитаны в `total`.
@@ -884,7 +894,7 @@ pub struct SocketProgram {
     pub name: String,
     /// Процессы программы: один и тот же может держать несколько сокетов порта.
     pub pids: Vec<u32>,
-    pub unit: Option<String>,
+    pub unit: Option<SocketUnit>,
     pub container: Option<SocketContainer>,
 }
 

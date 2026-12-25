@@ -3761,14 +3761,24 @@
     await refresh();
     check("sockets: without root the ports stay and the reason is told", page.text(at("gap")).includes("sudo did not accept") && cell("5432 TCP", "program") === "only root can see it" && cell("80 TCP", "program") === "nginx.service", page.text(at("gap")));
     const refused = asks();
+    server.socketOwners = { status: "read", programs: [] };
+    server.next.read_socket_owners = () => { throw { kind: "message", message: "broken pipe" }; };
+    await page.click(at("gap-again"));
+    await calm();
+    check("sockets: a failed reading is not called a lack of rights", page.text(at("gap")).includes("broken pipe") && cell("5432 TCP", "program") === "not read", cell("5432 TCP", "program"));
     server.sockets.listeners.push(server.listener("0.0.0.0", 8001));
     await page.wake();
     await calm();
-    check("sockets: a refused sudo is not repeated by itself", asks() === refused && shown().includes("8001"), `${asks() - refused}`);
+    check("sockets: a sudo that did not work is not repeated by itself", asks() === refused + 1 && shown().includes("8001"), `${asks() - refused}`);
+    server.sockets.listeners.at(-1).unit = { name: "web.service", user: true };
     server.socketOwners = { status: "read", programs: [{ socket: "tcp 0.0.0.0 8001", name: "python3", pids: [901], unit: null, container: null }] };
     await page.click(at("gap-again"));
     await calm();
     check("sockets: the user can ask again", page.count(at("gap")) === 0 && cell("8001 TCP", "program") === "python3", cell("8001 TCP", "program"));
+
+    await refresh();
+    await pick("8001 TCP");
+    check("sockets: a service of a user is not looked for among the services of the system", fact("unit").includes("web.service: a service of the user") && page.count(at("open-service")) === 0, fact("unit"));
 
     // Переходы: контейнер по порту, служба по имени, файрвол.
     await pick("8080 TCP");

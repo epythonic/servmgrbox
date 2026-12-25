@@ -55,6 +55,8 @@ export const useSockets = defineStore("sockets", () => {
   const states = shallowRef<ReadonlyMap<string, SocketsState>>(new Map());
   /** Серверы, экран которых сейчас на странице. */
   const watched = new Set<string>();
+  /** Серверы, которые сейчас перечитываются по просьбе пользователя. */
+  const refreshing = new Set<string>();
   /** Сколько чтений ячейки идёт: вытесненное чтение ещё не значит, что читать перестали. */
   const inFlight = new Map<string, number>();
 
@@ -87,24 +89,27 @@ export const useSockets = defineStore("sockets", () => {
   }
 
   /**
-   * Читает порты. `background` — экран обновляет показанное сам. Ошибку не
-   * бросает: она записывается рядом с прежним ответом. Если без пользователя к
+   * Читает порты и отвечает, пришёл ли свежий список. `background` — экран
+   * обновляет показанное сам. Ошибку не бросает: она записывается рядом с прежним ответом. Если без пользователя к
    * серверу уже не подключиться, сеанс закрывается: иначе экран сам повторял бы
    * вопрос каждый период.
    */
-  async function read(serverId: string, background: boolean): Promise<void> {
+  async function read(serverId: string, background: boolean): Promise<boolean> {
     const current = sessionCheck(serverId);
-    if (!current) return;
+    if (!current) return false;
     const slot = slotOf(serverId);
     patch(serverId, { reading: count(slot, 1) });
     try {
       const list = await runOperation<SocketList>("read_sockets", { serverId }, { slot, background });
       const reading = count(slot, -1);
-      if (current()) patch(serverId, { list, readAt: Date.now(), error: null, reading });
+      if (!current()) return false;
+      patch(serverId, { list, readAt: Date.now(), error: null, reading });
+      return true;
     } catch (error) {
       const reading = count(slot, -1);
-      if (!current() || endSessionAfter(serverId, error)) return;
+      if (!current() || endSessionAfter(serverId, error)) return false;
       patch(serverId, error instanceof OperationCancelledError ? { reading } : { error, reading });
+      return false;
     }
   }
 
@@ -131,26 +136,34 @@ export const useSockets = defineStore("sockets", () => {
     } catch (error) {
       const readingPrograms = count(slot, -1);
       if (!current() || endSessionAfter(serverId, error)) return;
-      patch(serverId, error instanceof OperationCancelledError ? { readingPrograms } : { programsError: error, readingPrograms });
+      patch(serverId, error instanceof OperationCancelledError ? { readingPrograms } : { programsError: error, denied: null, readingPrograms });
     }
   }
 
   /**
    * Обновление по расписанию. Root спрашивается только о новых портах, а после
-   * отказа или сбоя — лишь по просьбе пользователя.
+   * отказа или сбоя — лишь по просьбе пользователя. Чтение, которого он ждёт,
+   * расписание не вытесняет.
    */
   async function poll(serverId: string): Promise<void> {
-    await read(serverId, true);
-    const { list, error, asked, denied, programsError, readingPrograms } = stateOf(serverId);
-    if (!watched.has(serverId) || !list || error || denied || programsError || readingPrograms) return;
+    if (refreshing.has(serverId) || !await read(serverId, true)) return;
+    const { list, asked, denied, programsError, readingPrograms } = stateOf(serverId);
+    if (!watched.has(serverId) || !list || denied || programsError || readingPrograms) return;
     if (needsOwners(list, asked)) await readPrograms(serverId);
   }
 
-  /** Перечитывает всё сейчас, по просьбе пользователя. */
+  /**
+   * Перечитывает всё сейчас, по просьбе пользователя. Чтение по расписанию, если
+   * оно идёт, бросается: программы нужно спросить по свежему списку.
+   */
   async function refresh(serverId: string): Promise<void> {
-    if (stateOf(serverId).reading) return;
-    await read(serverId, false);
-    if (watched.has(serverId) && !stateOf(serverId).error) await readPrograms(serverId);
+    if (refreshing.has(serverId)) return;
+    refreshing.add(serverId);
+    try {
+      if (await read(serverId, false) && watched.has(serverId)) await readPrograms(serverId);
+    } finally {
+      refreshing.delete(serverId);
+    }
   }
 
   /** Меняет то, что решает пользователь экрана. Сервер не спрашивается. */

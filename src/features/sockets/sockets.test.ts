@@ -33,7 +33,7 @@ function found(listeners: Listener[], change: Partial<SocketList> = {}): SocketL
 
 /** Строки списка, если известны только программы из самого ответа. */
 function rows(list: SocketList, change: Partial<ProgramKnowledge> = {}): PortRow[] {
-  return rowsOf(list, { ...knowledgeOf(list, new Map(), new Set(), false, false), ...change });
+  return rowsOf(list, { ...knowledgeOf(list, new Map(), new Set(), { denied: false, failed: false, reading: false }), ...change });
 }
 
 /** Единственная строка списка. */
@@ -73,6 +73,13 @@ describe("rows", () => {
     expect(rows(found(both, { programs: [program("0.0.0.0 80", "nginx"), program(":: 80", "nginx")] }))).toHaveLength(1);
     const apart = rows(found(both, { programs: [program("0.0.0.0 80", "nginx"), program(":: 80", "node")] }));
     expect(apart.map(holderText)).toEqual(["nginx", "node"]);
+  });
+
+  it("keeps two containers apart and both addresses of one container together", () => {
+    const published = (address: string, inside: string): Listener => listener(address, 8080, { container: { engine: "docker", id: null, address: inside, port: 80 } });
+    expect(rows(found([published("127.0.0.1", "172.18.0.2"), published("10.0.0.5", "172.18.0.3")]))).toHaveLength(2);
+    expect(rows(found([published("0.0.0.0", "172.18.0.2"), published("::", "172.18.0.2")]))).toHaveLength(1);
+    expect(rows(found([published("0.0.0.0", "172.18.0.2"), published("::", "fd00::2")]))).toHaveLength(1);
   });
 
   it("counts a process once, however many sockets it holds", () => {
@@ -124,17 +131,30 @@ describe("programs", () => {
     expect(only(list).gap).toBe("notAsked");
     expect(only(list, { reading: true }).gap).toBe("reading");
     expect(only(list, { denied: true }).gap).toBe("rootOnly");
+    expect(only(list, { failed: true }).gap).toBe("failed");
     expect(only(list, { asked: new Set([socket]) }).gap).toBe("unseen");
     expect(only(found(list.listeners, { allPrograms: true })).gap).toBe("unseen");
     expect(only(list, { programs: new Map([[socket, [program(socket, "nginx")]]]) }).gap).toBeNull();
   });
 
   it("names the unit when the program is not known, and tells a socket from a service", () => {
-    const service = only(found([listener("0.0.0.0", 80, { unit: "nginx.service" })]));
+    const service = only(found([listener("0.0.0.0", 80, { unit: { name: "nginx.service", user: false } })]));
     expect([holderText(service), serviceOf(service)]).toEqual(["nginx.service", "nginx.service"]);
-    const waiting = only(found([listener("0.0.0.0", 80, { unit: "late.socket" })], { programs: [program(socket, "systemd", [1])] }));
+    const waiting = only(found([listener("0.0.0.0", 80, { unit: { name: "late.socket", user: false } })], { programs: [program(socket, "systemd", [1])] }));
     expect([holderText(waiting), serviceOf(waiting)]).toEqual(["systemd", null]);
     expect(holderText(only(list))).toBeNull();
+    // Службы пользователя в «Службах» нет: переход показал бы чужую с тем же именем.
+    const own = only(found([listener("0.0.0.0", 80, { unit: { name: "nginx.service", user: true } })]));
+    expect([holderText(own), serviceOf(own)]).toEqual(["nginx.service", null]);
+  });
+
+  it("tells what root has read from what is read every time", () => {
+    const both = found([listener("0.0.0.0", 80), listener("0.0.0.0", 9000)], { programs: [program("0.0.0.0 9000", "node")] });
+    const root = { denied: false, failed: false, reading: false };
+    const asRoot = new Map([[socket, [program(socket, "nginx")]]]);
+    expect(rowsOf(both, knowledgeOf(both, asRoot, new Set(), root)).map(({ readAsRoot }) => readAsRoot)).toEqual([true, false]);
+    const byRoot = { ...both, allPrograms: true };
+    expect(rowsOf(byRoot, knowledgeOf(byRoot, asRoot, new Set(), root)).map(({ readAsRoot }) => readAsRoot)).toEqual([false, false]);
   });
 
   it("asks root only about ports it has not asked about", () => {
@@ -150,7 +170,7 @@ describe("programs", () => {
 
 describe("search", () => {
   const list = found([
-    listener("0.0.0.0", 22, { unit: "ssh.service" }), listener("127.0.0.1", 5432, { owner: { id: 999, name: "postgres" } }), listener("0.0.0.0", 8080), listener("10.1.2.3", 80),
+    listener("0.0.0.0", 22, { unit: { name: "ssh.service", user: false } }), listener("127.0.0.1", 5432, { owner: { id: 999, name: "postgres" } }), listener("0.0.0.0", 8080), listener("10.1.2.3", 80),
   ], { programs: [program("0.0.0.0 8080", "node")] });
   /** Названия найденных строк. */
   const titles = (query: string, wideOnly = false): string[] => visibleRows(rows(list), query, wideOnly).map(portTitle);

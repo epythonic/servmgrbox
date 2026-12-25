@@ -1614,6 +1614,7 @@ export const ru = {
     },
     programGap: {
       rootOnly: "видно только root",
+      failed: "не прочитано",
       unseen: "сервер не сообщил",
       reading: "чтение…",
       notAsked: "обновите, чтобы узнать",
@@ -1638,6 +1639,7 @@ export const ru = {
       readAt: "— прочитано в {time}",
       unit: "Единица systemd",
       socketUnit: "{unit}: systemd ждёт подключения, чтобы запустить службу",
+      userUnit: "{unit}: служба пользователя, в «Службах» её нет",
       containerLabel: "Контейнер",
       container: "Порт контейнера {engine}",
       containerPort: "{engine}, порт {port} внутри контейнера",

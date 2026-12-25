@@ -23,7 +23,7 @@
 # «Чьи» — четыре слова: протокол, семейство, адрес и порт того, кто ждёт
 # соединений, а у исходящих — «протокол out - -» (в totals — «all out - -»).
 #
-# Код выхода 0; 1 — ядро не показывает соединения.
+# Код выхода 0; 1 — ядро не показывает соединения или разобрать их не удалось.
 mark=$1
 PATH=$PATH:/usr/sbin:/sbin
 part() { printf '%s %s\n' "$mark" "$1"; }
@@ -38,6 +38,10 @@ for name in tcp tcp6 udp udp6; do
   if [ -r "/proc/net/$name" ]; then files="$files /proc/net/$name"; fi
 done
 if [ -z "$files" ]; then echo "/proc/net/tcp is not readable" >&2; exit 1; fi
+
+# Дальше скрипт продолжается чужими командами, поэтому сбой останавливает его сам:
+# иначе «не прочитано» выглядело бы как «открытых портов нет».
+failed() { echo "the connections could not be read" >&2; exit 1; }
 
 part order
 case $(printf '\001\000\000\000' | od -An -tu4 2>/dev/null) in
@@ -103,15 +107,17 @@ folded=$(awk '
     for (peer in total) print "P", peer, total[peer], states[peer]
     for (whose in addresses) print "T", whose, sum[whose, 1] + 0, sum[whose, 2] + 0, sum[whose, 3] + 0, addresses[whose]
   }
-' $files $files)
+' $files $files) || failed
+peers=$(printf '%s\n' "$folded" | sed -n 's/^P //p' | sort -k7,7nr -k5,5 -k6,6) || failed
 
 part listeners
 printf '%s\n' "$folded" | sed -n 's/^L //p'
 part totals
 printf '%s\n' "$folded" | sed -n 's/^T //p'
 part peers
-printf '%s\n' "$folded" | sed -n 's/^P //p' | sort -k7,7nr -k5,5 -k6,6 |
+printf '%s\n' "$peers" |
   awk -v port="$port_peers" -v out="$outgoing_peers" '
+    NF == 0 { next }
     { limit = $2 == "out" ? out : port }
     shown[$1 " " $2 " " $3 " " $4]++ < limit
   '
@@ -143,6 +149,9 @@ fi
 
 part proxies
 for file in $(grep -lx docker-proxy /proc/[0-9]*/comm 2>/dev/null); do
+  # Назваться так может любой процесс, а настоящий Docker запускает от root.
+  # Владелец файлов в /proc не годится: процесс может его скрыть.
+  grep -q '^Uid:[[:space:]]*0[[:space:]]' "${file%comm}status" 2>/dev/null || continue
   tr '\0' ' ' < "${file%comm}cmdline" 2>/dev/null && echo
 done
 
