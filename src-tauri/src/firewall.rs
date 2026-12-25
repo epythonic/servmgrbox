@@ -467,6 +467,27 @@ mod tests {
         matches!(result, FirewallRuleResult::Done { .. })
     }
 
+    /// Порт SSH открыт правилом `ufw limit`, которое отклоняет шестое
+    /// соединение за полминуты: двух соединений проверки оно не задевает.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_limited_ssh_port_does_not_undo_a_change() {
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
+        let (live, root) = crate::ssh::live_tests::fw_server();
+        let store = &live.store;
+        let sh = |command: &str| {
+            with_client(store, &root, None, |client, _| client.exec_ok(command)).unwrap()
+        };
+        sh("ufw --force reset >/dev/null 2>&1; ufw limit 22/tcp >/dev/null; ufw --force enable >/dev/null");
+        let deny = new_rule(RuleEffect::Deny, 8080, None);
+        let started = std::time::Instant::now();
+        let result = add_rule(store, &root, &deny, false, None).unwrap();
+        println!("a confirmed change took {:?}", started.elapsed());
+        assert!(is_done(&result), "{result:?}");
+        assert!(sh("ufw show added").contains("ufw deny 8080/tcp"));
+        sh("ufw --force reset >/dev/null 2>&1");
+    }
+
     /// На сервере с UFW: разрешение, повтор, запрет, который встаёт первым,
     /// запрет поверх такого же разрешения; запрет порта SSH и удаление
     /// правила SSH требуют согласия и откатываются, когда новое соединение

@@ -30,9 +30,11 @@ pub(crate) trait Host {
     /// Запускает скрипт изменения от root по текущему соединению. Скрипт
     /// доводится до конца, отмена операции его не прерывает.
     fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
-    /// Открывает новое SSH-соединение тем же путём, что и обычное
-    /// подключение, и запускает скрипт включения по нему. Ошибка, если
-    /// соединение не открылось.
+    /// Открывает новое SSH-соединение со случайного порта, входит и закрывает
+    /// его, ничего не выполняя. Ошибка, если войти не вышло.
+    fn enter_anew(&mut self) -> Result<(), String>;
+    /// Открывает ещё одно такое соединение и запускает скрипт изменения по
+    /// нему. Ошибка, если соединение не открылось.
     fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
     /// Почему команды от root недоступны; `None`, если доступны. Ничего не
     /// выполняет от root и не считается сбоем: так узнаётся, что состояние
@@ -89,10 +91,16 @@ impl Host for SshHost<'_> {
         )
     }
 
+    fn enter_anew(&mut self) -> Result<(), String> {
+        let fresh = SshClient::connect_from_random_port(self.profile, self.store)?;
+        let _ = fresh.disconnect();
+        Ok(())
+    }
+
     fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
         // Соединение не берётся из кэша: проверяется именно то, что сервер
         // принимает новые подключения после включения файрвола.
-        let mut fresh = SshClient::connect_with_cancellation(self.profile, None, self.store)?;
+        let mut fresh = SshClient::connect_from_random_port(self.profile, self.store)?;
         let output = run_root_script(
             &mut fresh,
             self.profile,
@@ -156,6 +164,9 @@ pub(crate) mod testing {
         pub(crate) show_added: &'static str,
         /// Ответы скрипта по текущему соединению, по порядку.
         pub(crate) scripts: VecDeque<Result<ExecOutput, String>>,
+        /// Чем кончаются первые соединения попыток, по порядку; без заготовки
+        /// они проходят.
+        pub(crate) entries: VecDeque<Result<(), String>>,
         /// Ответы скрипта по новому соединению, по порядку.
         pub(crate) fresh: VecDeque<Result<ExecOutput, String>>,
         /// Ошибка, которой отвечает любая команда от root.
@@ -258,6 +269,11 @@ pub(crate) mod testing {
             self.scripts
                 .pop_front()
                 .unwrap_or_else(|| Err("no answer prepared".to_string()))
+        }
+
+        fn enter_anew(&mut self) -> Result<(), String> {
+            self.calls.push("enter".to_string());
+            self.entries.pop_front().unwrap_or(Ok(()))
         }
 
         fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
@@ -385,6 +401,10 @@ pub(crate) mod testing {
                 arguments,
                 SCRIPT_TIMEOUT,
             )
+        }
+
+        fn enter_anew(&mut self) -> Result<(), String> {
+            SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123").map(|_| ())
         }
 
         fn script_on_new_connection(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {

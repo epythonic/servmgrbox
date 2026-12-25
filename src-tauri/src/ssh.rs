@@ -1,12 +1,14 @@
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
 use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
 use crate::storage::Store;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use socket2::{Domain, Protocol, Socket, Type};
 use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, MethodType, Prompt, Session, Sftp};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,6 +19,11 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Из какого промежутка берётся случайный порт этого компьютера: он отведён для
+/// временных портов (RFC 6335).
+const RANDOM_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
+/// Сколько случайных портов пробовать, если они заняты.
+const RANDOM_PORT_TRIES: u32 = 10;
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
 /// Таймаут простоя для действительно долгих операций: пересборки Compose,
@@ -369,14 +376,37 @@ impl SshClient {
         store: &Store,
     ) -> Result<Self, String> {
         let mut visited = Vec::new();
-        Self::connect_profile(profile, cancellation, store, &mut visited)
+        Self::connect_profile(
+            profile,
+            cancellation,
+            store,
+            &mut visited,
+            SourcePort::System,
+        )
     }
 
+    /// Подключается со случайного порта этого компьютера. Нужно проверке
+    /// файрвола: система выдаёт порты подряд, и два соединения с соседних
+    /// портов ошиблись бы вместе (`firewall/enable.rs`).
+    ///
+    /// При подключении через промежуточный сервер случаен только порт на
+    /// участке до него.
+    pub(crate) fn connect_from_random_port(
+        profile: &ServerProfile,
+        store: &Store,
+    ) -> Result<Self, String> {
+        let mut visited = Vec::new();
+        Self::connect_profile(profile, None, store, &mut visited, SourcePort::Random)
+    }
+
+    /// Подключается и входит; промежуточные серверы подключаются так же.
+    /// `visited` — уже пройденные профили: по ним замечается круг.
     fn connect_profile(
         profile: &ServerProfile,
         cancellation: Option<&Arc<AtomicBool>>,
         store: &Store,
         visited: &mut Vec<String>,
+        source: SourcePort,
     ) -> Result<Self, String> {
         if visited.iter().any(|id| id == &profile.id) {
             return Err("Bastion profiles contain a connection cycle".to_string());
@@ -385,7 +415,7 @@ impl SshClient {
             return Err("Bastion chains are limited to 16 profiles".to_string());
         }
         visited.push(profile.id.clone());
-        let session = open_session(profile, cancellation, store, visited)?;
+        let session = open_session(profile, cancellation, store, visited, source)?;
         verify_host_key(&session, profile, store)?;
         authenticate(&session, profile, store)?;
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
@@ -800,11 +830,22 @@ fn append_output(buffer: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) -> bo
     kept < chunk.len()
 }
 
+/// Откуда берётся порт этого компьютера для нового соединения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourcePort {
+    /// Выбирает система, обычно подряд.
+    System,
+    /// Случайный, не связанный с портами прежних соединений.
+    Random,
+}
+
+/// Открывает соединение и согласует ключи; входа ещё нет.
 fn open_session(
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
     store: &Store,
     visited: &mut Vec<String>,
+    source: SourcePort,
 ) -> Result<Session, String> {
     ensure_not_cancelled(cancellation)?;
     let tcp = if let Some(jump_host_id) = profile.jump_host_id.as_deref() {
@@ -814,11 +855,11 @@ fn open_session(
         // Промежуточные узлы всегда сверяются с known_hosts; проверку
         // пропускает только первое знакомство и только для своей цели.
         let jump_client =
-            SshClient::connect_profile(&jump_profile, cancellation, store, visited)
+            SshClient::connect_profile(&jump_profile, cancellation, store, visited, source)
                 .map_err(|error| through_bastion(&jump_profile.name, &profile.name, error))?;
         jump_stream(jump_client, profile, cancellation.cloned())?
     } else {
-        direct_stream(profile, cancellation)?
+        direct_stream(profile, cancellation, source)?
     };
     ensure_not_cancelled(cancellation)?;
     tcp.set_read_timeout(Some(COMMAND_TIMEOUT)).ok();
@@ -863,9 +904,53 @@ fn through_bastion(name: &str, target: &str, error: String) -> String {
     }
 }
 
+/// Случайный порт этого компьютера; свободен ли он, неизвестно.
+fn random_port() -> u16 {
+    rand::thread_rng().gen_range(RANDOM_PORTS)
+}
+
+/// Соединяется с порта, который называет `next_port`. Занятый порт заменяется
+/// следующим; если свободного не нашлось, порт выбирает система: проверка
+/// доступа не должна срываться из-за порта.
+fn connect_from(
+    address: &SocketAddr,
+    timeout: Duration,
+    mut next_port: impl FnMut() -> u16,
+) -> std::io::Result<TcpStream> {
+    for _ in 0..RANDOM_PORT_TRIES {
+        let port = next_port();
+        let local: SocketAddr = if address.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, port).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, port).into()
+        };
+        let socket = Socket::new(
+            Domain::for_address(*address),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        if socket.bind(&local.into()).is_err() {
+            continue;
+        }
+        match socket.connect_timeout(&(*address).into(), timeout) {
+            // Порт свободен, но прежнее соединение с него к этому же адресу
+            // система ещё помнит.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable
+                ) => {}
+            result => return result.map(|()| socket.into()),
+        }
+    }
+    TcpStream::connect_timeout(address, timeout)
+}
+
+/// Открывает соединение с самим сервером, без промежуточного.
 fn direct_stream(
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
+    source: SourcePort,
 ) -> Result<TcpStream, String> {
     let unresolved = |detail: String| {
         ConnectionFailure::new(ConnectionStep::Resolve, profile, detail).into_error()
@@ -877,11 +962,13 @@ fn direct_stream(
         .next()
         .ok_or_else(|| unresolved(String::new()))?;
     ensure_not_cancelled(cancellation)?;
-    TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(|error| {
-        match connect_step(error.kind()) {
-            Some(step) => ConnectionFailure::new(step, profile, &error).into_error(),
-            None => format!("Could not reach {}: {error}", profile.host),
-        }
+    let stream = match source {
+        SourcePort::System => TcpStream::connect_timeout(&address, CONNECT_TIMEOUT),
+        SourcePort::Random => connect_from(&address, CONNECT_TIMEOUT, random_port),
+    };
+    stream.map_err(|error| match connect_step(error.kind()) {
+        Some(step) => ConnectionFailure::new(step, profile, &error).into_error(),
+        None => format!("Could not reach {}: {error}", profile.host),
     })
 }
 
@@ -1276,7 +1363,7 @@ fn confirmed_host_key(
         // На самом узле вход не выполняется, а промежуточные до него
         // `open_session` проверяет как обычно.
         let mut visited = vec![node.id.clone()];
-        let session = open_session(node, None, store, &mut visited)?;
+        let session = open_session(node, None, store, &mut visited, SourcePort::System)?;
         let Some((key, _)) = session.host_key() else {
             return Err("The SSH server did not present a host key".to_string());
         };
@@ -1997,6 +2084,46 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Соединение приходит со случайного порта, а занятый порт заменяется
+    /// следующим.
+    #[test]
+    fn a_connection_comes_from_a_random_free_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let from = |next: &mut dyn FnMut() -> u16| {
+            let stream = connect_from(&address, Duration::from_secs(5), next).unwrap();
+            let (_, peer) = listener.accept().unwrap();
+            assert_eq!(peer.port(), stream.local_addr().unwrap().port());
+            (stream, peer.port())
+        };
+        let (_open, first) = from(&mut random_port);
+        assert!(RANDOM_PORTS.contains(&first), "{first}");
+        // Порт первого соединения ещё занят.
+        let mut asked = 0;
+        let (_second, port) = from(&mut || {
+            asked += 1;
+            if asked == 1 {
+                first
+            } else {
+                random_port()
+            }
+        });
+        assert!(asked > 1 && port != first && RANDOM_PORTS.contains(&port));
+        // Свободного не нашлось: порт выбирает система.
+        let (_third, port) = from(&mut || first);
+        assert_ne!(port, first);
+    }
+
+    /// Причина сбоя называется так же, откуда бы ни взялся порт.
+    #[test]
+    fn a_refused_connection_is_named_alike_from_any_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = connect_from(&address, Duration::from_secs(5), random_port).unwrap_err();
+        assert_eq!(connect_step(error.kind()), Some(ConnectionStep::Refused));
+    }
 
     /// Вывод пробы возможностей на Debian с systemd и Docker.
     #[test]

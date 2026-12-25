@@ -16,10 +16,11 @@ pub(super) const ENABLE_SCRIPT: &str = include_str!("../scripts/firewall_change.
 /// подтвердит доступ. Срок должен вмещать все попытки нового соединения.
 pub(super) const ROLLBACK_SECONDS: u32 = 90;
 
-/// Сколько раз приложение пробует открыть новое соединение после включения.
+/// Сколько попыток подтвердить доступ делает приложение; в каждой два новых
+/// соединения.
 pub(super) const VERIFY_ATTEMPTS: u32 = 3;
 
-/// Пауза между попытками нового соединения.
+/// Пауза между попытками.
 pub(super) const VERIFY_PAUSE: Duration = Duration::from_secs(3);
 
 /// Позже этого новая попытка не начинается. Когда сервер молчит, одна попытка
@@ -158,7 +159,7 @@ pub(super) fn disable(host: &mut dyn Host) -> Result<FirewallActionResult, Strin
 /// Чем закончилась проверка доступа после изменения.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Verdict {
-    /// Новое соединение прошло, изменение остаётся.
+    /// Новые соединения прошли, изменение остаётся.
     Kept,
     /// Соединение не прошло, прежнее состояние возвращено; причина сбоя.
     RolledBack(String),
@@ -170,8 +171,13 @@ pub(super) enum Verdict {
     Unverified(String),
 }
 
-/// Подтверждает изменение по новому соединению; если оно не проходит,
-/// отменяет изменение по прежнему. Что отменять, знает скрипт на сервере.
+/// Подтверждает изменение, если проходят два новых соединения подряд; иначе
+/// отменяет его по прежнему. Что отменять, знает скрипт на сервере.
+///
+/// Одному соединению верить нельзя: ядро сервера помнит открытыми соединения,
+/// которые закрылись при выключенном файрволе, и новое с того же адреса и порта
+/// пропускает мимо правил (`scripts/firewall/real-connections.sh`). Порты обоих
+/// случайны, поэтому вместе они ошибаются намного реже.
 pub(super) fn verify(host: &mut dyn Host, dir: &str) -> Verdict {
     let mut reason = String::new();
     let started = host.now();
@@ -182,7 +188,10 @@ pub(super) fn verify(host: &mut dyn Host, dir: &str) -> Verdict {
             }
             host.pause(VERIFY_PAUSE);
         }
-        match host.script_on_new_connection(&["confirm", dir]) {
+        let confirmed = host
+            .enter_anew()
+            .and_then(|()| host.script_on_new_connection(&["confirm", dir]));
+        match confirmed {
             Ok(output) if output.exit_code == 0 && output.stdout.trim() == "confirmed" => {
                 return Verdict::Kept;
             }
@@ -398,6 +407,35 @@ mod tests {
         host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
         assert_eq!(enable(&mut host, None).unwrap(), FirewallActionResult::Done);
         assert_eq!(host.calls_of("script").len(), 1);
+    }
+
+    /// Первое соединение проходит, а второе нет: так бывает, когда первое сошло
+    /// за уже открытое. Изменение отменяется с причиной второго.
+    #[test]
+    fn one_connection_that_got_through_confirms_nothing() {
+        let mut host = Fake::ufw();
+        host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
+        assert_eq!(
+            verify(&mut host, DIR),
+            Verdict::RolledBack("connection refused".to_string())
+        );
+        let attempt = ["enter".to_string(), format!("fresh confirm {DIR}")];
+        let pause = ["pause".to_string()];
+        let mut wanted = [&attempt[..], &pause, &attempt, &pause, &attempt].concat();
+        wanted.push(format!("script rollback {DIR}"));
+        assert_eq!(host.calls, wanted);
+    }
+
+    /// Первое соединение не прошло: второе в этой попытке не открывается, а
+    /// следующая попытка снова начинает с первого.
+    #[test]
+    fn an_attempt_starts_over_when_the_first_connection_fails() {
+        let mut host = Fake::ufw();
+        host.entries.push_back(Err("timed out".to_string()));
+        host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
+        assert_eq!(verify(&mut host, DIR), Verdict::Kept);
+        let confirm = format!("fresh confirm {DIR}");
+        assert_eq!(host.calls, ["enter", "pause", "enter", confirm.as_str()]);
     }
 
     /// Не работает ни новое, ни прежнее соединение: исход не подтверждён,
