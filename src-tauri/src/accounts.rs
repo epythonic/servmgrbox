@@ -16,7 +16,6 @@ mod create;
 #[cfg(test)]
 mod live_tests;
 mod login;
-pub mod old;
 mod own;
 mod read;
 mod remove;

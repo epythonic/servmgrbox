@@ -156,7 +156,9 @@ state         open | keyOnly | locked | expired | noPassword | unknown
 
 `src/features/users/`: `UsersScreen.vue` (переключатель «Пользователи / Группы»), `UserTable.vue`, `UserDetails.vue`, `GroupTable.vue`, `GroupDetails.vue`, `NewUserDialog.vue`, `GroupsDialog.vue`, `PasswordDialog.vue`, `ShellDialog.vue`, `NewGroupDialog.vue`, `accounts.ts` (поиск, слова, вопросы), `store.ts`, `actions.ts`. Сначала показаны обычные пользователи и root; системные — отбором. Чтения — в слотах `accounts:<id>` и `account-logins:<id>`.
 
-Два последовательных вопроса об удалении (запись, затем каталог) остаются: их требует действующая спецификация.
+Удаление — одно окно (`RemoveUserDialog.vue`): что удалится, что останется и отдельная отметка с путём каталога, снятая по умолчанию. Закрытие окна не удаляет ничего. Прежние два вопроса подряд говорили то же, но второй легко принять за повтор первого. Главная кнопка окна — отказ.
+
+Формы собраны из общих частей раздела: `AccountForm.vue` (окно, отказ, кнопки, вопрос при закрытии), `FormField.vue`, `GroupPicker.vue`.
 
 ### 10. Проверка
 

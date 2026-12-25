@@ -553,133 +553,6 @@ fn package_action(
     )?)
 }
 
-/// Читает пользователей и группы сервера.
-#[tauri::command(async)]
-fn get_accounts(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<AccountSnapshot, AppError> {
-    Ok(accounts::old::accounts(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
-}
-
-/// Создаёт пользователя и, если задан, ставит ему пароль.
-#[tauri::command(async)]
-fn create_user(
-    state: State<'_, AppState>,
-    server_id: String,
-    input: UserCreateInput,
-    operation_id: Option<String>,
-) -> Result<(), AppError> {
-    Ok(accounts::old::create_user(
-        &state.store,
-        &server_id,
-        &input,
-        operation_id.as_deref(),
-    )?)
-}
-
-/// Описывает, что удалится вместе с учётной записью; ничего не меняет.
-#[tauri::command(async)]
-fn account_delete_plan(
-    state: State<'_, AppState>,
-    server_id: String,
-    name: String,
-    operation_id: Option<String>,
-) -> Result<AccountDeletePlan, AppError> {
-    Ok(accounts::old::delete_plan(
-        &state.store,
-        &server_id,
-        &name,
-        operation_id.as_deref(),
-    )?)
-}
-
-/// Удаляет учётную запись по показанному плану; домашний каталог стирает
-/// только с `erase_home`.
-#[tauri::command(async)]
-fn delete_account(
-    state: State<'_, AppState>,
-    server_id: String,
-    plan: AccountDeletePlan,
-    erase_home: bool,
-    operation_id: Option<String>,
-) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::old::delete_user(
-        &state.store,
-        &server_id,
-        &plan,
-        erase_home,
-        operation_id.as_deref(),
-    )?)
-}
-
-/// Заменяет дополнительные группы пользователя, если на сервере сейчас
-/// `expected`.
-#[tauri::command(async)]
-fn set_account_groups(
-    state: State<'_, AppState>,
-    server_id: String,
-    name: String,
-    expected: Vec<String>,
-    groups: Vec<String>,
-    confirm_admin_loss: Option<bool>,
-    operation_id: Option<String>,
-) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::old::set_groups(
-        &state.store,
-        &server_id,
-        &name,
-        &expected,
-        &groups,
-        confirm_admin_loss.unwrap_or(false),
-        operation_id.as_deref(),
-    )?)
-}
-
-/// Простое действие: блокировка, оболочка входа, создание и удаление группы.
-#[tauri::command(async)]
-fn account_action(
-    state: State<'_, AppState>,
-    server_id: String,
-    action: String,
-    name: String,
-    value: Option<String>,
-    operation_id: Option<String>,
-) -> Result<AccountActionResult, AppError> {
-    Ok(accounts::old::action(
-        &state.store,
-        &server_id,
-        &action,
-        &name,
-        value.as_deref(),
-        operation_id.as_deref(),
-    )?)
-}
-
-/// Ставит пользователю новый пароль.
-#[tauri::command(async)]
-fn reset_user_password(
-    state: State<'_, AppState>,
-    server_id: String,
-    name: String,
-    password: String,
-    operation_id: Option<String>,
-) -> Result<(), AppError> {
-    let password = Zeroizing::new(password);
-    Ok(accounts::old::reset_user_password(
-        &state.store,
-        &server_id,
-        &name,
-        password.as_str(),
-        operation_id.as_deref(),
-    )?)
-}
-
 /// Пользователи и группы сервера.
 #[tauri::command(async)]
 fn read_accounts(
@@ -2344,7 +2217,6 @@ pub fn run() {
             get_packages,
             get_package_details,
             package_action,
-            get_accounts,
             read_accounts,
             read_account_logins,
             check_new_account,
@@ -2357,12 +2229,6 @@ pub fn run() {
             change_account_groups,
             create_account_group,
             delete_account_group,
-            create_user,
-            account_delete_plan,
-            delete_account,
-            set_account_groups,
-            account_action,
-            reset_user_password,
             list_compose_projects,
             find_compose_files,
             read_compose_project,

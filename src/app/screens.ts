@@ -19,6 +19,7 @@ import FirewallScreen from "@/features/firewall/FirewallScreen.vue";
 import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
 import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
+import UsersScreen from "@/features/users/UsersScreen.vue";
 import type { SectionId } from "@/shared/sections";
 
 const screens: Partial<Record<SectionId, Component>> = {
@@ -31,6 +32,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   volumes: VolumesScreen,
   "container-networks": NetworksScreen,
   compose: ComposeScreen,
+  users: UsersScreen,
   "ssh-keys": KeysScreen,
   firewall: FirewallScreen,
 };

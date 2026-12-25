@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { shallowRef } from "vue";
 import { i18n } from "../i18n";
+import { describeAccountFailure } from "../lib/account-failure";
 import { errorText } from "../lib/error-text";
 import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
@@ -66,7 +67,9 @@ function describeError(error: unknown): string {
   const key = describeKeyFailure(error);
   if (key.coded) return joined(t(key.key, key.params), key.detail);
   const firewall = describeFirewallFailure(error);
-  return firewall.coded ? joined(t(firewall.key, firewall.params), firewall.detail) : errorText(error);
+  if (firewall.coded) return joined(t(firewall.key, firewall.params), firewall.detail);
+  const account = describeAccountFailure(error);
+  return account.coded ? joined(t(account.key, account.params), account.detail) : errorText(error);
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */

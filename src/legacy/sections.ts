@@ -12,7 +12,7 @@ export interface LegacyLocation {
 }
 
 /** Разделы, которые ещё показывает старый код. */
-type LegacySection = Exclude<SectionId, "overview" | "files" | "services" | "containers" | "images" | "volumes" | "container-networks" | "compose" | "cron" | "ssh-keys" | "firewall">;
+type LegacySection = Exclude<SectionId, "overview" | "files" | "services" | "containers" | "images" | "volumes" | "container-networks" | "compose" | "cron" | "ssh-keys" | "firewall" | "users">;
 
 const locations: Record<LegacySection, LegacyLocation> = {
   terminal: { view: "terminal" },
@@ -22,7 +22,6 @@ const locations: Record<LegacySection, LegacyLocation> = {
   disk: { view: "disk" },
   sockets: { view: "network" },
   tunnels: { view: "tunnels" },
-  users: { view: "accounts" },
   security: { view: "administration", administrationTab: "security" },
   logs: { view: "logs" },
   commands: { view: "commands" },

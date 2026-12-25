@@ -8,12 +8,11 @@ use super::*;
 use crate::models::{
     AccountGap, AccountProtection, LoginState, NewAccountPart, ServerProfile, ShellState,
 };
-use crate::remote_write::live_tests::firewall_server_turn;
+use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{firewalld_server, fw_server, Live};
 use crate::ssh::{cancel_operation, SshClient, OPERATION_CANCELLED};
+use crate::sudo::live_tests::{root_client, LiveAccount, ADDRESS, PASSWORD};
 use std::time::Duration;
-
-const PASSWORD: &str = "servmgrbox123";
 
 /// Тестовый сервер: хранилище, профиль root и порт.
 struct Stand {
@@ -398,4 +397,44 @@ fn live_a_cancelled_change_says_what_the_server_has() {
         }
         assert!(finished > 0, "every change was cancelled before it began");
     });
+}
+
+/// Сеанс помнит GID удалённой группы, и `id -Gn` завершается с ошибкой;
+/// пользователь соединения всё равно определяется.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_the_active_user_is_known_after_their_group_is_deleted() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    sh(
+        &mut root,
+        "delgroup acct-gone 2>/dev/null; addgroup acct-gone; addgroup fwadmin acct-gone",
+    );
+    let mut live = LiveAccount::connect("fwadmin", PASSWORD);
+    live.client = SshClient::connect_for_tests(ADDRESS, "fwadmin", PASSWORD).unwrap();
+    let mut active = || {
+        Server {
+            client: &mut live.client,
+            profile: &live.profile,
+            store: &live.store,
+        }
+        .active()
+        .unwrap()
+    };
+    assert!(active().groups.contains(&"acct-gone".to_string()));
+    sh(&mut root, "delgroup acct-gone");
+    assert_eq!(active().name, "fwadmin");
+    assert_ne!(live.client.exec("id -Gn").unwrap().exit_code, 0);
+}
+
+/// Скрипт, убитый сигналом, не выглядит успешным: его исход неизвестен.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_killed_script_has_an_unknown_outcome() {
+    let _turn = firewall_server_turn();
+    let mut live = LiveAccount::connect("fwadmin", PASSWORD);
+    for script in ["kill -KILL $$", "kill -TERM $$"] {
+        let error = live.client.exec(script).err().unwrap_or_default();
+        assert!(error.contains("signal"), "{script}: {error:?}");
+    }
 }

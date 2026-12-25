@@ -1,7 +1,7 @@
 /** Состояние навигации и показа старых экранов. Бэкенд об этих типах не знает. */
 import type { RemoteCommand } from "../shared/lib/operation-queue";
 
-export type View = "terminal" | "processes" | "disk" | "logs" | "network" | "packages" | "accounts" | "administration" | "commands" | "tunnels";
+export type View = "terminal" | "processes" | "disk" | "logs" | "network" | "packages" | "administration" | "commands" | "tunnels";
 export type DiskTab = "mounts" | "files" | "dirs" | "docker" | "varlog";
 export type AdministrationTab = "security" | "actions";
 export type ServerToolTab = AdministrationTab | "commands" | "tunnels";

@@ -350,22 +350,6 @@ pub(crate) fn execute_privileged_bounded(
     .and_then(successful)
 }
 
-/// Выполняет команду от root и передаёт ей `input` через stdin.
-pub(crate) fn execute_privileged_with_input(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-    input: &[u8],
-) -> Result<String, String> {
-    let limits = Limits {
-        output: None,
-        idle: COMMAND_TIMEOUT,
-        cancellable: true,
-    };
-    execute(client, profile, store, command, Some(input), limits).and_then(successful)
-}
-
 /// Команда, которая выполняет POSIX-скрипт из stdin.
 fn script_command(arguments: &[&str]) -> String {
     posix_script_command("env LC_ALL=C sh -s", arguments)
@@ -635,14 +619,19 @@ pub(crate) mod live_tests {
         let _turn = firewall_server_turn();
         for user in ["fwadmin", "fwpass", "fwshell"] {
             let mut live = LiveAccount::connect(user, PASSWORD);
-            let received = execute_privileged_with_input(
+            // Скрипт длиннее блока, которым читают `head` и оболочка: иначе они
+            // забрали бы с ним и начало данных.
+            let script = format!("# {}\necho \"$1\"; cat", "x".repeat(20_000));
+            let received = run_root_script_with_data(
                 &mut live.client,
                 &live.profile,
                 &live.store,
-                "cat",
+                &script,
+                &["a b"],
                 b"one\ntwo\n",
+                COMMAND_TIMEOUT,
             );
-            assert_eq!(received.unwrap(), "one\ntwo\n", "{user}");
+            assert_eq!(received.unwrap().stdout, "a b\none\ntwo\n", "{user}");
             let ran = live.script("id -u; printf '%s\\n' \"$1\"").unwrap();
             assert_eq!(ran.stdout, "0\na b\n", "{user}");
             assert_eq!(ran.stderr, "", "{user}");
@@ -661,14 +650,16 @@ pub(crate) mod live_tests {
             "deluser acct-pass 2>/dev/null; adduser -D acct-pass",
         );
         let mut live = LiveAccount::connect("fwpass", PASSWORD);
-        execute_privileged_with_input(
+        let ran = run_root_script_with_data(
             &mut live.client,
             &live.profile,
             &live.store,
             "chpasswd",
+            &[],
             b"acct-pass:new-password-1\n",
-        )
-        .unwrap();
+            COMMAND_TIMEOUT,
+        );
+        assert_eq!(ran.unwrap().exit_code, 0);
         let signed_in = SshClient::connect_for_tests(ADDRESS, "acct-pass", "new-password-1");
         sh(&mut root, "deluser --remove-home acct-pass");
         assert!(signed_in.is_ok());

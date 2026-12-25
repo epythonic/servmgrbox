@@ -838,55 +838,133 @@ export interface PackagePage {
   pendingUpgrades: number;
 }
 
-export interface LinuxUser {
+/** Пускает ли оболочка: `missing` — такой программы на сервере нет. */
+export type ShellState = "login" | "noLogin" | "missing";
+
+/** Последний вход по журналу сервера. `absent` не значит «не входил»: журнал видит не все входы. */
+export type LastLogin = { status: "unknown" } | { status: "absent" } | { status: "known"; at: string; from: string | null };
+
+/** Учётная запись Linux. */
+export interface AccountUser {
   name: string;
   uid: number;
   gid: number;
   home: string;
   shell: string;
-  /** Основная группа и все дополнительные. */
-  groups: string[];
-  /** Только дополнительные группы. */
+  shellState: ShellState;
+  primaryGroup: string | null;
   supplementaryGroups: string[];
-  lastLogin?: string;
-  locked: boolean;
+  lastLogin: LastLogin;
   /** Системная запись: из приложения не удаляется. */
   system: boolean;
+  /** Есть ли запись в `/etc/passwd`; остальные приходят из LDAP или SSSD. */
+  local: boolean;
+  /** Почему запись нельзя удалить и заблокировать: UID 0 или пользователь соединения. */
+  protection: "root" | "active" | null;
 }
 
-export interface LinuxGroup {
+/** Группа сервера. */
+export interface AccountGroup {
   name: string;
   gid: number;
   members: string[];
+  /** Пользователи, для которых группа основная. */
+  primaryOf: string[];
+  system: boolean;
+  local: boolean;
 }
 
-export interface AccountSnapshot {
-  users: LinuxUser[];
-  groups: LinuxGroup[];
+/** Пользователи и группы сервера; читаются без root. */
+export interface AccountList {
+  users: AccountUser[];
+  groups: AccountGroup[];
+  /** Оболочки, которые есть на сервере. */
+  shells: string[];
+  /** Имя пользователя соединения. */
+  active: string;
+  canChangeShell: boolean;
 }
 
-/** Что удалится вместе с учётной записью; возвращается бэкенду с согласием. */
-export interface AccountDeletePlan {
+/** Пустит ли сервер, если судить по паролю и сроку записи; оболочка сюда не входит. */
+export type LoginState = "open" | "keyOnly" | "locked" | "expired" | "noPassword" | "unknown";
+
+/** Состояние входа одной записи. */
+export interface AccountLogin {
+  name: string;
+  state: LoginState;
+  /** День, с которого запись закрыта: `ГГГГ-ММ-ДД`. */
+  expiresOn: string | null;
+}
+
+/** Ответ на чтение состояния входа: оно видно только root. */
+export type AccountLogins =
+  | { status: "read"; logins: AccountLogin[] }
+  | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected"; detail: string };
+
+/** Почему домашний каталог останется на сервере. */
+export type HomeObstacle = "shallow" | "link" | "missing" | "notFolder" | "pathLink" | "system" | "notOwned" | "mountsUnknown" | "mounted" | "shared" | "failed";
+
+/** Что удалится вместе с пользователем. */
+export interface AccountRemovalPlan {
   name: string;
   uid: number;
   home: string;
-  system: boolean;
-  /** Почему домашний каталог стирать нельзя; null, если можно. */
-  homeKeptBecause: string | null;
+  /** Почему каталог стирать нельзя; `null`, если можно. */
+  homeKept: HomeObstacle | null;
+  homeSharedWith: string | null;
+  /** Есть ли у пользователя задания cron: они останутся. */
+  crontab: boolean;
 }
 
-/** Результат изменения учётной записи или группы. */
-export type AccountActionResult =
+/** Новый пользователь; пустые каталог и оболочка — как принято на сервере. */
+export interface NewAccount {
+  name: string;
+  home: string;
+  shell: string;
+  groups: string[];
+  /** `null` — вход только по SSH-ключу. */
+  password: string | null;
+}
+
+/** Чего не хватает созданному пользователю. */
+export type NewAccountPart = "password" | "groups" | "home" | "access";
+
+/** Чем кончилось изменение учётной записи или группы. */
+export type AccountOutcome =
   | { status: "done" }
-  /** На сервере уже не то, что показано; ничего не изменено. */
-  | { status: "changed" }
-  /** Пользователь соединения потерял бы эти группы; ничего не изменено. */
+  /** Блокировка закрыла только пароль: по ключу сервер может пускать. */
+  | { status: "passwordOnly" }
+  /** Разблокирован, но пароля не было: вход только по ключу. */
+  | { status: "keyOnly" }
+  /** Пароль сменён, а запись осталась закрытой. */
+  | { status: "stillClosed" }
+  /** Меняется пароль пользователя соединения: нужно согласие, ничего не изменено. */
+  | { status: "ownPassword" }
+  /** Без этих групп пропадают права root: нужно согласие, состав групп прежний. */
   | { status: "adminAccessAtRisk"; groups: string[] }
-  /** Запись удалена, домашний каталог остался. */
-  | { status: "homeKept"; path: string; reason: string }
-  /** Изменена часть групп; `groups` — то, что получилось. */
-  | { status: "partlyChanged"; groups: string[]; reason: string }
-  | { status: "unknown"; reason: string };
+  /** После изменения сервер перестал пускать, поэтому возвращено прежнее. */
+  | { status: "rolledBack"; detail: string }
+  | { status: "homeKept"; path: string; reason: HomeObstacle; detail: string }
+  | { status: "partlyChanged"; groups: string[]; detail: string }
+  | { status: "createdPartly"; missing: NewAccountPart[]; detail: string }
+  /** Что стало после изменения, неизвестно. */
+  | { status: "unverified"; detail: string };
+
+/** Почему действие с учётной записью или группой не выполнено. Причину назначает бэкенд. */
+export type AccountReason =
+  | "needsRoot" | "passwordMissing" | "passwordRejected" | "badName" | "nameTaken" | "groupNameTaken" | "badHome" | "homeExists"
+  | "homeParentMissing" | "badShell" | "shellMissing" | "ownShell" | "badPassword" | "groupMissing" | "isRoot" | "isActive"
+  | "isSystem" | "isNetwork" | "busy" | "primaryGroup" | "adminGroup" | "toolMissing" | "changed" | "notApplied" | "rejected" | "notStarted";
+
+/** Отказ в действии с учётной записью или группой. */
+export interface AccountFailure {
+  kind: "accountFailed";
+  reason: AccountReason;
+  /** Имя, путь или программа, на которые указывает причина. */
+  target: string;
+  /** Ответ сервера как есть; пусто, если его нет. */
+  detail: string;
+}
 
 export interface ContainerExec { command: string; shell: string; }
 /** Файрвол, с которым умеет работать приложение. */
