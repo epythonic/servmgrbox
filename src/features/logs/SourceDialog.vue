@@ -15,7 +15,7 @@ import { holdNavigation } from "@/shared/lib/navigation-lock";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import AppButton from "@/shared/ui/AppButton.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
-import { choiceSlot, filterChoices, readChoices, type Choices } from "./choices";
+import { type Choices, choiceSlot, filterChoices, meantChoice, readChoices } from "./choices";
 import { missingFor, sameSource, sourceKinds, sourceName } from "./sources";
 
 /** Сколько строк списка показывать: остальное находит поиск. */
@@ -65,16 +65,19 @@ watch(kind, async (wanted, before) => {
   }
 }, { immediate: true });
 
-/** Открывает набранный путь или единственное подходящее. */
+/** Журнал, который назван набранным; `null` — подходящих несколько или ни одного. */
+const meant = computed(() => meantChoice(found.value, typed.value));
+
+/** Открывает набранный путь или названный журнал. */
 function submit(): void {
   if (kind.value === "system") emit("choose", { kind: "system" });
   else if (kind.value === "file") emit("choose", { kind: "file", path: typed.value.trim(), container: container.value.trim() || null });
-  else if (found.value[0]) emit("choose", found.value[0].source);
+  else if (meant.value) emit("choose", meant.value.source);
 }
 /** Есть ли что открыть кнопкой. */
 const ready = computed(() => {
   if (kind.value === "system") return true;
-  return kind.value === "file" ? /^\/.*[^/]$/u.test(typed.value.trim()) : found.value.length === 1;
+  return kind.value === "file" ? /^\/.*[^/]$/u.test(typed.value.trim()) : meant.value !== null;
 });
 </script>
 

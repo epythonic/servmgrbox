@@ -1,7 +1,7 @@
 /** Проверки источников журнала: имя, сравнение, просьбы разделов и то, чего нет на сервере. */
 import { describe, expect, it } from "vitest";
 import type { ServerCapabilities } from "@/shared/api/models";
-import { filterChoices } from "./choices";
+import { filterChoices, meantChoice } from "./choices";
 import { knowsPeriod, missingFor, sameSource, sourceKinds, sourceName, sourceOf } from "./sources";
 
 /** Сервер, на котором есть только названное. */
@@ -41,5 +41,13 @@ describe("log sources", () => {
     ] as const;
     expect(filterChoices(items, "SHELL").map(({ source }) => sourceName(source))).toEqual(["ssh.service"]);
     expect(filterChoices(items, " ")).toHaveLength(2);
+  });
+
+  it("are meant by a whole name even when others contain it", () => {
+    const items = (["web", "web-2"] as const).map((name) => ({ source: { kind: "container", name }, detail: "", closed: false }) as const);
+    const name = (query: string) => { const choice = meantChoice(filterChoices(items, query), query); return choice && sourceName(choice.source); };
+    expect([name("web"), name("web-"), name("we"), name("db")]).toEqual(["web", "web-2", null, null]);
+    const units = (["ssh.service", "sshd-keygen.service"] as const).map((unit) => ({ source: { kind: "service", name: unit }, detail: "", closed: false }) as const);
+    expect(meantChoice(units, "ssh")).toBe(units[0]);
   });
 });

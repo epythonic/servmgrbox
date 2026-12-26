@@ -5064,8 +5064,16 @@
     check("dock: skipped lines are named", page.text('[data-logs-mark="dropped"]').startsWith("40 lines skipped"), page.text('[data-logs-mark="dropped"]'));
     await log(Array.from({ length: 500 }, (_, index) => `row ${index}`).join("\n") + "\n");
     await pause(100);
-    check("dock: the end of a long log is followed, and only what is seen is drawn", lines().at(-1) === "row 499" && lines().length < 120, `${lines().at(-1)}, ${lines().length} rows`);
     const box = page.find(pane("logs", "text"));
+    /** Последняя строка, которую видно целиком: за краем нарисован ещё запас. */
+    const lastSeen = () => {
+      const bottom = box.getBoundingClientRect().top + box.clientHeight + 1;
+      return [...box.querySelectorAll('[data-logs="line"]')].filter((line) => line.getBoundingClientRect().bottom <= bottom).at(-1)?.textContent;
+    };
+    check("dock: the end of a long log is followed, and only what is seen is drawn", lastSeen() === "row 499" && lines().length < 120, `${lastSeen()}, ${lines().length} rows`);
+    await log("row 500\nrow 501\n");
+    await pause(100);
+    check("dock: every next portion is followed too", lastSeen() === "row 501", lastSeen());
     box.scrollTop = 19 * 100;
     box.dispatchEvent(new Event("scroll"));
     await pause(100);
@@ -5074,7 +5082,7 @@
     check("dock: new lines do not move what is being read", lines()[0] === place && box.scrollTop === 1900 && page.count(pane("logs", "to-end")) === 1, `${place} → ${lines()[0]}, ${box.scrollTop}`);
     await page.click(pane("logs", "to-end"));
     await pause(100);
-    check("dock: the button goes to the last lines", lines().at(-1) === "newer", lines().at(-1));
+    check("dock: the button goes to the last lines", lastSeen() === "newer", lastSeen());
     server.emit("log-stream-closed", { sessionId: server.logs.session, end: { kind: "lost", detail: "" } });
     await pause(100);
     const followed = server.argsOf("start_log_stream").length;

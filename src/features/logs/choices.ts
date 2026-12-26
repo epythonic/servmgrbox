@@ -61,3 +61,14 @@ export function filterChoices(items: readonly Choice[], query: string): Choice[]
   const wanted = query.trim().toLowerCase();
   return items.filter(({ source, detail }) => `${sourceName(source)} ${detail}`.toLowerCase().includes(wanted));
 }
+
+/**
+ * Журнал, который пользователь назвал: имя набрано целиком или подходит только
+ * один. Точное имя важнее: `web` не должно ждать, пока исчезнет `web-2`. У службы
+ * окончание `.service` можно не набирать.
+ */
+export function meantChoice(found: readonly Choice[], query: string): Choice | null {
+  const wanted = query.trim();
+  const exact = found.find(({ source }) => [wanted, `${wanted}.service`].includes(sourceName(source)));
+  return exact ?? (found.length === 1 ? found[0] ?? null : null);
+}

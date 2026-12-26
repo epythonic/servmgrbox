@@ -45,19 +45,33 @@ function measure(): void {
   room.value = element.clientHeight;
 }
 
-/** Пользователь прокрутил журнал. */
+/** Кадр, в котором прокрутка к концу повторится; ноль — повторять нечего. */
+let settling = 0;
+
+/** Журнал прокрутили. Пока показ сам идёт к концу, это не пользователь. */
 function onScroll(): void {
   const element = box.value;
-  if (!element || !visible) return;
+  if (!element || !visible || settling) return;
   atEnd.value = element.scrollHeight - element.scrollTop - element.clientHeight < lineHeight;
   measure();
+}
+
+/**
+ * Ставит показ на последние строки и повторяет это в следующих кадрах. Одного
+ * раза в WebKit мало: прокрутку, заданную вместе с ростом содержимого, он принимает,
+ * а в следующем кадре возвращает прежнюю, и показ отставал бы на порцию строк.
+ */
+function settle(frames: number): void {
+  if (box.value) box.value.scrollTop = box.value.scrollHeight;
+  measure();
+  settling = frames > 0 ? requestAnimationFrame(() => { settle(frames - 1); }) : 0;
 }
 
 /** Переходит к последним строкам и снова следует за ними. */
 function toEnd(): void {
   atEnd.value = true;
-  if (box.value) box.value.scrollTop = box.value.scrollHeight;
-  measure();
+  cancelAnimationFrame(settling);
+  settle(2);
 }
 
 // Строки сменились: либо остаёмся у конца, либо возвращаем на место ту, что была наверху.
@@ -91,7 +105,10 @@ onMounted(() => {
   if (box.value) observer.observe(box.value);
   toEnd();
 });
-onBeforeUnmount(() => { observer.disconnect(); });
+onBeforeUnmount(() => {
+  observer.disconnect();
+  cancelAnimationFrame(settling);
+});
 </script>
 
 <template>
