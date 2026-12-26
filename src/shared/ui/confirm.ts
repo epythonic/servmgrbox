@@ -77,8 +77,3 @@ export function confirmInTurn(request: ConfirmRequest, stillWanted: () => boolea
   turn = answer;
   return answer;
 }
-
-/** Отвечает отказом на открытый вопрос: его заслонило окно, которое важнее. */
-export function dismissConfirm(): void {
-  openConfirm.value?.answer(false);
-}

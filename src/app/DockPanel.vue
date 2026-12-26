@@ -8,7 +8,7 @@ import { computed, ref, useTemplateRef } from "vue";
 import { useI18n } from "vue-i18n";
 import LogPane from "@/features/logs/LogPane.vue";
 import TerminalPane from "@/features/terminal/TerminalPane.vue";
-import { legacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import AppButton from "@/shared/ui/AppButton.vue";
 import { minDockHeight, useDock } from "./dock";
 import DockTabs from "./DockTabs.vue";
@@ -22,6 +22,7 @@ const sectionRoom = 120;
 const { t } = useI18n();
 const dock = useDock();
 const workspace = useWorkspace();
+const servers = useServers();
 const panel = useTemplateRef("panel");
 
 /** Где начали тянуть границу; `null`, пока её не тянут. */
@@ -97,7 +98,7 @@ function onKeydown(event: KeyboardEvent): void {
         :id="`dock-pane-${tab.id}`"
         role="tabpanel"
         :tab-id="tab.id"
-        :server="legacy.servers.find(({ id }) => id === tab.serverId) ?? null"
+        :server="servers.find(tab.serverId)"
         :foreign="tab.serverId !== workspace.activeId"
         :visible="dock.visible && tab.id === dock.activeId"
       />

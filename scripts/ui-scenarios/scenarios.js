@@ -53,8 +53,9 @@
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await pause();
   };
-  const acceptDialog = () => click('[data-action="accept-app-dialog"]');
-  const declineDialog = () => click('[data-app-dialog] .modal-actions [data-action="cancel-app-dialog"]');
+  /** Кнопки вопроса операции: о ключе сервера и о мастер-пароле. */
+  const agree = '[data-question="agree"]';
+  const refuse = '[data-question="refuse"]';
 
   const editorArea = '[data-files="editor-text"]';
   const editorNotice = '[data-files="editor-notice"]';
@@ -362,8 +363,6 @@
     await click(`[data-cron-action="${action}"]`);
   };
 
-  const dialogTitle = () => text("[data-app-dialog] h2");
-  const dialogText = () => text("[data-app-dialog] .app-dialog-message");
   /** Открывает «Файрвол» с выключенным UFW и начинает включение; ответ сервера придержан. */
   const startEnabling = async () => {
     fake.firewall.enabled = false;
@@ -467,7 +466,7 @@
   /** Вопросы о ключе сервера: новый, изменившийся и отозванный. */
   async function hostKeyScenarios() {
     /** Кнопка согласия, если вопрос о ключе открыт. */
-    const asked = () => $('[data-action="trust-host-key"]');
+    const asked = () => $(agree);
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
       fake.next.list_file_systems = () => { throw error; };
@@ -481,9 +480,9 @@
     await openSection("files");
     await open({ kind: "hostKeyMismatch", host: "web", port: 2222, keyType: "Ed25519", oldFingerprints: ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA"], newFingerprint: "SHA256:NEW" });
     await until(asked, "the changed key question");
-    const comparison = text(".host-key-comparison");
+    const comparison = text('[data-question="host-key"]');
     check("host keys: a changed key shows the old keys with their types", ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA", "SHA256:NEW"].every((part) => comparison.includes(part)), comparison);
-    await click('[data-action="reject-host-key"]');
+    await click(refuse);
     check("host keys: refusing changes nothing", fake.argsOf("replace_host_key").length === 0);
     await connectAgain();
 
@@ -493,9 +492,9 @@
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
     fake.next.list_file_systems = () => { throw question("web", "SHA256:WEB"); };
-    await click('[data-action="trust-host-key"]');
-    await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
-    await click('[data-action="trust-host-key"]');
+    await click(agree);
+    await until(() => text('[data-question="host-key"]').includes("SHA256:WEB"), "the target question");
+    await click(agree);
     await until(() => $('[data-disk="body"]') && idle(), "the disks");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
@@ -505,7 +504,7 @@
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
     fake.next.list_file_systems = () => { throw question("web", "SHA256:WEB"); };
-    await click('[data-action="trust-host-key"]');
+    await click(agree);
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
     await connectAgain();
@@ -521,7 +520,7 @@
   const drop = async (path) => { fake.emit("tauri://drag-drop", { paths: [path] }); await pause(); };
   const uploads = () => fake.argsOf("upload_path");
   const conflict = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/etc/app.conf"], count: 1 }; };
-  const notice = () => `${text(".failure-reason")}${text('[data-shell="connect-failure"]')}${text(".inline-error")}${text(".screen > .error")}${filesNotice()}`;
+  const notice = () => `${text(".failure-reason")}${text('[data-shell="connect-failure"]')}${filesNotice()}`;
 
   /**
    * Действие начато на одном сервере, а ответ пришёл, когда открыт другой:
@@ -554,7 +553,6 @@
     const uploadOutcome = await outcomeWith("nothing was uploaded");
     check("upload: the outcome names the server it belongs to", uploadOutcome.includes("Test") && uploadOutcome.includes("app.conf") && !notice().includes("nothing was uploaded"), uploadOutcome);
     await clearOutcomes();
-    if ($("[data-app-dialog]")) await declineDialog();
 
     // Отмена загрузки: часть файлов могла быть записана, поэтому список перечитывается.
     await switchTo("s1");
@@ -759,16 +757,16 @@
     check("shell: a failed save is reported and does not stop the work", section() === "cron");
     await click(".notice button");
 
-    // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
+    // Вопрос операции важнее палитры: она закрывается, и на экране он один.
     fake.hold("list_file_systems");
     fake.next.list_file_systems = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
     await openSection("disk");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
     fake.release("list_file_systems");
-    await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
-    check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
-    await click('[data-action="reject-host-key"]');
+    await until(() => $(agree), "the question that arrives later");
+    check("shell: a question that arrives later closes the palette", paletteWasOpen && count("dialog[open]") === 1);
+    await click(refuse);
     await connectAgain();
 
     // Папка, открытая на одном сервере, не переходит на другой.
@@ -806,13 +804,13 @@
     // Подключение не состоялось: снова карточка сервера, а не пустой экран.
     restored.fake.next.connect_server = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:FIRST" }; };
     await restored.click('[data-shell="connect"]');
-    await restored.click('[data-action="reject-host-key"]');
+    await restored.click(refuse);
     await until(() => restored.count('[data-shell="connect"]') === 1, "the connect card after a refusal");
     check("start: refusing the host key returns to the connect card", restored.count(".status-dot.connected") === 0 && restored.fake.argsOf("accept_host_key").length === 0);
     restored.fake.next.connect_server = () => { throw { kind: "message", message: "No password is stored for Test." }; };
     await restored.click('[data-shell="connect"]');
     await until(() => restored.text('[data-shell="connect-failure"]').includes("No password is stored"), "the connection error");
-    check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1 && restored.text('[data-shell="connect-failure"] strong') === "Подключиться не удалось" && restored.count(".screen > .error") === 0, restored.text('[data-shell="connect-failure"]'));
+    check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1 && restored.text('[data-shell="connect-failure"] strong') === "Подключиться не удалось", restored.text('[data-shell="connect-failure"]'));
     await restored.click('[data-shell="connect"]');
     await until(() => restored.fake.argsOf("list_services").length === 1, "the restored section to load");
     check("start: connecting opens the restored section", restored.fake.argsOf("connect_server")[0]?.serverId === "s1");
@@ -955,16 +953,16 @@
     fake.locked = true;
     fake.emit("tauri://drag-drop", { paths: ["/local/locked.bin"] });
     $('[data-section="cron"]').click();
-    await until(() => $('form[data-form="master-password"]'), "the master password question");
+    await until(() => $('[data-question="unlock"]'), "the master password question");
     await pause(150);
-    check("operations: two operations ask for the master password once", count('form[data-form="master-password"]') === 1);
-    await fill('form[data-form="master-password"] input', "master-password");
-    await submit('form[data-form="master-password"]');
-    await until(() => !$('form[data-form="master-password"]') && idle() && count("[data-cron-row]") === 2, "both operations to go on");
-    check("operations: after one answer both operations go on", fake.argsOf("unlock_credentials").length === unlocks + 1 && uploads().length === lockedUploads + 2 && !$("[data-app-dialog]"), `${fake.argsOf("unlock_credentials").length - unlocks} unlocks, ${uploads().length - lockedUploads} upload calls`);
+    check("operations: two operations ask for the master password once", count('[data-question="unlock"]') === 1);
+    await fill('[data-question="password"]', "master-password");
+    await submit('[data-question="unlock"] form');
+    await until(() => !$('[data-question="unlock"]') && idle() && count("[data-cron-row]") === 2, "both operations to go on");
+    check("operations: after one answer both operations go on", fake.argsOf("unlock_credentials").length === unlocks + 1 && uploads().length === lockedUploads + 2 && !$("dialog[open]"), `${fake.argsOf("unlock_credentials").length - unlocks} unlocks, ${uploads().length - lockedUploads} upload calls`);
     await clearOutcomes();
 
-    // Вопрос старого кода закрывает список, но список можно открыть снова.
+    // Вопрос каркаса ложится поверх списка операций, и после отказа список на месте.
     await showFiles();
     fake.hold("upload_path");
     await drop("/local/one.bin");
@@ -973,11 +971,9 @@
     await until(() => $('[data-server="s2"] [data-server-action="delete"]'), "the list of servers");
     await showOperations();
     await click('[data-server="s2"] [data-server-action="delete"]');
-    await until(() => $("[data-app-dialog]"), "the question before the removal");
-    check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
-    await click('[data-shell="operations"]');
-    check("operations: the list can be opened and an operation cancelled while a question is open", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')));
-    await declineDialog();
+    await until(() => $('[data-shell="confirm"]'), "the question before the removal");
+    await confirmNo();
+    check("operations: a refused question leaves the list and what waits in it", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')) && fake.argsOf("delete_server").length === 0);
     await switchTo("s1");
 
     // Закрытие вкладки при незавершённой работе.
@@ -1030,7 +1026,7 @@
     const screen = () => text(".content-area");
     const filesShown = () => until(folderShown, "the file list");
     const hostKey = (fingerprint) => ({ kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint });
-    const asked = () => $('[data-action="trust-host-key"]');
+    const asked = () => $(agree);
     fake.commands = [fake.command("c1", "uptime", "uptime", { serverId: null })];
     /** Выбирает сохранённую команду и запускает её. */
     const runUptime = async () => { if (!$('[data-commands="run"]')) await click('[data-commands-row="uptime"]'); await click('[data-commands="run"]'); };
@@ -1127,7 +1123,7 @@
     await pause(250);
     const stillAsked = Boolean(asked());
     check("background: an action that ends does not close a question it did not ask", stillAsked && !("/etc/tmp.txt" in fake.files));
-    if (stillAsked) await click('[data-action="trust-host-key"]');
+    if (stillAsked) await click(agree);
     await quiet("the answer to be used");
     check("background: the answer reaches the operation that asked", fake.argsOf("accept_host_key").some((args) => JSON.stringify(args).includes("SHA256:BACKGROUND")));
 
@@ -1145,11 +1141,11 @@
     check("files: a drop over the open editor uploads nothing", uploads().length === droppedBefore);
     fake.release("upload_path");
     await until(asked, "the host key question over the editor");
-    await click('[data-action="trust-host-key"]');
+    await click(agree);
     await quiet("the upload after the answer");
     check("background: the editor comes back with its text after a question of another operation", editorText() === "unsaved text\n", JSON.stringify(editorText()));
 
-    // Escape в вопросе каркаса не закрывает окно старого экрана под ним.
+    // Escape в вопросе каркаса не закрывает редактор под ним.
     await closeEditor();
     await openSection("commands");
     await until(() => $('[data-commands-row="uptime"]') && idle(), "the saved commands");
@@ -1217,10 +1213,10 @@
     await page.click('[data-shell="connect"]');
     await until(() => reason() !== "", "the reason of the failed connection");
     check("connection: a rejected login is named in Russian", reason() === "Сервер «Other» отклонил вход", reason());
-    check("connection: the message of the server is shown as it is and asks nothing", page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === hostile && page.count('[data-shell="connect-failure"] b') === 0 && page.count(".stage dialog[open], .stage .backdrop") === 0, page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]'));
+    check("connection: the message of the server is shown as it is and asks nothing", page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === hostile && page.count('[data-shell="connect-failure"] b') === 0 && page.count("dialog[open]") === 0, page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]'));
     check("connection: a rejected login is tried once", page.fake.argsOf("connect_server").length === 1 && page.count(`${tab("s2")} .status-dot.connected`) === 0, String(page.fake.argsOf("connect_server").length));
     await page.click(tab("s1"));
-    check("connection: the failure of one server is not shown on another", page.count('[data-shell="connect-failure"]') === 0 && page.count(".screen > .error") === 0, page.text(".screen"));
+    check("connection: the failure of one server is not shown on another", page.count('[data-shell="connect-failure"]') === 0, page.text(".screen"));
     await page.click(tab("s2"));
     check("connection: the reason stays with its server and nothing connects on its own", reason() === "Сервер «Other» отклонил вход" && page.fake.argsOf("connect_server").length === 1, `${reason()} | ${page.fake.argsOf("connect_server").length} attempts`);
     await page.click('[data-shell="settings"]');
@@ -1241,14 +1237,15 @@
     await page.click('[data-shell="connect"]');
     await until(() => page.count(`${tab("s2")} .status-dot.connected`) === 1, "the second server to connect");
 
-    // «Сохранить и проверить» у подключённого сервера: прежнее подключение закрыто, новое открывается.
+    // «Сохранить и подключиться» с другим портом: прежнее подключение закрыто, новое открывается.
     const connects = page.fake.argsOf("connect_server").length;
     await page.click('[data-shell="server-list"]');
     await page.click('[data-server="s2"] [data-server-action="edit"]');
-    await page.click('[data-action="save-and-test"]');
+    await page.fill('[data-server-field="port"]', "2229");
+    await page.click('[data-server-form="save-connect"]');
     await pause(300);
     await quiet(page);
-    check("connection: 'Save & test' connects to a server that was connected", page.count(`${tab("s2")}.active .status-dot.connected`) === 1 && page.count('[data-shell="connect"]') === 0 && page.fake.argsOf("connect_server").length === connects + 1, `${page.fake.argsOf("connect_server").length - connects} new connections, ${page.count('[data-shell="connect"]')} connect cards`);
+    check("connection: 'Save and connect' connects to a server that was connected", page.count(`${tab("s2")}.active .status-dot.connected`) === 1 && page.count('[data-shell="connect"]') === 0 && page.fake.argsOf("connect_server").length === connects + 1, `${page.fake.argsOf("connect_server").length - connects} new connections, ${page.count('[data-shell="connect"]')} connect cards`);
     page.close();
 
     // Терминал — первое, что открыли после запуска, и сервер отклонил вход. Вход
@@ -1381,14 +1378,14 @@
     // Вопрос о ключе хоста над обзором: навигация закрыта, после ответа обзор на месте.
     server.next.get_overview = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:OVER" }; };
     await page.click('[data-overview="refresh"]');
-    await until(() => page.count('[data-action="reject-host-key"]') === 1, "the host key question over the overview");
+    await until(() => page.count(refuse) === 1, "the host key question over the overview");
     await page.click('[data-section="files"]');
     await page.click(tab("s2"));
-    check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count(".screen[inert]") === 1 && server.argsOf("list_remote_folder").length === 0);
-    await page.click('[data-action="trust-host-key"]');
-    await until(() => page.count(".screen[inert]") === 0 && server.busy() === 0, "the reading after the answer");
+    check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count("dialog[open]") === 1 && server.argsOf("list_remote_folder").length === 0);
+    await page.click(agree);
+    await until(() => page.count("dialog[open]") === 0 && server.busy() === 0, "the reading after the answer");
     await pause(100);
-    check("overview: after the answer the overview is still there and reports no failure", page.count('[data-overview="cpu"]') === 1 && page.count('[data-overview="stale"]') === 0 && page.count(".screen[inert]") === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
+    check("overview: after the answer the overview is still there and reports no failure", page.count('[data-overview="cpu"]') === 1 && page.count('[data-overview="stale"]') === 0 && page.count("dialog[open]") === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
 
     // В другой раздел и обратно: подключение и история на месте, а пока обзора нет на экране, он не читается.
     const connects = server.argsOf("connect_server").length;
@@ -1457,13 +1454,13 @@
       server.next.get_overview = () => { throw error; };
       await page.click('[data-overview="refresh"]');
       if (!reason) {
-        await until(() => page.count('[data-action="reject-host-key"]') === 1, "the question about the changed key");
-        await page.click('[data-action="reject-host-key"]');
+        await until(() => page.count(refuse) === 1, "the question about the changed key");
+        await page.click(refuse);
       }
       await until(() => page.count('[data-shell="connect"]') === 1, `the connect card after ${what}`);
       const [asked, logins] = [reads(), server.argsOf("connect_server").length];
       await pause(5600);
-      check(`overview: ${what} is not tried again until the user asks`, reads() === asked && server.argsOf("connect_server").length === logins && page.count('[data-action="reject-host-key"]') === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 0, `${reads() - asked} readings`);
+      check(`overview: ${what} is not tried again until the user asks`, reads() === asked && server.argsOf("connect_server").length === logins && page.count(refuse) === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 0, `${reads() - asked} readings`);
       if (reason) check("overview: the connect card says why the session ended", page.text('[data-shell="connect-failure"] strong') === reason, page.text('[data-shell="connect-failure"]'));
       await page.click('[data-shell="connect"]');
       await until(() => page.count('[data-overview="cpu"]') === 1 && server.busy() === 0, "the overview after connecting again");
@@ -4628,7 +4625,7 @@
     server.forecast = { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" };
     server.next.check_access_after_reboot = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:POWER" }; };
     await page.click(at("ask-reboot"));
-    await page.click('[data-action="reject-host-key"]');
+    await page.click(refuse);
     await calm();
     check("maintenance: a cancelled check is offered again and nothing can be sent", page.count(at("forecast-cancelled")) === 1 && page.count(at("forecast-reading")) === 0 && disabled("accept"), flat(at("dialog")));
     await page.click(at("forecast-again"));
@@ -5206,7 +5203,250 @@
   }
 
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios];
+  /** Форма сервера, хранилище паролей и вопросы операций. */
+  async function serversScenarios() {
+    const page = await openFrame("servers", '[data-server-open="s1"]');
+    const { fake: server } = page;
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const form = (name) => `[data-server-form="${name}"]`;
+    const field = (name) => `[data-server-field="${name}"]`;
+    const vault = (name) => `[data-vault="${name}"]`;
+    const secret = (name, part) => `[data-server-secret="${name}"] ${part}`;
+    const saves = () => server.argsOf("save_server").map(({ draft }) => draft);
+    const wrong = () => [...page.find(form("dialog")).querySelectorAll("[aria-invalid=true]")].map((element) => element.dataset.serverField).join();
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const escape = async () => { page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await pause(); };
+    /** Щелчок по затемнению: его получает сам <dialog>. */
+    const outside = async (selector) => { page.find(selector).closest("dialog").dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); await pause(); };
+    /** Выбирает значение списка так, как это сделал бы пользователь. */
+    const select = async (selector, value) => { const element = page.find(selector); element.value = value; element.dispatchEvent(new Event("change", { bubbles: true })); await pause(); };
+    const act = async (id, action) => { if (!page.count("[data-server]")) await page.click('[data-shell="server-list"]'); await page.click(`[data-server="${id}"] [data-server-action="${action}"]`); await calm(); };
+    const open = () => page.count(form("dialog")) === 1;
+
+    // Новый сервер: пустые поля названы у полей, и ничего не отправлено.
+    await page.click('[data-shell="add-server"]');
+    await calm();
+    await page.fill(field("port"), "");
+    await page.click(form("save"));
+    check("server form: every wrong field is named and nothing is sent", wrong() === "name,host,port" && saves().length === 0 && page.window.document.activeElement.dataset.serverField === "name", wrong());
+    await page.fill(field("host"), "web");
+    check("server form: a corrected field is no longer called wrong", wrong() === "name,port", wrong());
+
+    // Набранное не теряется: щелчок мимо, Escape, отказ бэкенда.
+    await outside(form("dialog"));
+    check("server form: a click outside keeps a changed form", open() && page.value(field("host")) === "web");
+    await escape();
+    check("server form: Escape asks about the changes", page.count('[data-shell="confirm"]') === 1);
+    await escape();
+    check("server form: Escape in the question leaves the form", page.count('[data-shell="confirm"]') === 0 && open() && page.value(field("host")) === "web");
+    await page.fill(field("name"), "Web");
+    await page.fill(field("port"), "2200");
+    server.next.save_server = () => { throw { kind: "serverFailed", reason: "notWritten", field: null, detail: "disk I/O error" }; };
+    await page.click(form("save"));
+    await calm();
+    check("server form: a refused save is explained in the form", open() && flat(form("problem")).includes("Не удалось записать базу") && flat(form("problem")).includes("disk I/O error") && page.value(field("name")) === "Web", flat(form("problem")));
+    server.next.get_server_change_effect = () => { throw { kind: "serverFailed", reason: "badHost", field: "host", detail: "" }; };
+    await page.click(form("save"));
+    await calm();
+    check("server form: a field refused by the backend is marked", wrong() === "host" && page.count(form("problem")) === 0, wrong());
+
+    // Первый секрет: мастер-пароль придумывают поверх формы, отказ форму не трогает.
+    server.vault = { configured: false, setUp: false, password: null };
+    await page.fill(secret("password", "input"), "login");
+    await page.click(form("save"));
+    await until(() => page.count('[data-question="unlock"]') === 1, "the question about a new master password");
+    check("vault: the question lies over the form", open() && page.count("dialog[open]") === 2 && page.count('[data-question="repeat"]') === 1 && flat('[data-question="unlock"]').includes("Придумайте мастер-пароль"));
+    await outside('[data-question="unlock"]');
+    check("vault: a click outside does not answer the question", page.count('[data-question="unlock"]') === 1);
+    await page.fill('[data-question="password"]', "short");
+    await page.enter('[data-question="password"]');
+    const short = flat('[data-question="problem"]');
+    await page.fill('[data-question="password"]', "long enough");
+    await page.fill('[data-question="repeat"]', "long enougj");
+    await page.enter('[data-question="password"]');
+    check("vault: a short and a misspelled master password are named", short.includes("не короче восьми") && flat('[data-question="problem"]').includes("не совпадают") && server.argsOf("unlock_credentials").length === 0, `${short} | ${flat('[data-question="problem"]')}`);
+    await escape();
+    await calm();
+    check("vault: a refusal returns to the form with everything typed", open() && page.count('[data-question="unlock"]') === 0 && page.value(field("host")) === "web" && page.count(form("problem")) === 0 && server.servers.length === 3);
+    await page.click(form("save"));
+    await until(() => page.count('[data-question="unlock"]') === 1, "the question again");
+    await page.fill('[data-question="password"]', "long enough");
+    await page.fill('[data-question="repeat"]', "long enough");
+    await page.enter('[data-question="password"]');
+    await calm();
+    const created = saves();
+    check("server form: a repeated save sends the same server and closes the form", !open() && new Set(created.map(({ id }) => id)).size === 1 && server.servers.length === 4 && created.at(-1).port === 2200 && created.at(-1).secrets.password.value === "login", `${created.length} saves, ${server.servers.length} servers`);
+    check("server form: a new server gets a tab and is not connected", page.text(".tab.active .name") === "Web" && server.argsOf("connect_server").length === 0);
+
+    // Правка: секреты названы, но не показаны; меняется только выбранное.
+    await act("s1", "edit");
+    check("server form: Escape closes an unchanged form at once", open());
+    await escape();
+    check("server form: and asks nothing", !open() && page.count('[data-shell="confirm"]') === 0);
+    await act("s1", "edit");
+    check("server form: a saved secret is named and not shown", flat(secret("password", form("secret-state"))) === "Сохранён." && page.count(secret("password", "input")) === 0 && page.count(secret("sudoPassword", "input")) === 0);
+    await page.click(secret("sudoPassword", '[data-secret="clear"]'));
+    check("server form: a deletion is announced before saving", flat(secret("sudoPassword", form("secret-state"))).includes("Будет удалён"));
+    await page.click(secret("password", '[data-secret="set"]'));
+    await page.fill(secret("password", "input"), "typed");
+    await page.click(secret("password", '[data-secret="keep"]'));
+    await page.click(form("save"));
+    await calm();
+    const kinds = Object.entries(saves().at(-1).secrets).map(([name, { kind }]) => `${name}:${kind}`).join();
+    check("server form: only the chosen secret changes", kinds === "password:keep,keyPassphrase:keep,sudoPassword:clear" && server.secrets.s1.password && !server.secrets.s1.sudoPassword, kinds);
+    server.locked = true;
+    await act("s1", "edit");
+    check("server form: with a locked vault it is not known what is saved", flat(secret("password", form("secret-state"))).includes("неизвестно"));
+    await page.fill(field("name"), "Test 2");
+    await page.click(form("save"));
+    await calm();
+    check("server form: a new name needs no master password", !open() && page.count('[data-question="unlock"]') === 0 && server.servers[0].name === "Test 2");
+
+    // Ключ: список, вид файла, просьба о фразе, системное окно.
+    await act("s2", "edit");
+    await page.click('[data-server-auth="privateKey"]');
+    await page.click(form("save"));
+    check("server form: a login with a key needs a file", wrong() === "keyPath", wrong());
+    await select(form("keys"), "/home/u/.ssh/id_ed25519");
+    await until(() => page.count(form("key-state")) === 1, "the answer about the key");
+    check("server form: an encrypted key is named", flat(form("key-state")).includes("защищённый фразой") && flat(form("key-state")).includes("ssh-ed25519") && page.value(field("keyPath")) === "/home/u/.ssh/id_ed25519" && wrong() === "", flat(form("key-state")));
+    server.picked = "/home/u/.ssh/id_ed25519.pub";
+    await page.click(form("pick-key"));
+    await until(() => flat(form("key-state")).includes("открытый ключ"), "the answer about the picked file");
+    check("server form: a public key is explained and can still be saved", !page.find(form("save")).disabled && page.value(field("keyPath")).endsWith(".pub"));
+    server.picked = null;
+
+    // Импорт: значения файла, неполная запись, неизвестный промежуточный сервер.
+    await select(form("import"), "inside");
+    check("server form: an incomplete entry and an unknown jump host are named", page.count(form("import-partial")) === 1 && flat(form("import-jump")).includes("bastion") && page.value(field("host")) === "inside", flat(form("import-jump")));
+    await select(form("import"), "web");
+    check("server form: an entry fills the connection and keeps the name", page.value(field("host")) === "10.0.0.9" && page.value(field("port")) === "2200" && page.value(field("username")) === "anna" && page.value(field("name")) === "Other" && page.count(form("import-jump")) === 0);
+    check("server form: a server that goes through this one is not offered as its jump host", ![...page.find(field("jump")).options].some((option) => option.value === "s3" || option.value === "s2"));
+    await page.click(form("cancel"));
+    await page.click('[data-shell="confirm-yes"]');
+
+    // Копия: до сохранения её нет, секреты берутся у исходного сервера.
+    server.locked = false;
+    const before = server.servers.length;
+    await act("s1", "duplicate");
+    check("server form: a copy is a new server with the secrets of the original", page.value(field("name")) === "Test 2 (копия)" && flat(secret("password", form("secret-state"))).includes("у исходного сервера"), flat(form("dialog")).slice(0, 80));
+    await escape();
+    check("server form: a copy that was not saved leaves nothing", !open() && server.servers.length === before && page.count("[data-server]") === before);
+    await act("s1", "duplicate");
+    await select(form("import"), "nested");
+    check("server form: a known jump host is chosen", page.value(field("jump")) === "s2");
+    await page.click(form("save"));
+    await calm();
+    const copy = saves().at(-1);
+    check("server form: a saved copy names whose secrets to take", copy.secretsFrom === "s1" && copy.id !== "s1" && copy.jumpHostId === "s2" && server.secrets[copy.id].password);
+
+    // Соединения: программа в терминале зависимого сервера названа, отказ ничего не закрывает.
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server-open="s3"]');
+    await calm();
+    await page.click('[data-section="terminal"]');
+    await until(() => server.argsOf("start_terminal").length === 1, "the terminal");
+    await calm();
+    server.terminalJob = { state: "running", name: "vim" };
+    const connected = () => page.count(`${tab("s3")} .status-dot.connected`) === 1;
+    await act("s2", "edit");
+    await page.fill(field("notes"), "only words");
+    await page.click(form("save"));
+    await calm();
+    check("server form: notes close no connections and ask nothing", !open() && page.count('[data-shell="confirm"]') === 0 && connected());
+    await act("s2", "edit");
+    await page.fill(field("host"), "elsewhere");
+    await page.click(form("save"));
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the connections");
+    check("server form: the question names the program and its server", flat('[data-shell="confirm"]').includes("vim (Inner)") && flat('[data-shell="confirm"]').includes("Other"), flat('[data-shell="confirm"]'));
+    const savedBefore = saves().length;
+    await page.click('[data-shell="confirm-no"]');
+    await calm();
+    check("server form: a refusal keeps the form and the connections", open() && page.value(field("host")) === "elsewhere" && saves().length === savedBefore && connected());
+    await page.click(form("save"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("server form: after consent the connections are closed", !open() && !connected() && server.servers.find(({ id }) => id === "s2").host === "elsewhere");
+
+    // Удаление: один вопрос, запертое хранилище не мешает.
+    server.locked = true;
+    await act("s2", "delete");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question before the deletion");
+    const question = flat('[data-shell="confirm"]');
+    check("servers: the question names who loses the way and what stays in the locked vault", question.includes("Inner") && question.includes("Test 2 (копия)") && question.includes("напрямую") && question.includes("заперто"), question);
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("servers: a server is deleted without the master password", !page.count('[data-server="s2"]') && page.count('[data-question="unlock"]') === 0 && page.count("[data-server]") === server.servers.length);
+
+    // Хранилище: запирание, смена с ошибкой, сброс без пароля.
+    server.locked = false;
+    server.vault.password = "long enough";
+    const openVault = async () => { await page.click('[data-shell="settings"]'); await page.click('[data-shell="vault"]'); await calm(); };
+    await openVault();
+    check("vault: the state is told", flat(vault("state")).includes("Хранилище открыто") && page.count("dialog[open]") === 1, flat(vault("state")));
+    await page.click(vault("lock"));
+    await calm();
+    check("vault: locking says that connections go on", server.locked && flat(vault("done")).includes("соединения работают") && page.count(vault("lock")) === 0 && server.argsOf("disconnect_server").length === 0);
+    await page.click(vault("change"));
+    await page.fill(vault("current"), "mistyped one");
+    await page.fill(vault("next"), "another phrase");
+    await page.fill(vault("repeat"), "another phrase");
+    await page.enter(vault("current"));
+    await calm();
+    check("vault: a wrong current password is named and nothing typed is lost", flat(vault("problem")).includes("не подошёл") && page.value(vault("next")) === "another phrase" && server.argsOf("disconnect_server").length === 0, flat(vault("problem")));
+    await outside(vault("dialog"));
+    check("vault: a click outside keeps the form", page.count(vault("change-form")) === 1);
+    await page.fill(vault("current"), "long enough");
+    await page.enter(vault("current"));
+    await calm();
+    check("vault: the password is changed", server.vault.password === "another phrase" && flat(vault("done")).includes("сменён") && page.count(vault("change-form")) === 0);
+    await page.click(vault("reset"));
+    const armed = () => !page.find(vault("submit")).disabled;
+    const idleBefore = armed();
+    await page.fill(vault("word"), "УДАЛИТЬ ");
+    check("vault: a reset waits for the typed word and asks no password", !idleBefore && armed() && page.count(`${vault("reset-form")} input`) === 1);
+    await page.click(vault("submit"));
+    await calm();
+    check("vault: after a reset the servers stay", flat(vault("state")).includes("паролей нет") && page.count(vault("reset")) === 0 && page.count("[data-server]") === server.servers.length);
+    await page.click(vault("close"));
+
+    // Вход после запирания: вопрос о пароле, неверный оставляет вопрос на экране.
+    server.vault = { configured: true, setUp: false, password: "another phrase" };
+    server.locked = true;
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-question="unlock"]') === 1, "the master password question");
+    await page.fill('[data-question="password"]', "mistyped one");
+    await page.enter('[data-question="password"]');
+    await calm();
+    check("vault: a wrong password keeps the question open", page.count('[data-question="unlock"]') === 1 && flat('[data-question="problem"]').includes("не подошёл"), flat('[data-question="problem"]'));
+    await page.fill('[data-question="password"]', "another phrase");
+    await page.enter('[data-question="password"]');
+    await until(() => page.count(`${tab("s1")} .status-dot.connected`) === 1, "the connection after the password");
+    check("vault: the right password connects the server", page.count("dialog[open]") === 0);
+
+    // Ключ сменился: главная кнопка и фокус — отказ.
+    server.next.get_overview = () => { throw { kind: "hostKeyMismatch", host: "localhost", port: 2221, keyType: "Ed25519", oldFingerprints: ["SHA256:OLD"], newFingerprint: "SHA256:NEW" }; };
+    await page.click('[data-overview="refresh"]');
+    await until(() => page.count('[data-question="host-key"]') === 1, "the question about the changed key");
+    check("host keys: refusing a changed key is the main button and has the focus", page.find(refuse).classList.contains("primary") && !page.find(agree).classList.contains("primary") && page.window.document.activeElement === page.find(refuse));
+    check("host keys: the question names the server, both fingerprints and both reasons", ["Test 2", "localhost:2221", "SHA256:OLD", "SHA256:NEW", "переустановки", "перехватить"].every((part) => flat('[data-question="host-key"]').includes(part)), flat('[data-question="host-key"]'));
+    await outside('[data-question="host-key"]');
+    check("host keys: a click outside is not an answer", page.count('[data-question="host-key"]') === 1);
+    await page.click(refuse);
+    await until(() => page.count('[data-shell="connect"]') === 1, "the connect card after the refusal");
+    check("host keys: after a refusal the old key stays", server.argsOf("replace_host_key").length === 0);
+
+    // Список не прочитан: причина и повтор вместо «серверов нет».
+    page.close();
+    const broken = await openFrame("listFails", '[data-shell="list-failed"]');
+    check("servers: a list that could not be read says why", broken.text('[data-shell="list-failed"]').includes("database is locked") && broken.count('[data-shell="add-server"]') === 0, broken.text('[data-shell="list-failed"]'));
+    await broken.click('[data-shell="list-failed"] button');
+    await until(() => broken.count("[data-server]") === 2, "the list after the second attempt");
+    check("servers: the second attempt shows the list", broken.count('[data-shell="list-failed"]') === 0);
+    broken.close();
+  }
+
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

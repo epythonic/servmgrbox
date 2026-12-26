@@ -25,12 +25,11 @@ import { describePowerFailure } from "../lib/power-failure";
 import { describeProcessFailure } from "../lib/process-failure";
 import { describeServiceFailure } from "../lib/service-failure";
 import { describeTerminalFailure } from "../lib/terminal-failure";
-import { whileAsking } from "../lib/open-questions";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
 import { createQuestionGate, type Prompts } from "../lib/question-gate";
 import type { TransferProgress } from "./models";
 
-/** Тот, кто показывает окна с вопросами. Пока это старый код; позже — окна на Vue. */
+/** Тот, кто показывает окна с вопросами: каркас. */
 let prompts: Prompts | null = null;
 
 /** Назначает того, кто задаёт вопросы пользователю. Вызывается один раз при запуске. */
@@ -45,9 +44,9 @@ function asking(): Prompts {
 }
 
 const gate = createQuestionGate({
-  unlock: (error) => whileAsking(() => asking().unlock(error)),
-  trustHostKey: (question, serverId) => whileAsking(() => asking().trustHostKey(question, serverId)),
-  replaceHostKey: (question, serverId) => whileAsking(() => asking().replaceHostKey(question, serverId)),
+  unlock: (error) => asking().unlock(error),
+  trustHostKey: (question, serverId) => asking().trustHostKey(question, serverId),
+  replaceHostKey: (question, serverId) => asking().replaceHostKey(question, serverId),
   acceptHostKey: (serverId, { host, port, fingerprint }) => invoke("accept_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: fingerprint }),
   replaceKnownHostKey: (serverId, { host, port, newFingerprint }) => invoke("replace_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: newFingerprint }),
 });

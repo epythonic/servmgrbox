@@ -7,7 +7,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, useTemplateRef } from "vue";
 import { useI18n } from "vue-i18n";
-import { legacy } from "@/legacy/bridge";
 import { cancelOperation, operations } from "@/shared/api/operations";
 import { formatBytes } from "@/shared/lib/format-bytes";
 import { formatElapsed } from "@/shared/lib/format-duration";
@@ -16,6 +15,7 @@ import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import OperationResults from "./OperationResults.vue";
 import { useClock, useOperationTexts } from "./operations";
+import { questionOpen } from "./questions";
 
 /** Сколько операций показано; об остальных сказано числом. */
 const shownLimit = 50;
@@ -62,7 +62,7 @@ function cancelQueued(items: readonly Operation[]): void {
 
 /** Escape закрывает список, если его не ждёт окно с вопросом: тогда клавиша принадлежит окну. */
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === "Escape" && !legacy.value.dialogOpen) emit("close");
+  if (event.key === "Escape" && !questionOpen.value) emit("close");
 }
 
 onMounted(() => {

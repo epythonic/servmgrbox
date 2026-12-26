@@ -1,19 +1,21 @@
 <!--
   Корень интерфейса. Запускает приложение по порядку: можно ли открыть данные,
-  настройки вида, старый код с его окнами, вкладки прошлого запуска. Дальше раскладывает
+  настройки вида, список серверов, вкладки прошлого запуска. Дальше раскладывает
   каркас и держит клавиши, общие для всего окна.
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
+import { computed, onBeforeUnmount, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
+import ServerDialog from "@/features/servers/ServerDialog.vue";
 import ServerList from "@/features/servers/ServerList.vue";
+import { useServers } from "@/features/servers/store";
 import SettingsDialog from "@/features/settings/SettingsDialog.vue";
 import { useSettings } from "@/features/settings/store";
-import { legacy, mountLegacy, useLegacy } from "@/legacy/bridge";
+import VaultDialog from "@/features/vault/VaultDialog.vue";
 import { getStartupError } from "@/shared/api/backend";
-import type { StartupError } from "@/shared/api/models";
-import { operations, watchTransfers } from "@/shared/api/operations";
+import type { ServerSaveResult, StartupError } from "@/shared/api/models";
+import { operations, setPrompts, watchTransfers } from "@/shared/api/operations";
 import { useCommands } from "@/features/commands/store";
 import { useLogs } from "@/features/logs/store";
 import { useTerminals } from "@/features/terminal/store";
@@ -22,15 +24,20 @@ import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { errorText } from "@/shared/lib/error-text";
 import { hasUnsavedWork, navigationHeld } from "@/shared/lib/navigation-lock";
 import { saveFailure } from "@/shared/lib/save-failure";
+import { describeServerError } from "@/shared/lib/server-failure";
 import AppButton from "@/shared/ui/AppButton.vue";
-import { confirmAction, dismissConfirm } from "@/shared/ui/confirm";
+import { confirmAction } from "@/shared/ui/confirm";
 import ConfirmDialog from "@/shared/ui/ConfirmDialog.vue";
 import AppHeader from "./AppHeader.vue";
 import CommandPalette from "./CommandPalette.vue";
 import { useDock } from "./dock";
 import DockPanel from "./DockPanel.vue";
+import { mayChange } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
+import QuestionDialogs from "./QuestionDialogs.vue";
+import { prompts, questionOpen } from "./questions";
+import { removeServer } from "./remove-server";
 import { screens } from "./screens";
 import { shortcutFor } from "./shortcuts";
 import SideBar from "./SideBar.vue";
@@ -41,29 +48,27 @@ const { t, locale } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
 const dock = useDock();
+const servers = useServers();
 const { titleOf } = useOperationTexts();
-const stage = useTemplateRef("stage");
 
 const startupError = shallowRef<StartupError | null>(null);
 /** Сбой запуска, который бэкенд не предусмотрел. */
 const crash = ref("");
 /** Окно каркаса поверх экрана. Одновременно открыто не больше одного. */
-const overlay = ref<"palette" | "settings" | null>(null);
+const overlay = ref<"palette" | "settings" | "vault" | null>(null);
 
-const ready = computed(() => workspace.restored && legacy.value.ready);
+const ready = computed(() => workspace.restored && servers.ready);
 /** Экран раздела выбранной вкладки; `null` — ни одна вкладка не выбрана. */
 const screen = computed(() => (workspace.active ? screens[workspace.active.section] : null));
-const blocked = computed(() => legacy.value.dialogOpen);
-/** Навигация запрещена: открыт вопрос старого кода или окно экрана с несохранённым или незавершённым. */
-const locked = computed(() => blocked.value || navigationHeld.value);
+/** Навигация запрещена: открыт вопрос операции или окно с несохранённым или незавершённым. */
+const locked = computed(() => questionOpen.value || navigationHeld.value);
+/** Почему не прочитан список серверов. */
+const listFailure = computed(() => (servers.failure === null ? null : describeServerError(servers.failure)));
 
-// Вопрос старого кода мог появиться позже окна каркаса: ответ сервера пришёл,
-// когда палитра уже открыта. Окно каркаса лежит в верхнем слое и заслонило бы
-// вопрос, а Escape, которым его закрывают, ответил бы на вопрос отказом.
-watch(blocked, (value) => {
-  if (!value) return;
-  overlay.value = null;
-  dismissConfirm();
+// Вопрос операции мог прийти, когда палитра или настройки уже открыты: терять в
+// них нечего, а вопрос должен быть виден один. Окно паролей с набранным остаётся под ним.
+watch(questionOpen, (asked) => {
+  if (asked && overlay.value !== "vault") overlay.value = null;
 });
 
 /**
@@ -102,7 +107,8 @@ watch(locale, () => { void setQuitLabel(t("app.quit")).catch(() => undefined); }
 async function start(): Promise<void> {
   try {
     startupError.value = await getStartupError();
-    if (startupError.value || !stage.value) return;
+    if (startupError.value) return;
+    setPrompts(prompts);
     await settings.load();
     await watchTransfers();
     await useTunnels().watch();
@@ -110,7 +116,7 @@ async function start(): Promise<void> {
     await useTerminals().watch();
     await useLogs().watch();
     await onCloseRequested(mayClose);
-    await mountLegacy(stage.value);
+    await servers.load();
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);
@@ -126,15 +132,16 @@ function startAgain(): void {
   window.location.reload();
 }
 
-/** Открывает окно каркаса, если его не заслонит вопрос старого кода. */
+/** Открывает окно каркаса, если навигация сейчас разрешена. */
 function open(name: "palette" | "settings"): void {
   if (ready.value && !locked.value) overlay.value = name;
 }
 
-/** Закрывает настройки и открывает окно паролей: оно пока в старом коде. */
-function openVault(): void {
-  overlay.value = null;
-  useLegacy().openVault();
+/** Вносит сохранённый сервер и закрывает форму. */
+function onServerSaved(result: ServerSaveResult, created: boolean, connect: boolean): void {
+  // Форма держит навигацию: вкладка откроется, только когда её уже нет.
+  servers.closeForm();
+  void nextTick(() => { workspace.serverSaved(result, created, connect); });
 }
 
 /** Клавиши каркаса. Перехватываются раньше, чем их увидит терминал. */
@@ -177,7 +184,7 @@ onBeforeUnmount(() => {
     <div class="workspace">
       <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="locked" />
       <main class="main">
-        <div v-show="!dock.visible || dock.mode !== 'maximized'" class="screen" :inert="blocked">
+        <div v-show="!dock.visible || dock.mode !== 'maximized'" class="screen">
           <StartupErrorScreen v-if="startupError" :error="startupError" />
           <div v-else-if="crash" class="boot" role="alert">
             <strong>{{ t("app.startFailed") }}</strong>
@@ -185,34 +192,30 @@ onBeforeUnmount(() => {
             <AppButton @click="startAgain">{{ t("app.retry") }}</AppButton>
           </div>
           <template v-else-if="ready">
-            <!-- Ошибка действия, начатого до перехода сюда: своего экрана у неё уже нет. -->
-            <p v-if="legacy.error" class="error" role="alert">
-              <span>{{ legacy.error }}</span>
-              <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" @click="useLegacy().dismissError()" />
-            </p>
             <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
             <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
             <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</p>
-            <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" />
-            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" />
+            <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="servers.openForm('edit', workspace.active.serverId)" />
+            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" />
           </template>
-          <div v-else-if="legacy.error" class="boot" role="alert">
-            <strong>{{ t("app.legacyFailed") }}</strong>
-            <span>{{ legacy.error }}</span>
-            <AppButton @click="useLegacy().reload()">{{ t("app.retry") }}</AppButton>
+          <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
+            <strong>{{ t("servers.failure.list") }}</strong>
+            <span>{{ listFailure.title }}</span>
+            <AppButton @click="servers.load()">{{ t("app.retry") }}</AppButton>
           </div>
           <p v-else class="boot" role="status">{{ t("app.loading") }}</p>
         </div>
-        <DockPanel v-if="ready" :inert="blocked" />
-        <!-- Узел старого кода. Он на месте всегда: в нём живут окна с вопросами. -->
-        <div ref="stage" class="stage" />
+        <DockPanel v-if="ready" />
       </main>
     </div>
     <!-- Не блокируется окнами: отменить операцию нужно и тогда, когда открыт редактор. -->
     <OperationBar v-if="ready" />
     <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" />
-    <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="openVault" />
+    <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
+    <VaultDialog v-if="overlay === 'vault'" @close="overlay = null" />
+    <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
     <ConfirmDialog />
+    <QuestionDialogs />
   </div>
 </template>
 
@@ -245,10 +248,6 @@ onBeforeUnmount(() => {
     scrollbar-color: var(--line-strong) transparent;
   }
 
-  .stage {
-    display: contents;
-  }
-
   .boot {
     display: flex;
     flex-direction: column;
@@ -257,20 +256,6 @@ onBeforeUnmount(() => {
     padding: 80px 24px;
     color: var(--muted);
     text-align: center;
-    overflow-wrap: anywhere;
-  }
-
-  .error {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin: 14px 14px 0;
-    padding: 8px 8px 8px 14px;
-    border: 1px solid var(--err);
-    border-radius: 8px;
-    background: var(--err-soft);
-    color: var(--err);
     overflow-wrap: anywhere;
   }
 

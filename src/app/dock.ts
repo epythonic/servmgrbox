@@ -11,7 +11,7 @@ import { sameSource, sourceName, sourceOf } from "@/features/logs/sources";
 import { useLogs } from "@/features/logs/store";
 import { useSettings } from "@/features/settings/store";
 import { useTerminals, type TerminalView } from "@/features/terminal/store";
-import { legacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import { i18n } from "@/shared/i18n";
 import type { SectionTarget, ToolId } from "@/shared/sections";
 import { confirmAction } from "@/shared/ui/confirm";
@@ -31,6 +31,7 @@ export const minDockHeight = 160;
 const defaultDockHeight = 300;
 
 export const useDock = defineStore("dock", () => {
+  const servers = useServers();
   const settings = useSettings();
   const terminals = useTerminals();
   const logs = useLogs();
@@ -86,7 +87,7 @@ export const useDock = defineStore("dock", () => {
 
   /** Имя сервера, как в его вкладке. */
   function serverName(serverId: string): string {
-    return legacy.value.servers.find(({ id }) => id === serverId)?.name ?? serverId;
+    return servers.nameOf(serverId);
   }
 
   /** Имя вкладки без сервера. */

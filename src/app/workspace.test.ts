@@ -2,24 +2,30 @@
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
 import { useProcesses } from "@/features/processes/store";
+import { useServers } from "@/features/servers/store";
 import { useServices } from "@/features/services/store";
 import { useTerminals } from "@/features/terminal/store";
 import { useTunnels } from "@/features/tunnels/store";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
-import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
+import { closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import { useDock } from "./dock";
+import { mayChange } from "./leaving";
+import { openQuestion, prompts, questionOpen } from "./questions";
+import { removeServer } from "./remove-server";
 import type { Operation } from "@/shared/lib/operation-queue";
 import { openConfirm } from "@/shared/ui/confirm";
 import { useWorkspace } from "./workspace";
 
 const backend = vi.hoisted(() => ({ getWorkspace: vi.fn(), saveWorkspace: vi.fn() }));
 vi.mock("@/shared/api/backend", () => backend);
+/** Бэкенд: отключение и удаление серверов. */
+const core = vi.hoisted(() => ({ invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>() }));
+vi.mock("@tauri-apps/api/core", () => core);
 /** Операции серверов: тест сам говорит, какая работа не закончена. */
 const queue = vi.hoisted(() => ({
   workOf: vi.fn<(serverId: string) => Operation[]>(() => []),
@@ -27,6 +33,7 @@ const queue = vi.hoisted(() => ({
   /** Подключение сеанса: тест сам говорит, чем оно кончится. */
   runOperation: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
   cancelRead: vi.fn<(slot: string) => void>(),
+  reportOutcome: vi.fn<(note: { message: string }) => void>(),
 }));
 vi.mock("@/shared/api/operations", () => queue);
 /** Терминалы: тест сам говорит, что в них работает. */
@@ -49,32 +56,14 @@ function server(id: string): ServerProfile {
   return { id, name: id, host: "", username: "", port: 22, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: "", updatedAt: "" };
 }
 
-/** Меняет часть состояния старого кода и ждёт, пока каркас его прочитает. */
-async function update(change: Partial<LegacyState>): Promise<void> {
-  publish({ ...legacy.value, ...change });
-  await nextTick();
-}
+/** Серверы, у которых попросили закрыть соединения. */
+const disconnected = (): unknown[] => core.invoke.mock.calls.filter(([command]) => command === "disconnect_server").map(([, args]) => args?.serverId);
 
 /** Ждёт, пока разойдутся обещания подключения и каркас их заметит. */
 async function settle(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0));
   await nextTick();
 }
-
-/** Окна старого кода; подключение он закрывает, как настоящий. */
-const commands = {
-  disconnect: vi.fn<LegacyCommands["disconnect"]>((serverId) => {
-    closeSession(serverId);
-    return Promise.resolve();
-  }),
-  addServer: vi.fn(),
-  editServer: vi.fn(),
-  duplicateServer: vi.fn(),
-  deleteServer: vi.fn(),
-  openVault: vi.fn(),
-  dismissError: vi.fn(),
-  reload: vi.fn(),
-} satisfies LegacyCommands;
 
 let current: ReturnType<typeof useWorkspace> | undefined;
 
@@ -95,14 +84,17 @@ describe("workspace", () => {
     // Разовые ответы прошлой проверки не должны достаться следующей.
     queue.runOperation.mockReset();
     queue.runOperation.mockImplementation((_command, args) => Promise.resolve({ serverId: args?.serverId, connectedAt: "now", capabilities: {} }));
-    closeAllSessions();
+    ["a", "b", "c"].forEach(closeSession);
+    core.invoke.mockReset();
+    core.invoke.mockResolvedValue(null);
     backend.saveWorkspace.mockResolvedValue(undefined);
     setActivePinia(createPinia());
-    connectLegacy(commands);
-    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), dialogOpen: false });
+    openQuestion.value = null;
+    useServers().list = ["a", "b", "c"].map(server);
+    useServers().ready = true;
   });
 
-  // Мост общий на все проверки: прежнее хранилище не должно на него отвечать.
+  // Вопросы и сеансы общие на все проверки: прежнее хранилище не должно на них отвечать.
   afterEach(() => { current?.$dispose(); });
 
   it("restores the tabs without connecting", async () => {
@@ -294,7 +286,7 @@ describe("workspace", () => {
     expect(workspace.active).toEqual({ serverId: "a", section: "overview" });
     expect(workspace.tabs.length).toBe(3);
     expect(queue.runOperation).not.toHaveBeenCalled();
-    expect(commands.disconnect).not.toHaveBeenCalled();
+    expect(disconnected()).toEqual([]);
     release();
     workspace.activate("b");
     expect(workspace.active?.serverId).toBe("b");
@@ -327,7 +319,8 @@ describe("workspace", () => {
   it("changes nothing while a question is open", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
-    await update({ dialogOpen: true });
+    void prompts.trustHostKey({ host: "b", port: 22, keyType: "", fingerprint: "" }, "b");
+    expect(questionOpen.value).toBe(true);
     vi.clearAllMocks();
     workspace.openSection("cron");
     workspace.activate("a");
@@ -337,19 +330,19 @@ describe("workspace", () => {
     expect(workspace.active).toEqual({ serverId: "b", section: "files" });
     expect(workspace.tabs.length).toBe(3);
     expect(queue.runOperation).not.toHaveBeenCalled();
-    expect(commands.disconnect).not.toHaveBeenCalled();
+    expect(disconnected()).toEqual([]);
   });
 
   it("closes the connection together with the tab and shows the neighbour", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
     await expect(workspace.closeTab("b")).resolves.toBe(true);
-    expect(commands.disconnect).toHaveBeenCalledWith("b");
+    expect(disconnected()).toContain("b");
     expect(workspace.activeId).toBe("c");
     await workspace.closeTab("c");
     await workspace.closeTab("a");
     expect(workspace.activeId).toBeNull();
-    expect(commands.disconnect).toHaveBeenCalledTimes(1);
+    expect(disconnected()).toHaveLength(1);
     expect(openConfirm.value).toBeNull();
   });
 
@@ -366,7 +359,7 @@ describe("workspace", () => {
     openConfirm.value?.answer(false);
     await expect(staying).resolves.toBe(false);
     expect(workspace.tabs.length).toBe(3);
-    expect(commands.disconnect).not.toHaveBeenCalled();
+    expect(disconnected()).toEqual([]);
     expect(queue.dropQueuedOperations).not.toHaveBeenCalled();
 
     const leaving = workspace.closeTab("b");
@@ -374,7 +367,7 @@ describe("workspace", () => {
     openConfirm.value?.answer(true);
     await expect(leaving).resolves.toBe(true);
     expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
-    expect(commands.disconnect).toHaveBeenCalledWith("b");
+    expect(disconnected()).toContain("b");
     expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["a", "c"]);
   });
 
@@ -396,7 +389,7 @@ describe("workspace", () => {
     await settle();
     openConfirm.value?.answer(true);
     await expect(leaving).resolves.toBe(true);
-    expect(commands.disconnect).toHaveBeenCalledWith("b");
+    expect(disconnected()).toContain("b");
     // Туннель другого сервера закрытию вкладки не мешает.
     await expect(workspace.closeTab("a")).resolves.toBe(true);
   });
@@ -416,12 +409,12 @@ describe("workspace", () => {
     await leaving;
     expect(workspace.shown).toBe("connect");
     expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
-    expect(commands.disconnect).toHaveBeenCalledWith("b");
+    expect(disconnected()).toContain("b");
   });
 
-  it("drops the queue of a server whose connection the old code closed", async () => {
-    await start(threeTabs);
-    reportConnectionClosed("c");
+  it("drops the queue of a server whose connection a saved change closed", async () => {
+    const workspace = await start(threeTabs);
+    workspace.serverSaved({ server: server("b"), invalidatedServerIds: ["b", "c"] }, false, false);
     expect(queue.dropQueuedOperations).toHaveBeenCalledWith("c");
   });
 
@@ -461,8 +454,9 @@ describe("workspace", () => {
     await settle();
     expect(workspace.shown).toBe("screen");
     expect(queue.runOperation.mock.calls.length).toBe(connects);
-    // Старый код что-то сообщил, пока показан экран: вкладка не закрывается.
-    await update({ error: "late" });
+    // Список серверов изменился, пока показан экран: вкладка не закрывается.
+    useServers().put({ ...server("c"), favorite: true });
+    await nextTick();
     expect(workspace.shown).toBe("screen");
   });
 
@@ -498,13 +492,15 @@ describe("workspace", () => {
     const workspace = await start({ tabs: [{ serverId: "a", section: "overview" }, { serverId: "b", section: "files" }], activeServerId: "a" });
     workspace.connect("a");
     await settle();
-    await update({ dialogOpen: true });
+    const asked = prompts.trustHostKey({ host: "b", port: 22, keyType: "", fingerprint: "" }, "b");
+    expect(questionOpen.value).toBe(true);
     vi.clearAllMocks();
     workspace.openSection("files");
     workspace.activate("b");
     expect(workspace.active).toEqual({ serverId: "a", section: "overview" });
     expect(workspace.shown).toBe("screen");
-    await update({ dialogOpen: false });
+    openQuestion.value?.answer(false);
+    await expect(asked).resolves.toBe(false);
     workspace.openSection("files");
     expect(workspace.active?.section).toBe("files");
   });
@@ -518,68 +514,107 @@ describe("workspace", () => {
     expect(sessionOf("a")).toBeNull();
   });
 
-  it("does not reconnect to a server whose connection the old code closed", async () => {
+  it("does not reconnect to a server whose settings have changed", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
     workspace.connect("c");
-    await nextTick();
+    await settle();
     vi.clearAllMocks();
-    reportConnectionClosed("b");
+    workspace.serverSaved({ server: { ...server("b"), host: "other" }, invalidatedServerIds: ["b"] }, false, false);
     workspace.activate("b");
     expect(workspace.shown).toBe("connect");
+    expect(sessionOf("b")).toBeNull();
     expect(queue.runOperation).not.toHaveBeenCalled();
-  });
-
-  it("leaves the failure of one server behind when another tab is shown", async () => {
-    const workspace = await start(threeTabs);
-    await update({ error: "No route to host" });
-    workspace.openSection("disk");
-    expect(commands.dismissError).not.toHaveBeenCalled();
+    // Имя и заметки соединений не касаются.
+    workspace.serverSaved({ server: { ...server("c"), notes: "other" }, invalidatedServerIds: [] }, false, false);
     workspace.activate("c");
-    expect(commands.dismissError).toHaveBeenCalledTimes(1);
+    expect(workspace.shown).toBe("screen");
   });
 
-  it("drops the tab of a deleted server", async () => {
-    const workspace = await start(threeTabs);
-    await update({ servers: ["a", "c"].map(server) });
-    expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["a", "c"]);
-    expect(workspace.activeId).toBe("c");
-  });
-
-  it("connects again when a connected server is saved with a test", async () => {
+  it("connects again when a connected server is saved with a connection", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
-    await nextTick();
-    // Сохранение закрыло прежнее подключение, и тут же пользователь просит новое: оно ещё не готово.
-    closeSession("b");
-    reportConnectionClosed("b");
-    reportServerSaved({ serverId: "b", created: false, connect: true });
+    await settle();
+    workspace.serverSaved({ server: server("b"), invalidatedServerIds: ["b"] }, false, true);
     await settle();
     expect(workspace.shown).toBe("screen");
     expect(sessionOf("b")?.state).toBe("connected");
   });
 
-  it("keeps the neighbour connected when the server of the shown tab is deleted", async () => {
+  it("shows a new server without connecting and connects when asked to", async () => {
+    const workspace = await start();
+    workspace.serverSaved({ server: server("d"), invalidatedServerIds: [] }, true, false);
+    expect(workspace.activeServer?.id).toBe("d");
+    expect(queue.runOperation).not.toHaveBeenCalled();
+    workspace.serverSaved({ server: server("b"), invalidatedServerIds: [] }, false, false);
+    expect(workspace.tabs.length).toBe(1);
+    workspace.serverSaved({ server: server("b"), invalidatedServerIds: [] }, false, true);
+    await settle();
+    expect(workspace.shown).toBe("screen");
+    expect(sessionOf("b")?.state).toBe("connected");
+  });
+
+  it("asks once about the work on every server a change would disconnect", async () => {
+    await start(threeTabs);
+    queue.workOf.mockImplementation((serverId) => (serverId === "b" ? [work("upload_path", "running", "site.tar")] : []));
+    useTunnels().apply({ id: "db-tunnel", serverId: "a", revision: 1, state: { status: "running", since: 0, connections: 2, listens: null, narrowed: false, lastRefusal: null } });
+    const asked = mayChange(["a", "b"]);
+    await settle();
+    const text = openConfirm.value?.text.join(" ") ?? "";
+    expect(text).toContain("site.tar (b)");
+    expect(text).toContain("db-tunnel (a)");
+    openConfirm.value?.answer(false);
+    await expect(asked).resolves.toBe(false);
+    // Отказ ничего не отменил, а без работы вопроса нет.
+    expect(queue.dropQueuedOperations).not.toHaveBeenCalled();
+    await expect(mayChange(["c"])).resolves.toBe(true);
+    await expect(mayChange([])).resolves.toBe(true);
+  });
+
+  it("deletes a server after one question that names what goes with it", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("c");
     workspace.connect("b");
     await settle();
-    await update({ servers: ["a", "c"].map(server) });
+    useServers().put({ ...server("a"), jumpHostId: "b" });
+    queue.workOf.mockImplementation((serverId) => (serverId === "a" ? [{ ...work("upload_path", "running", "site.tar"), serverId }] : []));
+    core.invoke.mockImplementation((command) => Promise.resolve({
+      get_server_delete_effect: ["b", "a"],
+      get_credential_status: { configured: true, unlocked: false },
+      delete_server: { invalidatedServerIds: ["b", "a"], secretsErased: false },
+    }[command] ?? null));
+    const staying = removeServer("b");
+    await settle();
+    expect(openConfirm.value).toMatchObject({ danger: true });
+    expect(openConfirm.value?.text).toHaveLength(5);
+    expect(openConfirm.value?.text.join(" ")).toContain("site.tar (a)");
+    openConfirm.value?.answer(false);
+    await staying;
+    expect(core.invoke).not.toHaveBeenCalledWith("delete_server", expect.anything());
+    const leaving = removeServer("b");
+    await settle();
+    openConfirm.value?.answer(true);
+    await leaving;
+    await nextTick();
+    expect(core.invoke).toHaveBeenCalledWith("delete_server", { serverId: "b" });
+    expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["a", "c"]);
+    expect(useServers().find("a")?.jumpHostId).toBeUndefined();
+    // Соседняя вкладка осталась подключённой.
     expect(workspace.activeId).toBe("c");
     expect(workspace.shown).toBe("screen");
   });
 
-  it("shows a new server without connecting and connects after a test", async () => {
-    const workspace = await start();
-    reportServerSaved({ serverId: "a", created: true, connect: false });
-    expect(workspace.activeId).toBe("a");
-    expect(queue.runOperation).not.toHaveBeenCalled();
-    reportServerSaved({ serverId: "b", created: false, connect: false });
-    expect(workspace.tabs.length).toBe(1);
-    reportServerSaved({ serverId: "b", created: false, connect: true });
+  it("reports a deletion that failed and keeps the server", async () => {
+    const workspace = await start(threeTabs);
+    core.invoke.mockImplementation((command) => (command === "delete_server"
+      ? Promise.reject(Object.assign(new Error("refused"), { kind: "serverFailed", reason: "notWritten", field: null, detail: "disk full" }))
+      : Promise.resolve(command === "get_credential_status" ? { configured: false, unlocked: false } : ["b"])));
+    const removing = removeServer("b");
     await settle();
-    expect(workspace.shown).toBe("screen");
-    expect(sessionOf("b")?.state).toBe("connected");
+    openConfirm.value?.answer(true);
+    await removing;
+    expect(queue.reportOutcome.mock.calls[0]?.[0].message).toContain("disk full");
+    expect(workspace.tabs).toHaveLength(3);
   });
 
   it("moves tabs and saves the result", async () => {

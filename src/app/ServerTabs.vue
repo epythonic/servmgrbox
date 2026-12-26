@@ -5,7 +5,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { legacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import { isConnected } from "@/shared/api/sessions";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
@@ -16,11 +16,12 @@ const dragThreshold = 6;
 
 const { t } = useI18n();
 const workspace = useWorkspace();
+const servers = useServers();
 const list = useTemplateRef("list");
 
 const tabs = computed(() =>
   workspace.tabs.flatMap(({ serverId }) => {
-    const server = legacy.value.servers.find((item) => item.id === serverId);
+    const server = servers.find(serverId);
     return server ? [{ id: serverId, name: server.name, group: server.groupName ?? "", connected: isConnected(serverId) }] : [];
   }),
 );

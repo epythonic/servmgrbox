@@ -1,37 +1,64 @@
 <!--
   Окно поверх каркаса. Пока оно на экране, остальное недоступно: фокус
-  удерживает сам элемент <dialog>, он же закрывается по Escape. Показано всё
-  время, пока существует, поэтому снаружи им управляет `v-if`.
+  удерживает сам элемент <dialog>. Показано всё время, пока существует, поэтому
+  снаружи им управляет `v-if`. Окна ложатся друг на друга: вопрос операции
+  встаёт поверх формы, и форма под ним остаётся как была.
 
-  Исключение — вопрос операции (мастер-пароль, ключ сервера): его показывает
-  другой слой, и это окно заслонило бы его. На время вопроса окно прячется,
-  а потом возвращается с тем же содержимым.
+  Escape перехватывается на нажатии, а не на событии `cancel`: второе нажатие
+  подряд WebKit отменить не даёт, и окно закрылось бы вместе с набранным.
 -->
-<script setup lang="ts">
-import { onMounted, useTemplateRef, watch } from "vue";
-import { questionOpen } from "../lib/open-questions";
+<script lang="ts">
+/** Открытые окна снизу вверх: Escape достаётся только верхнему. */
+const opened: symbol[] = [];
+</script>
 
-defineProps<{ label: string }>();
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, useTemplateRef } from "vue";
+
+const { sticky = false } = defineProps<{
+  label: string;
+  /** Щелчок мимо окна его не закрывает: в нём набранное или вопрос, на который нужен ответ. */
+  sticky?: boolean;
+}>();
 const emit = defineEmits<{ close: [] }>();
 const dialog = useTemplateRef("dialog");
+const self = Symbol("dialog");
+let leaving = false;
 
 onMounted(() => {
-  if (!questionOpen.value) dialog.value?.showModal();
+  opened.push(self);
+  dialog.value?.showModal();
+  window.addEventListener("keydown", onKeydown);
 });
 
-watch(questionOpen, (asking) => {
-  if (asking) dialog.value?.close();
-  else if (!dialog.value?.open) dialog.value?.showModal();
+onBeforeUnmount(() => {
+  leaving = true;
+  opened.splice(opened.indexOf(self), 1);
+  window.removeEventListener("keydown", onKeydown);
+  // Закрытие, а не только удаление, возвращает фокус туда, где он был.
+  dialog.value?.close();
 });
+
+/** Просит закрыть окно по Escape, если клавишу не забрал элемент внутри. */
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || opened.at(-1) !== self) return;
+  event.preventDefault();
+  emit("close");
+}
+
+/** Браузер закрыл окно сам: решать это может только тот, кто его открыл. */
+function reopen(): void {
+  if (!leaving) dialog.value?.showModal();
+}
 
 /** Щелчок по затемнению приходит самому <dialog>, а по содержимому — его потомкам. */
 function closeFromBackdrop(event: MouseEvent): void {
-  if (event.target === dialog.value) emit("close");
+  if (!sticky && event.target === dialog.value) emit("close");
 }
 </script>
 
 <template>
-  <dialog ref="dialog" class="modal-dialog" :aria-label="label" @cancel.prevent="emit('close')" @mousedown="closeFromBackdrop">
+  <dialog ref="dialog" class="modal-dialog" :aria-label="label" @cancel.prevent="emit('close')" @close="reopen" @mousedown="closeFromBackdrop">
     <div class="body">
       <slot />
     </div>

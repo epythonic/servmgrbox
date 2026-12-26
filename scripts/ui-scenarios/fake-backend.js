@@ -153,6 +153,12 @@
     startupError: null,
     /** Хранилище паролей заперто: команды к серверам отвечают просьбой о мастер-пароле. */
     locked: false,
+    /** Хранилище паролей: есть ли файл и какой мастер-пароль; `null` — подойдёт любой. */
+    vault: { configured: true, setUp: false, password: null },
+    /** Какие секреты сохранены у сервера. */
+    secrets: {},
+    /** Что есть в `~/.ssh` этого компьютера и что за файлы по этим путям. */
+    ssh: { sources: { keys: [], entries: [] }, files: {} },
     /** Команды, которые сейчас выполняются; задержанные сценарием не считаются. */
     running: 0,
     /** Событие Tauri, ближайшая подписка на которое завершится ошибкой. */
@@ -471,6 +477,26 @@
     },
     /** Проектов Compose нет ни среди контейнеров, ни на диске. */
     noCompose: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "compose" }], activeServerId: "s1" }; },
+    /** Три сервера, третий ходит через второй; в `~/.ssh` есть ключи и настройки. */
+    servers: () => {
+      fake.settings.language = "ru";
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Inner", host: "10.0.0.3", port: 22, jumpHostId: "s2", groupName: "Home", tags: ["db"], notes: "first line" });
+      fake.secrets = { s1: { password: true, sudoPassword: true } };
+      const entry = (alias, change) => ({ alias, host: alias, username: null, port: 22, keyPath: null, jump: null, partial: false, ...change });
+      fake.ssh = {
+        sources: {
+          keys: [{ path: "/home/u/.ssh/id_ed25519", name: "id_ed25519", algorithm: "ssh-ed25519", encrypted: true }],
+          entries: [
+            entry("web", { host: "10.0.0.9", username: "anna", port: 2200, keyPath: "/home/u/.ssh/id_ed25519" }),
+            entry("inside", { partial: true, jump: { name: "bastion", host: "bastion.example", username: null, port: 22, several: true } }),
+            entry("nested", { jump: { name: "other", host: "localhost", username: "root", port: 2222, several: false } }),
+          ],
+        },
+        files: { "/home/u/.ssh/id_ed25519": { state: "encrypted", algorithm: "ssh-ed25519" }, "/home/u/.ssh/id_ed25519.pub": { state: "publicKey" } },
+      };
+    },
+    /** Список серверов с первого раза не читается. */
+    listFails: () => { fake.next.list_servers = () => { throw { kind: "message", message: "Could not read servers: database is locked" }; }; },
     bareContainers: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }], activeServerId: "s1" }; },
     bareFiles: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "files" }], activeServerId: "s1" }; },
   };
@@ -691,6 +717,14 @@
       ...change,
     },
   });
+  /** Состояние хранилища паролей. */
+  fake.vaultStatus = () => ({ configured: fake.vault.configured, unlocked: !fake.locked && (fake.vault.configured || fake.vault.setUp) });
+  /** Сервер и все, кто подключается через него. */
+  fake.routedThrough = (serverId) => {
+    const affected = [serverId];
+    for (const id of affected) affected.push(...fake.servers.filter((server) => server.jumpHostId === id && !affected.includes(server.id)).map((server) => server.id));
+    return affected;
+  };
   // Начальное состояние собирается помощниками, поэтому задаётся после них.
   seeds[new URLSearchParams(location.search).get("seed")]?.();
 
@@ -702,17 +736,57 @@
     get_settings: () => structuredClone(fake.settings),
     save_settings: ({ settings }) => { fake.settings = structuredClone(settings); return null; },
     list_servers: () => structuredClone(fake.servers),
-    read_ssh_sources: () => ({ keys: [], entries: [] }),
-    // Как настоящий бэкенд: изменённый сервер теряет подключение.
-    save_server: ({ draft }) => {
+    read_ssh_sources: () => structuredClone(fake.ssh.sources),
+    inspect_private_key: ({ path }) => ({ state: "missing", algorithm: null, ...fake.ssh.files[path] }),
+    get_saved_secrets: ({ serverId }) => (fake.locked ? null : { password: false, keyPassphrase: false, sudoPassword: false, ...fake.secrets[serverId] }),
+    get_server_change_effect: ({ draft }) => {
       const known = fake.servers.find((server) => server.id === draft.id);
-      const server = { ...(known ?? { id: `s${fake.servers.length + 1}`, createdAt: now }), ...draft, updatedAt: now };
-      if (known) Object.assign(known, server);
-      else fake.servers.push(server);
-      return { server: structuredClone(server), invalidatedServerIds: known ? [server.id] : [] };
+      const secret = draft.secrets[draft.authMethod === "password" ? "password" : "keyPassphrase"];
+      const same = known && ["host", "port", "username", "authMethod", "keyPath", "jumpHostId"].every((name) => (known[name] ?? "") === (draft[name] ?? ""));
+      return !known || (same && secret.kind === "keep") ? [] : fake.routedThrough(draft.id);
     },
-    get_credential_status: () => ({ configured: true, unlocked: !fake.locked }),
-    unlock_credentials: () => { fake.locked = false; return { configured: true, unlocked: true }; },
+    get_server_delete_effect: ({ serverId }) => fake.routedThrough(serverId),
+    // Как настоящий бэкенд: всё или ничего, а соединения закрывает только то, от чего они зависят.
+    save_server: ({ draft }) => {
+      const invalidatedServerIds = handlers.get_server_change_effect({ draft });
+      const { secrets, secretsFrom, isNew, ...fields } = draft;
+      const kept = Object.values(secrets).every(({ kind }) => kind === "keep");
+      if (!kept || (secretsFrom && fake.vault.configured)) {
+        if (!fake.vault.configured && !fake.vault.setUp) throw { kind: "masterPasswordSetupRequired", message: "Create a master password" };
+        if (fake.locked) throw { kind: "masterPasswordRequired", message: "Unlock the credential vault" };
+        const saved = { ...fake.secrets[secretsFrom ?? draft.id] };
+        for (const [name, change] of Object.entries(secrets)) if (change.kind !== "keep") saved[name] = change.kind === "set";
+        fake.secrets[draft.id] = saved;
+        fake.vault.configured = true;
+      }
+      const known = fake.servers.find((server) => server.id === draft.id);
+      const server = { ...(known ?? { createdAt: now }), ...fields, updatedAt: now };
+      if (known) Object.assign(known, server);
+      else if (isNew) fake.servers.push(server);
+      return { server: structuredClone(server), invalidatedServerIds };
+    },
+    delete_server: ({ serverId }) => {
+      const invalidatedServerIds = fake.routedThrough(serverId);
+      fake.servers = fake.servers.filter((server) => server.id !== serverId);
+      if (!fake.locked) delete fake.secrets[serverId];
+      return { invalidatedServerIds, secretsErased: !fake.locked };
+    },
+    get_credential_status: () => fake.vaultStatus(),
+    unlock_credentials: ({ masterPassword }) => {
+      if (fake.vault.configured && fake.vault.password && masterPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };
+      fake.vault.password ??= masterPassword;
+      fake.vault.setUp = true;
+      fake.locked = false;
+      return fake.vaultStatus();
+    },
+    lock_credentials: () => { fake.locked = fake.vault.configured; fake.vault.setUp = false; return fake.vaultStatus(); },
+    change_master_password: ({ currentPassword, newPassword }) => {
+      if (fake.vault.password && currentPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };
+      fake.vault.password = newPassword;
+      fake.locked = false;
+      return fake.vaultStatus();
+    },
+    reset_credentials: () => { fake.vault = { configured: false, setUp: false, password: null }; fake.secrets = {}; fake.locked = false; return fake.vaultStatus(); },
     connect_server: ({ serverId }) => ({ serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) }),
     disconnect_server: () => null,
     cancel_operation: () => null,

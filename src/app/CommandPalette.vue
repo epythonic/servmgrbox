@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { legacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import { capabilitiesOf } from "@/shared/api/sessions";
 import { groupOf } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
@@ -14,13 +14,14 @@ import { useWorkspace } from "./workspace";
 const emit = defineEmits<{ close: []; settings: [] }>();
 const { t } = useI18n();
 const workspace = useWorkspace();
+const servers = useServers();
 const query = ref("");
 const listId = useId();
 const list = useTemplateRef("list");
 
 const groups = computed(() => {
   const current = workspace.activeServer;
-  return searchPalette(query.value, { servers: legacy.value.servers, current, capabilities: current ? capabilitiesOf(current.id) : null });
+  return searchPalette(query.value, { servers: servers.list, current, capabilities: current ? capabilitiesOf(current.id) : null });
 });
 
 /** Можно ли выбрать строку. */

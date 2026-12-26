@@ -1,8 +1,5 @@
-/*
- * Порядок слоёв и переменные обеих тем. Слой `base` стоит раньше `legacy`:
- * общие правила для кнопок и заголовков не должны менять старые экраны.
- */
-@layer vendor, base, legacy, components;
+/* Порядок слоёв и переменные обеих тем. */
+@layer vendor, base, components;
 
 :root {
   color-scheme: light;

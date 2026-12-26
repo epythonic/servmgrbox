@@ -6,7 +6,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useSettings } from "@/features/settings/store";
-import { useLegacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import type { ServerProfile } from "@/shared/api/models";
 import { capabilitiesOf, isConnected } from "@/shared/api/sessions";
 import { groupOf, missingRequirement, navigation, sections, type SectionId } from "@/shared/sections";
@@ -22,6 +22,7 @@ const { server, section } = defineProps<{ server: ServerProfile; section: Sectio
 const { t } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
+const servers = useServers();
 const dock = useDock();
 /** Сколько терминалов и журналов этого сервера открыто в нижней панели. */
 const opened = computed(() => ({ terminal: dock.countOf(server.id, "terminal"), logs: dock.countOf(server.id, "logs") }));
@@ -58,7 +59,7 @@ function run(action: ServerAction): void {
   if (action === "connect") workspace.connect(server.id);
   else if (action === "disconnect") void workspace.disconnect(server.id);
   else if (action === "close") void workspace.closeTab(server.id);
-  else useLegacy().editServer(server.id);
+  else servers.openForm("edit", server.id);
 }
 
 /** Разделы группы для всплывающего меню узкого вида. */

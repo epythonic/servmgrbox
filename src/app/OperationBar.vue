@@ -6,12 +6,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { legacy } from "@/legacy/bridge";
 import { operations } from "@/shared/api/operations";
 import { formatElapsed } from "@/shared/lib/format-duration";
 import OperationList from "./OperationList.vue";
 import { useDock } from "./dock";
 import { useClock, useOperationSummary, useOperationTexts } from "./operations";
+import { questionOpen } from "./questions";
 
 const { t } = useI18n();
 const { titleOf, serverName, cancel } = useOperationTexts();
@@ -40,7 +40,7 @@ async function closeList(): Promise<void> {
 }
 
 // Окно с вопросом важнее списка: список не должен его заслонять. Открыть его снова можно.
-watch(() => legacy.value.dialogOpen, (blocked) => { if (blocked) listOpen.value = false; });
+watch(questionOpen, (blocked) => { if (blocked) listOpen.value = false; });
 // Показывать пустой список незачем.
 watch(() => operations.value.active.length + operations.value.results.length, (count) => { if (!count) listOpen.value = false; });
 </script>

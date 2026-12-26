@@ -1,31 +1,31 @@
-<!-- Список сохранённых серверов. Показан, когда вкладок нет или нажат «+». Формы и вопросы пока открывает старый код. -->
+<!-- Список сохранённых серверов. Показан, когда вкладок нет или нажат «+». -->
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { legacy, useLegacy } from "@/legacy/bridge";
 import { isConnected } from "@/shared/api/sessions";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
 import { groupServers } from "./grouping";
+import { useServers } from "./store";
 
 defineProps<{ openIds: readonly string[] }>();
-const emit = defineEmits<{ open: [serverId: string] }>();
+const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string] }>();
 const { t } = useI18n();
 const query = ref("");
-const servers = computed(() => legacy.value.servers);
-const groups = computed(() => groupServers(servers.value, query.value));
+const servers = useServers();
+const groups = computed(() => groupServers(servers.list, query.value));
 </script>
 
 <template>
   <section class="server-list" aria-labelledby="server-list-title">
     <header>
       <h1 id="server-list-title">{{ t("servers.title") }}</h1>
-      <span v-if="servers.length" class="count">{{ t("servers.count", { count: servers.length }, servers.length) }}</span>
-      <AppButton variant="primary" icon="plus" class="add" data-shell="add-server" @click="useLegacy().addServer()">{{ t("servers.add") }}</AppButton>
+      <span v-if="servers.list.length" class="count">{{ t("servers.count", { count: servers.list.length }, servers.list.length) }}</span>
+      <AppButton variant="primary" icon="plus" class="add" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
     </header>
 
-    <div v-if="!servers.length" class="empty">
+    <div v-if="!servers.list.length" class="empty">
       <h2>{{ t("servers.emptyTitle") }}</h2>
       <p>{{ t("servers.emptyText") }}</p>
     </div>
@@ -52,9 +52,9 @@ const groups = computed(() => groupServers(servers.value, query.value));
                 <span v-if="openIds.includes(server.id)" class="tag open-tag">{{ t("servers.open") }}</span>
               </span>
             </button>
-            <AppButton variant="quiet" icon="edit" data-server-action="edit" :label="t('servers.edit', { name: server.name })" @click="useLegacy().editServer(server.id)" />
-            <AppButton variant="quiet" icon="copy" data-server-action="duplicate" :label="t('servers.duplicate', { name: server.name })" @click="useLegacy().duplicateServer(server.id)" />
-            <AppButton variant="quiet" icon="trash" data-server-action="delete" :label="t('servers.delete', { name: server.name })" @click="useLegacy().deleteServer(server.id)" />
+            <AppButton variant="quiet" icon="edit" data-server-action="edit" :label="t('servers.edit', { name: server.name })" @click="servers.openForm('edit', server.id)" />
+            <AppButton variant="quiet" icon="copy" data-server-action="duplicate" :label="t('servers.duplicate', { name: server.name })" @click="servers.openForm('copy', server.id)" />
+            <AppButton variant="quiet" icon="trash" data-server-action="delete" :label="t('servers.delete', { name: server.name })" @click="emit('remove', server.id)" />
           </li>
         </ul>
       </section>

@@ -3,7 +3,7 @@
  *
  * «Терминал» и «Журналы» — разделы без места: они открывают вкладку нижней
  * панели (`dock.ts`), а раздел вкладки сервера остаётся прежним. Пока открыт
- * вопрос старого кода, ни вкладка, ни раздел не меняются.
+ * вопрос операции, ни вкладка, ни раздел не меняются.
  */
 import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
@@ -13,19 +13,20 @@ import { usePackages } from "@/features/packages/store";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
-import { legacy, onConnectionClosed, onServerSaved, useLegacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
-import type { ServerProfile } from "@/shared/api/models";
+import type { ServerDeleteResult, ServerProfile, ServerSaveResult } from "@/shared/api/models";
 import { navigationHeld } from "@/shared/lib/navigation-lock";
-import { dropQueuedOperations, workOf } from "@/shared/api/operations";
-import { openSession, sessionOf } from "@/shared/api/sessions";
+import { dropQueuedOperations, reportOutcome } from "@/shared/api/operations";
+import { closeSession, disconnectSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { i18n } from "@/shared/i18n";
-import { isRemoteCommand } from "@/shared/lib/operation-queue";
-import { confirmAction } from "@/shared/ui/confirm";
+import { errorText } from "@/shared/lib/error-text";
 import { createLatestSaver } from "@/shared/lib/latest-saver";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
 import { defaultSection, isScreenId, isTool, type ScreenId, type SectionId, type SectionTarget, type ToolId } from "@/shared/sections";
 import { useDock } from "./dock";
+import { mayLeave } from "./leaving";
+import { questionOpen } from "./questions";
 
 /**
  * Что показано в рабочей области:
@@ -45,6 +46,7 @@ export interface ServerTab {
 
 export const useWorkspace = defineStore("workspace", () => {
   const dock = useDock();
+  const servers = useServers();
   const tabs = ref<ServerTab[]>([]);
   /** Сервер выбранной вкладки; `null` — показан список серверов. */
   const activeId = ref<string | null>(null);
@@ -64,14 +66,14 @@ export const useWorkspace = defineStore("workspace", () => {
     return sessionOf(active.value.serverId)?.state === "connected" ? "screen" : "connecting";
   });
   /** Сервер выбранной вкладки. */
-  const activeServer = computed<ServerProfile | null>(() => legacy.value.servers.find((server) => server.id === activeId.value) ?? null);
+  const activeServer = computed<ServerProfile | null>(() => servers.find(activeId.value));
 
   /**
-   * Запрещена ли навигация: открыт вопрос старого кода или окно экрана
-   * каркаса с несохранённым или незавершённым.
+   * Запрещена ли навигация: открыт вопрос операции или окно с несохранённым
+   * или незавершённым.
    */
   function locked(): boolean {
-    return legacy.value.dialogOpen || navigationHeld.value;
+    return questionOpen.value || navigationHeld.value;
   }
 
   /** Добавляет или убирает сервер из числа открытых. */
@@ -90,8 +92,6 @@ export const useWorkspace = defineStore("workspace", () => {
    */
   function go(serverId: string | null, section?: ScreenId, inside?: SectionTarget): boolean {
     if (locked()) return false;
-    // Причина сбоя относится к серверу, с которого уходят: над другим она вводит в заблуждение.
-    if (serverId !== activeId.value && legacy.value.error) useLegacy().dismissError();
     const tab = tabs.value.find((item) => item.serverId === serverId);
     const target = section ?? tab?.section ?? defaultSection;
     const connected = serverId !== null && opened.value.has(serverId);
@@ -180,7 +180,7 @@ export const useWorkspace = defineStore("workspace", () => {
 
   /** Открывает ещё один терминал на сервере: из панели, рядом с открытым окном экрана тоже. */
   async function openTerminal(serverId: string): Promise<void> {
-    if (legacy.value.dialogOpen) return;
+    if (questionOpen.value) return;
     setOpened(serverId, true);
     try {
       await openSession(serverId);
@@ -201,56 +201,55 @@ export const useWorkspace = defineStore("workspace", () => {
     if (!go(neighbour)) activeId.value = null;
   }
 
-  /**
-   * Спрашивает, можно ли расстаться с сервером, на котором есть действия или
-   * передачи, туннели или программы в терминалах. После согласия ожидающие
-   * операции отменяются как не начатые, а идущая доходит до конца на своём
-   * соединении: обрывать её нельзя.
-   * `false` — пользователь остался.
-   */
+  /** Спрашивает о незаконченной работе сервера; после согласия то, что ждёт очереди, не начнётся. */
   async function leaveWork(serverId: string, confirmLabel: string): Promise<boolean> {
-    // Ответ терминалов идёт до двух секунд, и за это время могли начать новое
-    // действие: остальное смотрят после него.
-    const programs = await dock.losses((view) => view.serverId === serverId);
-    const work = workOf(serverId);
-    // Отключение остановит туннели, а ими могут пользоваться другие программы.
-    const tunnels = useTunnels().activeOf(serverId);
-    if (!work.length && !tunnels.length && !programs.length) return true;
-    const { t } = i18n.global;
-    const names = (state: "running" | "queued"): string => work
-      .filter((operation) => operation.state === state)
-      .map(({ command, subject }) => {
-        const name = isRemoteCommand(command) ? t(`operations.names.${command}`) : command;
-        return subject ? `${name} · ${subject}` : name;
-      })
-      .join(", ");
-    const [running, queued] = [names("running"), names("queued")];
-    const agreed = await confirmAction({
-      title: t(work.length || programs.length ? "operations.confirmLeave.title" : "operations.confirmLeave.tunnelsTitle", { server: activeServerName(serverId) }),
-      text: [
-        ...(running ? [t("operations.confirmLeave.running", { names: running })] : []),
-        ...(queued ? [t("operations.confirmLeave.queued", { names: queued })] : []),
-        ...(tunnels.length ? [t("operations.confirmLeave.tunnels", { names: tunnels.join(", ") }, tunnels.length)] : []),
-        ...programs,
-        ...(work.length ? [t("operations.confirmLeave.text")] : []),
-      ],
-      confirmLabel,
-      cancelLabel: t("operations.confirmLeave.stay"),
-    });
+    const agreed = await mayLeave(serverId, confirmLabel);
     if (agreed) dropQueuedOperations(serverId);
     return agreed;
   }
 
-  /** Имя сервера для вопроса. */
-  function activeServerName(serverId: string): string {
-    return legacy.value.servers.find((server) => server.id === serverId)?.name ?? serverId;
+  /** Просит бэкенд закрыть соединения сервера. Сбой попадает в список операций: спрашивать о нём некого. */
+  async function closeConnections(serverId: string): Promise<void> {
+    try {
+      await disconnectSession(serverId);
+    } catch (error) {
+      reportOutcome({ serverId, message: errorText(error), failed: true });
+    }
+  }
+
+  /**
+   * Соединения сервера закрыл бэкенд: сервер изменили или убрали промежуточный.
+   * Снова подключаться без просьбы нельзя, а ожидающие операции подключились бы
+   * сами, поэтому они не начнутся.
+   */
+  function connectionClosed(serverId: string): void {
+    closeSession(serverId);
+    setOpened(serverId, false);
+    dropQueuedOperations(serverId);
+  }
+
+  /**
+   * Сервер сохранён в форме. Новый получает вкладку, а подключаются к нему,
+   * только если об этом просили.
+   */
+  function serverSaved(result: ServerSaveResult, created: boolean, wanted: boolean): void {
+    servers.put(result.server);
+    result.invalidatedServerIds.forEach(connectionClosed);
+    if (wanted) connect(result.server.id);
+    else if (created) openTab(result.server.id);
+  }
+
+  /** Сервер удалён: его вкладка закроется, а соединений у тех, кто ходил через него, больше нет. */
+  function serverDeleted(serverId: string, result: ServerDeleteResult): void {
+    result.invalidatedServerIds.forEach(connectionClosed);
+    servers.drop(serverId);
   }
 
   /** Закрывает вкладку вместе с подключением, терминалами и журналами сервера. `false` — вкладка осталась. */
   async function closeTab(serverId: string): Promise<boolean> {
     if (locked()) return false;
     if (!(await leaveWork(serverId, i18n.global.t("operations.confirmLeave.closeTab")))) return false;
-    // Пока пользователь отвечал, могло открыться окно старого кода.
+    // Пока пользователь отвечал, мог прийти вопрос операции.
     if (locked()) return false;
     const wasOpened = opened.value.has(serverId);
     dock.closeServer(serverId);
@@ -258,7 +257,7 @@ export const useWorkspace = defineStore("workspace", () => {
     setOpened(serverId, false);
     // Сеанс экрана мог закрыться сам, а туннели пережили его: без вкладки их
     // некому было бы остановить.
-    if (wasOpened || useTunnels().activeOf(serverId).length) void useLegacy().disconnect(serverId);
+    if (wasOpened || useTunnels().activeOf(serverId).length) void closeConnections(serverId);
     return true;
   }
 
@@ -268,7 +267,7 @@ export const useWorkspace = defineStore("workspace", () => {
     if (!(await leaveWork(serverId, i18n.global.t("operations.confirmLeave.disconnect"))) || locked()) return;
     setOpened(serverId, false);
     dock.closeServer(serverId);
-    void useLegacy().disconnect(serverId);
+    void closeConnections(serverId);
   }
 
   /** Ставит вкладку на другое место. */
@@ -280,11 +279,11 @@ export const useWorkspace = defineStore("workspace", () => {
     if (tab) tabs.value.splice(target, 0, tab);
   }
 
-  /** Убирает вкладки серверов, которых больше нет: сервер удаляют в старом коде. */
+  /** Убирает вкладки серверов, которых больше нет. */
   function follow(): void {
-    if (!legacy.value.ready) return;
+    if (!servers.ready) return;
     for (const { serverId } of [...tabs.value]) {
-      if (legacy.value.servers.some((server) => server.id === serverId)) continue;
+      if (servers.find(serverId)) continue;
       setOpened(serverId, false);
       dock.closeServer(serverId);
       removeTab(serverId);
@@ -292,7 +291,7 @@ export const useWorkspace = defineStore("workspace", () => {
   }
 
   const save = createLatestSaver(saveWorkspace, reportSaveFailure);
-  watch(legacy, () => { if (restored.value) follow(); });
+  watch(() => servers.list, () => { if (restored.value) follow(); });
   // Открытый сервер — это сервер, сеанс которого открыт или открывается. Сбой
   // подключения и отказ пользователя снимают отметку «открыт», даже если он
   // уже на другой вкладке: вернувшись, он увидит карточку с причиной, а новая
@@ -311,27 +310,16 @@ export const useWorkspace = defineStore("workspace", () => {
 
   /**
    * Возвращает вкладки прошлого запуска. Подключений при этом нет. Вызывается
-   * после загрузки старого кода.
+   * после чтения списка серверов.
    */
   async function restore(): Promise<void> {
     const stored = await getWorkspace();
     tabs.value = stored.tabs.map(({ serverId, section }) => ({ serverId, section: isScreenId(section) ? section : defaultSection }));
     activeId.value = tabs.value.some((tab) => tab.serverId === stored.activeServerId) ? stored.activeServerId : null;
-    onServerSaved(({ serverId, created, connect: wanted }) => {
-      if (wanted) connect(serverId);
-      else if (created) openTab(serverId);
-    });
-    // Подключение закрыто: сервер изменили, сменили мастер-пароль или убрали
-    // промежуточный сервер. Снова подключаться без просьбы нельзя.
-    // Ожидающие операции этого сервера открыли бы подключение заново, поэтому они не начнутся.
-    onConnectionClosed((serverId) => {
-      setOpened(serverId, false);
-      dropQueuedOperations(serverId);
-    });
     // Прочитанное состояние не нужно тут же записывать обратно.
     await nextTick();
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openTool, openTerminal, closeTab, disconnect, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openTool, openTerminal, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
 });

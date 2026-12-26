@@ -83,7 +83,7 @@ describe("sessions", () => {
   });
 
   it("forget what the server has when the session is closed", async () => {
-    const { openSession, closeSession, closeAllSessions, sessionOf, capabilitiesOf } = await load();
+    const { openSession, closeSession, sessionOf, capabilitiesOf } = await load();
     acceptNext("a");
     await openSession("a");
     closeSession("a");
@@ -93,9 +93,8 @@ describe("sessions", () => {
       acceptNext(serverId);
       await openSession(serverId);
     }
-    expect([sessionOf("a")?.state, sessionOf("b")?.state]).toEqual(["connected", "connected"]);
-    closeAllSessions();
-    expect([sessionOf("a"), sessionOf("b")]).toEqual([null, null]);
+    closeSession("a");
+    expect([sessionOf("a"), sessionOf("b")?.state]).toEqual([null, "connected"]);
   });
 
   it("do not come back when the answer arrives after closing", async () => {
