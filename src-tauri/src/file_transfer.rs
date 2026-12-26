@@ -1026,11 +1026,18 @@ mod tests {
         }
     }
 
-    /// Список файлов дерева в виде «путь:размер».
+    /// Список файлов дерева в виде «путь:размер», одинаковом во всех системах.
     fn files(tree: &LocalTree) -> Vec<String> {
+        let path = |file: &LocalFile| ServerPath::new("").join_local(&file.relative).unwrap();
         tree.files
             .iter()
-            .map(|file| format!("{}:{}", file.relative.display(), file.size))
+            .map(|file| {
+                format!(
+                    "{}:{}",
+                    path(file).text().trim_start_matches('/'),
+                    file.size
+                )
+            })
             .collect()
     }
 
@@ -1157,6 +1164,7 @@ mod tests {
     }
 
     /// Имя с пробелом на конце остаётся с пробелом.
+    #[cfg(unix)]
     #[test]
     fn a_plan_keeps_spaces_at_the_edges_of_the_name() {
         let scratch = Scratch::new();

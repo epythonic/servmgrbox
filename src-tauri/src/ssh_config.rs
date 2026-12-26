@@ -198,11 +198,13 @@ fn included(path: &Path, ssh_dir: &Path) -> Vec<PathBuf> {
 /// папкой (`~bob/`) путь не вычислить, и ответа нет.
 fn home_path(value: &str, home: &Path) -> Option<PathBuf> {
     let value = value.replace("${HOME}", &home.to_string_lossy());
-    match value.strip_prefix("~/") {
-        Some(rest) => Some(home.join(rest)),
-        None if value.starts_with('~') || value.contains("${") => None,
-        None => Some(PathBuf::from(value)),
-    }
+    let path = match value.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if value.starts_with('~') || value.contains("${") => return None,
+        None => PathBuf::from(value),
+    };
+    // Собирается по частям: в Windows разделители иначе остались бы вперемешку.
+    Some(path.components().collect())
 }
 
 /// Имена без шаблонов из всех `Host`, в том числе в подключённых файлах. С пробелом

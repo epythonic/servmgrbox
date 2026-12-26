@@ -364,6 +364,7 @@ pub(crate) mod tests {
 
     impl TempStore {
         /// Файл хранилища паролей.
+        #[cfg(unix)]
         pub(crate) fn vault_path(&self) -> PathBuf {
             self.dir.join("vault.bin")
         }

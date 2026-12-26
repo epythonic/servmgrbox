@@ -276,7 +276,6 @@ pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credential_failure::CredentialFailure;
     use crate::credentials::SecretKind;
     use crate::storage::tests::{draft, server, TempStore};
     use serde_json::json;
@@ -383,7 +382,10 @@ mod tests {
         // На месте файла хранилища папка: переименовать на неё новый файл нельзя.
         let vault = temp.vault_path();
         std::fs::create_dir(&vault).unwrap();
-        assert!(CredentialFailure::parse(&save(&temp.store, &draft).unwrap_err()).is_some());
+        assert!(crate::credential_failure::CredentialFailure::parse(
+            &save(&temp.store, &draft).unwrap_err()
+        )
+        .is_some());
         assert!(temp.store.list_servers().unwrap().is_empty());
         std::fs::remove_dir(&vault).unwrap();
         save(&temp.store, &draft).unwrap();
