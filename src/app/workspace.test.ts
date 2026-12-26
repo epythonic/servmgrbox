@@ -15,7 +15,7 @@ import { closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import { useDock } from "./dock";
 import { mayChange } from "./leaving";
-import { openQuestion, prompts, questionOpen } from "./questions";
+import { openQuestion, prompts, questionOpen } from "@/shared/lib/questions";
 import { removeServer } from "./remove-server";
 import type { Operation } from "@/shared/lib/operation-queue";
 import { openConfirm } from "@/shared/ui/confirm";
@@ -567,6 +567,13 @@ describe("workspace", () => {
     await expect(asked).resolves.toBe(false);
     // Отказ ничего не отменил, а без работы вопроса нет.
     expect(queue.dropQueuedOperations).not.toHaveBeenCalled();
+    // Согласие отменяет очередь сразу: пока сервер сохраняется, ждавшее действие
+    // началось бы уже с новыми настройками.
+    const agreed = mayChange(["a", "b"]);
+    await settle();
+    openConfirm.value?.answer(true);
+    await expect(agreed).resolves.toBe(true);
+    expect(queue.dropQueuedOperations.mock.calls).toEqual([["a"], ["b"]]);
     await expect(mayChange(["c"])).resolves.toBe(true);
     await expect(mayChange([])).resolves.toBe(true);
   });
@@ -591,6 +598,7 @@ describe("workspace", () => {
     openConfirm.value?.answer(false);
     await staying;
     expect(core.invoke).not.toHaveBeenCalledWith("delete_server", expect.anything());
+    expect(queue.dropQueuedOperations).not.toHaveBeenCalled();
     const leaving = removeServer("b");
     await settle();
     openConfirm.value?.answer(true);
@@ -613,6 +621,8 @@ describe("workspace", () => {
     await settle();
     openConfirm.value?.answer(true);
     await removing;
+    // Очередь отменена до удаления, а не после его удачи.
+    expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
     expect(queue.reportOutcome.mock.calls[0]?.[0].message).toContain("disk full");
     expect(workspace.tabs).toHaveLength(3);
   });

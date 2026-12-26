@@ -1,6 +1,6 @@
 /** Проверки вопросов операций: ответ доходит до того, кто спросил, а отказ от пароля — это отмена. */
 import { afterEach, describe, expect, it } from "vitest";
-import { OperationCancelledError } from "@/shared/lib/operation-queue";
+import { OperationCancelledError } from "./operation-queue";
 import { openQuestion, prompts, questionOpen } from "./questions";
 
 const key = { host: "10.0.0.1", port: 22, keyType: "Ed25519" };

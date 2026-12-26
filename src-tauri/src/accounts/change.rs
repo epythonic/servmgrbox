@@ -7,7 +7,7 @@ use super::server::{unverified, ActiveUser, Change, Server};
 use super::{check_known_name, check_new_name};
 use crate::account_failure::{AccountFailure, AccountReason};
 use crate::models::{AccountOutcome, LoginState};
-use crate::ssh::sanitize_remote_message;
+use crate::ssh::{ensure_login_secrets, sanitize_remote_message};
 use zeroize::Zeroizing;
 
 /// Скрипт изменения одной записи или группы; тот же файл проверяют сценарии в
@@ -155,6 +155,9 @@ pub(super) fn set_shell(
         return refuse(AccountReason::OwnShell, shell);
     }
     let uid = uid.to_string();
+    if own {
+        ensure_login_secrets(server.profile, server.store)?;
+    }
     server.begin()?;
     let change = |server: &mut Server, from: &str, to: &str| {
         server.change(CHANGE_SCRIPT, &["shell", name, &uid, from, to], name)
@@ -228,6 +231,9 @@ pub(super) fn set_groups(
     let lost = admin_groups_lost(&active, name, expected, wanted);
     if !lost.is_empty() && !accept_loss {
         return Ok(AccountOutcome::AdminAccessAtRisk { groups: lost });
+    }
+    if name == active.name {
+        ensure_login_secrets(server.profile, server.store)?;
     }
     server.begin()?;
     let change = |server: &mut Server, from: &[String], to: &[String]| {

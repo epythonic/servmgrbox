@@ -40,7 +40,10 @@ fn address(value: &str) -> Result<String, ServerFailure> {
     let is_scoped = value.split_once('%').is_some_and(|(address, scope)| {
         address.parse::<Ipv6Addr>().is_ok()
             && !scope.is_empty()
-            && scope.chars().all(|sign| sign.is_ascii_alphanumeric())
+            // Мосты и VLAN называют `br-lan`, `eth0.100`.
+            && scope
+                .chars()
+                .all(|sign| sign.is_ascii_alphanumeric() || matches!(sign, '-' | '_' | '.'))
     });
     if is_scoped {
         return Ok(value.to_string());
@@ -331,6 +334,10 @@ mod tests {
             (" web.example ", Some("web.example")),
             ("[2001:db8::1]", Some("2001:db8::1")),
             ("fe80::1%en0", Some("fe80::1%en0")),
+            ("fe80::1%br-lan", Some("fe80::1%br-lan")),
+            ("fe80::1%eth0.100", Some("fe80::1%eth0.100")),
+            ("fe80::1%my_net", Some("fe80::1%my_net")),
+            ("fe80::1%a b", None),
             ("fe80::1%", None),
             ("web%en0", None),
             ("10.0.0.256", None),

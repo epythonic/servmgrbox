@@ -5251,7 +5251,7 @@
     server.next.get_server_change_effect = () => { throw { kind: "serverFailed", reason: "badHost", field: "host", detail: "" }; };
     await page.click(form("save"));
     await calm();
-    check("server form: a field refused by the backend is marked", wrong() === "host" && page.count(form("problem")) === 0, wrong());
+    check("server form: a field refused by the backend is marked and has the cursor", wrong() === "host" && page.count(form("problem")) === 0 && page.window.document.activeElement.dataset.serverField === "host", wrong());
 
     // Первый секрет: мастер-пароль придумывают поверх формы, отказ форму не трогает.
     server.vault = { configured: false, setUp: false, password: null };
@@ -5324,6 +5324,9 @@
     check("server form: an incomplete entry and an unknown jump host are named", page.count(form("import-partial")) === 1 && flat(form("import-jump")).includes("bastion") && page.value(field("host")) === "inside", flat(form("import-jump")));
     await select(form("import"), "web");
     check("server form: an entry fills the connection and keeps the name", page.value(field("host")) === "10.0.0.9" && page.value(field("port")) === "2200" && page.value(field("username")) === "anna" && page.value(field("name")) === "Other" && page.count(form("import-jump")) === 0);
+    const [auth, user] = [() => page.find('[data-server-auth="privateKey"]').checked, page.value(field("username"))];
+    await select(form("import"), "inside");
+    check("server form: another entry does not inherit the user of the previous one", user === "anna" && page.value(field("username")) === "root" && page.value(field("port")) === "22" && page.value(field("host")) === "inside", `${user} -> ${page.value(field("username"))}`);
     check("server form: a server that goes through this one is not offered as its jump host", ![...page.find(field("jump")).options].some((option) => option.value === "s3" || option.value === "s2"));
     await page.click(form("cancel"));
     await page.click('[data-shell="confirm-yes"]');
@@ -5426,6 +5429,23 @@
     await page.enter('[data-question="password"]');
     await until(() => page.count(`${tab("s1")} .status-dot.connected`) === 1, "the connection after the password");
     check("vault: the right password connects the server", page.count("dialog[open]") === 0);
+
+    // Операция спросила пароль поверх окна хранилища: оно показывает новое состояние.
+    server.hold("connect_server");
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server-open="s3"]');
+    await openVault();
+    await page.click(vault("lock"));
+    await calm();
+    server.release("connect_server");
+    await until(() => page.count('[data-question="unlock"]') === 1, "the question over the vault");
+    await page.fill('[data-question="password"]', "another phrase");
+    await page.enter('[data-question="password"]');
+    await calm();
+    check("vault: a question answered over the window is seen in it", flat(vault("state")).includes("Хранилище открыто") && page.count(vault("lock")) === 1 && page.count(vault("done")) === 0, flat(vault("state")));
+    await page.click(vault("close"));
+    await page.click(tab("s1"));
+    await calm();
 
     // Ключ сменился: главная кнопка и фокус — отказ.
     server.next.get_overview = () => { throw { kind: "hostKeyMismatch", host: "localhost", port: 2221, keyType: "Ed25519", oldFingerprints: ["SHA256:OLD"], newFingerprint: "SHA256:NEW" }; };

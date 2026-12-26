@@ -4,7 +4,7 @@
 use super::enable::ENABLE_SCRIPT;
 use super::SCRIPT_TIMEOUT;
 use crate::models::{FirewallGap, ServerProfile};
-use crate::ssh::{ExecOutput, SshClient};
+use crate::ssh::{ensure_login_secrets, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, run_root_script, RootGap};
 use std::time::{Duration, Instant};
@@ -30,6 +30,9 @@ pub(crate) trait Host {
     /// Запускает скрипт изменения от root по текущему соединению. Скрипт
     /// доводится до конца, отмена операции его не прерывает.
     fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
+    /// Можно ли будет войти на сервер заново. Спрашивают до взвода отката:
+    /// при запертом хранилище паролей проверка не удалась бы уже после изменения.
+    fn ensure_can_enter(&mut self) -> Result<(), String>;
     /// Открывает новое SSH-соединение со случайного порта, входит и закрывает
     /// его, ничего не выполняя. Ошибка, если войти не вышло.
     fn enter_anew(&mut self) -> Result<(), String>;
@@ -124,6 +127,10 @@ impl Host for SshHost<'_> {
             arguments,
             SCRIPT_TIMEOUT,
         )
+    }
+
+    fn ensure_can_enter(&mut self) -> Result<(), String> {
+        ensure_login_secrets(self.profile, self.store)
     }
 
     fn enter_anew(&mut self) -> Result<(), String> {
@@ -233,6 +240,8 @@ pub(crate) mod testing {
         /// Ответы на команды от root, по порядку; без заготовки — успех.
         pub(crate) runs: VecDeque<Result<ExecOutput, String>>,
         pub(crate) committed: bool,
+        /// Хранилище паролей заперто: войти заново нечем.
+        pub(crate) locked: bool,
         /// Сколько длится второе соединение попытки.
         pub(crate) slow: Duration,
         /// Сколько времени «прошло» на подставных часах.
@@ -319,6 +328,13 @@ pub(crate) mod testing {
             self.scripts
                 .pop_front()
                 .unwrap_or_else(|| Err("no answer prepared".to_string()))
+        }
+
+        fn ensure_can_enter(&mut self) -> Result<(), String> {
+            match self.locked {
+                true => Err("MASTER_PASSWORD_REQUIRED: locked".to_string()),
+                false => Ok(()),
+            }
         }
 
         fn enter_anew(&mut self) -> Result<(), String> {
@@ -451,6 +467,10 @@ pub(crate) mod testing {
                 arguments,
                 SCRIPT_TIMEOUT,
             )
+        }
+
+        fn ensure_can_enter(&mut self) -> Result<(), String> {
+            Ok(())
         }
 
         fn enter_anew(&mut self) -> Result<(), String> {

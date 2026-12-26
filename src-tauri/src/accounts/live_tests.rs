@@ -275,6 +275,18 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
         let user = list.users.iter().find(|user| user.name == "boss").unwrap();
         assert_eq!(user.protection, Some(AccountProtection::Active));
         assert_eq!(user.shell_state, ShellState::Login);
+
+        // Хранилище заперли: новым соединением не проверить, и изменение не
+        // начинается, а просит мастер-пароль.
+        store.credentials().lock();
+        let locked = set_groups(store, &boss, "boss", &names(&["doors"]), &both, true, None);
+        assert!(
+            locked
+                .as_ref()
+                .is_err_and(|error| error.starts_with("MASTER_PASSWORD_REQUIRED:")),
+            "{locked:?}"
+        );
+        assert_eq!(stand.groups("boss"), ["doors"]);
     });
 }
 

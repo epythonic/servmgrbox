@@ -15,7 +15,7 @@ import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import OperationResults from "./OperationResults.vue";
 import { useClock, useOperationTexts } from "./operations";
-import { questionOpen } from "./questions";
+import { questionOpen } from "@/shared/lib/questions";
 
 /** Сколько операций показано; об остальных сказано числом. */
 const shownLimit = 50;

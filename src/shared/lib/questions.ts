@@ -1,11 +1,11 @@
 /**
  * Вопросы операций о мастер-пароле и ключе сервера: что сейчас спрошено и как на
- * это отвечают. Задают их ворота вопросов (`shared/lib/question-gate.ts`), по
- * одному; показывает `QuestionDialogs.vue`.
+ * это отвечают. Задают их ворота вопросов (`question-gate.ts`), по
+ * одному; показывает `app/QuestionDialogs.vue`.
  */
 import { computed, shallowRef } from "vue";
-import { OperationCancelledError } from "@/shared/lib/operation-queue";
-import type { HostKeyMismatch, HostKeyUnknown, Prompts } from "@/shared/lib/question-gate";
+import { OperationCancelledError } from "./operation-queue";
+import type { HostKeyMismatch, HostKeyUnknown, Prompts } from "./question-gate";
 
 /** Что спрошено. `setup` — хранилища ещё нет, и мастер-пароль придумывают. */
 type Question =

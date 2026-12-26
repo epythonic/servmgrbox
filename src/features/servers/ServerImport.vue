@@ -4,7 +4,7 @@ import { computed, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { SshConfigEntry } from "@/shared/api/models";
 import ChoiceField from "./ChoiceField.vue";
-import { applyEntry, possibleJumps, type ImportNotes, type ServerFields } from "./server-form";
+import { applyEntry, possibleJumps, undoEntry, type ImportNotes, type ImportTrace, type ServerFields } from "./server-form";
 import { useServers } from "./store";
 
 const { entries, serverId } = defineProps<{ entries: readonly SshConfigEntry[]; serverId: string }>();
@@ -15,9 +15,14 @@ const chosen = ref("");
 const notes = shallowRef<ImportNotes | null>(null);
 const possible = computed(() => possibleJumps(servers.list, serverId));
 
+/** Что подставила выбранная запись. */
+let trace: ImportTrace | null = null;
 watch(chosen, (alias) => {
+  if (trace) undoEntry(fields.value, trace);
   const entry = entries.find((item) => item.alias === alias);
-  notes.value = entry ? applyEntry(fields.value, entry, possible.value) : null;
+  const applied = entry ? applyEntry(fields.value, entry, possible.value) : null;
+  trace = applied?.trace ?? null;
+  notes.value = applied?.notes ?? null;
 });
 
 /** Имя записи и адрес, если он другой. */

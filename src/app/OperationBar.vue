@@ -11,7 +11,7 @@ import { formatElapsed } from "@/shared/lib/format-duration";
 import OperationList from "./OperationList.vue";
 import { useDock } from "./dock";
 import { useClock, useOperationSummary, useOperationTexts } from "./operations";
-import { questionOpen } from "./questions";
+import { questionOpen } from "@/shared/lib/questions";
 
 const { t } = useI18n();
 const { titleOf, serverName, cancel } = useOperationTexts();

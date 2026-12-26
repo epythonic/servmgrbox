@@ -2,7 +2,7 @@
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerProfile, SshConfigEntry } from "@/shared/api/models";
-import { applyEntry, draftOf, fieldsOf, findJump, newFields, portNumber, possibleJumps, problemsOf, routeTo } from "./server-form";
+import { applyEntry, draftOf, fieldsOf, findJump, newFields, portNumber, possibleJumps, problemsOf, routeTo, undoEntry } from "./server-form";
 import { useServers } from "./store";
 
 const backend = vi.hoisted(() => ({ listServers: vi.fn<() => Promise<ServerProfile[]>>() }));
@@ -32,9 +32,20 @@ describe("fields of the server form", () => {
     const kept = { kind: "keep" };
     expect(draftOf(identity, fields)).toMatchObject({ id: "web", isNew: false, port: 22, tags: ["prod", "api"], secrets: { password: kept, keyPassphrase: kept, sudoPassword: kept } });
     fields.secrets.password = { mode: "set", value: " spaces stay " };
-    fields.secrets.keyPassphrase = { mode: "set", value: "" };
+    fields.secrets.keyPassphrase = { mode: "clear", value: "" };
     fields.secrets.sudoPassword = { mode: "clear", value: "" };
     expect(draftOf(identity, fields).secrets).toEqual({ password: { kind: "set", value: " spaces stay " }, keyPassphrase: kept, sudoPassword: { kind: "clear" } });
+  });
+
+  it("send no secret of the login that is not chosen and keep it in the form", () => {
+    const fields = newFields();
+    fields.authMethod = "privateKey";
+    fields.secrets.password = { mode: "set", value: "typed" };
+    fields.secrets.keyPassphrase = { mode: "set", value: "phrase" };
+    const identity = { id: "web", isNew: true };
+    expect(draftOf(identity, fields).secrets).toMatchObject({ password: { kind: "keep" }, keyPassphrase: { kind: "set", value: "phrase" } });
+    fields.authMethod = "password";
+    expect(draftOf(identity, fields).secrets).toMatchObject({ password: { kind: "set", value: "typed" }, keyPassphrase: { kind: "keep" } });
   });
 
   it("offer only the jumps that do not lead back", () => {
@@ -49,12 +60,24 @@ describe("fields of the server form", () => {
     const fields = { ...newFields(), notes: "mine", groupName: "home" };
     const gate = server("gate", { host: "Gate.example", username: "ops" });
     const jump = { name: "gate", host: "gate.example", username: "ops", port: 22, several: false };
-    expect(applyEntry(fields, entry({ keyPath: "/keys/one", jump }), [gate])).toEqual({ partial: false, missingJump: null, severalJumps: false });
+    const { notes, trace } = applyEntry(fields, entry({ keyPath: "/keys/one", jump }), [gate]);
+    expect(notes).toEqual({ partial: false, missingJump: null, severalJumps: false });
     expect(fields).toMatchObject({ name: "web", host: "10.0.0.1", port: "2200", username: "anna", authMethod: "privateKey", keyPath: "/keys/one", jumpHostId: "gate", notes: "mine", groupName: "home" });
-    // Запись без пользователя и ключа их не трогает, а чужой промежуточный сервер назван.
-    expect(applyEntry(fields, entry({ alias: "db", username: null, partial: true, jump: { ...jump, name: "root@gate", username: "root" } }), [gate])).toEqual({ partial: true, missingJump: "root@gate", severalJumps: false });
-    expect(fields).toMatchObject({ name: "web", username: "anna", keyPath: "/keys/one", jumpHostId: "" });
+    // Другая запись не получает пользователя и ключ прежней, а чужой промежуточный сервер назван.
+    undoEntry(fields, trace);
+    expect(fields).toEqual({ ...newFields(), notes: "mine", groupName: "home" });
+    expect(applyEntry(fields, entry({ alias: "db", username: null, partial: true, jump: { ...jump, name: "root@gate", username: "root" } }), [gate]).notes).toEqual({ partial: true, missingJump: "root@gate", severalJumps: false });
+    expect(fields).toMatchObject({ name: "db", username: "root", authMethod: "password", keyPath: "", jumpHostId: "" });
     expect(findJump([gate], { ...jump, username: null })).toBe(gate);
+  });
+
+  it("keep what was corrected after an entry when another one is chosen", () => {
+    const fields = newFields();
+    const { trace } = applyEntry(fields, entry({ keyPath: "/keys/one" }), []);
+    fields.username = "boris";
+    fields.keyPath = "/keys/mine";
+    undoEntry(fields, trace);
+    expect(fields).toMatchObject({ name: "", host: "", port: "22", username: "boris", authMethod: "privateKey", keyPath: "/keys/mine" });
   });
 });
 

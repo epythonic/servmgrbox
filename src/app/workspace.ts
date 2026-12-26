@@ -26,7 +26,7 @@ import { reportSaveFailure } from "@/shared/lib/save-failure";
 import { defaultSection, isScreenId, isTool, type ScreenId, type SectionId, type SectionTarget, type ToolId } from "@/shared/sections";
 import { useDock } from "./dock";
 import { mayLeave } from "./leaving";
-import { questionOpen } from "./questions";
+import { questionOpen } from "@/shared/lib/questions";
 
 /**
  * Что показано в рабочей области:

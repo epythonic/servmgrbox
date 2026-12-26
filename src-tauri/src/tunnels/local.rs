@@ -9,7 +9,7 @@ use super::socks::{
 };
 use super::{connect, End, Listening, Reconnection, Shared, ACCEPT_PAUSE};
 use crate::models::TunnelKind;
-use crate::ssh::SshClient;
+use crate::ssh::{ensure_login_secrets, SshClient};
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
 use std::io::{ErrorKind, Write};
@@ -210,6 +210,8 @@ fn serve_client(shared: &Shared, store: &Store, pool: &Arc<Pool>, mut socket: Tc
     let (store, server_id) = (store.clone(), config.server_id.clone());
     let opened = pool.open(&host, port, move || {
         let profile = store.get_server(&server_id)?;
+        // При запертом хранилище войти нечем: незачем и беспокоить сервер.
+        ensure_login_secrets(&profile, &store)?;
         SshClient::connect_with_cancellation(&profile, None, &store)
     });
     match opened {

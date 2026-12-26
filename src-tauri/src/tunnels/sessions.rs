@@ -458,8 +458,8 @@ impl Pool {
                     }
                 }
                 Err(error) => {
-                    let again = matches!(End::question_or_failure(error), End::Failed(failure) if may_retry(&failure));
-                    *lock(&pool.grow_after) = again.then(|| Instant::now() + GROW_PAUSE);
+                    *lock(&pool.grow_after) =
+                        may_grow_again(error).then(|| Instant::now() + GROW_PAUSE);
                 }
             }
             pool.growing.store(false, Ordering::SeqCst);
@@ -467,9 +467,25 @@ impl Pool {
     }
 }
 
+/// Пробовать ли дополнительный вход ещё раз после этой ошибки. Запертое
+/// хранилище не отказ сервера: его отопрут, и туннель снова сможет расти.
+fn may_grow_again(error: String) -> bool {
+    error.starts_with("MASTER_PASSWORD_REQUIRED:")
+        || matches!(End::question_or_failure(error), End::Failed(failure) if may_retry(&failure))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Хранилище отопрут, а отклонённый вход и вопрос о ключе повтор не исправит.
+    #[test]
+    fn a_locked_vault_does_not_end_the_growth() {
+        assert!(may_grow_again(
+            "MASTER_PASSWORD_REQUIRED: Unlock the credential vault".to_string()
+        ));
+        assert!(!may_grow_again("HOST_KEY_UNKNOWN:{}".to_string()));
+    }
 
     /// Срок проверки растёт с отправленным, но не бесконечно.
     #[test]

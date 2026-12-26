@@ -3,12 +3,13 @@
   Открытых соединений ни одно из этих действий не касается.
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { CredentialStatus } from "@/shared/api/models";
 import { lockVault, vaultStatus } from "@/shared/api/vault";
 import { describeCredentialError, type FailureWords } from "@/shared/lib/credential-failure";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
+import { questionOpen } from "@/shared/lib/questions";
 import AppButton from "@/shared/ui/AppButton.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
 import ChangePasswordForm from "./ChangePasswordForm.vue";
@@ -52,6 +53,21 @@ async function perform(command: Promise<CredentialStatus>, outcome: typeof done.
   }
   busy.value = false;
 }
+
+/** Перечитывает состояние после вопроса операции: ответ на него отпирает хранилище поверх этого окна. */
+async function refresh(): Promise<void> {
+  const shown = status.value;
+  try {
+    const now = await vaultStatus();
+    // Пока ждали ответа, могли начать действие: его итог новее.
+    if (busy.value || status.value !== shown) return;
+    if (now.unlocked !== shown?.unlocked) done.value = null;
+    status.value = now;
+  } catch {
+    // Прежнее состояние остаётся на экране, а сбой покажет следующее действие.
+  }
+}
+watch(questionOpen, (asked) => { if (!asked) void refresh(); });
 
 /** Открывает форму действия; прежние сообщения к ней не относятся. */
 function show(next: typeof form.value): void {

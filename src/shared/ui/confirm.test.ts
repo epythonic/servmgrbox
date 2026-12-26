@@ -1,6 +1,7 @@
 /** Проверки вопросов каркаса: одиночный вопрос и вопросы по очереди. */
 import { describe, expect, it } from "vitest";
 import { nextTick } from "vue";
+import { openQuestion, prompts } from "@/shared/lib/questions";
 import { confirmAction, confirmInTurn, openConfirm, type ConfirmRequest } from "./confirm";
 
 /** Вопрос с этим заголовком. */
@@ -50,6 +51,19 @@ describe("confirm", () => {
     expect(openConfirm.value?.title).toBe("replace");
     openConfirm.value?.answer(false);
     expect(await Promise.all([single, queued])).toEqual([true, false]);
+  });
+
+  it("does not put a queued question over the question of an operation", async () => {
+    const unlocking = prompts.unlock({ kind: "masterPasswordRequired", message: "" });
+    const queued = confirmInTurn(question("replace"));
+    await settle();
+    expect(openConfirm.value).toBeNull();
+    openQuestion.value?.answer(true);
+    await unlocking;
+    await settle();
+    expect(openConfirm.value?.title).toBe("replace");
+    openConfirm.value?.answer(true);
+    expect(await queued).toBe(true);
   });
 
   it("does not show a queued question nobody needs any more", async () => {

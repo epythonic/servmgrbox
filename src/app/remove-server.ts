@@ -6,7 +6,7 @@ import { vaultStatus } from "@/shared/api/vault";
 import { i18n } from "@/shared/i18n";
 import { describeServerError } from "@/shared/lib/server-failure";
 import { confirmAction } from "@/shared/ui/confirm";
-import { lossesOf } from "./leaving";
+import { abandonWork, lossesOf } from "./leaving";
 import { useWorkspace } from "./workspace";
 
 /**
@@ -36,6 +36,7 @@ export async function removeServer(serverId: string): Promise<void> {
       danger: true,
     });
     if (!agreed) return;
+    abandonWork(affected);
     useWorkspace().serverDeleted(serverId, await deleteServer(serverId));
   } catch (error) {
     const { title, detail } = describeServerError(error);

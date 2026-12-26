@@ -36,7 +36,7 @@ import { mayChange } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
 import QuestionDialogs from "./QuestionDialogs.vue";
-import { prompts, questionOpen } from "./questions";
+import { prompts, questionOpen } from "@/shared/lib/questions";
 import { removeServer } from "./remove-server";
 import { screens } from "./screens";
 import { shortcutFor } from "./shortcuts";

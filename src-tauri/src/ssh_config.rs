@@ -136,10 +136,16 @@ fn lines(text: &str, ssh_dir: &Path, home: &Path, depth: usize) -> Vec<Line> {
             "include" => Line::Include(
                 values
                     .iter()
-                    .flat_map(|value| included(value, ssh_dir, home))
-                    .map(|path| match read_file(&path) {
-                        Some(text) => lines(&text, ssh_dir, home, depth + 1),
-                        None => vec![Line::Skipped],
+                    .flat_map(|value| match home_path(value, home) {
+                        // Наборы `[...]` и `%u` понимает `ssh`, но не приложение.
+                        Some(path) if !value.contains(['[', '%']) => included(&path, ssh_dir)
+                            .iter()
+                            .map(|path| match read_file(path) {
+                                Some(text) => lines(&text, ssh_dir, home, depth + 1),
+                                None => vec![Line::Skipped],
+                            })
+                            .collect(),
+                        _ => vec![vec![Line::Skipped]],
                     })
                     .collect(),
             ),
@@ -149,15 +155,11 @@ fn lines(text: &str, ssh_dir: &Path, home: &Path, depth: usize) -> Vec<Line> {
     found
 }
 
-/// Файлы, которые называет `Include`: путь от `~/.ssh`, `~` и шаблоны. Ненайденное
+/// Файлы, которые называет `Include`: путь от `~/.ssh` или полный, с шаблонами. Ненайденное
 /// OpenSSH пропускает молча.
-fn included(value: &str, ssh_dir: &Path, home: &Path) -> Vec<PathBuf> {
-    let path = home_path(value, home);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        ssh_dir.join(path)
-    };
+fn included(path: &Path, ssh_dir: &Path) -> Vec<PathBuf> {
+    // Полный путь `join` оставляет как есть.
+    let path = ssh_dir.join(path);
     let mut found = vec![PathBuf::new()];
     for part in path.components() {
         let name = part.as_os_str().to_string_lossy();
@@ -192,11 +194,14 @@ fn included(value: &str, ssh_dir: &Path, home: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Путь с раскрытым `~`.
-fn home_path(value: &str, home: &Path) -> PathBuf {
+/// Путь с раскрытыми `~/` и `${HOME}`. С другими переменными и чужой домашней
+/// папкой (`~bob/`) путь не вычислить, и ответа нет.
+fn home_path(value: &str, home: &Path) -> Option<PathBuf> {
+    let value = value.replace("${HOME}", &home.to_string_lossy());
     match value.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(value),
+        Some(rest) => Some(home.join(rest)),
+        None if value.starts_with('~') || value.contains("${") => None,
+        None => Some(PathBuf::from(value)),
     }
 }
 
@@ -362,11 +367,11 @@ fn entry(lines: &[Line], alias: String, home: &Path) -> SshConfigEntry {
         .key_path
         .filter(|path| !path.eq_ignore_ascii_case("none"))
         .and_then(|path| {
-            let expanded = expand(&path, &host, user, home);
+            let expanded = expand(&path, &host, user, home).and_then(|path| home_path(&path, home));
             partial |= expanded.is_none();
             expanded
         })
-        .map(|path| home_path(&path, home).to_string_lossy().into_owned());
+        .map(|path| path.to_string_lossy().into_owned());
     let jump = match found.proxy {
         Some(Proxy::Jump(value)) => Some(jump(lines, &value)),
         _ => None,
@@ -544,6 +549,27 @@ Host *
         fs::create_dir(home.ssh().join("sub")).unwrap();
         assert!(home.entry("a").partial);
         assert!(read(Path::new("/nonexistent/.ssh")).is_empty());
+    }
+
+    /// Переменные, чужие домашние папки и наборы `[...]` приложение не
+    /// вычисляет, но молча их не пропускает. Свою домашнюю папку оно знает.
+    #[test]
+    fn what_is_not_evaluated_is_named() {
+        let home = Home::new(&[(
+            "config",
+            "Host own\n IdentityFile ${HOME}/.ssh/work\nHost other\n IdentityFile ${KEYS}/work\nHost user\n IdentityFile ~bob/.ssh/work\nHost set\n Include conf.d/[0-9]*\nHost token\n Include %u.conf\nHost plain\n",
+        )]);
+        let own = home.entry("own");
+        assert_eq!(
+            own.key_path,
+            Some(home.ssh().join("work").to_string_lossy().into_owned())
+        );
+        for alias in ["other", "user"] {
+            let entry = home.entry(alias);
+            assert!(entry.partial && entry.key_path.is_none(), "{alias}");
+        }
+        assert!(home.entry("set").partial && home.entry("token").partial);
+        assert!(!own.partial && !home.entry("plain").partial);
     }
 
     /// Ответ `ssh -G` на имя: адрес, пользователь, порт и промежуточный сервер.

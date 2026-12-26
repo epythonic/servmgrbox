@@ -4,7 +4,7 @@
 -->
 <script setup lang="ts">
 import HostKeyDialog from "./HostKeyDialog.vue";
-import { openQuestion } from "./questions";
+import { openQuestion } from "@/shared/lib/questions";
 import UnlockDialog from "./UnlockDialog.vue";
 </script>
 

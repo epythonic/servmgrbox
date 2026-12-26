@@ -87,9 +87,14 @@ function secretChange({ mode, value }: SecretEntry): SecretChange {
   return { kind: mode };
 }
 
-/** Что уходит на сохранение. Порт уже проверен. */
+/**
+ * Что уходит на сохранение. Порт уже проверен. Секрет способа входа, который не
+ * выбран, не меняется: его поля не видно, и сохранять набранное там без ведома
+ * пользователя нельзя.
+ */
 export function draftOf(identity: ServerIdentity, fields: ServerFields): ServerDraft {
   const { password, keyPassphrase, sudoPassword } = fields.secrets;
+  const withKey = fields.authMethod === "privateKey";
   return {
     ...identity,
     name: fields.name,
@@ -97,13 +102,13 @@ export function draftOf(identity: ServerIdentity, fields: ServerFields): ServerD
     port: portNumber(fields.port) ?? 0,
     username: fields.username,
     authMethod: fields.authMethod,
-    keyPath: fields.authMethod === "privateKey" ? fields.keyPath.trim() : undefined,
+    keyPath: withKey ? fields.keyPath.trim() : undefined,
     jumpHostId: fields.jumpHostId || undefined,
     groupName: fields.groupName.trim() || undefined,
     tags: fields.tags.split(",").map((tag) => tag.trim()).filter(Boolean),
     notes: fields.notes,
     favorite: fields.favorite,
-    secrets: { password: secretChange(password), keyPassphrase: secretChange(keyPassphrase), sudoPassword: secretChange(sudoPassword) },
+    secrets: { password: withKey ? { kind: "keep" } : secretChange(password), keyPassphrase: withKey ? secretChange(keyPassphrase) : { kind: "keep" }, sudoPassword: secretChange(sudoPassword) },
   };
 }
 
@@ -130,6 +135,20 @@ export function findJump(servers: readonly ServerProfile[], jump: SshConfigJump)
   return same.find(({ username }) => jump.username === null || username === jump.username) ?? null;
 }
 
+/** Поля, которые заполняет запись `~/.ssh/config`. */
+type ImportedFields = Pick<ServerFields, "name" | "host" | "port" | "username" | "authMethod" | "keyPath" | "jumpHostId">;
+
+/** Что было в полях до импорта и что в них оставил он. */
+export interface ImportTrace {
+  before: ImportedFields;
+  after: ImportedFields;
+}
+
+/** Снимок полей, которые заполняет запись. */
+function importedFields({ name, host, port, username, authMethod, keyPath, jumpHostId }: ServerFields): ImportedFields {
+  return { name, host, port, username, authMethod, keyPath, jumpHostId };
+}
+
 /** О чём сказать после импорта записи `~/.ssh/config`. */
 export interface ImportNotes {
   /** Настройки могли прочитаться не полностью. */
@@ -144,7 +163,8 @@ export interface ImportNotes {
  * Заполняет поля из записи `~/.ssh/config`. Имя, группа и заметки остаются: их
  * в файле нет. Имя подставляется, только если поле пустое.
  */
-export function applyEntry(fields: ServerFields, entry: SshConfigEntry, possible: readonly ServerProfile[]): ImportNotes {
+export function applyEntry(fields: ServerFields, entry: SshConfigEntry, possible: readonly ServerProfile[]): { notes: ImportNotes; trace: ImportTrace } {
+  const before = importedFields(fields);
   const jump = entry.jump && findJump(possible, entry.jump);
   fields.name ||= entry.alias;
   fields.host = entry.host;
@@ -155,5 +175,18 @@ export function applyEntry(fields: ServerFields, entry: SshConfigEntry, possible
     fields.keyPath = entry.keyPath;
   }
   fields.jumpHostId = jump?.id ?? "";
-  return { partial: entry.partial, missingJump: entry.jump && !jump ? entry.jump.name : null, severalJumps: entry.jump?.several ?? false };
+  const notes = { partial: entry.partial, missingJump: entry.jump && !jump ? entry.jump.name : null, severalJumps: entry.jump?.several ?? false };
+  return { notes, trace: { before, after: importedFields(fields) } };
+}
+
+/**
+ * Убирает подставленное импортом, когда выбрали другую запись: иначе ключ и
+ * пользователь одного сервера остались бы у другого. Исправленное после импорта
+ * не трогает, а с исправленным ключом остаётся и вход по ключу.
+ */
+export function undoEntry(fields: ServerFields, { before, after }: ImportTrace): void {
+  if (fields.keyPath === after.keyPath && fields.authMethod === after.authMethod) fields.authMethod = before.authMethod;
+  for (const name of ["name", "host", "port", "username", "keyPath", "jumpHostId"] as const) {
+    if (fields[name] === after[name]) fields[name] = before[name];
+  }
 }

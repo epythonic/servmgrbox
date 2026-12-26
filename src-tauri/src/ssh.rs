@@ -1850,6 +1850,32 @@ pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Re
     }
 }
 
+/// Есть ли чем войти на этот сервер заново: доступны ли секреты его и
+/// промежуточных серверов. Ошибка — просьба отпереть хранилище.
+///
+/// Спрашивают об этом до изменения, которое проверяется новым входом. Соединение
+/// могло открыться раньше, чем хранилище заперли, и тогда проверка не удалась бы
+/// уже после изменения.
+pub(crate) fn ensure_login_secrets(profile: &ServerProfile, store: &Store) -> Result<(), String> {
+    let mut visited = Vec::new();
+    let mut next = Some(profile.clone());
+    while let Some(profile) = next.filter(|profile| !visited.contains(&profile.id)) {
+        let kind = match profile.auth_method {
+            AuthMethod::Password => SecretKind::Password,
+            AuthMethod::PrivateKey => SecretKind::KeyPassphrase,
+        };
+        store.get_secret(&profile.id, kind)?;
+        next = profile
+            .jump_host_id
+            .as_deref()
+            .map(|id| store.get_server(id))
+            .transpose()?;
+        visited.push(profile.id);
+    }
+    Ok(())
+}
+
+/// То, от чего зависит соединение: сменилось — прежнее уже не годится.
 pub(crate) fn profile_key(profile: &ServerProfile) -> String {
     format!(
         "{}:{}:{}:{:?}:{}:{}",

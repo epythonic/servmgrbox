@@ -100,6 +100,7 @@ pub(super) fn enable(
         )
         .into_error());
     }
+    host.ensure_can_enter()?;
     let port = plan.ssh_port.to_string();
     let seconds = ROLLBACK_SECONDS.to_string();
     let add = if plan.rule_exists { "no" } else { "yes" };

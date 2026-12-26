@@ -4,7 +4,7 @@
  */
 import { useServers } from "@/features/servers/store";
 import { useTunnels } from "@/features/tunnels/store";
-import { workOf } from "@/shared/api/operations";
+import { dropQueuedOperations, workOf } from "@/shared/api/operations";
 import { i18n } from "@/shared/i18n";
 import { isRemoteCommand, type Operation } from "@/shared/lib/operation-queue";
 import { confirmAction } from "@/shared/ui/confirm";
@@ -60,15 +60,26 @@ export async function mayLeave(serverId: string, confirmLabel: string): Promise<
   });
 }
 
+/**
+ * Отменяет ожидающие действия серверов, чьи соединения согласились закрыть.
+ * Делать это нужно до изменения: пока оно идёт, текущее действие может
+ * закончиться, и следующее ушло бы по уже новому адресу.
+ */
+export function abandonWork(serverIds: readonly string[]): void {
+  for (const serverId of serverIds) dropQueuedOperations(serverId);
+}
+
 /** Спрашивает, можно ли сохранить настройки, из-за которых закроются соединения этих серверов. */
 export async function mayChange(serverIds: readonly string[]): Promise<boolean> {
   const { t } = i18n.global;
   const { text } = await lossesOf(serverIds);
   if (!text.length) return true;
-  return confirmAction({
+  const agreed = await confirmAction({
     title: t("servers.confirmChange.title"),
     text: [t("servers.confirmChange.text", { names: serverIds.map(useServers().nameOf).join(", ") }, serverIds.length), ...text],
     confirmLabel: t("servers.confirmChange.confirm"),
     cancelLabel: t("servers.confirmChange.stay"),
   });
+  if (agreed) abandonWork(serverIds);
+  return agreed;
 }

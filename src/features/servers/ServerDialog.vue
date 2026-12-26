@@ -101,12 +101,14 @@ async function submit(connect: boolean): Promise<void> {
       emit("saved", await saveServer(draft), identity.isNew, connect);
       return;
     }
+    saving.value = false;
   } catch (error) {
+    // Поля снова доступны раньше, чем в них ставят курсор: в отключённое поле он не встанет.
+    saving.value = false;
     // Отказ назвать мастер-пароль — не сбой: форма остаётся как была.
     if (isServerFailure(error) && error.field) await refuse({ [error.field]: describeServerError(error).title });
     else if (!(error instanceof OperationCancelledError)) problem.value = describeServerError(error);
   }
-  saving.value = false;
 }
 </script>
 
