@@ -1,8 +1,10 @@
 //! Поток одного терминала: ввод, вывод, размер, проверка связи и конец.
 
 use super::job;
-use crate::long_session::{asks_to_wait, io_asks_to_wait, read_ready, Liveness, POLL_INTERVAL};
-use crate::models::{TerminalEnd, TerminalJob};
+use crate::long_session::{
+    asks_to_wait, exit_of, io_asks_to_wait, read_ready, Liveness, POLL_INTERVAL,
+};
+use crate::models::{SessionEnd, TerminalJob};
 use crate::ssh::{sanitize_remote_message, SshClient};
 use crate::utf8_stream::{take_rest, take_text};
 use ssh2::Channel;
@@ -11,15 +13,12 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
 
 /// Сколько вывода может ждать показа. Дальше канал не читается, окно SSH
 /// заполняется, и программа на сервере ждёт сама.
 const UNSEEN_LIMIT: usize = 512 * 1024;
 /// Сколько байт отправлять интерфейсу за раз.
 const PORTION: usize = 64 * 1024;
-/// Сколько ждать кода выхода после конца вывода.
-const EXIT_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Просьба к потоку терминала.
 pub(super) enum Order {
@@ -38,7 +37,7 @@ pub(crate) enum TerminalSignal {
         data: String,
         size: usize,
     },
-    Ended(TerminalEnd),
+    Ended(SessionEnd),
 }
 
 /// Соединение одного терминала и всё, что ждёт отправки.
@@ -83,16 +82,16 @@ impl Wire {
 
     /// Работает до конца терминала и называет его. Возвращается, когда всё, что
     /// напечатано, уже отправлено.
-    pub(super) fn run(mut self, emit: &dyn Fn(TerminalSignal)) -> TerminalEnd {
+    pub(super) fn run(mut self, emit: &dyn Fn(TerminalSignal)) -> SessionEnd {
         let mut bytes = Vec::new();
         let end = loop {
             if self.take_orders() {
-                break TerminalEnd::Closed;
+                break SessionEnd::Closed;
             }
             let moved = match self.step(&mut bytes) {
                 Ok(moved) => moved,
                 Err(detail) => {
-                    break TerminalEnd::Lost {
+                    break SessionEnd::Lost {
                         detail: sanitize_remote_message(&detail),
                     }
                 }
@@ -101,7 +100,7 @@ impl Wire {
             if !moved {
                 // Конец вывода виден, только когда прочитано всё.
                 if self.channel.eof() {
-                    break self.exit();
+                    break exit_of(&mut self.channel);
                 }
                 thread::sleep(POLL_INTERVAL);
             }
@@ -197,28 +196,5 @@ impl Wire {
             }
         }
         Ok(false)
-    }
-
-    /// Код, с которым программа закончилась. Он приходит отдельно от конца
-    /// вывода; не пришёл или программу убил сигнал — кода нет.
-    fn exit(&mut self) -> TerminalEnd {
-        let since = Instant::now();
-        let closed = loop {
-            match self.channel.wait_close() {
-                Ok(()) => break true,
-                Err(error) if asks_to_wait(&error) && since.elapsed() < EXIT_PATIENCE => {
-                    thread::sleep(POLL_INTERVAL);
-                }
-                Err(_) => break false,
-            }
-        };
-        let killed = self
-            .channel
-            .exit_signal()
-            .is_ok_and(|status| status.exit_signal.is_some());
-        let status = (closed && !killed)
-            .then(|| self.channel.exit_status().ok())
-            .flatten();
-        TerminalEnd::Exited { status }
     }
 }

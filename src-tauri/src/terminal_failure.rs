@@ -2,7 +2,7 @@
 //!
 //! Сбой подключения сюда не входит: у него своя причина
 //! (`ssh::ConnectionFailure`). Конец работавшего терминала — не отказ, а событие
-//! (`models::TerminalEnd`).
+//! (`models::SessionEnd`).
 
 use crate::ssh::{sanitize_remote_message, TERMINAL_FAILED};
 use serde::{Deserialize, Serialize};

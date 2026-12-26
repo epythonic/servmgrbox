@@ -47,7 +47,7 @@ pub fn read_container(
             profile,
             store,
             &session.runtime,
-            &crate::logs::container_log_command(&program, container, JOURNAL_LINES),
+            &container_runtime::container_log_command(&program, container, JOURNAL_LINES),
             Some(JOURNAL_READ_BYTES),
             COMMAND_TIMEOUT,
         )

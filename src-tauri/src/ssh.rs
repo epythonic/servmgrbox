@@ -597,14 +597,6 @@ impl SshClient {
         )
     }
 
-    pub(crate) fn exec_bounded(
-        &mut self,
-        command: &str,
-        max_output_bytes: usize,
-    ) -> Result<ExecOutput, String> {
-        self.exec_with_input_limited(command, None, Some(max_output_bytes.saturating_add(1)))
-    }
-
     pub(crate) fn exec_bounded_with_timeout(
         &mut self,
         command: &str,

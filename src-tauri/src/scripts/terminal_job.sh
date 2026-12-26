@@ -13,7 +13,7 @@
 # (группа, которой сейчас принадлежит терминал). Имя программы стоит в скобках и
 # может содержать пробелы и скобки.
 facts() {
-  { read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+  { read -r line < "${PROC_DIR:-/proc}/$1/stat"; } 2>/dev/null || return 1
   name=${line#*(}
   name=${name%)*}
   # shellcheck disable=SC2086
@@ -33,8 +33,8 @@ done
 [ -n "$server" ] || { echo unknown; exit 0; }
 
 shell=
-for folder in /proc/[0-9]*; do
-  pid=${folder#/proc/}
+for folder in "${PROC_DIR:-/proc}"/[0-9]*; do
+  pid=${folder##*/}
   facts "$pid" || continue
   [ "$parent" = "$server" ] && [ "$tty" != 0 ] || continue
   [ -z "$shell" ] || { echo unknown; exit 0; }
@@ -52,8 +52,8 @@ if [ "$shell_front" = "$shell_group" ]; then
 fi
 # Первый в группе мог уже закончиться: `sleep 1 | cat`.
 if facts "$shell_front"; then echo "running $name"; exit 0; fi
-for folder in /proc/[0-9]*; do
-  facts "${folder#/proc/}" && [ "$group" = "$shell_front" ] || continue
+for folder in "${PROC_DIR:-/proc}"/[0-9]*; do
+  facts "${folder##*/}" && [ "$group" = "$shell_front" ] || continue
   echo "running $name"
   exit 0
 done

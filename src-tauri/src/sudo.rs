@@ -320,26 +320,6 @@ pub(crate) fn execute_privileged(
     run_as(client, profile, store, true, command, None, COMMAND_TIMEOUT).and_then(successful)
 }
 
-/// Как `execute_privileged`, но сохраняет не больше `max_output_bytes`.
-pub(crate) fn execute_privileged_bounded(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-    max_output_bytes: usize,
-) -> Result<String, String> {
-    run_as(
-        client,
-        profile,
-        store,
-        true,
-        command,
-        Some(max_output_bytes),
-        COMMAND_TIMEOUT,
-    )
-    .and_then(successful)
-}
-
 /// Команда, которая выполняет POSIX-скрипт из stdin.
 fn script_command(arguments: &[&str]) -> String {
     posix_script_command("env LC_ALL=C sh -s", arguments)

@@ -24,9 +24,11 @@ mod file_systems;
 mod file_transfer;
 mod firewall;
 mod firewall_failure;
+mod journal_access;
 mod kernel_address;
 mod key_failure;
 mod known_hosts;
+mod log_failure;
 mod log_stream;
 mod logs;
 mod long_session;
@@ -61,7 +63,7 @@ mod tunnels;
 mod utf8_stream;
 mod workspace;
 
-use log_stream::LogSessions;
+use log_stream::{LogSessions, LogSignal};
 use models::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -161,6 +163,8 @@ pub(crate) enum AppError {
     SecurityFailed(security_failure::SecurityFailure),
     /// Терминал не открыт или не принял ввод; причину назначило приложение.
     TerminalFailed(terminal_failure::TerminalFailure),
+    /// Журнал не открыт.
+    LogFailed(log_failure::LogFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -246,6 +250,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = terminal_failure::TerminalFailure::parse(&value) {
             return AppError::TerminalFailed(failure);
+        }
+        if let Some(failure) = log_failure::LogFailure::parse(&value) {
+            return AppError::LogFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1569,18 +1576,21 @@ fn list_services(
     )?)
 }
 
-/// Сведения об одной службе и последние строки её журнала.
+/// Сведения об одной службе и последние строки её журнала. `whole_journal` — при
+/// нужде прочитать журнал от root.
 #[tauri::command(async)]
 fn read_service(
     state: State<'_, AppState>,
     server_id: String,
     service: String,
+    whole_journal: bool,
     operation_id: Option<String>,
 ) -> Result<ServiceProfile, AppError> {
     Ok(services::read_service(
         &state.store,
         &server_id,
         &service,
+        whole_journal,
         operation_id.as_deref(),
     )?)
 }
@@ -1818,27 +1828,13 @@ fn container_exec(
     )?)
 }
 
-#[tauri::command(async)]
-fn get_logs(
-    state: State<'_, AppState>,
-    server_id: String,
-    request: LogsRequest,
-    operation_id: Option<String>,
-) -> Result<String, AppError> {
-    Ok(logs::logs(
-        &state.store,
-        &server_id,
-        &request,
-        operation_id.as_deref(),
-    )?)
-}
-
+/// Файлы журналов из `/var/log`, свежие первыми.
 #[tauri::command(async)]
 fn get_log_files(
     state: State<'_, AppState>,
     server_id: String,
     operation_id: Option<String>,
-) -> Result<Vec<String>, AppError> {
+) -> Result<LogFiles, AppError> {
     Ok(logs::log_files(
         &state.store,
         &server_id,
@@ -1846,23 +1842,51 @@ fn get_log_files(
     )?)
 }
 
+/// Начинает следить за журналом. Строки и конец приходят событиями.
 #[tauri::command(async)]
 fn start_log_stream(
     app: AppHandle,
     state: State<'_, AppState>,
     request: LogStreamRequest,
+    operation_id: Option<String>,
 ) -> Result<LogStreamStarted, AppError> {
+    let session_id = request.session_id.clone();
     Ok(log_stream::start(
-        app,
-        state.store.clone(),
-        state.log_streams.clone(),
-        request,
+        &state.store,
+        &state.log_streams,
+        &request,
+        operation_id.as_deref(),
+        move |signal| emit_log(&app, &session_id, signal),
     )?)
 }
 
+/// Передаёт строки или конец слежения интерфейсу.
+fn emit_log(app: &AppHandle, session_id: &str, signal: LogSignal) {
+    let session_id = session_id.to_string();
+    // Окна уже может не быть: тогда сообщать некому.
+    let _ = match signal {
+        LogSignal::Output { text, dropped } => app.emit(
+            "log-stream-output",
+            LogOutput {
+                session_id,
+                text,
+                dropped,
+            },
+        ),
+        LogSignal::Ended(end) => app.emit("log-stream-closed", LogStreamClosed { session_id, end }),
+    };
+}
+
+/// Интерфейс показал прошлые строки: можно присылать следующие.
 #[tauri::command]
-fn close_log_stream(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
-    Ok(log_stream::close(&state.log_streams, &session_id)?)
+fn log_stream_shown(state: State<'_, AppState>, session_id: String) {
+    log_stream::shown(&state.log_streams, &session_id);
+}
+
+/// Заканчивает слежение; на сервере от него ничего не остаётся.
+#[tauri::command]
+fn close_log_stream(state: State<'_, AppState>, session_id: String) {
+    log_stream::close(&state.log_streams, &session_id);
 }
 
 /// Открытые порты и соединения сервера. Root не нужен.
@@ -2655,9 +2679,9 @@ pub fn run() {
             create_container_resource,
             remove_container_resource,
             container_exec,
-            get_logs,
             get_log_files,
             start_log_stream,
+            log_stream_shown,
             close_log_stream,
             read_sockets,
             read_socket_owners,

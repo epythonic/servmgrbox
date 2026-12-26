@@ -2,7 +2,7 @@
 //! (`sbx-debian-systemd`). Серверы и запуск описаны в `remote_write::live_tests`.
 
 use super::*;
-use crate::models::TerminalEnd;
+use crate::models::SessionEnd;
 use crate::ssh::live_tests::Live;
 use crate::tunnels::live_tests::{middleman, SILENT};
 use std::time::Instant;
@@ -17,7 +17,7 @@ struct Screen {
     signals: mpsc::Receiver<TerminalSignal>,
     /// Напечатанное.
     text: String,
-    end: Option<TerminalEnd>,
+    end: Option<SessionEnd>,
     /// Подтверждать ли показанное.
     keeps_up: bool,
     /// Хранилище живёт, пока живёт терминал.
@@ -134,7 +134,7 @@ fn live_a_shell_answers_and_ends_with_its_code() {
         assert!(!screen.text.contains('\u{FFFD}'), "a letter is broken");
         screen.send("exit 3\r");
         screen.until(10, |screen| screen.end.is_some());
-        assert_eq!(screen.end, Some(TerminalEnd::Exited { status: Some(3) }));
+        assert_eq!(screen.end, Some(SessionEnd::Exited { status: Some(3) }));
         assert!(screen.sessions.lock().unwrap().is_empty());
     }
 }
@@ -149,12 +149,12 @@ fn live_a_command_ends_with_its_code() {
         screen.see("started");
         assert_eq!(screen.job(), TerminalJob::Running { name: None });
         screen.until(10, |screen| screen.end.is_some());
-        assert_eq!(screen.end, Some(TerminalEnd::Exited { status: Some(7) }));
+        assert_eq!(screen.end, Some(SessionEnd::Exited { status: Some(7) }));
         assert_eq!(screen.job(), TerminalJob::Idle);
 
         let mut screen = Screen::open(port, Some("echo started; kill -9 $$"));
         screen.until(10, |screen| screen.end.is_some());
-        assert_eq!(screen.end, Some(TerminalEnd::Exited { status: None }));
+        assert_eq!(screen.end, Some(SessionEnd::Exited { status: None }));
     }
 }
 
@@ -213,7 +213,7 @@ fn live_the_program_of_a_terminal_is_named() {
         screen.see("after");
         close(&screen.sessions, &screen.id);
         screen.until(5, |screen| screen.end.is_some());
-        assert_eq!(screen.end, Some(TerminalEnd::Closed));
+        assert_eq!(screen.end, Some(SessionEnd::Closed));
         thread::sleep(Duration::from_millis(500));
         assert_eq!(
             screen.sh("cat /proc/[0-9]*/cmdline | tr '\\0' ' ' | grep -o 'sleep 73[.]5'"),
@@ -242,5 +242,5 @@ fn live_a_silent_connection_is_noticed() {
     assert!(asked.elapsed() < Duration::from_millis(2500));
     let noticed = screen.until(45, |screen| screen.end.is_some());
     println!("a silent connection noticed in {noticed:?}");
-    assert!(matches!(screen.end, Some(TerminalEnd::Lost { .. })));
+    assert!(matches!(screen.end, Some(SessionEnd::Lost { .. })));
 }

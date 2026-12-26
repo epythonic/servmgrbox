@@ -589,6 +589,8 @@ pub struct ServiceProfile {
     /// Последние строки журнала службы; `None`, если на сервере нет
     /// `journalctl`.
     pub journal: Option<Vec<String>>,
+    /// В `journal` только записи пользователя соединения: остальные ему не видны.
+    pub journal_partial: bool,
 }
 
 /// Действие со службой.
@@ -1115,44 +1117,135 @@ pub enum SocketOwners {
     Unknown { reason: RightsGap, detail: String },
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LogsRequest {
-    pub source: String,
-    pub service: Option<String>,
-    pub container: Option<String>,
+/// Откуда журнал.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum LogSource {
+    /// Системный журнал: journald, а без него память или файл `syslogd`.
+    System,
+    /// Записи одной службы systemd.
+    Service {
+        name: String,
+    },
+    Container {
+        name: String,
+    },
     /// Запущенный проект Compose; `service` оставляет одну его службу.
-    #[serde(default)]
-    pub compose_project: Option<String>,
-    pub file_path: Option<String>,
-    pub lines: u32,
-    pub since: Option<String>,
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub severity: Option<String>,
+    Compose {
+        project: String,
+        service: Option<String>,
+    },
+    /// Файл сервера, а с `container` — файл внутри контейнера.
+    File {
+        path: String,
+        container: Option<String>,
+    },
 }
 
+/// С какого времени показывать записи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogPeriod {
+    /// За последний час.
+    Hour,
+    /// С начала дня по часам сервера.
+    Today,
+}
+
+/// Наименьшая важность записи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogLevel {
+    Error,
+    Warning,
+}
+
+/// Какой журнал показать. Время и уровень действуют, только если источник их
+/// понимает: время — у journald, контейнеров и Compose, уровень — у journald.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogRequest {
+    pub source: LogSource,
+    /// Сколько последних строк показать до новых.
+    pub lines: u32,
+    pub since: Option<LogPeriod>,
+    pub level: Option<LogLevel>,
+}
+
+/// Просьба следить за журналом.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogStreamRequest {
     pub session_id: String,
     pub server_id: String,
-    pub logs: LogsRequest,
+    pub log: LogRequest,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Что на самом деле показано.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum LogOrigin {
+    /// Журнал systemd.
+    Journal,
+    /// Память `syslogd`.
+    Buffer,
+    File {
+        path: String,
+    },
+    /// Docker, Podman или Compose.
+    Program,
+}
+
+/// Слежение началось.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogStreamStarted {
     pub session_id: String,
-    pub server_id: String,
+    pub origin: LogOrigin,
+    /// Показаны только записи пользователя соединения: остальные ему не видны.
+    pub partial: bool,
 }
 
+/// Новые строки журнала. Следующие придут, когда интерфейс покажет эти.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LogStreamEvent {
+pub struct LogOutput {
     pub session_id: String,
-    pub data: String,
+    pub text: String,
+    /// Сколько строк перед этими отброшено: их было больше предела.
+    pub dropped: u64,
+}
+
+/// Событие о конце слежения.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogStreamClosed {
+    pub session_id: String,
+    pub end: SessionEnd,
+}
+
+/// Файл журнала из `/var/log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFile {
+    pub path: String,
+    /// Байт.
+    pub size: u64,
+    /// Время изменения, секунды с начала эпохи.
+    pub modified: i64,
+    /// Может ли читать его тот, от чьего имени прочитан список.
+    pub readable: bool,
+}
+
+/// Файлы журналов, свежие первыми.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFiles {
+    pub files: Vec<LogFile>,
+    /// Есть папки, в которые войти нельзя: файлы в них не названы.
+    pub closed_folders: bool,
+    /// Файлов больше предела.
+    pub truncated: bool,
 }
 
 /// Просьба открыть терминал.
@@ -1193,10 +1286,10 @@ pub struct TerminalOutput {
     pub size: usize,
 }
 
-/// Чем закончился терминал.
+/// Чем закончился долгий сеанс: терминал или слежение за журналом.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
-pub enum TerminalEnd {
+pub enum SessionEnd {
     /// Оболочка или команда закончилась; без кода, если он не пришёл или
     /// программу убил сигнал.
     Exited { status: Option<i32> },
@@ -1211,7 +1304,7 @@ pub enum TerminalEnd {
 #[serde(rename_all = "camelCase")]
 pub struct TerminalClosed {
     pub session_id: String,
-    pub end: TerminalEnd,
+    pub end: SessionEnd,
 }
 
 /// Что сейчас работает в терминале.
@@ -3260,6 +3353,8 @@ pub struct AppSettings {
     pub sidebar_collapsed: Option<bool>,
     /// Раскрытые группы в дереве разделов.
     pub expanded_groups: Option<Vec<String>>,
+    /// Высота нижней панели, точек.
+    pub dock_height: Option<u32>,
 }
 
 /// Почему приложение не смогло открыть свои данные при запуске.

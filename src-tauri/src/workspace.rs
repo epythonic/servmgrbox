@@ -17,6 +17,8 @@ const MAX_TABS: usize = 200;
 const MAX_GROUPS: usize = 50;
 /// Масштаб в процентах, который умеет показать окно.
 const SCALE_RANGE: std::ops::RangeInclusive<u32> = 50..=300;
+/// Высота нижней панели, при которой её ещё видно и которая бывает на экранах.
+const DOCK_RANGE: std::ops::RangeInclusive<u32> = 100..=5000;
 
 /// Ключ активной вкладки в таблице `app_settings`.
 const ACTIVE_SERVER: &str = "activeServerId";
@@ -81,6 +83,8 @@ pub fn load_settings(store: &Store) -> Result<AppSettings, String> {
         scale: setting(&connection, "scale")?.filter(|scale| SCALE_RANGE.contains(scale)),
         sidebar_collapsed: setting(&connection, "sidebarCollapsed")?,
         expanded_groups: setting(&connection, "expandedGroups")?,
+        dock_height: setting(&connection, "dockHeight")?
+            .filter(|height| DOCK_RANGE.contains(height)),
     })
 }
 
@@ -91,6 +95,12 @@ pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), String
         .is_some_and(|scale| !SCALE_RANGE.contains(&scale))
     {
         return Err("Interface scale is out of range".to_string());
+    }
+    if settings
+        .dock_height
+        .is_some_and(|height| !DOCK_RANGE.contains(&height))
+    {
+        return Err("Dock height is out of range".to_string());
     }
     if let Some(groups) = &settings.expanded_groups {
         if groups.len() > MAX_GROUPS {
@@ -115,6 +125,7 @@ pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), String
         "expandedGroups",
         settings.expanded_groups.as_ref(),
     )?;
+    put_setting(&transaction, "dockHeight", settings.dock_height.as_ref())?;
     transaction.commit().map_err(write_error)
 }
 
@@ -283,6 +294,7 @@ mod tests {
             scale: Some(120),
             sidebar_collapsed: Some(true),
             expanded_groups: Some(vec!["system".to_string()]),
+            dock_height: Some(320),
         };
         save_settings(&temp.store, &settings).unwrap();
         assert_eq!(load_settings(&temp.reopen()).unwrap(), settings);
@@ -303,14 +315,21 @@ mod tests {
         assert_eq!(load_settings(&temp.store).unwrap(), AppSettings::default());
     }
 
-    /// Масштаб вне диапазона не сохраняется.
+    /// Масштаб и высота панели вне диапазона не сохраняются.
     #[test]
-    fn an_unusable_scale_is_refused() {
+    fn unusable_sizes_are_refused() {
         let temp = TempStore::new();
-        let settings = AppSettings {
-            scale: Some(1000),
-            ..AppSettings::default()
-        };
-        assert!(save_settings(&temp.store, &settings).is_err());
+        for settings in [
+            AppSettings {
+                scale: Some(1000),
+                ..AppSettings::default()
+            },
+            AppSettings {
+                dock_height: Some(3),
+                ..AppSettings::default()
+            },
+        ] {
+            assert!(save_settings(&temp.store, &settings).is_err());
+        }
     }
 }

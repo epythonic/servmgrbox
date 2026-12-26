@@ -122,6 +122,7 @@ UNITS
 A=/scripts/service_access.sh
 U=/scripts/service_units.sh
 D=/scripts/service_details.sh
+J=/scripts/journal_access.sh
 cat > /tmp/files <<'FILES'
 a.service                              enabled         enabled
 c-failed.service                       disabled        enabled
@@ -232,7 +233,7 @@ expect "a process that is gone" "" "$(who)"
 
 echo "5. one service"
 # details ARGS...: выполнить скрипт сведений через stdin; печатает код
-details() { cat $A $D | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
+details() { cat $A $J $D | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
 cat > /usr/bin/journalctl <<'FAKE'
 #!/bin/sh
 echo "$*" > /tmp/journal-asked
@@ -242,10 +243,11 @@ FAKE
 chmod 755 /usr/bin/journalctl
 fake_proc
 expect "exit status" 0 "$(details MARK a.service)"
-expect "every part in order" "properties journal access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+expect "every part in order" "properties journal visibility access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
 expect "the name comes after the options" 1 "$(grep -c -- '-- a.service$' /tmp/asked)"
 expect "the time is asked as a number" 1 "$(grep -c -- '--timestamp=unix' /tmp/asked)"
 expect "the journal of this service" 1 "$(grep -c -- '-u a.service -n 60' /tmp/journal-asked)"
+expect "root sees the whole journal" full "$(section visibility)"
 expect "a line of the journal" 1 "$(section journal | grep -c 'Started a.service')"
 touch /tmp/old
 expect "a systemd that cannot give the time as a number" 0 "$(details MARK a.service)"
@@ -254,7 +256,7 @@ expect "and still answers" 1 "$(section properties | grep -c '^Id=a.service$')"
 rm /tmp/old
 touch /tmp/nojournal
 expect "a journal that cannot be read" 0 "$(details MARK a.service)"
-expect "is an empty part, not an error" "properties journal access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+expect "is an empty part, not an error" "properties journal visibility access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
 rm /tmp/nojournal /usr/bin/journalctl
 expect "a server without journalctl" 0 "$(details MARK a.service)"
 expect "has no journal part" "properties access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"

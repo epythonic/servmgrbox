@@ -94,28 +94,6 @@ mod live_tests {
         assert!(docker.calls(" up ").is_empty());
     }
 
-    /// Журнал проекта читается с правами среды: у пользователя соединения самой
-    /// программы Compose может не быть.
-    #[test]
-    #[ignore = "needs the SSH test servers"]
-    fn live_a_compose_log_is_read_with_the_rights_of_the_runtime() {
-        let _turn = firewall_server_turn();
-        let mut docker = FakeDocker::install();
-        docker.mode("hidden");
-        let live = crate::ssh::live_tests::Live::new();
-        let id = live.trusted_server_as(2224, "fwpass").id;
-        let request = serde_json::from_value(
-            serde_json::json!({ "source": "compose", "composeProject": "shop", "lines": 5 }),
-        )
-        .unwrap();
-        // Подставная программа журнала не печатает: важно, кто её вызвал.
-        let _ = crate::logs::logs(&live.store, &id, &request, None);
-        assert_eq!(
-            docker.calls(" logs "),
-            ["root compose -p shop logs --tail 5"]
-        );
-    }
-
     /// Проекты Podman не управляются программой, которая работает с Docker.
     #[test]
     #[ignore = "needs the SSH test servers"]
@@ -374,15 +352,6 @@ mod live_tests {
             .unwrap();
         assert_eq!(staging.directory.as_deref(), Some("/data/sbx-far"));
         assert_eq!(states(&staging), "web=running");
-        let request = serde_json::from_value(
-            serde_json::json!({ "source": "compose", "composeProject": "sbx-shop", "lines": 50 }),
-        )
-        .unwrap();
-        let logs = crate::logs::logs(&shop.live.store, &shop.id, &request, None).unwrap();
-        assert!(
-            logs.contains("from-web") && logs.contains("from-db"),
-            "{logs}"
-        );
     }
 
     /// Изменения названы до применения и сверяются ещё раз при выполнении.

@@ -5,8 +5,10 @@
 //! системы и минутами не считается ошибкой. Поэтому после тишины серверу
 //! задаётся вопрос, на который он обязан ответить.
 
+use crate::models::SessionEnd;
 use ssh2::{Channel, ErrorCode};
 use std::io::{ErrorKind, Read};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Пауза, когда делать нечего.
@@ -15,6 +17,8 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(12);
 const QUIET_LIMIT: Duration = Duration::from_secs(15);
 /// Сколько ждать ответа на него.
 const ANSWER_LIMIT: Duration = Duration::from_secs(15);
+/// Сколько ждать кода выхода после конца вывода.
+const EXIT_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Просит ли libssh2 повторить вызов: данных ещё нет или отправка не закончена.
 pub(crate) fn asks_to_wait(error: &ssh2::Error) -> bool {
@@ -50,6 +54,28 @@ pub(crate) fn read_ready(
         }
     }
     Ok(output.len() > before)
+}
+
+/// Чем закончилась программа, вывод которой прочитан. Код приходит отдельно от
+/// конца вывода; не пришёл или программу убил сигнал — кода нет.
+pub(crate) fn exit_of(channel: &mut Channel) -> SessionEnd {
+    let since = Instant::now();
+    let closed = loop {
+        match channel.wait_close() {
+            Ok(()) => break true,
+            Err(error) if asks_to_wait(&error) && since.elapsed() < EXIT_PATIENCE => {
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(_) => break false,
+        }
+    };
+    let killed = channel
+        .exit_signal()
+        .is_ok_and(|status| status.exit_signal.is_some());
+    let status = (closed && !killed)
+        .then(|| channel.exit_status().ok())
+        .flatten();
+    SessionEnd::Exited { status }
 }
 
 /// Отвечает ли сервер.
