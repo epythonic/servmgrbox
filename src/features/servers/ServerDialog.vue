@@ -117,12 +117,15 @@ async function submit(connect: boolean): Promise<void> {
         <h2>{{ title }}</h2>
         <AppButton variant="quiet" icon="close" :disabled="saving" :label="t('servers.form.cancel')" @click="close" />
       </header>
-      <fieldset class="content" :disabled="saving">
-        <ServerImport v-if="sources.entries.length" v-model:fields="fields" :entries="sources.entries" :server-id="identity.id" />
-        <ServerAddressFields v-model:fields="fields" :errors="errors" :server-id="identity.id" @touched="touched" />
-        <ServerLoginFields v-model:fields="fields" :errors="errors" :saved="saved" :copied="request.kind === 'copy'" :keys="sources.keys" @touched="touched" />
-        <ServerAboutFields v-model:fields="fields" :errors="errors" @touched="touched" />
-      </fieldset>
+      <!-- Прокручивается обёртка: сам <fieldset> сжаться и прокрутиться не умеет. -->
+      <div class="content">
+        <fieldset class="fields" :disabled="saving">
+          <ServerImport v-if="sources.entries.length" v-model:fields="fields" :entries="sources.entries" :server-id="identity.id" />
+          <ServerAddressFields v-model:fields="fields" :errors="errors" :server-id="identity.id" @touched="touched" />
+          <ServerLoginFields v-model:fields="fields" :errors="errors" :saved="saved" :copied="request.kind === 'copy'" :keys="sources.keys" @touched="touched" />
+          <ServerAboutFields v-model:fields="fields" :errors="errors" @touched="touched" />
+        </fieldset>
+      </div>
       <footer>
         <div v-if="problem" class="problem" role="alert" data-server-form="problem">
           <strong>{{ problem.title }}</strong>
@@ -165,16 +168,16 @@ async function submit(connect: boolean): Promise<void> {
   }
 
   .content {
+    min-height: 0;
+    padding: 20px;
+    overflow-y: auto;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+
+  .fields {
     display: flex;
     flex-direction: column;
     gap: 22px;
-    min-width: 0;
-    min-height: 0;
-    margin: 0;
-    padding: 20px;
-    overflow-y: auto;
-    border: 0;
-    scrollbar-color: var(--line-strong) transparent;
   }
 
   footer {

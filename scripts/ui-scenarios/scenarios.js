@@ -5226,6 +5226,9 @@
     // Новый сервер: пустые поля названы у полей, и ничего не отправлено.
     await page.click('[data-shell="add-server"]');
     await calm();
+    // Форма выше окна кадра: поля прокручиваются, а кнопки стоят под ними.
+    const [fields, footer] = [".content", "footer"].map((part) => page.rect(`${form("dialog")} ${part}`));
+    check("server form: the fields scroll and never lie under the buttons", page.find(`${form("dialog")} .content`).scrollHeight > fields.height && fields.bottom <= footer.top + 1 && footer.bottom <= 700, `${fields.bottom} / ${footer.top}..${footer.bottom}`);
     await page.fill(field("port"), "");
     await page.click(form("save"));
     check("server form: every wrong field is named and nothing is sent", wrong() === "name,host,port" && saves().length === 0 && page.window.document.activeElement.dataset.serverField === "name", wrong());
