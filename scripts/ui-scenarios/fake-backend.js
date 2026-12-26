@@ -35,6 +35,10 @@
       files: { files: [{ path: "/var/log/nginx/access.log", size: 20480, modified: 1798200000, readable: true }, { path: "/var/log/auth.log", size: 512, modified: 1798100000, readable: false }], closedFolders: true, truncated: false },
       session: null,
     },
+    /** Система, которую видит интерфейс: сценарии не должны зависеть от компьютера, где они идут. */
+    system: "X11; Linux x86_64",
+    /** Занимает ли окно весь экран. */
+    fullscreen: false,
     /** Команды, для которых нет обработчика: сценарий считает это ошибкой. */
     unmocked: [],
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
@@ -385,6 +389,8 @@
     },
     /** Две вкладки прошлого запуска, выбрана вторая. */
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
+    /** Окно macOS: рамку и кнопки рисует система, интерфейс увеличен. */
+    macos: () => { fake.system = "Macintosh; Intel Mac OS X 10_15_7"; fake.settings.scale = 160; },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
     /** Прежняя версия сохранила вкладку на терминале: теперь он открывается в нижней панели. */
@@ -727,6 +733,7 @@
   };
   // Начальное состояние собирается помощниками, поэтому задаётся после них.
   seeds[new URLSearchParams(location.search).get("seed")]?.();
+  Object.defineProperty(navigator, "userAgent", { value: `Mozilla/5.0 (${fake.system})` });
 
   const handlers = {
     get_startup_error: () => fake.startupError,
@@ -1246,6 +1253,7 @@
       // Окно выбора файлов: сценарий заранее говорит, что «выбрал пользователь».
       if (command === "plugin:dialog|open" && fake.picked) return fake.picked;
       if (command === "plugin:dialog|save") return fake.saveTarget;
+      if (command === "plugin:window|is_fullscreen") return fake.fullscreen;
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;
       // Ответ приходит не в том же тике, что и вызов: так сценарий видит операцию в строке, как при настоящем бэкенде.

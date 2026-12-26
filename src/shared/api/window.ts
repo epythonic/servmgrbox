@@ -41,6 +41,26 @@ export async function onCloseRequested(mayClose: () => Promise<boolean>): Promis
 }
 
 /**
+ * Сообщает, занимает ли окно весь экран: сразу и после каждой перемены
+ * размера. Отдельного события у Tauri нет, но размер в конце перехода меняется
+ * всегда. Возвращает отписку.
+ */
+export async function watchFullscreen(changed: (fullscreen: boolean) => void): Promise<() => void> {
+  const appWindow = getCurrentWindow();
+  let asked = 0;
+  /** Спрашивает окно. Пока его тянут за край, вопросов много: ответ на прежний не важен. */
+  const read = async (): Promise<void> => {
+    asked += 1;
+    const question = asked;
+    const fullscreen = await appWindow.isFullscreen();
+    if (question === asked) changed(fullscreen);
+  };
+  const stop = await appWindow.onResized(() => { void read().catch(() => undefined); });
+  await read();
+  return stop;
+}
+
+/**
  * Подписывает пункт «Завершить» в меню приложения на языке интерфейса. Меню
  * есть только в macOS; в остальных системах вызов ничего не меняет.
  */

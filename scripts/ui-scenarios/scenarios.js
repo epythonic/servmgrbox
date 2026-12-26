@@ -816,6 +816,22 @@
     check("start: connecting opens the restored section", restored.fake.argsOf("connect_server")[0]?.serverId === "s1");
     restored.close();
 
+    check("shell: on Linux the app draws the window buttons on the right", count(".window-controls [data-window]") === 3 && $(".app-header").lastElementChild === $(".window-controls") && !$('[data-shell="system-buttons"]'));
+    // На macOS кнопки рисует система, и полоса оставляет под них место: на весь экран оно не нужно.
+    const macos = await openFrame("macos", '[data-shell="server-list"]');
+    const space = '[data-shell="system-buttons"]';
+    check("shell: on macOS the system draws the window buttons", macos.count("[data-window]") === 0 && macos.count(space) === 1);
+    check("shell: the space for them does not grow with the interface", Math.round(macos.rect(space).width) === 50 && macos.rect(space).left === 0 && macos.rect(".brand").left === macos.rect(space).right, String(macos.rect(space).width));
+    macos.fake.fullscreen = true;
+    macos.fake.emit("tauri://resize", { width: 1920, height: 1080 });
+    await until(() => macos.count(space) === 0, "the full screen window");
+    check("shell: a full screen window leaves no empty space", macos.rect(".brand").left === 0);
+    macos.fake.fullscreen = false;
+    macos.fake.emit("tauri://resize", { width: 1100, height: 700 });
+    await until(() => macos.count(space) === 1, "the usual window");
+    check("shell: the space comes back with the window buttons", macos.rect(".brand").left > 0);
+    macos.close();
+
     const tooNew = await openFrame("tooNew", ".startup-error");
     check("start: a newer database is explained with its location", tooNew.text(".startup-error").includes("/data/servmgrbox.sqlite3") && tooNew.text("h1").includes("newer version"), tooNew.text(".startup-error"));
     check("start: nothing else is asked of the backend after that", tooNew.fake.calls.every((call) => ["get_startup_error", "set_quit_label"].includes(call.command) || call.command.startsWith("plugin:")), tooNew.fake.calls.map((call) => call.command).join());
