@@ -16,6 +16,10 @@ export interface ServerFields {
   username: string;
   authMethod: AuthMethod;
   keyPath: string;
+  /** Открытый ключ для входа через агент; пусто, если не выбран. */
+  agentKey: string;
+  /** Адрес агента; пусто — системный. */
+  agentPath: string;
   /** Пусто — подключаться напрямую. */
   jumpHostId: string;
   /** Через запятую. */
@@ -37,14 +41,14 @@ export interface ServerIdentity {
 /** Поле, которое не даёт сохранить, и чем оно плохо. */
 export interface FieldProblem {
   field: ServerField;
-  reason: "empty" | "badPort";
+  reason: "empty" | "badPort" | "notChosen";
 }
 
 /** Поля нового сервера. */
 export function newFields(): ServerFields {
   const kept = (): SecretEntry => ({ mode: "keep", value: "" });
   return {
-    name: "", groupName: "", host: "", port: "22", username: "root", authMethod: "password", keyPath: "", jumpHostId: "", tags: "", notes: "", favorite: false,
+    name: "", groupName: "", host: "", port: "22", username: "root", authMethod: "password", keyPath: "", agentKey: "", agentPath: "", jumpHostId: "", tags: "", notes: "", favorite: false,
     secrets: { password: kept(), keyPassphrase: kept(), sudoPassword: kept() },
   };
 }
@@ -60,6 +64,8 @@ export function fieldsOf(server: ServerProfile): ServerFields {
     username: server.username,
     authMethod: server.authMethod,
     keyPath: server.keyPath ?? "",
+    agentKey: server.agentKey ?? "",
+    agentPath: server.agentPath ?? "",
     jumpHostId: server.jumpHostId ?? "",
     tags: server.tags.join(", "),
     notes: server.notes,
@@ -77,6 +83,7 @@ export function portNumber(text: string): number | null {
 export function problemsOf(fields: ServerFields): FieldProblem[] {
   const required = ["name", "host", "username", ...(fields.authMethod === "privateKey" ? ["keyPath" as const] : [])] as const;
   const problems: FieldProblem[] = required.filter((field) => !fields[field].trim()).map((field) => ({ field, reason: "empty" }));
+  if (fields.authMethod === "agent" && !fields.agentKey) problems.push({ field: "agentKey", reason: "notChosen" });
   if (portNumber(fields.port) === null) problems.push({ field: "port", reason: "badPort" });
   return problems;
 }
@@ -95,6 +102,7 @@ function secretChange({ mode, value }: SecretEntry): SecretChange {
 export function draftOf(identity: ServerIdentity, fields: ServerFields): ServerDraft {
   const { password, keyPassphrase, sudoPassword } = fields.secrets;
   const withKey = fields.authMethod === "privateKey";
+  const withAgent = fields.authMethod === "agent";
   return {
     ...identity,
     name: fields.name,
@@ -103,12 +111,14 @@ export function draftOf(identity: ServerIdentity, fields: ServerFields): ServerD
     username: fields.username,
     authMethod: fields.authMethod,
     keyPath: withKey ? fields.keyPath.trim() : undefined,
+    agentKey: withAgent ? fields.agentKey : undefined,
+    agentPath: (withAgent && fields.agentPath.trim()) || undefined,
     jumpHostId: fields.jumpHostId || undefined,
     groupName: fields.groupName.trim() || undefined,
     tags: fields.tags.split(",").map((tag) => tag.trim()).filter(Boolean),
     notes: fields.notes,
     favorite: fields.favorite,
-    secrets: { password: withKey ? { kind: "keep" } : secretChange(password), keyPassphrase: withKey ? secretChange(keyPassphrase) : { kind: "keep" }, sudoPassword: secretChange(sudoPassword) },
+    secrets: { password: fields.authMethod === "password" ? secretChange(password) : { kind: "keep" }, keyPassphrase: withKey ? secretChange(keyPassphrase) : { kind: "keep" }, sudoPassword: secretChange(sudoPassword) },
   };
 }
 
@@ -136,7 +146,7 @@ export function findJump(servers: readonly ServerProfile[], jump: SshConfigJump)
 }
 
 /** Поля, которые заполняет запись `~/.ssh/config`. */
-type ImportedFields = Pick<ServerFields, "name" | "host" | "port" | "username" | "authMethod" | "keyPath" | "jumpHostId">;
+type ImportedFields = Pick<ServerFields, "name" | "host" | "port" | "username" | "authMethod" | "keyPath" | "agentKey" | "agentPath" | "jumpHostId">;
 
 /** Что было в полях до импорта и что в них оставил он. */
 export interface ImportTrace {
@@ -145,8 +155,8 @@ export interface ImportTrace {
 }
 
 /** Снимок полей, которые заполняет запись. */
-function importedFields({ name, host, port, username, authMethod, keyPath, jumpHostId }: ServerFields): ImportedFields {
-  return { name, host, port, username, authMethod, keyPath, jumpHostId };
+function importedFields({ name, host, port, username, authMethod, keyPath, agentKey, agentPath, jumpHostId }: ServerFields): ImportedFields {
+  return { name, host, port, username, authMethod, keyPath, agentKey, agentPath, jumpHostId };
 }
 
 /** О чём сказать после импорта записи `~/.ssh/config`. */
@@ -173,6 +183,10 @@ export function applyEntry(fields: ServerFields, entry: SshConfigEntry, possible
   if (entry.keyPath !== null) {
     fields.authMethod = "privateKey";
     fields.keyPath = entry.keyPath;
+  } else if (entry.agent !== null) {
+    fields.authMethod = "agent";
+    fields.agentPath = entry.agent.path ?? "";
+    fields.agentKey = entry.agent.key ?? "";
   }
   fields.jumpHostId = jump?.id ?? "";
   const notes = { partial: entry.partial, missingJump: entry.jump && !jump ? entry.jump.name : null, severalJumps: entry.jump?.several ?? false };
@@ -182,11 +196,13 @@ export function applyEntry(fields: ServerFields, entry: SshConfigEntry, possible
 /**
  * Убирает подставленное импортом, когда выбрали другую запись: иначе ключ и
  * пользователь одного сервера остались бы у другого. Исправленное после импорта
- * не трогает, а с исправленным ключом остаётся и вход по ключу.
+ * не трогает, а с исправленным ключом остаётся и вход по ключу. Ключ, выбранный
+ * у агента, остаётся вместе с адресом этого агента.
  */
 export function undoEntry(fields: ServerFields, { before, after }: ImportTrace): void {
-  if (fields.keyPath === after.keyPath && fields.authMethod === after.authMethod) fields.authMethod = before.authMethod;
-  for (const name of ["name", "host", "port", "username", "keyPath", "jumpHostId"] as const) {
+  const agentKept = fields.agentKey !== after.agentKey;
+  if (fields.keyPath === after.keyPath && !agentKept && fields.authMethod === after.authMethod) fields.authMethod = before.authMethod;
+  for (const name of ["name", "host", "port", "username", "keyPath", "jumpHostId", "agentKey", ...(agentKept ? [] : ["agentPath" as const])] as const) {
     if (fields[name] === after[name]) fields[name] = before[name];
   }
 }

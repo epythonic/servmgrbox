@@ -38,7 +38,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td width="50%" valign="top">
       <h3>Conectare</h3>
-      Autentificare cu parolă sau cheie, lanțuri de servere intermediare (bastion), import de hosturi din <code>~/.ssh/config</code>. O cheie de server nouă sau schimbată este afișată înainte de conectare.
+      Autentificare cu parolă, cheie sau prin ssh-agent, lanțuri de servere intermediare (bastion), import de hosturi din <code>~/.ssh/config</code>. O cheie de server nouă sau schimbată este afișată înainte de conectare.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
@@ -109,7 +109,7 @@ Fiecare comandă trimisă unui server este o operație separată. O citire de ca
 ```mermaid
 flowchart LR
     C([Conectare]) --> H{Cheia serverului<br/>este în known_hosts?}
-    H -->|coincide| A[Autentificare cu parolă<br/>sau cheie]
+    H -->|coincide| A[Autentificare cu parolă, cheie<br/>sau prin ssh-agent]
     H -->|nouă sau diferită| Q[Afișează amprenta<br/>și întreabă]
     Q -->|acceptată| A
     A --> P[Detectează ce are<br/>serverul]
@@ -130,7 +130,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
 | Toată interfața este din componente Vue 3, iar fiecare text se află într-un dicționar | O modificare pe un ecran nu strică altul, iar rusa și engleza rămân la fel de complete | Un text nou trebuie scris deodată în ambele limbi |
-| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent. `~/.ssh/config` este citit după regulile OpenSSH, dar condițiile `Match` nu sunt evaluate, iar formularul spune acest lucru |
+| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Pentru autentificarea prin ssh-agent, o funcție din libssh2 este apelată direct, iar acesta este singurul modul al proiectului cu `unsafe`. `~/.ssh/config` este citit după regulile OpenSSH, dar condițiile `Match` nu sunt evaluate, iar formularul spune acest lucru |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată: rămâne doar ștergerea tuturor parolelor salvate, pentru care nu este nevoie de ea |
 
@@ -238,6 +238,8 @@ servmgrbox/
 │   │   ├── dial.rs           # adresele serverului pe rând, portul local, memoria autentificărilor respinse
 │   │   ├── server_path.rs    # calea de pe server: aceeași pe orice sistem rulează aplicația
 │   │   ├── server_files.rs   # SFTP: singurul loc unde calea de pe server ajunge în bibliotecă
+│   │   ├── ssh_agent.rs      # dialogul cu ssh-agent: cheile și semnăturile lui
+│   │   ├── agent_login.rs    # autentificarea pe server cu semnătura agentului
 │   │   ├── known_hosts.rs    # fișierul cu cheile serverelor, comun cu OpenSSH
 │   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
 │   │   ├── container_runtime.rs  # Docker sau Podman și drepturile necesare

@@ -17,6 +17,7 @@ const STEPS: &[Step] = &[
     mark_commands,
     remember_hidden_problems,
     remember_summaries,
+    add_agent_login,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -205,6 +206,15 @@ fn remember_summaries(transaction: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Версия 6: вход через ssh-agent. `agent_key` — открытый ключ, которым входить,
+/// `agent_path` — адрес агента; пусто, если он системный.
+fn add_agent_login(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "ALTER TABLE servers ADD COLUMN agent_key TEXT;
+         ALTER TABLE servers ADD COLUMN agent_path TEXT;",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +339,22 @@ mod tests {
             let query = format!("SELECT COUNT(*) FROM {table}");
             assert_eq!(count(&connection, &query), rows, "{table}");
         }
+    }
+
+    /// Прежние серверы входят тем же способом, что и раньше.
+    #[test]
+    fn old_servers_keep_their_login() {
+        let mut connection = first_release();
+        run(&mut connection, &STEPS[..5]).unwrap();
+        upgrade(&mut connection).unwrap();
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM servers
+                 WHERE auth_method = 'password' AND agent_key IS NULL AND agent_path IS NULL"
+            ),
+            1
+        );
     }
 
     /// Сломавшийся шаг отменяет и те, что выполнились до него.

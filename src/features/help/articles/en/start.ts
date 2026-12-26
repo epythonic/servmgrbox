@@ -7,7 +7,7 @@ export const start: Blocks = [
   steps(
     "On the list of servers, press {=servers.add}.",
     "Enter the address, the SSH port and the user. If `~/.ssh/config` already describes the server, the form can be filled in from there.",
-    "Choose to log in with a password or with a key file.",
+    "Choose to log in with a password, with a key file or through an agent.",
     "If the user is not root and sudo asks for a password, fill in {=servers.form.sudo} too. What it is for is explained in {@root}.",
     "Press {=servers.form.saveConnect}.",
   ),

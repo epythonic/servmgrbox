@@ -1,8 +1,10 @@
+use crate::agent_login::{self, LoginFailure};
 use crate::credentials::SecretKind;
 use crate::dial::{dial, note_login, was_rejected_recently, DialFailure, Entry, Route};
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
 use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
 use crate::server_files::ServerFiles;
+use crate::ssh_agent::{self, Agent, AgentFailure, Wait};
 use crate::storage::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -113,6 +115,43 @@ pub(crate) enum ConnectionStep {
     PrivateKey,
     /// В настройках сервера нет ни пароля, ни файла ключа: входить нечем.
     NoSecret,
+    /// ssh-agent не отвечает, или его адреса нет.
+    AgentUnavailable,
+    /// Выбранного ключа у агента нет; запертый агент отвечает так же.
+    AgentKeyMissing,
+    /// Агент не подписал вход: отказал сам или запрос отклонил пользователь.
+    AgentRefused,
+    /// Агент не ответил на просьбу о подписи до конца срока.
+    AgentSilent,
+}
+
+impl ConnectionStep {
+    /// Дело в агенте: спрашивать его снова без пользователя нельзя.
+    pub(crate) fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Self::AgentUnavailable | Self::AgentKeyMissing | Self::AgentRefused | Self::AgentSilent
+        )
+    }
+
+    /// Повтор без пользователя не поможет, а навредить может: сервер считает
+    /// неудачные входы, а агент каждый раз просит подтверждение.
+    pub(crate) fn needs_user(self) -> bool {
+        self.is_agent()
+            || matches!(
+                self,
+                Self::Authentication | Self::Penalized | Self::PrivateKey | Self::NoSecret
+            )
+    }
+
+    /// Считает ли такой вход неудачным сам сервер. Вход, брошенный без подписи
+    /// агента, sshd засчитывает так же, как неверный пароль.
+    fn is_counted_by_server(self) -> bool {
+        matches!(
+            self,
+            Self::Authentication | Self::AgentRefused | Self::AgentSilent
+        )
+    }
 }
 
 /// Причина, по которой не удалось подключиться. Интерфейс называет её на своём
@@ -157,6 +196,18 @@ impl ConnectionFailure {
             }
             ConnectionStep::NoSecret => {
                 format!("No password or private key is stored for {}", profile.name)
+            }
+            ConnectionStep::AgentUnavailable => {
+                format!("The SSH agent for {} is not available", profile.name)
+            }
+            ConnectionStep::AgentKeyMissing => {
+                format!("The SSH agent has no key chosen for {}", profile.name)
+            }
+            ConnectionStep::AgentRefused => {
+                format!("The SSH agent did not sign the login to {}", profile.name)
+            }
+            ConnectionStep::AgentSilent => {
+                format!("The SSH agent did not answer in time for {}", profile.name)
             }
         };
         let message = if detail.is_empty() {
@@ -465,12 +516,33 @@ impl SshClient {
             return Err("Bastion chains are limited to 16 profiles".to_string());
         }
         visited.push(profile.id.clone());
+        // Без ключа у агента незачем беспокоить сервер: брошенный вход он
+        // посчитал бы неудачным.
+        let agent = match profile.auth_method {
+            AuthMethod::Agent => Some(ready_agent(profile, cancellation)?),
+            AuthMethod::Password | AuthMethod::PrivateKey => None,
+        };
         let (session, address) = open_session(profile, cancellation, store, visited, entry)?;
         verify_host_key(&session, profile, store)?;
-        let login = authenticate(&session, profile, store);
+        let login = match &agent {
+            Some((agent, key)) => {
+                let limit = match entry {
+                    Entry::Fresh => ssh_agent::SIGN_WAIT,
+                    Entry::Again(_) => ssh_agent::CHECK_WAIT,
+                };
+                let wait = Wait {
+                    limit,
+                    cancellation,
+                };
+                login_with_agent(&session, profile, agent, key, wait)
+            }
+            None => authenticate(&session, profile, store),
+        };
         let rejected = login.as_ref().is_err_and(|error| {
-            ConnectionFailure::parse(error)
-                .is_some_and(|failure| failure.step == ConnectionStep::Authentication)
+            // Отмена во время входа бывает только при ожидании агента.
+            error == OPERATION_CANCELLED
+                || ConnectionFailure::parse(error)
+                    .is_some_and(|failure| failure.step.is_counted_by_server())
         });
         if rejected || login.is_ok() {
             note_login(route_of(profile), rejected);
@@ -1244,7 +1316,69 @@ impl<'a> KeyboardInteractivePrompt for PasswordPrompter<'a> {
     }
 }
 
-/// Входит на сервер паролем или ключом из профиля. Отказ сервера, негодный
+/// Ошибка подключения из отказа агента; отмена остаётся отменой.
+fn agent_failure(profile: &ServerProfile, failure: AgentFailure) -> String {
+    let (step, detail) = match failure {
+        AgentFailure::Cancelled => return OPERATION_CANCELLED.to_string(),
+        AgentFailure::NoAddress => (
+            ConnectionStep::AgentUnavailable,
+            "SSH_AUTH_SOCK is not set".to_string(),
+        ),
+        AgentFailure::Unavailable(detail) => (ConnectionStep::AgentUnavailable, detail),
+        AgentFailure::KeyMissing => (
+            ConnectionStep::AgentKeyMissing,
+            ssh_agent::describe(profile.agent_key.as_deref().unwrap_or_default()),
+        ),
+        AgentFailure::Refused(detail) => (ConnectionStep::AgentRefused, detail),
+        AgentFailure::Silent(_) => (ConnectionStep::AgentSilent, String::new()),
+    };
+    ConnectionFailure::new(step, profile, detail).into_error()
+}
+
+/// Агент этого сервера и данные выбранного ключа, если ключ у агента есть.
+/// Подписи не просит.
+fn ready_agent(
+    profile: &ServerProfile,
+    cancellation: Option<&Arc<AtomicBool>>,
+) -> Result<(Agent, Vec<u8>), String> {
+    let key = profile
+        .agent_key
+        .as_deref()
+        .and_then(ssh_agent::blob_of)
+        .ok_or_else(|| {
+            ConnectionFailure::new(ConnectionStep::NoSecret, profile, "").into_error()
+        })?;
+    let wait = Wait {
+        limit: ssh_agent::LIST_WAIT,
+        cancellation,
+    };
+    Agent::at(profile.agent_path.as_deref())
+        .and_then(|agent| agent.ensure_key(&key, wait).map(|()| agent))
+        .map(|agent| (agent, key))
+        .map_err(|failure| agent_failure(profile, failure))
+}
+
+/// Входит на сервер подписью агента. Отказ агента и отказ сервера — разные
+/// причины.
+fn login_with_agent(
+    session: &Session,
+    profile: &ServerProfile,
+    agent: &Agent,
+    key: &[u8],
+    wait: Wait<'_>,
+) -> Result<(), String> {
+    agent_login::login(session, &profile.username, key, agent, wait).map_err(
+        |failure| match failure {
+            LoginFailure::Agent(failure) => agent_failure(profile, failure),
+            LoginFailure::Server(error) => {
+                let step = login_failure_step(error.code());
+                ConnectionFailure::new(step, profile, error.message()).into_error()
+            }
+        },
+    )
+}
+
+/// Входит на сервер паролем или ключом из файла. Отказ сервера, негодный
 /// файл ключа и связь, пропавшая посреди входа, возвращаются причиной сбоя
 /// подключения со своим шагом.
 fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Result<(), String> {
@@ -1357,6 +1491,8 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                     .into_error()
                 })?;
         }
+        // Этот вход выполняет `login_with_agent`: ему нужны агент и срок.
+        AuthMethod::Agent => return Err(nothing()),
     }
     if !session.authenticated() {
         return Err(rejected(String::new()));
@@ -1699,13 +1835,7 @@ where
 /// ключ повтором не исправить, а сервер считает неудачные входы.
 fn is_retryable_connection_error(error: &str) -> bool {
     if let Some(failure) = ConnectionFailure::parse(error) {
-        return !matches!(
-            failure.step,
-            ConnectionStep::Authentication
-                | ConnectionStep::Penalized
-                | ConnectionStep::PrivateKey
-                | ConnectionStep::NoSecret
-        );
+        return !failure.step.needs_user();
     }
     let error = error.to_ascii_lowercase();
     !["host_key_", "master_password_", "marked as revoked"]
@@ -1844,7 +1974,9 @@ pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Re
 }
 
 /// Есть ли чем войти на этот сервер заново: доступны ли секреты его и
-/// промежуточных серверов. Ошибка — просьба отпереть хранилище.
+/// промежуточных серверов, а при входе через агент — есть ли у агента ключ.
+/// Ошибка — просьба отпереть хранилище или причина с агентом. Подписи у агента
+/// не просит: лишний запрос подтверждения ничего бы не обещал.
 ///
 /// Спрашивают об этом до изменения, которое проверяется новым входом. Соединение
 /// могло открыться раньше, чем хранилище заперли, и тогда проверка не удалась бы
@@ -1853,11 +1985,17 @@ pub(crate) fn ensure_login_secrets(profile: &ServerProfile, store: &Store) -> Re
     let mut visited = Vec::new();
     let mut next = Some(profile.clone());
     while let Some(profile) = next.filter(|profile| !visited.contains(&profile.id)) {
-        let kind = match profile.auth_method {
-            AuthMethod::Password => SecretKind::Password,
-            AuthMethod::PrivateKey => SecretKind::KeyPassphrase,
-        };
-        store.get_secret(&profile.id, kind)?;
+        match profile.auth_method {
+            AuthMethod::Password => {
+                store.get_secret(&profile.id, SecretKind::Password)?;
+            }
+            AuthMethod::PrivateKey => {
+                store.get_secret(&profile.id, SecretKind::KeyPassphrase)?;
+            }
+            AuthMethod::Agent => {
+                ready_agent(&profile, None)?;
+            }
+        }
         next = profile
             .jump_host_id
             .as_deref()
@@ -1870,13 +2008,17 @@ pub(crate) fn ensure_login_secrets(profile: &ServerProfile, store: &Store) -> Re
 
 /// То, от чего зависит соединение: сменилось — прежнее уже не годится.
 pub(crate) fn profile_key(profile: &ServerProfile) -> String {
+    // Имя ключа меняет агент, а ключ от этого остаётся тем же.
+    let agent_key = profile.agent_key.as_deref().unwrap_or_default();
+    let agent_key = agent_key.split(' ').nth(1).unwrap_or_default();
     format!(
-        "{}:{}:{}:{:?}:{}:{}",
+        "{}:{}:{}:{:?}:{}:{agent_key}:{}:{}",
         profile.host,
         profile.port,
         profile.username,
         profile.auth_method,
         profile.key_path.as_deref().unwrap_or_default(),
+        profile.agent_path.as_deref().unwrap_or_default(),
         profile.jump_host_id.as_deref().unwrap_or_default()
     )
 }
@@ -2437,6 +2579,10 @@ mod tests {
             (ConnectionStep::Authentication, "authentication"),
             (ConnectionStep::PrivateKey, "privateKey"),
             (ConnectionStep::NoSecret, "noSecret"),
+            (ConnectionStep::AgentUnavailable, "agentUnavailable"),
+            (ConnectionStep::AgentKeyMissing, "agentKeyMissing"),
+            (ConnectionStep::AgentRefused, "agentRefused"),
+            (ConnectionStep::AgentSilent, "agentSilent"),
         ] {
             let error = ConnectionFailure::new(step, &profile, "detail").into_error();
             let payload: serde_json::Value =
@@ -2615,7 +2761,77 @@ mod tests {
         assert!(!is_retryable_connection_error(&error(
             ConnectionStep::NoSecret
         )));
+        for step in [
+            ConnectionStep::AgentUnavailable,
+            ConnectionStep::AgentKeyMissing,
+            ConnectionStep::AgentRefused,
+            ConnectionStep::AgentSilent,
+        ] {
+            assert!(!is_retryable_connection_error(&error(step)), "{step:?}");
+        }
         assert!(is_retryable_connection_error("Could not reach web: reset"));
+    }
+
+    /// Профиль с входом через этого агента.
+    #[cfg(unix)]
+    fn agent_draft(
+        name: &str,
+        port: u16,
+        kind: &str,
+        agent: &ssh_agent::tests::FakeAgent,
+    ) -> crate::models::ServerDraft {
+        let key = ssh_agent::AgentKey {
+            blob: ssh_agent::tests::blob(kind),
+            name: "work".to_string(),
+        };
+        crate::storage::tests::server(json!({
+            "name": name, "host": "127.0.0.1", "port": port, "authMethod": "agent",
+            "agentKey": ssh_agent::public_line(&key), "agentPath": agent.path(),
+        }))
+    }
+
+    /// Без ключа у агента до сервера дело не доходит: он посчитал бы вход
+    /// неудачным. Хранилище паролей для такого входа не нужно.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_key_is_found_out_before_the_server_is_called() {
+        use crate::storage::tests::{save, TempStore};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let agent = ssh_agent::tests::FakeAgent::with_key(&ssh_agent::tests::blob("ssh-rsa"), None);
+        let temp = TempStore::new();
+        let step = |error: &str| ConnectionFailure::parse(error).expect(error).step;
+
+        let other = save(
+            &temp.store,
+            &agent_draft("web", port, "ssh-ed25519", &agent),
+        );
+        let error = SshClient::connect_with_cancellation(&other, None, &temp.store)
+            .err()
+            .unwrap();
+        assert_eq!(step(&error), ConnectionStep::AgentKeyMissing);
+        assert!(
+            error.contains("SHA256:") && error.contains("work"),
+            "{error}"
+        );
+        assert!(listener.accept().is_err());
+        assert_eq!(
+            step(&ensure_login_secrets(&other, &temp.store).unwrap_err()),
+            ConnectionStep::AgentKeyMissing
+        );
+
+        let known = save(&temp.store, &agent_draft("ok", port, "ssh-rsa", &agent));
+        assert_eq!(ensure_login_secrets(&known, &temp.store), Ok(()));
+        // Проверяется каждый сервер пути, а не только конечный.
+        let mut behind = agent_draft("behind", port, "ssh-rsa", &agent);
+        behind.jump_host_id = Some(other.id);
+        let behind = save(&temp.store, &behind);
+        assert_eq!(
+            step(&ensure_login_secrets(&behind, &temp.store).unwrap_err()),
+            ConnectionStep::AgentKeyMissing
+        );
+        assert_eq!(agent.signatures_asked(), 0);
     }
 
     /// Каждый тип ключа, который файл считает проверяемым, библиотека
@@ -2950,14 +3166,14 @@ pub(crate) mod live_tests {
         }
 
         /// Записывает файл ключей.
-        fn write(&self, lines: &[String]) {
+        pub(crate) fn write(&self, lines: &[String]) {
             std::fs::write(&self.known_hosts, lines.join("\n")).unwrap();
         }
 
         /// Строка с настоящим ключом сервера этого типа. Ключ читается один раз
         /// за прогон: соединения без входа OpenSSH тоже штрафует, и десяток
         /// тестов сразу запирал бы сервер для остальных.
-        fn real_line(&self, names: &str, port: u16, algorithm: &str) -> String {
+        pub(crate) fn real_line(&self, names: &str, port: u16, algorithm: &str) -> String {
             type Keys = std::collections::HashMap<(u16, String), Vec<u8>>;
             static KEYS: std::sync::LazyLock<std::sync::Mutex<Keys>> =
                 std::sync::LazyLock::new(Default::default);

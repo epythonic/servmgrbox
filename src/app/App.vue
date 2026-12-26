@@ -27,6 +27,7 @@ import { useLogs } from "@/features/logs/store";
 import { useTerminals } from "@/features/terminal/store";
 import { useTunnels } from "@/features/tunnels/store";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { errorText } from "@/shared/lib/error-text";
 import { hasUnsavedWork, navigationHeld } from "@/shared/lib/navigation-lock";
 import { saveFailure } from "@/shared/lib/save-failure";
@@ -56,6 +57,7 @@ const { t, locale } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
 const dock = useDock();
+const agentLogins = useAgentLogins();
 const servers = useServers();
 const help = useHelp();
 const { titleOf, serverName } = useOperationTexts();
@@ -216,7 +218,10 @@ onBeforeUnmount(() => {
           <template v-else-if="ready">
             <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
             <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
-            <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</p>
+            <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">
+              <span>{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</span>
+              <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
+            </p>
             <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="servers.openForm('edit', workspace.active.serverId)" />
             <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
               <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>

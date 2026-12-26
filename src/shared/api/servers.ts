@@ -1,6 +1,6 @@
 /** Команды сохранённых серверов и их источников в `~/.ssh`. К самим серверам они не обращаются. */
 import { invoke } from "@tauri-apps/api/core";
-import type { KeyFileCheck, SavedSecrets, ServerDeleteResult, ServerDraft, ServerProfile, ServerSaveResult, SshSources } from "./models";
+import type { AgentKeys, KeyFileCheck, SavedSecrets, ServerDeleteResult, ServerDraft, ServerProfile, ServerSaveResult, SshSources } from "./models";
 import { runLocal } from "./operations";
 
 /** Сохранённые серверы. */
@@ -44,4 +44,12 @@ export function readSshSources(): Promise<SshSources> {
 /** Что за файл указан закрытым ключом. Содержимого в ответе нет. */
 export function inspectPrivateKey(path: string): Promise<KeyFileCheck> {
   return invoke("inspect_private_key", { path });
+}
+
+/**
+ * Ключи агента по этому адресу; пустой адрес — системный агент. `known` — уже
+ * выбранный ключ. Агент, который молчит, отвечает через десять секунд отказом.
+ */
+export function listAgentKeys(path: string, known: string): Promise<AgentKeys> {
+  return invoke("list_agent_keys", { path: path || null, known: known || null });
 }

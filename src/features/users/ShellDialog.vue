@@ -3,6 +3,7 @@
 import { computed, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { AccountUser } from "@/shared/api/models";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
 import AccountForm from "./AccountForm.vue";
 import { changeShell, failureLines, isUnfinished, reasonOf } from "./actions";
 import FormField from "./FormField.vue";
@@ -16,6 +17,7 @@ const { serverId, user } = defineProps<{
 }>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
+const agentLogins = useAgentLogins();
 
 const shell = ref(user.shell);
 const wrong = ref("");
@@ -46,7 +48,7 @@ async function submit(): Promise<void> {
 <template>
   <AccountForm :title="t('accounts.form.shellTitle', { name: user.name })" :submit-label="t('accounts.form.shellSubmit')" :dirty="dirty" :saving="saving" :ready="dirty && shell.trim() !== ''" :problem="problem" @submit="submit" @close="emit('close')">
     <FormField ref="field" v-model="shell" :label="t('accounts.form.shell')" :hint="t('accounts.form.shellHint')" :error="wrong" :options="shells" :readonly="saving" data-users="form-shell" />
-    <p v-if="own" class="muted" data-users="shell-own">{{ t("accounts.form.shellOwn") }}</p>
+    <p v-if="own" class="muted" data-users="shell-own">{{ [t("accounts.form.shellOwn"), ...agentLogins.checkWarning(serverId)].join(" ") }}</p>
   </AccountForm>
 </template>
 

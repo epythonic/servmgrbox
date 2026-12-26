@@ -2,7 +2,7 @@
 import { heading, list, text, warning, type Blocks } from "../../article";
 
 export const vault: Blocks = [
-  text("The passwords of servers, the passphrases of keys and the sudo passwords are kept in one encrypted file on your computer. A master password opens it. The app does not copy key files: it only remembers where they are."),
+  text("The passwords of servers, the passphrases of keys and the sudo passwords are kept in one encrypted file on your computer. A master password opens it. The app does not copy key files: it only remembers where they are. A login through an agent keeps nothing here but the sudo password: {@connection}."),
   heading("The master password"),
   list(
     "The app asks you to think of one when you save the first password. It has at least eight characters.",

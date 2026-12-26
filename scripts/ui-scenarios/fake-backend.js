@@ -230,6 +230,8 @@
     },
     /** Правила файрвола, с которыми бывает всякое. */
     firewall: () => {
+      // На первый сервер входят через агент: вопросы предупреждают о подтверждении.
+      Object.assign(fake.servers[0], { authMethod: "agent", agentKey: "ssh-ed25519 AAAAwork work" });
       fake.workspace = { tabs: [{ serverId: "s1", section: "firewall" }, { serverId: "s2", section: "firewall" }], activeServerId: "s1" };
       fake.firewall.rules = [
         fake.rule("allow 22/tcp"),
@@ -242,6 +244,7 @@
     },
     /** Пользователи и группы, с которыми бывает всякое. */
     users: () => {
+      Object.assign(fake.servers[0], { authMethod: "agent", agentKey: "ssh-ed25519 AAAAwork work" });
       fake.workspace = { tabs: [{ serverId: "s1", section: "users" }, { serverId: "s2", section: "users" }], activeServerId: "s1" };
       fake.accounts.active = "alice";
       fake.accounts.users = [
@@ -529,17 +532,22 @@
       fake.settings.language = "ru";
       fake.servers.push({ ...fake.servers[1], id: "s3", name: "Inner", host: "10.0.0.3", port: 22, jumpHostId: "s2", groupName: "Home", tags: ["db"], notes: "first line" });
       fake.secrets = { s1: { password: true, sudoPassword: true } };
-      const entry = (alias, change) => ({ alias, host: alias, username: null, port: 22, keyPath: null, jump: null, partial: false, ...change });
+      const entry = (alias, change) => ({ alias, host: alias, username: null, port: 22, keyPath: null, agent: null, jump: null, partial: false, ...change });
       fake.ssh = {
         sources: {
           keys: [{ path: "/home/u/.ssh/id_ed25519", name: "id_ed25519", algorithm: "ssh-ed25519", encrypted: true }],
           entries: [
             entry("web", { host: "10.0.0.9", username: "anna", port: 2200, keyPath: "/home/u/.ssh/id_ed25519" }),
             entry("inside", { partial: true, jump: { name: "bastion", host: "bastion.example", username: null, port: 22, several: true } }),
+            entry("agented", { host: "10.0.0.8", agent: { path: "/run/vault.sock", key: null } }),
             entry("nested", { jump: { name: "other", host: "localhost", username: "root", port: 2222, several: false } }),
           ],
         },
         files: { "/home/u/.ssh/id_ed25519": { state: "encrypted", algorithm: "ssh-ed25519" }, "/home/u/.ssh/id_ed25519.pub": { state: "publicKey" } },
+      };
+      fake.agents = {
+        "": { state: "listed", address: "/run/agent.sock", detail: "", keys: [fake.agentKey("work <b>laptop</b>"), fake.agentKey("signed", { usage: "certificate", algorithm: "ssh-ed25519-cert-v01@openssh.com" })] },
+        "/run/vault.sock": { state: "listed", address: "/run/vault.sock", detail: "", keys: [] },
       };
     },
     /** Список серверов с первого раза не читается. */
@@ -572,6 +580,8 @@
     const server = fake.servers.find((item) => item.id === serverId);
     return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
   };
+  /** Ключ агента в том виде, в каком его отдаёт бэкенд. */
+  fake.agentKey = (name, change = {}) => ({ publicKey: `ssh-ed25519 AAAA${name.replace(/\W/g, "")} ${name}`, name, algorithm: "ssh-ed25519", fingerprint: `SHA256:${name.replace(/\W/g, "")}`, usage: "usable", ...change });
   /** Сохранённая команда сервера `s1`. */
   fake.command = (id, name, command, change = {}) => ({ id, serverId: "s1", name, command, asRoot: false, ask: false, ...change });
   /** Вывод команды, которая сейчас выполняется. */
@@ -791,11 +801,16 @@
     list_servers: () => structuredClone(fake.servers),
     read_ssh_sources: () => structuredClone(fake.ssh.sources),
     inspect_private_key: ({ path }) => ({ state: "missing", algorithm: null, ...fake.ssh.files[path] }),
+    // Агентов может быть несколько: системный лежит под пустым адресом.
+    list_agent_keys: ({ path, known }) => ({
+      ...structuredClone(fake.agents[path ?? ""] ?? { state: "unavailable", address: path, detail: `${path}: No such file or directory`, keys: [] }),
+      known: known && fake.agentKey(known.split(" ").slice(2).join(" "), { publicKey: known, fingerprint: "SHA256:kept" }),
+    }),
     get_saved_secrets: ({ serverId }) => (fake.locked ? null : { password: false, keyPassphrase: false, sudoPassword: false, ...fake.secrets[serverId] }),
     get_server_change_effect: ({ draft }) => {
       const known = fake.servers.find((server) => server.id === draft.id);
       const secret = draft.secrets[draft.authMethod === "password" ? "password" : "keyPassphrase"];
-      const same = known && ["host", "port", "username", "authMethod", "keyPath", "jumpHostId"].every((name) => (known[name] ?? "") === (draft[name] ?? ""));
+      const same = known && ["host", "port", "username", "authMethod", "keyPath", "agentKey", "agentPath", "jumpHostId"].every((name) => (known[name] ?? "") === (draft[name] ?? ""));
       return !known || (same && secret.kind === "keep") ? [] : fake.routedThrough(draft.id);
     },
     get_server_delete_effect: ({ serverId }) => fake.routedThrough(serverId),

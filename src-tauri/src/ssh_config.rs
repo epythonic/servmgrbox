@@ -6,7 +6,8 @@
 //! конце. Условия `Match` не вычисляются: `Match exec` запускает команды. По той
 //! же причине не вызывается и сам `ssh -G`. Файл только читается.
 
-use crate::models::{SshConfigEntry, SshConfigJump};
+use crate::models::{SshConfigAgent, SshConfigEntry, SshConfigJump};
+use crate::private_keys;
 use crate::wildcard;
 use std::collections::BTreeSet;
 use std::fs;
@@ -49,6 +50,7 @@ struct Found {
     username: Option<String>,
     port: Option<u16>,
     key_path: Option<String>,
+    agent: Option<String>,
     proxy: Option<Proxy>,
     /// Встретилось то, что приложение не вычисляет.
     partial: bool,
@@ -276,6 +278,7 @@ impl Found {
             "hostname" if self.host.is_none() => self.host = Some(value.clone()),
             "user" if self.username.is_none() => self.username = Some(value.clone()),
             "identityfile" if self.key_path.is_none() => self.key_path = Some(value.clone()),
+            "identityagent" if self.agent.is_none() => self.agent = Some(value.clone()),
             "proxyjump" | "proxycommand" if self.proxy.is_some() => {}
             "proxyjump" | "proxycommand" if none => self.proxy = Some(Proxy::Direct),
             "proxyjump" => self.proxy = Some(Proxy::Jump(value.clone())),
@@ -374,6 +377,31 @@ fn entry(lines: &[Line], alias: String, home: &Path) -> SshConfigEntry {
             expanded
         })
         .map(|path| path.to_string_lossy().into_owned());
+    // `none` запрещает агента, `SSH_AUTH_SOCK` значит системный, а значение
+    // другой переменной приложению неизвестно.
+    let named = found.agent.as_deref();
+    let forbidden = named.is_some_and(|value| value.eq_ignore_ascii_case("none"));
+    let agent_path = named
+        .filter(|value| !forbidden && *value != "SSH_AUTH_SOCK")
+        .and_then(|value| {
+            let path = (!value.starts_with('$'))
+                .then(|| expand(value, &host, user, home))
+                .flatten()
+                .and_then(|value| home_path(&value, home));
+            partial |= path.is_none();
+            path
+        })
+        .map(|path| path.to_string_lossy().into_owned());
+    let public = key_path
+        .as_deref()
+        .and_then(|path| private_keys::public_key(Path::new(path)));
+    // Файл закрытого ключа важнее агента: `IdentityAgent` часто стоит в
+    // `Host *` и сменил бы способ входа у всех серверов.
+    let asks_agent = public.is_some() || (named.is_some() && key_path.is_none());
+    let agent = (asks_agent && !forbidden).then_some(SshConfigAgent {
+        path: agent_path,
+        key: public,
+    });
     let jump = match found.proxy {
         Some(Proxy::Jump(value)) => Some(jump(lines, &value)),
         _ => None,
@@ -383,7 +411,8 @@ fn entry(lines: &[Line], alias: String, home: &Path) -> SshConfigEntry {
         host,
         username: found.username,
         port: found.port.unwrap_or(22),
-        key_path,
+        key_path: key_path.filter(|_| agent.is_none()),
+        agent,
         jump,
         partial,
     }
@@ -447,6 +476,8 @@ Host equals
     User = anna
 host "quoted name" quoted
     hostname "10.0.0.2"
+    IdentityAgent /run/first.sock
+    IdentityAgent /run/second.sock
     IdentityFile "~/.ssh/my key"
 Host first
     Port 2200
@@ -574,8 +605,51 @@ Host *
         assert!(!own.partial && !home.entry("plain").partial);
     }
 
-    /// Ответ `ssh -G` на имя: адрес, пользователь, порт и промежуточный сервер.
-    fn openssh(config: &Path, alias: &str) -> Option<[String; 4]> {
+    /// Агент нужен там, где ключ не лежит файлом: по `IdentityAgent` или по
+    /// открытому ключу. Закрытый ключ важнее общего агента.
+    #[test]
+    fn an_agent_is_recognised() {
+        let mut blob = Vec::new();
+        crate::ssh_agent::put(&mut blob, b"ssh-ed25519");
+        crate::ssh_agent::put(&mut blob, &[7; 32]);
+        let name = "work key".to_string();
+        let public = crate::ssh_agent::public_line(&crate::ssh_agent::AgentKey { blob, name });
+        let home = Home::new(&[
+            (
+                "config",
+                "Host system\n IdentityAgent SSH_AUTH_SOCK\nHost none\n IdentityAgent none\n IdentityFile ~/.ssh/id.pub\nHost other\n IdentityAgent $MY_AGENT\nHost public\n IdentityFile ~/.ssh/id.pub\nHost file\n IdentityFile ~/.ssh/id\nHost plain\nHost *\n IdentityAgent \"~/My Agent/%r.sock\"\n User anna\n",
+            ),
+            ("id.pub", &format!("{public}\n")),
+            ("id", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"),
+        ]);
+        let own = home
+            .0
+            .join("My Agent/anna.sock")
+            .to_string_lossy()
+            .into_owned();
+        let agent = |path: Option<&str>, key: Option<&str>| {
+            Some(SshConfigAgent {
+                path: path.map(str::to_string),
+                key: key.map(str::to_string),
+            })
+        };
+        assert_eq!(home.entry("plain").agent, agent(Some(&own), None));
+        assert_eq!(home.entry("system").agent, agent(None, None));
+        let public_entry = home.entry("public");
+        assert_eq!(public_entry.agent, agent(Some(&own), Some(&public)));
+        assert_eq!(public_entry.key_path, None);
+        for alias in ["none", "file"] {
+            let entry = home.entry(alias);
+            assert!(entry.agent.is_none() && entry.key_path.is_some(), "{alias}");
+        }
+        let other = home.entry("other");
+        assert!(other.partial && other.agent == agent(None, None));
+        assert!(!home.entry("plain").partial && !home.entry("system").partial);
+    }
+
+    /// Ответ `ssh -G` на имя: адрес, пользователь, порт, промежуточный сервер и
+    /// агент.
+    fn openssh(config: &Path, alias: &str) -> Option<[String; 5]> {
         let output = Command::new("ssh")
             .args(["-G", "-F"])
             .arg(config)
@@ -590,7 +664,7 @@ Host *
                 .to_string()
         };
         assert!(output.status.success(), "ssh -G {alias}: {text}");
-        Some(["hostname", "user", "port", "proxyjump"].map(value))
+        Some(["hostname", "user", "port", "proxyjump", "identityagent"].map(value))
     }
 
     /// Образцы читаются так же, как их читает установленный `ssh`. Без него
@@ -607,6 +681,12 @@ Host *
         let config = home.ssh().join("config");
         fs::write(&config, more).unwrap();
         let entries = read(&home.ssh());
+        let lines = super::lines(
+            &fs::read_to_string(&config).unwrap(),
+            &home.ssh(),
+            &home.0,
+            0,
+        );
         assert_eq!(entries.len(), 12);
         for entry in entries {
             let Some(expected) = openssh(&config, &entry.alias) else {
@@ -614,19 +694,23 @@ Host *
                 return;
             };
             let jump = entry.jump.map(|jump| jump.name).unwrap_or_default();
+            // Ключ `quoted` — файл, которого нет, поэтому агент виден по разбору.
+            let agent = resolve(&lines, &entry.alias).agent.unwrap_or_default();
             let expected_jump = expected[3].rsplit(',').next().unwrap_or("").to_string();
             assert_eq!(
                 [
                     entry.host,
                     entry.username.unwrap_or_default(),
                     entry.port.to_string(),
-                    jump
+                    jump,
+                    agent
                 ],
                 [
                     expected[0].clone(),
                     expected[1].clone(),
                     expected[2].clone(),
-                    expected_jump
+                    expected_jump,
+                    expected[4].clone()
                 ],
                 "{}",
                 entry.alias

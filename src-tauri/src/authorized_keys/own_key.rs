@@ -9,6 +9,7 @@
 use super::line::{parse_key_line, split_part};
 use crate::models::{AuthMethod, OwnKey, ServerProfile};
 use crate::ssh::expand_path;
+use crate::ssh_agent::blob_of;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::io::Read;
 use std::path::Path;
@@ -98,6 +99,11 @@ pub(super) fn connection_key(profile: &ServerProfile) -> ConnectionKey {
         (AuthMethod::Password, _) => ConnectionKey::None,
         (AuthMethod::PrivateKey, None) => ConnectionKey::Unknown,
         (AuthMethod::PrivateKey, Some(path)) => key_from(&expand_path(path)),
+        (AuthMethod::Agent, _) => profile
+            .agent_key
+            .as_deref()
+            .and_then(blob_of)
+            .map_or(ConnectionKey::Unknown, ConnectionKey::Known),
     }
 }
 
@@ -190,6 +196,21 @@ mod tests {
         assert_eq!(own.is(&[1, 3]), OwnKey::No);
         assert_eq!(ConnectionKey::Unknown.is(&[1]), OwnKey::Unknown);
         assert_eq!(ConnectionKey::None.is(&[1]), OwnKey::No);
+    }
+
+    /// Ключ агента известен из профиля: спрашивать агента для этого не нужно.
+    #[test]
+    fn the_key_of_an_agent_is_known() {
+        let mut profile: ServerProfile = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "a", "host": "a", "port": 22, "username": "root",
+            "authMethod": "agent", "agentKey": ED, "tags": [], "notes": "",
+            "favorite": false, "createdAt": "", "updatedAt": "",
+        }))
+        .unwrap();
+        let blob = parse_key_line(ED.as_bytes()).unwrap().blob;
+        assert_eq!(connection_key(&profile), ConnectionKey::Known(blob));
+        profile.agent_key = None;
+        assert_eq!(connection_key(&profile), ConnectionKey::Unknown);
     }
 
     /// Ключи, созданные настоящим `ssh-keygen`: обычный, с паролем и старый PEM.

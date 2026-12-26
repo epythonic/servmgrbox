@@ -19,9 +19,7 @@ use crate::crash::{survive, CRASHED};
 use crate::models::{
     TunnelConfig, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport, TunnelState,
 };
-use crate::ssh::{
-    is_control_error, ConnectionFailure, ConnectionStep, SshClient, OPERATION_CANCELLED,
-};
+use crate::ssh::{is_control_error, ConnectionFailure, SshClient, OPERATION_CANCELLED};
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
 use chrono::Utc;
@@ -456,16 +454,11 @@ fn connect(
 }
 
 /// Имеет ли смысл пробовать ещё раз без пользователя. Отклонённый вход не
-/// повторяется: новые sshd после неудачных попыток закрывают адрес на время.
+/// повторяется: новые sshd после неудачных попыток закрывают адрес на время, а
+/// агент каждый раз просил бы подтверждение.
 fn may_retry(failure: &TunnelFailure) -> bool {
     match &failure.connection {
-        Some(connection) => !matches!(
-            connection.step,
-            ConnectionStep::Authentication
-                | ConnectionStep::Penalized
-                | ConnectionStep::PrivateKey
-                | ConnectionStep::NoSecret
-        ),
+        Some(connection) => !connection.step.needs_user(),
         None => failure.reason != TunnelReason::NeedsUser,
     }
 }

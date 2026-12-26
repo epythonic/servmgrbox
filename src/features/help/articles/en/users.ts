@@ -22,7 +22,7 @@ export const users: SectionArticle = {
     list(
       "You cannot remove or lock root and the user of the connection, or remove a system account or a user with running processes.",
       "The app does not erase a folder of someone else, a shared, system or mounted one.",
-      "A new SSH connection checks the groups and the shell of the user of the connection. If it does not get through, the app restores the previous value.",
+      "A new SSH connection checks the groups and the shell of the user of the connection. If it does not get through or the agent did not sign the login, the app restores the previous value.",
       "If a change takes root rights away from the user of the connection, the app keeps it only with a separate consent.",
       "A new password for the user of the connection makes the one saved in the app invalid. The app asks about this separately.",
       "For other users the login after a change is not checked by a new connection.",

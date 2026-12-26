@@ -36,6 +36,7 @@ pub(crate) enum ServerField {
     Port,
     Username,
     KeyPath,
+    AgentKey,
     JumpHost,
     Notes,
 }

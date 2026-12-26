@@ -38,7 +38,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td width="50%" valign="top">
       <h3>Connections</h3>
-      Sign in with a password or a key, go through a chain of bastion hosts, import hosts from <code>~/.ssh/config</code>. A new or changed host key is shown before the connection goes on.
+      Sign in with a password, a key or ssh-agent, go through a chain of bastion hosts, import hosts from <code>~/.ssh/config</code>. A new or changed host key is shown before the connection goes on.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
@@ -109,7 +109,7 @@ Every command sent to a server is an operation of its own. A read that is no lon
 ```mermaid
 flowchart LR
     C([Connect]) --> H{Host key<br/>in known_hosts?}
-    H -->|matches| A[Sign in with a password<br/>or a key]
+    H -->|matches| A[Sign in with a password,<br/>a key or ssh-agent]
     H -->|new or different| Q[Show the fingerprint<br/>and ask]
     Q -->|accepted| A
     A --> P[Detect what<br/>the server has]
@@ -130,7 +130,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
 | The whole interface is Vue 3 components, and every text lives in a dictionary | A change on one screen does not break another, and Russian and English stay equally complete | A new text has to be written in both languages at once |
-| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
+| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | One function of libssh2 is called directly to sign in with ssh-agent, which takes the only `unsafe` module of the project. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered: only deleting all saved passwords is left, and it does not need that password |
 
@@ -238,6 +238,8 @@ servmgrbox/
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
 │   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
 │   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
+│   │   ├── ssh_agent.rs      # talking to ssh-agent: its keys and signatures
+│   │   ├── agent_login.rs    # signing in with a signature of the agent
 │   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
 │   │   ├── sudo.rs           # running commands as root, checking the sudo password
 │   │   ├── container_runtime.rs  # Docker or Podman and the rights they need

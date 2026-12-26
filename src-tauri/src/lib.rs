@@ -1,5 +1,8 @@
+#![deny(unsafe_code)]
+
 mod account_failure;
 mod accounts;
+mod agent_login;
 mod authorized_keys;
 mod cleanup;
 mod cleanup_failure;
@@ -66,6 +69,7 @@ mod servers;
 mod services;
 mod sockets;
 mod ssh;
+mod ssh_agent;
 mod ssh_config;
 mod ssh_config_check;
 mod storage;
@@ -455,6 +459,15 @@ fn read_ssh_sources() -> SshSources {
 #[tauri::command]
 fn inspect_private_key(path: String) -> KeyFileCheck {
     private_keys::inspect(&ssh::expand_path(&path))
+}
+
+/// Ключи агента по этому адресу, а без него — системного агента. К серверам не
+/// обращается; ждёт ответа не дольше десяти секунд. `known` — ключ, уже
+/// выбранный в форме.
+#[tauri::command]
+fn list_agent_keys(path: Option<String>, known: Option<String>) -> AgentKeys {
+    let path = path.as_deref().map(str::trim);
+    ssh_agent::list(path.filter(|path| !path.is_empty()), known.as_deref())
 }
 
 /// Какие секреты сервера сохранены; `None`, если хранилище заперто.
@@ -2422,6 +2435,7 @@ pub fn run() {
             list_servers,
             read_ssh_sources,
             inspect_private_key,
+            list_agent_keys,
             get_saved_secrets,
             get_server_change_effect,
             get_server_delete_effect,

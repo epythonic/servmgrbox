@@ -7,6 +7,7 @@ import type { AccountGroup, AccountLogin, AccountOutcome, AccountReason, Account
 import { runLocal, runOperation } from "@/shared/api/operations";
 import { i18n } from "@/shared/i18n";
 import { describeAccountFailure, isAccountFailure } from "@/shared/lib/account-failure";
+import { failureParagraphs } from "@/shared/lib/connection-failure";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { confirmAction } from "@/shared/ui/confirm";
 import { consentQuestion, groupRemovalQuestion, lockQuestion, outcomeNotice, type AccountTab, type DoneWord } from "./accounts";
@@ -32,7 +33,7 @@ interface Change {
 export function failureLines(error: unknown): string[] {
   const { t } = i18n.global;
   const failure = describeAccountFailure(error);
-  if (!failure.coded) return [failure.detail];
+  if (!failure.coded) return failureParagraphs(error);
   return [t(failure.key, failure.params), ...(failure.detail ? [`${t("operations.serverMessage")}: ${failure.detail}`] : [])];
 }
 

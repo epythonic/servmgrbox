@@ -7,7 +7,7 @@
 
 use super::server::{unverified, Server};
 use crate::models::AccountOutcome;
-use crate::ssh::{error_text, ConnectionFailure, ConnectionStep};
+use crate::ssh::{error_text, ConnectionFailure};
 use crate::sudo::root_gap;
 use std::time::Duration;
 
@@ -32,12 +32,8 @@ pub(super) fn probe(server: &Server) -> Result<bool, String> {
             Err(error) => error,
         };
         // Отказ во входе повторять нельзя: OpenSSH штрафует за него адрес.
-        let refused = ConnectionFailure::parse(&error).is_some_and(|failure| {
-            matches!(
-                failure.step,
-                ConnectionStep::Authentication | ConnectionStep::Penalized
-            )
-        });
+        let refused =
+            ConnectionFailure::parse(&error).is_some_and(|failure| failure.step.needs_user());
         if refused || attempt == ATTEMPTS {
             return Err(error);
         }

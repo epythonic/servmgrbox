@@ -4,6 +4,7 @@
 use super::*;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::Live;
+use crate::ssh::ConnectionStep;
 use crate::sudo::live_tests::root_client;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};

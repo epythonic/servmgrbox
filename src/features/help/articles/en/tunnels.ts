@@ -27,7 +27,7 @@ export const tunnels: SectionArticle = {
       "A SOCKS5 proxy accepts only from this computer and asks for no password.",
       "The app checks a remote tunnel against the server. If the port opened wider than asked, the tunnel stops. If narrower, the screen says so.",
       "If the addresses on the server could not be learned, the width is not checked, and the screen says so.",
-      "After a lost connection the tunnel reconnects by itself, but not after a rejected login or a question about the server key.",
+      "After a lost connection the tunnel reconnects by itself, but not after a rejected login, a question about the server key or a login the agent did not sign.",
       "Disconnecting from the server and closing its tab stop the tunnels. The app asks first and names the running ones.",
     ),
   ],

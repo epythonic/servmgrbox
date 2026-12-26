@@ -145,7 +145,7 @@ describe("sessions", () => {
       expect(sessionOf("a")).toMatchObject({ state: "connected" });
     }
     // Вход отклонён: причина остаётся у сеанса.
-    for (const step of ["authentication", "penalized", "privateKey", "noSecret"]) {
+    for (const step of ["authentication", "penalized", "privateKey", "noSecret", "agentUnavailable", "agentKeyMissing", "agentRefused", "agentSilent"]) {
       expect(endSessionAfter("a", failure(step))).toBe(true);
       expect(sessionOf("a")).toEqual({ state: "failed", failure: failure(step) });
       acceptNext("a");

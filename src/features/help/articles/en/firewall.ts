@@ -28,6 +28,7 @@ export const firewall: SectionArticle = {
       "The app changes the rule and connects by SSH anew twice in a row.",
       "If both connections get through, the undo is called off and the rule stays. If not, everything goes back to what it was.",
     ),
+    text("If the login goes through an agent, it may ask for a confirmation twice. Without an answer the app puts the earlier rules back."),
     warning("Only the login from your computer to the port of your SSH connection is checked. The app cannot know whether other people and services have lost access."),
   ],
   undo: [

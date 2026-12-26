@@ -282,7 +282,8 @@ fn tunnel_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelConfig> {
 /// Столбцы сервера в том порядке, в котором их читает [`row_to_server`].
 const SERVER_COLUMNS: &str = "id, name, host, username, port, auth_method, key_path, group_name,
     tags_json, favorite, created_at, updated_at, last_connected_at, jump_host_id,
-    COALESCE((SELECT notes FROM server_notes WHERE server_id = servers.id), '')";
+    COALESCE((SELECT notes FROM server_notes WHERE server_id = servers.id), ''),
+    agent_key, agent_path";
 
 /// Все серверы: избранные впереди, дальше по имени.
 pub(crate) fn server_list(connection: &Connection) -> Result<Vec<ServerProfile>, String> {
@@ -321,12 +322,14 @@ fn row_to_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerProfile> {
         host: row.get(2)?,
         username: row.get(3)?,
         port: row.get(4)?,
-        auth_method: if auth_method == "privateKey" {
-            AuthMethod::PrivateKey
-        } else {
-            AuthMethod::Password
+        auth_method: match auth_method.as_str() {
+            "privateKey" => AuthMethod::PrivateKey,
+            "agent" => AuthMethod::Agent,
+            _ => AuthMethod::Password,
         },
         key_path: row.get(6)?,
+        agent_key: row.get(15)?,
+        agent_path: row.get(16)?,
         group_name: row.get(7)?,
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         jump_host_id: row.get(13)?,

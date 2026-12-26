@@ -4,9 +4,11 @@
  * вносится сюда без нового чтения.
  */
 import { defineStore } from "pinia";
-import { ref, shallowRef } from "vue";
+import { ref, shallowRef, watch } from "vue";
 import type { ServerProfile } from "@/shared/api/models";
 import { listServers } from "@/shared/api/servers";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
+import { routeTo } from "./server-form";
 
 /** С чем открыта форма: новый сервер, правка или копия. */
 export type ServerFormRequest = { kind: "new" } | { kind: "edit" | "copy"; server: ServerProfile };
@@ -19,6 +21,12 @@ export const useServers = defineStore("servers", () => {
   const failure = shallowRef<unknown>(null);
   /** Открытая форма; `null`, если её нет. */
   const form = shallowRef<ServerFormRequest | null>(null);
+
+  // Агент нужен и тому, кто сам входит по паролю, но подключается через сервер с агентом.
+  const agentLogins = useAgentLogins();
+  watch(list, (servers) => {
+    agentLogins.servers = new Set(servers.filter(({ id }) => routeTo(servers, id).some(({ authMethod }) => authMethod === "agent")).map(({ id }) => id));
+  }, { flush: "sync" });
 
   /** Читает список. Сбой остаётся в `failure`, а прочитанное раньше — на месте. */
   async function load(): Promise<void> {

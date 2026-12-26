@@ -3,6 +3,7 @@
 //! этот модуль: ни в ошибки, ни в интерфейс оно не попадает.
 
 use crate::models::{KeyFileCheck, KeyFileState, SshKey};
+use crate::ssh_agent::blob_of;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::fs;
 use std::io::{ErrorKind, Read as _};
@@ -62,6 +63,17 @@ pub(crate) fn inspect(path: &Path) -> KeyFileCheck {
         Ok(content) => recognise(&content),
         Err(state) => state.into(),
     }
+}
+
+/// Строка открытого ключа из этого файла; `None`, если там не открытый ключ,
+/// которым можно войти.
+pub(crate) fn public_key(path: &Path) -> Option<String> {
+    if inspect(path).state != KeyFileState::PublicKey {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let line = text.trim_start().lines().next()?.trim_end();
+    blob_of(line).map(|_| line.to_string())
 }
 
 /// Узнаёт вид ключа по содержимому файла.

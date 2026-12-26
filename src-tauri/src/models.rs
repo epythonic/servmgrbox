@@ -1,6 +1,7 @@
 use crate::credentials::{Secret, SecretKind};
 use crate::cron_failure::CronFailure;
 use crate::cron_schedule::{CronKind, CronSummary};
+use crate::ssh_agent::KeyUse;
 use crate::tunnel_failure::TunnelFailure;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
@@ -11,6 +12,8 @@ pub enum AuthMethod {
     #[default]
     Password,
     PrivateKey,
+    /// Ключом, который хранит ssh-agent.
+    Agent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +26,10 @@ pub struct ServerProfile {
     pub port: u16,
     pub auth_method: AuthMethod,
     pub key_path: Option<String>,
+    /// Открытый ключ для входа через агент: вид, данные и имя одной строкой.
+    pub agent_key: Option<String>,
+    /// Адрес агента; `None` — тот же, что у команды `ssh`.
+    pub agent_path: Option<String>,
     pub jump_host_id: Option<String>,
     pub group_name: Option<String>,
     pub tags: Vec<String>,
@@ -111,6 +118,10 @@ pub struct ServerDraft {
     #[serde(default)]
     pub key_path: Option<String>,
     #[serde(default)]
+    pub agent_key: Option<String>,
+    #[serde(default)]
+    pub agent_path: Option<String>,
+    #[serde(default)]
     pub jump_host_id: Option<String>,
     #[serde(default)]
     pub group_name: Option<String>,
@@ -150,7 +161,7 @@ pub enum KeyFileState {
     PublicKey,
     /// Формат PuTTY, приложение его не читает.
     Putty,
-    /// Ключ в аппаратном брелоке, приложение с ними не работает.
+    /// Ключ в аппаратном брелоке: войти с ним можно только через агент.
     Hardware,
     NotAKey,
     Missing,
@@ -165,6 +176,45 @@ pub struct KeyFileCheck {
     pub state: KeyFileState,
     /// Тип ключа так, как его называет OpenSSH.
     pub algorithm: Option<String>,
+}
+
+/// Что ответил агент на вопрос о ключах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentState {
+    Listed,
+    /// Система адреса агента не назвала.
+    NoAddress,
+    /// По адресу никто не отвечает или отвечает не агент.
+    Unavailable,
+    /// Агент молчал до конца срока.
+    Silent,
+}
+
+/// Ключ агента для выбора в форме.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeyChoice {
+    /// Открытый ключ строкой: она и сохраняется в сервере.
+    pub public_key: String,
+    pub name: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub usage: KeyUse,
+}
+
+/// Ключи агента или причина, по которой их не видно.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeys {
+    pub state: AgentState,
+    /// К кому обращались; `None`, если адреса нет.
+    pub address: Option<String>,
+    /// Слова системы; пусто, если их нет.
+    pub detail: String,
+    pub keys: Vec<AgentKeyChoice>,
+    /// Ключ, о котором спросила форма: её сохранённого у агента может и не быть.
+    pub known: Option<AgentKeyChoice>,
 }
 
 /// Что для формы сервера нашлось в `~/.ssh`.
@@ -185,10 +235,23 @@ pub struct SshConfigEntry {
     pub username: Option<String>,
     pub port: u16,
     pub key_path: Option<String>,
+    /// Вход через агент, если запись ведёт к нему.
+    pub agent: Option<SshConfigAgent>,
     pub jump: Option<SshConfigJump>,
     /// В файле есть то, что приложение не вычисляет: условия `Match`, своя
     /// программа подключения, недоступный файл. Настройки могут отличаться.
     pub partial: bool,
+}
+
+/// Каким агентом и ключом входит запись `~/.ssh/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigAgent {
+    /// Адрес из `IdentityAgent`; `None` — системный агент.
+    pub path: Option<String>,
+    /// Открытый ключ, на который указывает `IdentityFile`; без него ключ
+    /// выбирает пользователь.
+    pub key: Option<String>,
 }
 
 /// Промежуточный сервер из `ProxyJump`.

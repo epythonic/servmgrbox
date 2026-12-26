@@ -3032,6 +3032,7 @@
     await power();
     check("firewall: enabling asks first", title() === "Enable UFW?", title());
     check("firewall: the plan names the port of the connection and the rule to add", question().includes("port 2222") && question().includes("ufw allow 2222/tcp"), question());
+    check("firewall: the question warns that the agent may ask", question().includes("through the agent") && question().includes("answer at once"), question());
     check("firewall: the plan explains the rollback", question().includes("turned off") && question().includes("90 s"), question());
     await answer(false);
     check("firewall: declining changes nothing", server.argsOf("enable_firewall").length === 0 && !server.firewall.enabled && page.attr(at("power"), "disabled") === null);
@@ -3127,7 +3128,12 @@
     await page.click(at("add"));
     await page.click(at("effect-deny"));
     check("firewall: the form says how a deny is checked", page.text(at("hints")).includes("the deny is undone"), page.text(at("hints")));
+    check("firewall: the form warns that the agent may ask", page.text(at("hints")).includes("through the agent"), page.text(at("hints")));
     await type("8080", "203.0.113.0/24");
+    server.next.add_firewall_rule = () => { throw server.connectionFailure("agentUnavailable", "s1", "/run/agent.sock: gone"); };
+    await submit();
+    await calm();
+    check("firewall: without the agent the change does not start, and the reason is worded by the app", formOpen() && page.text(at("problem")).includes("The agent that keeps the key for “Test” is not available") && page.text(at("problem")).includes("/run/agent.sock: gone"), page.text(at("problem")));
     await submit();
     await calm();
     check("firewall: a deny for another port needs no second question and stands first", !formOpen() && added().at(-1).rule.source === "203.0.113.0/24" && shown()[0] === "8080", shown().join());
@@ -3369,6 +3375,7 @@
 
     // Группы: разница до записи, потеря root — отдельный вопрос.
     await act("bob", "open-groups");
+    check("users: another account is not checked by a login, so the agent is not mentioned", page.count(at("groups-agent")) === 0);
     check("users: the group form opens with what is on the server", page.text(at("change")).includes("the same") && page.text(at("form")).includes("primary group bob") && page.count('[data-users-group="bob"]') === 0, page.text(at("change")));
     await tick("sudo");
     await tick("docker");
@@ -3383,6 +3390,7 @@
     await send();
     check("users: the shown groups are sent for comparison", !formOpen() && args("change_account_groups").at(-1).expected.join() === "docker" && args("change_account_groups").at(-1).groups.join() === "sudo" && said().includes("groups of bob were changed"), JSON.stringify(args("change_account_groups").at(-1)));
     await act("alice", "open-groups");
+    check("users: before the own account changes it is said that the agent may ask", page.text(at("groups-agent")).includes("through the agent"), page.text(at("groups-agent")));
     await tick("ops");
     await submit();
     await asked();
@@ -5367,6 +5375,70 @@
     check("server form: a server that goes through this one is not offered as its jump host", ![...page.find(field("jump")).options].some((option) => option.value === "s3" || option.value === "s2"));
     await page.click(form("cancel"));
     await page.click('[data-shell="confirm-yes"]');
+
+    // Агент: ключ выбирают из списка, а его сбои не мешают сохранить сервер.
+    const keyList = () => [...page.find(field("agentKey")).options].map(({ textContent, disabled }) => `${textContent.trim()}${disabled ? " (off)" : ""}`);
+    const agentState = () => flat(form("agent-state"));
+    const answered = () => until(() => page.count(form("agent-state")) === 1 && !agentState().includes("Спрашиваем"), "the answer of the agent");
+    await act("s2", "edit");
+    server.hold("list_agent_keys");
+    await page.click('[data-server-auth="agent"]');
+    await until(() => agentState().includes("Спрашиваем агента"), "the question to the agent");
+    server.release("list_agent_keys");
+    await answered();
+    check("agent: its keys are listed, a certificate cannot be chosen and names are text", keyList().join("|") === "Выберите ключ|work <b>laptop</b> · ssh-ed25519|signed · ssh-ed25519-cert-v01@openssh.com · сертификат, войти им приложение не умеет (off)" && page.count(`${field("agentKey")} b`) === 0, keyList().join("|"));
+    const sentBefore = saves().length;
+    await page.click(form("save"));
+    check("agent: a login through it needs a key", wrong() === "agentKey" && flat(form("dialog")).includes("Выберите ключ.") && saves().length === sentBefore, wrong());
+    await select(field("agentKey"), page.find(field("agentKey")).options[1].value);
+    check("agent: a chosen key shows its fingerprint", wrong() === "" && agentState() === "ssh-ed25519 SHA256:workblaptopb", agentState());
+    await page.fill(field("agentPath"), "/run/missing.sock");
+    await until(() => agentState().includes("Агент недоступен"), "the missing agent");
+    check("agent: a missing agent is named and the choice stays", agentState().includes("/run/missing.sock: No such file") && page.find(field("agentKey")).selectedIndex === 1 && page.value(field("agentPath")) === "/run/missing.sock", agentState());
+    server.agents["/run/missing.sock"] = { state: "listed", address: "/run/missing.sock", detail: "", keys: [server.agentKey("other")] };
+    await page.click(form("agent-refresh"));
+    await until(() => agentState().includes("этого ключа у агента нет"), "the answer after a retry");
+    check("agent: a key that is not there now stays chosen with its fingerprint", agentState().includes("SHA256:kept") && keyList().some((text) => text.startsWith("other")) && !page.find(form("save")).disabled, agentState());
+    server.agents["/run/missing.sock"].state = "silent";
+    await page.click(form("agent-refresh"));
+    await until(() => agentState().includes("не ответил"), "the silent agent");
+    await page.fill(field("agentPath"), "");
+    await until(() => agentState() === "ssh-ed25519 SHA256:workblaptopb", "the system agent again");
+    server.agents[""].state = "noAddress";
+    await page.click(form("agent-refresh"));
+    await until(() => agentState().includes("SSH_AUTH_SOCK"), "the missing address");
+    server.agents[""].state = "listed";
+    await page.click(form("save"));
+    await calm();
+    const agented = saves().at(-1);
+    check("agent: the key is saved whole and no secret is touched", !open() && agented.authMethod === "agent" && agented.agentKey === "ssh-ed25519 AAAAworkblaptopb work <b>laptop</b>" && agented.keyPath === undefined && Object.values(agented.secrets).every(({ kind }) => kind === "keep") && page.count('[data-question="unlock"]') === 0, JSON.stringify(agented));
+    await act("s1", "edit");
+    await select(form("import"), "agented");
+    await until(() => page.count(form("agent-state")) === 1 && agentState().includes("Ключей нет"), "the agent of the entry");
+    check("agent: an entry leads to its agent, and an empty list is not called missing keys only", page.find('[data-server-auth="agent"]').checked && page.value(field("agentPath")) === "/run/vault.sock" && agentState().includes("или агент заперт"), agentState());
+    await select(form("import"), "web");
+    check("agent: a file of a private key wins over the agent of another entry", page.find('[data-server-auth="privateKey"]').checked);
+    await page.click(form("cancel"));
+    await page.click('[data-shell="confirm-yes"]');
+
+    // Подключение через агент: подсказка, пока ждут, и свои слова у каждого сбоя.
+    server.locked = false;
+    const failures = [["agentUnavailable", "недоступен"], ["agentKeyMissing", "нет ключа"], ["agentRefused", "не подписал"], ["agentSilent", "не ответил вовремя"]];
+    const lost = () => flat('[data-shell="connect-failure"]');
+    for (const [index, [step, words]] of failures.entries()) {
+      server.next.connect_server = () => { throw server.connectionFailure(step, "s2", `detail ${index}`); };
+      if (index === 0) server.hold("connect_server");
+      await page.click(index === 0 ? '[data-server-open="s2"]' : '[data-shell="connect"]');
+      if (index === 0) {
+        await until(() => page.count('[data-shell="connecting"]') === 1, "the connection to start");
+        check("agent: while connecting it is said that the agent may ask", flat('[data-shell="connecting"]').includes("попросить подтверждение"), flat('[data-shell="connecting"]'));
+        server.release("connect_server");
+      }
+      await until(() => lost().includes(`detail ${index}`), `the failure ${step}`);
+      check(`agent: ${step} is named and is not a rejected login`, lost().includes(words) && !lost().includes("отклонил вход"), lost());
+    }
+    check("agent: nothing connects again on its own", server.argsOf("connect_server").length === failures.length, String(server.argsOf("connect_server").length));
+    await page.click('[data-shell="server-list"]');
 
     // Копия: до сохранения её нет, секреты берутся у исходного сервера.
     server.locked = false;

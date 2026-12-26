@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { ConnectionStep } from "../api/models";
 import { i18n, setLanguage } from "../i18n";
-import { connectionFailureOf, describeFailure } from "./connection-failure";
+import { connectionFailureOf, describeFailure, failureParagraphs, needsUser } from "./connection-failure";
 
 /** Ошибка бэкенда о сбое на этом шаге. */
 function failure(step: string, extra: Record<string, unknown> = {}) {
@@ -16,7 +16,7 @@ function title(error: unknown, language: "ru" | "en"): string {
   return text.coded ? i18n.global.t(text.key, text.params) : i18n.global.t("connect.failure.other");
 }
 
-const steps: ConnectionStep[] = ["resolve", "refused", "timeout", "unreachable", "handshake", "penalized", "authentication", "privateKey", "noSecret"];
+const steps: ConnectionStep[] = ["resolve", "refused", "timeout", "unreachable", "handshake", "penalized", "authentication", "privateKey", "noSecret", "agentUnavailable", "agentKeyMissing", "agentRefused", "agentSilent"];
 
 describe("connection failure", () => {
   it("names every step in both languages and its own way", () => {
@@ -64,5 +64,18 @@ describe("connection failure", () => {
     expect(describeFailure(failure("invented"))).toEqual({ coded: false, detail: "Could not reach 203.0.113.10: Connection refused (os error 61)" });
     expect(connectionFailureOf(failure("refused", { port: "22" }))).toBeNull();
     expect(connectionFailureOf(null)).toBeNull();
+  });
+
+  it("names a failed connection of an action in the words of the interface", () => {
+    setLanguage("ru");
+    expect(failureParagraphs(failure("agentKeyMissing", { server: "gate", target: "web-1", detail: "SHA256:x work" }))).toEqual([
+      expect.stringContaining("«gate»"), expect.stringContaining("«web-1»"), "Сообщение системы или сервера: SHA256:x work",
+    ]);
+    expect(failureParagraphs({ kind: "message", message: "boom" })).toEqual(["boom"]);
+  });
+
+  it("leaves to the user what a repetition would not mend", () => {
+    const alone = steps.filter((step) => !needsUser(step));
+    expect(alone).toEqual(["resolve", "refused", "timeout", "unreachable", "handshake"]);
   });
 });
