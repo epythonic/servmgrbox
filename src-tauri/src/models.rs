@@ -1603,6 +1603,8 @@ pub struct CleanupSizes {
     pub packages_bytes: Option<u64>,
     /// `None` — на сервере нет ни Docker, ни Podman, или они не ответили.
     pub containers: Option<ContainerLeftovers>,
+    /// Docker или Podman есть, но отвечает только root, а он недоступен.
+    pub containers_closed: bool,
     /// Почему не ответили Docker и Podman; пусто, если их нет.
     pub containers_detail: String,
 }

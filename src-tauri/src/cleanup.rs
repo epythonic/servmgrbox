@@ -54,8 +54,10 @@ pub(crate) fn sizes(
             manager: String::new(),
             packages_bytes: None,
             containers: None,
+            containers_closed: false,
             containers_detail: String::new(),
         };
+        let rootless = gap.is_some();
         match gap {
             Some(gap) => found.gap = Some(told(gap)),
             None => {
@@ -74,6 +76,8 @@ pub(crate) fn sizes(
         }
         client.check_cancelled()?;
         match find(client)? {
+            // Без root программа не ответит, а ошибка sudo скрыла бы остальное.
+            Ok(runtime) if runtime.as_root && rootless => found.containers_closed = true,
             Ok(runtime) => {
                 found.containers = Some(leftovers(client, profile, store, &runtime)?);
             }
@@ -193,6 +197,7 @@ pub(crate) fn run(
         client.check_cancelled()?;
         // Дальше ответ «отменено» был бы неправдой: скрипт дойдёт до конца.
         client.mark_committed();
+        client.clear_cancellation();
         let mark = new_mark();
         let answer = run_root_script(
             client,
@@ -268,7 +273,9 @@ fn clean_containers(
     }
     let before = nameless_images(client, profile, store, &runtime)?;
     client.check_cancelled()?;
+    // Дальше отмена не должна прервать чтение ответа: удаление уже идёт.
     client.mark_committed();
+    client.clear_cancellation();
     let images = match ask(client, profile, store, &runtime, "image prune -f") {
         Ok(output) => output,
         Err(error) => return lost(error),
@@ -286,7 +293,10 @@ fn clean_containers(
         Ok(output) => output,
         Err(error) => return lost(error),
     };
-    let after = nameless_images(client, profile, store, &runtime)?;
+    // Удаление уже закончилось: непрочитанный остаток его не отменяет.
+    let after = nameless_images(client, profile, store, &runtime)
+        .ok()
+        .flatten();
     Ok(CleanupOutcome::Containers {
         images_removed: before
             .zip(after)
@@ -366,6 +376,7 @@ mod tests {
                 manager: String::new(),
                 packages_bytes: None,
                 containers: None,
+                containers_closed: false,
                 containers_detail: String::new(),
             };
             read_sizes(answer, "M", &mut found).map(|()| found)

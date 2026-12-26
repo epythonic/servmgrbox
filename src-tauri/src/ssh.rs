@@ -2828,6 +2828,41 @@ pub(crate) mod live_tests {
         Some((live, server.id, turn))
     }
 
+    /// Ставит на сервер `program` перед настоящей (`real`) подставную: на словах
+    /// `words` она отмечает начало и ждёт две секунды. Дождавшись отметки,
+    /// отменяет операцию: отмена приходит точно посреди изменения. Подставную
+    /// убирает сама, ещё до конца паузы: оболочка её уже прочла.
+    pub(crate) fn cancel_in_the_middle(
+        address: &str,
+        program: &str,
+        real: &str,
+        words: &str,
+        operation: &'static str,
+    ) -> thread::JoinHandle<()> {
+        let mut client = SshClient::connect_for_tests(address, "root", "servmgrbox123").unwrap();
+        let text = format!(
+            "#!/bin/sh\ncase \"$*\" in {words}) touch /tmp/sbx-middle; sleep 2 ;; esac\nexec {} \"$@\"",
+            quote_shell(real)
+        );
+        let program = quote_shell(program);
+        client
+            .exec_ok(&format!(
+                "rm -f /tmp/sbx-middle; printf '%s\\n' {} > {program} && chmod 755 {program}",
+                quote_shell(&text)
+            ))
+            .unwrap();
+        thread::spawn(move || {
+            let seen = client.exec_ok(
+                "for i in $(seq 1 300); do if [ -e /tmp/sbx-middle ]; then exit 0; fi; sleep 0.1; done; exit 1",
+            );
+            let _ = cancel_operation(operation);
+            client
+                .exec_ok(&format!("rm -f /tmp/sbx-middle {program}"))
+                .unwrap();
+            seen.expect("the change has never begun");
+        })
+    }
+
     /// Очищает таблицу соединений тестового сервера с файрволом. Тесты включают
     /// и выключают его сотни раз, и ядро копит записи о закрытых соединениях:
     /// одни пропускают новое соединение сквозь закрытый порт, другие вешают и

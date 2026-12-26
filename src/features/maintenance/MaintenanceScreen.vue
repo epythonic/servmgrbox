@@ -4,7 +4,7 @@
   очистки и проверка доступа — только по просьбе.
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { PowerKind, ServerProfile } from "@/shared/api/models";
 import { errorText } from "@/shared/lib/error-text";
@@ -37,6 +37,11 @@ const reboot = computed(() => (power.value ? rebootText(power.value.reboot) : nu
 /** О чём сейчас спрашивает окно; `null` — окна нет. */
 const asking = ref<PowerKind | null>(null);
 
+/** Загрузка сервера, о которой говорит экран; пусто, пока сервера нет. */
+const boot = computed(() => (power.value && !view.value.departure ? `${power.value.boot.bootId} ${power.value.boot.initStarted}` : ""));
+// Сервер ушёл или загрузился заново: и вопрос, и проверка доступа были о прежней загрузке.
+watch(boot, () => { asking.value = null; });
+
 /** Открывает вопрос и сразу проверяет, вернётся ли доступ. */
 function ask(kind: PowerKind): void {
   asking.value = kind;
@@ -63,7 +68,7 @@ onBeforeUnmount(() => { store.leave(server.id); });
 <template>
   <ListFrame scope="maintenance" :title="t('sections.maintenance')" :ready="power !== null || view.departure !== null" :incomplete="null" :read-at="view.readAt" :period-ms="refreshPeriodMs" :failed="view.error !== null" :error="errorText(view.error)" :error-title="null" :failed-title="t('maintenance.failed')" :notice="view.notice" :data-maintenance-server="server.id" @refresh="refresh" @dismiss="store.setNotice(server.id, null)">
     <div class="body" data-maintenance="body">
-      <AwayPanel v-if="view.departure" :departure="view.departure" @stop="store.stopWaiting(server.id)" @wait="store.waitForReturn(server.id)" @check="store.check(server.id)" />
+      <AwayPanel v-if="view.departure" :departure="view.departure" @stop="store.stopWaiting(server.id)" @wait="store.waitForReturn(server.id)" @check="store.check(server.id)" @back="store.comeBack(server.id)" />
       <template v-else-if="power && reboot && view.readAt">
         <div :class="['need', { warn: power.reboot.state === 'needed' }]" role="status" data-maintenance="reboot-need">{{ t(`rebootNeed.${reboot.key}`, reboot.params) }}</div>
         <PowerPanel :power="power" :read-at="view.readAt" :acting="view.acting" @ask="ask" @cancel="store.cancelPlan(server.id, $event)" />
@@ -75,7 +80,7 @@ onBeforeUnmount(() => { store.leave(server.id); });
         </div>
       </template>
     </div>
-    <PowerDialog v-if="asking && power && !view.departure" :server-id="server.id" :server-name="server.name" :kind="asking" :power="power" :forecast="view.forecast" @submit="submit" @close="asking = null" @recheck="store.readForecast(server.id)" />
+    <PowerDialog v-if="asking && power" :server-id="server.id" :server-name="server.name" :kind="asking" :power="power" :forecast="view.forecast" @submit="submit" @close="asking = null" @recheck="store.readForecast(server.id)" />
   </ListFrame>
 </template>
 

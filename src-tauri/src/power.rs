@@ -131,6 +131,7 @@ pub(crate) fn change(
         client.check_cancelled()?;
         // Дальше ответ «отменено» был бы неправдой.
         client.mark_committed();
+        client.clear_cancellation();
         let word = parse::word(request.kind);
         let work = match request.minutes {
             Some(minutes) => format!("schedule {word} {minutes}"),
@@ -177,7 +178,9 @@ pub(crate) fn cancel(
     with_client(store, server_id, operation_id, |client, profile| {
         let access = root(client, profile, store)?;
         client.check_cancelled()?;
+        // Снятый план отмена операции не вернёт: его состояние нужно прочитать.
         client.mark_committed();
+        client.clear_cancellation();
         let work = format!("cancel {} {}", plan.word, plan.at_micros);
         if let Answer::Lost(detail) = send(client, &access, &work)? {
             return Err(detail);

@@ -34,6 +34,30 @@ fn parted(version: &str) -> (Vec<u64>, &str) {
     )
 }
 
+/// Метка выпуска дистрибутива в версии ядра: `el9_4`, `fc45`, `arch1`. Она
+/// меняется при обновлении системы, а ядро остаётся того же вида.
+fn is_release(word: &str) -> bool {
+    ["el", "fc", "amzn", "arch"].iter().any(|name| {
+        word.strip_prefix(name).is_some_and(|number| {
+            !number.is_empty()
+                && number
+                    .bytes()
+                    .all(|sign| sign.is_ascii_digit() || sign == b'_')
+        })
+    })
+}
+
+/// Одного ли вида ядра. Метка выпуска и номер после неё не сравниваются.
+fn same_kind(one: &str, other: &str) -> bool {
+    kind_words(one).eq(kind_words(other))
+}
+
+/// Слова вида ядра без меток выпуска и номеров.
+fn kind_words(kind: &str) -> impl Iterator<Item = &str> {
+    kind.split(['.', '-'])
+        .filter(|word| !is_release(word) && word.parse::<u64>().is_err())
+}
+
 /// Самое новое из установленных ядер того же вида, если оно новее работающего.
 /// Ядро другого вида (`cloud`, `rt`) стоит рядом для другой цели и поводом не
 /// бывает.
@@ -45,7 +69,9 @@ fn newer(running: &str, files: &[&str]) -> Option<String> {
     files
         .iter()
         .map(|file| (parted(file), *file))
-        .filter(|((number, other), _)| *other == kind && number.cmp(&now) == Ordering::Greater)
+        .filter(|((number, other), _)| {
+            same_kind(other, kind) && number.cmp(&now) == Ordering::Greater
+        })
         .max_by(|((one, _), _), ((two, _), _)| one.cmp(two))
         .map(|(_, file)| file.to_string())
 }
@@ -84,8 +110,15 @@ pub(crate) fn judge(parts: &HashMap<&str, Vec<&str>>) -> RebootNeed {
         if let Some(installed) = newer(&running, &installed) {
             return because(RebootReason::NewerKernel { installed });
         }
+        // Папки ядер другого вида ничего не значат: ядро хостинга стоит вне
+        // системы, и своей папки у него нет никогда.
         let modules = lines("kernel-modules");
-        if !modules.is_empty() && !modules.contains(&running.as_str()) {
+        let kind = parted(&running).1;
+        if !modules.contains(&running.as_str())
+            && modules
+                .iter()
+                .any(|module| same_kind(parted(module).1, kind))
+        {
             return because(RebootReason::KernelRemoved);
         }
     }
@@ -146,6 +179,45 @@ mod tests {
         // Файл без номера в имени (`vmlinuz-virt` на Alpine) ничего не говорит.
         assert_eq!(newer("7.3.11-0-virt", &["virt", "lts"]), None);
         assert_eq!(newer("", &files), None);
+    }
+
+    /// Метка выпуска дистрибутива меняется с каждым его обновлением и вида ядра
+    /// не меняет. Имена взяты из пакетов Rocky Linux 9.4 и 9.9 и Fedora.
+    #[test]
+    fn a_new_release_of_the_distribution_is_the_same_kind() {
+        for (running, installed) in [
+            (
+                "5.14.0-427.42.1.el9_4.aarch64",
+                "5.14.0-741.38.1.el9_9.aarch64",
+            ),
+            ("7.2.11-300.fc44.aarch64", "7.3.11-300.fc45.aarch64"),
+        ] {
+            assert_eq!(newer(running, &[installed]).as_deref(), Some(installed));
+        }
+        for (running, other) in [
+            (
+                "5.14.0-427.42.1.el9_4.x86_64",
+                "5.14.0-741.38.1.el9_9.x86_64+rt",
+            ),
+            (
+                "5.14.0-427.42.1.el9_4.x86_64",
+                "5.15.0-209.161.7.2.el9uek.x86_64",
+            ),
+        ] {
+            assert_eq!(newer(running, &[other]), None, "{other}");
+        }
+    }
+
+    /// Ядро хостинга стоит вне системы: ядра дистрибутива рядом с ним не значат,
+    /// что его заменили.
+    #[test]
+    fn a_kernel_of_the_host_is_not_a_replaced_one() {
+        assert_eq!(
+            judged("M kernel-running\n6.6.0-x86_64-linode163\nM kernel-modules\n6.1.0-25-amd64\nM kernel-files\n6.1.0-25-amd64\n"),
+            RebootNeed::Unknown {
+                running: "6.6.0-x86_64-linode163".to_string()
+            }
+        );
     }
 
     /// Отметка сервера сильнее остального и называет пакеты.

@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::models::PowerKind;
-use crate::ssh::live_tests::{fw_server, logind_server, systemd_server, Live};
+use crate::remote_write::live_tests::firewall_server_turn;
+use crate::ssh::live_tests::{
+    cancel_in_the_middle, fw_server, logind_server, systemd_server, Live,
+};
 
 /// Причина отказа.
 fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> PowerReason {
@@ -232,9 +235,47 @@ fn live_without_logind_there_is_no_delay() {
         let (debian, id, _turn) = systemd_server();
         check(&debian, &id);
     }
+    // В очередь с тестами пакетов: при работающем apk отказ был бы другим.
+    let _turn = firewall_server_turn();
     let (alpine, id) = fw_server();
     check(&alpine, &id);
     let told = forecast(&alpine.store, &id, None).unwrap();
     assert_eq!(told.config, SshConfigVerdict::Valid);
     assert_eq!(told.autostart, AccessAutostart::Unknown);
+}
+
+/// Отмена, которая пришла посреди изменения, не скрывает, что оно случилось: и
+/// назначенное, и снятое прочитано с сервера.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_late_cancellation_does_not_hide_the_change() {
+    let Some((live, id, _turn)) = logind_server() else {
+        return;
+    };
+    let middle = |words, operation| {
+        cancel_in_the_middle(
+            "127.0.0.1:2228",
+            "/usr/local/bin/busctl",
+            "/usr/bin/busctl",
+            words,
+            operation,
+        )
+    };
+    let cancelling = middle("*ScheduleShutdown*", "live-plan-late");
+    let request = asked(PowerKind::Reboot, Some(10));
+    let outcome = change(&live.store, &id, &request, Some("live-plan-late"));
+    cancelling.join().unwrap();
+    let Ok(PowerOutcome::Planned { state: planned }) = outcome else {
+        panic!("{outcome:?}");
+    };
+
+    let cancelling = middle("*CancelScheduledShutdown*", "live-unplan-late");
+    let after = cancel(
+        &live.store,
+        &id,
+        plan_of(&planned),
+        Some("live-unplan-late"),
+    );
+    cancelling.join().unwrap();
+    assert_eq!(after.unwrap().plan, PlanReading::Nothing);
 }

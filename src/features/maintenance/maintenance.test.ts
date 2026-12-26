@@ -55,9 +55,11 @@ describe("words and cleanups", () => {
   });
 
   it("tell an unread server from one with nothing to clean", () => {
-    const nothing: CleanupSizes = { gap: null, journalBytes: null, manager: "", packagesBytes: null, containers: null, containersDetail: "" };
+    const nothing: CleanupSizes = { gap: null, journalBytes: null, manager: "", packagesBytes: null, containers: null, containersClosed: false, containersDetail: "" };
     expect(hasCleanups(nothing)).toBe(false);
     expect(hasCleanups({ ...nothing, journalBytes: 0 })).toBe(true);
+    // Закрытый Docker — это непрочитанное, а не «чистить нечего».
+    expect(hasCleanups({ ...nothing, containersClosed: true })).toBe(true);
     expect(hasCleanups({ ...nothing, gap: { reason: "needsRoot", detail: "" } })).toBe(true);
   });
 

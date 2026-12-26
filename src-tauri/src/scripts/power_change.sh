@@ -64,12 +64,16 @@ if [ "$action" = schedule ]; then
   exit 0
 fi
 
+# starts: сказать о начале и дать слову дойти. Если связь оборвётся вместе с ним,
+# библиотека SSH отдаст только обрыв, и начатое выглядело бы неизвестным.
+starts() { says started; sleep 1; }
+
 # Дальше ответа может не быть: слово о начале уходит раньше команды.
 if has_systemd; then
-  says started
+  starts
   systemctl "$kind"
 elif command -v "$kind" >/dev/null 2>&1; then
-  says started
+  starts
   "$kind"
 else
   echo "This server has no $kind command" >&2

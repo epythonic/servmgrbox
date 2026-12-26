@@ -1193,6 +1193,8 @@ export interface CleanupSizes {
   packagesBytes: number | null;
   /** `null` — Docker и Podman нет, или они не ответили (`containersDetail`). */
   containers: { program: string; images: number | null; buildCache: string | null } | null;
+  /** Docker или Podman отвечает только root, а он недоступен. */
+  containersClosed: boolean;
   containersDetail: string;
 }
 

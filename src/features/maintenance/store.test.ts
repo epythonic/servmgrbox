@@ -17,7 +17,7 @@ const startedAt = 1_800_000_000_000;
 const plan: PowerPlan = { kind: "reboot", word: "reboot", atMicros: 1_000_600_000_000, message: "" };
 const lost = { kind: "connectionFailed", step: "refused", server: "a", host: "a", port: 22, detail: "", target: null, message: "refused" };
 const rejected = { ...lost, step: "authentication", message: "rejected" };
-const sizes: CleanupSizes = { gap: null, journalBytes: 900, manager: "apt", packagesBytes: 50, containers: { program: "docker", images: 2, buildCache: "5MB" }, containersDetail: "" };
+const sizes: CleanupSizes = { gap: null, journalBytes: 900, manager: "apt", packagesBytes: 50, containers: { program: "docker", images: 2, buildCache: "5MB" }, containersClosed: false, containersDetail: "" };
 
 /** Состояние сервера с этими отличиями. */
 function power(change: Partial<PowerState> = {}): PowerState {
@@ -167,6 +167,24 @@ describe("a reboot", () => {
     expect(view().departure).toMatchObject({ phase: "stopped", checking: false, silence: lost });
   });
 
+  it("that never began can be left, but only after the server says so", async () => {
+    const { leave, view, store } = await setup();
+    await leave();
+    store.stopWaiting("a");
+    store.comeBack("a");
+    expect(view().departure).toMatchObject({ phase: "stopped", same: false });
+    const checking = store.check("a");
+    await settle();
+    waiting("probe_boot").answer({ bootId: "one", initStarted: "5" });
+    await checking;
+    expect(view().departure).toMatchObject({ same: true });
+    store.comeBack("a");
+    await settle();
+    waiting("get_power_state").answer(power());
+    await settle();
+    expect(view()).toMatchObject({ departure: null, notice: null, error: null });
+  });
+
   it("keeps to its own server and dies with its session", async () => {
     const { leave, view, store, closeSession } = await setup();
     await leave();
@@ -185,6 +203,34 @@ describe("a shutdown", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(view().departure).toMatchObject({ kind: "powerOff", phase: "off" });
     expect(sent("probe_boot")).toBe(0);
+  });
+});
+
+describe("the check of the access", () => {
+  it("that was cancelled can be asked again", async () => {
+    const { store, view, operations } = await setup();
+    const { cancelOperation } = await import("@/shared/api/operations");
+    const checking = store.readForecast("a");
+    await settle();
+    const running = operations.value.active.find(({ command }) => command === "check_access_after_reboot");
+    cancelOperation(running?.id ?? "");
+    await checking;
+    expect(view().forecast).toEqual({ reading: false, value: null, error: null });
+  });
+
+  it("answers only for the last question", async () => {
+    const { store, view } = await setup();
+    const first = store.readForecast("a");
+    await settle();
+    const second = store.readForecast("a");
+    await settle();
+    await first;
+    expect(view().forecast.reading).toBe(true);
+    const calls = pending.filter(({ command }) => command === "check_access_after_reboot");
+    calls.at(-1)?.answer({ config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" });
+    calls.slice(0, -1).forEach((call) => { call.fail({ kind: "cancelled", message: "Operation cancelled" }); });
+    await second;
+    expect(view().forecast.value?.autostart).toBe("yes");
   });
 });
 

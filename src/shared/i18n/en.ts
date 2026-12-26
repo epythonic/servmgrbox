@@ -2228,6 +2228,7 @@ export const en: Messages = {
         shortest: "Less than ten minutes cannot be planned: five minutes before the time the server stops letting ordinary users in.",
         checking: "The app is checking whether the SSH server will start after the reboot…",
         checkFailed: "It was not possible to check whether the access will come back",
+        checkCancelled: "The check of the access was cancelled. Without it the action cannot be started.",
         safe: "The access should come back: the SSH settings are valid, and {unit} starts with the server.",
         configInvalid: "There is a mistake in the SSH settings. The SSH server will not start after the reboot, and nobody will be able to connect.",
         autostartOff: "{unit} does not start with the server. Nobody will be able to connect after the reboot.",
@@ -2267,6 +2268,7 @@ export const en: Messages = {
         offText: "The connection to it will end. When it is turned on again, check the connection.",
         check: "Check the connection",
         checking: "Checking the connection…",
+        back: "Go back to the server",
         silent: "The server does not answer",
       },
       failure: {
@@ -2328,6 +2330,7 @@ export const en: Messages = {
         images: "{count} image without a name | {count} images without a name",
         imagesUnknown: "the number of images without a name is unknown",
         cache: "build cache {size}",
+        closed: "The leftovers of images were not read: Docker or Podman answers only root on this server.",
         silent: "Docker and Podman did not answer",
       },
       outcome: {

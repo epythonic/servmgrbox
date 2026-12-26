@@ -82,7 +82,7 @@
     },
     forecast: { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" },
     /** Размеры для очистки. */
-    cleanup: { gap: null, journalBytes: 900 * 1024 ** 2, manager: "apt", packagesBytes: 50 * 1024 ** 2, containers: { program: "docker", images: 2, buildCache: "49.15kB" }, containersDetail: "" },
+    cleanup: { gap: null, journalBytes: 900 * 1024 ** 2, manager: "apt", packagesBytes: 50 * 1024 ** 2, containers: { program: "docker", images: 2, buildCache: "49.15kB" }, containersClosed: false, containersDetail: "" },
     processes: { processes: [], uptimeSeconds: 1000, earlierUptimeSeconds: null, ticksPerSecond: 100, cores: 4, memoryTotalBytes: 8 * 1024 ** 3, ownOnly: false },
     processDetails: {},
     commandRuns: {},

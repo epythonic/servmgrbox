@@ -27,6 +27,8 @@ export interface Departure {
   checking: boolean;
   /** Последняя такая проверка: ошибка подключения как есть. */
   silence: unknown;
+  /** Она же: ответила прежняя загрузка. Сервер мог и не уйти, и тогда к нему можно вернуться. */
+  same: boolean;
 }
 
 /** Проверка, вернётся ли доступ. */
@@ -140,13 +142,16 @@ export const usePower = defineStore("power", () => {
   async function readForecast(serverId: string): Promise<void> {
     const current = sessionCheck(serverId);
     if (!current) return;
-    patch(serverId, { forecast: { reading: true, value: null, error: null } });
+    const asked: ForecastState = { reading: true, value: null, error: null };
+    patch(serverId, { forecast: asked });
+    /** Ждут ли ещё этого ответа, а не ответа на вопрос, заданный позже. */
+    const wanted = (): boolean => current() && viewOf(serverId).forecast === asked;
     try {
       const value = await runOperation<AccessForecast>("check_access_after_reboot", { serverId }, { slot: `forecast:${serverId}` });
-      if (current()) patch(serverId, { forecast: { reading: false, value, error: null } });
+      if (wanted()) patch(serverId, { forecast: { reading: false, value, error: null } });
     } catch (error) {
-      if (!current() || error instanceof OperationCancelledError) return;
-      patch(serverId, { forecast: { reading: false, value: null, error } });
+      // Отменённую проверку предлагают повторить: без ответа согласиться нельзя.
+      if (wanted()) patch(serverId, { forecast: { ...noForecast, error: error instanceof OperationCancelledError ? null : error } });
     }
   }
 
@@ -206,7 +211,7 @@ export const usePower = defineStore("power", () => {
   function depart(serverId: string, kind: PowerKind, boot = viewOf(serverId).power?.boot): void {
     if (!boot) return;
     cancelRead(slotOf(serverId));
-    patch(serverId, { departure: { kind, boot, since: Date.now(), phase: "off", checking: false, silence: null }, error: null, notice: null });
+    patch(serverId, { departure: { kind, boot, since: Date.now(), phase: "off", checking: false, silence: null, same: false }, error: null, notice: null });
     if (kind === "reboot") waitForReturn(serverId);
   }
 
@@ -233,7 +238,7 @@ export const usePower = defineStore("power", () => {
     const current = sessionCheck(serverId);
     if (!current) return;
     const since = Date.now();
-    patchDeparture(serverId, { phase: "waiting", since, silence: null });
+    patchDeparture(serverId, { phase: "waiting", since, silence: null, same: false });
     /** Нужен ли ещё ответ: то же ожидание того же сеанса. */
     const wanted = (): boolean => {
       const { departure } = viewOf(serverId);
@@ -285,18 +290,31 @@ export const usePower = defineStore("power", () => {
     const current = sessionCheck(serverId);
     const { departure } = viewOf(serverId);
     if (!current || !departure || departure.checking || departure.phase === "waiting") return;
-    patchDeparture(serverId, { checking: true, silence: null });
+    patchDeparture(serverId, { checking: true, silence: null, same: false });
     try {
       const boot = await probe(serverId, false);
       if (!current()) return;
       if (isNewBoot(departure.boot, boot)) welcome(serverId);
-      else say(serverId, [i18n.global.t("maintenance.power.outcome.same")], false);
+      else {
+        patchDeparture(serverId, { same: true });
+        say(serverId, [i18n.global.t("maintenance.power.outcome.same")], false);
+      }
     } catch (error) {
       if (!current() || endSessionAfter(serverId, error) || error instanceof OperationCancelledError) return;
       patchDeparture(serverId, { silence: error });
     } finally {
       if (current()) patchDeparture(serverId, { checking: false });
     }
+  }
+
+  /**
+   * Возвращает экран к серверу, который не уходил: команда ничего не сделала или
+   * назначенное сняли. Сам экран этого не решает: выключение могло только начаться.
+   */
+  function comeBack(serverId: string): void {
+    if (!viewOf(serverId).departure?.same) return;
+    patch(serverId, { departure: null, notice: null });
+    void read(serverId, false);
   }
 
   /** Показывает сообщение на экране сервера; `null` убирает его. */
@@ -321,5 +339,5 @@ export const usePower = defineStore("power", () => {
     { flush: "sync" },
   );
 
-  return { viewOf, read, readForecast, change, cancelPlan, waitForReturn, stopWaiting, check, setNotice, leave };
+  return { viewOf, read, readForecast, change, cancelPlan, waitForReturn, stopWaiting, check, comeBack, setNotice, leave };
 });

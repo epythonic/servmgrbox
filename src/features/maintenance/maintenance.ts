@@ -72,7 +72,7 @@ export function uniqueNames(names: readonly string[]): string {
 
 /** Есть ли на сервере хоть одна готовая очистка. Непрочитанное из-за прав тоже считается. */
 export function hasCleanups(sizes: CleanupSizes): boolean {
-  return sizes.gap !== null || sizes.journalBytes !== null || sizes.manager !== "" || sizes.containers !== null || sizes.containersDetail !== "";
+  return sizes.gap !== null || sizes.journalBytes !== null || sizes.manager !== "" || sizes.containers !== null || sizes.containersClosed || sizes.containersDetail !== "";
 }
 
 /** Освободила ли очистка место. `null` — программа этого не сказала. */

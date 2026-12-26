@@ -2,7 +2,7 @@
 //! `remote_write::live_tests`.
 
 use super::*;
-use crate::ssh::live_tests::{docker_server, logind_server, Live};
+use crate::ssh::live_tests::{cancel_in_the_middle, docker_server, logind_server, Live};
 use crate::ssh::with_client;
 
 /// Причина отказа.
@@ -111,4 +111,60 @@ fn live_only_nameless_images_are_removed() {
     for kept in ["sbx-named", "sbx-built", "sbx-stopped", "sbx-kept"] {
         assert!(left.contains(kept), "{kept} is gone: {left}");
     }
+}
+
+/// Docker отвечает только root, а root недоступен: это сказано, а не стало
+/// ошибкой всего ответа.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_closed_docker_does_not_hide_the_rest() {
+    let Some((live, _, _turn)) = docker_server() else {
+        return;
+    };
+    let plain = live.trusted_server_as(2226, "cshuser").id;
+    let found = sizes(&live.store, &plain, None).unwrap();
+    assert_eq!(
+        found.gap.as_ref().map(|gap| gap.reason),
+        Some(RightsGap::NeedsRoot)
+    );
+    assert_eq!(found.containers, None);
+    assert!(found.containers_closed, "{found:?}");
+}
+
+/// Отмена, которая пришла посреди удаления, не выдаёт его за отменённое.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_late_cancellation_does_not_hide_the_outcome() {
+    let Some((live, id, _turn)) = docker_server() else {
+        return;
+    };
+    sh(
+        &live,
+        &id,
+        "printf 'FROM alpine:3\\nRUN echo late > /text\\n' | docker build -q -",
+    );
+    let cancelling = cancel_in_the_middle(
+        "127.0.0.1:2226",
+        "/usr/local/sbin/docker",
+        "/usr/local/bin/docker",
+        "image\\ prune*",
+        "live-clean-late",
+    );
+    let outcome = run(
+        &live.store,
+        &id,
+        &CleanupJob::Containers,
+        Some("live-clean-late"),
+    );
+    cancelling.join().unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Ok(CleanupOutcome::Containers {
+                images_removed: Some(1),
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
 }

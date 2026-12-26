@@ -659,6 +659,8 @@
       },
       /** Нажимает клавишу в элементе. */
       key: async (selector, key) => { page.querySelector(selector)?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); await pause(); },
+      /** Отправляет форму вокруг элемента так, как это делает Enter в её поле. */
+      enter: async (selector) => { page.querySelector(selector).form.requestSubmit(); await pause(); },
       close: () => frame.remove(),
     };
   };
@@ -4567,6 +4569,9 @@
     await refresh();
     await ask("power-off");
     server.next.change_power = () => { throw { kind: "powerFailed", reason: "held", detail: "Access denied" }; };
+    await page.enter(at("accept"));
+    await calm();
+    check("maintenance: Enter does not agree to a shutdown", page.count(at("dialog")) === 1 && changes().length === 1, JSON.stringify(changes()));
     check("maintenance: a shutdown is told apart and its main button is the refusal", flat(at("dialog")).includes("The app cannot turn it on again") && page.attr(at("decline"), "class").includes("primary") && !page.attr(at("accept"), "class").includes("primary"));
     await page.click(at("accept"));
     await calm();
@@ -4591,6 +4596,25 @@
     await calm();
     check("maintenance: what is not known is said and does not forbid", page.count(at("forecast-unknown")) === 2 && page.count(at("risk")) === 0 && !disabled("accept"));
     await page.click(at("decline"));
+
+    // После отказа ответить на вопрос проверку предлагают повторить; перезагрузка снаружи закрывает вопрос.
+    server.forecast = { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" };
+    server.next.check_access_after_reboot = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:POWER" }; };
+    await page.click(at("ask-reboot"));
+    await page.click('[data-action="reject-host-key"]');
+    await calm();
+    check("maintenance: a cancelled check is offered again and nothing can be sent", page.count(at("forecast-cancelled")) === 1 && page.count(at("forecast-reading")) === 0 && disabled("accept"), flat(at("dialog")));
+    await page.click(at("forecast-again"));
+    await calm();
+    check("maintenance: and gives an answer then", page.count(at("forecast-safe")) === 1 && !disabled("accept"));
+    server.power.boot = { bootId: "outside", initStarted: "5" };
+    await page.wake();
+    await calm();
+    check("maintenance: a question about the previous boot is closed", page.count(at("dialog")) === 0 && flat(at("notice")).includes("has booted again"), flat(at("notice")));
+    await refresh();
+    check("maintenance: and does not come back by itself", page.count(at("dialog")) === 0);
+    server.power.boot = { bootId: "one", initStarted: "5" };
+    await refresh();
 
     // Без logind — только сразу; занятый менеджер — никак.
     server.forecast = { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" };
@@ -4642,10 +4666,14 @@
     await page.click('[data-shell="confirm-yes"]');
     await calm();
     check("maintenance: a lost answer is unknown and nothing is sent again", flat(cleanup("containers", "clean-outcome")).includes("is unknown") && server.argsOf("run_cleanup").length === 5, flat(cleanup("containers", "clean-outcome")));
-    server.cleanup = { gap: { reason: "needsRoot", detail: "sudo: no" }, journalBytes: null, manager: "", packagesBytes: null, containers: null, containersDetail: "docker: <b>down</b>" };
+    server.cleanup = { gap: { reason: "needsRoot", detail: "sudo: no" }, journalBytes: null, manager: "", packagesBytes: null, containers: null, containersClosed: false, containersDetail: "docker: <b>down</b>" };
     await page.click(at("read-sizes"));
     await calm();
     check("maintenance: what was not read is not empty", flat(at("sizes-gap")).includes("needs root rights") && page.text(at("containers-silent")).includes("<b>down</b>") && page.count(at("no-cleanups")) === 0 && page.count(at("clean")) === 0, flat(at("cleanup")));
+    Object.assign(server.cleanup, { containersClosed: true, containersDetail: "" });
+    await page.click(at("read-sizes"));
+    await calm();
+    check("maintenance: a Docker closed for the user is told so", flat(at("containers-closed")).includes("answers only root") && page.count(at("containers-silent")) === 0, flat(at("cleanup")));
 
     // Перезагрузка сразу: ожидание у своего сервера и новая загрузка.
     await ask("reboot");
@@ -4677,6 +4705,14 @@
     await page.click(at("away-check"));
     await calm();
     check("maintenance: the old boot answers and is called so", flat(at("notice")).includes("has not booted again") && page.count(at("away")) === 1, flat(at("notice")));
+    await page.click(at("away-back"));
+    await calm();
+    check("maintenance: and the section can be opened again", page.count(at("power")) === 1 && page.count(at("away")) === 0, flat(at("body")));
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    await page.click(at("away-stop"));
+    check("maintenance: before an answer there is nothing to go back to", page.count(at("away-back")) === 0);
     server.power.boot = { bootId: "two", initStarted: "5" };
     await page.click(at("away-check"));
     await calm();

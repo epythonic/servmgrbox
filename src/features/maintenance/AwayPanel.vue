@@ -15,7 +15,7 @@ import { waitLimitMs } from "./maintenance";
 import type { Departure } from "./store";
 
 const { departure } = defineProps<{ departure: Departure }>();
-const emit = defineEmits<{ stop: []; wait: []; check: [] }>();
+const emit = defineEmits<{ stop: []; wait: []; check: []; back: [] }>();
 const { t } = useI18n();
 
 const now = ref(Date.now());
@@ -38,6 +38,7 @@ const silence = computed(() => (connectionFailureOf(departure.silence) ? departu
       <template v-else>
         <AppButton v-if="departure.kind === 'reboot'" data-maintenance="away-wait" @click="emit('wait')">{{ t("maintenance.power.away.again") }}</AppButton>
         <AppButton icon="refresh" :disabled="departure.checking" data-maintenance="away-check" @click="emit('check')">{{ t("maintenance.power.away.check") }}</AppButton>
+        <AppButton v-if="departure.same" data-maintenance="away-back" @click="emit('back')">{{ t("maintenance.power.away.back") }}</AppButton>
       </template>
     </div>
   </PanelBox>

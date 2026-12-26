@@ -36,7 +36,11 @@ const found = computed(() => {
   <FailureReason v-else-if="forecast.error !== null" :error="failure.detail" :title="failure.coded ? t(failure.key) : t('maintenance.power.ask.checkFailed')" data-maintenance="forecast-failed">
     <AppButton icon="refresh" data-maintenance="forecast-again" @click="emit('recheck')">{{ t("list.retry") }}</AppButton>
   </FailureReason>
-  <template v-else-if="found">
+  <p v-else-if="!found" class="again" data-maintenance="forecast-cancelled">
+    <span>{{ t("maintenance.power.ask.checkCancelled") }}</span>
+    <AppButton icon="refresh" data-maintenance="forecast-again" @click="emit('recheck')">{{ t("list.retry") }}</AppButton>
+  </p>
+  <template v-else>
     <div v-if="found.risks.length" class="risk" role="alert" data-maintenance="risk">
       <strong v-for="risk in found.risks" :key="risk">{{ risk }}</strong>
       <code v-if="found.detail">{{ found.detail }}</code>
@@ -69,6 +73,13 @@ const found = computed(() => {
       font-size: 12px;
       white-space: pre-wrap;
     }
+  }
+
+  .again {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
   }
 
   .muted {

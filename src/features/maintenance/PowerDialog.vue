@@ -37,6 +37,16 @@ const busy = computed(() => power.work.status === "busy");
 const ready = computed(() => forecast.value !== null && !busy.value && !queued.value && (!risky.value || accepted.value) && (minutes.value === null || isDelay(minutes.value)));
 const careful = computed(() => risky.value || kind === "powerOff");
 
+/** Отправляет то, на что согласился пользователь. */
+function agree(): void {
+  if (ready.value) emit("submit", minutes.value, risky.value && accepted.value);
+}
+
+/** Enter в поле срока. Там, где главная кнопка — отказ, согласие даёт только кнопка. */
+function submitByEnter(): void {
+  if (!careful.value) agree();
+}
+
 /** Чья работа прервётся и что ещё стоит знать. */
 const notes = computed(() => {
   const people = uniqueNames((power.people ?? []).map(({ name }) => name));
@@ -57,7 +67,7 @@ onBeforeUnmount(() => release?.());
 
 <template>
   <ModalDialog :label="t(`maintenance.power.ask.${kind}Title`, { server: serverName })" data-maintenance="dialog" @close="emit('close')">
-    <form class="question" @submit.prevent="ready && emit('submit', minutes, risky && accepted)">
+    <form class="question" @submit.prevent="submitByEnter">
       <h2>{{ t(`maintenance.power.ask.${kind}Title`, { server: serverName }) }}</h2>
       <div class="content">
         <p>{{ t(`maintenance.power.ask.${kind}Text`) }}</p>
@@ -70,7 +80,7 @@ onBeforeUnmount(() => release?.());
       </div>
       <div class="actions">
         <AppButton :variant="careful ? 'primary' : 'plain'" autofocus data-maintenance="decline" @click="emit('close')">{{ t("maintenance.power.ask.cancel") }}</AppButton>
-        <AppButton type="submit" :variant="careful ? 'plain' : 'primary'" :class="{ danger: careful }" :disabled="!ready" data-maintenance="accept">{{ t(`maintenance.power.ask.${kind}${minutes === null ? "Now" : "Later"}`) }}</AppButton>
+        <AppButton :type="careful ? 'button' : 'submit'" :variant="careful ? 'plain' : 'primary'" :class="{ danger: careful }" :disabled="!ready" data-maintenance="accept" @click="careful && agree()">{{ t(`maintenance.power.ask.${kind}${minutes === null ? "Now" : "Later"}`) }}</AppButton>
       </div>
     </form>
   </ModalDialog>

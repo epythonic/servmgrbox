@@ -81,6 +81,7 @@ async function clean(job: CleanupJob): Promise<void> {
       <CleanupRow v-if="sizes.packagesBytes !== null" kind="packages" :taken="t('maintenance.cleanup.taken', { size: format.bytes(sizes.packagesBytes) })" :running="view.running" :result="view.results.get('packages') ?? null" @clean="clean({ kind: 'packages' })" />
       <p v-else-if="packagesNote" class="muted" data-maintenance="packages-note">{{ packagesNote }}</p>
       <CleanupRow v-if="sizes.containers" kind="containers" :taken="leftovers" :running="view.running" :result="view.results.get('containers') ?? null" @clean="clean({ kind: 'containers' })" />
+      <p v-else-if="sizes.containersClosed" class="warn" data-maintenance="containers-closed">{{ t("maintenance.cleanup.containers.closed") }}</p>
       <FailureReason v-else-if="sizes.containersDetail" :error="sizes.containersDetail" :title="t('maintenance.cleanup.containers.silent')" data-maintenance="containers-silent" />
       <p v-if="!hasCleanups(sizes)" class="muted" data-maintenance="no-cleanups">{{ t("maintenance.cleanup.nothing") }}</p>
       <p class="muted">{{ t("maintenance.cleanup.when", { time: format.time(view.readAt) }) }}</p>
