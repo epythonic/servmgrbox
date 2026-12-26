@@ -1,14 +1,14 @@
 {
   "name": "servmgrbox",
   "private": true,
-  "version": "1.0.7",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vue-tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "check": "npm run lint && npm test && npm run build && cargo check --manifest-path src-tauri/Cargo.toml",
+    "check": "node scripts/release/check-version.js && npm run lint && npm test && npm run build && cargo check --manifest-path src-tauri/Cargo.toml",
     "lint": "eslint .",
     "test": "vitest run"
   },
