@@ -26,11 +26,19 @@ fn live_the_journal_keeps_its_last_records() {
     let Some((live, id, _turn)) = logind_server() else {
         return;
     };
+    // journald дочитывает заполнение и после того, как его отправили: без ожидания
+    // запись sbx-last встала бы посреди него и могла уйти в файл, который удаляют.
     sh(
         &live,
         &id,
-        "printf '[Journal]\\nRateLimitIntervalSec=0\\nSystemMaxUse=1G\\n' > /etc/systemd/journald.conf && mkdir -p /var/log/journal && systemctl restart systemd-journald && base64 -w 900 /dev/urandom | head -c 220000000 | systemd-cat -t sbx-fill && echo sbx-last | systemd-cat -t sbx && sleep 1 && journalctl --sync",
+        "printf '[Journal]\\nRateLimitIntervalSec=0\\nSystemMaxUse=1G\\n' > /etc/systemd/journald.conf && mkdir -p /var/log/journal && systemctl restart systemd-journald && base64 -w 900 /dev/urandom | head -c 220000000 | systemd-cat -t sbx-fill && sleep 2 && journalctl --sync && echo sbx-last | systemd-cat -t sbx && sleep 1 && journalctl --sync",
     );
+    assert!(sh(
+        &live,
+        &id,
+        "journalctl -t sbx -t sbx-fill -n 1 -o cat --no-pager"
+    )
+    .contains("sbx-last"));
     let before = sizes(&live.store, &id, None).unwrap();
     assert_eq!(before.gap, None);
     assert!(before.journal_bytes.unwrap() > 200_000_000, "{before:?}");
@@ -66,8 +74,10 @@ fn live_the_journal_keeps_its_last_records() {
     else {
         panic!("the journal was not measured");
     };
+    println!("the journal: {before_bytes} -> {after_bytes}");
+    // Рабочий файл не удаляется и бывает до 128 МиБ, рядом лежат файлы пользователей.
     assert!(
-        before_bytes > 200_000_000 && after_bytes < 140_000_000,
+        before_bytes > 200_000_000 && after_bytes < 160_000_000,
         "{before_bytes} {after_bytes}"
     );
     assert!(sh(&live, &id, "journalctl -t sbx --no-pager").contains("sbx-last"));
