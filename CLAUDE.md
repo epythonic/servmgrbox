@@ -54,6 +54,9 @@ Current state:
 | --- | --- |
 | `lib.rs` | Tauri commands, `AppError`, the window |
 | `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`), command execution, `quote_shell` |
+| `dial.rs` | the connection before SSH: the addresses of a name one by one, the port of this computer, the memory of rejected logins (`was_rejected_recently`) |
+| `server_path.rs`, `server_files.rs` | a path on the server (`ServerPath`: bytes, only `/` divides it) and SFTP around it (`ServerFiles`), the only place where it becomes a `std::path::Path` |
+| `window_place.rs` | the size and the place of the window at the start |
 | `known_hosts.rs` | the `known_hosts` file shared with OpenSSH: parsing, verdict, editing |
 | `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
 | `container_runtime.rs` | Docker or Podman and the rights they need |
@@ -153,6 +156,8 @@ src/
 The app runs commands on other people's servers, often as root. A mistake here costs access to a server or the data on it.
 
 - Any value that ends up in a shell command goes through `quote_shell` from `ssh.rs`. Building a command by concatenating raw strings is forbidden.
+- A path on a server is a `ServerPath`, never a `std::path::Path`: on Windows `/etc` is not absolute there and `join` puts a backslash. The SFTP library turns `\` into `/` on Windows and panics on a name that is not UTF-8, so such a name is refused (`UnsupportedName`) or skipped with a count, never sent changed. A name from the server becomes a local file only through `local_name`.
+- A check of the access goes to the address of the open connection (`connect_again`), not to the name: a rule that closed IPv6 alone would pass a check over IPv4. A rejected login never leads to the next address.
 - Files on a server are replaced only through `remote_write.rs`: upload to a temporary file, then check and swap in a single script. A file only root may change goes through `replace_as_root` there: the same check and swap, the content comes through stdin. The "delete, then rename" scheme is forbidden.
 - An action that can cut off access or erase data (firewall, `authorized_keys`, users, `sshd_config`, cron, deletion) requires confirmation and a check of preconditions before it runs.
 - Open ports and connections are read from `/proc/net` without root (`scripts/socket_list.sh`): it is the same on every Linux, while `ss` may be missing or old and `netstat` cuts long addresses. `ss` only adds the units and `v6only`. The programs of other users are read as root, and only when a port appears that was not asked about or when the user refreshes: every sudo stays in the log of the server. A port is never called open to the internet, and a container is named only when the server shows it: the command line of `docker-proxy` counts only for a process of root, since anyone can take the name. The session manager `user@N.service` is never named as the service of a port.
@@ -224,6 +229,7 @@ npm run tauri dev                                   # run the app
 - Notable changes go through OpenSpec (`openspec/changes/`): the proposal and tasks first, then the code.
 - The order of work is in section 6 of `docs/AUDIT.md`: urgent backend fixes → the Vue shell → the operations model (item 1.4) → screens one at a time → the server form, the password vault and the questions. All of it is done; what is left is listed there.
 - When you fix an audit item, mark it in `docs/AUDIT.md`. When you change the structure, the stack or the commands, update that section in all three READMEs.
-- The app version is set in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`; change it in all three at once.
+- The app version is set in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, repeated in both lock files and in the first heading of `CHANGELOG.md`; `scripts/release/check-version.js` (part of `npm run check`) fails when they differ. A change the user will notice gets a line in `CHANGELOG.md`.
+- Installers: `scripts/release/build-macos.sh`, `scripts/release/build-linux.sh` (in Docker), and the job `release-windows.yml`, which starts only by hand and costs double minutes. After a change of the dependencies run `node scripts/release/licenses.js`: the builds refuse an outdated list. What was never checked on a system is said in the README (`docs/WINDOWS-CHECK.md` is the list for a person).
 - Commit and push only when the user asks.
-- `dist/`, `node_modules/`, `src-tauri/target/` and `src-tauri/gen/` are build output; do not edit or commit them.
+- `dist/`, `release/`, `node_modules/`, `src-tauri/target/` and `src-tauri/gen/` are build output; do not edit or commit them.

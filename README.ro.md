@@ -23,7 +23,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
 ![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
-[Funcții](#funcții) · [Cum funcționează](#cum-funcționează) · [Decizii](#decizii) · [Tehnologii](#tehnologii) · [Pornire rapidă](#pornire-rapidă) · [Dezvoltare](#dezvoltare) · [Structura](#structura) · [Foaie de parcurs](#foaie-de-parcurs) · [Licență](#licență)
+[Funcții](#funcții) · [Cum funcționează](#cum-funcționează) · [Decizii](#decizii) · [Tehnologii](#tehnologii) · [Instalare](#instalare) · [Pornire rapidă](#pornire-rapidă) · [Dezvoltare](#dezvoltare) · [Structura](#structura) · [Foaie de parcurs](#foaie-de-parcurs) · [Licență](#licență)
 
 </div>
 
@@ -138,6 +138,27 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | Stocare | SQLite (`rusqlite`), fișierul cu secrete: Argon2id și AES-256-GCM |
 | Verificare | `tsc`, `cargo check`, `cargo test`, containere Alpine și Debian în Docker |
 
+## Instalare
+
+Încă nu există versiuni publicate: programul de instalare se construiește din surse, așa cum este descris mai jos. Ce se schimbă de la o versiune la alta este scris în [lista modificărilor](CHANGELOG.md) (în rusă).
+
+| Sistem | Fișier | Ce s-a verificat |
+| --- | --- | --- |
+| macOS 13 sau mai nou, Intel și Apple Silicon | `servmgrbox_<versiune>_universal.dmg` | Fereastra și lucrul cu serverele pe Apple Silicon; pe Intel nu a fost pornit |
+| Linux x86_64 cu WebKitGTK 4.1: Debian 12, Ubuntu 22.04 sau mai nou, Fedora | `.deb`, `.rpm`, `.AppImage` | Instalarea pe sisteme curate și fereastra pe un ecran virtual X11; neverificat pe un desktop real și pe Wayland |
+| Windows 10 și 11, x64 | `servmgrbox_<versiune>_x64-setup.exe` | Neverificat: nimeni nu a deschis încă fereastra pe Windows, [lista de verificare](docs/WINDOWS-CHECK.md) (în rusă) așteaptă un om |
+
+Aplicația nu este semnată cu certificate plătite, de aceea sistemul avertizează la prima pornire:
+
+- **macOS** spune că nu poate verifica dezvoltatorul. Deschideți System Settings → Privacy & Security și apăsați „Open Anyway”.
+- **Windows** afișează SmartScreen: „More info”, apoi „Run anyway”.
+
+AppImage ia din sistem bibliotecile grafice (`libGLESv2`) și FUSE; fără FUSE porniți-l cu `--appimage-extract-and-run`.
+
+Aveți încredere în fișier doar dacă aveți încredere în sursa lui. Lângă programul de instalare se află `SHA256SUMS`: `shasum -a 256 -c SHA256SUMS` pe macOS, `sha256sum -c SHA256SUMS` pe Linux, `Get-FileHash` în PowerShell.
+
+Aplicația nu caută singură actualizări. Versiunea nouă se instalează peste cea veche, iar serverele și parolele rămân.
+
 ## Pornire rapidă
 
 Aveți nevoie de Node.js, Rust 1.89 sau mai nou și de [dependențele de sistem Tauri 2](https://v2.tauri.app/start/prerequisites/).
@@ -161,7 +182,14 @@ Pentru probe există trei servere Alpine de unică folosință, în Docker:
 
 Serverul cu un Docker real în interior se pornește separat, pentru că are nevoie de un container cu drepturi depline (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, portul `2226`, același utilizator și aceeași parolă. Comanda `up` pornește și un server cu UFW (portul `2224`), unul cu systemd și firewalld (portul `2227`) și unul care poate fi repornit (portul `2228`).
 
-`npm run tauri build` creează programul de instalare pentru sistemul curent.
+Programele de instalare sunt construite de scripturi, rezultatul ajunge în `release/`:
+
+```bash
+./scripts/release/build-macos.sh    # macOS, necesită ambele ținte Rust: aarch64- și x86_64-apple-darwin
+./scripts/release/build-linux.sh    # Linux, în Docker, pe orice sistem
+```
+
+Programul de instalare pentru Windows este construit de `release-windows.yml` în GitHub Actions, care pornește doar manual.
 
 ## Dezvoltare
 
@@ -200,6 +228,9 @@ servmgrbox/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră
 │   │   ├── ssh.rs            # conexiuni, verificarea cheii serverului, executarea comenzilor
+│   │   ├── dial.rs           # adresele serverului pe rând, portul local, memoria autentificărilor respinse
+│   │   ├── server_path.rs    # calea de pe server: aceeași pe orice sistem rulează aplicația
+│   │   ├── server_files.rs   # SFTP: singurul loc unde calea de pe server ajunge în bibliotecă
 │   │   ├── known_hosts.rs    # fișierul cu cheile serverelor, comun cu OpenSSH
 │   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
 │   │   ├── container_runtime.rs  # Docker sau Podman și drepturile necesare
@@ -266,7 +297,7 @@ servmgrbox/
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # modele de date
 │   └── icons/                # pictogramele aplicației
-├── scripts/                  # servere SSH de test, verificarea scripturilor de scriere în Docker, scenarii de interfață
+├── scripts/                  # servere SSH de test, verificarea scripturilor de scriere în Docker, scenarii de interfață, construirea programelor de instalare (`release/`)
 └── docs/
     ├── AUDIT.md              # erorile găsite și planul de lucru (în rusă)
     ├── brand/                # logouri, simbol, imagini pentru linkuri
@@ -284,7 +315,7 @@ servmgrbox/
 - [ ] Teste automate și CI
 - [x] Împărțirea `providers.rs` în module
 - [x] Mutarea interfeței pe Vue 3
-- [ ] Programe de instalare proprii
+- [x] Programe de instalare proprii
 
 Detaliile și ordinea lucrărilor sunt în [raportul de audit](docs/AUDIT.md).
 

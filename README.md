@@ -23,7 +23,7 @@ Nothing to install on the servers: SSH is enough.
 ![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
-[Features](#features) · [How it works](#how-it-works) · [Decisions](#decisions) · [Tech stack](#tech-stack) · [Quick start](#quick-start) · [Development](#development) · [Project structure](#project-structure) · [Roadmap](#roadmap) · [License](#license)
+[Features](#features) · [How it works](#how-it-works) · [Decisions](#decisions) · [Tech stack](#tech-stack) · [Installation](#installation) · [Quick start](#quick-start) · [Development](#development) · [Project structure](#project-structure) · [Roadmap](#roadmap) · [License](#license)
 
 </div>
 
@@ -138,6 +138,27 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
 | Checks | `tsc`, `cargo check`, `cargo test`, Alpine and Debian containers in Docker |
 
+## Installation
+
+There are no releases yet: the installer is built from the sources, as described below. What changes between versions is in the [changelog](CHANGELOG.md) (in Russian).
+
+| System | File | What was checked |
+| --- | --- | --- |
+| macOS 13 or newer, Intel and Apple Silicon | `servmgrbox_<version>_universal.dmg` | The window and work with servers on Apple Silicon; never started on Intel |
+| Linux x86_64 with WebKitGTK 4.1: Debian 12, Ubuntu 22.04 or newer, Fedora | `.deb`, `.rpm`, `.AppImage` | Installation on clean systems and the window on a virtual X11 screen; not checked on a real desktop or on Wayland |
+| Windows 10 and 11, x64 | `servmgrbox_<version>_x64-setup.exe` | Not checked: nobody has opened the window on Windows yet, the [checklist](docs/WINDOWS-CHECK.md) (in Russian) is waiting |
+
+The app is not signed with paid certificates, so the system warns at the first start:
+
+- **macOS** says it cannot verify the developer. Open System Settings → Privacy & Security and press “Open Anyway”.
+- **Windows** shows SmartScreen: “More info”, then “Run anyway”.
+
+The AppImage takes the graphics libraries (`libGLESv2`) and FUSE from the system; without FUSE start it with `--appimage-extract-and-run`.
+
+Trust the file only if you trust where it came from. `SHA256SUMS` lies next to the installer: `shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, `Get-FileHash` in PowerShell.
+
+The app does not look for updates. A new version is installed over the old one, and the servers and passwords stay.
+
 ## Quick start
 
 You need Node.js, Rust 1.89 or newer and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/).
@@ -161,7 +182,14 @@ In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `r
 
 A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password. `up` also starts a server with UFW (port `2224`) one with systemd and firewalld (port `2227`), and one that can be rebooted (port `2228`).
 
-`npm run tauri build` makes an installer for the current system.
+Scripts build the installers and put them into `release/`:
+
+```bash
+./scripts/release/build-macos.sh    # macOS, needs both Rust targets: aarch64- and x86_64-apple-darwin
+./scripts/release/build-linux.sh    # Linux, in Docker on any system
+```
+
+The Windows installer is built by the `release-windows.yml` job in GitHub Actions, which starts only by hand.
 
 ## Development
 
@@ -200,6 +228,9 @@ servmgrbox/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window
 │   │   ├── ssh.rs            # connections, checking the host key, running commands
+│   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
+│   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
+│   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
 │   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
 │   │   ├── sudo.rs           # running commands as root, checking the sudo password
 │   │   ├── container_runtime.rs  # Docker or Podman and the rights they need
@@ -266,7 +297,7 @@ servmgrbox/
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # data models
 │   └── icons/                # app icons
-├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios
+├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios, installer builds (`release/`)
 └── docs/
     ├── AUDIT.md              # known bugs and the work plan (in Russian)
     ├── brand/                # logos, mark, social preview images
@@ -284,7 +315,7 @@ servmgrbox/
 - [ ] Automated tests and CI
 - [x] Split `providers.rs` into modules
 - [x] Move the interface to Vue 3
-- [ ] Its own installer builds
+- [x] Its own installer builds
 
 Details and the order of work are in the [audit report](docs/AUDIT.md).
 
