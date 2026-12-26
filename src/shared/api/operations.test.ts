@@ -86,11 +86,11 @@ describe("operations", () => {
     const { operations, runLocal, setPrompts } = await load();
     const unlock = vi.fn(() => Promise.resolve());
     setPrompts({ unlock, trustHostKey: () => Promise.resolve(false), replaceHostKey: () => Promise.resolve(false) });
-    tauri.invoke.mockRejectedValueOnce({ kind: "masterPasswordRequired", message: "locked" }).mockResolvedValueOnce({ servers: [] });
-    await expect(runLocal("get_state")).resolves.toEqual({ servers: [] });
+    tauri.invoke.mockRejectedValueOnce({ kind: "masterPasswordRequired", message: "locked" }).mockResolvedValueOnce([]);
+    await expect(runLocal("list_servers")).resolves.toEqual([]);
     expect(unlock).toHaveBeenCalledTimes(1);
     expect(operations.value.active).toEqual([]);
-    expect(tauri.invoke).toHaveBeenLastCalledWith("get_state", undefined);
+    expect(tauri.invoke).toHaveBeenLastCalledWith("list_servers", undefined);
   });
 
   it("drops the queue of a server and keeps what the screens report", async () => {

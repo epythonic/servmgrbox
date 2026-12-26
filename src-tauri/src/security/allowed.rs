@@ -5,7 +5,7 @@
 //! (`match_whitelist_string`); их проверяли на программе из Debian 12, 13 и
 //! Ubuntu 22.04, 24.04. Чего приложение не понимает, то помехой не называется.
 
-use crate::known_hosts::glob;
+use crate::wildcard;
 use std::collections::HashMap;
 
 /// Что программа пропустит, хотя и работает.
@@ -79,7 +79,8 @@ impl<'a> Source<'a> {
                     // Незнакомое слово или неподставленное имя системы.
                     _ => return true,
                 };
-                wanted.contains(['$', '[']) || glob(wanted.as_bytes(), actual.as_bytes())
+                wanted.contains(['$', '['])
+                    || wildcard::matches(wanted.as_bytes(), actual.as_bytes())
             })
     }
 

@@ -10,11 +10,11 @@ import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft 
 import { escapeHtml } from "./escape";
 import type { HostKeyMismatch, HostKeyUnknown, MasterPasswordPromptMode, ModalKind } from "./types";
 import type {
-  AppStateSnapshot,
   CredentialStatus,
   ServerProfile,
   ServerSaveResult,
   SshConfigEntry,
+  SshSources,
 } from "../shared/api/models";
 import "./styles.css";
 
@@ -23,7 +23,7 @@ const root = document.createElement("div");
 root.id = "legacy";
 root.lang = "en";
 
-let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConfigEntries: [] };
+let snapshot: { servers: ServerProfile[]; sshKeys: SshSources["keys"]; sshConfigEntries: SshConfigEntry[] } = { servers: [], sshKeys: [], sshConfigEntries: [] };
 let loading = true;
 let errorMessage = "";
 let modal: ModalKind = null;
@@ -298,7 +298,7 @@ function profileRouteLabel(profile: ServerProfile): string {
 }
 
 function renderAuthFields(server: ServerProfile | null, auth = server?.authMethod ?? "password"): string {
-  if (auth === "privateKey") return `<label class="field"><span>Private key</span><select name="keyPath"><option value="">Choose a key…</option>${snapshot.sshKeys.map((key) => `<option value="${escapeHtml(key.path)}" ${server?.keyPath === key.path ? "selected" : ""}>${escapeHtml(key.name)} · ${escapeHtml(key.kind)}</option>`).join("")}</select>${snapshot.sshKeys.length ? "" : `<small class="field-hint">No keys detected in ~/.ssh. You can still paste a path below.</small>`}<input name="customKeyPath" value="${escapeHtml(server?.keyPath && !snapshot.sshKeys.some((key) => key.path === server.keyPath) ? server.keyPath : "")}" placeholder="/Users/you/.ssh/id_ed25519"/></label><label class="field"><span>Key passphrase <small>optional · leave blank to keep</small></span><input name="keyPassphrase" type="password" autocomplete="new-password" placeholder="Only if the key is encrypted"/></label><label class="field"><span>Sudo password <small>optional · for protected actions</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Leave blank if sudo is passwordless"/></label>`;
+  if (auth === "privateKey") return `<label class="field"><span>Private key</span><select name="keyPath"><option value="">Choose a key…</option>${snapshot.sshKeys.map((key) => `<option value="${escapeHtml(key.path)}" ${server?.keyPath === key.path ? "selected" : ""}>${escapeHtml(key.name)} · ${escapeHtml(key.algorithm ?? "private key")}</option>`).join("")}</select>${snapshot.sshKeys.length ? "" : `<small class="field-hint">No keys detected in ~/.ssh. You can still paste a path below.</small>`}<input name="customKeyPath" value="${escapeHtml(server?.keyPath && !snapshot.sshKeys.some((key) => key.path === server.keyPath) ? server.keyPath : "")}" placeholder="/Users/you/.ssh/id_ed25519"/></label><label class="field"><span>Key passphrase <small>optional · leave blank to keep</small></span><input name="keyPassphrase" type="password" autocomplete="new-password" placeholder="Only if the key is encrypted"/></label><label class="field"><span>Sudo password <small>optional · for protected actions</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Leave blank if sudo is passwordless"/></label>`;
   return `<label class="field"><span>Password <small>${server ? "leave blank to keep" : ""}</small></span><input name="password" type="password" autocomplete="current-password" placeholder="SSH password"/></label><label class="field"><span>Sudo password <small>optional · leave blank to use passwordless sudo</small></span><input name="sudoPassword" type="password" autocomplete="new-password" placeholder="Only needed for protected actions"/></label>`;
 }
 
@@ -585,7 +585,11 @@ async function disconnectServer(serverId: string): Promise<void> {
 
 /** Перечитывает список серверов. */
 async function refreshSnapshot(): Promise<void> {
-  snapshot = await runLocal<AppStateSnapshot>("get_state");
+  const [servers, sources] = await Promise.all([
+    runLocal<ServerProfile[]>("list_servers"),
+    runLocal<SshSources>("read_ssh_sources"),
+  ]);
+  snapshot = { servers, sshKeys: sources.keys, sshConfigEntries: sources.entries };
 }
 
 function closeModal(): void {

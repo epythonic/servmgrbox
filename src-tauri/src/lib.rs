@@ -41,6 +41,7 @@ mod package_upgrades;
 mod packages;
 mod power;
 mod power_failure;
+mod private_keys;
 mod process_failure;
 mod process_group;
 mod processes;
@@ -53,6 +54,7 @@ mod security_failure;
 mod services;
 mod sockets;
 mod ssh;
+mod ssh_config;
 mod ssh_config_check;
 mod storage;
 mod sudo;
@@ -61,13 +63,13 @@ mod terminal_failure;
 mod tunnel_failure;
 mod tunnels;
 mod utf8_stream;
+mod wildcard;
 mod workspace;
 
 use log_stream::{LogSessions, LogSignal};
 use models::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -407,15 +409,26 @@ fn reset_credentials(state: State<'_, AppState>, master_password: String) -> Res
     Ok(state.store.reset_credentials(master_password.as_str())?)
 }
 
+/// Сохранённые серверы: избранные впереди, дальше по имени.
 #[tauri::command(async)]
-fn get_state(state: State<'_, AppState>) -> Result<AppStateSnapshot, AppError> {
-    let (ssh_keys, ssh_config_entries) = scan_ssh_material()?;
-    Ok(AppStateSnapshot {
-        version: APP_VERSION,
-        servers: state.store.list_servers()?,
-        ssh_keys,
-        ssh_config_entries,
-    })
+fn list_servers(state: State<'_, AppState>) -> Result<Vec<ServerProfile>, AppError> {
+    Ok(state.store.list_servers()?)
+}
+
+/// Ключи и записи `~/.ssh/config` для формы сервера. Только читает.
+#[tauri::command(async)]
+fn read_ssh_sources() -> SshSources {
+    let ssh_dir = ssh::expand_path("~/.ssh");
+    SshSources {
+        keys: private_keys::list(&ssh_dir),
+        entries: ssh_config::read(&ssh_dir),
+    }
+}
+
+/// Что за файл указан закрытым ключом; содержимое в ответ не попадает.
+#[tauri::command(async)]
+fn inspect_private_key(path: String) -> KeyFileCheck {
+    private_keys::inspect(&ssh::expand_path(&path))
 }
 
 #[tauri::command(async)]
@@ -2203,139 +2216,6 @@ fn close_terminal(state: State<'_, AppState>, session_id: String) {
     terminal::close(&state.terminals, &session_id);
 }
 
-fn scan_ssh_material() -> Result<(Vec<SshKey>, Vec<SshConfigEntry>), String> {
-    let Some(home) = dirs::home_dir() else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let ssh_dir = home.join(".ssh");
-    let mut keys = Vec::new();
-    if let Ok(entries) = fs::read_dir(&ssh_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if !metadata.is_file()
-                || path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|name| {
-                        name.ends_with(".pub")
-                            || ["config", "known_hosts", "authorized_keys"].contains(&name)
-                    })
-            {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default();
-            let key_like =
-                name.starts_with("id_") || name.ends_with(".pem") || name.ends_with(".key");
-            if key_like {
-                keys.push(SshKey {
-                    path: path.to_string_lossy().to_string(),
-                    name: name.to_string(),
-                    kind: if name.starts_with("id_ed25519") {
-                        "Ed25519"
-                    } else if name.starts_with("id_rsa") {
-                        "RSA"
-                    } else if name.starts_with("id_ecdsa") {
-                        "ECDSA"
-                    } else {
-                        "Private key"
-                    }
-                    .to_string(),
-                    size_bytes: metadata.len(),
-                });
-            }
-        }
-    }
-    keys.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok((keys, parse_ssh_config(&ssh_dir.join("config"))))
-}
-
-fn parse_ssh_config(path: &std::path::Path) -> Vec<SshConfigEntry> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut aliases: Vec<String> = Vec::new();
-    let mut host: Option<String> = None;
-    let mut username: Option<String> = None;
-    let mut port: Option<u16> = None;
-    let mut key_path: Option<String> = None;
-    let mut entries = Vec::new();
-    let flush = |entries: &mut Vec<SshConfigEntry>,
-                 aliases: &mut Vec<String>,
-                 host: &mut Option<String>,
-                 username: &mut Option<String>,
-                 port: &mut Option<u16>,
-                 key_path: &mut Option<String>| {
-        for alias in aliases.drain(..) {
-            if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
-                continue;
-            }
-            entries.push(SshConfigEntry {
-                alias,
-                host: host.clone(),
-                username: username.clone(),
-                port: *port,
-                key_path: key_path.clone().map(|value| ssh_config_path(&value)),
-            });
-        }
-        *host = None;
-        *username = None;
-        *port = None;
-        *key_path = None;
-    };
-    for line in content.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
-        let mut fields = line.split_whitespace();
-        let Some(key) = fields.next() else {
-            continue;
-        };
-        let value = fields.collect::<Vec<_>>().join(" ");
-        match key.to_ascii_lowercase().as_str() {
-            "host" => {
-                flush(
-                    &mut entries,
-                    &mut aliases,
-                    &mut host,
-                    &mut username,
-                    &mut port,
-                    &mut key_path,
-                );
-                aliases = value.split_whitespace().map(str::to_string).collect();
-            }
-            "hostname" => host = Some(value),
-            "user" => username = Some(value),
-            "port" => port = value.parse().ok(),
-            "identityfile" => key_path = Some(value),
-            _ => {}
-        }
-    }
-    flush(
-        &mut entries,
-        &mut aliases,
-        &mut host,
-        &mut username,
-        &mut port,
-        &mut key_path,
-    );
-    entries.sort_by(|left, right| left.alias.cmp(&right.alias));
-    entries
-}
-
-fn ssh_config_path(value: &str) -> String {
-    if value.starts_with("~/") {
-        dirs::home_dir()
-            .map(|home| home.join(&value[2..]).to_string_lossy().to_string())
-            .unwrap_or_else(|| value.to_string())
-    } else {
-        value.to_string()
-    }
-}
-
 #[derive(Clone, Copy)]
 struct WindowGeometry {
     position: PhysicalPosition<i32>,
@@ -2587,7 +2467,9 @@ pub fn run() {
             unlock_credentials,
             change_master_password,
             reset_credentials,
-            get_state,
+            list_servers,
+            read_ssh_sources,
+            inspect_private_key,
             save_server,
             delete_server,
             duplicate_server,

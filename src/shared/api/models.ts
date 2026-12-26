@@ -27,26 +27,55 @@ export interface ServerSaveResult {
   invalidatedServerIds: string[];
 }
 
+/** Закрытый ключ из `~/.ssh`, с которым можно подключиться. */
 export interface SshKey {
   path: string;
   name: string;
-  kind: string;
-  sizeBytes: number;
+  /** Тип ключа так, как его называет OpenSSH; `null`, если файл его не говорит. */
+  algorithm: string | null;
+  /** Ключ открывается фразой. */
+  encrypted: boolean;
 }
 
+/**
+ * Что за файл указан закрытым ключом: `putty` приложение не читает, `hardware` —
+ * ключ в аппаратном брелоке, `forbidden` — файл есть, но прочитать его не дают.
+ */
+export type KeyFileState = "ready" | "encrypted" | "publicKey" | "putty" | "hardware" | "notAKey" | "missing" | "forbidden";
+
+/** Ответ о файле ключа. Содержимого в нём нет. */
+export interface KeyFileCheck {
+  state: KeyFileState;
+  algorithm: string | null;
+}
+
+/** Промежуточный сервер из `ProxyJump`. */
+export interface SshConfigJump {
+  /** Как он записан в файле. */
+  name: string;
+  host: string;
+  username: string | null;
+  port: number;
+  /** Промежуточных серверов несколько, этот из них последний. */
+  several: boolean;
+}
+
+/** Имя из `~/.ssh/config` с настройками, с которыми к нему подключился бы `ssh`. */
 export interface SshConfigEntry {
   alias: string;
-  host?: string;
-  username?: string;
-  port?: number;
-  keyPath?: string;
+  host: string;
+  username: string | null;
+  port: number;
+  keyPath: string | null;
+  jump: SshConfigJump | null;
+  /** В файле есть то, что приложение не вычисляет: настройки могут отличаться. */
+  partial: boolean;
 }
 
-export interface AppStateSnapshot {
-  version: number;
-  servers: ServerProfile[];
-  sshKeys: SshKey[];
-  sshConfigEntries: SshConfigEntry[];
+/** Что для формы сервера нашлось в `~/.ssh`. */
+export interface SshSources {
+  keys: SshKey[];
+  entries: SshConfigEntry[];
 }
 
 export interface CredentialStatus {

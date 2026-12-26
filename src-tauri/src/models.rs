@@ -4,8 +4,6 @@ use crate::tunnel_failure::TunnelFailure;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
-pub const APP_VERSION: u32 = 1;
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum AuthMethod {
@@ -76,32 +74,81 @@ impl Drop for ServerDraft {
     }
 }
 
+/// Закрытый ключ из `~/.ssh`, с которым можно подключиться.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshKey {
     pub path: String,
     pub name: String,
-    pub kind: String,
-    pub size_bytes: u64,
+    /// Тип ключа так, как его называет OpenSSH; `None`, если файл его не говорит.
+    pub algorithm: Option<String>,
+    /// Ключ открывается фразой.
+    pub encrypted: bool,
 }
 
+/// Что за файл указан закрытым ключом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyFileState {
+    Ready,
+    /// Закрытый ключ с фразой.
+    Encrypted,
+    /// Открытая половина ключа: войти с ней нельзя.
+    PublicKey,
+    /// Формат PuTTY, приложение его не читает.
+    Putty,
+    /// Ключ в аппаратном брелоке, приложение с ними не работает.
+    Hardware,
+    NotAKey,
+    Missing,
+    /// Файл есть, но прочитать его не дают.
+    Forbidden,
+}
+
+/// Ответ о файле ключа. Содержимого в нём нет.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyFileCheck {
+    pub state: KeyFileState,
+    /// Тип ключа так, как его называет OpenSSH.
+    pub algorithm: Option<String>,
+}
+
+/// Что для формы сервера нашлось в `~/.ssh`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshSources {
+    pub keys: Vec<SshKey>,
+    pub entries: Vec<SshConfigEntry>,
+}
+
+/// Имя из `~/.ssh/config` с настройками, с которыми к нему подключился бы `ssh`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshConfigEntry {
     pub alias: String,
-    pub host: Option<String>,
+    /// Без `HostName` адресом служит само имя.
+    pub host: String,
     pub username: Option<String>,
-    pub port: Option<u16>,
+    pub port: u16,
     pub key_path: Option<String>,
+    pub jump: Option<SshConfigJump>,
+    /// В файле есть то, что приложение не вычисляет: условия `Match`, своя
+    /// программа подключения, недоступный файл. Настройки могут отличаться.
+    pub partial: bool,
 }
 
+/// Промежуточный сервер из `ProxyJump`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AppStateSnapshot {
-    pub version: u32,
-    pub servers: Vec<ServerProfile>,
-    pub ssh_keys: Vec<SshKey>,
-    pub ssh_config_entries: Vec<SshConfigEntry>,
+pub struct SshConfigJump {
+    /// Как он записан в файле.
+    pub name: String,
+    pub host: String,
+    pub username: Option<String>,
+    pub port: u16,
+    /// Промежуточных серверов несколько, этот из них последний.
+    pub several: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

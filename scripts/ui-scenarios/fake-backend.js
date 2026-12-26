@@ -701,7 +701,8 @@
     save_workspace: ({ workspace }) => { fake.workspace = structuredClone(workspace); return null; },
     get_settings: () => structuredClone(fake.settings),
     save_settings: ({ settings }) => { fake.settings = structuredClone(settings); return null; },
-    get_state: () => ({ version: 1, sshKeys: [], sshConfigEntries: [], servers: structuredClone(fake.servers) }),
+    list_servers: () => structuredClone(fake.servers),
+    read_ssh_sources: () => ({ keys: [], entries: [] }),
     // Как настоящий бэкенд: изменённый сервер теряет подключение.
     save_server: ({ draft }) => {
       const known = fake.servers.find((server) => server.id === draft.id);
