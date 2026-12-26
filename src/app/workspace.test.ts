@@ -1,4 +1,4 @@
-/** Проверки вкладок: восстановление, подключение только по просьбе, блокировка вопросом, экраны каркаса и старые. */
+/** Проверки вкладок: восстановление, подключение только по просьбе, блокировка вопросом, терминал и журнал в нижней панели. */
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,10 +8,12 @@ import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
+import { useTerminals } from "@/features/terminal/store";
 import { useTunnels } from "@/features/tunnels/store";
 import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { closeAllSessions, closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
+import { useDock } from "./dock";
 import type { Operation } from "@/shared/lib/operation-queue";
 import { openConfirm } from "@/shared/ui/confirm";
 import { useWorkspace } from "./workspace";
@@ -27,8 +29,15 @@ const queue = vi.hoisted(() => ({
   cancelRead: vi.fn<(slot: string) => void>(),
 }));
 vi.mock("@/shared/api/operations", () => queue);
-// Как в приложении: «Обзор» показывает каркас, остальные разделы — старый код.
-vi.mock("./screens", () => ({ screenOf: (section: string) => (section === "overview" ? {} : null) }));
+/** Терминалы: тест сам говорит, что в них работает. */
+const terminals = vi.hoisted(() => ({
+  startTerminal: vi.fn(() => Promise.resolve({ sessionId: "", serverId: "" })),
+  readTerminalJob: vi.fn<() => Promise<{ state: string; name?: string }>>(() => Promise.resolve({ state: "idle" })),
+  closeTerminal: vi.fn(), sendInput: vi.fn(), resizeTerminal: vi.fn(), confirmOutput: vi.fn(), onTerminalOutput: vi.fn(), onTerminalClosed: vi.fn(),
+}));
+vi.mock("@/shared/api/terminals", () => terminals);
+vi.mock("@/shared/api/logs", () => ({ startLogStream: vi.fn(() => new Promise(() => undefined)), closeLogStream: vi.fn(), confirmLogOutput: vi.fn(), onLogOutput: vi.fn(), onLogClosed: vi.fn() }));
+vi.mock("@/shared/api/window", () => ({ setZoom: vi.fn(() => Promise.resolve()) }));
 
 /** Действие или передача сервера `b`. */
 function work(command: string, state: Operation["state"], subject?: string): Operation {
@@ -52,17 +61,8 @@ async function settle(): Promise<void> {
   await nextTick();
 }
 
-/** Старый код: показывает раздел и, как настоящий, открывает перед чтением сеанс сервера. */
+/** Окна старого кода; подключение он закрывает, как настоящий. */
 const commands = {
-  show: vi.fn<LegacyCommands["show"]>((serverId, section) => {
-    publish({ ...legacy.value, location: { serverId, section } });
-    void openSession(serverId).catch(() => undefined);
-    return true;
-  }),
-  hide: vi.fn<LegacyCommands["hide"]>(() => {
-    if (legacy.value.location) publish({ ...legacy.value, location: null });
-    return true;
-  }),
   disconnect: vi.fn<LegacyCommands["disconnect"]>((serverId) => {
     closeSession(serverId);
     return Promise.resolve();
@@ -99,7 +99,7 @@ describe("workspace", () => {
     backend.saveWorkspace.mockResolvedValue(undefined);
     setActivePinia(createPinia());
     connectLegacy(commands);
-    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), dialogOpen: false, location: null });
+    publish({ ready: true, error: "", servers: ["a", "b", "c"].map(server), dialogOpen: false });
   });
 
   // Мост общий на все проверки: прежнее хранилище не должно на него отвечать.
@@ -107,13 +107,14 @@ describe("workspace", () => {
 
   it("restores the tabs without connecting", async () => {
     const workspace = await start(threeTabs);
-    expect(workspace.tabs.map((tab) => tab.section)).toEqual(["overview", "files", "logs"]);
+    // «Журналы» прежняя версия сохраняла на вкладке; теперь это панель, а вкладка встаёт на обзор.
+    expect(workspace.tabs.map((tab) => tab.section)).toEqual(["overview", "files", "overview"]);
     expect(workspace.activeId).toBe("b");
     workspace.activate("c");
     workspace.openSection("disk");
     expect(workspace.active).toEqual({ serverId: "c", section: "disk" });
-    expect(workspace.showsLegacy).toBe(false);
-    expect(commands.show).not.toHaveBeenCalled();
+    expect(workspace.shown).toBe("connect");
+    expect(queue.runOperation).not.toHaveBeenCalled();
   });
 
   it("opens a tab with the ports saved by an earlier version", async () => {
@@ -129,8 +130,10 @@ describe("workspace", () => {
   it("connects when asked and keeps the restored section", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("b");
-    expect(commands.show).toHaveBeenLastCalledWith("b", "files", undefined);
-    expect(workspace.showsLegacy).toBe(true);
+    expect(workspace.active?.section).toBe("files");
+    expect(workspace.shown).toBe("connecting");
+    await settle();
+    expect(workspace.shown).toBe("screen");
     expect(workspace.tabs.length).toBe(3);
   });
 
@@ -142,22 +145,84 @@ describe("workspace", () => {
     workspace.openSection("files");
     workspace.connect("a");
     expect(workspace.tabs).toEqual([{ serverId: "a", section: "services" }, { serverId: "b", section: "files" }]);
-    expect(commands.show).toHaveBeenLastCalledWith("a", "services", undefined);
   });
 
-  it("hands the old screen what to open inside a section, and drops it when it may not leave", async () => {
+  it("opens a terminal and a log in the panel and keeps the section", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    workspace.connect("a");
+    workspace.openSection("services");
+    workspace.openSection("terminal");
+    await settle();
+    expect(workspace.active).toEqual({ serverId: "a", section: "services" });
+    expect(dock.tabs).toMatchObject([{ serverId: "a", kind: "terminal" }]);
+    // Повторная просьба возвращает к тому же терминалу и раскрывает панель.
+    dock.toggle();
+    workspace.openSection("terminal");
+    await settle();
+    expect([dock.tabs.length, dock.mode]).toEqual([1, "normal"]);
+    workspace.openSection("logs", { kind: "logs", container: "web" });
+    await settle();
+    workspace.openSection("logs", { kind: "serviceLogs", service: "ssh.service" });
+    await settle();
+    workspace.openSection("logs", { kind: "logs", container: "web" });
+    await settle();
+    expect(dock.tabs.map(dock.titleOf)).toHaveLength(3);
+    expect(dock.active && dock.titleOf(dock.active)).toBe("web");
+    expect(workspace.active?.section).toBe("services");
+  });
+
+  it("does not open the panel while it may not leave", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("a");
-    const target = { kind: "logs", container: "web" } as const;
-    workspace.openSection("logs", target);
-    expect(commands.show).toHaveBeenLastCalledWith("a", "logs", target);
     const release = holdNavigation();
-    commands.show.mockClear();
     workspace.openSection("terminal", { kind: "terminal", command: "exec docker", title: "web" });
+    await settle();
+    expect(useDock().tabs).toEqual([]);
     release();
     workspace.openSection("terminal");
-    expect(commands.show).toHaveBeenCalledTimes(1);
-    expect(commands.show.mock.lastCall?.[2]).toBeUndefined();
+    await settle();
+    expect(useDock().tabs).toHaveLength(1);
+  });
+
+  it("connects for a terminal, and leaves no tab in the panel when that fails", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    queue.runOperation.mockRejectedValueOnce({ kind: "connectionFailed", step: "timeout" });
+    workspace.openSection("terminal");
+    expect(workspace.shown).toBe("connecting");
+    await settle();
+    expect(workspace.shown).toBe("connect");
+    expect(sessionOf("b")?.state).toBe("failed");
+    expect(dock.tabs).toEqual([]);
+    workspace.openSection("terminal");
+    await settle();
+    expect(dock.tabs).toHaveLength(1);
+    expect(workspace.shown).toBe("screen");
+  });
+
+  it("closes the panel tabs of one server with its tab, and asks about a running program", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    workspace.openSection("logs");
+    await settle();
+    workspace.activate("a");
+    workspace.openSection("terminal", { kind: "terminal", command: "vim x", title: "vim" });
+    await settle();
+    const [, terminal] = dock.tabs;
+    await useTerminals().start(terminal?.id ?? "", 80, 24);
+    const staying = workspace.closeTab("a");
+    await settle();
+    expect(openConfirm.value?.text.join(" ")).toContain("vim");
+    openConfirm.value?.answer(false);
+    await expect(staying).resolves.toBe(false);
+    expect(dock.tabs).toHaveLength(2);
+    const leaving = workspace.closeTab("a");
+    await settle();
+    openConfirm.value?.answer(true);
+    await expect(leaving).resolves.toBe(true);
+    expect(dock.tabs).toMatchObject([{ serverId: "b", kind: "logs" }]);
+    expect(terminals.closeTerminal).toHaveBeenCalledTimes(1);
   });
 
   it("changes nothing while a window of a screen holds the navigation", async () => {
@@ -172,7 +237,7 @@ describe("workspace", () => {
     await workspace.disconnect("a");
     expect(workspace.active).toEqual({ serverId: "a", section: "overview" });
     expect(workspace.tabs.length).toBe(3);
-    expect(commands.show).not.toHaveBeenCalled();
+    expect(queue.runOperation).not.toHaveBeenCalled();
     expect(commands.disconnect).not.toHaveBeenCalled();
     release();
     workspace.activate("b");
@@ -215,16 +280,8 @@ describe("workspace", () => {
     workspace.disconnect("b");
     expect(workspace.active).toEqual({ serverId: "b", section: "files" });
     expect(workspace.tabs.length).toBe(3);
-    expect(commands.show).not.toHaveBeenCalled();
-    expect(commands.hide).not.toHaveBeenCalled();
+    expect(queue.runOperation).not.toHaveBeenCalled();
     expect(commands.disconnect).not.toHaveBeenCalled();
-  });
-
-  it("follows a move made inside the old screen", async () => {
-    const workspace = await start(threeTabs);
-    workspace.connect("b");
-    await update({ location: { serverId: "b", section: "disk" } });
-    expect(workspace.active?.section).toBe("disk");
   });
 
   it("closes the connection together with the tab and shows the neighbour", async () => {
@@ -246,7 +303,7 @@ describe("workspace", () => {
     queue.workOf.mockReturnValue([work("run_package_change", "running"), work("upload_path", "queued", "site.tar")]);
 
     const staying = workspace.closeTab("b");
-    await nextTick();
+    await settle();
     expect(queue.workOf).toHaveBeenCalledWith("b");
     expect(openConfirm.value?.title).toContain("b");
     expect(openConfirm.value?.text.join(" ")).toContain("site.tar");
@@ -257,7 +314,7 @@ describe("workspace", () => {
     expect(queue.dropQueuedOperations).not.toHaveBeenCalled();
 
     const leaving = workspace.closeTab("b");
-    await nextTick();
+    await settle();
     openConfirm.value?.answer(true);
     await expect(leaving).resolves.toBe(true);
     expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
@@ -270,7 +327,7 @@ describe("workspace", () => {
     workspace.connect("b");
     useTunnels().apply({ id: "db-tunnel", serverId: "b", revision: 1, state: { status: "running", since: 0, connections: 2, listens: null, narrowed: false, lastRefusal: null } });
     const staying = workspace.closeTab("b");
-    await nextTick();
+    await settle();
     expect(openConfirm.value?.text).toHaveLength(1);
     expect(openConfirm.value?.text[0]).toContain("db-tunnel");
     expect(openConfirm.value?.title).not.toMatch(/unfinished|незавершённая/u);
@@ -280,7 +337,7 @@ describe("workspace", () => {
     closeSession("b");
     await nextTick();
     const leaving = workspace.closeTab("b");
-    await nextTick();
+    await settle();
     openConfirm.value?.answer(true);
     await expect(leaving).resolves.toBe(true);
     expect(commands.disconnect).toHaveBeenCalledWith("b");
@@ -293,15 +350,15 @@ describe("workspace", () => {
     workspace.connect("b");
     queue.workOf.mockReturnValue([work("upload_path", "running", "site.tar")]);
     const staying = workspace.disconnect("b");
-    await nextTick();
+    await settle();
     openConfirm.value?.answer(false);
     await staying;
-    expect(workspace.showsLegacy).toBe(true);
+    expect(workspace.shown).toBe("screen");
     const leaving = workspace.disconnect("b");
-    await nextTick();
+    await settle();
     openConfirm.value?.answer(true);
     await leaving;
-    expect(workspace.showsLegacy).toBe(false);
+    expect(workspace.shown).toBe("connect");
     expect(queue.dropQueuedOperations).toHaveBeenCalledWith("b");
     expect(commands.disconnect).toHaveBeenCalledWith("b");
   });
@@ -310,17 +367,6 @@ describe("workspace", () => {
     await start(threeTabs);
     reportConnectionClosed("c");
     expect(queue.dropQueuedOperations).toHaveBeenCalledWith("c");
-  });
-
-  it("does not reconnect on its own after the connection is gone", async () => {
-    const workspace = await start(threeTabs);
-    workspace.connect("b");
-    await nextTick();
-    vi.clearAllMocks();
-    await update({ location: null });
-    expect(workspace.showsLegacy).toBe(false);
-    expect(workspace.activeId).toBe("b");
-    expect(commands.show).not.toHaveBeenCalled();
   });
 
   it("does not try again on its own when a connection failed behind the user's back", async () => {
@@ -337,38 +383,29 @@ describe("workspace", () => {
     vi.clearAllMocks();
     workspace.activate("b");
     expect(workspace.activeId).toBe("b");
-    expect(workspace.showsLegacy).toBe(false);
-    expect(commands.show).not.toHaveBeenCalled();
+    expect(workspace.shown).toBe("connect");
+    expect(queue.runOperation).not.toHaveBeenCalled();
     // Сервер соседней вкладки это не затронуло.
     workspace.activate("c");
-    expect(workspace.showsLegacy).toBe(true);
+    expect(workspace.shown).toBe("screen");
     // Новая попытка — только по просьбе.
     workspace.connect("b");
-    expect(commands.show).toHaveBeenCalledWith("b", "files", undefined);
-    expect(workspace.showsLegacy).toBe(true);
-  });
-
-  it("shows the screen of the shell for its section and the old screen for the rest", async () => {
-    const workspace = await start(threeTabs);
-    workspace.connect("a");
-    // Раздел каркаса: старый код убирает свой экран, сеанс открывает каркас.
-    expect(commands.show).not.toHaveBeenCalled();
-    expect(workspace.shown).toBe("connecting");
     await settle();
     expect(workspace.shown).toBe("screen");
-    expect(sessionOf("a")?.state).toBe("connected");
-    // В старый раздел и обратно: сервер остаётся подключённым.
-    workspace.openSection("files");
-    expect(commands.show).toHaveBeenLastCalledWith("a", "files", undefined);
-    expect(workspace.shown).toBe("legacy");
+  });
+
+  it("keeps the connection on the way from one section to another", async () => {
+    const workspace = await start(threeTabs);
+    workspace.connect("a");
+    expect(workspace.shown).toBe("connecting");
+    await settle();
     const connects = queue.runOperation.mock.calls.length;
+    workspace.openSection("files");
     workspace.openSection("overview");
-    await nextTick();
+    await settle();
     expect(workspace.shown).toBe("screen");
-    expect(legacy.value.location).toBeNull();
-    expect(sessionOf("a")?.state).toBe("connected");
     expect(queue.runOperation.mock.calls.length).toBe(connects);
-    // Старый код что-то сообщил, пока показан экран каркаса: вкладка не закрывается.
+    // Старый код что-то сообщил, пока показан экран: вкладка не закрывается.
     await update({ error: "late" });
     expect(workspace.shown).toBe("screen");
   });
@@ -380,7 +417,6 @@ describe("workspace", () => {
     workspace.connect("a");
     await settle();
     expect(workspace.shown).toBe("screen");
-    expect(commands.show).not.toHaveBeenCalled();
   });
 
   it("returns to the connect card when the session of a shell screen fails or is refused", async () => {
@@ -412,10 +448,9 @@ describe("workspace", () => {
     workspace.activate("b");
     expect(workspace.active).toEqual({ serverId: "a", section: "overview" });
     expect(workspace.shown).toBe("screen");
-    expect(commands.show).not.toHaveBeenCalled();
     await update({ dialogOpen: false });
     workspace.openSection("files");
-    expect(workspace.shown).toBe("legacy");
+    expect(workspace.active?.section).toBe("files");
   });
 
   it("shows the connect card of a shell screen after a disconnect", async () => {
@@ -435,8 +470,8 @@ describe("workspace", () => {
     vi.clearAllMocks();
     reportConnectionClosed("b");
     workspace.activate("b");
-    expect(workspace.showsLegacy).toBe(false);
-    expect(commands.show).not.toHaveBeenCalled();
+    expect(workspace.shown).toBe("connect");
+    expect(queue.runOperation).not.toHaveBeenCalled();
   });
 
   it("leaves the failure of one server behind when another tab is shown", async () => {
@@ -460,37 +495,33 @@ describe("workspace", () => {
     workspace.connect("b");
     await nextTick();
     // Сохранение закрыло прежнее подключение, и тут же пользователь просит новое: оно ещё не готово.
-    commands.show.mockImplementationOnce((serverId, section) => { publish({ ...legacy.value, location: { serverId, section } }); return true; });
+    closeSession("b");
     reportConnectionClosed("b");
-    publish({ ...legacy.value, location: null });
     reportServerSaved({ serverId: "b", created: false, connect: true });
-    await nextTick();
-    expect(workspace.showsLegacy).toBe(true);
-    expect(legacy.value.location?.serverId).toBe("b");
+    await settle();
+    expect(workspace.shown).toBe("screen");
+    expect(sessionOf("b")?.state).toBe("connected");
   });
 
   it("keeps the neighbour connected when the server of the shown tab is deleted", async () => {
     const workspace = await start(threeTabs);
     workspace.connect("c");
     workspace.connect("b");
-    await update({ servers: ["a", "c"].map(server), location: null });
-    await nextTick();
+    await settle();
+    await update({ servers: ["a", "c"].map(server) });
     expect(workspace.activeId).toBe("c");
-    expect(workspace.showsLegacy).toBe(true);
-    expect(legacy.value.location?.serverId).toBe("c");
+    expect(workspace.shown).toBe("screen");
   });
 
   it("shows a new server without connecting and connects after a test", async () => {
     const workspace = await start();
     reportServerSaved({ serverId: "a", created: true, connect: false });
     expect(workspace.activeId).toBe("a");
-    expect(commands.show).not.toHaveBeenCalled();
+    expect(queue.runOperation).not.toHaveBeenCalled();
     reportServerSaved({ serverId: "b", created: false, connect: false });
     expect(workspace.tabs.length).toBe(1);
     reportServerSaved({ serverId: "b", created: false, connect: true });
     await settle();
-    // Новая вкладка стоит на «Обзоре», а его показывает каркас.
-    expect(commands.show).not.toHaveBeenCalled();
     expect(workspace.shown).toBe("screen");
     expect(sessionOf("b")?.state).toBe("connected");
   });
@@ -501,6 +532,6 @@ describe("workspace", () => {
     expect(workspace.tabs.map((tab) => tab.serverId)).toEqual(["b", "c", "a"]);
     workspace.moveTab("a", 99);
     await nextTick();
-    expect(backend.saveWorkspace).toHaveBeenLastCalledWith({ tabs: [{ serverId: "b", section: "files" }, { serverId: "c", section: "logs" }, { serverId: "a", section: "overview" }], activeServerId: "b" });
+    expect(backend.saveWorkspace).toHaveBeenLastCalledWith({ tabs: [{ serverId: "b", section: "files" }, { serverId: "c", section: "overview" }, { serverId: "a", section: "overview" }], activeServerId: "b" });
   });
 });

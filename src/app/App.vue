@@ -1,6 +1,6 @@
 <!--
   Корень интерфейса. Запускает приложение по порядку: можно ли открыть данные,
-  настройки вида, старые экраны, вкладки прошлого запуска. Дальше раскладывает
+  настройки вида, старый код с его окнами, вкладки прошлого запуска. Дальше раскладывает
   каркас и держит клавиши, общие для всего окна.
 -->
 <script setup lang="ts">
@@ -15,6 +15,8 @@ import { getStartupError } from "@/shared/api/backend";
 import type { StartupError } from "@/shared/api/models";
 import { operations, watchTransfers } from "@/shared/api/operations";
 import { useCommands } from "@/features/commands/store";
+import { useLogs } from "@/features/logs/store";
+import { useTerminals } from "@/features/terminal/store";
 import { useTunnels } from "@/features/tunnels/store";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { errorText } from "@/shared/lib/error-text";
@@ -25,9 +27,11 @@ import { confirmAction, dismissConfirm } from "@/shared/ui/confirm";
 import ConfirmDialog from "@/shared/ui/ConfirmDialog.vue";
 import AppHeader from "./AppHeader.vue";
 import CommandPalette from "./CommandPalette.vue";
+import { useDock } from "./dock";
+import DockPanel from "./DockPanel.vue";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
-import { screenOf } from "./screens";
+import { screens } from "./screens";
 import { shortcutFor } from "./shortcuts";
 import SideBar from "./SideBar.vue";
 import StartupErrorScreen from "./StartupErrorScreen.vue";
@@ -36,6 +40,7 @@ import { useWorkspace } from "./workspace";
 const { t, locale } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
+const dock = useDock();
 const { titleOf } = useOperationTexts();
 const stage = useTemplateRef("stage");
 
@@ -46,8 +51,8 @@ const crash = ref("");
 const overlay = ref<"palette" | "settings" | null>(null);
 
 const ready = computed(() => workspace.restored && legacy.value.ready);
-/** Экран каркаса для раздела выбранной вкладки; `null` — раздел показывает старый код. */
-const screen = computed(() => (workspace.active ? screenOf(workspace.active.section) : null));
+/** Экран раздела выбранной вкладки; `null` — ни одна вкладка не выбрана. */
+const screen = computed(() => (workspace.active ? screens[workspace.active.section] : null));
 const blocked = computed(() => legacy.value.dialogOpen);
 /** Навигация запрещена: открыт вопрос старого кода или окно экрана с несохранённым или незавершённым. */
 const locked = computed(() => blocked.value || navigationHeld.value);
@@ -63,9 +68,10 @@ watch(blocked, (value) => {
 
 /**
  * Можно ли закрыть окно. Несохранённый текст в окне экрана закрытие потеряет,
- * поэтому о нём спрашивают первым. Действие, идущее на сервере, закрытие прервёт, и чем
- * оно кончилось, уже никто не узнает, поэтому сначала вопрос. Чтения и то, что
- * только ждёт очереди, закрытию не мешают.
+ * поэтому о нём спрашивают первым. Действие, идущее на сервере, и программу в
+ * терминале закрытие прервёт, и чем они кончились, уже никто не узнает, поэтому
+ * сначала вопрос, один на всё. Чтения и то, что только ждёт очереди, закрытию не
+ * мешают.
  */
 async function mayClose(): Promise<boolean> {
   if (hasUnsavedWork()) {
@@ -78,10 +84,11 @@ async function mayClose(): Promise<boolean> {
     if (!agreed) return false;
   }
   const running = operations.value.active.filter((operation) => operation.state === "running" && operation.kind !== "read");
-  if (!running.length) return true;
+  const programs = await dock.losses(() => true);
+  if (!running.length && !programs.length) return true;
   return confirmAction({
     title: t("operations.confirmQuit.title"),
-    text: [t("operations.confirmQuit.text", { names: running.map(titleOf).join(", ") })],
+    text: [...(running.length ? [t("operations.confirmQuit.text", { names: running.map(titleOf).join(", ") })] : []), ...programs],
     confirmLabel: t("operations.confirmQuit.quit"),
     cancelLabel: t("operations.confirmQuit.stay"),
   });
@@ -99,12 +106,23 @@ async function start(): Promise<void> {
     await watchTransfers();
     await useTunnels().watch();
     await useCommands().watch();
+    await useTerminals().watch();
+    await useLogs().watch();
     await onCloseRequested(mayClose);
     await mountLegacy(stage.value);
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);
   }
+}
+
+/**
+ * Повторяет запуск с чистого листа. Окно загружается заново, а не продолжает с
+ * места сбоя: часть подписок на события уже действует, и вторая такая же
+ * показывала бы вывод терминалов дважды.
+ */
+function startAgain(): void {
+  window.location.reload();
 }
 
 /** Открывает окно каркаса, если его не заслонит вопрос старого кода. */
@@ -126,6 +144,7 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   event.stopPropagation();
   if (shortcut === "palette") open("palette");
+  else if (shortcut === "dock") dock.toggle();
   else if (shortcut === "scaleReset") settings.resetScale();
   else settings.stepScale(shortcut === "scaleUp" ? 1 : -1);
 }
@@ -156,9 +175,13 @@ onBeforeUnmount(() => {
     <div class="workspace">
       <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="locked" />
       <main class="main">
-        <div v-if="startupError || crash || !ready || workspace.shown !== 'legacy'" class="screen" :inert="blocked">
+        <div v-show="!dock.visible || dock.mode !== 'maximized'" class="screen" :inert="blocked">
           <StartupErrorScreen v-if="startupError" :error="startupError" />
-          <p v-else-if="crash" class="boot" role="alert">{{ crash }}</p>
+          <div v-else-if="crash" class="boot" role="alert">
+            <strong>{{ t("app.startFailed") }}</strong>
+            <span>{{ crash }}</span>
+            <AppButton @click="startAgain">{{ t("app.retry") }}</AppButton>
+          </div>
           <template v-else-if="ready">
             <!-- Ошибка действия, начатого до перехода сюда: своего экрана у неё уже нет. -->
             <p v-if="legacy.error" class="error" role="alert">
@@ -178,7 +201,8 @@ onBeforeUnmount(() => {
           </div>
           <p v-else class="boot" role="status">{{ t("app.loading") }}</p>
         </div>
-        <!-- Узел старого кода. Он на месте всегда: в нём живут и окна с вопросами. -->
+        <DockPanel v-if="ready" :inert="blocked" />
+        <!-- Узел старого кода. Он на месте всегда: в нём живут окна с вопросами. -->
         <div ref="stage" class="stage" />
       </main>
     </div>

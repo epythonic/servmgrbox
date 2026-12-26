@@ -45,10 +45,21 @@ export const sections = {
 /** Имя раздела. */
 export type SectionId = keyof typeof sections;
 
-/**
- * Что открыть внутри раздела. Экран называет цель вместе с разделом, а раздел,
- * который ещё показывает старый код, получает её через мост.
- */
+/** Разделы, которые открывают вкладку нижней панели, а не экран: вкладка сервера на них не встаёт. */
+export const tools = ["terminal", "logs"] as const satisfies readonly SectionId[];
+
+/** Раздел нижней панели. */
+export type ToolId = (typeof tools)[number];
+
+/** Раздел со своим экраном. */
+export type ScreenId = Exclude<SectionId, ToolId>;
+
+/** Открывает ли раздел нижнюю панель. */
+export function isTool(section: SectionId): section is ToolId {
+  return tools.some((tool) => tool === section);
+}
+
+/** Что открыть внутри раздела. Экран называет цель вместе с разделом. */
 export type SectionTarget =
   /**
    * Новый терминал с этой командой вместо обычной оболочки. С `once` она
@@ -56,6 +67,8 @@ export type SectionTarget =
    * спросят, если нужно.
    */
   | { kind: "terminal"; command: string; title: string; once?: boolean }
+  /** Слежение за журналом службы systemd. */
+  | { kind: "serviceLogs"; service: string }
   /** Слежение за журналом контейнера. */
   | { kind: "logs"; container: string }
   /** Слежение за журналом проекта Compose; `service` оставляет одну его службу. */
@@ -95,11 +108,19 @@ export const navigation: readonly NavigationItem[] = [
 ];
 
 /** Раздел, на котором открывается новая вкладка. */
-export const defaultSection: SectionId = "overview";
+export const defaultSection: ScreenId = "overview";
 
-/** Проверяет имя раздела, прочитанное из базы: его могла записать другая версия. */
+/** Отличает имя раздела от любой другой строки. */
 export function isSectionId(value: string): value is SectionId {
   return Object.hasOwn(sections, value);
+}
+
+/**
+ * Проверяет раздел вкладки, прочитанный из базы: его могла записать другая
+ * версия. Прежние версии сохраняли на вкладке и разделы нижней панели.
+ */
+export function isScreenId(value: string): value is ScreenId {
+  return isSectionId(value) && !isTool(value);
 }
 
 /** Группа, в которой лежит раздел; `null` для раздела верхнего уровня. */

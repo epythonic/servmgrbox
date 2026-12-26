@@ -6,17 +6,19 @@
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ServerCapabilities } from "@/shared/api/models";
-import { groupOf, missingRequirement, navigation, sections, type GroupId, type Requirement, type SectionId } from "@/shared/sections";
+import { groupOf, isTool, missingRequirement, navigation, sections, type GroupId, type Requirement, type SectionId, type ToolId } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import type { IconName } from "@/shared/ui/icon-paths";
 import { missingText } from "./missing";
 
-const { current, expanded, capabilities } = defineProps<{
+const { current, expanded, capabilities, opened } = defineProps<{
   current: SectionId;
   /** Раскрытые группы. */
   expanded: readonly string[];
   /** Возможности сервера; `null`, пока они неизвестны. */
   capabilities: ServerCapabilities | null;
+  /** Сколько вкладок нижней панели открыто у сервера: терминалов и журналов. */
+  opened: Readonly<Record<ToolId, number>>;
 }>();
 const emit = defineEmits<{ select: [section: SectionId]; toggle: [group: GroupId] }>();
 const { t } = useI18n();
@@ -40,6 +42,9 @@ const rows = computed<Row[]>(() =>
     return [head, ...item.children.map((id, index): Row => ({ kind: "section", id, icon: sections[id].icon, level: 2, group: item.id, missing: reasons[index] ?? null }))];
   }),
 );
+
+/** Сколько вкладок панели открывает эта строка; ноль — нечего показывать. */
+const openedBy = (row: Row): number => (row.kind === "section" && isTool(row.id) ? opened[row.id] : 0);
 
 /** Строка, на которую попадает Tab. */
 const focusedId = ref<string>(current);
@@ -102,6 +107,7 @@ function onKeydown(event: KeyboardEvent, row: Row): void {
         <span class="label">{{ row.kind === "group" ? t(`groups.${row.id}`) : t(`sections.${row.id}`) }}</span>
         <small v-if="row.missing && (row.kind === 'group' || row.level === 1 || !rows.some((item) => item.kind === 'group' && item.id === row.group && item.missing))">{{ missingText(row.missing, capabilities) }}</small>
       </span>
+      <span v-if="openedBy(row)" class="count" :aria-label="t('dock.opened', { count: openedBy(row) })" data-shell="opened">{{ openedBy(row) }}</span>
       <AppIcon v-if="row.kind === 'group'" name="chevron" :size="14" :class="['chevron', { open: row.open }]" />
     </li>
   </ul>
@@ -172,6 +178,18 @@ function onKeydown(event: KeyboardEvent, row: Row): void {
   small {
     font-size: 13px;
     font-weight: 400;
+  }
+
+  .count {
+    min-width: 22px;
+    padding: 0 6px;
+    border-radius: 10px;
+    background: var(--raise);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 20px;
+    text-align: center;
   }
 
   .chevron {

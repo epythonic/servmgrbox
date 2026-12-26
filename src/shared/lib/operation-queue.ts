@@ -52,8 +52,9 @@ export const operationKinds = {
   create_container_resource: "long",
   remove_container_resource: "long",
   container_exec: "read",
-  get_logs: "read",
   get_log_files: "read",
+  // Чтение: отмена бросает вход, а начатое слежение закрывает его вкладка.
+  start_log_stream: "read",
   read_sockets: "read",
   read_socket_owners: "read",
   list_remote_folder: "read",

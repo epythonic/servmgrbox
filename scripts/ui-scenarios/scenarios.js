@@ -456,14 +456,22 @@
     await until(folderShown, "the folder after the refresh");
   }
 
+  /** Отказ в вопросе о ключе отключает сервер; подключает его снова, если так вышло. */
+  const connectAgain = async () => {
+    await until(idle, "the refused read");
+    await pause(150);
+    if ($('[data-shell="connect"]')) await click('[data-shell="connect"]');
+    await until(() => !$('[data-shell="connect"]') && idle(), "the server to be connected again");
+  };
+
   /** Вопросы о ключе сервера: новый, изменившийся и отозванный. */
   async function hostKeyScenarios() {
     /** Кнопка согласия, если вопрос о ключе открыт. */
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_logs = () => { throw error; };
-      await openSection("logs");
+      fake.next.list_file_systems = () => { throw error; };
+      await openSection("disk");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -477,17 +485,18 @@
     check("host keys: a changed key shows the old keys with their types", ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA", "SHA256:NEW"].every((part) => comparison.includes(part)), comparison);
     await click('[data-action="reject-host-key"]');
     check("host keys: refusing changes nothing", fake.argsOf("replace_host_key").length === 0);
+    await connectAgain();
 
     // Сначала неизвестен ключ промежуточного сервера, затем ключ цели.
     await openSection("files");
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_logs = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.list_file_systems = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => $(".log-panel") && idle(), "the logs");
+    await until(() => $('[data-disk="body"]') && idle(), "the disks");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -495,10 +504,11 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_logs = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.list_file_systems = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
+    await connectAgain();
   }
 
   /** Переходит на вкладку сервера (или открывает её) и ждёт, пока экран загрузится. */
@@ -511,7 +521,7 @@
   const drop = async (path) => { fake.emit("tauri://drag-drop", { paths: [path] }); await pause(); };
   const uploads = () => fake.argsOf("upload_path");
   const conflict = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/etc/app.conf"], count: 1 }; };
-  const notice = () => `${text(".error-state")}${text(".inline-error")}${text(".screen > .error")}${filesNotice()}`;
+  const notice = () => `${text(".failure-reason")}${text('[data-shell="connect-failure"]')}${text(".inline-error")}${text(".screen > .error")}${filesNotice()}`;
 
   /**
    * Действие начато на одном сервере, а ответ пришёл, когда открыт другой:
@@ -647,6 +657,10 @@
       },
       /** Окно кадра снова видно: экран, который обновляется сам, читает сразу. */
       wake: async () => { page.dispatchEvent(new Event("visibilitychange")); await pause(100); },
+      /** Окно кадра: клавиши каркаса приходят ему. */
+      window: frame.contentWindow,
+      /** Сам элемент. */
+      find: (selector) => page.querySelector(selector),
       /** Место элемента в окне кадра. */
       rect: (selector) => page.querySelector(selector).getBoundingClientRect(),
       /** Значение поля; `undefined`, если поля нет. */
@@ -722,6 +736,7 @@
     check("shell: Ctrl+K in the terminal does not open the palette", !$("dialog[open]"));
     await press(screen, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     check("shell: Ctrl+Shift+K opens the palette from the terminal", Boolean($("dialog[open]")));
+    check("shell: the terminal keeps the section on its place", section() === "cron", section());
     await click('dialog[open] [data-palette="section:files"]');
 
     // Настройки применяются сразу и сохраняются.
@@ -745,15 +760,16 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_logs");
-    fake.next.get_logs = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("logs");
+    fake.hold("list_file_systems");
+    fake.next.list_file_systems = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("disk");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_logs");
+    fake.release("list_file_systems");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
+    await connectAgain();
 
     // Папка, открытая на одном сервере, не переходит на другой.
     fake.entries["/srv"] = { kind: "directory" };
@@ -1104,8 +1120,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_logs = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("logs");
+    fake.next.list_file_systems = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("disk");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -1235,24 +1251,27 @@
     check("connection: 'Save & test' connects to a server that was connected", page.count(`${tab("s2")}.active .status-dot.connected`) === 1 && page.count('[data-shell="connect"]') === 0 && page.fake.argsOf("connect_server").length === connects + 1, `${page.fake.argsOf("connect_server").length - connects} new connections, ${page.count('[data-shell="connect"]')} connect cards`);
     page.close();
 
-    // Терминал — первый раздел после запуска, и сервер отклонил вход. Вход
+    // Терминал — первое, что открыли после запуска, и сервер отклонил вход. Вход
     // один: терминал не пробует войти вторым соединением.
     const shell = await openFrame("terminal", '[data-shell="connect"]');
+    const shells = () => shell.fake.argsOf("start_terminal").length;
     shell.fake.next.connect_server = () => { throw shell.fake.connectionFailure("authentication", "s1", "denied"); };
-    await shell.click('[data-shell="connect"]');
+    await shell.click('[data-section="terminal"]');
     await pause(300);
     await quiet(shell);
-    check("connection: a terminal that could not connect says why and offers to connect again", shell.text('[data-shell="connect-failure"] strong').includes("Test") && shell.count('[data-shell="connect"]') === 1, `${shell.text('[data-shell="connect-failure"]')} | ${shell.count('[data-shell="connect"]')} connect cards`);
-    check("connection: a rejected login is not repeated by the terminal", shell.fake.argsOf("connect_server").length === 1 && shell.fake.argsOf("start_terminal").length === 0, `${shell.fake.argsOf("connect_server").length} logins, ${shell.fake.argsOf("start_terminal").length} terminals`);
-    if (shell.count('[data-shell="connect"]')) await shell.click('[data-shell="connect"]');
-    await pause(300);
-    check("connection: the next attempt opens the terminal", shell.fake.argsOf("start_terminal").length === 1 && shell.count(".xterm") === 1 && shell.count(".terminal-tab") === 1 && shell.count('[data-shell="connect-failure"]') === 0, `${shell.fake.argsOf("start_terminal").length} attempts, ${shell.count(".terminal-tab")} terminal tabs`);
+    check("connection: a terminal that could not connect says why and offers to connect again", shell.text('[data-shell="connect-failure"] strong').includes("Test") && shell.count('[data-shell="connect"]') === 1 && shell.count("[data-dock-tab]") === 0, `${shell.text('[data-shell="connect-failure"]')} | ${shell.count("[data-dock-tab]")} tabs`);
+    check("connection: a rejected login is not repeated by the terminal", shell.fake.argsOf("connect_server").length === 1 && shells() === 0, `${shell.fake.argsOf("connect_server").length} logins, ${shells()} terminals`);
+    await shell.click('[data-section="terminal"]');
+    await until(() => shells() === 1, "the terminal");
+    await quiet(shell);
+    check("connection: the next attempt opens the terminal over the overview", shell.count(".xterm") === 1 && shell.count("[data-dock-tab]") === 1 && shell.count('[data-shell="connect-failure"]') === 0 && shell.count('[data-section="overview"][aria-selected=true]') === 1, `${shell.count("[data-dock-tab]")} tabs`);
     check("connection: a server opened on the terminal is shown as connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1);
     // Терминал не открылся у подключённого сервера: это уже не сбой подключения.
-    shell.fake.next.start_terminal = failure("PTY allocation failed");
-    await shell.click('[data-action="new-terminal"]');
+    shell.fake.next.start_terminal = () => { throw { kind: "terminalFailed", reason: "refused", detail: "PTY allocation failed" }; };
+    await shell.click('[data-shell="dock-new"]');
     await pause(300);
-    check("connection: a terminal that failed on a connected server keeps the server connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1 && shell.count('[data-shell="connect"]') === 0 && shell.text(".stage").includes("PTY allocation failed"), shell.text(".stage").slice(0, 200));
+    const refusal = shell.texts('[data-terminal="end"]').join(" ");
+    check("connection: a terminal that failed on a connected server keeps the server connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1 && shell.count('[data-shell="connect"]') === 0 && refusal.includes("refused a terminal") && refusal.includes("PTY allocation failed"), refusal);
     shell.close();
 
     // Первым открыт не обзор: дерево разделов узнаёт, чего на сервере нет, от подключения.
@@ -1267,9 +1286,10 @@
     const silent = await openFrame("noEvents", ".boot");
     await pause(300);
     check("start: a failed subscription to backend events is reported", silent.text(".boot").includes("event.listen not allowed"), silent.text(".boot"));
-    if (silent.count(".boot button")) await silent.click(".boot button");
-    await pause(300);
-    check("start: trying again loads the server list", silent.count('[data-server-open="s1"]') === 1 && silent.fake.listeners["terminal-output"]?.size > 0);
+    // Повтор загружает окно заново, поэтому дальше читается новый документ кадра.
+    await silent.click(".boot button");
+    await until(() => silent.window.document.querySelector('[data-server-open="s1"]'), "the server list after the retry");
+    check("start: trying again loads the server list, and nothing is listened to twice", silent.window.__fake.listeners["terminal-output"]?.size === 1 && silent.window.__fake.listeners["log-stream-output"]?.size === 1);
     silent.close();
   }
 
@@ -1566,8 +1586,9 @@
     check("files: a drop on a folder that was not read uploads nothing", server.argsOf("upload_path").length === 0 && server.busy() === 0);
     server.release("upload_path");
     await page.click(at("open-terminal"));
-    await until(() => page.attr("[data-section][aria-selected=true]", "data-section") === "terminal", "the terminal section");
-    check("files: the terminal is offered where the rights end", page.count("[data-files-server]") === 0);
+    await until(() => page.count('[data-dock-kind="terminal"]') === 1, "the terminal in the panel");
+    check("files: the terminal is offered where the rights end, and the files stay", page.count("[data-files-server]") === 1);
+    await page.click('[data-section="cron"]');
     server.emit("tauri://drag-drop", { paths: ["/local/elsewhere.bin"] });
     await pause(120);
     check("files: a drop outside the files screen uploads nothing", server.argsOf("upload_path").length === 0);
@@ -1880,6 +1901,10 @@
     check("services: what a stopped service has not is 'no data', not zero", ["pid", "memory", "tasks", "autostart"].every((key) => fact(key) === "no data"), ["pid", "memory", "tasks", "autostart"].map(fact).join("|"));
     await pick("odd");
     check("services: the open details follow the chosen service", page.text(`${at("details")} h2`).trim() === "odd.service" && fact("pid") === "4242" && fact("memory").includes("36") && fact("command") === "/usr/sbin/odd -D" && page.text(at("journal")).includes("Started odd.service"), page.text(at("details")));
+    await page.click(at("follow-journal"));
+    await until(() => server.argsOf("start_log_stream").length === 1, "the followed journal");
+    check("services: the journal of a service is followed in the panel, and the details stay", JSON.stringify(server.argsOf("start_log_stream")[0].request.log.source) === '{"kind":"service","name":"odd.service"}' && page.count(at("details")) === 1 && page.count("[data-dock-tab]") === 1);
+    await page.click("[data-dock-tab] .close");
     server.profiles["odd.service"] = { journal: null };
     server.profiles["tty.service"] = { journal: [], result: "exit-code", exitStatus: 3 };
     await pick("tty");
@@ -2238,12 +2263,15 @@
     const room = page.rect(`${row("job")} ${at("state")}`);
     check("containers: the longest state is not cut", cell("job", "state") === "остановлен, код 7, не хватило памяти" && longest.right <= room.right, `${longest.right} ${room.right}`);
 
-    // Слежение за журналом и терминал открываются в старых разделах.
+    // Слежение за журналом и терминал открываются в нижней панели, а список остаётся.
     await pick("db");
     await page.click(at("open-logs"));
     await until(() => server.argsOf("start_log_stream").length === 1, "the followed log");
-    check("containers: following a log opens the logs on this container", server.argsOf("start_log_stream")[0].request.logs.container === "db" && page.value('[data-field="log-container"]') === "db", JSON.stringify(server.argsOf("start_log_stream")[0]));
-    await go("containers");
+    check("containers: following a log opens it in the panel, and the list stays", JSON.stringify(server.argsOf("start_log_stream")[0].request.log.source) === '{"kind":"container","name":"db"}' && page.text("[data-dock-tab][aria-selected=true] .title") === "db" && page.count(at("table")) === 1, JSON.stringify(server.argsOf("start_log_stream")[0]));
+    await pick("db");
+    await page.click(at("open-logs"));
+    await pause(150);
+    check("containers: the same log is not opened twice", page.count("[data-dock-tab]") === 1 && server.argsOf("start_log_stream").length === 1);
     server.next.container_exec = () => { throw server.containerFailure("noShell", "db"); };
     await pick("db");
     await page.click(at("open-terminal"));
@@ -2477,17 +2505,15 @@
     await go("compose");
     await page.click(at("open-logs"));
     await until(() => server.argsOf("start_log_stream").length === 1, "the followed log");
-    const followed = server.argsOf("start_log_stream")[0].request.logs;
-    check("compose: following a project opens the logs of all its services by its name", followed.source === "compose" && followed.composeProject === "staging" && followed.service === undefined && page.text(".log-head h2") === "staging", JSON.stringify(followed));
-    await go("compose");
+    const followed = JSON.stringify(server.argsOf("start_log_stream")[0].request.log.source);
+    check("compose: following a project opens the logs of all its services by its name", followed === '{"kind":"compose","project":"staging","service":null}' && page.text("[data-dock-tab][aria-selected=true] .title") === "staging", followed);
     await page.click(service("web"));
     await page.click('[data-compose-service-action="start"]');
     await until(() => page.count('[data-compose-service-action="terminal"]') === 1, "the running service");
     await calm();
     await page.click('[data-compose-service-action="logs"]');
     await until(() => server.argsOf("start_log_stream").length === 2, "the log of the service");
-    check("compose: the log of a service follows only it", server.argsOf("start_log_stream")[1].request.logs.service === "web" && page.value('[data-field="log-service"]') === "web", JSON.stringify(server.argsOf("start_log_stream")[1].request.logs));
-    await go("compose");
+    check("compose: the log of a service follows only it", server.argsOf("start_log_stream")[1].request.log.source.service === "web" && page.text("[data-dock-tab][aria-selected=true] .title") === "staging / web", JSON.stringify(server.argsOf("start_log_stream")[1].request.log));
     server.next.container_exec = () => { throw server.containerFailure("noShell", "staging-web-1"); };
     await page.click('[data-compose-service-action="terminal"]');
     await until(() => page.count(at("notice")) === 1, "the refused terminal");
@@ -4183,20 +4209,20 @@
     await until(() => page.count(at("output")) === 1, "the first server");
     check("commands: and waits under its own", page.text(at("output")) === "behind the back\n" && outcome().startsWith("Done."), page.text(at("output")));
 
-    // Терминал получает тот же текст. Вопрос sudo приходит один раз, и
-    // перерисовка раздела сразу после него не должна его стереть.
+    // Терминал получает тот же текст. Вопрос sudo приходит один раз, и потерять
+    // его нельзя, даже если он пришёл раньше ответа о том, что терминал открыт.
     server.next.start_terminal = async ({ request }) => {
-      await until(() => page.count(".xterm-rows") === 1, "the empty terminal");
       server.emit("terminal-output", { sessionId: request.sessionId, data: "[sudo] password for ops: ", size: 24 });
       return { sessionId: request.sessionId };
     };
     await page.click(at("terminal"));
-    await until(() => page.count('[data-section="terminal"][aria-selected=true]') === 1 && server.argsOf("start_terminal").length > 0, "the terminal");
+    await until(() => server.argsOf("start_terminal").length > 0, "the terminal");
     await pause(400);
-    check("commands: the first output of the terminal survives its redrawing", page.text(".xterm-rows").includes("password for ops"), JSON.stringify(page.text(".xterm-rows").trim().slice(0, 80)));
-    server.emit("terminal-closed", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, end: { kind: "exited", status: 0 } });
+    check("commands: the first output of the terminal is not lost", page.text(".xterm-rows").includes("password for ops"), JSON.stringify(page.text(".xterm-rows").trim().slice(0, 80)));
+    check("commands: the commands stay on the screen beside the terminal", page.count("[data-commands-server]") === 1);
+    server.emit("terminal-closed", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, end: { kind: "exited", status: 2 } });
     await pause(100);
-    check("commands: a finished command is not run again by one button of the terminal", page.text(".terminal-meta").includes("Command session closed") && page.count('[data-action="reconnect-terminal"]') === 0, page.text(".terminal-meta"));
+    check("commands: a finished command tells its code and is not run again by one button", page.text('[data-terminal="end"]').includes("code 2") && page.count('[data-terminal="again"]') === 0, page.text('[data-terminal="end"]'));
     check("commands: the terminal gets the same text", server.argsOf("start_terminal").at(-1).request.command === "df -i", JSON.stringify(server.argsOf("start_terminal").at(-1)));
     page.close();
   }
@@ -4919,8 +4945,233 @@
     page.close();
   }
 
+  /** Нижняя панель: вкладки, вид, высота, вопросы при закрытии, терминал и журналы. */
+  async function dockScenarios() {
+    const page = await openFrame("dock", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const shell = (name) => `[data-shell="${name}"]`;
+    const pane = (kind, name) => `[data-${kind}="pane"]:not([style*="none"]) [data-${kind}="${name}"]`;
+    const titles = () => page.texts("[data-dock-tab]").map((title) => title.replace(/^(Test|Other)\s*/u, "$1 ")).join(" | ");
+    // Второй терминал в наборе закрывается, поэтому сеанс — первый, а не последний.
+    const session = () => server.argsOf("start_terminal")[0].request.sessionId;
+    const print = async (data) => { server.emit("terminal-output", { sessionId: session(), data, size: data.length }); await pause(80); };
+    const log = async (text, dropped = 0) => { server.emit("log-stream-output", { sessionId: server.logs.session, text, dropped }); await pause(80); };
+    const lines = () => page.texts(pane("logs", "line"));
+    const keydown = async (key, init = {}) => { page.window.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init })); await pause(); };
+    const paste = async (text) => {
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      event.clipboardData = { getData: () => text };
+      page.find(`${pane("terminal", "screen")} textarea`).dispatchEvent(event);
+      await pause();
+    };
+    const typed = () => server.argsOf("terminal_input").map(({ data }) => data).join("");
+    await page.click(shell("connect"));
+    await calm();
+
+    // Терминал: раздел остаётся на месте, вывод подтверждён, скрытый терминал ничего не теряет.
+    await page.click('[data-section="terminal"]');
+    await until(() => page.count(".xterm-rows") === 1 && server.argsOf("start_terminal").length === 1, "the terminal");
+    await calm();
+    check("dock: the terminal opens under the section", page.count('[data-section="overview"][aria-selected=true]') === 1 && titles() === "Test Terminal" && page.text('[data-section="terminal"] [data-shell="opened"]') === "1", titles());
+    await print("first line\r\n");
+    check("dock: shown output is confirmed", server.argsOf("terminal_seen").at(-1)?.size === 12, JSON.stringify(server.argsOf("terminal_seen")));
+    await page.click(shell("dock-collapse"));
+    check("dock: a collapsed panel leaves its count in the bottom line", page.find(shell("dock")).offsetHeight === 0 && page.text(shell("dock-toggle")).includes("1"));
+    await print("printed while hidden\r\n");
+    check("dock: hidden output is confirmed too, or the program would stop", server.argsOf("terminal_seen").length === 2);
+    await keydown("`", { code: "Backquote", ctrlKey: true });
+    await pause(150);
+    check("dock: Ctrl+` brings the panel back with everything printed", page.text(".xterm-rows").includes("first line") && page.text(".xterm-rows").includes("printed while hidden"), page.text(".xterm-rows").trim());
+
+    // Вставка: несколько строк сначала показаны.
+    await paste("ls -la");
+    check("dock: one pasted line goes at once", typed() === "ls -la", typed());
+    await paste("rm -r build\necho done\n");
+    check("dock: several lines are shown before they run", page.text(shell("confirm")).includes("rm -r build") && typed() === "ls -la", page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    check("dock: refused lines are not sent", typed() === "ls -la");
+    await print("\u001b[?2004h");
+    await paste("a\nb");
+    check("dock: a program that knows a paste gets it as it is", typed().includes("\u001b[200~a") && page.count(shell("confirm")) === 0, JSON.stringify(typed()));
+
+    // Высота: стрелки, мышь, пределы, развернуть.
+    const height = () => page.rect(shell("dock")).height;
+    const before = height();
+    await page.key(shell("dock-edge"), "ArrowUp");
+    check("dock: the arrow makes the panel taller and the height is saved", Math.round(height() - before) === 24 && server.settings.dockHeight === Math.round(height()), `${before} → ${height()}, saved ${server.settings.dockHeight}`);
+    const edge = page.find(shell("dock-edge"));
+    edge.setPointerCapture = () => undefined;
+    const pointer = (type, y) => edge.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientY: y }));
+    pointer("pointerdown", 400); pointer("pointermove", 460); await pause(); pointer("pointerup", 460); await pause();
+    check("dock: the mouse moves the edge", Math.round(before + 24 - height()) === 60, `${height()}`);
+    pointer("pointerdown", 400); pointer("pointermove", -4000); await pause(); pointer("pointerup", -4000); await pause();
+    check("dock: the section always keeps its place", page.rect(".screen").height >= 119, String(page.rect(".screen").height));
+    await page.click(shell("dock-maximize"));
+    check("dock: maximized, it takes the place of the section", page.find(".screen").offsetHeight === 0 && height() > 500, String(height()));
+    await page.click(shell("dock-maximize"));
+    check("dock: and gives it back", page.find(".screen").offsetHeight > 0);
+
+    // Закрытие: простаивающая оболочка закрывается сразу, о программе спрашивают один раз.
+    await page.click(shell("dock-new"));
+    await until(() => server.argsOf("start_terminal").length === 2, "the second terminal");
+    await calm();
+    check("dock: another terminal of the same server is told apart", titles() === "Test Terminal | Test Terminal 2", titles());
+    await page.click("[data-dock-tab]:last-child .close");
+    await calm();
+    check("dock: an idle shell closes without a question", titles() === "Test Terminal" && server.argsOf("close_terminal").length === 1, titles());
+    server.terminalJob = { state: "running", name: "vim" };
+    await page.click("[data-dock-tab] .close");
+    await calm();
+    check("dock: a running program is named before it is interrupted", page.text(shell("confirm")).includes("vim"), page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    check("dock: the refusal keeps it running", titles() === "Test Terminal" && server.argsOf("close_terminal").length === 1);
+    await page.click(tab("s2"));
+    check("dock: another server does not change the panel, and the foreign name stands out", titles() === "Test Terminal" && page.count("[data-dock-tab] .server.foreign") === 1 && page.count(`${pane("terminal", "screen")}`) === 1);
+    server.terminalJob = { state: "unknown" };
+    await page.click(tab("s1"));
+    await page.click(`${tab("s1")} .close`);
+    await calm();
+    check("dock: closing the tab of the server asks too when nothing is known", page.count(shell("confirm")) === 1 && page.text(shell("confirm")).includes("unknown"), page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    server.terminalJob = { state: "idle" };
+
+    // Конец терминала: причина словами, прежний текст, новая оболочка в той же вкладке.
+    server.emit("terminal-closed", { sessionId: session(), end: { kind: "lost", detail: "" } });
+    await pause(100);
+    check("dock: a lost connection is told and the text stays", page.text(pane("terminal", "end")).includes("connection to the server is lost") && page.text(".xterm-rows").includes("first line"), page.text(pane("terminal", "end")));
+    await page.click(pane("terminal", "again"));
+    await until(() => server.argsOf("start_terminal").length === 3, "the new shell");
+    await calm();
+    check("dock: a new shell opens in the same tab under the old text", page.count(pane("terminal", "end")) === 0 && page.text(".xterm-rows").includes("first line") && titles() === "Test Terminal");
+
+    // Журнал: строки, разметка, поиск, уровень, пауза, пропуски, обрыв.
+    await page.click('[data-section="logs"]');
+    await until(() => lines().length === 2, "the lines");
+    check("dock: the system log says what it is", page.text(pane("logs", "origin")) === "systemd journal" && page.count(pane("logs", "level")) === 1 && page.count(pane("logs", "partial")) === 0, page.text(pane("logs", "origin")));
+    await log("<img src=x onerror=alert(1)>\n\u001b[31mred\u001b[0m\n");
+    check("dock: lines are shown as text", lines()[2] === "<img src=x onerror=alert(1)>" && lines()[3] === "red" && page.count(".log-text img") === 0, lines().join("|"));
+    await page.fill(pane("logs", "search"), "ERROR");
+    await pause();
+    check("dock: the search counts what is found among the received lines", page.text(pane("logs", "found")).startsWith("2") && lines().length === 2, `${page.text(pane("logs", "found"))}: ${lines().join("|")}`);
+    await page.fill(pane("logs", "search"), "");
+    await page.click(pane("logs", "pause"));
+    await log("while paused 1\nwhile paused 2\n");
+    check("dock: a pause stops the showing, not the reading", lines().length === 4 && page.text(pane("logs", "pause")).includes("2 lines waiting"), page.text(pane("logs", "pause")));
+    await page.click(pane("logs", "pause"));
+    check("dock: and shows everything afterwards", lines().length === 6 && lines().at(-1) === "while paused 2", lines().join("|"));
+    await log("after the gap\n", 40);
+    check("dock: skipped lines are named", page.text('[data-logs-mark="dropped"]').startsWith("40 lines skipped"), page.text('[data-logs-mark="dropped"]'));
+    await log(Array.from({ length: 500 }, (_, index) => `row ${index}`).join("\n") + "\n");
+    await pause(100);
+    check("dock: the end of a long log is followed, and only what is seen is drawn", lines().at(-1) === "row 499" && lines().length < 120, `${lines().at(-1)}, ${lines().length} rows`);
+    const box = page.find(pane("logs", "text"));
+    box.scrollTop = 19 * 100;
+    box.dispatchEvent(new Event("scroll"));
+    await pause(100);
+    const place = lines()[0];
+    await log("newer\n");
+    check("dock: new lines do not move what is being read", lines()[0] === place && box.scrollTop === 1900 && page.count(pane("logs", "to-end")) === 1, `${place} → ${lines()[0]}, ${box.scrollTop}`);
+    await page.click(pane("logs", "to-end"));
+    await pause(100);
+    check("dock: the button goes to the last lines", lines().at(-1) === "newer", lines().at(-1));
+    server.emit("log-stream-closed", { sessionId: server.logs.session, end: { kind: "lost", detail: "" } });
+    await pause(100);
+    const followed = server.argsOf("start_log_stream").length;
+    check("dock: a lost log does not start again on its own", page.text(pane("logs", "end")).includes("lost") && followed === 1, page.text(pane("logs", "end")));
+    await page.click(pane("logs", "resume"));
+    await calm();
+    await pause(100);
+    check("dock: after it is continued the place is marked", page.count('[data-logs-mark="resumed"]') === 1 && server.argsOf("start_log_stream").length === 2);
+    page.find(pane("logs", "level")).value = "error";
+    page.find(pane("logs", "level")).selectedIndex = 2;
+    page.find(pane("logs", "level")).dispatchEvent(new Event("change", { bubbles: true }));
+    await calm();
+    check("dock: the level is asked from the server", server.argsOf("start_log_stream").at(-1).request.log.level === "error" && lines().length === 2, JSON.stringify(server.argsOf("start_log_stream").at(-1).request.log));
+
+    // Выбор журнала: службы, файлы, путь, причины.
+    await page.click(pane("logs", "choose"));
+    await page.click('[data-logs-kind="service"]');
+    await until(() => page.count("[data-logs-choice]") === 2, "the services");
+    await page.fill('[data-logs="typed"]', "nginx");
+    await page.enter('[data-logs="typed"]');
+    await calm();
+    check("dock: a service is chosen in the same tab", JSON.stringify(server.argsOf("start_log_stream").at(-1).request.log) === '{"source":{"kind":"service","name":"nginx.service"},"lines":300,"since":null,"level":null}' && titles().includes("nginx.service"), JSON.stringify(server.argsOf("start_log_stream").at(-1).request.log));
+    await page.click(pane("logs", "choose"));
+    await page.click('[data-logs-kind="file"]');
+    await until(() => page.count("[data-logs-choice]") === 2, "the files");
+    check("dock: a file tells its size, and which one only root can read", page.texts("[data-logs-choice]")[0].includes("20 KB") && page.texts("[data-logs-choice]")[1].includes("only root") && page.count('[data-logs="incomplete"]') === 1, page.texts("[data-logs-choice]").join("|"));
+    server.next.start_log_stream = () => { throw { kind: "logFailed", reason: "notFound", detail: "" }; };
+    await page.fill('[data-logs="typed"]', "/srv/no.log");
+    await page.enter('[data-logs="typed"]');
+    await calm();
+    check("dock: a file that is not there is not an empty log", page.text(pane("logs", "end")).includes("no such log") && page.count(pane("logs", "empty")) === 0 && page.count(pane("logs", "level")) === 0, page.text(pane("logs", "end")));
+    // Неполный журнал не выдаёт себя за пустой.
+    server.logs.partial = true;
+    server.logs.text = "";
+    await page.click(pane("logs", "choose"));
+    await page.click('[data-logs-kind="system"]');
+    await page.enter('[data-logs="submit"]');
+    await calm();
+    check("dock: a partial log says that the rest is not visible", page.count(pane("logs", "partial")) === 1 && page.text(pane("logs", "empty")).includes("not visible"), page.text(pane("logs", "empty")));
+
+    // Отключение закрывает всё, что панель держала для этого сервера.
+    await page.click('[data-section="overview"]');
+    await page.click(".server-button");
+    await page.click('[data-menu-item="disconnect"]');
+    await calm();
+    check("dock: a disconnected server leaves nothing in the panel", page.count("[data-dock-tab]") === 0 && page.find(shell("dock")).offsetHeight === 0 && page.count(shell("dock-toggle")) === 0);
+    // Просьба открыть журнал подключает сервер.
+    await page.click('[data-section="logs"]');
+    await until(() => page.count("[data-dock-tab]") === 1, "the log of a disconnected server");
+    check("dock: asking for a log connects the server", page.count(`${tab("s1")} .status-dot.connected`) === 1);
+
+    // Источник, которого на сервере нет, виден вместе с причиной.
+    Object.assign(server.capabilities, { docker: false, podman: false });
+    await page.click(tab("s2"));
+    await page.click('[data-section="logs"]');
+    await until(() => page.count("[data-dock-tab]") === 2, "the log of the second server");
+    await calm();
+    await page.click(pane("logs", "choose"));
+    check("dock: a source the server does not have cannot be chosen, and the reason is told", page.find('[data-logs-kind="container"]').disabled && page.text('[data-logs="dialog"]').includes("Docker"), page.text('[data-logs="dialog"]'));
+    await page.click('[data-logs="cancel"]');
+
+    // Закрытие приложения: один вопрос на программы всех серверов, и зависший ответ его не отменяет.
+    const destroyed = () => server.calls.filter((call) => call.command === "plugin:window|destroy").length;
+    const sessionOf = (serverId) => server.argsOf("start_terminal").filter(({ request }) => request.serverId === serverId).at(-1).request.sessionId;
+    await page.click(shell("dock-new"));
+    await until(() => server.argsOf("start_terminal").at(-1).request.serverId === "s2", "the terminal of the second server");
+    await calm();
+    await page.click(tab("s1"));
+    await page.click('[data-section="terminal"]');
+    await until(() => server.argsOf("start_terminal").at(-1).request.serverId === "s1", "the terminal of the first server");
+    await calm();
+    server.terminalJobs = { [sessionOf("s1")]: { state: "running", name: "vim" }, [sessionOf("s2")]: { state: "running", name: "top" } };
+    server.emit("tauri://close-requested", null);
+    await until(() => page.count(shell("confirm")) === 1, "the question before closing the app");
+    const programs = page.text(shell("confirm"));
+    check("dock: closing the app asks once and names the programs with their servers", programs.includes("vim (Test)") && programs.includes("top (Other)") && destroyed() === 0, programs);
+    await page.click(shell("confirm-no"));
+    check("dock: the refusal keeps the app and the terminals", destroyed() === 0 && page.count("[data-dock-tab]") === 4 && page.count(shell("confirm")) === 0);
+    server.terminalJobs = {};
+    server.emit("tauri://close-requested", null);
+    await until(() => destroyed() === 1, "the app to close");
+    check("dock: idle shells do not hold the app", page.count(shell("confirm")) === 0);
+
+    // Наименьшее окно и много вкладок: всё достижимо и не вылезает за край.
+    for (let more = 0; more < 6; more += 1) { await page.click(shell("dock-new")); await calm(); }
+    page.window.frameElement.style.width = "640px";
+    page.window.frameElement.style.height = "480px";
+    await pause(400);
+    const inside = (selector) => { const { left, right, top, bottom } = page.rect(selector); return left >= 0 && right <= 640 && top >= 0 && bottom <= 480; };
+    const wide = page.window.document.documentElement.scrollWidth;
+    check("dock: in the smallest window ten tabs and the buttons of the panel are within reach", page.count("[data-dock-tab]") === 10 && wide <= 640 && [shell("dock"), "[data-dock-tab][aria-selected=true]", shell("dock-new"), shell("dock-maximize"), shell("dock-collapse")].every(inside), `${page.count("[data-dock-tab]")} tabs, ${wide} px`);
+    check("dock: the section over the panel keeps its place there and scrolls", page.rect(".screen").height >= 100 && page.rect(shell("dock")).height >= 100, `${page.rect(".screen").height} over ${page.rect(shell("dock")).height}`);
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
@@ -4930,6 +5181,8 @@
     try {
       const only = framed.find((scenarios) => scenarios.name === `${location.hash.slice(1)}Scenarios`);
       if (only) return await only();
+      // Наборы общей страницы зависят друг от друга, поэтому отдельно от кадров идут только все вместе.
+      const wanted = location.hash === "#shared" ? [] : framed;
       await openServer("s1");
       await editorScenarios();
       await keyScenarios();
@@ -4941,7 +5194,7 @@
       await operationScenarios();
       await backgroundScenarios();
       await connectionScenarios();
-      for (const scenarios of framed) await scenarios();
+      for (const scenarios of wanted) await scenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     } finally {

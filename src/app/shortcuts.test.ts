@@ -21,6 +21,12 @@ describe("shortcuts", () => {
     expect(shortcutFor(press("KeyK", "k", { metaKey: true }), "macos", true)).toBe("palette");
   });
 
+  it("collapse the panel with the same keys everywhere, in the terminal too", () => {
+    expect(shortcutFor(press("Backquote", "`", { ctrlKey: true }), "macos", true)).toBe("dock");
+    expect(shortcutFor(press("Backquote", "ё", { ctrlKey: true }), "linux", true)).toBe("dock");
+    expect(shortcutFor(press("Backquote", "`", { metaKey: true }), "macos", false)).toBeNull();
+  });
+
   it("change the scale", () => {
     expect(shortcutFor(press("Equal", "=", { ctrlKey: true }), "linux", true)).toBe("scaleUp");
     expect(shortcutFor(press("Minus", "-", { metaKey: true }), "macos", false)).toBe("scaleDown");

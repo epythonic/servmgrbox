@@ -1,36 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Terminal, type ITheme } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import { SerializeAddon } from "@xterm/addon-serialize";
 import { icon } from "./icons";
-import { createCommandClient, errorText, OperationCancelledError } from "./command-client";
-import { failureServer, isRecordedFailure, reportOutcome, setPrompts } from "../shared/api/operations";
-import { capabilitiesOf, closeAllSessions, closeSession, disconnectSession, isConnected, openSession, sessionOf } from "../shared/api/sessions";
+import { runLocal, setPrompts } from "../shared/api/operations";
+import { closeAllSessions, closeSession, disconnectSession } from "../shared/api/sessions";
+import { errorText } from "../shared/lib/error-text";
+import { OperationCancelledError } from "../shared/lib/operation-queue";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
 import { connectLegacy, publish, reportConnectionClosed, reportServerSaved } from "./bridge";
 import { applyDrafts, captureDrafts, captureFocus, restoreFocus, type FormDraft } from "./form-drafts";
-import { sectionOf, viewOf } from "./sections";
-import type { SectionId, SectionTarget } from "../shared/sections";
-import { renderErrorView, renderUnsupportedView } from "./static-views";
-import { escapeHtml, normalizeLogOutput } from "./format";
-import type { ActiveOperation, HostKeyMismatch, HostKeyUnknown, LogSource, LogTarget, LogViewerState, MasterPasswordPromptMode, ModalKind, View } from "./types";
+import { escapeHtml } from "./escape";
+import type { HostKeyMismatch, HostKeyUnknown, MasterPasswordPromptMode, ModalKind } from "./types";
 import type {
   AppStateSnapshot,
-  Container,
-  ResourceList,
   CredentialStatus,
-  ServerCapabilities,
   ServerProfile,
   ServerSaveResult,
   SshConfigEntry,
-  TerminalClosed,
-  TerminalEnd,
-  TerminalEvent,
-  TerminalOutput,
-  LogStreamStarted,
-  TerminalStarted,
-  TerminalTab,
 } from "../shared/api/models";
 import "./styles.css";
 
@@ -40,10 +24,6 @@ root.id = "legacy";
 root.lang = "en";
 
 let snapshot: AppStateSnapshot = { version: 1, servers: [], sshKeys: [], sshConfigEntries: [] };
-let activeServerId: string | null = null;
-// До первого показа раздела значение ничего не значит: старый код показывает
-// только то, что назвал каркас.
-let activeView: View = "logs";
 let loading = true;
 let errorMessage = "";
 let modal: ModalKind = null;
@@ -65,57 +45,16 @@ let credentialStatus: CredentialStatus = { configured: false, unlocked: false };
 let masterPasswordPrompt: { mode: MasterPasswordPromptMode; error: string } | null = null;
 let masterPasswordWaiter: Promise<string | null> | null = null;
 let finishMasterPasswordWaiter: ((value: string | null) => void) | null = null;
-let textInputPrompt: { title: string; label: string; defaultValue: string; placeholder?: string } | null = null;
-let finishTextInputWaiter: ((value: string | null) => void) | null = null;
 let appDialogPrompt: { title: string; message: string; kind: "info" | "warning"; confirmLabel: string; cancelLabel?: string } | null = null;
 /** Ответ на вопрос: согласие, вторая кнопка или закрытие окна крестиком и клавишей Escape. */
 type AppDialogAnswer = "accept" | "decline" | "dismiss";
 let finishAppDialogWaiter: ((value: AppDialogAnswer) => void) | null = null;
-let appToast: { message: string; kind: "success" | "info" } | null = null;
-let appToastTimer: number | undefined;
 /** Вопрос о ключе сервера. `serverId` — сервер операции, которой нужен ответ: открыт может быть другой. */
 let hostKeyPrompt: { mismatch?: HostKeyMismatch; unknown?: HostKeyUnknown; error: string; serverId: string } | null = null;
 let hostKeyWaiter: Promise<boolean> | null = null;
 let finishHostKeyWaiter: ((trust: boolean) => void) | null = null;
 let credentialSettingsError = "";
 let credentialSettingsNotice = "";
-/** Имена контейнеров сервера для выбора в «Журналах»; `null` — ещё не прочитаны. */
-let logContainers: string[] | null = null;
-let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
-let discoveredLogFiles: string[] = [];
-let refreshTimer: number | undefined;
-let terminalTabs: TerminalTab[] = [];
-let activeTerminalTabId: string | null = null;
-const activeTerminalTabByServer = new Map<string, string>();
-let terminal: Terminal | null = null;
-let fitAddon: FitAddon | null = null;
-let serializeAddon: SerializeAddon | null = null;
-let terminalMountTabId: string | null = null;
-/** Сколько порций xterm ещё не разобрал: до этого его экран отстаёт от `buffer` вкладки. */
-let terminalUnparsed = 0;
-let terminalUnlisteners: UnlistenFn[] = [];
-const terminalInputChains = new Map<string, Promise<void>>();
-let navigationVersion = 0;
-let viewTransition: { serverId: string; view: View; version: number } | null = null;
-let renderedLocation = "";
-const viewScrollPositions = new Map<string, number>();
-
-const LOG_LINE_OPTIONS = [100, 250, 300, 500, 1000] as const;
-
-function renderLogLineOptions(selected: number): string {
-  return LOG_LINE_OPTIONS.map((value) => `<option value="${value}" ${selected === value ? "selected" : ""}>${value}</option>`).join("");
-}
-
-function renderLogSinceOptions(selected: string): string {
-  return `<option value="" ${!selected ? "selected" : ""}>Any time</option><option value="1 hour ago" ${selected === "1 hour ago" ? "selected" : ""}>Last hour</option><option value="today" ${selected === "today" ? "selected" : ""}>Today</option>`;
-}
-
-const activeServer = (): ServerProfile | undefined => snapshot.servers.find((server) => server.id === activeServerId);
-const activeCapabilities = (): ServerCapabilities | null => (activeServerId ? capabilitiesOf(activeServerId) : null);
-const hasInteractiveSession = (serverId = activeServerId): boolean => Boolean(serverId) && terminalTabs.some((tab) => tab.serverId === serverId && Boolean(tab.sessionId) && !tab.closed);
-const activeTerminalTabs = (): TerminalTab[] => terminalTabs.filter((tab) => tab.serverId === activeServerId);
-const activeServerIsConnected = (): boolean => Boolean(activeServerId && (isConnected(activeServerId) || hasInteractiveSession(activeServerId)));
-
 function errorKind(error: unknown): string | null {
   const structured = error !== null && typeof error === "object" ? (error as { kind?: unknown }) : null;
   return structured && typeof structured.kind === "string" ? structured.kind : null;
@@ -217,65 +156,26 @@ async function unlockForCredentialError(error: unknown): Promise<void> {
   }
 }
 
-const { cancelCurrentOperation, invokeCommand, screenOperation } = createCommandClient({
-  // Команда могла успеть выполниться: показанный список уже не обязан быть верным.
-  onInterrupted: (serverId) => { if (serverId === activeServerId) void loadActiveView(); },
-  render: (serverId) => { if (!serverId || serverId === activeServerId) render(); },
-});
 setPrompts({ unlock: unlockForCredentialError, trustHostKey: requestHostKeyTrust, replaceHostKey: requestHostKeyDecision });
 
-/** Чем занят показанный экран: его чтение или действие его сервера. */
-const activeOperation = (): ActiveOperation | null => screenOperation(activeServerId);
-
-/**
- * Показывает ошибку на открытом экране. Неудача действия, начатого на другом
- * сервере, сюда не попадает: уход с сервера действие не отменяет, и его ошибка
- * уже стоит в списке операций под именем своего сервера.
- */
+/** Показывает ошибку действия старого кода над экраном каркаса. */
 function setError(error: unknown): void {
   if (error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled")) return;
-  const owner = failureServer(error);
-  if (owner !== undefined && owner !== activeServerId) return;
   errorMessage = errorText(error);
   render();
 }
 
-function clearRefreshTimer(): void {
-  if (refreshTimer !== undefined) window.clearInterval(refreshTimer);
-  refreshTimer = undefined;
-}
-
-function createLogViewer(target: LogTarget, lines: number): LogViewerState {
-  return { target, text: "", lines, since: "", query: "", severity: "all", following: false, status: "idle" };
-}
-
-function viewRequestIsCurrent(serverId: string, view: View, version: number): boolean {
-  return activeServerId === serverId && activeView === view && navigationVersion === version;
-}
-
-function viewTransitionIsCurrent(): boolean {
-  return Boolean(viewTransition && viewRequestIsCurrent(viewTransition.serverId, viewTransition.view, viewTransition.version));
-}
-
 function render(): void {
-  captureMountedTerminal();
-  const previousContent = root.querySelector<HTMLElement>(".content-area");
-  if (previousContent && renderedLocation) viewScrollPositions.set(renderedLocation, previousContent.scrollTop);
-  const nextLocation = activeServerId ? `${activeServerId}:${activeView}` : "";
   const captured = captureDrafts(root, changedForms);
   const drafts = [...captured, ...heldDrafts.filter((held) => !captured.some((draft) => draft.form === held.form))];
   const focus = captureFocus(root);
-  root.innerHTML = `${activeServerId ? `<section class="content-area">${renderConnectedContent()}</section>` : ""}${renderOverlays()}`;
+  root.innerHTML = `${modal ? renderModal() : ""}${appDialogPrompt ? renderAppDialog() : ""}`;
   const kept = applyDrafts(root, drafts);
   // Черновик формы, которой на экране нет, хранится, только пока её окно заслонено вопросом.
   heldDrafts = modalsBehind.length ? drafts : [];
   if (!modalsBehind.length) for (const name of changedForms) if (!kept.has(name)) changedForms.delete(name);
-  const nextContent = root.querySelector<HTMLElement>(".content-area");
-  if (nextContent) nextContent.scrollTop = viewScrollPositions.get(nextLocation) ?? 0;
   enhanceSelects(root);
   restoreFocus(root, focus);
-  renderedLocation = nextLocation;
-  if (activeServerId && activeView === "terminal" && !modal) window.setTimeout(() => mountTerminal(), 0);
   publishState();
 }
 
@@ -283,143 +183,14 @@ function render(): void {
 function publishState(): void {
   publish({
     ready: !loading,
-    error: activeServerId ? "" : errorMessage,
+    error: errorMessage,
     servers: snapshot.servers,
     dialogOpen: Boolean(modal || appDialogPrompt),
-    location: activeServerId ? { serverId: activeServerId, section: sectionOf(activeView) } : null,
   });
-}
-
-/** Окна и сообщения поверх содержимого. Они видны и тогда, когда экран каркаса закрыл старый. */
-function renderOverlays(): string {
-  return `${modal ? renderModal() : ""}${appDialogPrompt ? renderAppDialog() : ""}${appToast ? renderAppToast() : ""}`;
 }
 
 function normalizedGroupName(groupName?: string): string {
   return groupName?.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/gu, "").trim().replace(/\s+/gu, " ") ?? "";
-}
-
-function renderConnectedContent(): string {
-  const server = activeServer();
-  if (!server) return "";
-  const titles: Record<View, [string, string]> = {
-    terminal: ["Terminal", "A real interactive shell, one keystroke away."],
-    logs: ["System logs", "The recent story behind what is happening."],
-  };
-  const [title, subtitle] = titles[activeView];
-  return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions"><button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
-}
-
-function renderView(): string {
-  if (viewTransitionIsCurrent()) return renderViewLoading();
-  return errorMessage ? `${renderError()}${renderViewBody()}` : renderViewBody();
-}
-
-function renderViewBody(): string {
-  switch (activeView) {
-    case "terminal": return renderTerminal();
-    case "logs": return renderLogs();
-  }
-}
-
-function renderViewLoading(): string {
-  const server = activeServer();
-  const firstConnection = !activeServerIsConnected();
-  const title = activeOperation()?.label ?? (firstConnection ? "Establishing a secure connection…" : "Loading this view…");
-  const detail = firstConnection
-    ? `Connecting to ${server?.host ?? "the server"}. SSH can take a moment on the first connection.`
-    : `Reading fresh information from ${server?.host ?? "the server"}. You can switch views or cancel at any time.`;
-  return `<div class="view-loading" role="status" aria-live="polite" aria-busy="true"><div class="view-loading-card"><div class="view-loading-mark"><div class="spinner"></div>${icon("logo")}</div><div><strong>${escapeHtml(title)}</strong><p>${escapeHtml(detail)}</p></div></div><div class="view-loading-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div></div>`;
-}
-
-function renderError(): string {
-  return renderErrorView(errorMessage);
-}
-
-function renderTerminal(): string {
-  const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
-  const tabs = activeTerminalTabs();
-  return `<section class="terminal-workspace"><div class="terminal-toolbar"><div class="terminal-tabs">${tabs.map((tab) => `<button class="terminal-tab ${tab.id === activeTerminalTabId ? "active" : ""}" data-terminal-tab="${tab.id}"><span class="terminal-tab-dot ${tab.closed ? "closed" : ""}"></span>${escapeHtml(tab.title)}${tabs.length > 1 ? `<span class="terminal-tab-close" data-terminal-close="${tab.id}">${icon("close")}</span>` : ""}</button>`).join("")}</div><button class="button button-quiet small-button" data-action="new-terminal">${icon("plus")} New session</button></div>${current ? `<div class="terminal-meta"><span>${icon("terminalSmall")} ${escapeHtml(activeServer()?.username ?? "user")}@${escapeHtml(activeServer()?.host ?? "server")}</span><span>${current.connecting ? "Opening session…" : current.closed ? `${current.command ? "Command" : "SSH"} session closed` : current.command ? "Command · xterm" : "Interactive SSH · xterm"}</span>${current.closed && !current.once ? `<button class="text-button" data-action="reconnect-terminal">${icon("restart")} Reconnect</button>` : ""}<button class="text-button" data-action="clear-terminal">Clear ${icon("close")}</button></div><div class="terminal-surface" data-terminal-surface="${current.id}"></div>` : `<div class="terminal-empty"><div class="terminal-empty-art">${icon("terminal")}</div><h2>A shell for whatever comes next.</h2><p>Every server deserves a good terminal fallback. Open one when you need to go off-road.</p><button class="button button-primary" data-action="new-terminal">${icon("terminalSmall")} Open terminal</button></div>`}</section>`;
-}
-
-/** Контейнеры сервера в списках выбора журнала. */
-function renderLogContainerOptions(): string {
-  return (logContainers ?? []).map((name) => `<option value="${escapeHtml(name)}" ${logsViewer.target.container === name ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
-}
-
-function renderLogs(): string {
-  const cap = activeCapabilities();
-  const systemLogLabel = cap?.journalctl ? "System journal" : cap?.logread ? "Syslog buffer" : "System logs";
-  const source = logsViewer.target.source;
-  const sourceControl = `<div class="logs-control-group"><span class="control-label">Source</span><div class="segmented-control"><button class="${source === "system" ? "active" : ""}" data-logs-source="system">${icon("services")} ${systemLogLabel}</button><button class="${source === "container" ? "active" : ""}" data-logs-source="container" ${cap && !cap.docker && !cap.podman ? "disabled" : ""}>${icon("docker")} Container</button><button class="${source === "file" ? "active" : ""}" data-logs-source="file">${icon("folder")} File</button></div></div>`;
-  let sourceFields = "";
-  if (source === "system") {
-    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="nginx.service" ${cap?.journalctl ? "" : "disabled"}/></label>`;
-  } else if (source === "container") {
-    sourceFields = `<label class="field compact-field"><span>Container</span><select data-field="log-container"><option value="">Choose a container…</option>${renderLogContainerOptions()}</select></label>`;
-  } else if (source === "file") {
-    sourceFields = `<label class="field compact-field log-location-field"><span>Location</span><select data-field="log-file-container"><option value="" ${!logsViewer.target.container ? "selected" : ""}>Server filesystem</option>${renderLogContainerOptions()}</select></label><label class="field compact-field log-path-field"><span>Absolute path</span><input data-field="log-file-path" list="servmgrbox-log-files" value="${escapeHtml(logsViewer.target.filePath ?? "")}" placeholder="/var/log/nginx/error.log"/><datalist id="servmgrbox-log-files">${discoveredLogFiles.map((path) => `<option value="${escapeHtml(path)}"></option>`).join("")}</datalist></label>`;
-  } else if (source === "compose") {
-    sourceFields = `<label class="field compact-field"><span>Service (optional)</span><input data-field="log-service" value="${escapeHtml(logsViewer.target.service ?? "")}" placeholder="All services"/></label>`;
-  }
-  return renderLogViewer(logsViewer, sourceControl, sourceFields);
-}
-
-function renderLogViewer(viewer: LogViewerState, sourceControl: string, sourceFields: string): string {
-  const cap = activeCapabilities();
-  const sinceDisabled = viewer.target.source === "file" || (viewer.target.source === "system" && !cap?.journalctl);
-  const lineCount = countLogLines(viewer.text);
-  const statusLabel = viewer.status === "live" ? "Live" : viewer.status === "polling" ? "Live · polling" : viewer.status === "paused" ? "Paused" : viewer.status === "loading" ? "Catching up" : viewer.status === "stopped" ? "Stopped" : "Ready";
-  const followLabel = viewer.following ? "Pause" : viewer.status === "paused" ? "Resume" : "Follow";
-  const controls = `<div class="logs-controls panel">${sourceControl}${sourceFields}<label class="field compact-field"><span>Since</span><select data-field="log-since" ${sinceDisabled ? "disabled" : ""}>${renderLogSinceOptions(viewer.since)}</select></label><label class="field compact-field log-lines-field"><span>Lines</span><select data-field="log-lines">${renderLogLineOptions(viewer.lines)}</select></label><button class="button button-primary logs-run" data-action="load-log-viewer" ${activeOperation() ? "disabled" : ""}>${icon("refresh")} Load logs</button><label class="follow-toggle" title="${followLabel} live output"><input type="checkbox" data-field="log-follow" ${viewer.following ? "checked" : ""}/><span></span>${followLabel}</label><span class="log-live-state ${viewer.status}"><i></i>${statusLabel}</span></div>`;
-  const panel = `<div class="panel log-panel"><div class="log-head"><div><div class="panel-kicker">${escapeHtml(logKicker(viewer.target))}</div><h2>${escapeHtml(viewer.target.label)}</h2><small class="log-line-count" data-log-count>${lineCount} ${lineCount === 1 ? "line" : "lines"}</small></div><div class="log-actions"><label class="log-search"><span>${icon("search")}</span><input data-field="log-query" value="${escapeHtml(viewer.query)}" placeholder="Search output…"/><select data-field="log-severity"><option value="all" ${viewer.severity === "all" ? "selected" : ""}>All levels</option><option value="error" ${viewer.severity === "error" ? "selected" : ""}>Errors</option><option value="warn" ${viewer.severity === "warn" ? "selected" : ""}>Warnings</option></select></label><button class="icon-button" data-action="copy-log-viewer" title="Copy logs">${icon("copy")}</button><button class="icon-button" data-action="clear-log-viewer" title="Clear logs">${icon("trash")}</button></div></div><pre class="log-output" data-log-output>${escapeHtml(filteredLogs(viewer))}</pre></div>`;
-  return `<section class="logs-workspace">${controls}${panel}</section>`;
-}
-
-function logKicker(target: LogTarget): string {
-  if (target.source === "system") return activeCapabilities()?.journalctl ? "system journal" : "syslog buffer";
-  if (target.source === "compose") return "Compose output";
-  if (target.source === "file") return target.container ? "container file" : "server file";
-  return "container output";
-}
-
-function filteredLogs(viewer: LogViewerState): string {
-  if (!viewer.text) return "Load a log source to begin.";
-  const query = viewer.query.trim().toLowerCase();
-  return viewer.text.split("\n").filter((line) => {
-    const lower = line.toLowerCase();
-    const queryMatch = !query || lower.includes(query);
-    const severityMatch = viewer.severity === "all" || (viewer.severity === "error" ? /error|fail|fatal|crit/.test(lower) : /warn|notice/.test(lower));
-    return queryMatch && severityMatch;
-  }).join("\n") || "No log lines match the current filter.";
-}
-
-function countLogLines(value: string): number {
-  return value ? value.replace(/\n$/, "").split("\n").length : 0;
-}
-
-function renderUnsupported(title: string, copy: string): string {
-  return renderUnsupportedView(title, copy);
-}
-
-function renderAppToast(): string {
-  if (!appToast) return "";
-  return `<div class="app-toast ${appToast.kind}" role="status" aria-live="polite"><span>${icon(appToast.kind === "success" ? "check" : "info")}</span><strong>${escapeHtml(appToast.message)}</strong><button data-action="dismiss-toast" aria-label="Dismiss notification">${icon("close")}</button></div>`;
-}
-
-function showToast(message: string, kind: "success" | "info" = "success"): void {
-  appToast = { message, kind };
-  if (appToastTimer !== undefined) window.clearTimeout(appToastTimer);
-  root.querySelector<HTMLElement>(".app-toast")?.remove();
-  root.insertAdjacentHTML("beforeend", renderAppToast());
-  appToastTimer = window.setTimeout(() => dismissToast(), 2600);
-}
-
-function dismissToast(): void {
-  if (appToastTimer !== undefined) window.clearTimeout(appToastTimer);
-  appToastTimer = undefined;
-  appToast = null;
-  root.querySelector<HTMLElement>(".app-toast")?.remove();
 }
 
 function renderAppDialog(): string {
@@ -432,36 +203,15 @@ function renderAppDialog(): string {
 /** Подписи и вид вопроса в окне приложения. */
 interface AppDialogOptions { title?: string; kind?: string; confirmLabel?: string; cancelLabel?: string }
 
-/**
- * Задаёт вопрос в окне приложения. Закрытие окна отличается от второй кнопки:
- * это важно там, где вторая кнопка тоже что-то делает. Вопрос относится к
- * экрану, открытому в момент вызова: после ответа вызывающий обязан проверить,
- * что сервер не сменился.
- */
-function ask(messageText: string, options: AppDialogOptions = {}): Promise<AppDialogAnswer> {
-  if (finishAppDialogWaiter) return Promise.resolve("dismiss");
+/** Спрашивает согласие в окне приложения; всё, кроме согласия, — отказ. */
+async function confirm(messageText: string, options: AppDialogOptions = {}): Promise<boolean> {
+  if (finishAppDialogWaiter) return false;
   appDialogPrompt = { title: options.title ?? "Confirm action", message: messageText, kind: options.kind === "warning" ? "warning" : "info", confirmLabel: options.confirmLabel ?? "Continue", cancelLabel: options.cancelLabel ?? "Cancel" };
   const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
   root.insertAdjacentHTML("beforeend", renderAppDialog());
   publishState();
   window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
-  return waiter;
-}
-
-/** Спрашивает согласие: всё, кроме согласия, — отказ. Правила те же, что у `ask`. */
-async function confirm(messageText: string, options: AppDialogOptions = {}): Promise<boolean> {
-  return await ask(messageText, options) === "accept";
-}
-
-/** Показывает сообщение в окне приложения и ждёт, пока его закроют. */
-async function message(messageText: string, options: { title?: string } = {}): Promise<void> {
-  if (finishAppDialogWaiter) return;
-  appDialogPrompt = { title: options.title ?? "servmgrbox", message: messageText, kind: "info", confirmLabel: "Close" };
-  const waiter = new Promise<AppDialogAnswer>((resolve) => { finishAppDialogWaiter = resolve; });
-  root.insertAdjacentHTML("beforeend", renderAppDialog());
-  publishState();
-  window.setTimeout(() => root.querySelector<HTMLButtonElement>('[data-action="accept-app-dialog"]')?.focus(), 0);
-  await waiter;
+  return await waiter === "accept";
 }
 
 /** Закрывает окно вопроса и передаёт ответ тому, кто спрашивал. */
@@ -476,7 +226,6 @@ function finishAppDialog(value: AppDialogAnswer): void {
 
 function renderModal(): string {
   if (modal === "server") return renderServerModal();
-  if (modal === "input-prompt") return renderTextInputModal();
   if (modal === "security") return renderSecurityModal();
   if (modal === "master-password") return renderMasterPasswordModal();
   if (modal === "host-key") return renderHostKeyModal();
@@ -486,31 +235,6 @@ function renderModal(): string {
 
 function renderModalShell(title: string, subtitle: string, body: string, size = ""): string {
   return `<div class="backdrop" data-backdrop><div class="modal ${size}" role="dialog" aria-modal="true"><div class="modal-head"><div><div class="eyebrow">servmgrbox</div><h2>${title}</h2><p>${subtitle}</p></div><button class="close-button" data-action="close-modal">${icon("close")}</button></div>${body}</div></div>`;
-}
-
-function renderTextInputModal(): string {
-  const prompt = textInputPrompt;
-  if (!prompt) return "";
-  const control = `<input name="value" required autofocus value="${escapeHtml(prompt.defaultValue)}" placeholder="${escapeHtml(prompt.placeholder ?? "")}"/>`;
-  return renderModalShell(escapeHtml(prompt.title), "Enter the value below to continue.", `<form class="modal-body form-stack" data-form="input-prompt"><label class="field"><span>${escapeHtml(prompt.label)}</span>${control}</label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Cancel</button><button type="submit" class="button button-primary">Continue</button></div></form>`, "modal-small");
-}
-
-function requestTextInput(prompt: NonNullable<typeof textInputPrompt>): Promise<string | null> {
-  if (finishTextInputWaiter) return Promise.resolve(null);
-  textInputPrompt = prompt;
-  modal = "input-prompt";
-  const waiter = new Promise<string | null>((resolve) => { finishTextInputWaiter = resolve; });
-  render();
-  return waiter;
-}
-
-function finishTextInput(value: string | null): void {
-  const finish = finishTextInputWaiter;
-  finishTextInputWaiter = null;
-  textInputPrompt = null;
-  modal = null;
-  render();
-  finish?.(value);
 }
 
 function renderHostKeyModal(): string {
@@ -645,52 +369,8 @@ async function handleClick(event: MouseEvent): Promise<void> {
     return;
   }
   closeCustomSelects(root);
-  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action], [data-view], [data-terminal-tab], [data-terminal-close], [data-logs-source]");
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
   if (!target) return;
-  if (target.dataset.terminalClose) {
-    event.stopPropagation();
-    await closeTerminal(target.dataset.terminalClose);
-    return;
-  }
-  if (target.dataset.view) {
-    await setView(target.dataset.view as View);
-    return;
-  }
-  if (target.dataset.terminalTab) {
-    activeTerminalTabId = target.dataset.terminalTab;
-    if (activeServerId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
-    render();
-    return;
-  }
-  if (target.dataset.logsSource) {
-    cancelCurrentOperation();
-    navigationVersion += 1;
-    await stopLogViewer(logsViewer, "idle");
-    const source = target.dataset.logsSource as LogSource;
-    const lines = logsViewer.lines;
-    const targetBySource: Record<"system" | "container" | "file", LogTarget> = {
-      system: { source: "system", label: "System logs" },
-      container: { source: "container", label: "Container logs" },
-      file: { source: "file", label: "Log file", filePath: "/var/log/" },
-    };
-    if (source !== "system" && source !== "container" && source !== "file") return;
-    logsViewer = createLogViewer(targetBySource[source], lines);
-    errorMessage = "";
-    clearRefreshTimer();
-    render();
-    if ((source === "container" || source === "file") && activeServerId) {
-      try {
-        if (source === "container" || (source === "file" && Boolean(activeCapabilities()?.docker || activeCapabilities()?.podman))) {
-          await ensureLogContainers(activeServerId, navigationVersion);
-        }
-        if (source === "file") await loadLogFileChoices(activeServerId, navigationVersion);
-        render();
-      } catch (error) {
-        setError(error);
-      }
-    }
-    return;
-  }
   const action = target.dataset.action;
   if (!action) return;
   switch (action) {
@@ -700,33 +380,9 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case "accept-app-dialog": finishAppDialog("accept"); break;
     case "cancel-app-dialog": finishAppDialog("decline"); break;
     case "dismiss-app-dialog": finishAppDialog("dismiss"); break;
-    case "dismiss-toast": dismissToast(); break;
     case "reject-host-key": finishHostKeyPrompt(false); break;
     case "trust-host-key": finishHostKeyPrompt(true); break;
     case "save-and-test": { const form = root.querySelector<HTMLFormElement>('form[data-form="server"]'); if (form) await saveServerForm(form, true); break; }
-    case "refresh": await loadActiveView(false, true); break;
-    case "retry": errorMessage = ""; await loadActiveView(false, true); break;
-    case "new-terminal": await openNewTerminal(); break;
-    case "reconnect-terminal": await reconnectTerminal(); break;
-    case "clear-terminal": clearActiveTerminal(); break;
-    case "load-log-viewer": await loadLogViewer(logsViewer); break;
-    case "copy-log-viewer": await copyText(logsViewer.text); break;
-    case "clear-log-viewer": logsViewer.text = ""; updateLogViewerDom(logsViewer); break;
-  }
-}
-
-function handleInput(event: Event): void {
-  const input = event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
-  if (!input.dataset.field) return;
-  if (input.dataset.field === "log-service") {
-    logsViewer.target.service = input.value || undefined;
-    updateLogTargetLabel(logsViewer);
-  } else if (input.dataset.field === "log-file-path") {
-    logsViewer.target.filePath = input.value;
-    updateLogTargetLabel(logsViewer);
-  } else if (input.dataset.field === "log-query") {
-    logsViewer.query = input.value;
-    updateLogViewerDom(logsViewer);
   }
 }
 
@@ -758,24 +414,6 @@ function handleChange(event: Event): void {
   if (input.name === "authMethod") {
     const form = input.closest<HTMLFormElement>("form");
     if (form) renderAuthFieldsForForm(form);
-    return;
-  }
-  const logViewer = logsViewer;
-  if (input.dataset.field === "log-follow") { logViewer.following = (input as HTMLInputElement).checked; void setLogFollowing(logViewer); }
-  if (input.dataset.field === "log-container") { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
-  if (input.dataset.field === "log-file-container") { logViewer.target.container = input.value || undefined; updateLogTargetLabel(logViewer); }
-  if (input.dataset.field === "log-lines") { logViewer.lines = Number(input.value) || 100; }
-  if (input.dataset.field === "log-since") { logViewer.since = input.value; }
-  if (input.dataset.field === "log-severity") { logViewer.severity = input.value as LogViewerState["severity"]; updateLogViewerDom(logViewer); }
-  if (["log-service", "log-container", "log-file-container", "log-file-path"].includes(input.dataset.field ?? "")) {
-    const targetReady = logViewer.target.source === "system"
-      || logViewer.target.source === "compose"
-      || (logViewer.target.source === "container" && Boolean(logViewer.target.container))
-      || (logViewer.target.source === "file" && Boolean(logViewer.target.filePath));
-    if (targetReady) {
-      logViewer.text = "";
-      void loadLogViewer(logViewer);
-    }
   }
 }
 
@@ -787,7 +425,6 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
   else if (kind === "change-password") await changeMasterPasswordForm(form);
   else if (kind === "reset-credentials") await resetCredentialsForm(form);
   else if (kind === "server") await saveServerForm(form, false);
-  else if (kind === "input-prompt") finishTextInput(String(new FormData(form).get("value") ?? ""));
 }
 
 async function submitMasterPasswordForm(form: HTMLFormElement): Promise<void> {
@@ -818,13 +455,8 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
   else if (newPassword !== confirmation) credentialSettingsError = "The two new master passwords do not match.";
   if (credentialSettingsError) { render(); return; }
   try {
-    cancelCurrentOperation();
-    clearRefreshTimer();
-    await closeInteractiveSessions();
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
     forgetAllConnections();
-    logContainers = null;
-    logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     errorMessage = "";
     credentialSettingsError = "";
     credentialSettingsNotice = "Master password changed. All saved credentials were re-encrypted with the new password.";
@@ -846,14 +478,9 @@ async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
   if (confirmation !== "RESET") credentialSettingsError = "Type RESET exactly to confirm this irreversible action.";
   if (credentialSettingsError) { render(); return; }
   try {
-    cancelCurrentOperation();
-    clearRefreshTimer();
-    await closeInteractiveSessions();
     await invoke("reset_credentials", { masterPassword: password });
     forgetAllConnections();
     credentialStatus = { configured: false, unlocked: false };
-    logContainers = null;
-    logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
     errorMessage = "";
     credentialSettingsError = "";
     credentialSettingsNotice = "All saved credentials were deleted. Your server profiles are still here.";
@@ -892,21 +519,15 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
   if (!editingServer || password) payload.password = password;
   if (!editingServer || keyPassphrase) payload.keyPassphrase = keyPassphrase;
   if (!editingServer || sudoPassword) payload.sudoPassword = sudoPassword;
-  cancelCurrentOperation();
   errorMessage = ""; render();
   try {
-    const result = await invokeCommand<ServerSaveResult>("save_server", { draft: payload });
+    const result = await runLocal<ServerSaveResult>("save_server", { draft: payload });
     const saved = result.server;
-    for (const invalidatedServerId of result.invalidatedServerIds) {
-      await closeInteractiveSessions(invalidatedServerId);
-      forgetConnection(invalidatedServerId);
-    }
-    await refreshSnapshot(false);
+    for (const invalidatedServerId of result.invalidatedServerIds) forgetConnection(invalidatedServerId);
+    await refreshSnapshot();
     const created = !editingServer;
     editingServer = null;
     closeOwnModal("server");
-    // Данные экрана прочитаны через прежнее подключение, а его больше нет.
-    if (activeServerId && result.invalidatedServerIds.includes(activeServerId)) deselectServer();
     render();
     reportServerSaved({ serverId: saved.id, created, connect: testAfter });
   } catch (error) { setError(error); }
@@ -914,8 +535,8 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
 
 async function duplicateServer(serverId: string): Promise<void> {
   try {
-    const duplicated = await invokeCommand<ServerProfile>("duplicate_server", { serverId });
-    await refreshSnapshot(false);
+    const duplicated = await runLocal<ServerProfile>("duplicate_server", { serverId });
+    await refreshSnapshot();
     editingServer = duplicated;
     modal = "server";
     render();
@@ -932,18 +553,10 @@ async function deleteServer(serverId: string): Promise<void> {
   const proceed = await confirm(`Remove “${server.name}” and its encrypted saved credentials?${routeWarning}`, { title: "Remove connection", kind: "warning" });
   if (!proceed) return;
   try {
-    cancelCurrentOperation();
-    const currentActive = activeServer();
-    const affectedActiveRoute = Boolean(currentActive && profileRouteContains(currentActive, server.id));
-    const affectedServerIds = snapshot.servers.filter((profile) => profileRouteContains(profile, server.id)).map((profile) => profile.id);
-    for (const affectedServerId of affectedServerIds) {
-      await closeInteractiveSessions(affectedServerId);
-      forgetConnection(affectedServerId);
-    }
-    await invokeCommand("delete_server", { serverId: server.id });
-    await refreshSnapshot(false);
-    // Подключение текущего сервера шло через удалённый или было им самим.
-    if (affectedActiveRoute) deselectServer();
+    // Подключения этих серверов идут через удаляемый.
+    for (const profile of snapshot.servers.filter((profile) => profileRouteContains(profile, server.id))) forgetConnection(profile.id);
+    await runLocal("delete_server", { serverId: server.id });
+    await refreshSnapshot();
     editingServer = null;
     closeOwnModal("server");
     render();
@@ -965,368 +578,17 @@ function forgetAllConnections(): void {
   for (const server of snapshot.servers) reportConnectionClosed(server.id);
 }
 
-/** Закрывает терминалы и подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
+/** Закрывает подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */
 async function disconnectServer(serverId: string): Promise<void> {
-  if (activeServerId === serverId) deselectServer();
-  // Сеанс закрывается сразу и один раз: пока закрываются терминалы, пользователь
-  // может подключиться снова, и второе закрытие оборвало бы уже новый сеанс.
-  const disconnected = disconnectSession(serverId).catch((error: unknown) => { setError(error); });
-  await closeInteractiveSessions(serverId);
-  await disconnected;
-  render();
+  await disconnectSession(serverId).catch((error: unknown) => { setError(error); });
 }
 
-async function closeInteractiveSessions(serverId?: string): Promise<void> {
-  const closingTabs = serverId ? terminalTabs.filter((tab) => tab.serverId === serverId) : terminalTabs;
-  for (const tab of closingTabs) {
-    if (tab.sessionId) await invoke("close_terminal", { sessionId: tab.sessionId }).catch(() => undefined);
-  }
-  terminalTabs = serverId ? terminalTabs.filter((tab) => tab.serverId !== serverId) : [];
-  if (!serverId || activeServerId === serverId) activeTerminalTabId = null;
-  if (serverId) {
-    activeTerminalTabByServer.delete(serverId);
-  } else activeTerminalTabByServer.clear();
-  if (!serverId || activeServerId === serverId) {
-    terminalMountTabId = null;
-    terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
-  }
-  for (const tab of closingTabs) if (tab.sessionId) terminalInputChains.delete(tab.sessionId);
-}
-
-async function refreshSnapshot(loadView = true): Promise<void> {
-  snapshot = await invokeCommand<AppStateSnapshot>("get_state");
-  if (activeServerId && !activeServer()) deselectServer();
-  if (loadView && activeServerId) await loadActiveView();
-}
-
-/** Стирает всё, что показано о текущем сервере: другой сервер этого видеть не должен. */
-function clearServerData(): void {
-  logContainers = null;
-  discoveredLogFiles = [];
-  errorMessage = "";
-  logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
-  viewTransition = null;
-  clearRefreshTimer();
-}
-
-/** Уходит с сервера, оставляя его терминалы работать. */
-function leaveServer(): void {
-  cancelCurrentOperation();
-  navigationVersion += 1;
-  void stopLogViewer(logsViewer, "paused");
-  if (activeServerId && activeTerminalTabId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
-  captureMountedTerminal();
-  terminalMountTabId = null;
-  terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
-  clearServerData();
-}
-
-/** Ни один сервер не выбран: место старого экрана занял каркас. */
-function deselectServer(): void {
-  if (!activeServerId) return;
-  leaveServer();
-  activeServerId = null;
-  activeTerminalTabId = null;
-}
-
-/** Делает сервер текущим, не загружая его данных. */
-function selectServer(serverId: string): void {
-  if (activeServerId === serverId) return;
-  leaveServer();
-  activeServerId = serverId;
-  const saved = activeTerminalTabByServer.get(serverId);
-  activeTerminalTabId = activeTerminalTabs().find((tab) => tab.id === saved)?.id ?? activeTerminalTabs().at(-1)?.id ?? null;
-}
-
-/**
- * Показывает раздел из дерева каркаса и цель внутри него. `false` — открыт
- * вопрос, экран не сменился.
- */
-function showSection(serverId: string, section: SectionId, target?: SectionTarget): boolean {
-  if (modal || appDialogPrompt) return false;
-  const next = viewOf(section);
-  selectServer(serverId);
-  if (target?.kind === "terminal") {
-    showTerminal(target.command, target.title, target.once);
-    return true;
-  }
-  if (target?.kind === "logs") {
-    void stopLogViewer(logsViewer, "idle");
-    logsViewer = createLogViewer({ source: "container", label: target.container, container: target.container }, 300);
-    logsViewer.following = true;
-    // Контейнер мог появиться после того, как список был прочитан.
-    logContainers = null;
-  }
-  if (target?.kind === "composeLogs") {
-    void stopLogViewer(logsViewer, "idle");
-    logsViewer = createLogViewer({ source: "compose", label: target.project, composeProject: target.project, service: target.service }, 300);
-    logsViewer.following = true;
-  }
-  void setView(next);
-  return true;
-}
-
-/** Открывает в разделе «Терминал» ещё одну вкладку с этой командой. */
-function showTerminal(command: string, title: string, once?: boolean): void {
-  cancelCurrentOperation();
-  navigationVersion += 1;
-  if (activeView === "logs") {
-    logsViewer.following = false;
-    void stopLogViewer(logsViewer, "paused");
-  }
-  activeView = "terminal";
-  errorMessage = "";
-  clearRefreshTimer();
-  render();
-  void openNewTerminal(command, title, once);
-}
-
-async function setView(view: View): Promise<void> {
-  if (!activeServerId) return;
-  cancelCurrentOperation();
-  navigationVersion += 1;
-  if (activeView === "logs" && view !== "logs") {
-    logsViewer.following = false;
-    // Без ожидания: пока поток закрывается, пользователь может уйти ещё дальше.
-    void stopLogViewer(logsViewer, "paused");
-  }
-  activeView = view;
-  errorMessage = "";
-  clearRefreshTimer();
-  viewTransition = view === "terminal" ? null : { serverId: activeServerId, view, version: navigationVersion };
-  render();
-  if (view === "terminal") {
-    if (!activeTerminalTabs().length) await openNewTerminal();
-    // Терминалы сервера могли пережить его сеанс (сервер изменили): сеанс
-    // нужен каркасу и дереву разделов, и открывается он по этой же просьбе.
-    else void openSession(activeServerId).catch(() => undefined);
-    return;
-  }
-  await loadActiveView(true);
-}
-
-async function loadActiveView(showTransition = false, forceRefresh = false): Promise<void> {
-  if (!activeServerId || activeView === "terminal") { render(); return; }
-  const serverId = activeServerId;
-  const view = activeView;
-  const version = navigationVersion;
-  if (showTransition) viewTransition = { serverId, view, version };
-  errorMessage = ""; clearRefreshTimer(); render();
-  try {
-    // Сеанс подключается к серверу и узнаёт, что на нём есть: без этого
-    // журналы и дерево разделов не знают, что показывать.
-    await openSession(serverId);
-    if (!viewRequestIsCurrent(serverId, view, version)) return;
-    switch (view) {
-      case "logs": {
-        const capabilities = activeCapabilities();
-        if (logsViewer.target.source === "system" && !capabilities?.journalctl && !capabilities?.logread) {
-          logsViewer = createLogViewer({ source: "file", label: "/var/log/", filePath: "/var/log/" }, logsViewer.lines);
-        }
-        updateLogTargetLabel(logsViewer);
-        if (logsViewer.target.source === "container" || (logsViewer.target.source === "file" && Boolean(capabilities?.docker || capabilities?.podman))) {
-          await ensureLogContainers(serverId, version);
-        }
-        if (logsViewer.target.source === "file") await loadLogFileChoices(serverId, version);
-        if (!viewRequestIsCurrent(serverId, view, version)) return;
-        await loadLogViewer(logsViewer, false);
-        break;
-      }
-    }
-  } catch (error) {
-    // Причину сбоя подключения здесь не повторяют: она лежит в сеансе, и её
-    // показывает карточка сервера.
-    if (!(error instanceof OperationCancelledError) && !errorText(error).toLowerCase().includes("operation cancelled") && viewRequestIsCurrent(serverId, view, version) && sessionOf(serverId)?.state !== "failed") {
-      errorMessage = errorText(error);
-    }
-  } finally {
-    if (viewTransition?.serverId === serverId && viewTransition.view === view && viewTransition.version === version) viewTransition = null;
-    if (viewRequestIsCurrent(serverId, view, version)) {
-      // Подключиться не удалось или пользователь отказался: экран без данных
-      // бесполезен. Каркас покажет карточку сервера с кнопкой и причину.
-      if (!activeServerIsConnected()) {
-        const reason = errorMessage;
-        deselectServer();
-        errorMessage = reason;
-      }
-      render();
-    }
-  }
-}
-
-/** Читает имена контейнеров для выбора журнала. Имя, которое уже выбрано, остаётся, если такой контейнер есть. */
-async function ensureLogContainers(expectedServerId: string, expectedVersion: number): Promise<void> {
-  if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
-  if (!logContainers) {
-    const list = await invokeCommand<ResourceList<Container>>("list_containers", { serverId: expectedServerId });
-    if (!viewRequestIsCurrent(expectedServerId, "logs", expectedVersion)) return;
-    logContainers = list.items.map((container) => container.name);
-  }
-  if (logsViewer.target.source === "container" && !logContainers.includes(logsViewer.target.container ?? "")) {
-    logsViewer.target.container = logContainers[0];
-    updateLogTargetLabel(logsViewer);
-  }
-}
-
-function logRequest(viewer: LogViewerState): Record<string, unknown> {
-  const common = {
-    lines: viewer.lines,
-    since: viewer.since || undefined,
-    query: undefined,
-    severity: undefined,
-  };
-  switch (viewer.target.source) {
-    case "container": return { ...common, source: "container", container: viewer.target.container };
-    case "compose": return { ...common, source: "compose", composeProject: viewer.target.composeProject, service: viewer.target.service };
-    case "file": return { ...common, source: "file", filePath: viewer.target.filePath, container: viewer.target.container };
-    case "system": return { ...common, source: "system", service: viewer.target.service };
-  }
-}
-
-function logViewerIsCurrent(viewer: LogViewerState, serverId = activeServerId): boolean {
-  if (!serverId || activeServerId !== serverId) return false;
-  return activeView === "logs" && logsViewer === viewer;
-}
-
-async function loadLogViewer(viewer: LogViewerState, keepBusy = true): Promise<void> {
-  if (viewer.following) {
-    await startLogFollowing(viewer);
-    return;
-  }
-  await loadLogSnapshot(viewer, keepBusy);
-}
-
-async function loadLogSnapshot(viewer: LogViewerState, keepBusy = true): Promise<void> {
-  const serverId = activeServerId;
-  if (!serverId || !logViewerIsCurrent(viewer, serverId)) return;
-  if (keepBusy) {
-    viewer.status = "loading";
-    errorMessage = "";
-    render();
-  }
-  try {
-    const nextLogs = await invokeCommand<string>("get_logs", { serverId, request: logRequest(viewer) });
-    if (!logViewerIsCurrent(viewer, serverId)) return;
-    viewer.text = normalizeLogOutput(nextLogs);
-    viewer.status = viewer.following ? "polling" : "idle";
-    render();
-  } catch (error) {
-    if (!logViewerIsCurrent(viewer, serverId)) return;
-    viewer.following = false;
-    viewer.status = "stopped";
-    setError(error);
-  }
-}
-
-function logSourceCanStream(viewer: LogViewerState): boolean {
-  return viewer.target.source !== "system" || Boolean(activeCapabilities()?.journalctl);
-}
-
-async function setLogFollowing(viewer: LogViewerState): Promise<void> {
-  if (!viewer.following) {
-    await stopLogViewer(viewer, "paused");
-    render();
-    return;
-  }
-  await startLogFollowing(viewer);
-}
-
-async function startLogFollowing(viewer: LogViewerState): Promise<void> {
-  const serverId = activeServerId;
-  if (!serverId || !logViewerIsCurrent(viewer, serverId)) return;
-  await stopLogViewer(viewer, "loading");
-  viewer.following = true;
-  viewer.status = "loading";
-  errorMessage = "";
-  render();
-  if (!logSourceCanStream(viewer)) {
-    await loadLogSnapshot(viewer, false);
-    if (!viewer.following || !logViewerIsCurrent(viewer, serverId)) return;
-    viewer.status = "polling";
-    render();
-    clearRefreshTimer();
-    refreshTimer = window.setInterval(() => { if (!activeOperation()) void loadLogSnapshot(viewer, false); }, 2_500);
-    return;
-  }
-  const sessionId = crypto.randomUUID();
-  viewer.streamId = sessionId;
-  try {
-    const request = { ...logRequest(viewer), lines: viewer.text ? 0 : viewer.lines };
-    await invokeCommand<LogStreamStarted>("start_log_stream", { request: { sessionId, serverId, logs: request } });
-    if (!logViewerIsCurrent(viewer, serverId) || viewer.streamId !== sessionId) {
-      await invoke("close_log_stream", { sessionId }).catch(() => undefined);
-      return;
-    }
-    viewer.status = "live";
-    render();
-  } catch (error) {
-    if (viewer.streamId === sessionId) viewer.streamId = undefined;
-    viewer.following = false;
-    viewer.status = "stopped";
-    setError(error);
-  }
-}
-
-async function stopLogViewer(viewer: LogViewerState, status: LogViewerState["status"]): Promise<void> {
-  const sessionId = viewer.streamId;
-  viewer.streamId = undefined;
-  viewer.status = status;
-  if (sessionId) await invoke("close_log_stream", { sessionId }).catch(() => undefined);
-  clearRefreshTimer();
-}
-
-function updateLogTargetLabel(viewer: LogViewerState): void {
-  const target = viewer.target;
-  if (target.source === "system") target.label = target.service || (activeCapabilities()?.journalctl ? "System journal" : "Syslog buffer");
-  else if (target.source === "container") target.label = target.container || "Container logs";
-  else if (target.source === "file") target.label = target.filePath || "Log file";
-}
-
-function appendLogOutput(viewer: LogViewerState, data: string): void {
-  viewer.text += normalizeLogOutput(data);
-  if (viewer.text.length > 1_048_576) {
-    const start = viewer.text.indexOf("\n", viewer.text.length - 1_048_576);
-    viewer.text = viewer.text.slice(start >= 0 ? start + 1 : viewer.text.length - 1_048_576);
-  }
-  updateLogViewerDom(viewer, true);
-}
-
-function updateLogViewerDom(viewer: LogViewerState, preserveLiveEdge = false): void {
-  const output = root.querySelector<HTMLElement>("[data-log-output]");
-  if (output) {
-    const atLiveEdge = output.scrollHeight - output.scrollTop - output.clientHeight < 48;
-    output.textContent = filteredLogs(viewer);
-    if (preserveLiveEdge && atLiveEdge) output.scrollTop = output.scrollHeight;
-  }
-  const count = root.querySelector<HTMLElement>("[data-log-count]");
-  if (count) {
-    const lines = countLogLines(viewer.text);
-    count.textContent = `${lines} ${lines === 1 ? "line" : "lines"}`;
-  }
-}
-
-async function loadLogFileChoices(serverId: string, version: number): Promise<void> {
-  try {
-    const files = await invokeCommand<string[]>("get_log_files", { serverId });
-    if (viewRequestIsCurrent(serverId, "logs", version) && logsViewer.target.source === "file") {
-      discoveredLogFiles = files;
-      if ((!logsViewer.target.filePath || logsViewer.target.filePath.endsWith("/")) && files[0]) {
-        logsViewer.target.filePath = files[0];
-        updateLogTargetLabel(logsViewer);
-      }
-    }
-  } catch {
-    discoveredLogFiles = [];
-  }
-}
-
-async function copyText(value: string): Promise<void> {
-  if (!value) return;
-  try { await navigator.clipboard.writeText(value); showToast("Copied to the clipboard."); } catch (error) { setError(error); }
+/** Перечитывает список серверов. */
+async function refreshSnapshot(): Promise<void> {
+  snapshot = await runLocal<AppStateSnapshot>("get_state");
 }
 
 function closeModal(): void {
-  // Пока файл сохраняется, редактор остаётся на экране: иначе результат записи некому показать.
   if (finishAppDialogWaiter) {
     finishAppDialog("dismiss");
     return;
@@ -1339,210 +601,10 @@ function closeModal(): void {
     finishHostKeyPrompt(false);
     return;
   }
-  if (modal === "input-prompt" && finishTextInputWaiter) {
-    finishTextInput(null);
-    return;
-  }
   modal = null;
   credentialSettingsError = "";
   credentialSettingsNotice = "";
   render();
-}
-
-async function openNewTerminal(command?: string, title?: string, once?: boolean): Promise<void> {
-  if (!activeServerId) return;
-  const serverId = activeServerId;
-  const number = activeTerminalTabs().length + 1;
-  const cols = terminal?.cols ?? 110;
-  const rows = terminal?.rows ?? 28;
-  const tab: TerminalTab = { id: crypto.randomUUID(), serverId, title: title ?? `session ${number}`, command, once, buffer: "", connecting: true, cols, rows };
-  tab.sessionId = tab.id;
-  terminalTabs.push(tab); activeTerminalTabId = tab.id; activeTerminalTabByServer.set(serverId, tab.id); activeView = "terminal"; render();
-  try {
-    // Сначала сеанс, потом терминал: вход на сервер один, а не два сразу.
-    // OpenSSH 9.8 и новее штрафует адрес за каждый отклонённый вход, и два
-    // отказа на одну попытку вдвое приближали бы блокировку. Заодно дерево
-    // разделов узнаёт, что есть на сервере.
-    await openSession(serverId);
-    // Пока шло подключение, вкладку терминала могли закрыть.
-    if (!terminalTabs.includes(tab)) return;
-    const started = await invokeCommand<TerminalStarted>("start_terminal", { request: { sessionId: tab.id, serverId, cols, rows, command } });
-    tab.sessionId = started.sessionId; tab.connecting = false; render();
-  } catch (error) {
-    const cancelled = error instanceof OperationCancelledError || errorText(error).toLowerCase().includes("operation cancelled");
-    const others = terminalTabs.filter((item) => item.id !== tab.id);
-    const connected = isConnected(serverId) || others.some((item) => item.serverId === serverId && !item.closed);
-    if (!cancelled && connected) {
-      tab.connecting = false; tab.closed = true; tab.buffer += `\r\n[Unable to open terminal: ${errorText(error)}]\r\n`; setError(error);
-      return;
-    }
-    terminalTabs = others;
-    if (activeTerminalTabId === tab.id) activeTerminalTabId = activeTerminalTabs().at(-1)?.id ?? null;
-    // Терминал был первой попыткой подключиться, и она не состоялась. Закрытая
-    // вкладка терминала заняла бы место новой, и повторная попытка ничего бы не
-    // открыла, а пустой экран бесполезен. Каркас покажет карточку сервера с
-    // кнопкой и причину. Если пользователь уже ушёл в другой раздел, подключение
-    // — забота того раздела.
-    if (!connected && activeServerId === serverId && activeView === "terminal") {
-      deselectServer();
-      // Причина сбоя подключения лежит в сеансе, её показывает карточка сервера.
-      if (!cancelled && sessionOf(serverId)?.state !== "failed") errorMessage = errorText(error);
-    }
-    render();
-  }
-}
-
-async function closeTerminal(tabId: string): Promise<void> {
-  const tab = terminalTabs.find((item) => item.id === tabId);
-  if (tab?.sessionId) await invokeCommand("close_terminal", { sessionId: tab.sessionId }).catch(() => undefined);
-  terminalTabs = terminalTabs.filter((item) => item.id !== tabId);
-  if (activeTerminalTabId === tabId) activeTerminalTabId = activeTerminalTabs().at(-1)?.id ?? null;
-  if (activeServerId && activeTerminalTabId) activeTerminalTabByServer.set(activeServerId, activeTerminalTabId);
-  if (!activeTerminalTabs().length) { terminalMountTabId = null; terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null; }
-  render();
-}
-
-function clearActiveTerminal(): void {
-  const tab = terminalTabs.find((item) => item.id === activeTerminalTabId);
-  if (!tab) return;
-  tab.buffer = "";
-  terminal?.clear();
-}
-
-/** Отдаёт текст показанному терминалу. xterm разбирает его позже, а не сразу. */
-function writeTerminal(data: string, parsed?: () => void): void {
-  const target = terminal;
-  if (!target) return;
-  terminalUnparsed += 1;
-  target.write(data, () => {
-    // Порции снятого терминала уже не в счёте: новый начал его заново.
-    if (terminal !== target) return;
-    terminalUnparsed -= 1;
-    parsed?.();
-  });
-}
-
-/**
- * Запоминает экран терминала перед перерисовкой раздела. Если xterm ещё не
- * разобрал последний вывод, остаётся `buffer`: в нём этот вывод есть, а на
- * экране его пока нет, и снимок стёр бы, например, вопрос sudo о пароле.
- */
-function captureMountedTerminal(): void {
-  if (!terminal || !serializeAddon || !terminalMountTabId) return;
-  const tab = terminalTabs.find((item) => item.id === terminalMountTabId);
-  if (!tab) return;
-  if (!terminalUnparsed) tab.buffer = serializeAddon.serialize({ scrollback: 5000 });
-  tab.cols = terminal.cols;
-  tab.rows = terminal.rows;
-}
-
-function queueTerminalInput(sessionId: string, data: string): void {
-  const previous = terminalInputChains.get(sessionId) ?? Promise.resolve();
-  const next = previous
-    .then(() => invokeCommand("terminal_input", { sessionId, data }))
-    .then(() => undefined)
-    .catch(() => undefined);
-  terminalInputChains.set(sessionId, next);
-  void next.then(() => {
-    if (terminalInputChains.get(sessionId) === next) terminalInputChains.delete(sessionId);
-  });
-}
-
-async function reconnectTerminal(): Promise<void> {
-  const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
-  if (!current) return;
-  const command = current.command;
-  const title = current.title;
-  const previousSessionId = current.sessionId;
-  terminalTabs = terminalTabs.filter((tab) => tab.id !== current.id);
-  terminalMountTabId = null;
-  terminal?.dispose(); terminal = null; fitAddon = null; serializeAddon = null;
-  if (previousSessionId) await invoke("close_terminal", { sessionId: previousSessionId }).catch(() => undefined);
-  await openNewTerminal(command, title);
-}
-
-/** Терминал тёмный в обеих темах: программы на сервере рассчитывают цвета на тёмный фон. */
-const terminalTheme: ITheme = { background: "#0b1f1a", foreground: "#e8f1ec", cursor: "#ffc83d", selectionBackground: "#2b5b4a" };
-
-/** Следит за местом терминала: оно меняется вместе с окном, масштабом и шириной дерева. */
-const terminalResize = new ResizeObserver(() => { fitAddon?.fit(); });
-
-function mountTerminal(): void {
-  const current = terminalTabs.find((tab) => tab.id === activeTerminalTabId);
-  const surface = root.querySelector<HTMLElement>("[data-terminal-surface]");
-  if (!current || !surface) return;
-  if (terminal) { terminal.dispose(); terminal = null; fitAddon = null; serializeAddon = null; }
-  terminalMountTabId = current.id;
-  terminalUnparsed = 0;
-  fitAddon = new FitAddon();
-  serializeAddon = new SerializeAddon();
-  terminal = new Terminal({
-    cols: current.cols,
-    rows: current.rows,
-    cursorBlink: true,
-    convertEol: false,
-    fontFamily: "'IBM Plex Mono', 'SFMono-Regular', monospace",
-    fontSize: 14,
-    theme: terminalTheme,
-    scrollback: 5000,
-  });
-  terminal.loadAddon(fitAddon);
-  terminal.loadAddon(serializeAddon);
-  terminal.open(surface);
-  terminalResize.disconnect();
-  terminalResize.observe(surface);
-  terminal.onData((data) => {
-    if (current.sessionId) queueTerminalInput(current.sessionId, data);
-  });
-  terminal.onResize(({ cols, rows }) => {
-    if (current.sessionId) void invokeCommand("terminal_resize", { request: { sessionId: current.sessionId, cols, rows } }).catch(() => undefined);
-  });
-  if (current.buffer) writeTerminal(current.buffer, () => fitAddon?.fit());
-  else fitAddon.fit();
-  surface.addEventListener("click", () => terminal?.focus());
-  terminal.focus();
-}
-
-/** Чем закончился терминал, словами старого экрана. */
-function terminalEndText(end: TerminalEnd): string {
-  if (end.kind === "lost") return `SSH connection lost: ${end.detail}`;
-  if (end.kind === "exited" && end.status) return `Remote command exited with status ${String(end.status)}`;
-  return "Remote shell exited";
-}
-
-async function installEventListeners(): Promise<void> {
-  terminalUnlisteners.push(await listen<TerminalEvent>("log-stream-output", (event) => {
-    if (logsViewer.streamId === event.payload.sessionId) appendLogOutput(logsViewer, event.payload.data);
-  }));
-  terminalUnlisteners.push(await listen<TerminalEvent>("log-stream-closed", (event) => {
-    if (logsViewer.streamId !== event.payload.sessionId) return;
-    const viewer = logsViewer;
-    viewer.streamId = undefined;
-    viewer.following = false;
-    viewer.status = "stopped";
-    render();
-  }));
-  terminalUnlisteners.push(await listen<TerminalOutput>("terminal-output", (event) => {
-    const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);
-    if (!tab) return;
-    tab.buffer = `${tab.buffer}${event.payload.data}`.slice(-200_000);
-    // Показан может быть ещё терминал прежней вкладки: новый возьмёт вывод из `buffer`.
-    if (tab.id === terminalMountTabId) writeTerminal(event.payload.data);
-    // Без подтверждения бэкенд перестал бы читать терминал.
-    void invoke("terminal_seen", { sessionId: event.payload.sessionId, size: event.payload.size }).catch(() => undefined);
-  }));
-  terminalUnlisteners.push(await listen<TerminalClosed>("terminal-closed", (event) => {
-    const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);
-    if (tab) {
-      captureMountedTerminal();
-      tab.closed = true;
-      tab.buffer += `\r\n[${terminalEndText(event.payload.end)}]\r\n`;
-      if (tab.serverId === activeServerId && tab.id === activeTerminalTabId) {
-        terminalMountTabId = null;
-        render();
-      }
-    }
-  }));
 }
 
 function handleKeydown(event: KeyboardEvent): void {
@@ -1572,7 +634,6 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 root.addEventListener("click", (event) => { void handleClick(event); });
-root.addEventListener("input", handleInput);
 /** Имя формы, в которой произошло событие. */
 const formNameOf = (target: EventTarget | null): string | undefined => (target instanceof Element ? target.closest<HTMLFormElement>("form[data-form]")?.dataset.form : undefined);
 /** Отмечает форму как изменённую пользователем. */
@@ -1595,26 +656,14 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && (modal || appDialogPrompt) && !document.querySelector("dialog[open]")) closeModal();
 }, { capture: true });
 
-/**
- * События бэкенда подключены. Без них терминалы, журналы и передача файлов
- * молчат, поэтому список серверов без них не показывается.
- */
-let listening = false;
-
-/** Подключает события бэкенда и читает список серверов. После ошибки каркас вызывает её снова. */
+/** Читает список серверов. После ошибки каркас вызывает её снова. */
 async function loadServers(): Promise<void> {
   errorMessage = "";
   try {
-    if (!listening) {
-      await installEventListeners();
-      listening = true;
-    }
-    await refreshSnapshot(false);
+    await refreshSnapshot();
     credentialStatus = await invoke<CredentialStatus>("get_credential_status");
     loading = false;
   } catch (error) {
-    // Часть подписок могла состояться: при повторе они появились бы дважды.
-    if (!listening) for (const unlisten of terminalUnlisteners.splice(0)) unlisten();
     errorMessage = errorText(error);
   }
   render();
@@ -1622,14 +671,6 @@ async function loadServers(): Promise<void> {
 
 /** Функции, которые каркас вызывает через мост. */
 connectLegacy({
-  show: showSection,
-  hide: () => {
-    if (!activeServerId) return true;
-    if (modal || appDialogPrompt) return false;
-    deselectServer();
-    render();
-    return true;
-  },
   disconnect: disconnectServer,
   addServer: () => { editingServer = null; modal = "server"; errorMessage = ""; render(); },
   editServer: (serverId) => {
@@ -1646,7 +687,7 @@ connectLegacy({
   reload: loadServers,
 });
 
-/** Помещает старые экраны в узел каркаса и начинает работу. */
+/** Помещает окна старого кода в узел каркаса и начинает работу. */
 export function mount(host: HTMLElement): void {
   host.append(root);
   void loadServers();

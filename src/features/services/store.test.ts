@@ -30,7 +30,7 @@ function unit(name: string, change: Partial<ServiceUnit> = {}): ServiceUnit {
 
 /** Сведения о службе. */
 function profile(of: ServiceUnit): ServiceProfile {
-  return { unit: of, since: null, mainPid: null, memoryBytes: null, tasks: null, command: null, unitFile: null, result: null, exitStatus: null, canReload: true, journal: [] };
+  return { unit: of, since: null, mainPid: null, memoryBytes: null, tasks: null, command: null, unitFile: null, result: null, exitStatus: null, canReload: true, journal: [], journalPartial: false };
 }
 
 /** Даёт очереди и хранилищу обработать ответы. */
@@ -172,6 +172,20 @@ describe("services store", () => {
     expect(store.stateOf("a").profile?.unit.active).toBe("failed");
     store.showDetails("a", true);
     expect(pending).toEqual([]);
+  });
+
+  it("keeps the journal read as root when a scheduled reading brings only a part", async () => {
+    const { store } = await withList(unit("a.service"));
+    store.enter("a");
+    store.select("a", "a.service");
+    expect((await answer("read_service", { ...profile(unit("a.service")), journal: ["whole"] })).wholeJournal).toBe(true);
+    store.showDetails("a", true);
+    await answer("read_service", { ...profile(unit("a.service")), journal: ["whole"] });
+    void store.poll("a", true);
+    await answer("list_services", { units: [unit("a.service")], truncated: false });
+    const part = { ...profile(unit("a.service", { sub: "exited" })), journal: [], journalPartial: true };
+    expect((await answer("read_service", part)).wholeJournal).toBe(false);
+    expect(store.stateOf("a").profile).toMatchObject({ unit: { sub: "exited" }, journal: ["whole"], journalPartial: false });
   });
 
   it("closes the session after a rejected login instead of trying again every period", async () => {

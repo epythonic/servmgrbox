@@ -1,7 +1,6 @@
 /**
- * Экраны разделов, которые рисует каркас. Раздела здесь нет — значит, его
- * пока показывает старый код. Перенесённый экран получает здесь строку, а его
- * старый вариант удаляется из `src/legacy/`.
+ * Экраны разделов. «Терминала» и «Журналов» здесь нет: они живут в нижней
+ * панели.
  *
  * Экран получает свойство `server` (сервер вкладки) и может послать событие
  * `open` с именем раздела, который нужно открыть, и целью внутри него. Подключением он не
@@ -28,9 +27,9 @@ import SocketsScreen from "@/features/sockets/SocketsScreen.vue";
 import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
 import TunnelsScreen from "@/features/tunnels/TunnelsScreen.vue";
 import UsersScreen from "@/features/users/UsersScreen.vue";
-import type { SectionId } from "@/shared/sections";
+import type { ScreenId } from "@/shared/sections";
 
-const screens: Partial<Record<SectionId, Component>> = {
+export const screens: Record<ScreenId, Component> = {
   overview: OverviewScreen,
   processes: ProcessesScreen,
   files: FilesScreen,
@@ -52,8 +51,3 @@ const screens: Partial<Record<SectionId, Component>> = {
   tunnels: TunnelsScreen,
   commands: CommandsScreen,
 };
-
-/** Экран каркаса для раздела; `null` — раздел показывает старый код. */
-export function screenOf(section: SectionId): Component | null {
-  return screens[section] ?? null;
-}

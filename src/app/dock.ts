@@ -1,0 +1,172 @@
+/**
+ * Нижняя панель: вкладки терминалов и журналов всех серверов, какая из них
+ * выбрана и сколько места панель занимает. Что внутри вкладки, знают разделы
+ * `terminal` и `logs`; по идентификатору вкладки они находят своё.
+ *
+ * Панель не связана с вкладкой сервера: переход на другой сервер её не меняет.
+ */
+import { defineStore } from "pinia";
+import { computed, ref } from "vue";
+import { sameSource, sourceName, sourceOf } from "@/features/logs/sources";
+import { useLogs } from "@/features/logs/store";
+import { useSettings } from "@/features/settings/store";
+import { useTerminals, type TerminalView } from "@/features/terminal/store";
+import { legacy } from "@/legacy/bridge";
+import { i18n } from "@/shared/i18n";
+import type { SectionTarget, ToolId } from "@/shared/sections";
+import { confirmAction } from "@/shared/ui/confirm";
+
+/** Вкладка панели. */
+export interface DockTab {
+  id: string;
+  serverId: string;
+  kind: ToolId;
+}
+
+/** Как показана панель: свёрнута, под разделом или на всю рабочую область. */
+export type DockMode = "collapsed" | "normal" | "maximized";
+
+/** Наименьшая высота панели и обычная, пока её не меняли, точек. */
+export const minDockHeight = 160;
+const defaultDockHeight = 300;
+
+export const useDock = defineStore("dock", () => {
+  const settings = useSettings();
+  const terminals = useTerminals();
+  const logs = useLogs();
+
+  const tabs = ref<DockTab[]>([]);
+  /** Выбранные вкладки от давних к недавним. Последняя — та, что показана. */
+  const recent = ref<string[]>([]);
+  const mode = ref<DockMode>("normal");
+
+  const activeId = computed(() => recent.value.at(-1) ?? null);
+  const active = computed(() => tabs.value.find((tab) => tab.id === activeId.value) ?? null);
+  /** Видно ли содержимое панели. */
+  const visible = computed(() => tabs.value.length > 0 && mode.value !== "collapsed");
+  /** Желаемая высота; сколько есть места на самом деле, решает раскладка. */
+  const height = computed({
+    get: () => settings.dockHeight ?? defaultDockHeight,
+    set: (value) => { settings.dockHeight = Math.round(Math.max(minDockHeight, value)); },
+  });
+
+  /** Показывает вкладку и раскрывает панель. */
+  function select(id: string): void {
+    if (!tabs.value.some((tab) => tab.id === id)) return;
+    recent.value = [...recent.value.filter((item) => item !== id), id];
+    if (mode.value === "collapsed") mode.value = "normal";
+  }
+
+  /** Вкладка этого сервера, на которую смотрели последней. */
+  function lastOf(serverId: string, kind: ToolId): DockTab | null {
+    const own = tabs.value.filter((tab) => tab.serverId === serverId && tab.kind === kind);
+    return own.sort((one, other) => recent.value.indexOf(other.id) - recent.value.indexOf(one.id))[0] ?? null;
+  }
+
+  /** Вкладка, которая уже показывает то, о чём просят. Просьба без цели — о последней вкладке сервера. */
+  function existing(serverId: string, kind: ToolId, target?: SectionTarget): DockTab | null {
+    if (!target) return lastOf(serverId, kind);
+    const source = sourceOf(target);
+    if (!source) return null;
+    return tabs.value.find((tab) => {
+      const view = logs.viewOf(tab.id);
+      return view !== null && tab.serverId === serverId && sameSource(view.source, source);
+    }) ?? null;
+  }
+
+  /** Открывает новую вкладку. К серверу уже должны быть подключены. */
+  function add(serverId: string, kind: ToolId, target?: SectionTarget): void {
+    const id = crypto.randomUUID();
+    if (kind === "logs") logs.add(id, serverId, (target && sourceOf(target)) ?? { kind: "system" });
+    else if (target?.kind === "terminal") terminals.add(id, { serverId, title: target.title, command: target.command, once: target.once ?? false });
+    else terminals.add(id, { serverId, title: null, command: null, once: false });
+    tabs.value.push({ id, serverId, kind });
+    select(id);
+  }
+
+  /** Имя сервера, как в его вкладке. */
+  function serverName(serverId: string): string {
+    return legacy.value.servers.find(({ id }) => id === serverId)?.name ?? serverId;
+  }
+
+  /** Имя вкладки без сервера. */
+  function titleOf({ id, kind }: DockTab): string {
+    const { t } = i18n.global;
+    if (kind === "logs") {
+      const view = logs.viewOf(id);
+      return view ? sourceName(view.source) : "";
+    }
+    const view = terminals.viewOf(id);
+    if (!view) return "";
+    if (view.title !== null) return view.title;
+    return view.number > 1 ? t("dock.numbered", { number: view.number }) : t("sections.terminal");
+  }
+
+  /** Сколько вкладок этого вида у сервера. */
+  function countOf(serverId: string, kind: ToolId): number {
+    return tabs.value.filter((tab) => tab.serverId === serverId && tab.kind === kind).length;
+  }
+
+  /** Убирает вкладки вместе с тем, что в них идёт, ни о чём не спрашивая. */
+  function drop(wanted: (tab: DockTab) => boolean): void {
+    const closing = tabs.value.filter(wanted);
+    if (!closing.length) return;
+    // Соседняя вкладка нужна, только если закрыта выбранная и вернуться не к чему.
+    const place = tabs.value.findIndex((tab) => tab.id === activeId.value);
+    for (const { id, kind } of closing) (kind === "logs" ? logs : terminals).close(id);
+    tabs.value = tabs.value.filter((tab) => !closing.includes(tab));
+    recent.value = recent.value.filter((id) => tabs.value.some((tab) => tab.id === id));
+    const neighbour = tabs.value[Math.min(place, tabs.value.length - 1)];
+    if (!recent.value.length && neighbour) recent.value = [neighbour.id];
+    if (!tabs.value.length) mode.value = "normal";
+  }
+
+  /**
+   * Абзацы вопроса о программах, которые оборвёт закрытие этих терминалов. Пусто,
+   * если в них ничего не работает. Серверы названы: терминалы могут быть с разных.
+   */
+  async function losses(wanted: (view: TerminalView) => boolean): Promise<string[]> {
+    const { t } = i18n.global;
+    const busy = await terminals.busy(wanted);
+    const programs = busy.flatMap(({ program, serverId }) => (program === null ? [] : [`${program} (${serverName(serverId)})`]));
+    const unknown = [...new Set(busy.filter(({ program }) => program === null).map(({ serverId }) => serverName(serverId)))];
+    return [
+      ...(programs.length ? [t("dock.losses.programs", { names: programs.join(", ") }, programs.length)] : []),
+      ...(unknown.length ? [t("dock.losses.unknown", { names: unknown.join(", ") }, unknown.length)] : []),
+    ];
+  }
+
+  /** Вкладки, о закрытии которых уже спрашивают: второй щелчок не должен задать вопрос ещё раз. */
+  const asking = new Set<string>();
+
+  /** Закрывает вкладку; о работающей в терминале программе сначала спрашивает. */
+  async function close(id: string): Promise<void> {
+    if (asking.has(id)) return;
+    asking.add(id);
+    try {
+      const { t } = i18n.global;
+      const text = await losses((view) => view.id === id);
+      const agreed = !text.length || await confirmAction({ title: t("dock.confirmClose.title"), text, confirmLabel: t("dock.confirmClose.confirm"), cancelLabel: t("dock.confirmClose.stay") });
+      if (agreed) drop((tab) => tab.id === id);
+    } finally {
+      asking.delete(id);
+    }
+  }
+
+  /** Убирает вкладки сервера: от него отключились или его удалили. О программах спрашивают раньше. */
+  function closeServer(serverId: string): void {
+    drop((tab) => tab.serverId === serverId);
+  }
+
+  /** Сворачивает панель или возвращает её. */
+  function toggle(): void {
+    if (tabs.value.length) mode.value = mode.value === "collapsed" ? "normal" : "collapsed";
+  }
+
+  /** Разворачивает панель на всю рабочую область или возвращает прежнюю высоту. */
+  function toggleMaximized(): void {
+    mode.value = mode.value === "maximized" ? "normal" : "maximized";
+  }
+
+  return { tabs, activeId, active, mode, visible, height, select, existing, add, serverName, titleOf, countOf, losses, close, closeServer, toggle, toggleMaximized };
+});

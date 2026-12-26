@@ -1,4 +1,4 @@
-/** Настройки вида: язык, тема, масштаб и меню. Применяет их к окну и сохраняет. */
+/** Настройки вида: язык, тема, масштаб, меню и высота нижней панели. Применяет их к окну и сохраняет. */
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import { getSettings, saveSettings } from "@/shared/api/backend";
@@ -33,6 +33,8 @@ export const useSettings = defineStore("settings", () => {
   const scale = ref<number>(defaultScale);
   const sidebarCollapsed = ref(false);
   const expandedGroups = ref<string[]>(["system"]);
+  /** Высота нижней панели; `null` — её не меняли. */
+  const dockHeight = ref<number | null>(null);
 
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
   const systemIsDark = ref(systemDark.matches);
@@ -52,6 +54,7 @@ export const useSettings = defineStore("settings", () => {
     scale: scale.value,
     sidebarCollapsed: sidebarCollapsed.value,
     expandedGroups: [...expandedGroups.value],
+    dockHeight: dockHeight.value,
   }));
 
   /**
@@ -66,6 +69,7 @@ export const useSettings = defineStore("settings", () => {
     scale.value = stored.scale ?? old?.scale ?? scale.value;
     sidebarCollapsed.value = stored.sidebarCollapsed ?? sidebarCollapsed.value;
     expandedGroups.value = stored.expandedGroups ?? expandedGroups.value;
+    dockHeight.value = stored.dockHeight;
     if (old) {
       await saveSettings(saved.value).then(() => {
         localStorage.removeItem(oldThemeKey);
@@ -93,5 +97,5 @@ export const useSettings = defineStore("settings", () => {
     expandedGroups.value = open ? [...expandedGroups.value, group] : expandedGroups.value.filter((id) => id !== group);
   }
 
-  return { language, theme, scale, sidebarCollapsed, expandedGroups, dark, load, stepScale, resetScale, toggleGroup };
+  return { language, theme, scale, sidebarCollapsed, expandedGroups, dockHeight, dark, load, stepScale, resetScale, toggleGroup };
 });

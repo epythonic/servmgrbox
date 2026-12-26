@@ -20,9 +20,11 @@ import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
 import { describeFirewallFailure } from "../lib/firewall-failure";
 import { describeKeyFailure } from "../lib/key-failure";
+import { describeLogFailure } from "../lib/log-failure";
 import { describePowerFailure } from "../lib/power-failure";
 import { describeProcessFailure } from "../lib/process-failure";
 import { describeServiceFailure } from "../lib/service-failure";
+import { describeTerminalFailure } from "../lib/terminal-failure";
 import { whileAsking } from "../lib/open-questions";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
 import { createQuestionGate, type Prompts } from "../lib/question-gate";
@@ -85,6 +87,10 @@ function describeError(error: unknown): string {
   if (cleanup.coded) return joined(t(cleanup.key), cleanup.detail);
   const security = describeSecurityFailure(error);
   if (security.coded) return joined(t(security.key), security.detail);
+  const terminal = describeTerminalFailure(error);
+  if (terminal.coded) return joined(t(terminal.key), terminal.detail);
+  const log = describeLogFailure(error);
+  if (log.coded) return joined(t(log.key), log.detail);
   const command = describeCommandFailure(error);
   return command.coded ? joined(t(command.key), command.detail) : command.detail;
 }

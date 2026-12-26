@@ -10,6 +10,7 @@ import type { ServerProfile, ServiceAction } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
 import { usePolling } from "@/shared/lib/polling";
 import { isServiceFailure } from "@/shared/lib/service-failure";
+import type { SectionId, SectionTarget } from "@/shared/sections";
 import AppButton from "@/shared/ui/AppButton.vue";
 import FailureReason from "@/shared/ui/FailureReason.vue";
 import ScreenHeader from "@/shared/ui/ScreenHeader.vue";
@@ -25,6 +26,7 @@ const { server } = defineProps<{
   /** Сервер вкладки. Каркас создаёт экран заново для каждого сервера. */
   server: ServerProfile;
 }>();
+const emit = defineEmits<{ open: [section: SectionId, target: SectionTarget] }>();
 const { t } = useI18n();
 const format = useFormatters();
 const store = useServices();
@@ -110,7 +112,7 @@ const emptyText = computed(() => {
             </p>
           </div>
         </div>
-        <ServiceDetails v-if="state.detailsOpen && chosen" :name="chosen.name" :profile="state.profile" :error="state.profileError" @close="store.showDetails(server.id, false)" @retry="store.readProfile(server.id)" />
+        <ServiceDetails v-if="state.detailsOpen && chosen" :name="chosen.name" :profile="state.profile" :error="state.profileError" @close="store.showDetails(server.id, false)" @follow="emit('open', 'logs', { kind: 'serviceLogs', service: chosen.name })" @retry="store.readProfile(server.id)" />
       </div>
     </template>
   </div>

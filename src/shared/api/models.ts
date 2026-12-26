@@ -423,6 +423,8 @@ export interface ServiceProfile {
   canReload: boolean;
   /** Последние строки журнала; `null`, если на сервере нет `journalctl`. */
   journal: string[] | null;
+  /** В `journal` только записи пользователя соединения: остальные ему не видны. */
+  journalPartial: boolean;
 }
 
 /** Действие со службой. */
@@ -926,11 +928,6 @@ export interface TerminalStarted {
   serverId: string;
 }
 
-export interface TerminalEvent {
-  sessionId: string;
-  data: string;
-}
-
 /** Вывод терминала. `size` возвращается бэкенду, когда вывод показан. */
 export interface TerminalOutput {
   sessionId: string;
@@ -938,8 +935,8 @@ export interface TerminalOutput {
   size: number;
 }
 
-/** Чем закончился терминал; без `status` программу убил сигнал или код не пришёл. */
-export type TerminalEnd =
+/** Чем закончился терминал или слежение за журналом; без `status` программу убил сигнал или код не пришёл. */
+export type SessionEnd =
   | { kind: "exited"; status: number | null }
   | { kind: "lost"; detail: string }
   | { kind: "closed" };
@@ -947,7 +944,7 @@ export type TerminalEnd =
 /** Событие о конце терминала. */
 export interface TerminalClosed {
   sessionId: string;
-  end: TerminalEnd;
+  end: SessionEnd;
 }
 
 /** Что сейчас работает в терминале; `unknown` — узнать не удалось. */
@@ -967,24 +964,101 @@ export interface TerminalFailure {
   detail: string;
 }
 
-export interface LogStreamStarted {
-  sessionId: string;
-  serverId: string;
+/** Откуда журнал. */
+export type LogSource =
+  | { kind: "system" }
+  | { kind: "service"; name: string }
+  | { kind: "container"; name: string }
+  /** Запущенный проект Compose; `service` оставляет одну его службу. */
+  | { kind: "compose"; project: string; service: string | null }
+  /** Файл сервера, а с `container` — файл внутри контейнера. */
+  | { kind: "file"; path: string; container: string | null };
+
+/** С какого времени показывать записи: за час или с начала дня по часам сервера. */
+export type LogPeriod = "hour" | "today";
+
+/** Наименьшая важность записи; её понимает только журнал systemd. */
+export type LogLevel = "error" | "warning";
+
+/** Какой журнал показать. Время и уровень действуют, только если источник их понимает. */
+export interface LogRequest {
+  source: LogSource;
+  /** Сколько последних строк показать до новых. */
+  lines: number;
+  since: LogPeriod | null;
+  level: LogLevel | null;
 }
 
-export interface TerminalTab {
-  id: string;
-  serverId: string;
-  sessionId?: string;
-  title: string;
-  command?: string;
-  /** Команду написал пользователь: одной кнопкой она заново не запускается. */
-  once?: boolean;
-  buffer: string;
-  connecting: boolean;
-  cols?: number;
-  rows?: number;
-  closed?: boolean;
+/** Что показано на самом деле: журнал systemd, память `syslogd`, файл или вывод Docker, Podman и Compose. */
+export type LogOrigin =
+  | { kind: "journal" }
+  | { kind: "buffer" }
+  | { kind: "file"; path: string }
+  | { kind: "program" };
+
+/** Слежение началось. */
+export interface LogStreamStarted {
+  sessionId: string;
+  origin: LogOrigin;
+  /** Показаны только записи пользователя соединения: остальные ему не видны. */
+  partial: boolean;
+}
+
+/** Новые строки журнала. Следующие придут, когда интерфейс сообщит, что показал эти. */
+export interface LogOutput {
+  sessionId: string;
+  text: string;
+  /** Сколько строк перед этими отброшено: их было больше предела. */
+  dropped: number;
+}
+
+/** Событие о конце слежения. */
+export interface LogStreamClosed {
+  sessionId: string;
+  end: SessionEnd;
+}
+
+/** Файл журнала из `/var/log`. */
+export interface LogFile {
+  path: string;
+  /** Байт. */
+  size: number;
+  /** Время изменения, секунды с начала эпохи. */
+  modified: number;
+  /** Может ли читать его тот, от чьего имени прочитан список. */
+  readable: boolean;
+}
+
+/** Файлы журналов, свежие первыми. */
+export interface LogFiles {
+  files: LogFile[];
+  /** Есть папки, в которые войти нельзя: файлы в них не названы. */
+  closedFolders: boolean;
+  truncated: boolean;
+}
+
+/** Почему журнал не открыт. */
+export type LogReason =
+  | "noSystemLog"
+  | "noRuntime"
+  | "noCompose"
+  | "notFound"
+  | "notRunning"
+  | "noShell"
+  | "notAFile"
+  | "badPath"
+  | "badName"
+  | "needsRoot"
+  | "passwordMissing"
+  | "passwordRejected"
+  | "notStarted";
+
+/** Отказ открыть журнал. */
+export interface LogFailure {
+  kind: "logFailed";
+  reason: LogReason;
+  /** Слова сервера как есть. */
+  detail: string;
 }
 
 /** Программа cron сервера; `other` — не узнана. */
@@ -2023,6 +2097,8 @@ export interface AppSettings {
   sidebarCollapsed: boolean | null;
   /** Раскрытые группы в дереве разделов. */
   expandedGroups: string[] | null;
+  /** Высота нижней панели, точек. */
+  dockHeight: number | null;
 }
 
 /** Почему приложение не смогло открыть свои данные при запуске. */

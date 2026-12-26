@@ -1,42 +1,6 @@
-/** Состояние навигации и показа старых экранов. Бэкенд об этих типах не знает. */
-import type { RemoteCommand } from "../shared/lib/operation-queue";
+/** Окна старого кода. Бэкенд об этих типах не знает. */
 
-export type View = "terminal" | "logs";
-
-export type ModalKind = "server" | "input-prompt" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | "user" | "user-password" | null;
+export type ModalKind = "server" | "security" | "master-password" | "host-key" | "change-password" | "reset-credentials" | null;
 export type MasterPasswordPromptMode = "setup" | "unlock";
 
 export type { HostKeyMismatch, HostKeyUnknown } from "../shared/lib/question-gate";
-
-export type LogSource = "system" | "container" | "compose" | "file";
-export type LogViewerStatus = "idle" | "loading" | "live" | "paused" | "polling" | "stopped";
-
-export interface LogTarget {
-  source: LogSource;
-  label: string;
-  container?: string;
-  /** Запущенный проект Compose, журнал которого показан. */
-  composeProject?: string;
-  filePath?: string;
-  service?: string;
-}
-
-export interface LogViewerState {
-  target: LogTarget;
-  text: string;
-  lines: number;
-  since: string;
-  query: string;
-  severity: "all" | "error" | "warn";
-  following: boolean;
-  status: LogViewerStatus;
-  streamId?: string;
-}
-
-/** Чем занят показанный экран: чтение или действие, от которого зависят его кнопки. */
-export interface ActiveOperation {
-  id: string;
-  command: RemoteCommand;
-  /** Подпись для экрана загрузки. */
-  label: string;
-}

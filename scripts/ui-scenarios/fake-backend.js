@@ -23,6 +23,18 @@
   const fake = {
     /** Все вызовы команд по порядку. */
     calls: [],
+    /** Что работает в каждом терминале. */
+    terminalJob: { state: "idle" },
+    /** Что работает в отдельных терминалах, по сеансу; важнее общего ответа. */
+    terminalJobs: {},
+    /** Журналы: первые строки, чем читается системный, видны ли все записи, файлы и последнее слежение. */
+    logs: {
+      text: "Dec 26 12:00:00 web sshd[70]: Server listening\nDec 26 12:00:01 web sshd[70]: 0 errors\n",
+      system: "journal",
+      partial: false,
+      files: { files: [{ path: "/var/log/nginx/access.log", size: 20480, modified: 1798200000, readable: true }, { path: "/var/log/auth.log", size: 512, modified: 1798100000, readable: false }], closedFolders: true, truncated: false },
+      session: null,
+    },
     /** Команды, для которых нет обработчика: сценарий считает это ошибкой. */
     unmocked: [],
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
@@ -136,7 +148,7 @@
     tunnelOutcomes: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
-    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
+    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
     /** Ошибка, с которой «запустилось» приложение. */
     startupError: null,
     /** Хранилище паролей заперто: команды к серверам отвечают просьбой о мастер-пароле. */
@@ -369,10 +381,17 @@
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
-    /** Единственная вкладка прошлого запуска стоит на терминале. */
+    /** Прежняя версия сохранила вкладку на терминале: теперь он открывается в нижней панели. */
     terminal: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "terminal" }], activeServerId: "s1" }; },
-    /** Старым экранам не удалось подписаться на события бэкенда. */
-    noEvents: () => { fake.failListen = "log-stream-output"; },
+    /** Две вкладки прошлого запуска, службы и контейнеры: для нижней панели. */
+    dock: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" };
+      Object.assign(fake.capabilities, { systemd: true, journalctl: true, docker: true });
+      fake.units = [{ name: "ssh.service", description: "OpenBSD Secure Shell server" }, { name: "nginx.service", description: "A web server" }];
+      fake.containers = [{ name: "web", image: "nginx:1" }];
+    },
+    /** При первой загрузке окна не удалось подписаться на события бэкенда; повтор проходит. */
+    noEvents: () => { if (performance.getEntriesByType("navigation")[0].type !== "reload") fake.failListen = "log-stream-output"; },
     /** Сервер без systemd и контейнеров. */
     bare: () => { Object.assign(fake.capabilities, { systemd: false, docker: false, podman: false, packageManager: "apk" }); },
     /** Две вкладки прошлого запуска стоят на обзоре. */
@@ -525,7 +544,7 @@
     return {
       unit, since: 1700000000, mainPid: running ? 4242 : null, memoryBytes: running ? 36 * 1024 ** 2 : null, tasks: running ? 3 : null,
       command: `/usr/sbin/${name.replace(".service", "")} -D`, unitFile: `/lib/systemd/system/${name}`, result: "success", exitStatus: 0, canReload: true,
-      journal: [`2026-12-24T07:39:03+0000 host systemd[1]: Started ${name}.`], ...fake.profiles[name],
+      journalPartial: false, journal: [`2026-12-24T07:39:03+0000 host systemd[1]: Started ${name}.`], ...fake.profiles[name],
     };
   };
   /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
@@ -922,7 +941,6 @@
       fake.cleanup[key] = job.kind === "journal" ? Math.min(beforeBytes, job.keepMegabytes * 1024 ** 2) : 0;
       return { outcome: "measured", beforeBytes, afterBytes: fake.cleanup[key] };
     },
-    get_logs: () => "Dec 26 12:00:00 web sshd[70]: Server listening\n",
     get_security_state: () => structuredClone(fake.security),
     get_outdated_programs: () => structuredClone(fake.outdated),
     // Как настоящий бэкенд: записанное действует, только если его не отменяет другой файл.
@@ -937,8 +955,18 @@
     },
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,
-    start_log_stream: ({ request }) => ({ sessionId: request.sessionId }),
+    get_terminal_job: ({ sessionId }) => structuredClone(fake.terminalJobs[sessionId] ?? fake.terminalJob),
+    // Как настоящий бэкенд: строки приходят событиями, а чего показать нельзя — отказ с причиной.
+    start_log_stream: ({ request: { sessionId, log } }) => {
+      const { kind } = log.source;
+      const origin = kind === "file" ? { kind: "file", path: log.source.path } : { kind: kind === "container" || kind === "compose" ? "program" : fake.logs.system };
+      fake.logs.session = sessionId;
+      setTimeout(() => { fake.emit("log-stream-output", { sessionId, text: fake.logs.text, dropped: 0 }); }, 0);
+      return { sessionId, origin, partial: fake.logs.partial && origin.kind === "journal" };
+    },
     close_log_stream: () => null,
+    log_stream_shown: () => null,
+    get_log_files: () => structuredClone(fake.logs.files),
     terminal_input: () => null,
     terminal_resize: () => null,
     terminal_seen: () => null,

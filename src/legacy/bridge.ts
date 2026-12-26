@@ -1,40 +1,29 @@
 /**
- * Мост между каркасом на Vue и старыми экранами. Весь обмен идёт только через
- * него: каркас читает `legacy` и вызывает функции отсюда, старый код сообщает
- * о себе через `publish` и `connectLegacy`.
+ * Мост между каркасом на Vue и окнами старого кода: формой сервера, паролями и
+ * вопросами о ключе сервера. Весь обмен идёт только через него: каркас читает
+ * `legacy` и вызывает функции отсюда, старый код сообщает о себе через `publish` и
+ * `connectLegacy`.
  *
- * Мост временный: он удаляется вместе с последним старым экраном
+ * Мост временный: он удаляется вместе с последним старым окном
  * (docs/AUDIT.md, раздел 6, шаг 5).
  */
 import { shallowRef } from "vue";
 import type { ServerProfile } from "../shared/api/models";
-import type { SectionId, SectionTarget } from "../shared/sections";
-
-export { isLegacySection } from "./sections";
 
 /** Что старый код сообщает каркасу. Объект каждый раз новый. */
 export interface LegacyState {
   /** Список серверов загружен. До этого каркас не знает, что показывать. */
   ready: boolean;
-  /** Ошибка, для которой на экране нет места: ни один старый экран не открыт. */
+  /** Ошибка действия старого кода; показывает её каркас. */
   error: string;
   servers: readonly ServerProfile[];
   /** Открыто окно, которое ждёт ответа: навигация заблокирована. */
   dialogOpen: boolean;
-  /** Показанный старый экран; `null`, когда область содержимого пуста. */
-  location: { serverId: string; section: SectionId } | null;
 }
 
 /** Что каркас просит у старого кода. */
 export interface LegacyCommands {
-  /**
-   * Показывает раздел, подключаясь при необходимости. `target` — что открыть
-   * внутри него. `false` — открыт вопрос, экран не сменился.
-   */
-  show: (serverId: string, section: SectionId, target?: SectionTarget) => boolean;
-  /** Убирает старый экран: показан экран каркаса. `false` — открыт вопрос. */
-  hide: () => boolean;
-  /** Закрывает терминалы и подключение сервера. */
+  /** Закрывает подключение сервера. */
   disconnect: (serverId: string) => Promise<void>;
   addServer: () => void;
   editServer: (serverId: string) => void;
@@ -69,7 +58,6 @@ export const legacy = shallowRef<LegacyState>({
   error: "",
   servers: [],
   dialogOpen: false,
-  location: null,
 });
 
 let commands: LegacyCommands | null = null;
