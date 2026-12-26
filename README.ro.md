@@ -16,7 +16,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
 ![Stare](https://img.shields.io/badge/stare-%C3%AEn%20dezvoltare-1FB57A?style=flat-square)
 ![Platforme](https://img.shields.io/badge/platforme-macOS%20%7C%20Windows%20%7C%20Linux-0B1F1A?style=flat-square)
 ![Licență](https://img.shields.io/badge/licen%C8%9B%C4%83-MIT-FFC83D?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.89%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
@@ -133,14 +133,14 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | Nivel | Tehnologii |
 | --- | --- |
 | Aplicație | Tauri 2 |
-| Backend | Rust 1.88+, `ssh2` (libssh2) |
+| Backend | Rust 1.89+, `ssh2` (libssh2) |
 | Interfață | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, CSS simplu |
 | Stocare | SQLite (`rusqlite`), fișierul cu secrete: Argon2id și AES-256-GCM |
 | Verificare | `tsc`, `cargo check`, `cargo test`, containere Alpine și Debian în Docker |
 
 ## Pornire rapidă
 
-Aveți nevoie de Node.js, Rust 1.88 sau mai nou și de [dependențele de sistem Tauri 2](https://v2.tauri.app/start/prerequisites/).
+Aveți nevoie de Node.js, Rust 1.89 sau mai nou și de [dependențele de sistem Tauri 2](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 git clone git@github.com:epythonic/servmgrbox.git

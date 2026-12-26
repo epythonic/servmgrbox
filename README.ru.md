@@ -16,7 +16,7 @@
 ![Статус](https://img.shields.io/badge/%D1%81%D1%82%D0%B0%D1%82%D1%83%D1%81-%D0%B2%20%D1%80%D0%B0%D0%B7%D1%80%D0%B0%D0%B1%D0%BE%D1%82%D0%BA%D0%B5-1FB57A?style=flat-square)
 ![Платформы](https://img.shields.io/badge/%D0%BF%D0%BB%D0%B0%D1%82%D1%84%D0%BE%D1%80%D0%BC%D1%8B-macOS%20%7C%20Windows%20%7C%20Linux-0B1F1A?style=flat-square)
 ![Лицензия](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-FFC83D?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.89%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
@@ -133,14 +133,14 @@ flowchart LR
 | Слой | Технологии |
 | --- | --- |
 | Приложение | Tauri 2 |
-| Бэкенд | Rust 1.88+, `ssh2` (libssh2) |
+| Бэкенд | Rust 1.89+, `ssh2` (libssh2) |
 | Интерфейс | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, обычный CSS |
 | Хранение | SQLite (`rusqlite`), файл секретов: Argon2id и AES-256-GCM |
 | Проверка | `tsc`, `cargo check`, `cargo test`, контейнеры Alpine и Debian в Docker |
 
 ## Быстрый старт
 
-Нужны Node.js, Rust 1.88 или новее и [системные зависимости Tauri 2](https://v2.tauri.app/start/prerequisites/).
+Нужны Node.js, Rust 1.89 или новее и [системные зависимости Tauri 2](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 git clone git@github.com:epythonic/servmgrbox.git

@@ -16,7 +16,7 @@ Nothing to install on the servers: SSH is enough.
 ![Status](https://img.shields.io/badge/status-in%20development-1FB57A?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0B1F1A?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-FFC83D?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.89%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
@@ -133,14 +133,14 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | Layer | Technologies |
 | --- | --- |
 | Application | Tauri 2 |
-| Backend | Rust 1.88+, `ssh2` (libssh2) |
+| Backend | Rust 1.89+, `ssh2` (libssh2) |
 | Interface | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, plain CSS |
 | Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
 | Checks | `tsc`, `cargo check`, `cargo test`, Alpine and Debian containers in Docker |
 
 ## Quick start
 
-You need Node.js, Rust 1.88 or newer and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/).
+You need Node.js, Rust 1.89 or newer and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 git clone git@github.com:epythonic/servmgrbox.git
