@@ -162,7 +162,7 @@ export interface ServerCapabilities {
 }
 
 /** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
-export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "authentication" | "privateKey" | "noSecret";
+export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "penalized" | "authentication" | "privateKey" | "noSecret";
 
 /** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
 export interface ConnectionFailure {
@@ -585,6 +585,8 @@ export interface FolderPage {
   hiddenCount: number;
   /** Папка больше предела чтения: показана не вся. */
   truncated: boolean;
+  /** Сколько записей пропущено: их имён система этого компьютера не принимает. */
+  unnamed: number;
 }
 
 /** Почему действие с файлом не выполнено; причину назначает приложение. */
@@ -600,6 +602,7 @@ export type FileReason =
   | "tooLarge"
   | "binary"
   | "notUtf8"
+  | "unsupportedName"
   | "mixedLineEndings"
   | "cancelled"
   | "other";

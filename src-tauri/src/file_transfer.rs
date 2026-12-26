@@ -14,14 +14,17 @@
 //!
 //! Модуль не знает о Tauri: о ходе передачи он сообщает функции `Report`.
 
+use crate::file_failure::{FileFailure, FileReason};
 use crate::models::TransferProgress;
 use crate::remote_write::{
-    is_directory, remote_path, replace_file, write_failure, Expected, Links, NewFileMode,
-    SshRemote, Verify, SFTP_NO_SUCH_FILE,
+    is_directory, replace_file, write_failure, Expected, Links, NewFileMode, SshRemote, Verify,
+    SFTP_NO_SUCH_FILE,
 };
+use crate::server_files::ServerFiles;
+use crate::server_path::{local_name, ServerPath};
 use crate::ssh::{ensure_not_cancelled, with_long_work_client, OPERATION_CANCELLED};
 use crate::storage::Store;
-use ssh2::{ErrorCode, Sftp};
+use ssh2::ErrorCode;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -104,9 +107,9 @@ impl<'a> Transfer<'a> {
     }
 
     /// Учитывает переданную часть файла `current` и сообщает о ней.
-    fn advance(&mut self, bytes: u64, current: &Path) {
+    fn advance(&mut self, bytes: u64, current: &str) {
         self.completed_bytes += bytes;
-        (self.report)(&self.snapshot(&current.to_string_lossy(), false, None));
+        (self.report)(&self.snapshot(current, false, None));
     }
 
     /// Учитывает файл, переданный целиком.
@@ -311,7 +314,7 @@ enum Slot {
 /// Смотрит на путь через `lstat`. «Нет такого пути» определяется по коду
 /// SFTP, а не по тексту ошибки; любая другая ошибка возвращается как есть:
 /// по ней нельзя решить, что путь свободен.
-fn slot(sftp: &Sftp, path: &Path) -> Result<Slot, String> {
+fn slot(sftp: &ServerFiles, path: &ServerPath) -> Result<Slot, String> {
     match sftp.lstat(path) {
         Ok(stat) => Ok(match stat.perm.map(|perm| perm & 0o170000) {
             Some(0o040000) => Slot::Directory,
@@ -326,33 +329,33 @@ fn slot(sftp: &Sftp, path: &Path) -> Result<Slot, String> {
         {
             Ok(Slot::Missing)
         }
-        Err(error) => Err(format!("Could not inspect {}: {error}", path.display())),
+        Err(error) => Err(format!("Could not inspect {path}: {error}")),
     }
 }
 
 /// Текст отказа, когда на месте каталога загружаемой папки лежит ссылка.
-fn linked_directory(path: &Path) -> String {
+fn linked_directory(path: &ServerPath) -> String {
     format!(
         "{} is a symbolic link on the server, and uploading the folder would write into the folder it points to. Upload into that folder directly, or remove the link first.",
-        path.display()
+        path
     )
 }
 
 /// Текст отказа, когда там, где нужен каталог, лежит файл.
-fn occupied_directory(path: &Path) -> String {
+fn occupied_directory(path: &ServerPath) -> String {
     format!(
         "{} already exists on the server and is not a folder, so nothing can be uploaded into it.",
-        path.display()
+        path
     )
 }
 
 /// Текст отказа, когда загрузка файла попала бы в цель ссылки. Диалог замены
 /// показывает только путь ссылки, а записано было бы в файл, на который она
 /// указывает: так чужая ссылка направила бы загрузку от root куда угодно.
-fn linked_file(path: &Path) -> String {
+fn linked_file(path: &ServerPath) -> String {
     format!(
         "{} is a symbolic link, and uploading over it would write into the file it points to. Upload to that file itself, or delete the link first.",
-        path.display()
+        path
     )
 }
 
@@ -364,8 +367,8 @@ fn linked_file(path: &Path) -> String {
 /// на сервере не осталась половина папки. Под каталогом, которого нет, ничего
 /// быть не может, поэтому его подкаталоги не запрашиваются.
 fn existing_directories(
-    sftp: &Sftp,
-    top: &Path,
+    sftp: &ServerFiles,
+    top: &ServerPath,
     tree: &LocalTree,
     cancellation: Cancellation<'_>,
 ) -> Result<HashSet<PathBuf>, String> {
@@ -380,13 +383,7 @@ fn existing_directories(
         if !parent_exists {
             continue;
         }
-        // Пустой путь присоединять нельзя: `join("")` добавил бы косую черту в
-        // конце, а с ней `lstat` пошёл бы по ссылке.
-        let path = if relative.as_os_str().is_empty() {
-            top.to_path_buf()
-        } else {
-            top.join(relative)
-        };
+        let path = top.join_local(relative)?;
         match slot(sftp, &path)? {
             Slot::Missing => {}
             Slot::Directory => {
@@ -411,20 +408,25 @@ impl Conflicts {
     /// Проверяет место одного файла. Существующий файл записывается как
     /// совпадение; ссылка и каталог на его месте — отказ сразу, потому что
     /// согласие на замену их не исправит.
-    fn check(&mut self, sftp: &Sftp, source: &Path, destination: &Path) -> Result<(), String> {
+    fn check(
+        &mut self,
+        sftp: &ServerFiles,
+        source: &Path,
+        destination: &ServerPath,
+    ) -> Result<(), String> {
         match slot(sftp, destination)? {
             Slot::Missing => Ok(()),
             Slot::Other => {
                 self.count += 1;
                 if self.paths.len() < LISTED_CONFLICTS {
-                    self.paths.push(destination.to_string_lossy().to_string());
+                    self.paths.push(destination.text().into_owned());
                 }
                 Ok(())
             }
             Slot::Link => Err(linked_file(destination)),
             Slot::Directory => Err(format!(
                 "{} is a folder on the server, so the file {} cannot be uploaded in its place.",
-                destination.display(),
+                destination,
                 source.display()
             )),
         }
@@ -475,7 +477,7 @@ pub fn upload_path(
     report: Report<'_>,
     operation_id: Option<&str>,
 ) -> Result<TransferProgress, String> {
-    let remote_root = remote_path(remote_directory)?;
+    let remote_root = ServerPath::parse(remote_directory)?;
     let plan = UploadPlan::read(&resolve_local_path(local_path))?;
     let mut transfer = Transfer::new("upload", local_path, report, operation_id);
     transfer.begin(plan.total_bytes(), plan.total_files());
@@ -503,12 +505,12 @@ pub fn upload_path(
 fn upload(
     remote: &mut SshRemote<'_>,
     plan: &UploadPlan,
-    remote_root: &Path,
+    remote_root: &ServerPath,
     overwrite: bool,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
 ) -> Result<(), String> {
-    let destination = remote_root.join(&plan.name);
+    let destination = remote_root.join_local(Path::new(&plan.name))?;
     match &plan.content {
         Content::File { .. } => {
             if !overwrite {
@@ -542,7 +544,7 @@ fn upload(
                     conflicts.check(
                         remote.sftp(),
                         &plan.source.join(&file.relative),
-                        &destination.join(&file.relative),
+                        &destination.join_local(&file.relative)?,
                     )?;
                 }
                 conflicts.into_result()?;
@@ -571,7 +573,7 @@ fn upload_folder(
     remote: &mut SshRemote<'_>,
     source: &Path,
     tree: &LocalTree,
-    top: &Path,
+    top: &ServerPath,
     overwrite: bool,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
@@ -580,13 +582,13 @@ fn upload_folder(
         ensure_remote_directory(remote.sftp(), top, Links::Refuse)?;
         for directory in &tree.directories {
             ensure_not_cancelled(cancellation)?;
-            ensure_remote_directory(remote.sftp(), &top.join(directory), Links::Refuse)?;
+            ensure_remote_directory(remote.sftp(), &top.join_local(directory)?, Links::Refuse)?;
         }
         for file in &tree.files {
             upload_file(
                 remote,
                 &source.join(&file.relative),
-                &top.join(&file.relative),
+                &top.join_local(&file.relative)?,
                 overwrite,
                 transfer,
                 cancellation,
@@ -615,7 +617,7 @@ fn upload_folder(
 fn upload_file(
     remote: &mut SshRemote<'_>,
     source: &Path,
-    destination: &Path,
+    destination: &ServerPath,
     overwrite: bool,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
@@ -623,7 +625,7 @@ fn upload_file(
     ensure_not_cancelled(cancellation)?;
     let mut input = File::open(source)
         .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-    if destination.file_name().is_none_or(|name| name.is_empty()) {
+    if destination.file_name().is_none() {
         return Err("Choose a remote file destination".to_string());
     }
     if remote.is_link(destination)? {
@@ -651,11 +653,11 @@ fn upload_file(
                 if read == 0 {
                     break;
                 }
-                writer.write_all(&buffer[..read]).map_err(|error| {
-                    format!("Could not upload {}: {error}", destination.display())
-                })?;
+                writer
+                    .write_all(&buffer[..read])
+                    .map_err(|error| format!("Could not upload {destination}: {error}"))?;
                 sent += read as u64;
-                transfer.advance(read as u64, source);
+                transfer.advance(read as u64, &source.to_string_lossy());
             }
             // Размера достаточно, чтобы заметить оборванную загрузку, и серверу
             // не приходится заново читать большой файл.
@@ -679,7 +681,11 @@ fn upload_file(
 /// Между проверкой и записью файла остаётся окно: тот, кто может писать в
 /// родительский каталог, успеет подменить каталог ссылкой. Через SFTP это не
 /// закрыть (см. `docs/AUDIT.md`, пункт 1.6).
-fn ensure_remote_directory(sftp: &Sftp, path: &Path, links: Links) -> Result<(), String> {
+fn ensure_remote_directory(
+    sftp: &ServerFiles,
+    path: &ServerPath,
+    links: Links,
+) -> Result<(), String> {
     let Err(mkdir_error) = sftp.mkdir(path, 0o755) else {
         return Ok(());
     };
@@ -688,8 +694,7 @@ fn ensure_remote_directory(sftp: &Sftp, path: &Path, links: Links) -> Result<(),
             Ok(stat) if is_directory(stat.perm) => Ok(()),
             Ok(_) => Err(occupied_directory(path)),
             Err(_) => Err(format!(
-                "Could not create remote folder {}: {mkdir_error}",
-                path.display()
+                "Could not create remote folder {path}: {mkdir_error}"
             )),
         },
         Links::Refuse => match slot(sftp, path) {
@@ -697,8 +702,7 @@ fn ensure_remote_directory(sftp: &Sftp, path: &Path, links: Links) -> Result<(),
             Ok(Slot::Link) => Err(linked_directory(path)),
             Ok(Slot::Other) => Err(occupied_directory(path)),
             Ok(Slot::Missing) | Err(_) => Err(format!(
-                "Could not create remote folder {}: {mkdir_error}",
-                path.display()
+                "Could not create remote folder {path}: {mkdir_error}"
             )),
         },
     }
@@ -719,14 +723,9 @@ pub fn download_path(
     report: Report<'_>,
     operation_id: Option<&str>,
 ) -> Result<TransferProgress, String> {
-    let remote_source = remote_path(remote_source)?;
+    let remote_source = ServerPath::parse(remote_source)?;
     let local_target = resolve_local_path(local_target);
-    let mut transfer = Transfer::new(
-        "download",
-        &remote_source.to_string_lossy(),
-        report,
-        operation_id,
-    );
+    let mut transfer = Transfer::new("download", &remote_source.text(), report, operation_id);
     let result = with_long_work_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
@@ -769,8 +768,8 @@ impl Staging {
 
 /// Скачивает на открытом соединении и убирает за собой при неудаче.
 fn download(
-    sftp: &Sftp,
-    remote_source: &Path,
+    sftp: &ServerFiles,
+    remote_source: &ServerPath,
     local_target: &Path,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
@@ -792,8 +791,8 @@ fn download(
 
 /// Скачивание как таковое: всё, что создаёт на диске, записывает в `staging`.
 fn download_staged(
-    sftp: &Sftp,
-    remote_source: &Path,
+    sftp: &ServerFiles,
+    remote_source: &ServerPath,
     local_target: &Path,
     transfer: &mut Transfer<'_>,
     staging: &mut Staging,
@@ -807,10 +806,10 @@ fn download_staged(
     let (total_bytes, total_files) = remote_totals(sftp, remote_source, is_dir, cancellation)?;
     transfer.begin(total_bytes, total_files);
     if is_dir {
-        let name = remote_source
-            .file_name()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| std::ffi::OsStr::new("root"));
+        let name = match remote_source.file_name() {
+            Some(name) => local_file_name(name, remote_source)?,
+            None => OsString::from("root"),
+        };
         let destination = local_target.join(name);
         if destination.exists() {
             return Err(format!(
@@ -887,8 +886,8 @@ fn ensure_local_directory(path: &Path, created: &mut Vec<PathBuf>) -> Result<(),
 
 /// Считает байты и файлы источника на сервере, чтобы показать ход скачивания.
 fn remote_totals(
-    sftp: &Sftp,
-    path: &Path,
+    sftp: &ServerFiles,
+    path: &ServerPath,
     is_dir: bool,
     cancellation: Cancellation<'_>,
 ) -> Result<(u64, u64), String> {
@@ -903,14 +902,12 @@ fn remote_totals(
         ));
     }
     let mut total = (0, 0);
-    for (child, stat) in sftp.readdir(path).map_err(|error| error.to_string())? {
+    for (child, stat) in sftp
+        .read_folder(path)
+        .map_err(|error| FileFailure::from_sftp(&error, path).into_error())?
+    {
         ensure_not_cancelled(cancellation)?;
-        let child_totals = remote_totals(
-            sftp,
-            &path.join(child),
-            is_directory(stat.perm),
-            cancellation,
-        )?;
+        let child_totals = remote_totals(sftp, &child, is_directory(stat.perm), cancellation)?;
         total.0 += child_totals.0;
         total.1 += child_totals.1;
     }
@@ -919,21 +916,20 @@ fn remote_totals(
 
 /// Скачивает каталог сервера в существующий локальный каталог, рекурсивно.
 fn download_directory(
-    sftp: &Sftp,
-    source: &Path,
+    sftp: &ServerFiles,
+    source: &ServerPath,
     local_root: &Path,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
 ) -> Result<(), String> {
     ensure_not_cancelled(cancellation)?;
-    for (child, stat) in sftp
-        .readdir(source)
-        .map_err(|error| format!("Could not read remote folder: {error}"))?
+    for (remote, stat) in sftp
+        .read_folder(source)
+        .map_err(|error| FileFailure::from_sftp(&error, source).into_error())?
     {
         ensure_not_cancelled(cancellation)?;
-        let name = child.file_name().unwrap_or_default();
-        let local = local_root.join(name);
-        let remote = source.join(child);
+        let name = remote.file_name().unwrap_or_default();
+        let local = local_root.join(local_file_name(name, &remote)?);
         if is_directory(stat.perm) {
             fs::create_dir_all(&local)
                 .map_err(|error| format!("Could not create {}: {error}", local.display()))?;
@@ -945,11 +941,17 @@ fn download_directory(
     Ok(())
 }
 
+/// Имя скачанной записи на этом компьютере. Отказ, если система такого имени не
+/// создаст: переименовать молча значило бы отдать не то, что просили.
+fn local_file_name(name: &[u8], path: &ServerPath) -> Result<OsString, String> {
+    local_name(name).ok_or_else(|| FileFailure::new(FileReason::UnsupportedName, path).into_error())
+}
+
 /// Скачивает один файл в новый локальный файл. Существующий файл не
 /// заменяется: `create_new` отказывает.
 fn download_file(
-    sftp: &Sftp,
-    source: &Path,
+    sftp: &ServerFiles,
+    source: &ServerPath,
     destination: &Path,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
@@ -961,7 +963,7 @@ fn download_file(
     }
     let mut input = sftp
         .open(source)
-        .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
+        .map_err(|error| format!("Could not read {}: {error}", source))?;
     let mut output = File::options()
         .write(true)
         .create_new(true)
@@ -972,14 +974,14 @@ fn download_file(
         ensure_not_cancelled(cancellation)?;
         let read = input
             .read(&mut buffer)
-            .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
+            .map_err(|error| format!("Could not read {}: {error}", source))?;
         if read == 0 {
             break;
         }
         output
             .write_all(&buffer[..read])
             .map_err(|error| format!("Could not write {}: {error}", destination.display()))?;
-        transfer.advance(read as u64, source);
+        transfer.advance(read as u64, &source.text());
     }
     ensure_not_cancelled(cancellation)?;
     transfer.file_done();
@@ -1258,7 +1260,7 @@ mod tests {
         let report = |progress: &TransferProgress| seen.borrow_mut().push(progress.clone());
         let mut transfer = Transfer::new("upload", "/home/me/site", &report, None);
         transfer.begin(10, 2);
-        transfer.advance(4, Path::new("/home/me/site/a"));
+        transfer.advance(4, "/home/me/site/a");
         transfer.file_done();
         let done = transfer.finish(Ok(())).unwrap();
         let seen = seen.into_inner();
@@ -1323,7 +1325,7 @@ mod live_tests {
         let result = upload(
             &mut remote,
             &plan,
-            &remote_path(remote_root).unwrap(),
+            &ServerPath::parse(remote_root).unwrap(),
             overwrite,
             &mut transfer,
             None,
@@ -1529,7 +1531,7 @@ mod live_tests {
             &mut remote,
             &source,
             &tree,
-            &remote_path(&format!("{dir}/site")).unwrap(),
+            &ServerPath::parse(&format!("{dir}/site")).unwrap(),
             true,
             &mut transfer,
             None,
@@ -1616,7 +1618,7 @@ mod live_tests {
         let sftp = client.sftp().unwrap();
         let result = download(
             &sftp,
-            &remote_path(source).unwrap(),
+            &ServerPath::parse(source).unwrap(),
             target,
             &mut transfer,
             None,
@@ -1707,7 +1709,7 @@ mod live_tests {
         let sftp = client.sftp().unwrap();
         let result = download(
             &sftp,
-            &remote_path(&format!("{dir}/src")).unwrap(),
+            &ServerPath::parse(&format!("{dir}/src")).unwrap(),
             &scratch.join("new/deep"),
             &mut transfer,
             Some(&cancelled),

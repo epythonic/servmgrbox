@@ -16,7 +16,7 @@ function title(error: unknown, language: "ru" | "en"): string {
   return text.coded ? i18n.global.t(text.key, text.params) : i18n.global.t("connect.failure.other");
 }
 
-const steps: ConnectionStep[] = ["resolve", "refused", "timeout", "unreachable", "handshake", "authentication", "privateKey", "noSecret"];
+const steps: ConnectionStep[] = ["resolve", "refused", "timeout", "unreachable", "handshake", "penalized", "authentication", "privateKey", "noSecret"];
 
 describe("connection failure", () => {
   it("names every step in both languages and its own way", () => {

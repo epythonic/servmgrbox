@@ -112,6 +112,7 @@ export const en: Messages = {
       timeout: "“{server}” does not answer at {host}:{port}",
       unreachable: "There is no network route to “{server}”: {host}:{port}",
       handshake: "“{server}” answered at {host}:{port}, but the SSH connection was not established",
+      penalized: "“{server}” closes connections at once. It rejected a login a short while ago, so it is probably refusing this computer for a time. Check the password or the key and wait a few minutes.",
       authentication: "“{server}” rejected the login",
       privateKey: "The key file for “{server}” could not be used",
       noSecret: "“{server}” has no saved password and no key file. Add one in its settings.",
@@ -308,6 +309,7 @@ export const en: Messages = {
       total: "{count} entry | {count} entries",
       hidden: "Hidden: {count}",
       truncated: "The folder is too large: the first {count} entries were read, and the order and the search cover only them.",
+      unnamed: "{count} entry is not shown: its name does not fit the system the app runs on. | {count} entries are not shown: their names do not fit the system the app runs on.",
       dropHint: "Drop files or a folder here to upload to {path}",
     },
     problem: {
@@ -383,6 +385,7 @@ export const en: Messages = {
       tooLarge: "The file is larger than 5 MB and does not open in the editor: {path}",
       binary: "This looks like a binary file, the editor will not open it: {path}",
       notUtf8: "The file is not UTF-8 text. Saving it from the editor would damage it, so it was not opened: {path}",
+      unsupportedName: "The name of this file does not fit the system the app runs on, and the action was not started: it would have hit another file. Do it in the terminal: {path}",
       mixedLineEndings: "The file mixes line endings (CRLF, LF or CR). Saving it from the editor would change them, so it was not opened: {path}",
       cancelled: "The action was cancelled at {path}",
       other: "The action failed: {path}",

@@ -168,7 +168,7 @@ pub(super) fn set_shell(
     if !own {
         return Ok(AccountOutcome::Done);
     }
-    let probed = probe(server.profile, server.store);
+    let probed = probe(server);
     // От оболочки root не зависит: вопроса о нём здесь не бывает.
     let undone = settle(probed, true, Vec::new(), || {
         match change(server, shell, expected)? {
@@ -256,7 +256,7 @@ pub(super) fn set_groups(
     if name != active.name {
         return Ok(outcome);
     }
-    let probed = probe(server.profile, server.store);
+    let probed = probe(server);
     let undone = settle(
         probed,
         accept_loss,

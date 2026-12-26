@@ -17,6 +17,7 @@ mod credentials;
 mod cron_failure;
 mod cron_jobs;
 mod cron_schedule;
+mod dial;
 mod disk;
 mod file_browser;
 mod file_editor;
@@ -54,6 +55,8 @@ mod script_output;
 mod security;
 mod security_failure;
 mod server_failure;
+mod server_files;
+mod server_path;
 mod servers;
 mod services;
 mod sockets;
@@ -2591,7 +2594,10 @@ mod tests {
     #[test]
     fn a_file_failure_reaches_the_interface_with_its_reason() {
         use file_failure::{FileFailure, FileReason};
-        let failure = FileFailure::new(FileReason::Exists, std::path::Path::new("/srv/a b"));
+        let failure = FileFailure::new(
+            FileReason::Exists,
+            &server_path::ServerPath::new("/srv/a b"),
+        );
         let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
         assert_eq!(sent["kind"], "fileFailed");
         assert_eq!(sent["reason"], "exists");

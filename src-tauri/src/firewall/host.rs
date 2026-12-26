@@ -134,7 +134,7 @@ impl Host for SshHost<'_> {
     }
 
     fn enter_anew(&mut self) -> Result<(), String> {
-        let fresh = SshClient::connect_from_random_port(self.profile, self.store)?;
+        let fresh = self.client.connect_again(self.profile, self.store)?;
         let _ = fresh.disconnect();
         Ok(())
     }
@@ -142,7 +142,7 @@ impl Host for SshHost<'_> {
     fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String> {
         // Соединение не берётся из кэша: проверяется именно то, что сервер
         // принимает новые подключения после включения файрвола.
-        let mut fresh = SshClient::connect_from_random_port(self.profile, self.store)?;
+        let mut fresh = self.client.connect_again(self.profile, self.store)?;
         let output = confirm_through(&mut fresh, self.profile, self.store, dir);
         let _ = fresh.disconnect();
         output

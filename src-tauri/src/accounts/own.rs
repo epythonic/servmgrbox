@@ -5,10 +5,9 @@
 //! права (проверено на Debian и Alpine), поэтому прежнее возвращается через
 //! него, если новое соединение не прошло.
 
-use super::server::unverified;
-use crate::models::{AccountOutcome, ServerProfile};
-use crate::ssh::{error_text, ConnectionFailure, ConnectionStep, SshClient};
-use crate::storage::Store;
+use super::server::{unverified, Server};
+use crate::models::AccountOutcome;
+use crate::ssh::{error_text, ConnectionFailure, ConnectionStep};
 use crate::sudo::root_gap;
 use std::time::Duration;
 
@@ -19,11 +18,12 @@ const PAUSE: Duration = Duration::from_secs(1);
 
 /// Открывает новое соединение и отвечает, доступен ли на нём root. Ошибка —
 /// сервер не пускает или оболочка не выполняет команд.
-pub(super) fn probe(profile: &ServerProfile, store: &Store) -> Result<bool, String> {
+pub(super) fn probe(server: &Server) -> Result<bool, String> {
+    let (profile, store) = (server.profile, server.store);
     let mut attempt = 1;
     loop {
         // Соединение не берётся из кэша: проверяется новый вход.
-        let error = match SshClient::connect_with_cancellation(profile, None, store) {
+        let error = match server.client.connect_again(profile, store) {
             Ok(mut fresh) => {
                 let answer = root_gap(&mut fresh, profile, store).map(|gap| gap.is_none());
                 let _ = fresh.disconnect();
@@ -32,8 +32,12 @@ pub(super) fn probe(profile: &ServerProfile, store: &Store) -> Result<bool, Stri
             Err(error) => error,
         };
         // Отказ во входе повторять нельзя: OpenSSH штрафует за него адрес.
-        let refused = ConnectionFailure::parse(&error)
-            .is_some_and(|failure| failure.step == ConnectionStep::Authentication);
+        let refused = ConnectionFailure::parse(&error).is_some_and(|failure| {
+            matches!(
+                failure.step,
+                ConnectionStep::Authentication | ConnectionStep::Penalized
+            )
+        });
         if refused || attempt == ATTEMPTS {
             return Err(error);
         }

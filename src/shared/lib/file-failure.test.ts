@@ -6,7 +6,7 @@ import { describeFileFailure, fileFailureOf } from "./file-failure";
 
 const reasons: FileReason[] = [
   "notFound", "permissionDenied", "notDirectory", "exists", "invalidName", "invalidMode", "invalidOwner",
-  "protectedPath", "tooLarge", "binary", "notUtf8", "mixedLineEndings", "cancelled", "other",
+  "protectedPath", "tooLarge", "binary", "notUtf8", "mixedLineEndings", "unsupportedName", "cancelled", "other",
 ];
 
 /** Название причины на языке интерфейса. */

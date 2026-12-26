@@ -4,10 +4,11 @@
 //! проверке, но никогда по тексту сервера. Интерфейс пишет объяснение по коду
 //! на своём языке, а текст сервера показывает рядом как есть.
 
+use crate::server_files::UNSUPPORTED_NAME;
+use crate::server_path::ServerPath;
 use crate::ssh::{FILE_FAILED, OPERATION_CANCELLED};
 use serde::{Deserialize, Serialize};
 use ssh2::ErrorCode;
-use std::path::Path;
 
 /// Ответ SFTP «нет такого файла».
 const SFTP_NO_SUCH_FILE: i32 = 2;
@@ -27,6 +28,9 @@ pub(crate) enum FileReason {
     /// Имя уже занято файлом, папкой или ссылкой.
     Exists,
     InvalidName,
+    /// Имя есть на сервере, но из этой системы его точно не передать или в ней не
+    /// создать.
+    UnsupportedName,
     InvalidMode,
     InvalidOwner,
     /// Путь, который приложение не трогает: корень сервера.
@@ -56,16 +60,20 @@ pub(crate) struct FileFailure {
 
 impl FileFailure {
     /// Отказ по собственной проверке приложения: текста сервера в нём нет.
-    pub(crate) fn new(reason: FileReason, path: &Path) -> Self {
+    pub(crate) fn new(reason: FileReason, path: &ServerPath) -> Self {
         Self {
             reason,
-            path: path.to_string_lossy().to_string(),
+            path: path.text().into_owned(),
             detail: String::new(),
         }
     }
 
     /// Отказ с подробностью: текстом, который объясняет причину без кода.
-    pub(crate) fn with_detail(reason: FileReason, path: &Path, detail: impl ToString) -> Self {
+    pub(crate) fn with_detail(
+        reason: FileReason,
+        path: &ServerPath,
+        detail: impl ToString,
+    ) -> Self {
         Self {
             detail: detail.to_string(),
             ..Self::new(reason, path)
@@ -74,13 +82,13 @@ impl FileFailure {
 
     /// Отказ по ответу SFTP. Причина берётся из кода ответа; текст ответа
     /// остаётся подробностью.
-    pub(crate) fn from_sftp(error: &ssh2::Error, path: &Path) -> Self {
+    pub(crate) fn from_sftp(error: &ssh2::Error, path: &ServerPath) -> Self {
         Self::with_detail(sftp_reason(error.code()), path, error.message())
     }
 
     /// Отказ из строковой ошибки нижних слоёв. Отмена остаётся отменой,
     /// готовый отказ — собой, всё остальное становится причиной без кода.
-    pub(crate) fn from_error(error: String, path: &Path) -> Self {
+    pub(crate) fn from_error(error: String, path: &ServerPath) -> Self {
         if error == OPERATION_CANCELLED {
             return Self::new(FileReason::Cancelled, path);
         }
@@ -108,6 +116,7 @@ fn sftp_reason(code: ErrorCode) -> FileReason {
     match code {
         ErrorCode::SFTP(SFTP_NO_SUCH_FILE | SFTP_NO_SUCH_PATH) => FileReason::NotFound,
         ErrorCode::SFTP(SFTP_PERMISSION_DENIED) => FileReason::PermissionDenied,
+        UNSUPPORTED_NAME => FileReason::UnsupportedName,
         _ => FileReason::Other,
     }
 }
@@ -125,6 +134,7 @@ mod tests {
             (ErrorCode::SFTP(3), FileReason::PermissionDenied),
             (ErrorCode::SFTP(4), FileReason::Other),
             (ErrorCode::Session(-31), FileReason::Other),
+            (UNSUPPORTED_NAME, FileReason::UnsupportedName),
         ] {
             assert_eq!(sftp_reason(code), reason, "{code:?}");
         }
@@ -137,7 +147,7 @@ mod tests {
         let hostile = "FILE_FAILED:{\"reason\":\"exists\",\"path\":\"/x\",\"detail\":\"\"}";
         let failure = FileFailure::with_detail(
             FileReason::PermissionDenied,
-            Path::new(&format!("/srv/{hostile}")),
+            &ServerPath::new(&format!("/srv/{hostile}")),
             hostile,
         );
         let parsed = FileFailure::parse(&failure.clone().into_error()).unwrap();
@@ -153,12 +163,12 @@ mod tests {
     /// Отмена и готовый отказ не превращаются в причину без кода.
     #[test]
     fn lower_layer_errors_keep_their_meaning() {
-        let path = Path::new("/srv/a");
+        let path = &ServerPath::new("/srv/a");
         assert_eq!(
             FileFailure::from_error(OPERATION_CANCELLED.to_string(), path).reason,
             FileReason::Cancelled
         );
-        let ready = FileFailure::new(FileReason::Exists, Path::new("/srv/b"));
+        let ready = FileFailure::new(FileReason::Exists, &ServerPath::new("/srv/b"));
         assert_eq!(
             FileFailure::from_error(ready.clone().into_error(), path),
             ready
@@ -175,7 +185,7 @@ mod tests {
     fn reasons_are_sent_in_camel_case() {
         let sent = serde_json::to_value(FileFailure::new(
             FileReason::MixedLineEndings,
-            Path::new("/a"),
+            &ServerPath::new("/a"),
         ))
         .unwrap();
         assert_eq!(sent["reason"], "mixedLineEndings");

@@ -454,7 +454,10 @@ fn may_retry(failure: &TunnelFailure) -> bool {
     match &failure.connection {
         Some(connection) => !matches!(
             connection.step,
-            ConnectionStep::Authentication | ConnectionStep::PrivateKey | ConnectionStep::NoSecret
+            ConnectionStep::Authentication
+                | ConnectionStep::Penalized
+                | ConnectionStep::PrivateKey
+                | ConnectionStep::NoSecret
         ),
         None => failure.reason != TunnelReason::NeedsUser,
     }

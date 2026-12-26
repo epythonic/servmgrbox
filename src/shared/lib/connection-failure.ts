@@ -6,7 +6,7 @@
 import type { ConnectionFailure, ConnectionStep } from "../api/models";
 import { errorText } from "./error-text";
 
-const steps: ReadonlySet<string> = new Set<ConnectionStep>(["resolve", "refused", "timeout", "unreachable", "handshake", "authentication", "privateKey", "noSecret"]);
+const steps: ReadonlySet<string> = new Set<ConnectionStep>(["resolve", "refused", "timeout", "unreachable", "handshake", "penalized", "authentication", "privateKey", "noSecret"]);
 
 /** Отличает известный шаг от того, чего интерфейс назвать не сумеет. */
 function isStep(value: unknown): value is ConnectionStep {

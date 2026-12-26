@@ -813,7 +813,7 @@
         return a < b ? -1 : a > b ? 1 : left.name.localeCompare(right.name);
       });
       const items = shown.slice(request.offset, request.offset + request.limit);
-      return { items, hasMore: request.offset + items.length < shown.length, total: shown.length, hiddenCount: all.filter((entry) => entry.hidden).length, truncated: false };
+      return { items, hasMore: request.offset + items.length < shown.length, total: shown.length, hiddenCount: all.filter((entry) => entry.hidden).length, truncated: false, unnamed: fake.unnamed ?? 0 };
     },
     create_remote_folder: ({ path }) => { if (fake.exists(path)) throw fake.fileFailure("exists", path); fake.entries[path] = { kind: "directory" }; return null; },
     create_remote_file: ({ path }) => { if (fake.exists(path)) throw fake.fileFailure("exists", path); fake.files[path] = { content: "", sha: `sha-${++shaCounter}`, lineEnding: "lf" }; return null; },

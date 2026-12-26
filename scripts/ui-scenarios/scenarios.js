@@ -1521,6 +1521,16 @@
     await page.click(at("hidden"));
     await calm();
 
+    // Записи, чьих имён система не принимает, посчитаны, а не пропущены молча.
+    page.fake.unnamed = 2;
+    await page.click(at("hidden"));
+    await calm();
+    check("files: entries with names that do not fit this system are counted", page.text(at("unnamed")).includes("2 entries are not shown"), page.text(at("unnamed")));
+    page.fake.unnamed = 0;
+    await page.click(at("hidden"));
+    await calm();
+    check("files: nothing is said when every name fits", page.count(at("unnamed")) === 0);
+
     await page.click('[data-files-sort="size"]');
     await calm();
     const bySize = reads().at(-1).request;

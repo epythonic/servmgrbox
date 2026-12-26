@@ -15,11 +15,11 @@ use crate::remote_write::{
 };
 use crate::script_output::{new_mark, sections};
 use crate::security_failure::{SecurityFailure, SecurityReason};
+use crate::server_path::ServerPath;
 use crate::ssh::{error_text, SshClient};
 use crate::storage::Store;
 use crate::sudo::root_gap;
 use std::collections::HashMap;
-use std::path::Path;
 
 /// Чтение настроек и расписания; стоит перед скриптом с функцией `part`. Скрипты
 /// проверяют сценарии в `scripts/packages/`.
@@ -248,7 +248,7 @@ pub(super) fn set(
     if enabled && !before.installed {
         return refuse(SecurityReason::ProgramMissing, "");
     }
-    let path = Path::new(SETTINGS_PATH);
+    let path = &ServerPath::new(SETTINGS_PATH);
     let old = match read_optional(client, path, SETTINGS_LIMIT)? {
         Some(bytes) => match String::from_utf8(bytes) {
             Ok(text) => Some(text),

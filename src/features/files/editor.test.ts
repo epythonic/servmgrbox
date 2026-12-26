@@ -46,7 +46,7 @@ describe("file editor", () => {
     tauri.invoke.mockImplementation((command, args) => {
       const serverId = typeof args?.serverId === "string" ? args.serverId : "";
       if (command === "connect_server") return Promise.resolve({ serverId, connectedAt: "now", capabilities });
-      if (command === "list_remote_folder") return Promise.resolve({ items: [], hasMore: false, total: 0, hiddenCount: 0, truncated: false });
+      if (command === "list_remote_folder") return Promise.resolve({ items: [], hasMore: false, total: 0, hiddenCount: 0, truncated: false, unnamed: 0 });
       try {
         if (command === "read_remote_file") return Promise.resolve(read());
         if (command === "write_remote_file") return Promise.resolve(write(args ?? {}));

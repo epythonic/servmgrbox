@@ -19,7 +19,7 @@ function entry(path: string): FolderEntry {
 
 /** Страница папки из этих путей. */
 function page(paths: string[], extra: Partial<FolderPage> = {}): FolderPage {
-  return { items: paths.map(entry), hasMore: false, total: paths.length, hiddenCount: 0, truncated: false, ...extra };
+  return { items: paths.map(entry), hasMore: false, total: paths.length, hiddenCount: 0, truncated: false, unnamed: 0, ...extra };
 }
 
 /** Чтения папок, на которые бэкенд ещё не ответил. */

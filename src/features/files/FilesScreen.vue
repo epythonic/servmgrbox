@@ -141,6 +141,7 @@ const emptyText = computed(() => {
       <p v-else-if="!state.loaded" class="status" role="status" data-files="reading">{{ t("files.list.reading") }}</p>
       <template v-else>
         <p v-if="state.truncated" class="warning" role="status" data-files="truncated">{{ t("files.list.truncated", { count: format.number(folderReadLimit) }) }}</p>
+        <p v-if="state.unnamed" class="warning" role="status" data-files="unnamed">{{ t("files.list.unnamed", { count: format.number(state.unnamed) }, state.unnamed) }}</p>
         <p v-if="!state.entries.length" class="status" role="status" data-files="empty">{{ emptyText }}</p>
         <FileTable
           v-else
