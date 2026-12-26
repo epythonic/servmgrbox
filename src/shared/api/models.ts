@@ -703,6 +703,8 @@ export interface Container {
   /** Порты в записи программы: `0.0.0.0:8080->80/tcp`. */
   ports: string[];
   restartPolicy: string | null;
+  /** Создан с `--rm`: остановка удалит его вместе с безымянными томами. */
+  autoRemove: boolean;
   /** Проект Compose, который создал контейнер. */
   project: string | null;
 }

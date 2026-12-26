@@ -720,7 +720,7 @@
   /** Отказ по crontab в том виде, в каком его отдаёт бэкенд. */
   fake.cronFailure = (reason, change = {}) => ({ kind: "cronFailed", reason, target: "", detail: "", field: null, hint: null, ...change });
   /** Контейнер «сервера» в том виде, в каком его отдаёт бэкенд; идентификатор — имя, дополненное нулями. */
-  fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...given,
+  fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, autoRemove: false, project: null, ...given,
     // Время работы считает сервер по своим часам.
     runningSeconds: (given.state ?? "running") === "running" && given.startedAt ? Math.floor(Date.now() / 1000) - given.startedAt : null });
   /** Итог удавшегося действия в том виде, в каком его отдаёт бэкенд. */
@@ -978,7 +978,8 @@
     inspect_resource: ({ kind, name }) => JSON.stringify([{ kind, name, Env: ["SECRET=hunter2"] }], null, 2),
     run_container_action: ({ container, action }) => {
       const found = fake.findContainer(container);
-      if (action === "remove") {
+      // Созданный с `--rm` после остановки удаляет себя.
+      if (action === "remove" || (action === "stop" && found.autoRemove)) {
         fake.containers = fake.containers.filter((item) => item !== found);
         return fake.outcome(null);
       }

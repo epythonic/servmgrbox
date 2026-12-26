@@ -36,7 +36,7 @@ case "$only" in *[!A-Za-z0-9_.-]*) echo 'Invalid container name' >&2; exit 64 ;;
 
 # inspect_states ID...: состояние каждого контейнера строкой JSON
 inspect_states() {
-  "$runtime" container inspect --format '{"ID":{{json .ID}},"State":{{json .State}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"Project":{{json (index .Config.Labels "com.docker.compose.project")}}'"$more"'}' "$@"
+  "$runtime" container inspect --format '{"ID":{{json .ID}},"State":{{json .State}},"Restart":{{json .HostConfig.RestartPolicy.Name}},"AutoRemove":{{json .HostConfig.AutoRemove}},"Project":{{json (index .Config.Labels "com.docker.compose.project")}}'"$more"'}' "$@"
 }
 
 more=

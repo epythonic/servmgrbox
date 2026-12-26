@@ -26,6 +26,15 @@ export const kinds = { images: "image", volumes: "volume", networks: "network" }
 export function questionFor(container: Container, action: ContainerAction): ConfirmRequest | null {
   if (action !== "stop" && action !== "restart" && action !== "remove") return null;
   const { t } = i18n.global;
+  // Контейнер, созданный с `--rm`, после остановки не запустить: его уже нет.
+  if (action === "stop" && container.autoRemove) {
+    return {
+      title: t("containers.confirm.stopRemoveTitle"),
+      text: [t("containers.confirm.stopRemoveText", { name: container.name }), t("containers.confirm.stopRemoveStays")],
+      confirmLabel: t("containers.confirm.stopRemove"),
+      cancelLabel: t("containers.confirm.cancel"),
+    };
+  }
   return {
     title: t(`containers.confirm.${action}Title`),
     text: [t(`containers.confirm.${action}Text`, { name: container.name })],
@@ -62,7 +71,8 @@ export function readFailure(error: unknown): { title: string | null; error: unkn
 
 /**
  * Что сказать о контейнере, который только что запустили; `null` — он
- * работает, и говорить не о чем. Контейнера уже нет, если он удаляет себя сам.
+ * работает, и говорить не о чем. Контейнера уже нет, если он удаляет себя сам;
+ * тем же кончается и его остановка.
  */
 export function startNotice(outcome: ContainerOutcome, name: string): Notice | null {
   const { t } = i18n.global;
@@ -99,7 +109,7 @@ export async function runAction(serverId: string, container: Container, action: 
     const after = await runOperation<ContainerOutcome>("run_container_action", { serverId, container: id, action }, { subject: name });
     if (after.kind === "present") store.adopt(serverId, after.container);
     else if (after.kind === "gone") store.drop(serverId, "containers", id);
-    if (action === "start" || action === "restart") store.setNotice(serverId, "containers", startNotice(after, name));
+    if (action === "start" || action === "restart" || (action === "stop" && after.kind === "gone")) store.setNotice(serverId, "containers", startNotice(after, name));
     else if (after.kind === "unknown") store.setNotice(serverId, "containers", unreadNotice(name, after.detail));
   } catch (error) {
     if (isContainerFailure(error)) {

@@ -951,6 +951,8 @@ pub struct Container {
     /// Порты в записи программы: `0.0.0.0:8080->80/tcp`.
     pub ports: Vec<String>,
     pub restart_policy: Option<String>,
+    /// Создан с `--rm`: остановка удалит его вместе с безымянными томами.
+    pub auto_remove: bool,
     /// Проект Compose, который создал контейнер.
     pub project: Option<String>,
 }

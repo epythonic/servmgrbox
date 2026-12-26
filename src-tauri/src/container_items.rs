@@ -189,6 +189,7 @@ pub(crate) fn parse_containers(parts: &HashMap<&str, Vec<&str>>) -> Vec<Containe
                     .map(str::to_string)
                     .collect(),
                 restart_policy: reported(details, "Restart").filter(|policy| policy != "no"),
+                auto_remove: details["AutoRemove"] == Value::Bool(true),
                 project: reported(details, "Project"),
                 id,
             })
@@ -227,8 +228,8 @@ mod tests {
 {"ID":"dd","Names":"gone","Image":"gone","Ports":""}
 {"ID":"ee","Names":"odd","Image":"odd","Ports":""}
 M states
-{"ID":"aa","State":{"Status":"running","OOMKilled":true,"ExitCode":0,"StartedAt":"2026-12-24T12:22:18.597011792Z","FinishedAt":"0001-01-01T00:00:00Z","Health":{"Status":"unhealthy"}},"Restart":"unless-stopped","Project":"shop"}
-{"ID":"bb","State":{"Status":"exited","OOMKilled":true,"ExitCode":7,"StartedAt":"2026-12-24T12:22:18Z","FinishedAt":"2026-12-24T15:22:19.5+03:00"},"Restart":"no","Project":""}
+{"ID":"aa","State":{"Status":"running","OOMKilled":true,"ExitCode":0,"StartedAt":"2026-12-24T12:22:18.597011792Z","FinishedAt":"0001-01-01T00:00:00Z","Health":{"Status":"unhealthy"}},"Restart":"unless-stopped","AutoRemove":false,"Project":"shop"}
+{"ID":"bb","State":{"Status":"exited","OOMKilled":true,"ExitCode":7,"StartedAt":"2026-12-24T12:22:18Z","FinishedAt":"2026-12-24T15:22:19.5+03:00"},"Restart":"no","AutoRemove":true,"Project":""}
 {"ID":"cc","State":{"Status":"restarting","ExitCode":3},"Restart":"always","Project":null}
 {"ID":"ee","State":{"Status":"hibernating","Healthcheck":{"Status":""}},"Restart":"","Project":""}
 M now
@@ -279,6 +280,9 @@ M end
         assert!(!items[2].out_of_memory);
         assert_eq!(items[3].state_raw.as_deref(), Some("hibernating"));
         assert_eq!(items[3].health, None);
+        // Без ответа программы контейнер не считается удаляющим себя.
+        let removed: Vec<_> = items.iter().map(|item| item.auto_remove).collect();
+        assert_eq!(removed, [false, true, false, false]);
     }
 
     /// Без часов сервера время работы не выдумывается, а от спешащих оно не

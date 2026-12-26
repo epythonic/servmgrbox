@@ -254,6 +254,29 @@ mod live_tests {
             Ok(ContainerOutcome::Gone)
         );
 
+        // Работающий с той же отметкой виден заранее, а остановка его удаляет.
+        assert!(!web.auto_remove);
+        let brief = present(draft(&|it| {
+            it.name = "brief".to_string();
+            it.command = "sleep 600".to_string();
+            it.remove_on_exit = true;
+        }));
+        assert!(brief.auto_remove);
+        let act = |action| actions::run_container_action(&live.store, &id, "brief", action, None);
+        assert!(
+            matches!(act(ContainerAction::Restart), Ok(ContainerOutcome::Present { container }) if container.auto_remove)
+        );
+        assert!(!matches!(
+            act(ContainerAction::Stop).unwrap(),
+            ContainerOutcome::Unknown { .. }
+        ));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let gone = act(ContainerAction::Start).unwrap_err();
+        assert_eq!(
+            ContainerFailure::parse(&gone).unwrap().reason,
+            ContainerReason::NotFound
+        );
+
         // Длинный журнал приходит концом, а нехватка памяти названа.
         let chatty = present(draft(&|it| {
             it.name = "chatty".to_string();

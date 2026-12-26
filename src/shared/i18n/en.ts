@@ -486,6 +486,10 @@ export const en: Messages = {
     confirm: {
       stopTitle: "Stop the container?",
       stopText: "{name} will stop working until it is started again.",
+      stopRemoveTitle: "Stop and remove the container?",
+      stopRemoveText: "{name} was created to be removed when it exits. Stopping removes it together with the files it wrote inside itself and its unnamed volumes. It cannot be started again.",
+      stopRemoveStays: "Named volumes and the image stay.",
+      stopRemove: "Stop and remove",
       restartTitle: "Restart the container?",
       restartText: "{name} will stop and start again. It is not available in the meantime.",
       removeTitle: "Remove the container?",
@@ -540,6 +544,7 @@ export const en: Messages = {
     },
     restart: {
       no: "never",
+      removed: "never, removed when it exits",
       always: "always",
       unlessStopped: "always, unless stopped by hand",
       onFailure: "after an error",

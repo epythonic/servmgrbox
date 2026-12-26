@@ -2111,6 +2111,19 @@
     await calm();
     check("containers: a container stopped from outside is not in trouble", cell("web", "state") === "stopped, code 143" && actions() === "start remove" && page.count(at("notice")) === 0, cell("web", "state"));
 
+    // Созданный с `--rm`: вопрос говорит, что контейнер исчезнет, а не остановится до запуска.
+    server.containers.push({ name: "brief", image: "tool:1", autoRemove: true });
+    await page.click(at("refresh"));
+    await until(() => page.count(row("brief")) === 1, "the container that removes itself");
+    await pick("brief");
+    await press("stop");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the removal");
+    check("containers: stopping one that removes itself is called a removal", question().includes("brief was created to be removed") && question().includes("cannot be started again") && !question().includes("until it is started") && page.text('[data-shell="confirm-yes"]').includes("Stop and remove"), question());
+    await agree();
+    await until(() => page.count(row("brief")) === 0, "the container to disappear");
+    await calm();
+    check("containers: and afterwards it is said that it is gone", noticeText().includes("brief ended and removed itself") && page.attr(at("notice"), "role") !== "alert", noticeText());
+
     // Запустился и сразу завершился.
     await pick("job");
     server.next.run_container_action = () => server.outcome(server.containers.find((item) => item.name === "job"));

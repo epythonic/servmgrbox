@@ -28,7 +28,7 @@ let logins = 0;
 
 /** Контейнер, изменённый по `change`; идентификатор — его имя. */
 function container(name: string, change: Partial<Container> = {}): Container {
-  return { id: name, name, image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...change };
+  return { id: name, name, image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, autoRemove: false, project: null, ...change };
 }
 
 /** Сведения о контейнере. */
@@ -210,6 +210,26 @@ describe("container actions", () => {
     openConfirm.value?.answer(false);
     await done;
     expect(sent("run_container_action")).toBe(0);
+  });
+
+  it("call the stopping of one that removes itself a removal and tell that it is gone", async () => {
+    const brief = container("brief", { autoRemove: true });
+    const { runAction, openConfirm, list } = await withList(brief, container("web"));
+    void runAction("a", container("web"), "stop");
+    const ordinary = openConfirm.value;
+    expect([ordinary?.confirmLabel, ordinary?.text.join(" ")]).toEqual(["Остановить", expect.stringContaining("пока его не запустят снова")]);
+    ordinary?.answer(false);
+    void runAction("a", brief, "restart");
+    expect(openConfirm.value?.confirmLabel).toBe("Перезапустить");
+    openConfirm.value?.answer(false);
+    void runAction("a", brief, "stop");
+    expect(openConfirm.value?.confirmLabel).toBe("Остановить и удалить");
+    expect(openConfirm.value?.text.join(" ")).toMatch(/brief.*Остановка удалит его.*Запустить его снова не получится.*Именованные тома/u);
+    openConfirm.value?.answer(true);
+    await settle();
+    await answer("run_container_action", outcome(null));
+    await answer("list_containers", listing(container("web")));
+    expect(list()).toMatchObject({ items: [{ name: "web" }], notice: { failed: false, text: ["brief завершился и удалил себя."] } });
   });
 
   it("show the state the server reported and read the list again", async () => {

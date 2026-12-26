@@ -5,7 +5,7 @@ import { countServices, mergeProjects, parentOf, projectActions, projectState, s
 
 /** Контейнер, изменённый по `change`. */
 function container(change: Partial<Container> = {}): Container {
-  return { id: "1", name: "c", image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...change };
+  return { id: "1", name: "c", image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, autoRemove: false, project: null, ...change };
 }
 const stopped = container({ state: "exited", exitCode: 143 });
 const finished = container({ state: "exited", exitCode: 0 });
