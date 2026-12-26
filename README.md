@@ -228,6 +228,7 @@ servmgrbox/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window
 │   │   ├── ssh.rs            # connections, checking the host key, running commands
+│   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
 │   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
 │   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library

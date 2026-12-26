@@ -55,6 +55,17 @@ describe("operations", () => {
     expect(operations.value.results).toMatchObject([{ command: "signal_process", outcome: "interrupted", serverId: "a" }]);
   });
 
+  it("tells a failure inside the app in words, and the next command runs", async () => {
+    const { operations, runOperation } = await load();
+    tauri.invoke.mockRejectedValueOnce({ kind: "crashed", message: "The app failed inside the command" });
+    tauri.invoke.mockResolvedValueOnce("done");
+    const broken = runOperation("signal_process", { serverId: "a" });
+    const next = runOperation("signal_process", { serverId: "a" });
+    await expect(broken).rejects.toMatchObject({ kind: "crashed", message: "The app failed inside. What was done is unknown: check the state before you repeat it." });
+    await expect(next).resolves.toBe("done");
+    expect(operations.value.results.map(({ outcome, message }) => [outcome, message?.includes("check the state") ?? false])).toContainEqual(["failed", true]);
+  });
+
   it("puts the progress of a transfer on its operation", async () => {
     const { operations, runOperation, watchTransfers } = await load();
     await watchTransfers();

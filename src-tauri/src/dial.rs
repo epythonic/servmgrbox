@@ -166,17 +166,26 @@ fn connect_from(
     TcpStream::connect_timeout(address, timeout)
 }
 
+/// Каким путём приходят на сервер. Одного адреса мало: `localhost:22` за двумя
+/// промежуточными серверами — два разных компьютера, а сервер наказывает адрес,
+/// с которого к нему пришли.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Route {
+    /// Профиль промежуточного сервера; `None` при прямом подключении.
+    pub jump: Option<String>,
+    pub host: String,
+    pub port: u16,
+}
+
 /// Серверы, которые недавно отклонили вход из этого приложения, и когда.
-/// Сервер назван адресом и портом из профиля.
 #[derive(Default)]
-struct Rejections(HashMap<(String, u16), Instant>);
+struct Rejections(HashMap<Route, Instant>);
 
 impl Rejections {
     /// Запоминает исход входа: удачный стирает память об отклонённых.
-    fn note(&mut self, host: &str, port: u16, rejected: bool, now: Instant) {
+    fn note(&mut self, server: Route, rejected: bool, now: Instant) {
         self.0
             .retain(|_, at| now.saturating_duration_since(*at) < REJECTION_MEMORY);
-        let server = (host.to_string(), port);
         if rejected {
             self.0.insert(server, now);
         } else {
@@ -185,9 +194,9 @@ impl Rejections {
     }
 
     /// Отклонял ли сервер вход недавно.
-    fn recent(&self, host: &str, port: u16, now: Instant) -> bool {
+    fn recent(&self, server: &Route, now: Instant) -> bool {
         self.0
-            .get(&(host.to_string(), port))
+            .get(server)
             .is_some_and(|at| now.saturating_duration_since(*at) < REJECTION_MEMORY)
     }
 }
@@ -196,15 +205,15 @@ impl Rejections {
 static REJECTIONS: LazyLock<Mutex<Rejections>> = LazyLock::new(Mutex::default);
 
 /// Запоминает, отклонил ли сервер вход.
-pub(crate) fn note_login(host: &str, port: u16, rejected: bool) {
+pub(crate) fn note_login(server: Route, rejected: bool) {
     let mut rejections = REJECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    rejections.note(host, port, rejected, Instant::now());
+    rejections.note(server, rejected, Instant::now());
 }
 
 /// Отклонял ли этот сервер вход из приложения в последние десять минут.
-pub(crate) fn was_rejected_recently(host: &str, port: u16) -> bool {
+pub(crate) fn was_rejected_recently(server: Route) -> bool {
     let rejections = REJECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    rejections.recent(host, port, Instant::now())
+    rejections.recent(&server, Instant::now())
 }
 
 #[cfg(test)]
@@ -370,16 +379,29 @@ mod tests {
     }
 
     /// Отклонённый вход помнится десять минут или до удачного, и только у своего
-    /// сервера.
+    /// сервера: тот же адрес за другим промежуточным — другой компьютер.
     #[test]
     fn a_rejected_login_is_remembered_for_a_while() {
+        let route = |jump: Option<&str>, host: &str, port| Route {
+            jump: jump.map(str::to_string),
+            host: host.to_string(),
+            port,
+        };
+        let web = route(Some("gate-a"), "localhost", 22);
         let mut rejections = Rejections::default();
         let now = Instant::now();
-        rejections.note("web", 22, true, now);
-        assert!(rejections.recent("web", 22, now + Duration::from_secs(599)));
-        assert!(!rejections.recent("web", 22, now + Duration::from_secs(600)));
-        assert!(!rejections.recent("web", 2222, now) && !rejections.recent("db", 22, now));
-        rejections.note("web", 22, false, now);
-        assert!(!rejections.recent("web", 22, now));
+        rejections.note(web.clone(), true, now);
+        assert!(rejections.recent(&web, now + Duration::from_secs(599)));
+        assert!(!rejections.recent(&web, now + Duration::from_secs(600)));
+        for other in [
+            route(Some("gate-a"), "localhost", 2222),
+            route(Some("gate-a"), "db", 22),
+            route(Some("gate-b"), "localhost", 22),
+            route(None, "localhost", 22),
+        ] {
+            assert!(!rejections.recent(&other, now), "{other:?}");
+        }
+        rejections.note(web.clone(), false, now);
+        assert!(!rejections.recent(&web, now));
     }
 }

@@ -4,6 +4,7 @@ mod authorized_keys;
 mod cleanup;
 mod cleanup_failure;
 mod command_failure;
+mod command_guard;
 mod compose;
 mod compose_failure;
 mod compose_target;
@@ -12,6 +13,7 @@ mod container_items;
 mod container_runtime;
 mod container_usage;
 mod containers;
+mod crash;
 mod credential_failure;
 mod credentials;
 mod cron_failure;
@@ -123,6 +125,10 @@ pub(crate) enum AppError {
     UploadConflict {
         paths: Vec<String>,
         count: usize,
+    },
+    /// Внутри команды случилась паника. Что она успела сделать, неизвестно.
+    Crashed {
+        message: &'static str,
     },
     /// Операция отменена до того, как что-либо изменила на сервере.
     Cancelled {
@@ -360,37 +366,37 @@ fn get_startup_error(status: State<'_, StartupStatus>) -> Option<StartupError> {
 }
 
 /// Вкладки, открытые в прошлый раз.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_workspace(state: State<'_, AppState>) -> Result<WorkspaceState, AppError> {
     Ok(workspace::load(&state.store)?)
 }
 
 /// Сохраняет открытые вкладки, заменяя прежние.
-#[tauri::command(async)]
+#[tauri::command]
 fn save_workspace(state: State<'_, AppState>, workspace: WorkspaceState) -> Result<(), AppError> {
     Ok(workspace::save(&state.store, &workspace)?)
 }
 
 /// Настройки вида: язык, тема, масштаб, дерево.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, AppError> {
     Ok(workspace::load_settings(&state.store)?)
 }
 
 /// Сохраняет настройки вида, заменяя прежние.
-#[tauri::command(async)]
+#[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), AppError> {
     Ok(workspace::save_settings(&state.store, &settings)?)
 }
 
 /// Есть ли хранилище паролей и открыто ли оно.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_credential_status(state: State<'_, AppState>) -> CredentialStatus {
     state.store.credentials().status()
 }
 
 /// Открывает хранилище паролей или назначает мастер-пароль будущему.
-#[tauri::command(async)]
+#[tauri::command]
 fn unlock_credentials(
     state: State<'_, AppState>,
     master_password: String,
@@ -400,13 +406,13 @@ fn unlock_credentials(
 }
 
 /// Запирает хранилище паролей; открытые соединения работают дальше.
-#[tauri::command(async)]
+#[tauri::command]
 fn lock_credentials(state: State<'_, AppState>) -> CredentialStatus {
     state.store.credentials().lock()
 }
 
 /// Меняет мастер-пароль; соединений не касается.
-#[tauri::command(async)]
+#[tauri::command]
 fn change_master_password(
     state: State<'_, AppState>,
     current_password: String,
@@ -421,19 +427,19 @@ fn change_master_password(
 }
 
 /// Удаляет все сохранённые секреты. Подтверждение спрашивает интерфейс.
-#[tauri::command(async)]
+#[tauri::command]
 fn reset_credentials(state: State<'_, AppState>) -> Result<CredentialStatus, AppError> {
     Ok(state.store.credentials().reset()?)
 }
 
 /// Сохранённые серверы: избранные впереди, дальше по имени.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_servers(state: State<'_, AppState>) -> Result<Vec<ServerProfile>, AppError> {
     Ok(state.store.list_servers()?)
 }
 
 /// Ключи и записи `~/.ssh/config` для формы сервера. Только читает.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_ssh_sources() -> SshSources {
     let ssh_dir = ssh::expand_path("~/.ssh");
     SshSources {
@@ -443,20 +449,20 @@ fn read_ssh_sources() -> SshSources {
 }
 
 /// Что за файл указан закрытым ключом; содержимое в ответ не попадает.
-#[tauri::command(async)]
+#[tauri::command]
 fn inspect_private_key(path: String) -> KeyFileCheck {
     private_keys::inspect(&ssh::expand_path(&path))
 }
 
 /// Какие секреты сервера сохранены; `None`, если хранилище заперто.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_saved_secrets(state: State<'_, AppState>, server_id: String) -> Option<SavedSecrets> {
     state.store.credentials().saved(&server_id)
 }
 
 /// У каких серверов сохранение этого черновика закроет соединения. Ничего не
 /// меняет.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_server_change_effect(
     state: State<'_, AppState>,
     draft: ServerDraft,
@@ -465,7 +471,7 @@ fn get_server_change_effect(
 }
 
 /// У каких серверов соединения закроет удаление этого. Ничего не меняет.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_server_delete_effect(
     state: State<'_, AppState>,
     server_id: String,
@@ -475,7 +481,7 @@ fn get_server_delete_effect(
 
 /// Сохраняет сервер вместе с секретами и закрывает соединения, которые относились
 /// к прежним настройкам.
-#[tauri::command(async)]
+#[tauri::command]
 fn save_server(
     state: State<'_, AppState>,
     draft: ServerDraft,
@@ -487,7 +493,7 @@ fn save_server(
 
 /// Удаляет сервер, а затем закрывает его соединения и соединения тех, кто ходил
 /// через него.
-#[tauri::command(async)]
+#[tauri::command]
 fn delete_server(
     state: State<'_, AppState>,
     server_id: String,
@@ -509,7 +515,7 @@ fn close_server_activity(state: &AppState, server_ids: &[String]) -> Result<(), 
 }
 
 /// Задачи подключённого пользователя и системные задачи.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_cron_jobs(
     state: State<'_, AppState>,
     server_id: String,
@@ -540,7 +546,7 @@ fn forecast_cron_schedule(
 
 /// Добавляет или изменяет задачу в личном crontab пользователя. Остальные
 /// строки crontab не меняются; при расхождении с сервером ничего не пишется.
-#[tauri::command(async)]
+#[tauri::command]
 fn save_cron_job(
     state: State<'_, AppState>,
     server_id: String,
@@ -556,7 +562,7 @@ fn save_cron_job(
 }
 
 /// Включает, отключает или удаляет задачу в личном crontab пользователя.
-#[tauri::command(async)]
+#[tauri::command]
 fn run_cron_action(
     state: State<'_, AppState>,
     server_id: String,
@@ -574,7 +580,7 @@ fn run_cron_action(
 }
 
 /// Установленные пакеты, обновления и занятость менеджера.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_packages(
     state: State<'_, AppState>,
     server_id: String,
@@ -588,7 +594,7 @@ fn read_packages(
 }
 
 /// Пакеты репозиториев, в имени которых есть текст запроса.
-#[tauri::command(async)]
+#[tauri::command]
 fn search_packages(
     state: State<'_, AppState>,
     server_id: String,
@@ -604,7 +610,7 @@ fn search_packages(
 }
 
 /// Сведения о пакете.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_package(
     state: State<'_, AppState>,
     server_id: String,
@@ -620,7 +626,7 @@ fn read_package(
 }
 
 /// План изменения пакетов для вопроса; ничего не меняет.
-#[tauri::command(async)]
+#[tauri::command]
 fn plan_package_change(
     state: State<'_, AppState>,
     server_id: String,
@@ -636,7 +642,7 @@ fn plan_package_change(
 }
 
 /// Изменяет пакеты, если план сервера состоит из тех же строк, что `lines`.
-#[tauri::command(async)]
+#[tauri::command]
 fn run_package_change(
     state: State<'_, AppState>,
     server_id: String,
@@ -654,7 +660,7 @@ fn run_package_change(
 }
 
 /// Исход изменения, которого приложение не дождалось; только читает.
-#[tauri::command(async)]
+#[tauri::command]
 fn check_package_change(
     state: State<'_, AppState>,
     server_id: String,
@@ -672,7 +678,7 @@ fn check_package_change(
 }
 
 /// Обновляет на сервере списки репозиториев.
-#[tauri::command(async)]
+#[tauri::command]
 fn refresh_package_lists(
     state: State<'_, AppState>,
     server_id: String,
@@ -686,7 +692,7 @@ fn refresh_package_lists(
 }
 
 /// Пользователи и группы сервера.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_accounts(
     state: State<'_, AppState>,
     server_id: String,
@@ -700,7 +706,7 @@ fn read_accounts(
 }
 
 /// Может ли каждый пользователь войти; без root — «неизвестно» с причиной.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_account_logins(
     state: State<'_, AppState>,
     server_id: String,
@@ -720,7 +726,7 @@ fn check_new_account(input: NewAccount) -> Result<(), AppError> {
 }
 
 /// Создаёт пользователя; без пароля — со входом только по ключу.
-#[tauri::command(async)]
+#[tauri::command]
 fn create_account(
     state: State<'_, AppState>,
     server_id: String,
@@ -736,7 +742,7 @@ fn create_account(
 }
 
 /// Описывает, что удалится вместе с пользователем; ничего не меняет.
-#[tauri::command(async)]
+#[tauri::command]
 fn plan_account_removal(
     state: State<'_, AppState>,
     server_id: String,
@@ -753,7 +759,7 @@ fn plan_account_removal(
 
 /// Удаляет пользователя, если UID и каталог прежние; каталог стирает только с
 /// `erase_home`.
-#[tauri::command(async)]
+#[tauri::command]
 fn remove_account(
     state: State<'_, AppState>,
     server_id: String,
@@ -775,7 +781,7 @@ fn remove_account(
 }
 
 /// Закрывает пользователю вход или возвращает его.
-#[tauri::command(async)]
+#[tauri::command]
 fn set_account_lock(
     state: State<'_, AppState>,
     server_id: String,
@@ -795,7 +801,7 @@ fn set_account_lock(
 }
 
 /// Меняет пароль; пользователю соединения — только с `accept_own_password`.
-#[tauri::command(async)]
+#[tauri::command]
 fn set_account_password(
     state: State<'_, AppState>,
     server_id: String,
@@ -818,7 +824,7 @@ fn set_account_password(
 }
 
 /// Меняет оболочку, если сейчас она `expected`.
-#[tauri::command(async)]
+#[tauri::command]
 fn set_account_shell(
     state: State<'_, AppState>,
     server_id: String,
@@ -840,7 +846,7 @@ fn set_account_shell(
 }
 
 /// Заменяет дополнительные группы, если сейчас их ровно `expected`.
-#[tauri::command(async)]
+#[tauri::command]
 fn change_account_groups(
     state: State<'_, AppState>,
     server_id: String,
@@ -862,7 +868,7 @@ fn change_account_groups(
 }
 
 /// Создаёт обычную группу.
-#[tauri::command(async)]
+#[tauri::command]
 fn create_account_group(
     state: State<'_, AppState>,
     server_id: String,
@@ -878,7 +884,7 @@ fn create_account_group(
 }
 
 /// Удаляет группу, если её GID прежний.
-#[tauri::command(async)]
+#[tauri::command]
 fn delete_account_group(
     state: State<'_, AppState>,
     server_id: String,
@@ -896,7 +902,7 @@ fn delete_account_group(
 }
 
 /// Запущенные проекты Compose с состоянием служб.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_compose_projects(
     state: State<'_, AppState>,
     server_id: String,
@@ -910,7 +916,7 @@ fn list_compose_projects(
 }
 
 /// Файлы Compose на диске сервера.
-#[tauri::command(async)]
+#[tauri::command]
 fn find_compose_files(
     state: State<'_, AppState>,
     server_id: String,
@@ -924,7 +930,7 @@ fn find_compose_files(
 }
 
 /// Службы из файлов проекта Compose и что изменит их применение.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_compose_project(
     state: State<'_, AppState>,
     server_id: String,
@@ -940,7 +946,7 @@ fn read_compose_project(
 }
 
 /// Действие с проектом Compose или его службой; возвращает, чем оно кончилось.
-#[tauri::command(async)]
+#[tauri::command]
 fn run_compose_action(
     state: State<'_, AppState>,
     server_id: String,
@@ -957,7 +963,7 @@ fn run_compose_action(
 
 /// Файрвол сервера, его правила и то, открыт ли порт SSH-соединения. Без
 /// прав root отвечает, что состояние неизвестно, а не ошибкой.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_firewall(
     state: State<'_, AppState>,
     server_id: String,
@@ -972,7 +978,7 @@ fn read_firewall(
 
 /// План включения файрвола: порт SSH и правило, которое будет добавлено.
 /// На сервере ничего не меняет.
-#[tauri::command(async)]
+#[tauri::command]
 fn firewall_enable_plan(
     state: State<'_, AppState>,
     server_id: String,
@@ -994,7 +1000,7 @@ fn check_firewall_rule(rule: NewFirewallRule) -> Result<FirewallRuleCheck, AppEr
 
 /// Добавляет правило файрвола для порта. `accept_ssh_risk` — отдельное
 /// согласие на запрет порта текущего SSH-соединения.
-#[tauri::command(async)]
+#[tauri::command]
 fn add_firewall_rule(
     state: State<'_, AppState>,
     server_id: String,
@@ -1013,7 +1019,7 @@ fn add_firewall_rule(
 
 /// Удаляет правило файрвола по его тексту. `accept_ssh_risk` — отдельное
 /// согласие на удаление правила, которое держит открытым порт SSH.
-#[tauri::command(async)]
+#[tauri::command]
 fn remove_firewall_rule(
     state: State<'_, AppState>,
     server_id: String,
@@ -1032,7 +1038,7 @@ fn remove_firewall_rule(
 
 /// Включает файрвол с откатом по сроку. `expected_ssh_port` — порт из плана,
 /// который видел пользователь.
-#[tauri::command(async)]
+#[tauri::command]
 fn enable_firewall(
     state: State<'_, AppState>,
     server_id: String,
@@ -1048,7 +1054,7 @@ fn enable_firewall(
 }
 
 /// Выключает файрвол: все порты сервера становятся открытыми.
-#[tauri::command(async)]
+#[tauri::command]
 fn disable_firewall(
     state: State<'_, AppState>,
     server_id: String,
@@ -1064,7 +1070,7 @@ fn disable_firewall(
 /// Ключи подключённого пользователя и то, как их поймёт sshd. `settings` —
 /// настройки, прочитанные `read_key_settings`; без них о части ключей сказать
 /// нечего.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_authorized_keys(
     state: State<'_, AppState>,
     server_id: String,
@@ -1081,7 +1087,7 @@ fn list_authorized_keys(
 
 /// Настройки sshd для подключённого пользователя. Нужен root; без него ответ —
 /// «неизвестны» с причиной, а не ошибка.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_key_settings(
     state: State<'_, AppState>,
     server_id: String,
@@ -1101,7 +1107,7 @@ fn inspect_public_key(text: String) -> Result<KeyPreview, AppError> {
 }
 
 /// Добавляет ключ в файл подключённого пользователя.
-#[tauri::command(async)]
+#[tauri::command]
 fn add_authorized_key(
     state: State<'_, AppState>,
     server_id: String,
@@ -1118,7 +1124,7 @@ fn add_authorized_key(
 
 /// Удаляет ключ по идентификатору строки из списка. `accepted` — опасности, с
 /// которыми пользователь согласился; если их больше, ничего не пишется.
-#[tauri::command(async)]
+#[tauri::command]
 fn remove_authorized_key(
     state: State<'_, AppState>,
     server_id: String,
@@ -1138,7 +1144,7 @@ fn remove_authorized_key(
 }
 
 /// Какие исправления безопасности ждут и ставятся ли они сами.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_security_state(
     state: State<'_, AppState>,
     server_id: String,
@@ -1152,7 +1158,7 @@ fn get_security_state(
 }
 
 /// Какие программы работают с файлами, которые уже заменены обновлением.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_outdated_programs(
     state: State<'_, AppState>,
     server_id: String,
@@ -1166,7 +1172,7 @@ fn get_outdated_programs(
 }
 
 /// Включает или выключает автоматические обновления. Нужен root.
-#[tauri::command(async)]
+#[tauri::command]
 fn set_auto_updates(
     state: State<'_, AppState>,
     server_id: String,
@@ -1182,7 +1188,7 @@ fn set_auto_updates(
 }
 
 /// Что назначено на сервере, что ему помешает и нужна ли перезагрузка.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_power_state(
     state: State<'_, AppState>,
     server_id: String,
@@ -1196,7 +1202,7 @@ fn get_power_state(
 }
 
 /// Вернётся ли доступ к серверу после перезагрузки. Ничего не меняет, нужен root.
-#[tauri::command(async)]
+#[tauri::command]
 fn check_access_after_reboot(
     state: State<'_, AppState>,
     server_id: String,
@@ -1210,7 +1216,7 @@ fn check_access_after_reboot(
 }
 
 /// Назначает или сразу начинает перезагрузку или выключение сервера.
-#[tauri::command(async)]
+#[tauri::command]
 fn change_power(
     state: State<'_, AppState>,
     server_id: String,
@@ -1226,7 +1232,7 @@ fn change_power(
 }
 
 /// Отменяет назначенное, если на сервере всё ещё назначено `plan`.
-#[tauri::command(async)]
+#[tauri::command]
 fn cancel_power(
     state: State<'_, AppState>,
     server_id: String,
@@ -1242,7 +1248,7 @@ fn cancel_power(
 }
 
 /// Подключается к серверу отдельным соединением и читает признак загрузки.
-#[tauri::command(async)]
+#[tauri::command]
 fn probe_boot(
     state: State<'_, AppState>,
     server_id: String,
@@ -1256,7 +1262,7 @@ fn probe_boot(
 }
 
 /// Сколько места могут освободить готовые очистки.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_cleanup_sizes(
     state: State<'_, AppState>,
     server_id: String,
@@ -1270,7 +1276,7 @@ fn get_cleanup_sizes(
 }
 
 /// Выполняет готовую очистку и измеряет, что она освободила.
-#[tauri::command(async)]
+#[tauri::command]
 fn run_cleanup(
     state: State<'_, AppState>,
     server_id: String,
@@ -1286,7 +1292,7 @@ fn run_cleanup(
 }
 
 /// Сохранённые команды сервера вместе с общими для всех.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_saved_commands(
     state: State<'_, AppState>,
     server_id: String,
@@ -1295,7 +1301,7 @@ fn get_saved_commands(
 }
 
 /// Проверяет и сохраняет команду.
-#[tauri::command(async)]
+#[tauri::command]
 fn save_saved_command(
     state: State<'_, AppState>,
     input: SavedCommandInput,
@@ -1305,7 +1311,7 @@ fn save_saved_command(
 }
 
 /// Удаляет сохранённую команду. Идущий запуск не прерывается.
-#[tauri::command(async)]
+#[tauri::command]
 fn delete_saved_command(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
     Ok(state.store.delete_saved_command(&id)?)
 }
@@ -1319,7 +1325,7 @@ fn get_terminal_command(command: String, as_root: bool) -> Result<String, AppErr
 /// Выполняет на сервере текст команды, который видел пользователь, и отвечает,
 /// чем она закончилась. Вывод по ходу приходит событием `command-output`;
 /// отмена операции останавливает команду.
-#[tauri::command(async)]
+#[tauri::command]
 fn run_saved_command(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1342,7 +1348,7 @@ fn run_saved_command(
 }
 
 /// Сохранённые туннели сервера.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_tunnels(
     state: State<'_, AppState>,
     server_id: String,
@@ -1352,7 +1358,7 @@ fn get_tunnels(
 
 /// Состояния туннелей сервера. Дальше о переменах сообщает событие
 /// `tunnel-changed`.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_tunnel_states(
     state: State<'_, AppState>,
     server_id: String,
@@ -1362,7 +1368,7 @@ fn get_tunnel_states(
 
 /// Проверяет и сохраняет туннель. Работающий продолжает работать с прежними
 /// настройками, пока его не запустят снова.
-#[tauri::command(async)]
+#[tauri::command]
 fn save_tunnel(state: State<'_, AppState>, input: TunnelInput) -> Result<TunnelConfig, AppError> {
     let tunnel =
         tunnels::check(&input).map_err(|failure| AppError::TunnelFailed(Box::new(failure)))?;
@@ -1371,7 +1377,7 @@ fn save_tunnel(state: State<'_, AppState>, input: TunnelInput) -> Result<TunnelC
 }
 
 /// Останавливает туннель и удаляет его.
-#[tauri::command(async)]
+#[tauri::command]
 fn delete_tunnel(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
     tunnels::forget(&id)?;
     Ok(state.store.delete_tunnel(&id)?)
@@ -1379,7 +1385,7 @@ fn delete_tunnel(state: State<'_, AppState>, id: String) -> Result<(), AppError>
 
 /// Запускает туннель; работающий запускается заново. Отвечает, когда им можно
 /// пользоваться или стало ясно, что нельзя.
-#[tauri::command(async)]
+#[tauri::command]
 fn start_tunnel(
     state: State<'_, AppState>,
     id: String,
@@ -1394,12 +1400,12 @@ fn start_tunnel(
 }
 
 /// Останавливает туннель; отвечает, когда порт свободен.
-#[tauri::command(async)]
+#[tauri::command]
 fn stop_tunnel(id: String) -> Result<(), AppError> {
     Ok(tunnels::stop(&id)?)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 fn connect_server(
     state: State<'_, AppState>,
     server_id: String,
@@ -1412,7 +1418,7 @@ fn connect_server(
     )?)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 fn replace_host_key(
     state: State<'_, AppState>,
     server_id: String,
@@ -1429,7 +1435,7 @@ fn replace_host_key(
     )?)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 fn accept_host_key(
     state: State<'_, AppState>,
     server_id: String,
@@ -1447,7 +1453,7 @@ fn accept_host_key(
 }
 
 /// Обзор сервера одним ответом для экрана «Обзор».
-#[tauri::command(async)]
+#[tauri::command]
 fn get_overview(
     state: State<'_, AppState>,
     server_id: String,
@@ -1461,7 +1467,7 @@ fn get_overview(
 }
 
 /// Файловые системы сервера; каждая названа один раз.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_file_systems(
     state: State<'_, AppState>,
     server_id: String,
@@ -1476,7 +1482,7 @@ fn list_file_systems(
 
 /// Обходит папку сервера и называет самое большое в ней. Идёт минутами; отмена
 /// операции останавливает обход на сервере.
-#[tauri::command(async)]
+#[tauri::command]
 fn measure_folder(
     state: State<'_, AppState>,
     server_id: String,
@@ -1494,7 +1500,7 @@ fn measure_folder(
 }
 
 /// Место, занятое образами, контейнерами, томами и кэшем сборки.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_container_disk_usage(
     state: State<'_, AppState>,
     server_id: String,
@@ -1509,7 +1515,7 @@ fn get_container_disk_usage(
 
 /// Все процессы сервера. С `twice` счётчики процессора читаются дважды с паузой
 /// в полсекунды: нагрузку тогда видно сразу, без следующего чтения.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_processes(
     state: State<'_, AppState>,
     server_id: String,
@@ -1525,7 +1531,7 @@ fn list_processes(
 }
 
 /// Команда, папка и служба одного процесса.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_process(
     state: State<'_, AppState>,
     server_id: String,
@@ -1544,7 +1550,7 @@ fn read_process(
 
 /// Завершает процесс: просьбой TERM или, с `force`, силой KILL. Отвечает, чем
 /// это кончилось.
-#[tauri::command(async)]
+#[tauri::command]
 fn signal_process(
     state: State<'_, AppState>,
     server_id: String,
@@ -1566,7 +1572,7 @@ fn signal_process(
 
 /// Все службы systemd сервера с состоянием автозапуска, упавшие первыми.
 /// `keep` — экземпляры шаблонов, которые показать, даже если systemd их выгрузил.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_services(
     state: State<'_, AppState>,
     server_id: String,
@@ -1583,7 +1589,7 @@ fn list_services(
 
 /// Сведения об одной службе и последние строки её журнала. `whole_journal` — при
 /// нужде прочитать журнал от root.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_service(
     state: State<'_, AppState>,
     server_id: String,
@@ -1603,7 +1609,7 @@ fn read_service(
 /// Действие со службой от root. Возвращает её состояние после действия;
 /// остановить или выключить службу, через которую подключено приложение,
 /// можно только с `access_loss_accepted`.
-#[tauri::command(async)]
+#[tauri::command]
 fn run_service_action(
     state: State<'_, AppState>,
     server_id: String,
@@ -1623,7 +1629,7 @@ fn run_service_action(
 }
 
 /// Все контейнеры сервера с их состоянием.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_containers(
     state: State<'_, AppState>,
     server_id: String,
@@ -1638,7 +1644,7 @@ fn list_containers(
 }
 
 /// Нагрузка работающих контейнеров.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_container_load(
     state: State<'_, AppState>,
     server_id: String,
@@ -1653,7 +1659,7 @@ fn read_container_load(
 }
 
 /// Все образы сервера.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_images(
     state: State<'_, AppState>,
     server_id: String,
@@ -1668,7 +1674,7 @@ fn list_images(
 }
 
 /// Все тома сервера.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_volumes(
     state: State<'_, AppState>,
     server_id: String,
@@ -1683,7 +1689,7 @@ fn list_volumes(
 }
 
 /// Все сети контейнеров.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_networks(
     state: State<'_, AppState>,
     server_id: String,
@@ -1698,7 +1704,7 @@ fn list_networks(
 }
 
 /// Сведения о контейнере и последние строки его журнала.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_container(
     state: State<'_, AppState>,
     server_id: String,
@@ -1714,7 +1720,7 @@ fn read_container(
 }
 
 /// Полное описание ресурса, со значениями переменных окружения.
-#[tauri::command(async)]
+#[tauri::command]
 fn inspect_resource(
     state: State<'_, AppState>,
     server_id: String,
@@ -1732,7 +1738,7 @@ fn inspect_resource(
 }
 
 /// Действие с контейнером; возвращает, чем оно кончилось.
-#[tauri::command(async)]
+#[tauri::command]
 fn run_container_action(
     state: State<'_, AppState>,
     server_id: String,
@@ -1750,7 +1756,7 @@ fn run_container_action(
 }
 
 /// Создаёт и запускает контейнер; возвращает его состояние.
-#[tauri::command(async)]
+#[tauri::command]
 fn create_container(
     state: State<'_, AppState>,
     server_id: String,
@@ -1766,7 +1772,7 @@ fn create_container(
 }
 
 /// Скачивает образ.
-#[tauri::command(async)]
+#[tauri::command]
 fn pull_image(
     state: State<'_, AppState>,
     server_id: String,
@@ -1782,7 +1788,7 @@ fn pull_image(
 }
 
 /// Создаёт том или сеть.
-#[tauri::command(async)]
+#[tauri::command]
 fn create_container_resource(
     state: State<'_, AppState>,
     server_id: String,
@@ -1800,7 +1806,7 @@ fn create_container_resource(
 }
 
 /// Удаляет образ, том или сеть.
-#[tauri::command(async)]
+#[tauri::command]
 fn remove_container_resource(
     state: State<'_, AppState>,
     server_id: String,
@@ -1818,7 +1824,7 @@ fn remove_container_resource(
 }
 
 /// Готовит терминал внутри контейнера: ищет в нём оболочку. Ничего не меняет.
-#[tauri::command(async)]
+#[tauri::command]
 fn container_exec(
     state: State<'_, AppState>,
     server_id: String,
@@ -1834,7 +1840,7 @@ fn container_exec(
 }
 
 /// Файлы журналов из `/var/log`, свежие первыми.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_log_files(
     state: State<'_, AppState>,
     server_id: String,
@@ -1848,7 +1854,7 @@ fn get_log_files(
 }
 
 /// Начинает следить за журналом. Строки и конец приходят событиями.
-#[tauri::command(async)]
+#[tauri::command]
 fn start_log_stream(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1895,7 +1901,7 @@ fn close_log_stream(state: State<'_, AppState>, session_id: String) {
 }
 
 /// Открытые порты и соединения сервера. Root не нужен.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_sockets(
     state: State<'_, AppState>,
     server_id: String,
@@ -1910,7 +1916,7 @@ fn read_sockets(
 
 /// Программы открытых портов, прочитанные от root; без него — «неизвестно» с
 /// причиной.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_socket_owners(
     state: State<'_, AppState>,
     server_id: String,
@@ -1925,7 +1931,7 @@ fn read_socket_owners(
 
 /// Открывает текстовый файл сервера в редакторе: текст с LF, вид переводов
 /// строки и SHA-256 прочитанной версии для последующего сохранения.
-#[tauri::command(async)]
+#[tauri::command]
 fn read_remote_file(
     state: State<'_, AppState>,
     server_id: String,
@@ -1943,7 +1949,7 @@ fn read_remote_file(
 /// Сохраняет файл из редактора. `expected_sha256` — версия, которую читал
 /// редактор (`None`, если файла не было): при расхождении возвращается
 /// `Changed`, и файл на сервере остаётся нетронутым.
-#[tauri::command(async)]
+#[tauri::command]
 fn write_remote_file(
     state: State<'_, AppState>,
     server_id: String,
@@ -1965,7 +1971,7 @@ fn write_remote_file(
 }
 
 /// Страница папки сервера в запрошенном порядке, со счётом по всей папке.
-#[tauri::command(async)]
+#[tauri::command]
 fn list_remote_folder(
     state: State<'_, AppState>,
     server_id: String,
@@ -1981,7 +1987,7 @@ fn list_remote_folder(
 }
 
 /// Создаёт папку; занятое имя — отказ, существующее не меняется.
-#[tauri::command(async)]
+#[tauri::command]
 fn create_remote_folder(
     state: State<'_, AppState>,
     server_id: String,
@@ -1997,7 +2003,7 @@ fn create_remote_folder(
 }
 
 /// Создаёт пустой файл; занятое имя — отказ, существующее не меняется.
-#[tauri::command(async)]
+#[tauri::command]
 fn create_remote_file(
     state: State<'_, AppState>,
     server_id: String,
@@ -2013,7 +2019,7 @@ fn create_remote_file(
 }
 
 /// Меняет имя записи внутри её папки; занятое имя — отказ.
-#[tauri::command(async)]
+#[tauri::command]
 fn rename_remote_path(
     state: State<'_, AppState>,
     server_id: String,
@@ -2032,7 +2038,7 @@ fn rename_remote_path(
 
 /// Удаляет файлы и папки с содержимым. Необратимо; итог говорит, сколько
 /// удалено и на чём действие остановилось.
-#[tauri::command(async)]
+#[tauri::command]
 fn delete_remote_paths(
     state: State<'_, AppState>,
     server_id: String,
@@ -2049,7 +2055,7 @@ fn delete_remote_paths(
 
 /// Меняет права, владельца и группу записей; пустое значение — «не менять».
 /// Владелец меняется от root.
-#[tauri::command(async)]
+#[tauri::command]
 fn change_remote_access(
     state: State<'_, AppState>,
     server_id: String,
@@ -2079,7 +2085,7 @@ fn emit_transfer_progress(app: &AppHandle, progress: &TransferProgress) {
 /// Загружает локальный файл или папку в каталог сервера; папка ложится в
 /// подкаталог со своим именем. Без `overwrite` совпадающие файлы дают ошибку
 /// `uploadConflict`, и на сервер ничего не пишется.
-#[tauri::command(async)]
+#[tauri::command]
 fn upload_path(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2100,33 +2106,35 @@ fn upload_path(
     )?)
 }
 
-/// Скачивает файл или папку с сервера. Существующее локальное назначение не
-/// заменяется.
-#[tauri::command(async)]
+/// Скачивает файл или папку с сервера: `into_folder` значит, что `local_path` —
+/// папка, в которой появится запись со своим именем. Существующее локальное
+/// назначение не заменяется.
+#[tauri::command]
 fn download_path(
     app: AppHandle,
     state: State<'_, AppState>,
     server_id: String,
     remote_path: String,
     local_path: String,
+    into_folder: bool,
     operation_id: Option<String>,
 ) -> Result<TransferProgress, AppError> {
     Ok(file_transfer::download_path(
         &state.store,
         &server_id,
         &remote_path,
-        &local_path,
+        file_transfer::Destination::new(&local_path, into_folder),
         &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
     )?)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 fn cancel_operation(operation_id: String) -> Result<(), AppError> {
     Ok(ssh::cancel_operation(&operation_id)?)
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<(), AppError> {
     // Явное отключение закрывает и отдельные сеансы проброса портов этого
     // профиля. Описания туннелей остаются сохранёнными, их можно запустить снова.
@@ -2138,7 +2146,7 @@ fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<()
 
 /// Открывает терминал. Его вывод и конец приходят событиями `terminal-output` и
 /// `terminal-closed`.
-#[tauri::command(async)]
+#[tauri::command]
 fn start_terminal(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2197,7 +2205,7 @@ fn terminal_seen(state: State<'_, AppState>, session_id: String, size: usize) {
 }
 
 /// Что сейчас работает в терминале. Отвечает не позже чем через две секунды.
-#[tauri::command(async)]
+#[tauri::command]
 fn get_terminal_job(state: State<'_, AppState>, session_id: String) -> TerminalJob {
     terminal::job(&state.terminals, &session_id)
 }
@@ -2335,7 +2343,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(command_guard::guarded(tauri::generate_handler![
             get_startup_error,
             set_quit_label,
             get_workspace,
@@ -2465,7 +2473,7 @@ pub fn run() {
             terminal_seen,
             get_terminal_job,
             close_terminal
-        ])
+        ]))
         .run(tauri::generate_context!())
         .expect("error while running servmgrbox application");
 }

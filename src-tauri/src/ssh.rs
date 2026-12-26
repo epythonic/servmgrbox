@@ -1,5 +1,5 @@
 use crate::credentials::SecretKind;
-use crate::dial::{dial, note_login, was_rejected_recently, DialFailure, Entry};
+use crate::dial::{dial, note_login, was_rejected_recently, DialFailure, Entry, Route};
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
 use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
 use crate::server_files::ServerFiles;
@@ -286,7 +286,8 @@ impl<C> ConnectionCache<C> {
 
     /// Соединение сервера для этого назначения, если оно открыто с тем же
     /// профилем. Соединение с прежним профилем из кэша убирается: адрес или
-    /// вход изменились.
+    /// вход изменились. Убирается и то, работа с которым оборвалась паникой: в
+    /// каком оно состоянии, неизвестно.
     fn reusable(
         &mut self,
         server_id: &str,
@@ -297,7 +298,7 @@ impl<C> ConnectionCache<C> {
         if self
             .entries
             .get(&slot)
-            .is_some_and(|cached| cached.profile_key != profile_key)
+            .is_some_and(|cached| cached.profile_key != profile_key || cached.client.is_poisoned())
         {
             self.entries.remove(&slot);
         }
@@ -472,7 +473,7 @@ impl SshClient {
                 .is_some_and(|failure| failure.step == ConnectionStep::Authentication)
         });
         if rejected || login.is_ok() {
-            note_login(&profile.host, profile.port, rejected);
+            note_login(route_of(profile), rejected);
         }
         login?;
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
@@ -973,6 +974,15 @@ fn append_output(buffer: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) -> bo
     kept < chunk.len()
 }
 
+/// Каким путём приходят на сервер этого профиля.
+fn route_of(profile: &ServerProfile) -> Route {
+    Route {
+        jump: profile.jump_host_id.clone(),
+        host: profile.host.clone(),
+        port: profile.port,
+    }
+}
+
 /// Открывает соединение и согласует ключи; входа ещё нет. Вместе с сеансом
 /// отдаёт адрес, с которым соединён этот компьютер.
 fn open_session(
@@ -1009,10 +1019,7 @@ fn open_session(
     session.set_timeout(COMMAND_TIMEOUT.as_millis().min(u32::MAX as u128) as u32);
     prefer_known_key_types(&session, profile, store)?;
     session.handshake().map_err(|error| {
-        let step = handshake_failure_step(
-            error.code(),
-            was_rejected_recently(&profile.host, profile.port),
-        );
+        let step = handshake_failure_step(error.code(), was_rejected_recently(route_of(profile)));
         ConnectionFailure::new(step, profile, error.message()).into_error()
     })?;
     ensure_not_cancelled(cancellation)?;
@@ -2333,6 +2340,27 @@ mod tests {
         );
         assert!(cache.reusable("a", ConnectionUse::Screens, "new").is_none());
         assert!(cache.reusable("a", ConnectionUse::Screens, "old").is_none());
+    }
+
+    /// Соединение, работа с которым оборвалась паникой, больше не берут: иначе
+    /// сервер не отвечал бы до перезапуска приложения.
+    #[test]
+    fn a_connection_left_by_a_panic_is_not_reused() {
+        let mut cache = ConnectionCache::new();
+        let client = Arc::new(Mutex::new(1));
+        cache.remember("a", ConnectionUse::Screens, "key".into(), client.clone());
+        crate::crash::survive(|| {
+            let _held = client.lock().unwrap();
+            panic!("a test panic");
+        });
+        assert!(cache.reusable("a", ConnectionUse::Screens, "key").is_none());
+        cache.remember(
+            "a",
+            ConnectionUse::Screens,
+            "key".into(),
+            Arc::new(Mutex::new(2)),
+        );
+        assert!(cache.reusable("a", ConnectionUse::Screens, "key").is_some());
     }
 
     /// Отказавшее соединение убирается, только если его ещё не заменили.

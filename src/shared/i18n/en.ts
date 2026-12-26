@@ -309,7 +309,7 @@ export const en: Messages = {
       total: "{count} entry | {count} entries",
       hidden: "Hidden: {count}",
       truncated: "The folder is too large: the first {count} entries were read, and the order and the search cover only them.",
-      unnamed: "{count} entry is not shown: its name does not fit the system the app runs on. | {count} entries are not shown: their names do not fit the system the app runs on.",
+      unnamed: "{count} entry is not shown: its name is not UTF-8 or does not fit the system the app runs on. | {count} entries are not shown: their names are not UTF-8 or do not fit the system the app runs on.",
       dropHint: "Drop files or a folder here to upload to {path}",
     },
     problem: {
@@ -2863,6 +2863,7 @@ export const en: Messages = {
     },
   },
   operations: {
+    crashed: "The app failed inside. What was done is unknown: check the state before you repeat it.",
     serverMessage: "Message of the server",
     label: "Operations",
     idle: "No operations",

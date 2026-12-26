@@ -228,6 +228,7 @@ servmgrbox/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră
 │   │   ├── ssh.rs            # conexiuni, verificarea cheii serverului, executarea comenzilor
+│   │   ├── command_guard.rs  # granița din jurul comenzilor: o panică devine răspuns
 │   │   ├── dial.rs           # adresele serverului pe rând, portul local, memoria autentificărilor respinse
 │   │   ├── server_path.rs    # calea de pe server: aceeași pe orice sistem rulează aplicația
 │   │   ├── server_files.rs   # SFTP: singurul loc unde calea de pe server ajunge în bibliotecă

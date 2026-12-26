@@ -9,7 +9,8 @@ mod job;
 mod live_tests;
 mod session;
 
-use crate::models::{TerminalJob, TerminalRequest, TerminalResize, TerminalStarted};
+use crate::crash::{survive, CRASHED};
+use crate::models::{SessionEnd, TerminalJob, TerminalRequest, TerminalResize, TerminalStarted};
 use crate::ssh::{
     begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS, OPERATION_CANCELLED,
 };
@@ -144,7 +145,9 @@ fn open(
     );
     let (id, sessions) = (session_id.clone(), sessions.clone());
     thread::spawn(move || {
-        let end = wire.run(&emit);
+        let end = survive(|| wire.run(&emit)).unwrap_or_else(|| SessionEnd::Lost {
+            detail: CRASHED.to_string(),
+        });
         if let Ok(mut sessions) = sessions.lock() {
             sessions.remove(&id);
         }

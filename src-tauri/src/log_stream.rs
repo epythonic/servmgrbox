@@ -8,6 +8,7 @@
 #[cfg(test)]
 mod live_tests;
 
+use crate::crash::{survive, CRASHED};
 use crate::log_failure::{LogFailure, LogReason};
 use crate::logs;
 use crate::long_session::{exit_of, read_ready, Liveness, POLL_INTERVAL};
@@ -126,7 +127,12 @@ fn open(
         .insert(session_id.clone(), session);
     let (id, sessions) = (session_id.clone(), sessions.clone());
     thread::spawn(move || {
-        let end = follow(&mut channel, &closed, &ready, bytes, &emit);
+        let end =
+            survive(|| follow(&mut channel, &closed, &ready, bytes, &emit)).unwrap_or_else(|| {
+                SessionEnd::Lost {
+                    detail: CRASHED.to_string(),
+                }
+            });
         let _ = channel.close();
         // Конец соединения — конец ввода скрипта, даже если канал закрыть не вышло.
         drop(channel);

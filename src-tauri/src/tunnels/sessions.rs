@@ -8,6 +8,7 @@
 
 use super::pump::{abandon, SSH_WOULD_BLOCK};
 use super::{may_retry, End};
+use crate::crash::{survive, CRASHED};
 use crate::models::TunnelRefusalReason;
 use crate::ssh::{sanitize_remote_message, SshClient};
 use std::io::{ErrorKind, Read};
@@ -131,7 +132,9 @@ impl Link {
         });
         let tended = link.clone();
         thread::spawn(move || {
-            tended.tend();
+            if survive(|| tended.tend()).is_none() {
+                tended.lose(CRASHED);
+            }
             tended.tended.store(true, Ordering::SeqCst);
         });
         Ok(link)

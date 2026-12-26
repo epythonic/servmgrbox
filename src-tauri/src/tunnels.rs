@@ -15,6 +15,7 @@ mod socks;
 pub use self::check::check;
 
 use self::sessions::lock;
+use crate::crash::{survive, CRASHED};
 use crate::models::{
     TunnelConfig, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport, TunnelState,
 };
@@ -324,10 +325,16 @@ pub(crate) fn start(
     shared.change(|_| {});
     let (thread_shared, thread_store) = (shared.clone(), store.clone());
     thread::spawn(move || {
-        let result = match thread_shared.config.kind {
+        let result = survive(|| match thread_shared.config.kind {
             TunnelKind::Remote => remote::run(&thread_shared, &thread_store),
             TunnelKind::Local | TunnelKind::Socks => local::run(&thread_shared, &thread_store),
-        };
+        })
+        .unwrap_or_else(|| {
+            Err(End::Failed(TunnelFailure {
+                detail: CRASHED.to_string(),
+                ..TunnelFailure::new(TunnelReason::Other)
+            }))
+        });
         thread_shared.change(|progress| {
             progress.phase = match result {
                 // Причина сбоя, случившегося во время остановки, уже не нужна.

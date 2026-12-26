@@ -708,23 +708,60 @@ fn ensure_remote_directory(
     }
 }
 
+/// Куда скачивать.
+#[derive(Clone, Debug)]
+pub enum Destination {
+    /// Путь нового файла: пользователь назвал его сам. Скачиваемая папка
+    /// появляется внутри этого пути.
+    Exactly(PathBuf),
+    /// Каталог, в котором появится запись с именем источника.
+    Into(PathBuf),
+}
+
+impl Destination {
+    /// Назначение из ответа интерфейса.
+    pub fn new(path: &str, into_folder: bool) -> Self {
+        let path = resolve_local_path(path);
+        if into_folder {
+            Self::Into(path)
+        } else {
+            Self::Exactly(path)
+        }
+    }
+
+    /// Каталог, в котором появится скачанная папка.
+    fn folder(&self) -> &Path {
+        let (Self::Exactly(path) | Self::Into(path)) = self;
+        path
+    }
+
+    /// Путь скачанного файла. Имя с сервера становится местным только через
+    /// `local_file_name`: в Windows `a:b` ушло бы внутрь файла `a`.
+    fn file(&self, source: &ServerPath) -> Result<PathBuf, String> {
+        match self {
+            Self::Exactly(path) => Ok(path.clone()),
+            Self::Into(folder) => {
+                let name = source.file_name().unwrap_or_default();
+                Ok(folder.join(local_file_name(name, source)?))
+            }
+        }
+    }
+}
+
 /// Скачивает файл или папку с сервера.
 ///
-/// Для файла `local_target` — путь нового файла, для папки — каталог, в
-/// котором появится папка с именем источника. Существующее назначение не
-/// заменяется. Данные пишутся во временный файл или каталог рядом с
+/// Существующее назначение не заменяется. Данные пишутся во временный файл или каталог рядом с
 /// назначением и переименовываются в конце; при ошибке или отмене всё
 /// созданное убирается.
 pub fn download_path(
     store: &Store,
     server_id: &str,
     remote_source: &str,
-    local_target: &str,
+    destination: Destination,
     report: Report<'_>,
     operation_id: Option<&str>,
 ) -> Result<TransferProgress, String> {
     let remote_source = ServerPath::parse(remote_source)?;
-    let local_target = resolve_local_path(local_target);
     let mut transfer = Transfer::new("download", &remote_source.text(), report, operation_id);
     let result = with_long_work_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
@@ -732,7 +769,7 @@ pub fn download_path(
         download(
             &sftp,
             &remote_source,
-            &local_target,
+            &destination,
             &mut transfer,
             cancellation.as_ref(),
         )
@@ -770,7 +807,7 @@ impl Staging {
 fn download(
     sftp: &ServerFiles,
     remote_source: &ServerPath,
-    local_target: &Path,
+    target: &Destination,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
 ) -> Result<(), String> {
@@ -778,7 +815,7 @@ fn download(
     let result = download_staged(
         sftp,
         remote_source,
-        local_target,
+        target,
         transfer,
         &mut staging,
         cancellation,
@@ -793,7 +830,7 @@ fn download(
 fn download_staged(
     sftp: &ServerFiles,
     remote_source: &ServerPath,
-    local_target: &Path,
+    target: &Destination,
     transfer: &mut Transfer<'_>,
     staging: &mut Staging,
     cancellation: Cancellation<'_>,
@@ -806,6 +843,7 @@ fn download_staged(
     let (total_bytes, total_files) = remote_totals(sftp, remote_source, is_dir, cancellation)?;
     transfer.begin(total_bytes, total_files);
     if is_dir {
+        let local_target = target.folder();
         let name = match remote_source.file_name() {
             Some(name) => local_file_name(name, remote_source)?,
             None => OsString::from("root"),
@@ -826,6 +864,7 @@ fn download_staged(
         fs::rename(&directory, &destination)
             .map_err(|error| format!("Could not finish download: {error}"))
     } else {
+        let local_target = target.file(remote_source)?;
         if local_target.exists() {
             return Err(format!(
                 "The download destination already exists: {}",
@@ -840,7 +879,7 @@ fn download_staged(
             local_target.with_file_name(format!(".servmgrbox-download-{}.part", transfer.id));
         staging.file = Some(file.clone());
         download_file(sftp, remote_source, &file, transfer, cancellation)?;
-        fs::rename(&file, local_target)
+        fs::rename(&file, &local_target)
             .map_err(|error| format!("Could not finish download: {error}"))
     }
 }
@@ -1619,7 +1658,7 @@ mod live_tests {
     fn fetch(
         client: &mut SshClient,
         source: &str,
-        target: &Path,
+        target: Destination,
     ) -> Result<TransferProgress, String> {
         let report = |_: &TransferProgress| {};
         let mut transfer = Transfer::new("download", source, &report, None);
@@ -1627,11 +1666,29 @@ mod live_tests {
         let result = download(
             &sftp,
             &ServerPath::parse(source).unwrap(),
-            target,
+            &target,
             &mut transfer,
             None,
         );
         transfer.finish(result)
+    }
+
+    /// Имя скачанного файла строится из имени на сервере, и то, которого система
+    /// не создаст, — отказ, а не другой файл.
+    #[test]
+    fn a_downloaded_file_keeps_its_name_or_is_refused() {
+        let folder = PathBuf::from("dl");
+        let into = Destination::Into(folder.clone());
+        let path = |text: &str| ServerPath::parse(text).unwrap();
+        assert_eq!(into.file(&path("/srv/a.txt")), Ok(folder.join("a.txt")));
+        assert!(into.file(&path("/")).is_err());
+        for name in ["a:b", "report.", "nul"] {
+            let target = into.file(&path(&format!("/srv/{name}")));
+            assert_eq!(target.is_err(), cfg!(windows), "{name}");
+        }
+        // Имя, которое пользователь выбрал сам, не меняется.
+        let exact = Destination::Exactly(folder.join("mine"));
+        assert_eq!(exact.file(&path("/srv/a:b")), Ok(folder.join("mine")));
     }
 
     /// Имена всего, что лежит в локальном каталоге, по порядку.
@@ -1657,7 +1714,12 @@ mod live_tests {
         );
         let scratch = Scratch::new();
 
-        let folder = fetch(&mut client, &format!("{dir}/src"), &scratch.join("into")).unwrap();
+        let folder = fetch(
+            &mut client,
+            &format!("{dir}/src"),
+            Destination::Into(scratch.join("into")),
+        )
+        .unwrap();
 
         assert_eq!((folder.completed_files, folder.total_files), (2, 2));
         assert_eq!((folder.completed_bytes, folder.total_bytes), (9, 9));
@@ -1674,7 +1736,7 @@ mod live_tests {
         let file = fetch(
             &mut client,
             &format!("{dir}/src/a.txt"),
-            &scratch.join("files/one.txt"),
+            Destination::Exactly(scratch.join("files/one.txt")),
         )
         .unwrap();
 
@@ -1684,6 +1746,15 @@ mod live_tests {
             fs::read_to_string(scratch.join("files/one.txt")).unwrap(),
             "alpha"
         );
+
+        // Файл среди нескольких записей появляется в папке под своим именем.
+        fetch(
+            &mut client,
+            &format!("{dir}/src/a.txt"),
+            Destination::Into(scratch.join("files")),
+        )
+        .unwrap();
+        assert_eq!(local_names(&scratch.join("files")), ["a.txt", "one.txt"]);
     }
 
     /// Существующее назначение не заменяется, а отменённое скачивание убирает
@@ -1700,7 +1771,12 @@ mod live_tests {
         let scratch = Scratch::new();
         let existing = scratch.file("mine.txt", "mine");
 
-        let refused = fetch(&mut client, &format!("{dir}/src/a.txt"), &existing).unwrap_err();
+        let refused = fetch(
+            &mut client,
+            &format!("{dir}/src/a.txt"),
+            Destination::Exactly(existing.clone()),
+        )
+        .unwrap_err();
 
         assert!(refused.contains("already exists"), "{refused}");
         assert_eq!(fs::read_to_string(&existing).unwrap(), "mine");
@@ -1718,7 +1794,7 @@ mod live_tests {
         let result = download(
             &sftp,
             &ServerPath::parse(&format!("{dir}/src")).unwrap(),
-            &scratch.join("new/deep"),
+            &Destination::Into(scratch.join("new/deep")),
             &mut transfer,
             Some(&cancelled),
         );

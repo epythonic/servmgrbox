@@ -54,6 +54,7 @@ Current state:
 | --- | --- |
 | `lib.rs` | Tauri commands, `AppError`, the window |
 | `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`), command execution, `quote_shell` |
+| `command_guard.rs`, `crash.rs` | the border around the commands: a command runs off the window thread, and a panic inside it becomes the answer `crashed`; `survive`, which catches a panic of a long session |
 | `dial.rs` | the connection before SSH: the addresses of a name one by one, the port of this computer, the memory of rejected logins (`was_rejected_recently`) |
 | `server_path.rs`, `server_files.rs` | a path on the server (`ServerPath`: bytes, only `/` divides it) and SFTP around it (`ServerFiles`), the only place where it becomes a `std::path::Path` |
 | `window_place.rs` | the size and the place of the window at the start |
@@ -109,7 +110,7 @@ Rules:
 
 - One section is one module named after what it does (`firewall.rs`, `packages.rs`).
 - Code that several sections need goes one layer down (`container_runtime.rs`, `ssh.rs`, `process_group.rs`, `file_systems.rs`), not into another section.
-- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`.
+- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`. It is declared `#[tauri::command]`, never `async`: an async one would run past `command_guard.rs`, and its panic would leave the interface waiting for ever. A command whose order matters (the input of a terminal) or that touches the menu is named in `IMMEDIATE` there.
 - Layers: command → section module → `container_runtime.rs` → `sudo.rs` / `remote_write.rs` → `ssh.rs`. Section modules do not depend on each other or on Tauri.
 - Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
 - Scripts that run on the server live as separate files in `scripts/` and are included with `include_str!`, not assembled in Rust strings.
@@ -156,7 +157,7 @@ src/
 The app runs commands on other people's servers, often as root. A mistake here costs access to a server or the data on it.
 
 - Any value that ends up in a shell command goes through `quote_shell` from `ssh.rs`. Building a command by concatenating raw strings is forbidden.
-- A path on a server is a `ServerPath`, never a `std::path::Path`: on Windows `/etc` is not absolute there and `join` puts a backslash. The SFTP library turns `\` into `/` on Windows and panics on a name that is not UTF-8, so such a name is refused (`UnsupportedName`) or skipped with a count, never sent changed. A name from the server becomes a local file only through `local_name`.
+- A path on a server is a `ServerPath`, never a `std::path::Path`: on Windows `/etc` is not absolute there and `join` puts a backslash. The SFTP library turns `\` into `/` on Windows and panics on a name that is not UTF-8, so such a name is refused (`UnsupportedName`) or skipped with a count, never sent changed. A name that is not UTF-8 is counted, not listed, on every system: the interface knows a path only as text. A name from the server becomes a local file only through `local_name`, so the interface passes the folder and never joins a local path itself.
 - A check of the access goes to the address of the open connection (`connect_again`), not to the name: a rule that closed IPv6 alone would pass a check over IPv4. A rejected login never leads to the next address.
 - Files on a server are replaced only through `remote_write.rs`: upload to a temporary file, then check and swap in a single script. A file only root may change goes through `replace_as_root` there: the same check and swap, the content comes through stdin. The "delete, then rename" scheme is forbidden.
 - An action that can cut off access or erase data (firewall, `authorized_keys`, users, `sshd_config`, cron, deletion) requires confirmation and a check of preconditions before it runs.

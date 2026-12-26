@@ -61,6 +61,8 @@ const probeSlotOf = (serverId: string): string => `power-probe:${serverId}`;
 const pause = (delayMs: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, delayMs); });
 /** Отклонил ли сервер вход. */
 const isRejected = (error: unknown): boolean => connectionFailureOf(error)?.step === "authentication";
+/** Не принимает ли сервер на время соединений с этого компьютера. Вход при этом не пробовали, и пауза пройдёт сама. */
+const isPenalized = (error: unknown): boolean => connectionFailureOf(error)?.step === "penalized";
 
 /** Чем назвать неизвестный исход в списке операций. */
 function judge(answer: PowerOutcome): Judgement | null {
@@ -266,10 +268,11 @@ export const usePower = defineStore("power", () => {
         rejected = 0;
       } catch (error) {
         if (!wanted()) return;
-        rejected = isRejected(error) ? rejected + 1 : 0;
+        if (isPenalized(error)) wait = rejectedPauseMs;
+        else rejected = isRejected(error) ? rejected + 1 : 0;
         if (rejected) wait = rejectedPauseMs;
         // Вход отклонён снова и снова или отказались отвечать на вопрос: дальше решает пользователь.
-        if ((!isRejected(error) || rejected > rejectedRetries) && endSessionAfter(serverId, error)) return;
+        if (!isPenalized(error) && (!isRejected(error) || rejected > rejectedRetries) && endSessionAfter(serverId, error)) return;
         if (error instanceof OperationCancelledError) return;
       }
       if (Date.now() - since > waitLimitMs) {
@@ -300,7 +303,7 @@ export const usePower = defineStore("power", () => {
         say(serverId, [i18n.global.t("maintenance.power.outcome.same")], false);
       }
     } catch (error) {
-      if (!current() || endSessionAfter(serverId, error) || error instanceof OperationCancelledError) return;
+      if (!current() || (!isPenalized(error) && endSessionAfter(serverId, error)) || error instanceof OperationCancelledError) return;
       patchDeparture(serverId, { silence: error });
     } finally {
       if (current()) patchDeparture(serverId, { checking: false });

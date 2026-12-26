@@ -11,8 +11,8 @@ import process from "node:process";
 
 const root = process.argv[2] ?? ".";
 
-/** Читает файл проекта. */
-const read = (path) => readFileSync(join(root, path), "utf8");
+/** Читает файл проекта. Git в Windows мог поставить свои окончания строк. */
+const read = (path) => readFileSync(join(root, path), "utf8").replace(/\r\n/gu, "\n");
 /** Первое совпадение с выражением или пустая строка. */
 const find = (text, pattern) => pattern.exec(text)?.[1] ?? "";
 

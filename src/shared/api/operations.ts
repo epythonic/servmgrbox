@@ -94,11 +94,26 @@ function describeError(error: unknown): string {
   return command.coded ? joined(t(command.key), command.detail) : command.detail;
 }
 
+/** Сбой внутри приложения (`AppError::Crashed`) словами языка интерфейса; остальные ошибки как есть. */
+function inWords(error: unknown): unknown {
+  const crashed = typeof error === "object" && error !== null && "kind" in error && error.kind === "crashed";
+  return crashed ? { kind: "crashed", message: i18n.global.t("operations.crashed") } : error;
+}
+
+/** Вызывает команду бэкенда. */
+async function call<T>(command: string, args?: CommandArguments): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error) {
+    throw inWords(error);
+  }
+}
+
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */
 export const operations = shallowRef<OperationsView>({ active: [], results: [] });
 
 const queue = createOperationQueue({
-  execute: <T>(command: string, args: CommandArguments, serverId: string | undefined, wanted: () => boolean) => gate.attempt(() => invoke<T>(command, args), serverId, wanted),
+  execute: <T>(command: string, args: CommandArguments, serverId: string | undefined, wanted: () => boolean) => gate.attempt(() => call<T>(command, args), serverId, wanted),
   // Отмена — просьба: чем операция закончилась, скажет её собственный ответ.
   requestCancel: (operationId) => { void invoke("cancel_operation", { operationId }).catch(() => undefined); },
   describe: describeError,
@@ -121,7 +136,7 @@ export function runOperation<T>(command: string, args?: CommandArguments, option
  * сохранение профиля), но тоже может потребовать мастер-пароль.
  */
 export function runLocal<T>(command: string, args?: CommandArguments): Promise<T> {
-  return gate.attempt(() => invoke<T>(command, args), serverOf(args));
+  return gate.attempt(() => call<T>(command, args), serverOf(args));
 }
 
 /** Отменяет операцию: ожидающая не начнётся, идущую бэкенд остановит, если ещё может. */

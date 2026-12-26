@@ -84,7 +84,8 @@ function render(items) {
 
 const text = render([...crates(), ...modules()]);
 if (process.argv.includes("--check")) {
-  if (!existsSync(target) || readFileSync(target, "utf8") !== text) {
+  // Git в Windows мог поставить свои окончания строк.
+  if (!existsSync(target) || readFileSync(target, "utf8").replace(/\r\n/gu, "\n") !== text) {
     console.error(`${target} is out of date: run node scripts/release/licenses.js`);
     process.exit(1);
   }

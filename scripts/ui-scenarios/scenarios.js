@@ -1229,6 +1229,11 @@
     await page.click('[data-shell="connect"]');
     await until(() => reason().includes("не отвечает"), "the server that does not answer");
     check("connection: a silent server is named with its address and port", reason() === "Сервер «Other» не отвечает по адресу localhost:2222", reason());
+    // Сервер закрывает соединения сразу после отклонённого входа: сказано о паузе и о том, что делать.
+    page.fake.next.connect_server = () => { throw page.fake.connectionFailure("penalized", "s2", "Connection reset by peer"); };
+    await page.click('[data-shell="connect"]');
+    await until(() => reason().includes("сразу закрывает"), "the server that refuses this computer for a time");
+    check("connection: a server that refuses this computer for a time says so and what to do", reason().includes("Сервер «Other» сразу закрывает соединения") && reason().includes("подождите несколько минут") && page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === "Connection reset by peer", reason());
     page.fake.next.connect_server = () => { throw page.fake.connectionFailure("authentication", "s1", "denied", "Other"); };
     await page.click('[data-shell="connect"]');
     await until(() => reason().includes("Test"), "the failure on the bastion");
@@ -1693,6 +1698,12 @@
     await until(() => page.count(at("notice")) === 1 && server.busy() === 0, "the outcome of the deletion");
     check("files: a deletion that stopped says how far it got and where", noticeText().includes("1 of 3") && noticeText().includes("/srv/Beta") && noticeText().includes("may be partly deleted") && page.attr(at("notice"), "role") === "alert" && page.count(row("alpha")) === 0 && page.count(row("Beta")) === 1, noticeText());
     check("files: what was deleted leaves the selection, the rest stays selected", page.text(at("selected")) === "Entries selected: 2", page.text(at("selected")));
+    // Имя, которое система приложения не передаст точно: действие не начато, и путь назван.
+    server.next.delete_remote_paths = () => ({ done: 0, total: 2, skipped: [], stopped: server.fileFailure("unsupportedName", "/srv/a\\b", "") });
+    await page.click('[data-files-action="delete"]');
+    await page.click('[data-shell="confirm-yes"]');
+    await until(() => noticeText().includes("a\\b") && server.busy() === 0, "the refusal of a name that does not fit");
+    check("files: a name that does not fit this system is refused before the action, with its path", noticeText().includes("does not fit the system the app runs on") && noticeText().includes("was not started") && page.attr(at("notice"), "role") === "alert", noticeText());
     await page.click('[data-shell="operations"]');
     check("files: the list of operations does not call a partial deletion a success", page.texts("[data-result]").some((line) => line.includes("1 of 3")), page.texts("[data-result]").join(" | "));
     await page.click('[data-shell="clear-results"]');
@@ -1753,7 +1764,7 @@
     const many = server.argsOf("download_path").slice(one.length).map((args) => `${args.remotePath}>${args.localPath}`).sort();
     check("files: a closed 'save as' window downloads nothing", cancelled === 0);
     check("files: one file is saved where the user said", one.length === 1 && one[0].remotePath === "/srv/notes.txt" && one[0].localPath === "/local/saved.txt", JSON.stringify(one));
-    check("files: several entries go into one local folder, a folder as itself", many.join(" ") === "/srv/Beta>/local/dl /srv/notes.txt>/local/dl/notes.txt", many.join(" "));
+    check("files: several entries go into one local folder, where the backend names them", many.join(" ") === "/srv/Beta>/local/dl /srv/notes.txt>/local/dl" && one[0].intoFolder === false && server.argsOf("download_path").slice(one.length).every(({ intoFolder }) => intoFolder), many.join(" "));
     server.picked = null;
 
     // Две вкладки: у каждого сервера своя папка, выбор и порядок.

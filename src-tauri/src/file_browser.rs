@@ -73,6 +73,26 @@ fn delete_remote(
     }
 }
 
+/// Проверяет до удаления, что каждое имя внутри дойдёт до сервера точно. Ничего
+/// не меняет.
+///
+/// Нужна там, где имён, которые не передать, хватает: в Windows. Иначе удаление
+/// остановилось бы на таком имени, когда соседи уже стёрты.
+fn check_names(
+    sftp: &ServerFiles,
+    path: &ServerPath,
+    cancellation: Option<&Arc<AtomicBool>>,
+) -> Result<(), FileFailure> {
+    ensure_not_cancelled(cancellation).map_err(|error| FileFailure::from_error(error, path))?;
+    let failed = |error: ssh2::Error| FileFailure::from_sftp(&error, path);
+    if is_directory(sftp.lstat(path).map_err(failed)?.perm) {
+        for (child, _) in sftp.read_folder(path).map_err(failed)? {
+            check_names(sftp, &child, cancellation)?;
+        }
+    }
+    Ok(())
+}
+
 /// Больше записей из одной папки не читается: дальше список помечается
 /// неполным.
 const FOLDER_READ_LIMIT: usize = 50_000;
@@ -92,13 +112,12 @@ fn entry_kind(perm: Option<u32>) -> EntryKind {
 
 /// Запись папки по её свойствам. Имена владельцев и цель ссылки добавляются
 /// позже и только записям отдаваемой страницы.
-fn folder_entry(folder: &ServerPath, name: &[u8], stat: &FileStat) -> FolderEntry {
-    let name = String::from_utf8_lossy(name).into_owned();
+fn folder_entry(folder: &ServerPath, name: &str, stat: &FileStat) -> FolderEntry {
     let kind = entry_kind(stat.perm);
     FolderEntry {
-        path: folder.join(&name).text().into_owned(),
+        path: folder.join(name).text().into_owned(),
         hidden: name.starts_with('.'),
-        name,
+        name: name.to_string(),
         kind,
         // Размер папки — служебное число файловой системы, а не её объём.
         size_bytes: stat.size.filter(|_| kind != EntryKind::Directory),
@@ -280,7 +299,13 @@ pub fn list_folder(
                 truncated = true;
                 break;
             }
-            entries.push(folder_entry(&path, &name, &stat));
+            // Интерфейс знает имя только текстом. С заменёнными знаками действие
+            // попало бы на другую запись.
+            let Ok(name) = std::str::from_utf8(&name) else {
+                unnamed += 1;
+                continue;
+            };
+            entries.push(folder_entry(&path, name, &stat));
         }
         let mut arranged = arrange(entries, request);
         if !arranged.items.is_empty() {
@@ -486,6 +511,9 @@ pub fn delete_paths(
         // узнать, сколько удалено и на чём действие остановилось.
         client.mark_committed();
         Ok(batch(&paths, |path| {
+            if cfg!(windows) {
+                check_names(&sftp, path, cancellation.as_ref())?;
+            }
             delete_remote(&sftp, path, cancellation.as_ref()).map(|()| true)
         }))
     })
@@ -804,7 +832,7 @@ mod tests {
                 atime: None,
                 mtime: Some(7),
             };
-            let entry = folder_entry(&ServerPath::new("/srv"), b".my file ", &stat);
+            let entry = folder_entry(&ServerPath::new("/srv"), ".my file ", &stat);
             assert_eq!(
                 (entry.name.as_str(), entry.path.as_str()),
                 (".my file ", "/srv/.my file ")
@@ -826,7 +854,7 @@ mod tests {
             atime: None,
             mtime: None,
         };
-        let entry = folder_entry(&ServerPath::new("/"), b"su", &special);
+        let entry = folder_entry(&ServerPath::new("/"), "su", &special);
         assert_eq!((entry.mode, entry.path.as_str()), (Some(0o4755), "/su"));
     }
 
@@ -1005,6 +1033,9 @@ mod live_tests {
         let slash = ServerPath::parse(&format!("{dir}/data/a\\b")).unwrap();
         delete_remote(&sftp, &slash, None).unwrap();
         assert!(sftp.lstat(&folder.join("a").join("b")).is_ok());
+        // Проверка имён обходит всю папку и ничего не трогает.
+        check_names(&sftp, &folder, None).unwrap();
+        assert!(sftp.lstat(&folder.join("a").join("b")).is_ok());
         delete_remote(&sftp, &folder, None).unwrap();
         drop(sftp);
         assert_eq!(sh(&mut client, &format!("ls -A '{dir}'")), "keep");
@@ -1129,6 +1160,18 @@ mod live_tests {
             (found("file").size_bytes, found("closed").mode),
             (Some(6), Some(0o700))
         );
+
+        // Имя не из текста с заменёнными знаками назвало бы другую запись:
+        // такая не показана, а посчитана. Её сосед с таким именем на месте.
+        assert_eq!(page.unnamed, 0);
+        sh(
+            &mut client,
+            &format!("touch \"{dir}/sub/$(printf 'caf\\351')\" \"{dir}/sub/$(printf 'caf\\357\\277\\275')\""),
+        );
+        let odd = folder(&live, &id, &format!("{dir}/sub")).unwrap();
+        assert_eq!((odd.unnamed, odd.total), (1, 1));
+        assert_eq!(odd.items[0].name, "caf\u{fffd}");
+        sh(&mut client, &format!("rm '{dir}/sub/'*"));
 
         // Папка открывается и по пути через ссылку.
         assert_eq!(

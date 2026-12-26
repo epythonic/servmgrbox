@@ -8,7 +8,7 @@ use crate::models::{
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -80,9 +80,11 @@ impl Store {
     /// занято, остальные обращения к базе ждут: держать его во время работы с
     /// сервером нельзя.
     pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.connection
+        Ok(self
+            .connection
             .lock()
-            .map_err(|_| "servmgrbox database lock was poisoned".to_string())
+            // Незаконченную транзакцию паника откатила: база цела.
+            .unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Хранилище секретов. Соединение с базой берут раньше него, а не позже:
@@ -419,6 +421,29 @@ pub(crate) mod tests {
     /// Сохраняет сервер и возвращает то, что записано.
     pub(crate) fn save(store: &Store, draft: &ServerDraft) -> ServerProfile {
         crate::servers::save(store, draft).unwrap().server
+    }
+
+    /// Паника во время изменения откатывает его и не запирает базу.
+    #[test]
+    fn a_panic_leaves_the_database_usable_and_unchanged() {
+        let temp = TempStore::new();
+        crate::crash::survive(|| {
+            let mut connection = temp.store.connection().unwrap();
+            let change = connection.transaction().unwrap();
+            change
+                .execute_batch("CREATE TABLE unfinished (id)")
+                .unwrap();
+            panic!("a test panic");
+        });
+        let connection = temp.store.connection().unwrap();
+        let left: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'unfinished'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// Туннели, записанные прежними версиями, читаются, а незнакомый вид не

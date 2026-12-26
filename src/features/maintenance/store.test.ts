@@ -17,6 +17,8 @@ const startedAt = 1_800_000_000_000;
 const plan: PowerPlan = { kind: "reboot", word: "reboot", atMicros: 1_000_600_000_000, message: "" };
 const lost = { kind: "connectionFailed", step: "refused", server: "a", host: "a", port: 22, detail: "", target: null, message: "refused" };
 const rejected = { ...lost, step: "authentication", message: "rejected" };
+/** Сервер на время не принимает соединений с этого компьютера. */
+const penalized = { ...lost, step: "penalized", message: "closes connections" };
 const sizes: CleanupSizes = { gap: null, journalBytes: 900, manager: "apt", packagesBytes: 50, containers: { program: "docker", images: 2, buildCache: "5MB" }, containersClosed: false, containersDetail: "" };
 
 /** Состояние сервера с этими отличиями. */
@@ -133,6 +135,28 @@ describe("a reboot", () => {
     await vi.advanceTimersByTimeAsync(120_000);
     expect(sent("probe_boot")).toBe(3);
     expect(sessionOf("a")).toMatchObject({ state: "failed" });
+  });
+
+  it("is waited for while it refuses this computer for a time", async () => {
+    const { leave, view, sessionOf, store } = await setup();
+    await leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    waiting("probe_boot").fail(rejected);
+    // Пауза после отклонённого входа не отказ во входе: она пройдёт сама.
+    for (let turn = 0; turn < 4; turn += 1) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      waiting("probe_boot").fail(penalized);
+      await settle();
+    }
+    expect(sessionOf("a")?.state).toBe("connected");
+    expect(view().departure?.phase).toBe("waiting");
+    store.stopWaiting("a");
+    const checking = store.check("a");
+    await settle();
+    waiting("probe_boot").fail(penalized);
+    await checking;
+    expect(sessionOf("a")?.state).toBe("connected");
+    expect(view().departure).toMatchObject({ phase: "stopped", silence: penalized });
   });
 
   it("is not waited for forever, and the server is not called dead", async () => {

@@ -170,10 +170,11 @@ describe("file transfers", () => {
     local.pickFolder.mockResolvedValueOnce("/local/dl");
     await downloadEntries("a", [entry("notes.txt"), entry("alpha", "directory")]);
     await settle();
-    expect(argsOf("download_path").map((args) => [args.remotePath, args.localPath])).toEqual([
-      ["/srv/notes.txt", "/local/saved.txt"],
-      ["/srv/notes.txt", "/local/dl/notes.txt"],
-      ["/srv/alpha", "/local/dl"],
+    expect(argsOf("download_path").map((args) => [args.remotePath, args.localPath, args.intoFolder])).toEqual([
+      ["/srv/notes.txt", "/local/saved.txt", false],
+      // Имя в папке строит бэкенд: он знает, какое имя система примет.
+      ["/srv/notes.txt", "/local/dl", true],
+      ["/srv/alpha", "/local/dl", true],
     ]);
   });
 
