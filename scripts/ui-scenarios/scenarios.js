@@ -4187,14 +4187,14 @@
     // перерисовка раздела сразу после него не должна его стереть.
     server.next.start_terminal = async ({ request }) => {
       await until(() => page.count(".xterm-rows") === 1, "the empty terminal");
-      server.emit("terminal-output", { sessionId: request.sessionId, data: "[sudo] password for ops: " });
+      server.emit("terminal-output", { sessionId: request.sessionId, data: "[sudo] password for ops: ", size: 24 });
       return { sessionId: request.sessionId };
     };
     await page.click(at("terminal"));
     await until(() => page.count('[data-section="terminal"][aria-selected=true]') === 1 && server.argsOf("start_terminal").length > 0, "the terminal");
     await pause(400);
     check("commands: the first output of the terminal survives its redrawing", page.text(".xterm-rows").includes("password for ops"), JSON.stringify(page.text(".xterm-rows").trim().slice(0, 80)));
-    server.emit("terminal-closed", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, data: "Remote command finished" });
+    server.emit("terminal-closed", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, end: { kind: "exited", status: 0 } });
     await pause(100);
     check("commands: a finished command is not run again by one button of the terminal", page.text(".terminal-meta").includes("Command session closed") && page.count('[data-action="reconnect-terminal"]') === 0, page.text(".terminal-meta"));
     check("commands: the terminal gets the same text", server.argsOf("start_terminal").at(-1).request.command === "df -i", JSON.stringify(server.argsOf("start_terminal").at(-1)));

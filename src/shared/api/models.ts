@@ -931,6 +931,42 @@ export interface TerminalEvent {
   data: string;
 }
 
+/** Вывод терминала. `size` возвращается бэкенду, когда вывод показан. */
+export interface TerminalOutput {
+  sessionId: string;
+  data: string;
+  size: number;
+}
+
+/** Чем закончился терминал; без `status` программу убил сигнал или код не пришёл. */
+export type TerminalEnd =
+  | { kind: "exited"; status: number | null }
+  | { kind: "lost"; detail: string }
+  | { kind: "closed" };
+
+/** Событие о конце терминала. */
+export interface TerminalClosed {
+  sessionId: string;
+  end: TerminalEnd;
+}
+
+/** Что сейчас работает в терминале; `unknown` — узнать не удалось. */
+export type TerminalJob =
+  | { state: "idle" }
+  | { state: "running"; name: string | null }
+  | { state: "unknown" };
+
+/** Почему терминал не открыт или не принял ввод. */
+export type TerminalReason = "refused" | "notStarted" | "gone" | "inputFull";
+
+/** Отказ терминала. */
+export interface TerminalFailure {
+  kind: "terminalFailed";
+  reason: TerminalReason;
+  /** Слова сервера как есть. */
+  detail: string;
+}
+
 export interface LogStreamStarted {
   sessionId: string;
   serverId: string;

@@ -941,6 +941,7 @@
     close_log_stream: () => null,
     terminal_input: () => null,
     terminal_resize: () => null,
+    terminal_seen: () => null,
     list_cron_jobs: () => structuredClone(fake.cron),
     // Как настоящий бэкенд: строка с новым содержимым получает новый идентификатор, а прежний ничего не находит.
     save_cron_job: ({ input }) => {

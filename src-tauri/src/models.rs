@@ -1155,6 +1155,7 @@ pub struct LogStreamEvent {
     pub data: String,
 }
 
+/// Просьба открыть терминал.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalRequest {
@@ -1162,9 +1163,11 @@ pub struct TerminalRequest {
     pub server_id: String,
     pub cols: u32,
     pub rows: u32,
+    /// Команда вместо оболочки.
     pub command: Option<String>,
 }
 
+/// Терминал открыт.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalStarted {
@@ -1172,6 +1175,7 @@ pub struct TerminalStarted {
     pub server_id: String,
 }
 
+/// Новый размер экрана терминала, знакомест.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalResize {
@@ -1180,11 +1184,46 @@ pub struct TerminalResize {
     pub rows: u32,
 }
 
+/// Вывод терминала. `size` интерфейс возвращает, когда показал его.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TerminalEvent {
+pub struct TerminalOutput {
     pub session_id: String,
     pub data: String,
+    pub size: usize,
+}
+
+/// Чем закончился терминал.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum TerminalEnd {
+    /// Оболочка или команда закончилась; без кода, если он не пришёл или
+    /// программу убил сигнал.
+    Exited { status: Option<i32> },
+    /// Связь потеряна: что стало с программой, неизвестно.
+    Lost { detail: String },
+    /// Закрыт приложением.
+    Closed,
+}
+
+/// Событие о конце терминала.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalClosed {
+    pub session_id: String,
+    pub end: TerminalEnd,
+}
+
+/// Что сейчас работает в терминале.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum TerminalJob {
+    /// Ждёт только оболочка: закрытие ничего не оборвёт.
+    Idle,
+    /// Работает программа; имени нет, если сервер его не назвал.
+    Running { name: Option<String> },
+    /// Узнать не удалось.
+    Unknown,
 }
 
 /// Работает ли программа cron.

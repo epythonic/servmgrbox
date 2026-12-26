@@ -24,7 +24,10 @@ import type {
   ServerProfile,
   ServerSaveResult,
   SshConfigEntry,
+  TerminalClosed,
+  TerminalEnd,
   TerminalEvent,
+  TerminalOutput,
   LogStreamStarted,
   TerminalStarted,
   TerminalTab,
@@ -1500,6 +1503,13 @@ function mountTerminal(): void {
   terminal.focus();
 }
 
+/** Чем закончился терминал, словами старого экрана. */
+function terminalEndText(end: TerminalEnd): string {
+  if (end.kind === "lost") return `SSH connection lost: ${end.detail}`;
+  if (end.kind === "exited" && end.status) return `Remote command exited with status ${String(end.status)}`;
+  return "Remote shell exited";
+}
+
 async function installEventListeners(): Promise<void> {
   terminalUnlisteners.push(await listen<TerminalEvent>("log-stream-output", (event) => {
     if (logsViewer.streamId === event.payload.sessionId) appendLogOutput(logsViewer, event.payload.data);
@@ -1512,19 +1522,21 @@ async function installEventListeners(): Promise<void> {
     viewer.status = "stopped";
     render();
   }));
-  terminalUnlisteners.push(await listen<TerminalEvent>("terminal-output", (event) => {
+  terminalUnlisteners.push(await listen<TerminalOutput>("terminal-output", (event) => {
     const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);
     if (!tab) return;
     tab.buffer = `${tab.buffer}${event.payload.data}`.slice(-200_000);
     // Показан может быть ещё терминал прежней вкладки: новый возьмёт вывод из `buffer`.
     if (tab.id === terminalMountTabId) writeTerminal(event.payload.data);
+    // Без подтверждения бэкенд перестал бы читать терминал.
+    void invoke("terminal_seen", { sessionId: event.payload.sessionId, size: event.payload.size }).catch(() => undefined);
   }));
-  terminalUnlisteners.push(await listen<TerminalEvent>("terminal-closed", (event) => {
+  terminalUnlisteners.push(await listen<TerminalClosed>("terminal-closed", (event) => {
     const tab = terminalTabs.find((item) => item.sessionId === event.payload.sessionId);
     if (tab) {
       captureMountedTerminal();
       tab.closed = true;
-      tab.buffer += `\r\n[${event.payload.data}]\r\n`;
+      tab.buffer += `\r\n[${terminalEndText(event.payload.end)}]\r\n`;
       if (tab.serverId === activeServerId && tab.id === activeTerminalTabId) {
         terminalMountTabId = null;
         render();

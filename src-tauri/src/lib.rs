@@ -29,6 +29,7 @@ mod key_failure;
 mod known_hosts;
 mod log_stream;
 mod logs;
+mod long_session;
 mod migrations;
 mod models;
 mod overview;
@@ -54,6 +55,7 @@ mod ssh_config_check;
 mod storage;
 mod sudo;
 mod terminal;
+mod terminal_failure;
 mod tunnel_failure;
 mod tunnels;
 mod utf8_stream;
@@ -70,7 +72,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Runtime, State,
     WebviewWindow,
 };
-use terminal::TerminalSessions;
+use terminal::{TerminalSessions, TerminalSignal};
 use zeroize::Zeroizing;
 
 /// Ошибка, которая уходит в интерфейс через границу Tauri IPC. Управление
@@ -157,6 +159,8 @@ pub(crate) enum AppError {
     /// Настройка автоматических обновлений не изменена; причину назначило
     /// приложение.
     SecurityFailed(security_failure::SecurityFailure),
+    /// Терминал не открыт или не принял ввод; причину назначило приложение.
+    TerminalFailed(terminal_failure::TerminalFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -239,6 +243,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = security_failure::SecurityFailure::parse(&value) {
             return AppError::SecurityFailed(failure);
+        }
+        if let Some(failure) = terminal_failure::TerminalFailure::parse(&value) {
+            return AppError::TerminalFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -2100,6 +2107,8 @@ fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<()
     Ok(ssh::disconnect_server(&server_id)?)
 }
 
+/// Открывает терминал. Его вывод и конец приходят событиями `terminal-output` и
+/// `terminal-closed`.
 #[tauri::command(async)]
 fn start_terminal(
     app: AppHandle,
@@ -2107,15 +2116,36 @@ fn start_terminal(
     request: TerminalRequest,
     operation_id: Option<String>,
 ) -> Result<TerminalStarted, AppError> {
+    let session_id = request.session_id.clone();
     Ok(terminal::start(
-        app,
-        state.store.clone(),
-        state.terminals.clone(),
-        request,
+        &state.store,
+        &state.terminals,
+        &request,
         operation_id.as_deref(),
+        move |signal| emit_terminal(&app, &session_id, signal),
     )?)
 }
 
+/// Передаёт интерфейсу вывод или конец терминала.
+fn emit_terminal(app: &AppHandle, session_id: &str, signal: TerminalSignal) {
+    let session_id = session_id.to_string();
+    // Окна, которому отправлять, может уже не быть.
+    let _ = match signal {
+        TerminalSignal::Output { data, size } => app.emit(
+            "terminal-output",
+            TerminalOutput {
+                session_id,
+                data,
+                size,
+            },
+        ),
+        TerminalSignal::Ended(end) => {
+            app.emit("terminal-closed", TerminalClosed { session_id, end })
+        }
+    };
+}
+
+/// Отправляет ввод программе в терминале.
 #[tauri::command]
 fn terminal_input(
     state: State<'_, AppState>,
@@ -2125,14 +2155,28 @@ fn terminal_input(
     Ok(terminal::input(&state.terminals, &session_id, data)?)
 }
 
+/// Сообщает программе в терминале новый размер экрана.
 #[tauri::command]
 fn terminal_resize(state: State<'_, AppState>, request: TerminalResize) -> Result<(), AppError> {
-    Ok(terminal::resize(&state.terminals, request)?)
+    Ok(terminal::resize(&state.terminals, &request)?)
 }
 
+/// Интерфейс показал столько байт вывода: терминал может читать дальше.
 #[tauri::command]
-fn close_terminal(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
-    Ok(terminal::close(&state.terminals, &session_id)?)
+fn terminal_seen(state: State<'_, AppState>, session_id: String, size: usize) {
+    terminal::seen(&state.terminals, &session_id, size);
+}
+
+/// Что сейчас работает в терминале. Отвечает не позже чем через две секунды.
+#[tauri::command(async)]
+fn get_terminal_job(state: State<'_, AppState>, session_id: String) -> TerminalJob {
+    terminal::job(&state.terminals, &session_id)
+}
+
+/// Закрывает терминал вместе с тем, что в нём работает.
+#[tauri::command]
+fn close_terminal(state: State<'_, AppState>, session_id: String) {
+    terminal::close(&state.terminals, &session_id);
 }
 
 fn scan_ssh_material() -> Result<(Vec<SshKey>, Vec<SshConfigEntry>), String> {
@@ -2630,6 +2674,8 @@ pub fn run() {
             start_terminal,
             terminal_input,
             terminal_resize,
+            terminal_seen,
+            get_terminal_job,
             close_terminal
         ])
         .run(tauri::generate_context!())
