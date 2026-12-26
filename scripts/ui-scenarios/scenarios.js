@@ -5610,7 +5610,120 @@
     page.close();
   }
 
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios];
+  /** Сводка серверов в их списке: нынешнее, прошлое, неизвестное и смена адреса. */
+  async function summaryScenarios() {
+    const page = await openFrame("summary", '[data-server-open="s1"]');
+    const { fake: server } = page;
+    const row = (id, rest = "") => `[data-server="${id}"] ${rest}`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const item = (id, name) => flat(row(id, `[data-summary-item="${name}"]`));
+    const state = (id) => page.attr(row(id, "[data-summary]"), "data-summary");
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const list = async () => { if (!page.count("[data-server]")) await page.click('[data-shell="server-list"]'); };
+    const recheck = async () => { await page.click('[data-shell="problems"]'); await page.click('[data-problems="check"]'); await calm(); await page.click('[data-problems="close"]'); };
+    /** Текст, который собирают из элементов с этими идентификаторами. */
+    const referred = (id, name) => page.find(`[data-server-open="${id}"]`).getAttribute(name).split(" ").map((target) => page.window.document.getElementById(target)?.textContent ?? "").join(" ").replace(/\s+/g, " ").trim();
+    const order = () => page.attrs("[data-server]", "data-server").join();
+    const system = server.signals.s1.system;
+
+    // До подключений: прошлое с временем, неизвестное без нулей, и никто не подключается сам.
+    check("summary: the past is shown with its time", state("s2") === "past" && item("s2", "time").startsWith("As of Dec 20, 2026") && item("s2", "memory").startsWith("Memory 61%") && item("s2", "disk").startsWith("Disk /var 93%") && item("s2", "load").startsWith("Load 0.25 on 2 cores"), flat(row("s2")));
+    check("summary: the past tells the problems but not the uptime", item("s2", "problems") === "Attention: 1 problem" && page.count(row("s2", '[data-summary-item="uptime"]')) === 0);
+    check("summary: a past problem is not counted by the button", page.count('[data-problems="count"]') === 0 && page.attr('[data-shell="problems"]', "aria-label") === "Problems");
+    check("summary: a server that was never read has no values", page.count(row("s3", "[data-summary]")) === 0 && !/\d%/.test(flat(row("s3"))), flat(row("s3")));
+    check("summary: the list connects to nobody", server.argsOf("connect_server").length === 0 && server.argsOf("read_problem_signals").length === 0);
+    check("summary: the button is named by the server and described by the summary", referred("s2", "aria-labelledby").includes("root@localhost:2222") && !referred("s2", "aria-labelledby").includes("Memory") && referred("s2", "aria-describedby").includes("Memory 61%"), referred("s2", "aria-labelledby"));
+
+    // Подключённый сервер: сначала ждём, потом величины и запись с адресом.
+    const before = order();
+    let answer;
+    server.next.read_problem_signals = () => new Promise((resolve) => { answer = resolve; });
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the first server");
+    await until(() => answer, "the first check");
+    await list();
+    check("summary: before the first answer the row says that it is being read", state("s1") === "waiting" && flat(row("s1", "[data-summary]")) === "Reading the state…", flat(row("s1")));
+    answer({ part: "system", memory: { usedBytes: 3, freeBytes: 5, totalBytes: 8, percent: 37.5 }, load: 0.5, cores: 4, uptimeSeconds: 90000, services: { status: "known", names: [] }, ...system });
+    await calm();
+    check("summary: a connected server shows its values of now", state("s1") === "now" && item("s1", "memory").startsWith("Memory 38%") && item("s1", "load").startsWith("Load 0.50 on 4 cores") && item("s1", "uptime").startsWith("Up 1 day 1 hour") && page.count(row("s1", '[data-summary-item="time"]')) === 0, flat(row("s1")));
+    check("summary: the fullest disk is named, a long path keeps its end", item("s1", "disk").includes("postgresql 78%") && item("s1", "disk").includes("…") && page.attr(row("s1", '[data-summary-item="disk"]'), "title") === "/srv/projects/customers/archive/postgresql", item("s1", "disk"));
+    check("summary: it is saved with the address", JSON.stringify(server.argsOf("save_server_summary").at(-1).address) === JSON.stringify({ host: "localhost", port: 2221, jumpHostId: null }) && server.summaries.length === 2, JSON.stringify(server.argsOf("save_server_summary").at(-1)));
+    check("summary: the order of the servers stays", order() === before, order());
+
+    // Чего сервер не сообщил, то названо неизвестным; величина с проблемой отмечена.
+    Object.assign(system, { memory: null, cores: null });
+    system.disks[1].space.percent = 97;
+    await recheck();
+    check("summary: the unknown is called unknown", item("s1", "memory").startsWith("Memory no data") && item("s1", "load").replace(".", "") === "Load 050." , `${item("s1", "memory")} / ${item("s1", "load")}`);
+    check("summary: a value with a problem is marked and the level is a word", page.attr(row("s1", '[data-summary-item="disk"] [data-problem-mark]'), "data-problem-mark") === "critical" && page.count(row("s1", '[data-summary-item="memory"] [data-problem-mark]')) === 0 && item("s1", "problems") === "Critical: 1 problem", item("s1", "problems"));
+
+    // Неудачная проверка: величины остались, но уже не нынешние.
+    server.next.read_problem_signals = () => { throw { kind: "message", message: "the server is silent" }; };
+    await recheck();
+    check("summary: after a failed check the values get their time", state("s1") === "past" && item("s1", "time").startsWith("As of ") && item("s1", "disk").includes("97%"), flat(row("s1")));
+    await recheck();
+    check("summary: a check that succeeded takes the time away", state("s1") === "now");
+
+    // Наименьшее окно и длинный путь: ничего не выходит за край.
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await pause(200);
+    const outside = [...page.window.document.querySelectorAll("[data-server] *")].filter((element) => element.getBoundingClientRect().right > page.rect("[data-server]").right + 1 && !element.closest(".visually-hidden"));
+    check("summary: in the smallest window the values and the actions are inside", outside.length === 0 && page.window.document.documentElement.scrollWidth <= 640 && page.rect(row("s1", '[data-server-action="delete"]')).right <= 640, outside.map((element) => element.className).join());
+    Object.assign(page.window.frameElement.style, { width: "1100px", height: "700px" });
+
+    // Отключение: то же самое, но прошлое.
+    await page.click('[data-tab="s1"]');
+    await page.click('.side-bar .server-button');
+    await page.click('[data-menu-item="disconnect"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the connect card after disconnecting");
+    await list();
+    check("summary: a disconnected server keeps the last known, without the uptime and the mark", state("s1") === "past" && item("s1", "disk").includes("97%") && page.count(row("s1", '[data-summary-item="uptime"]')) === 0 && page.count(row("s1", "[data-problem-mark]")) === 0 && item("s1", "problems") === "Critical: 1 problem", flat(row("s1")));
+
+    // Имя сводку не трогает, а за новым адресом может быть другая машина.
+    const edit = async (id, name, value) => {
+      await page.click(row(id, '[data-server-action="edit"]'));
+      await calm();
+      await page.fill(`[data-server-field="${name}"]`, value);
+      await page.click('[data-server-form="save"]');
+      await calm();
+      await list();
+    };
+    await edit("s2", "name", "Renamed");
+    check("summary: a new name keeps the summary", flat(row("s2")).includes("Renamed") && state("s2") === "past", flat(row("s2")));
+    await edit("s2", "host", "elsewhere");
+    check("summary: a new address forgets it, the neighbour keeps its own", page.count(row("s2", "[data-summary]")) === 0 && state("s1") === "past", flat(row("s2")));
+
+    // База не записывает: об этом сказано, а величины обновляются.
+    server.next.save_server_summary = () => { throw { kind: "message", message: "disk I/O error" }; };
+    Object.assign(system, { memory: undefined, cores: 4 });
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the first server again");
+    await calm();
+    await list();
+    check("summary: a failed save is told and does not stop the list", page.window.document.body.textContent.includes("disk I/O error") && state("s1") === "now", flat(row("s1")));
+    page.close();
+
+    // Длинный список: обновление величин не двигает ни строки, ни прокрутку.
+    const many = await openFrame("manyServers", '[data-tab="s1"]');
+    await many.click('[data-tab="s1"]');
+    await many.click('[data-shell="connect"]');
+    await until(() => many.count('[data-tab="s1"] .status-dot.connected') === 1, "the server of the long list");
+    await many.click('[data-shell="server-list"]');
+    await until(() => many.fake.busy() === 0, "the checks of the long list");
+    const scroller = [...many.window.document.querySelectorAll("*")].find((element) => element.contains(many.find("[data-server]")) && element.scrollHeight > element.clientHeight + 50 && ["auto", "scroll"].includes(many.window.getComputedStyle(element).overflowY));
+    scroller.scrollTop = 400;
+    const rows = many.attrs("[data-server]", "data-server").join();
+    const top = many.rect('[data-server="s20"]').top;
+    many.fake.signals.s1.system.disks[0].space.percent = 50;
+    await many.click('[data-shell="problems"]');
+    await many.click('[data-problems="check"]');
+    await until(() => many.fake.busy() === 0, "the second check of the long list");
+    await many.click('[data-problems="close"]');
+    check("summary: an update moves neither the order nor the scroll of a long list", many.count("[data-server]") === 30 && many.attrs("[data-server]", "data-server").join() === rows && scroller.scrollTop === 400 && many.rect('[data-server="s20"]').top === top && many.text('[data-server="s1"] [data-summary-item="disk"]').replace(/\s+/g, " ").includes("50"), `${scroller.scrollTop} ${top} ${many.rect('[data-server="s20"]').top}`);
+    many.close();
+  }
+
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios, summaryScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

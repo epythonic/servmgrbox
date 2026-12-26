@@ -7,7 +7,9 @@
 import { computed, onBeforeUnmount, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import NewsStack from "@/features/problems/NewsStack.vue";
+import ServerSummary from "@/features/problems/ServerSummary.vue";
 import { useProblems } from "@/features/problems/store";
+import { useSummaries } from "@/features/problems/summaries";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
 import ServerDialog from "@/features/servers/ServerDialog.vue";
 import ServerList from "@/features/servers/ServerList.vue";
@@ -45,6 +47,7 @@ import { screens } from "./screens";
 import { shortcutFor } from "./shortcuts";
 import SideBar from "./SideBar.vue";
 import StartupErrorScreen from "./StartupErrorScreen.vue";
+import { useSummaryWatch } from "./summary-watch";
 import { useWorkspace } from "./workspace";
 
 const { t, locale } = useI18n();
@@ -54,6 +57,7 @@ const dock = useDock();
 const servers = useServers();
 const { titleOf, serverName } = useOperationTexts();
 const { checkAll } = useProblemWatch();
+useSummaryWatch();
 
 const startupError = shallowRef<StartupError | null>(null);
 /** Сбой запуска, который бэкенд не предусмотрел. */
@@ -122,6 +126,7 @@ async function start(): Promise<void> {
     await onCloseRequested(mayClose);
     await servers.load();
     await useProblems().load();
+    await useSummaries().load();
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);
@@ -201,7 +206,9 @@ onBeforeUnmount(() => {
             <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
             <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</p>
             <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="servers.openForm('edit', workspace.active.serverId)" />
-            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" />
+            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer">
+              <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
+            </ServerList>
           </template>
           <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
             <strong>{{ t("servers.failure.list") }}</strong>

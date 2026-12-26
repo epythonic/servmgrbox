@@ -85,6 +85,7 @@ fn parse_system(output: &str, mark: &str) -> Result<SystemSignals, String> {
             .parse()
             .ok()
             .filter(|cores| *cores > 0),
+        uptime_seconds: parse_uptime(first("uptime")),
         disks: file_systems::parse(lines("disks"))
             .into_iter()
             // Файлы в памяти занимают её, а не диск.
@@ -92,6 +93,12 @@ fn parse_system(output: &str, mark: &str) -> Result<SystemSignals, String> {
             .collect(),
         services: failed_services(&parts),
     })
+}
+
+/// Время работы в целых секундах: первое число `/proc/uptime`.
+fn parse_uptime(line: &str) -> Option<u64> {
+    let whole = line.split_whitespace().next()?.split('.').next()?;
+    whole.parse().ok()
 }
 
 /// Службы в сбое. Нет ни одной из двух частей — на сервере нет systemd.
@@ -208,7 +215,7 @@ mod tests {
     use crate::models::{RebootNeed, SecurityAnswer};
 
     /// Ответ Debian: одна упавшая служба, полный по inode диск и tmpfs.
-    const DEBIAN: &str = "M memory\nMemTotal: 1000 kB\nMemAvailable: 40 kB\nM load\n0.10 9.00 3.00 1/200 5\nM cores\n4\nM services\nzz-failed.service loaded failed failed Test service\n● old.service not-found failed failed old.service\n\nM disks\nmount\t8:1\text4\t/dev/sda1\t/\t/\t\nspace\t8:1\t1000\t400\t600\ninodes\t8:1\t100\t97\nmount\t0:5\ttmpfs\ttmpfs\t/\t/run\t\nspace\t0:5\t10\t10\t0\nM end\n";
+    const DEBIAN: &str = "M memory\nMemTotal: 1000 kB\nMemAvailable: 40 kB\nM load\n0.10 9.00 3.00 1/200 5\nM uptime\n28639.56 91150.70\nM cores\n4\nM services\nzz-failed.service loaded failed failed Test service\n● old.service not-found failed failed old.service\n\nM disks\nmount\t8:1\text4\t/dev/sda1\t/\t/\t\nspace\t8:1\t1000\t400\t600\ninodes\t8:1\t100\t97\nmount\t0:5\ttmpfs\ttmpfs\t/\t/run\t\nspace\t0:5\t10\t10\t0\nM end\n";
 
     /// Факты прочитаны, а файлы в памяти диском не названы.
     #[test]
@@ -216,6 +223,7 @@ mod tests {
         let signals = parse_system(DEBIAN, "M").unwrap();
         assert_eq!(signals.memory.unwrap().percent, 96.0);
         assert_eq!((signals.load, signals.cores), (Some(9.0), Some(4)));
+        assert_eq!(signals.uptime_seconds, Some(28_639));
         assert_eq!(signals.disks.len(), 1);
         assert_eq!(signals.disks[0].inodes.as_ref().unwrap().percent, 97.0);
         assert_eq!(
@@ -232,6 +240,8 @@ mod tests {
     fn what_was_not_told_is_not_called_fine() {
         let silent = parse_system("M memory\nM load\nM cores\nM disks\nM end\n", "M").unwrap();
         assert!(silent.memory.is_none() && silent.load.is_none() && silent.cores.is_none());
+        assert_eq!(silent.uptime_seconds, None);
+        assert_eq!(parse_uptime("soon 5"), None);
         assert_eq!(silent.services, FailedServices::Absent);
         let broken = parse_system(
             "M services-unread\nFailed to connect to bus\nM disks\nM end\n",

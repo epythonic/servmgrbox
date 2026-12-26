@@ -8,8 +8,10 @@
 use crate::host_name::{self, HostProblem};
 use crate::models::{
     AuthMethod, SecretChange, ServerDeleteResult, ServerDraft, ServerProfile, ServerSaveResult,
+    SummaryAddress,
 };
 use crate::server_failure::{ServerFailure, ServerField, ServerReason};
+use crate::server_summaries;
 use crate::ssh;
 use crate::storage::{server_by_id, server_list, Store};
 use chrono::Utc;
@@ -168,6 +170,20 @@ fn affected(draft: &ServerDraft, next: &ServerProfile, servers: &[ServerProfile]
     routed_through(servers, &next.id)
 }
 
+/// Серверы, за адресом которых после сохранения может быть другая машина: этот,
+/// если у него сменили адрес, порт или промежуточный сервер, и все, кто
+/// подключается через него.
+fn moved(next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
+    let same = servers
+        .iter()
+        .find(|server| server.id == next.id)
+        .is_none_or(|old| SummaryAddress::from(old) == SummaryAddress::from(next));
+    if same {
+        return Vec::new();
+    }
+    routed_through(servers, &next.id)
+}
+
 /// Какие серверы останутся без соединений, если сохранить этот черновик. Ничего
 /// не меняет; черновик с ошибкой отклоняется так же, как при сохранении.
 pub(crate) fn save_effect(store: &Store, draft: &ServerDraft) -> Result<Vec<String>, String> {
@@ -189,6 +205,7 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
     let servers = server_list(&transaction)?;
     let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
     write(&transaction, &next).map_err(not_written)?;
+    server_summaries::forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
     let server = server_by_id(&transaction, &next.id)?
         .ok_or_else(|| ServerFailure::new(ServerReason::Gone, "").into_error())?;
 
@@ -260,13 +277,16 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
 
 /// Удаляет сервер. Мастер-пароль не нужен: при запертом хранилище секреты сотрёт
 /// следующее отпирание. Те, кто ходил через этот сервер, станут подключаться
-/// напрямую.
+/// напрямую, и прежние сводки о них больше не верны.
 pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResult, String> {
-    let connection = store.connection()?;
-    let invalidated_server_ids = routed_through(&server_list(&connection)?, server_id);
-    connection
+    let mut connection = store.connection()?;
+    let transaction = connection.transaction().map_err(not_written)?;
+    let invalidated_server_ids = routed_through(&server_list(&transaction)?, server_id);
+    server_summaries::forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
+    transaction
         .execute("DELETE FROM servers WHERE id = ?1", [server_id])
         .map_err(not_written)?;
+    transaction.commit().map_err(not_written)?;
     Ok(ServerDeleteResult {
         secrets_erased: store.credentials().remove(server_id),
         invalidated_server_ids,
@@ -392,7 +412,7 @@ mod tests {
         assert_eq!(temp.store.list_servers().unwrap().len(), 1);
     }
 
-    /// Если база не записана, секреты остаются прежними.
+    /// Если база не записана, секреты и сводка остаются прежними.
     #[test]
     fn a_failed_database_restores_the_secrets() {
         let temp = TempStore::new();
@@ -400,7 +420,8 @@ mod tests {
         let mut draft = server(json!({
             "name": "web", "host": "web", "username": "root", "port": 22, "password": "old",
         }));
-        save(&temp.store, &draft).unwrap();
+        let saved = save(&temp.store, &draft).unwrap().server;
+        server_summaries::tests::remember(&temp.store, &saved);
         temp.store
             .connection()
             .unwrap()
@@ -413,12 +434,15 @@ mod tests {
             .unwrap();
         draft.secrets = server(json!({ "password": "new" })).secrets;
         draft.name = "renamed".to_string();
+        draft.host = "192.0.2.11".to_string();
+        draft.is_new = false;
         let error = save(&temp.store, &draft).unwrap_err();
         assert_eq!(refusal(&error), Some((ServerReason::NotWritten, None)));
         drop(reader);
         let secret = temp.store.get_secret(&draft.id, SecretKind::Password);
         assert_eq!(secret.unwrap().unwrap().as_str(), "old");
         assert_eq!(temp.store.get_server(&draft.id).unwrap().name, "web");
+        assert_eq!(server_summaries::tests::remembered(&temp.store), [draft.id]);
     }
 
     /// Соединения закрывает только то, от чего они зависят, и вместе с ними
@@ -467,6 +491,60 @@ mod tests {
             refusal(&save(&temp.store, &gate).unwrap_err()),
             Some((ServerReason::JumpGone, Some(ServerField::JumpHost)))
         );
+    }
+
+    /// Сводка остаётся, пока за адресом та же машина, и уходит вместе со сводками
+    /// тех, кто подключается через этот сервер. Соседей это не касается.
+    #[test]
+    fn a_summary_is_forgotten_with_the_address() {
+        let temp = TempStore::new();
+        let store = &temp.store;
+        let mut gate = draft("gate");
+        let mut inner = draft("inner");
+        inner.jump_host_id = Some(gate.id.clone());
+        let mut deep = draft("deep");
+        deep.jump_host_id = Some(inner.id.clone());
+        let other = draft("other");
+        for draft in [&gate, &inner, &deep, &other] {
+            save(store, draft).unwrap();
+        }
+        let remember_all = || {
+            for server in store.list_servers().unwrap() {
+                server_summaries::tests::remember(store, &server);
+            }
+        };
+        let left = |mut wanted: Vec<&String>| {
+            wanted.sort();
+            let found = server_summaries::tests::remembered(store);
+            assert_eq!(found.iter().collect::<Vec<_>>(), wanted);
+        };
+        let all = || vec![&other.id, &inner.id, &deep.id];
+
+        remember_all();
+        gate.is_new = false;
+        gate.name = "other name".to_string();
+        gate.username = "admin".to_string();
+        save(store, &gate).unwrap();
+        left([all(), vec![&gate.id]].concat());
+
+        gate.host = "192.0.2.11".to_string();
+        save(store, &gate).unwrap();
+        left(vec![&other.id]);
+
+        remember_all();
+        gate.port = 2222;
+        save(store, &gate).unwrap();
+        left(vec![&other.id]);
+
+        remember_all();
+        inner.is_new = false;
+        inner.jump_host_id = Some(other.id.clone());
+        save(store, &inner).unwrap();
+        left(vec![&gate.id, &other.id]);
+
+        remember_all();
+        delete(store, &inner.id).unwrap();
+        left(vec![&gate.id, &other.id]);
     }
 
     /// Удаление не просит мастер-пароль, а секреты стирает следующее отпирание.

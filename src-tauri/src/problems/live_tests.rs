@@ -50,6 +50,7 @@ fn live_a_failed_service_is_named() {
         "{names:?}"
     );
     assert!(signals.memory.is_some() && signals.load.is_some() && signals.cores.is_some());
+    assert!(signals.uptime_seconds.is_some_and(|seconds| seconds > 0));
     let root = signals.disks.iter().find(|disk| disk.mount == "/").unwrap();
     assert!(root.space.is_some(), "{root:?}");
 
@@ -73,6 +74,7 @@ fn live_what_a_server_does_not_have_is_absent() {
     let signals = system_of(&live, &id);
     assert_eq!(signals.services, FailedServices::Absent);
     assert!(signals.memory.is_some() && signals.load.is_some() && signals.cores.is_some());
+    assert!(signals.uptime_seconds.is_some_and(|seconds| seconds > 0));
     assert_eq!(containers_of(&live, &id), ContainerSignals::Absent);
 }
 

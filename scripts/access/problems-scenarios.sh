@@ -26,6 +26,7 @@ signals ""
 expect "nothing in stderr" "" "$(cat /tmp/err)"
 expect "the memory is told" 1 "$(of memory | grep -c '^MemTotal:')"
 expect "the load is told" 1 "$(of load | grep -Ec '^[0-9.]+ [0-9.]+ [0-9.]+ ')"
+expect "the uptime is told" 1 "$(of uptime | grep -Ec '^[0-9]+\.[0-9]+ ')"
 expect "the cores are told" "$(nproc)" "$(of cores)"
 expect "services are not mentioned" "no no" "$(has services) $(has services-unread)"
 expect "the root disk is there" 1 "$(of disks | awk -F '\t' '$1 == "mount" && $6 == "/"' | wc -l | tr -d ' ')"
@@ -37,6 +38,7 @@ mkdir -p /empty
 signals /empty
 expect "no memory" "" "$(of memory)"
 expect "no load" "" "$(of load)"
+expect "no uptime" "" "$(of uptime)"
 expect "the answer is whole" yes "$(has end)"
 
 echo "3. services of systemd"

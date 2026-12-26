@@ -1,5 +1,5 @@
 # Признаки бед сервера, которые читаются раз в минуту: память, нагрузка, упавшие
-# службы. За этим текстом приложение ставит file_systems.sh: его строки — часть
+# службы, а для сводки в списке серверов ещё время работы. За этим текстом приложение ставит file_systems.sh: его строки — часть
 # disks. Ничего не меняет, root не нужен. Рассчитан на POSIX sh, BusyBox и GNU.
 #
 #   mark    метка строк, делящих вывод на части; её задаёт строка перед скриптом
@@ -8,6 +8,7 @@
 #
 #   memory           /proc/meminfo
 #   load             /proc/loadavg
+#   uptime           /proc/uptime
 #   cores            число ядер
 #   services         есть, если на сервере systemd и он ответил: службы в сбое,
 #                    строками `systemctl list-units`
@@ -22,6 +23,8 @@ part memory
 cat "${FAKE_ROOT:-}/proc/meminfo" 2>/dev/null
 part load
 cat "${FAKE_ROOT:-}/proc/loadavg" 2>/dev/null
+part uptime
+cat "${FAKE_ROOT:-}/proc/uptime" 2>/dev/null
 part cores
 nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null
 if command -v systemctl >/dev/null 2>&1 && [ -d "${FAKE_ROOT:-}/run/systemd/system" ]; then

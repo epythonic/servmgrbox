@@ -2211,6 +2211,7 @@ export interface SystemSignals {
   /** Средняя нагрузка за пять минут. */
   load: number | null;
   cores: number | null;
+  uptimeSeconds: number | null;
   disks: FileSystem[];
   services: FailedServices;
 }
@@ -2242,3 +2243,27 @@ export type ProblemLevel = "notice" | "attention" | "critical";
 
 /** Проблема, которую пользователь скрыл, и уровень, который она тогда имела. */
 export interface HiddenProblem { serverId: string; problem: string; level: ProblemLevel }
+
+/** Самый заполненный диск в сводке сервера. */
+export interface SummaryDisk { mount: string; percent: number }
+
+/** Последнее известное о состоянии сервера; `null` — сервер этого не сообщил. */
+export interface ServerSummary {
+  /** Когда получено, `Date.now()`. */
+  readAt: number;
+  memoryPercent: number | null;
+  disk: SummaryDisk | null;
+  /** Средняя нагрузка за пять минут. */
+  load: number | null;
+  cores: number | null;
+  /** Сколько проблем было показано; сведения и скрытое не считаются. */
+  problems: number;
+  /** Уровень самой тяжёлой из них; `null` — проблем не было. */
+  level: ProblemLevel | null;
+}
+
+/** Сводка и сервер, которому она принадлежит. */
+export interface SavedSummary { serverId: string; summary: ServerSummary }
+
+/** Куда подключались, когда получили сводку: за другим адресом может быть другая машина. */
+export interface SummaryAddress { host: string; port: number; jumpHostId: string | null }

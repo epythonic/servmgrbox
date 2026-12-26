@@ -14,7 +14,7 @@ const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: 
 /** Ответ сервера: занятость `/var` и упавшие службы. */
 function system(percent: number, ...names: string[]): ProblemSignals {
   return {
-    part: "system", memory: { usedBytes: 1, freeBytes: 9, totalBytes: 10, percent: 10 }, load: 0, cores: 1, services: { status: "known", names },
+    part: "system", memory: { usedBytes: 1, freeBytes: 9, totalBytes: 10, percent: 10 }, load: 0, cores: 1, uptimeSeconds: 60, services: { status: "known", names },
     disks: [{ mount: "/var", otherMounts: [], source: "/dev/sda1", fileSystem: "ext4", kind: "disk", silent: false, inodes: null, space: { totalBytes: 100, usedBytes: percent, availableBytes: 100 - percent, reservedBytes: 0, percent } }],
   };
 }

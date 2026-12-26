@@ -112,6 +112,8 @@
     signals: {},
     /** Проблемы, которые скрыл пользователь. */
     hiddenProblems: [],
+    /** Прошлые сводки серверов: `{ serverId, summary }`. */
+    summaries: [],
     /** Файл, который отменяет записанную настройку автоматических обновлений. */
     autoOverride: null,
     /** Программы со старыми файлами. */
@@ -414,6 +416,21 @@
         },
         s2: { containers: { status: "needsRoot" } },
       };
+    },
+    /** Три сервера без вкладок: о втором есть прошлая сводка, о третьем ничего не известно. */
+    summary: () => {
+      fake.workspace = { tabs: [], activeServerId: null };
+      fake.servers.push({ ...fake.servers[0], id: "s3", name: "Third", port: 2300 });
+      fake.summaries = [{ serverId: "s2", summary: { readAt: Date.UTC(2026, 11, 20, 10, 0), memoryPercent: 61, disk: { mount: "/var", percent: 93 }, load: 0.25, cores: 2, problems: 1, level: "attention" } }];
+      fake.signals = { s1: { system: { disks: [fileSystem("/", "/dev/sda2", 41, 59), fileSystem("/srv/projects/customers/archive/postgresql", "/dev/sdb1", 78, 22)] } } };
+    },
+    /** Тридцать серверов на русском, у каждого второго есть прошлая сводка. */
+    manyServers: () => {
+      fake.settings.language = "ru";
+      fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }], activeServerId: null };
+      for (let number = 3; number <= 30; number += 1) fake.servers.push({ ...fake.servers[0], id: `s${number}`, name: `web-${number}.production.example`, port: 2300 + number, groupName: number % 3 ? "Рабочие" : undefined, tags: number % 4 ? [] : ["база", "резерв"] });
+      fake.summaries = fake.servers.filter((_, index) => index % 2).map(({ id }, index) => ({ serverId: id, summary: { readAt: Date.UTC(2026, 11, 20, 10, index), memoryPercent: index % 5 ? 20 + index : null, disk: { mount: index % 3 ? "/" : "/var/lib/docker/volumes/customers/postgresql", percent: 40 + index }, load: index / 4, cores: 1 + (index % 8), problems: index % 4, level: index % 4 ? "attention" : null } }));
+      fake.signals = { s1: { system: { load: 9.5, disks: [fileSystem("/", "/dev/sda2", 97, 3)], services: { status: "known", names: ["nginx.service"] } } } };
     },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
@@ -750,6 +767,11 @@
   /** Состояние хранилища паролей. */
   fake.vaultStatus = () => ({ configured: fake.vault.configured, unlocked: !fake.locked && (fake.vault.configured || fake.vault.setUp) });
   /** Сервер и все, кто подключается через него. */
+  /** Стирает сводки сервера и всех, кто подключается через него. */
+  fake.forgetSummaries = (serverId) => {
+    const moved = fake.routedThrough(serverId);
+    fake.summaries = fake.summaries.filter((item) => !moved.includes(item.serverId));
+  };
   fake.routedThrough = (serverId) => {
     const affected = [serverId];
     for (const id of affected) affected.push(...fake.servers.filter((server) => server.jumpHostId === id && !affected.includes(server.id)).map((server) => server.id));
@@ -792,12 +814,14 @@
       }
       const known = fake.servers.find((server) => server.id === draft.id);
       const server = { ...(known ?? { createdAt: now }), ...fields, updatedAt: now };
+      if (["host", "port", "jumpHostId"].some((name) => known && (known[name] ?? "") !== (server[name] ?? ""))) fake.forgetSummaries(draft.id);
       if (known) Object.assign(known, server);
       else if (isNew) fake.servers.push(server);
       return { server: structuredClone(server), invalidatedServerIds };
     },
     delete_server: ({ serverId }) => {
       const invalidatedServerIds = fake.routedThrough(serverId);
+      fake.forgetSummaries(serverId);
       fake.servers = fake.servers.filter((server) => server.id !== serverId);
       if (!fake.locked) delete fake.secrets[serverId];
       return { invalidatedServerIds, secretsErased: !fake.locked };
@@ -1052,7 +1076,15 @@
       if (part === "containers") return structuredClone({ part, ...(own ?? { status: "known", troubled: [], complete: true }) });
       if (part === "updates") return structuredClone({ part, ...(own ?? { manager: "apt", managerName: "apt", now: 1798200000, reboot: { state: "notNeeded", running: "6.1.0-9-amd64" }, updates: { answer: "known", fixes: [], others: 0, listsUpdatedAt: 1798195328, sourceChangedAt: 1798190000, detail: "" } }) });
       const memory = { usedBytes: 3 * 1024 ** 3, freeBytes: 5 * 1024 ** 3, totalBytes: 8 * 1024 ** 3, percent: 37.5 };
-      return structuredClone({ part, memory, load: 0.5, cores: 4, disks: [fileSystem("/", "/dev/sda2", 18, 22)], services: { status: "known", names: [] }, ...own });
+      return structuredClone({ part, memory, load: 0.5, cores: 4, uptimeSeconds: 90000, disks: [fileSystem("/", "/dev/sda2", 18, 22)], services: { status: "known", names: [] }, ...own });
+    },
+    get_server_summaries: () => structuredClone(fake.summaries),
+    // Как настоящий бэкенд: сводка с прежнего адреса не записывается.
+    save_server_summary: ({ serverId, address, summary }) => {
+      const server = fake.servers.find(({ id }) => id === serverId);
+      if (!server || server.host !== address.host || server.port !== address.port || (server.jumpHostId ?? null) !== address.jumpHostId) return null;
+      fake.summaries = [...fake.summaries.filter((item) => item.serverId !== serverId), { serverId, summary: structuredClone(summary) }];
+      return null;
     },
     get_hidden_problems: () => structuredClone(fake.hiddenProblems),
     set_hidden_problem: ({ serverId, problem, level }) => {

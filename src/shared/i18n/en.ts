@@ -14,7 +14,7 @@ export const en: Messages = {
     retry: "Try again",
     quit: "Quit servmgrbox",
     dismiss: "Dismiss the message",
-    saveFailed: "Could not save the open tabs or the settings: {reason}. You can keep working, but you will have to open them again after a restart.",
+    saveFailed: "Could not read or save the state of the app: {reason}. You can keep working, but after a restart the tabs, the settings and the server summaries may be the earlier ones.",
   },
   window: {
     minimize: "Minimize window",
@@ -2542,6 +2542,18 @@ export const en: Messages = {
       list: "Show the list",
       close: "Close the message",
     },
+  },
+  summary: {
+    memory: "Memory",
+    disk: "Disk {mount}",
+    disks: "Disk",
+    load: "Load",
+    loadValue: "{load} on {cores} core | {load} on {cores} cores",
+    uptime: "Up",
+    problems: "{level}: {count} problem | {level}: {count} problems",
+    noData: "no data",
+    asOf: "As of {time}",
+    reading: "Reading the state…",
   },
   servers: {
     title: "Servers",

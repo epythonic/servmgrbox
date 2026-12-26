@@ -3508,6 +3508,7 @@ pub struct SystemSignals {
     /// Средняя нагрузка за пять минут.
     pub load: Option<f64>,
     pub cores: Option<u32>,
+    pub uptime_seconds: Option<u64>,
     pub disks: Vec<FileSystem>,
     pub services: FailedServices,
 }
@@ -3609,4 +3610,57 @@ pub struct HiddenProblem {
     pub server_id: String,
     pub problem: String,
     pub level: ProblemLevel,
+}
+
+/// Самый заполненный диск в сводке сервера.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryDisk {
+    pub mount: String,
+    pub percent: f64,
+}
+
+/// Последнее известное о состоянии сервера. `None` — сервер этого не сообщил.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSummary {
+    /// Когда получено, в миллисекундах по часам приложения.
+    pub read_at: i64,
+    pub memory_percent: Option<f64>,
+    pub disk: Option<SummaryDisk>,
+    /// Средняя нагрузка за пять минут.
+    pub load: Option<f64>,
+    pub cores: Option<u32>,
+    /// Сколько проблем было показано; сведения и скрытое не считаются.
+    pub problems: u32,
+    /// Уровень самой тяжёлой из них; `None` — проблем не было.
+    pub level: Option<ProblemLevel>,
+}
+
+/// Сводка и сервер, которому она принадлежит.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSummary {
+    pub server_id: String,
+    pub summary: ServerSummary,
+}
+
+/// Куда подключались, когда получили сводку. За другим адресом может быть другая
+/// машина.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryAddress {
+    pub host: String,
+    pub port: u16,
+    pub jump_host_id: Option<String>,
+}
+
+impl From<&ServerProfile> for SummaryAddress {
+    fn from(server: &ServerProfile) -> Self {
+        Self {
+            host: server.host.clone(),
+            port: server.port,
+            jump_host_id: server.jump_host_id.clone(),
+        }
+    }
 }

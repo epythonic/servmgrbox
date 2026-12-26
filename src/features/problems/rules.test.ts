@@ -15,7 +15,7 @@ const memory = (percent: number) => ({ usedBytes: percent, freeBytes: 100 - perc
 
 /** Спокойный сервер с этими отличиями. */
 function system(change: Partial<SystemSignals> = {}): SystemSignals {
-  return { memory: memory(40), load: 0.5, cores: 4, disks: [disk("/", 40)], services: { status: "known", names: [] }, ...change };
+  return { memory: memory(40), load: 0.5, cores: 4, uptimeSeconds: 60, disks: [disk("/", 40)], services: { status: "known", names: [] }, ...change };
 }
 
 /** Проводит сервер через несколько чтений и возвращает последнее состояние. */

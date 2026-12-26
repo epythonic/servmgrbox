@@ -5,6 +5,7 @@
  */
 import { onBeforeUnmount, watch } from "vue";
 import { parts, useProblems } from "@/features/problems/store";
+import { systemPeriodMs } from "@/features/problems/summary";
 import type { ProblemPart } from "@/shared/api/models";
 import { operations } from "@/shared/api/operations";
 import { sessionOf } from "@/shared/api/sessions";
@@ -14,7 +15,7 @@ import { useWorkspace } from "./workspace";
 
 const minute = 60_000;
 /** Через сколько часть читается снова, считая от конца прежнего чтения. */
-export const periods = { system: minute, containers: minute, updates: 30 * minute } as const satisfies Record<ProblemPart, number>;
+export const periods = { system: systemPeriodMs, containers: minute, updates: 30 * minute } as const satisfies Record<ProblemPart, number>;
 /** То же, пока нехватка памяти не подтверждена и не снята. */
 export const suspiciousPeriodMs = 15_000;
 

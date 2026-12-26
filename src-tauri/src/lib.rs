@@ -61,6 +61,7 @@ mod security_failure;
 mod server_failure;
 mod server_files;
 mod server_path;
+mod server_summaries;
 mod servers;
 mod services;
 mod sockets;
@@ -1195,6 +1196,28 @@ fn set_hidden_problem(
         &server_id,
         &problem,
         level,
+    )?)
+}
+
+/// Последнее известное о состоянии серверов: для списка серверов.
+#[tauri::command]
+fn get_server_summaries(state: State<'_, AppState>) -> Result<Vec<SavedSummary>, AppError> {
+    Ok(server_summaries::list(&state.store)?)
+}
+
+/// Запоминает сводку сервера, если он всё ещё на том адресе, где её получили.
+#[tauri::command]
+fn save_server_summary(
+    state: State<'_, AppState>,
+    server_id: String,
+    address: SummaryAddress,
+    summary: ServerSummary,
+) -> Result<(), AppError> {
+    Ok(server_summaries::save(
+        &state.store,
+        &server_id,
+        &address,
+        &summary,
     )?)
 }
 
@@ -2462,6 +2485,8 @@ pub fn run() {
             read_problem_signals,
             get_hidden_problems,
             set_hidden_problem,
+            get_server_summaries,
+            save_server_summary,
             get_outdated_programs,
             set_auto_updates,
             get_power_state,

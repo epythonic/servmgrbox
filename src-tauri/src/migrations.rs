@@ -16,6 +16,7 @@ const STEPS: &[Step] = &[
     add_workspace,
     mark_commands,
     remember_hidden_problems,
+    remember_summaries,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -186,6 +187,24 @@ fn remember_hidden_problems(transaction: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Версия 5: последнее известное о состоянии сервера. Пустой столбец — сервер
+/// этого не сообщил.
+fn remember_summaries(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE server_summaries (
+            server_id TEXT PRIMARY KEY NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            read_at INTEGER NOT NULL,
+            memory_percent REAL,
+            disk_mount TEXT,
+            disk_percent REAL,
+            load REAL,
+            cores INTEGER,
+            problems INTEGER NOT NULL,
+            level TEXT
+         );",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +314,21 @@ mod tests {
             0
         );
         assert_eq!(count(&connection, "SELECT COUNT(*) FROM servers"), 1);
+    }
+
+    /// База, где уже скрывали проблемы, получает таблицу сводок и помнит скрытое.
+    #[test]
+    fn hidden_problems_stay_when_summaries_appear() {
+        let mut connection = first_release();
+        run(&mut connection, &STEPS[..4]).unwrap();
+        connection
+            .execute_batch("INSERT INTO hidden_problems VALUES ('s1', 'reboot', 'notice');")
+            .unwrap();
+        upgrade(&mut connection).unwrap();
+        for (table, rows) in [("hidden_problems", 1), ("server_summaries", 0)] {
+            let query = format!("SELECT COUNT(*) FROM {table}");
+            assert_eq!(count(&connection, &query), rows, "{table}");
+        }
     }
 
     /// Сломавшийся шаг отменяет и те, что выполнились до него.

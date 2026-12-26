@@ -17,6 +17,7 @@ import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
 import type { ScreenId } from "@/shared/sections";
 import { compareLevels, hasEnded, judgeContainers, judgeSystem, judgeUpdates, nothingKnown, ordered, partOf, placeOf, worstOf, type PartVerdict, type Problem, type Unchecked } from "./rules";
+import type { SystemFacts } from "./summary";
 
 /** Части признаков в порядке показа. */
 export const parts = ["system", "containers", "updates"] as const satisfies readonly ProblemPart[];
@@ -57,6 +58,8 @@ export const useProblems = defineStore("problems", () => {
   /** Скрытое: сервер, ключ проблемы, уровень, с которым её скрыли. */
   const hidden = shallowRef<ReadonlyMap<string, ReadonlyMap<string, ProblemLevel>>>(new Map());
   const news = shallowRef<readonly ProblemNews[]>([]);
+  /** Сами частые признаки: из них составляют сводку сервера. */
+  const facts = shallowRef<ReadonlyMap<string, SystemFacts>>(new Map());
   /** Открыт ли список в шапке. */
   const listOpen = ref(false);
   let lastNews = 0;
@@ -71,6 +74,11 @@ export const useProblems = defineStore("problems", () => {
   /** Проблемы сервера по частям; `null`, если их ещё не читали. */
   function stateOf(serverId: string): ServerProblems | null {
     return states.value.get(serverId) ?? null;
+  }
+
+  /** Последние частые признаки сервера; `null`, если в этом сеансе их ещё не читали. */
+  function factsOf(serverId: string): SystemFacts | null {
+    return facts.value.get(serverId) ?? null;
   }
 
   /** Записывает состояние одной части. */
@@ -193,6 +201,7 @@ export const useProblems = defineStore("problems", () => {
       const at = Date.now();
       const after = judge(signals, before, at);
       put(serverId, part, { ...after, readAt: at, failure: null });
+      if (signals.part === "system") facts.value = new Map(facts.value).set(serverId, { signals, at });
       reviewHidden(serverId, part, after);
       announce(serverId, before, after);
     } catch (error) {
@@ -211,15 +220,17 @@ export const useProblems = defineStore("problems", () => {
     () => [...states.value.keys()].filter((serverId) => !isConnected(serverId)),
     (closed) => {
       if (!closed.length) return;
-      const next = new Map(states.value);
+      const [nextStates, nextFacts] = [new Map(states.value), new Map(facts.value)];
       for (const serverId of closed) {
-        next.delete(serverId);
+        nextStates.delete(serverId);
+        nextFacts.delete(serverId);
         dropNews(serverId);
       }
-      states.value = next;
+      states.value = nextStates;
+      facts.value = nextFacts;
     },
     { flush: "sync" },
   );
 
-  return { news, listOpen, load, stateOf, problemsOf, hiddenOf, uncheckedOf, pressingOf, levelOf, sectionsOf, hide, unhide, dropNews, read, stop };
+  return { news, listOpen, load, stateOf, factsOf, problemsOf, hiddenOf, uncheckedOf, pressingOf, levelOf, sectionsOf, hide, unhide, dropNews, read, stop };
 });
