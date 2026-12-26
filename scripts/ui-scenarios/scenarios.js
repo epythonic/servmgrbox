@@ -5144,6 +5144,23 @@
     check("dock: a source the server does not have cannot be chosen, and the reason is told", page.find('[data-logs-kind="container"]').disabled && page.text('[data-logs="dialog"]').includes("Docker"), page.text('[data-logs="dialog"]'));
     await page.click('[data-logs="cancel"]');
 
+    // Длинное имя журнала не вытесняет имя сервера.
+    server.containers = [{ name: "very-long-container-name-of-the-payment-gateway-worker-17", image: "nginx:1" }];
+    Object.assign(server.capabilities, { docker: true });
+    await page.click(tab("s1"));
+    await page.click('[data-section="logs"]');
+    await page.click(pane("logs", "choose"));
+    await page.click('[data-logs-kind="container"]');
+    await page.click("[data-logs-choice]");
+    await calm();
+    const named = page.find("[data-dock-tab][aria-selected=true] .server");
+    check("dock: a long name of a log leaves the name of the server on the tab", named.textContent === "Test" && named.clientWidth >= named.scrollWidth && named.clientWidth > 20 && page.rect("[data-dock-tab][aria-selected=true]").width <= 261, `${named.clientWidth} of ${named.scrollWidth}`);
+
+    // Новый терминал открывается на сервере выбранной вкладки панели, и кнопка его называет.
+    await page.click(tab("s2"));
+    check("dock: the new terminal button names the server of the chosen tab, not of the section above", page.attr(shell("dock-new"), "aria-label") === "New terminal: Test", page.attr(shell("dock-new"), "aria-label"));
+    await page.click("[data-dock-tab]:nth-child(2)");
+
     // Закрытие приложения: один вопрос на программы всех серверов, и зависший ответ его не отменяет.
     const destroyed = () => server.calls.filter((call) => call.command === "plugin:window|destroy").length;
     const sessionOf = (serverId) => server.argsOf("start_terminal").filter(({ request }) => request.serverId === serverId).at(-1).request.sessionId;

@@ -85,7 +85,7 @@ function onKeydown(event: KeyboardEvent): void {
     <div class="bar">
       <DockTabs />
       <div class="tools">
-        <AppButton v-if="dock.active" variant="quiet" icon="plus" :label="t('dock.newTerminal')" data-shell="dock-new" @click="workspace.openTerminal(dock.active.serverId)" />
+        <AppButton v-if="dock.active" variant="quiet" icon="plus" :label="t('dock.newTerminal', { server: dock.serverName(dock.active.serverId) })" data-shell="dock-new" @click="workspace.openTerminal(dock.active.serverId)" />
         <AppButton variant="quiet" :icon="dock.mode === 'maximized' ? 'restore' : 'maximize'" :label="dock.mode === 'maximized' ? t('dock.restore') : t('dock.maximize')" data-shell="dock-maximize" @click="dock.toggleMaximized" />
         <AppButton variant="quiet" icon="down" :label="t('dock.collapse')" data-shell="dock-collapse" @click="dock.toggle" />
       </div>

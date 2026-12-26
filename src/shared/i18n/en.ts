@@ -2534,7 +2534,7 @@ export const en: Messages = {
     label: "Bottom panel",
     tabs: "Terminals and logs",
     height: "Height of the panel",
-    newTerminal: "New terminal",
+    newTerminal: "New terminal: {server}",
     maximize: "Maximize",
     restore: "Restore the size",
     collapse: "Collapse",

@@ -2539,7 +2539,7 @@ export const ru = {
     label: "Нижняя панель",
     tabs: "Терминалы и журналы",
     height: "Высота панели",
-    newTerminal: "Новый терминал",
+    newTerminal: "Новый терминал: {server}",
     maximize: "Развернуть",
     restore: "Вернуть размер",
     collapse: "Свернуть",

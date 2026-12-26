@@ -131,8 +131,10 @@ onBeforeUnmount(() => { resizing.disconnect(); });
     white-space: nowrap;
   }
 
+  /* Имя сервера не уступает места длинному имени журнала: по нему и различают вкладки. */
   .server {
-    flex-shrink: 2;
+    flex: none;
+    max-width: 120px;
     font-weight: 600;
 
     /* Команда не на том сервере стоит дорого: чужое имя видно и боковым зрением. */
