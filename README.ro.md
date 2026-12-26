@@ -42,7 +42,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
-      Mai multe file pentru fiecare server, redimensionare, copiere și lipire, keepalive și reconectare.
+      Într-un panou de jos, lângă orice secțiune, cu file ale mai multor servere deodată. Înainte de închidere aplicația află ce rulează în terminal și nu întrerupe un program pe tăcute; mai multe linii lipite sunt arătate întâi.
     </td>
   </tr>
   <tr>
@@ -62,7 +62,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
     </td>
     <td valign="top">
       <h3>Loguri</h3>
-      Jurnalul systemd, containere, Compose și fișiere în același loc, cu urmărire în timp real, căutare și filtru după severitate.
+      Jurnalul systemd sau syslogd, servicii, containere, Compose și fișiere în același panou, cu urmărire, pauză, căutare și severitate. Dacă unele înregistrări nu sunt vizibile sau pot lipsi linii, se spune acest lucru. După închidere nu rămâne nimic pe server.
     </td>
   </tr>
   <tr>
@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise, tunelurile, comenzile salvate, procesele, spațiul pe disc, mentenanța și actualizările de securitate sunt deja în Vue 3 și în două limbi. Doar terminalul și jurnalele sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 pe părți | Aplicația funcționează pe toată durata mutării | Toate secțiunile, terminalul și jurnalele sunt deja în Vue 3 și în două limbi. Formularul serverului, seiful de parole și întrebările despre cheie și parolă sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -180,7 +180,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # teste pe s
 
 Testele automate acoperă deocamdată doar o parte din cod. `test-remote-writes.sh` rulează scripturile care înlocuiesc fișiere pe server în containere Alpine și Debian de unică folosință; prima rulare descarcă imaginile. Testele cu `--ignored live` au nevoie de serverele de test: `./scripts/alpine-ssh-test-servers.sh up`; fără `up-docker`, testele pentru containere sunt sărite și anunță acest lucru.
 
-Carcasa, dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. O adresă cu `#cron` sau cu numele altei secțiuni rulează doar scenariile acesteia. Funcțiile care nu au nevoie de fereastră sunt verificate de `npm test`, iar limitele dintre straturi de `npm run lint`. Restul verificați-l pe serverele de test.
+Carcasa, dialogurile și mesajele interfeței se verifică în browser, cu un backend simulat: rulați `npm run dev` și deschideți <http://127.0.0.1:1420/scripts/ui-scenarios/>. Rezultatul apare în colțul paginii. O adresă cu `#cron` sau cu numele altei secțiuni rulează doar scenariile acesteia, iar `#shared` — pe cele ale carcasei; în file separate rulează în același timp. Funcțiile care nu au nevoie de fereastră sunt verificate de `npm test`, iar limitele dintre straturi de `npm run lint`. Restul verificați-l pe serverele de test.
 
 Profilurile și secretele se află în dosarul de date al aplicației, pe macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. Serverbox, aplicația originală, își ține datele în alt dosar, așa că cele două nu se influențează.
 
@@ -192,11 +192,11 @@ Logourile sunt în `docs/brand/`, pictogramele aplicației în `src-tauri/icons/
 servmgrbox/
 ├── src/                      # interfața
 │   ├── main.ts               # punctul de intrare
-│   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, paleta, bara operațiilor
-│   ├── features/             # secțiuni în Vue: sumarul, fișierele, serviciile, containerele, lista serverelor, setări
+│   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, panoul de jos, paleta, bara operațiilor
+│   ├── features/             # secțiuni: sumarul, fișierele, serviciile, containerele, terminalul, jurnalele, lista serverelor, setări
 │   ├── shared/               # comenzile backendului și tipurile răspunsurilor, sesiunile serverelor, coada operațiilor, componente comune, funcții, dicționare ru și en
 │   ├── styles/               # teme și stiluri de bază
-│   └── legacy/               # ecranele vechi și puntea către ele; trec la Vue pe rând
+│   └── legacy/               # ferestrele vechi (formularul serverului, parole, întrebări) și puntea către ele; trec la Vue
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # comenzi Tauri, erori, fereastră, import din ~/.ssh/config
@@ -233,7 +233,9 @@ servmgrbox/
 │   │   ├── utf8_stream.rs    # text din octeți care sosesc pe porțiuni
 │   │   ├── kernel_address.rs # adresele în forma în care le scrie nucleul Linux
 │   │   ├── containers.rs     # containere, imagini, volume și rețele Docker și Podman
-│   │   ├── logs.rs           # jurnale de sistem, containere și fișiere
+│   │   ├── logs.rs           # de unde și cu ce comandă se citește un jurnal, fișierele de jurnal
+│   │   ├── journal_access.rs # dacă utilizatorul conexiunii vede tot jurnalul systemd; comun cu serviciile
+│   │   ├── log_failure.rs    # de ce un jurnal nu este arătat
 │   │   ├── sockets.rs        # porturi deschise, ale cui sunt, și conexiuni, din /proc/net
 │   │   ├── file_browser.rs   # lista fișierelor și acțiuni asupra lor
 │   │   ├── firewall.rs       # firewall: starea, regulile, modificări cu revenire automată
@@ -249,8 +251,10 @@ servmgrbox/
 │   │   ├── security_failure.rs # motivul pentru care actualizările automate nu au fost modificate
 │   │   ├── disk.rs           # spațiul pe disc: măsurarea unui dosar, fișiere șterse încă deschise, containere
 │   │   ├── file_systems.rs   # sistemele de fișiere, fiecare o singură dată; comune cu sumarul
-│   │   ├── terminal.rs       # terminale
-│   │   ├── log_stream.rs     # loguri în timp real
+│   │   ├── long_session.rs   # sesiunile SSH proprii ale terminalelor și jurnalelor
+│   │   ├── terminal.rs       # terminale: intrare și ieșire, ce rulează într-unul
+│   │   ├── terminal_failure.rs # de ce nu s-a deschis un terminal
+│   │   ├── log_stream.rs     # urmărirea unui jurnal
 │   │   ├── tunnels.rs        # tuneluri și SOCKS5: sesiuni SSH comune, stare, reconectare
 │   │   ├── credentials.rs    # secrete criptate
 │   │   ├── migrations.rs     # actualizarea schemei bazei de date, pas cu pas

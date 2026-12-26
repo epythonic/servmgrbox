@@ -42,7 +42,7 @@ Nothing to install on the servers: SSH is enough.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
-      Several tabs per server, with resizing, copy and paste, keepalive and reconnect.
+      In a panel at the bottom, beside any section, with tabs of several servers at once. Before a tab closes the app finds out what is running in it and never interrupts a program silently; several pasted lines are shown first.
     </td>
   </tr>
   <tr>
@@ -62,7 +62,7 @@ Nothing to install on the servers: SSH is enough.
     </td>
     <td valign="top">
       <h3>Logs</h3>
-      The systemd journal, containers, Compose and files in one viewer, with live follow, search and a severity filter.
+      The systemd or syslogd log, services, containers, Compose and files in the same panel, with live follow, pause, search and severity. When some entries are not visible or lines may be missing, it says so. Nothing is left on the server after a log is closed.
     </td>
   </tr>
   <tr>
@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall, the users, the packages, the open ports, the tunnels, the saved commands, the processes, the disk usage, the maintenance and the security updates are already in Vue 3 and in two languages. Only the terminal and the logs are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 part by part | The app keeps working during the whole move | All the sections, the terminal and the logs are already in Vue 3 and in two languages. The server form, the password vault and the questions about a key or a password are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -180,7 +180,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests agai
 
 Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`; without `up-docker` the container tests are skipped and say so.
 
-The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. An address with `#cron` or the name of another section runs only its scenarios. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
+The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. An address with `#cron` or the name of another section runs only its scenarios, and `#shared` runs those of the shell; in separate tabs they run at the same time. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
 
 Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
@@ -192,11 +192,11 @@ Logos are in `docs/brand/`, the app icons in `src-tauri/icons/`, and the logo sh
 servmgrbox/
 ├── src/                      # interface
 │   ├── main.ts               # entry point
-│   ├── app/                  # shell: header, server tabs, section tree, palette, operation bar
-│   ├── features/             # sections in Vue: overview, files, services, containers, server list, settings
+│   ├── app/                  # shell: header, server tabs, section tree, bottom panel, palette, operation bar
+│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list, settings
 │   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
 │   ├── styles/               # themes and base styles
-│   └── legacy/               # the old views and the bridge to them; they move to Vue one at a time
+│   └── legacy/               # the old windows (server form, passwords, questions) and the bridge to them; they move to Vue
 ├── src-tauri/
 │   ├── src/
 │   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
@@ -233,7 +233,9 @@ servmgrbox/
 │   │   ├── utf8_stream.rs    # text from bytes that come in portions
 │   │   ├── kernel_address.rs # addresses as the Linux kernel writes them
 │   │   ├── containers.rs     # Docker and Podman containers, images, volumes, networks
-│   │   ├── logs.rs           # system, container and file logs
+│   │   ├── logs.rs           # where a log is read from and by which command, the log files
+│   │   ├── journal_access.rs # whether the user of the connection sees the whole systemd journal; shared with services
+│   │   ├── log_failure.rs    # why a log is not shown
 │   │   ├── sockets.rs        # open ports, whose they are, and connections, from /proc/net
 │   │   ├── file_browser.rs   # the file list and actions on files
 │   │   ├── firewall.rs       # firewall: the state, rules, changes with a rollback
@@ -249,8 +251,10 @@ servmgrbox/
 │   │   ├── security_failure.rs # the reason the automatic updates were not changed
 │   │   ├── disk.rs           # disk usage: measuring a folder, deleted files still held, containers
 │   │   ├── file_systems.rs   # file systems, each told once; shared with the overview
-│   │   ├── terminal.rs       # terminals
-│   │   ├── log_stream.rs     # live logs
+│   │   ├── long_session.rs   # the own SSH sessions of terminals and logs
+│   │   ├── terminal.rs       # terminals: input and output, what is running in one
+│   │   ├── terminal_failure.rs # why a terminal did not open
+│   │   ├── log_stream.rs     # following a log
 │   │   ├── tunnels.rs        # tunnels and SOCKS5: shared SSH sessions, state, reconnecting
 │   │   ├── credentials.rs    # encrypted secrets
 │   │   ├── migrations.rs     # database schema upgrades, step by step
@@ -275,7 +279,7 @@ servmgrbox/
 - [x] SOCKS5 on macOS
 - [ ] Automated tests and CI
 - [x] Split `providers.rs` into modules
-- [ ] Move the interface to Vue 3, one screen at a time
+- [ ] Move the rest of the interface to Vue 3: the server form, the password vault and the questions
 - [ ] Its own installer builds
 
 Details and the order of work are in the [audit report](docs/AUDIT.md).
