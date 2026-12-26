@@ -10,6 +10,7 @@ use crate::package_upgrades::{self, Upgrades};
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
+use chrono::{Datelike, NaiveDate};
 use std::collections::HashMap;
 
 /// Скрипт состояния; тот же файл проверяют сценарии в `scripts/packages/`.
@@ -52,15 +53,12 @@ fn answer_of(upgrades: &Upgrades, manager: PackageManager, sources: usize) -> Se
     }
 }
 
-/// Похоже ли слово на день `ГГГГ-ММ-ДД`: дни приходят из файлов сервера.
+/// День `ГГГГ-ММ-ДД`, если такой бывает: дни приходят из файлов сервера.
 fn day(word: &str) -> Option<String> {
-    let word = word.trim();
-    let shaped = word.len() == 10
-        && word.bytes().enumerate().all(|(at, byte)| match at {
-            4 | 7 => byte == b'-',
-            _ => byte.is_ascii_digit(),
-        });
-    shaped.then(|| word.to_string())
+    let day = NaiveDate::parse_from_str(word.trim(), "%Y-%m-%d").ok()?;
+    (0..=9999)
+        .contains(&day.year())
+        .then(|| day.format("%Y-%m-%d").to_string())
 }
 
 /// Срок поддержки, если его сообщает сам сервер. Колонка `eol-lts` есть только у
@@ -222,8 +220,15 @@ mod tests {
         let support = support_of(&sections(table, "M"));
         assert_eq!(support.ends.as_deref(), Some("2026-07-11"));
         assert_eq!(support.extended_ends.as_deref(), Some("2028-06-30"));
-        let odd = support_of(&sections("M support-end\nsoon\n", "M"));
-        assert_eq!((odd.ends, odd.extended_ends), (None, None));
+        for odd in [
+            "soon",
+            "2030-13-01",
+            "2030-02-31",
+            "+12030-01-01",
+            "-0001-01-01",
+        ] {
+            assert_eq!(day(odd), None, "{odd}");
+        }
         // Строки о выпуске в таблице не нашлось.
         let none = support_of(&sections("M support\nversion,codename,series,eol\n", "M"));
         assert_eq!(none.ends, None);

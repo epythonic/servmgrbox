@@ -273,13 +273,13 @@ fn live_what_must_not_happen_is_refused() {
         assert_eq!(stand.state().packages, before);
     });
     // Без root план строится, а изменение отклонено до начала.
-    let turn = firewall_server_turn();
-    let (live, _) = fw_server();
+    // Сервер готовится заново: между двумя очередями его мог занять другой тест.
+    let stand = Stand::alpine();
+    let live = &stand.live;
     let plain = live.trusted_server_as(2224, "cshuser").id;
     let plan = plan(&live.store, &plain, &install("pt-c++"), None).unwrap();
     let refused = change(&live.store, &plain, &install("pt-c++"), &plan.lines, None);
     assert_eq!(refusal(refused).0, PackageReason::NeedsRoot);
-    drop(turn);
 }
 
 /// Пакет, который не настраивается, назван; посторонний сломанный не портит

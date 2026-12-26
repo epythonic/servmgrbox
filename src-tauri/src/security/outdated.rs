@@ -16,7 +16,7 @@ const SCRIPT: &str = include_str!("../scripts/outdated_programs.sh");
 /// Предел вывода: после обновления `libc` строка будет у каждого процесса и
 /// каждой его библиотеки.
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
-/// Службы, которые нельзя перезапустить отдельно: без шины D-Bus перестают
+/// Службы сервера, которые нельзя перезапустить отдельно: без шины D-Bus перестают
 /// отвечать systemd и logind.
 const RESTART_WITH_SERVER: [&str; 2] = ["dbus.service", "dbus-broker.service"];
 
@@ -62,11 +62,13 @@ fn owner_of(pid: &str, group: &str) -> Option<OutdatedOwner> {
         return Some(OutdatedOwner::System);
     }
     if let Some(unit) = unit_of(group) {
-        return Some(if RESTART_WITH_SERVER.contains(&unit.name.as_str()) {
-            OutdatedOwner::System
-        } else {
-            OutdatedOwner::Service { unit }
-        });
+        return Some(
+            if !unit.user && RESTART_WITH_SERVER.contains(&unit.name.as_str()) {
+                OutdatedOwner::System
+            } else {
+                OutdatedOwner::Service { unit }
+            },
+        );
     }
     let session = group.split('/').any(|part| {
         (part.starts_with("session-") && part.ends_with(".scope"))
@@ -151,6 +153,7 @@ mod tests {
              30\t/system.slice/docker-{id}.scope\tinside\t/usr/lib/libc.so.6\n\
              40\t/user.slice/user-1000.slice/session-3.scope\tbash\t/usr/lib/libc.so.6\n\
              41\t/user.slice/user-1000.slice/user@1000.service/init.scope\tsystemd\t/usr/lib/libc.so.6\n\
+             42\t/user.slice/user-1000.slice/user@1000.service/app.slice/dbus.service\tdbus-daemon\t/usr/lib/libc.so.6\n\
              50\t/\tcrond\t/lib/ld-musl-aarch64.so.1\n\
              M end\n"
         );
@@ -160,6 +163,13 @@ mod tests {
             unit: SystemdUnit {
                 name: "web.service".to_string(),
                 user: false,
+            },
+        };
+        // Шина пользователя перезапускается вместе с его сеансом, а не с сервером.
+        let own_bus = OutdatedOwner::Service {
+            unit: SystemdUnit {
+                name: "dbus.service".to_string(),
+                user: true,
             },
         };
         let owners: Vec<_> = read
@@ -175,6 +185,7 @@ mod tests {
                 (&OutdatedOwner::System, "dbus-daemon", 1),
                 (&OutdatedOwner::Session, "bash", 1),
                 (&OutdatedOwner::Session, "systemd", 1),
+                (&own_bus, "dbus-daemon", 1),
                 (&OutdatedOwner::Other, "crond", 1),
             ]
         );

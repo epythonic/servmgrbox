@@ -60,8 +60,15 @@ servers() {
   done
 }
 
-answer=$(simulate "$kind" "$name" 2>&1)
-code=$?
+# Имена пакетов пробелов не содержат.
+if [ "$manager-$kind" = apt-upgrade-security ]; then
+  fixable=$(safe_fixes)
+  code=$?
+  if [ "$code" -eq 0 ]; then answer=$(simulate "$kind" $fixable 2>&1); code=$?; else answer=$fixable; fi
+else
+  answer=$(simulate "$kind" "$name" 2>&1)
+  code=$?
+fi
 [ "$code" -ne 2 ] || { printf '%s\n' "$answer" >&2; exit 2; }
 part code
 echo "$code"
@@ -103,7 +110,7 @@ if [ "$manager" = apt ] && [ "$code" -eq 0 ]; then
     install) set -- install -- "$name" ;;
     upgrade) set -- install --only-upgrade -- "$name" ;;
     upgrade-all) set -- --with-new-pkgs upgrade ;;
-    upgrade-security) set -- install --only-upgrade -- $(safe_fixes) ;;
+    upgrade-security) set -- install --only-upgrade -- $fixable ;;
     *) set -- ;;
   esac
   if [ $# -gt 0 ]; then

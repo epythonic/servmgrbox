@@ -20,10 +20,15 @@ export function failureLines(error: unknown): string[] {
   return [t(failure.key, failure.params), ...(failure.detail ? [`${t("operations.serverMessage")}: ${failure.detail}`] : [])];
 }
 
-/** Занят ли экран: идёт изменение, составляется план или сервер ещё работает. */
+/** Занято ли само приложение: идёт изменение, составляется план или ждут исхода. */
+function isWorking(serverId: string): boolean {
+  const { acting, planning, awaited } = usePackages().stateOf(serverId);
+  return acting || planning || awaited !== null;
+}
+
+/** Занят ли экран: работает приложение или менеджер на сервере. */
 export function isOccupied(serverId: string): boolean {
-  const { acting, planning, awaited, packages } = usePackages().stateOf(serverId);
-  return acting || planning || awaited !== null || packages?.work.status === "busy";
+  return isWorking(serverId) || usePackages().stateOf(serverId).packages?.work.status === "busy";
 }
 
 /**
@@ -31,8 +36,26 @@ export function isOccupied(serverId: string): boolean {
  * Отказ показывается на экране: спрашивать тогда не о чем.
  */
 export async function askChange(serverId: string, change: PackageChange, changed = false): Promise<void> {
+  if (!isOccupied(serverId)) await askPlan(serverId, change, changed);
+}
+
+/**
+ * Спрашивает об изменении, о котором просил другой раздел. Экран только открыт,
+ * и показанная занятость сервера могла остаться с прошлого раза, поэтому о ней
+ * говорит сам сервер. Просьба не пропадает молча: занятое приложение отвечает
+ * сообщением.
+ */
+export async function askProposed(serverId: string): Promise<void> {
   const store = usePackages();
-  if (isOccupied(serverId)) return;
+  const change = store.takeProposed(serverId);
+  if (!change) return;
+  if (isWorking(serverId)) store.setNotice(serverId, { text: [i18n.global.t("packages.proposedLater", { change: changeTitle(change) })], failed: true });
+  else await askPlan(serverId, change, false);
+}
+
+/** Составляет план и открывает вопрос; занятость проверил вызвавший. */
+async function askPlan(serverId: string, change: PackageChange, changed: boolean): Promise<void> {
+  const store = usePackages();
   store.setNotice(serverId, null);
   store.setProgress(serverId, { planning: true });
   try {

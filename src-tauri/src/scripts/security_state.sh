@@ -22,16 +22,9 @@
 mark=$1
 part() { printf '%s %s\n' "$mark" "$1"; }
 
-# security_sources: даты загруженных источников исправлений. Спрашивается сам
-# APT, а не папка списков: в ней остаются и файлы источников, которых в настройках
-# уже нет. Источник узнаётся по имени выпуска, а не по адресу: зеркала
-# называются как угодно.
+# security_sources: даты загруженных источников исправлений
 security_sources() {
-  apt-get indextargets --format '$(FILENAME)|$(METAKEY)|$(RELEASE)|$(SUITE)|$(LABEL)' 'Created-By: Packages' 2>/dev/null | while IFS='|' read -r file key release suite label; do
-    case $release/$suite/$label in
-      *-security/* | */updates/* | */Debian-Security) ;;
-      *) continue ;;
-    esac
+  fix_targets | while IFS='|' read -r file key rest; do
     # Имя файла — адрес папки выпуска, «_» и путь списка внутри неё.
     base=${file%"$(printf %s "$key" | tr / _)"*}
     changed=

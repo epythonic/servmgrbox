@@ -88,30 +88,48 @@ damaged() {
 # исправление безопасности. Сам список называет источник только самой новой
 # версии, поэтому исправление, поверх которого вышла обычная версия, видно лишь
 # в таблице `apt-cache policy`: она идёт от новой версии к старой, а
-# установленная отмечена «***».
+# установленная отмечена «***». В счёт идут версии от предлагаемой до
+# установленной: более новую, которую не пускают настройки APT, он не поставит.
 fixes() {
   set -- $(printf '%s\n' "$1" | awk '/ \[upgradable from: / { split($1, name, "/"); print name[1] ($3 == "all" ? "" : ":" $3) }')
   [ $# -gt 0 ] || return 0
   apt-cache policy -- "$@" 2>/dev/null | awk '
-    /^[^ ]/ { name = $0; sub(/:$/, "", name); newer = 1; next }
-    /^ \*\*\* / { newer = 0 }
+    /^[^ ]/ { name = $0; sub(/:$/, "", name); offered = ""; between = 0; next }
+    /^  Candidate: / { offered = $2; next }
+    /^ \*\*\* / { between = 0; next }
+    # Строка версии начинается ровно с пяти пробелов, строка источника — с
+    # большего числа: оно зависит от длины приоритета.
+    /^     [^ ]/ { if ($1 == offered) between = 1; next }
     # Строка источника: приоритет, адрес, выпуск/раздел. До Debian 11 выпуск
     # исправлений назывался «buster/updates».
-    newer && /^        / && $3 ~ /-security\/|\/updates\// && !(name in met) { met[name] = 1; print name }
+    between && /^      / && $3 ~ /-security\/|\/updates\// && !(name in met) { met[name] = 1; print name }
   '
 }
 
 # safe_fixes: те из них, что обновляются без удаления других пакетов. Это же
-# исключает удержанные: `upgrade` не меняет их сам.
+# исключает удержанные: `upgrade` не меняет их сам. Если APT отказался, печатает
+# его ответ и возвращает его код: пустой список значил бы «ставить нечего».
 safe_fixes() {
-  safe=$(apt-get -s --with-new-pkgs upgrade 2>/dev/null | sed -n 's/^Inst \([^ ]*\) \[.*/\1/p')
+  safe=$(apt-get -s --with-new-pkgs upgrade 2>&1) || { set -- $?; printf '%s\n' "$safe"; return "$1"; }
+  safe=$(printf '%s\n' "$safe" | sed -n 's/^Inst \([^ ]*\) \[.*/\1/p')
   [ -n "$safe" ] || return 0
   fixes "$(apt list --upgradable 2>/dev/null)" | grep -xF -- "$safe"
+  return 0
 }
 
-# simulate KIND [NAME]: план менеджера своими словами. Код — код менеджера.
-#   install, upgrade, remove — о пакете NAME; upgrade-all; upgrade-security —
-#   только исправления безопасности; finish
+# fix_targets: загруженные и только настроенные списки источников исправлений, по
+# строке «файл|путь|выпуск|origin|suite|codename|label|component|адрес».
+# Спрашивается сам APT, а не папка списков: в ней остаются и файлы источников,
+# которых в настройках уже нет. Источник узнаётся по имени выпуска, а не по
+# адресу: зеркала называются как угодно.
+fix_targets() {
+  apt-get indextargets --format '$(FILENAME)|$(METAKEY)|$(RELEASE)|$(ORIGIN)|$(SUITE)|$(CODENAME)|$(LABEL)|$(COMPONENT)|$(SITE)' 'Created-By: Packages' 2>/dev/null |
+    awk -F '|' '($3 "/" $5 "/") ~ /-security\/|\/updates\// || $7 == "Debian-Security"'
+}
+
+# simulate KIND [NAME...]: план менеджера своими словами. Код — код менеджера.
+#   install, upgrade, remove — о пакете NAME; upgrade-all; upgrade-security — о
+#   пакетах из safe_fixes; finish
 simulate() {
   case $manager-$1 in
     apt-install) apt-get -s install -- "$2" ;;
@@ -119,7 +137,7 @@ simulate() {
     apt-remove) apt-get -s remove -- "$2" ;;
     apt-upgrade-all) apt-get -s --with-new-pkgs upgrade ;;
     apt-upgrade-security)
-      set -- $(safe_fixes)
+      shift
       if [ $# -gt 0 ]; then apt-get -s --no-remove install --only-upgrade -- "$@"; fi
       ;;
     apt-finish)

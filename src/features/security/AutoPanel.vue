@@ -10,7 +10,7 @@ import { useFormatters } from "@/shared/i18n/format";
 import AppButton from "@/shared/ui/AppButton.vue";
 import { confirmAction } from "@/shared/ui/confirm";
 import PanelBox from "@/shared/ui/PanelBox.vue";
-import { canSwitchOn, problemText } from "./security";
+import { canSwitchOn, limitTexts, problemText } from "./security";
 
 const { auto } = defineProps<{ auto: AutoUpdates; acting: boolean }>();
 const emit = defineEmits<{ set: [enabled: boolean]; install: [] }>();
@@ -45,6 +45,7 @@ async function ask(enabled: boolean): Promise<void> {
     <ul v-if="!works">
       <li v-for="problem in auto.problems" :key="`${problem.kind} ${problem.kind === 'timerOff' ? problem.name : ''}`" :data-security-problem="problem.kind">{{ problemText(problem) }}</li>
     </ul>
+    <p v-for="limit in limitTexts(auto)" :key="limit" class="limit" data-security="auto-limit">{{ limit }}</p>
     <p class="muted" data-security="last-run">{{ auto.lastRunAt ? t("security.auto.lastRun", { time: format.dateTime(auto.lastRunAt * 1000) }) : t("security.auto.neverRan") }}</p>
     <p v-if="auto.installed" class="muted" data-security="auto-reboot">{{ reboots }}</p>
   </PanelBox>
@@ -73,6 +74,11 @@ async function ask(enabled: boolean): Promise<void> {
     gap: 4px;
     margin: 0;
     padding-left: 18px;
+    overflow-wrap: anywhere;
+  }
+
+  .limit {
+    color: var(--warn);
     overflow-wrap: anywhere;
   }
 

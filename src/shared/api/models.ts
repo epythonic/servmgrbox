@@ -1801,10 +1801,11 @@ export interface ReleaseSupport {
 
 /**
  * Что мешает обновлениям ставиться самим: нет программы, выключена установка, всё
- * расписание APT или загрузка списков, не идёт таймер, не работает cron, нет задания.
+ * расписание APT или загрузка списков, не идёт таймер, не работает cron, нет задания,
+ * нет источника исправлений или ни один из них программе не разрешён.
  */
 export type AutoProblem =
-  | { kind: "programMissing" | "switchedOff" | "periodicOff" | "listsOff" | "cronStopped" | "scheduleMissing" }
+  | { kind: "programMissing" | "switchedOff" | "periodicOff" | "listsOff" | "cronStopped" | "scheduleMissing" | "noSource" | "sourcesExcluded" }
   | { kind: "timerOff"; name: string };
 
 /** Автоматические обновления APT. */
@@ -1819,6 +1820,11 @@ export interface AutoUpdates {
   /** Перезагрузит ли сервер себя сам и во сколько; без времени — сразу. */
   reboots: boolean;
   rebootTime: string | null;
+  /** Источники исправлений, которые программе не разрешены. */
+  skippedSources: string[];
+  /** Пакеты, которые она не обновляет, и пакеты, кроме которых ничего не обновляет: выражения из настроек. */
+  skippedPackages: string[];
+  onlyPackages: string[];
 }
 
 /** Исход включения или выключения; `overriddenBy` — файл, из-за которого записанное не подействовало. */

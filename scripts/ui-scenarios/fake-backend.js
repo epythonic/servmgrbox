@@ -86,7 +86,7 @@
       manager: "apt", managerName: "apt",
       updates: { answer: "known", fixes: [{ name: "libssl3", from: "3.0.14", to: "3.0.15", held: false }, { name: "mysql-server", from: "8.0", to: "8.4", held: true }], others: 5, listsUpdatedAt: 1798196000, sourceChangedAt: 1798120000, detail: "" },
       support: { release: "Debian GNU/Linux 13 (trixie)", ends: null, extendedEnds: null },
-      autoUpdates: { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }, { kind: "timerOff", name: "apt-daily-upgrade.timer" }], lastRunAt: 1798000000, reboots: false, rebootTime: null },
+      autoUpdates: { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }, { kind: "timerOff", name: "apt-daily-upgrade.timer" }], lastRunAt: 1798000000, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] },
       reboot: { state: "unknown", running: "6.1.0-9-amd64" }, now: 1798200000,
     },
     /** Файл, который отменяет записанную настройку автоматических обновлений. */

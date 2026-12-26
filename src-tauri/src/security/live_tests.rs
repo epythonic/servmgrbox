@@ -14,7 +14,7 @@ use crate::security_failure::{SecurityFailure, SecurityReason};
 use crate::ssh::live_tests::{docker_server, fw_server, logind_server, systemd_server, Live};
 
 /// Ставит старые версии и убирает то, что оставили тесты.
-const CLEAN: &str = "export DEBIAN_FRONTEND=noninteractive; systemctl stop zz-old; rm -f /etc/systemd/system/zz-old.service /usr/local/bin/zz-old /usr/bin/unattended-upgrade /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/99local; systemctl daemon-reload; apt-mark unhold $(dpkg-query -W -f='${Package} ' 'pt-*'); dpkg --force-all -P $(dpkg-query -W -f='${Package} ' 'pt-*'); apt-get update; apt-get install -y --allow-downgrades pt-fix=1.0 pt-only=1.0 pt-app=1.0 pt-lib=1.0; apt-mark auto pt-only; true";
+const CLEAN: &str = "export DEBIAN_FRONTEND=noninteractive; systemctl stop zz-old; rm -f /etc/systemd/system/zz-old.service /usr/local/bin/zz-old /usr/bin/unattended-upgrade /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/50unattended-upgrades /etc/apt/apt.conf.d/99local; systemctl daemon-reload; apt-mark unhold $(dpkg-query -W -f='${Package} ' 'pt-*'); dpkg --force-all -P $(dpkg-query -W -f='${Package} ' 'pt-*'); apt-get update; apt-get install -y --allow-downgrades pt-fix=1.0 pt-only=1.0 pt-app=1.0 pt-lib=1.0; apt-mark auto pt-only; true";
 
 /// Команда от root по соединению приложения.
 fn sh(live: &Live, server: &str, command: &str) -> String {
@@ -90,8 +90,13 @@ fn live_automatic_updates_are_switched_and_checked() {
     else {
         panic!("the outcome is unknown");
     };
-    assert_eq!(auto_updates.problems, []);
+    // Включено, но источник исправлений программе не разрешён.
+    assert_eq!(auto_updates.problems, [AutoProblem::SourcesExcluded]);
+    assert_eq!(auto_updates.skipped_sources, ["stable-security"]);
     assert_eq!(overridden_by, None);
+    sh(&live, &server, "echo 'Unattended-Upgrade::Origins-Pattern { \"label=Test-Security\"; };' > /etc/apt/apt.conf.d/50unattended-upgrades");
+    let read = state(&live.store, &server, None).unwrap();
+    assert_eq!(read.auto_updates.unwrap().problems, []);
     assert_eq!(
         sh(&live, &server, &format!("cat {path}; stat -c %a {path}")),
         "// mine\nAPT::Periodic::AutocleanInterval \"7\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n644"

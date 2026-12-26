@@ -2,10 +2,12 @@
 //! и выключить.
 //!
 //! «Включено» в одном файле ещё ничего не значит: программу могли удалить,
-//! следующий файл мог выключить её обратно, а расписание — не работать. Поэтому
-//! состояние складывается из действующих значений и расписания, а после записи
-//! читается заново.
+//! следующий файл мог выключить её обратно, расписание — не работать, а источник
+//! исправлений мог не попасть в разрешённые (`allowed.rs`). Поэтому состояние
+//! складывается из действующих значений и расписания, а после записи читается
+//! заново.
 
+use super::allowed;
 use crate::models::{AutoProblem, AutoUpdates, AutoUpdatesOutcome, PackageManager, ServerProfile};
 use crate::package_manager;
 use crate::remote_write::{
@@ -106,6 +108,13 @@ pub(super) fn judge(parts: &HashMap<&str, Vec<&str>>) -> AutoUpdates {
         problems.push(AutoProblem::ListsOff);
     }
     problems.extend(schedule_problems(lines("auto-timer")));
+    let limits = allowed::read(parts);
+    if limits.no_source {
+        problems.push(AutoProblem::NoSource);
+    }
+    if limits.all_excluded {
+        problems.push(AutoProblem::SourcesExcluded);
+    }
     let value = |name: &str| settings.0.get(name).map(|value| value.trim());
     let reboots = value(REBOOT).is_some_and(|word| {
         // Слова, которые APT считает согласием.
@@ -124,6 +133,9 @@ pub(super) fn judge(parts: &HashMap<&str, Vec<&str>>) -> AutoUpdates {
         reboot_time: value(REBOOT_TIME)
             .filter(|time| reboots && !time.is_empty())
             .map(str::to_string),
+        skipped_sources: limits.sources,
+        skipped_packages: limits.skipped,
+        only_packages: limits.only,
     }
 }
 
@@ -355,6 +367,23 @@ mod tests {
             [AutoProblem::ScheduleMissing]
         );
         assert!(schedule_problems(&["cron yes"]).is_empty());
+    }
+
+    /// Программа без разрешённого источника исправлений ничего не ставит.
+    #[test]
+    fn a_program_without_a_source_installs_nothing() {
+        let source = "/f|k|bookworm-security|Debian|oldstable-security|bookworm-security|Debian-Security|main|http://deb.debian.org/x\n";
+        let with = |rules: &str, sources: &str| {
+            state(&format!(
+                "{WORKS}M auto-rules\n{rules}M auto-distro\nDebian\nbookworm\nM auto-sources\n{sources}"
+            ))
+        };
+        let rule = "Unattended-Upgrade::Origins-Pattern::=label=Debian-Security\n";
+        assert_eq!(with(rule, source).problems, []);
+        let excluded = with("", source);
+        assert_eq!(excluded.problems, [AutoProblem::SourcesExcluded]);
+        assert_eq!(excluded.skipped_sources, ["bookworm-security"]);
+        assert_eq!(with(rule, "").problems, [AutoProblem::NoSource]);
     }
 
     /// Время перезагрузки называется, только если она включена.

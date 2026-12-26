@@ -2048,6 +2048,7 @@ export const en: Messages = {
     },
   },
   packages: {
+    proposedLater: "{change}: no plan was made, because another change of packages is not finished yet. Try again after it.",
     failed: "The packages could not be read",
     managers: { apt: "APT", apk: "apk" },
     summary: {
@@ -2264,6 +2265,11 @@ export const en: Messages = {
         now: "If an update asks for a reboot, the server will reboot at once and without a question.",
         at: "If an update asks for a reboot, the server will reboot by itself at {time}.",
       },
+      limit: {
+        sources: "The program does not install fixes from {names}: it is not allowed to.",
+        skipped: "The program does not update these packages: {names}",
+        only: "The program updates only these packages: {names}",
+      },
       problem: {
         programMissing: "The program that installs them, unattended-upgrades, is missing.",
         switchedOff: "Installation is turned off in the APT settings.",
@@ -2272,6 +2278,8 @@ export const en: Messages = {
         timerOff: "The timer {name} is not running or not enabled. You can enable it in the terminal: systemctl enable --now {name}",
         cronStopped: "There is no systemd, and cron is not running: nothing can start the updates.",
         scheduleMissing: "The job that starts the updates was not found.",
+        noSource: "There is no source of security fixes in the settings of APT: there is nothing to install.",
+        sourcesExcluded: "The program is not allowed to use the source of security fixes. Check Allowed-Origins and Origins-Pattern in the settings of unattended-upgrades.",
       },
       question: {
         on: "Turn automatic updates on?",
@@ -2299,7 +2307,7 @@ export const en: Messages = {
       current: "Supported until {day}.",
       currentThenExtended: "Supported until {day}, then extended support until {extended}.",
       extended: "Regular support ended on {day}, extended support lasts until {extended}.",
-      over: "Support ended on {day}. Move to a newer release: there will be no more fixes for this one.",
+      over: "Support ended on {day}. New fixes for this release come only with paid support, if there is any and it is attached. Otherwise move to a newer release.",
       source: "The source of fixes last changed on {time}",
     },
     failure: {

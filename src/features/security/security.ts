@@ -65,6 +65,17 @@ export function problemText(problem: AutoProblem): string {
   return i18n.global.t(`security.auto.problem.${problem.kind}`, { name: problem.kind === "timerOff" ? problem.name : "" });
 }
 
+/** Что программа пропустит, хотя и работает; если она не ставит ничего, об этом говорит помеха. */
+export function limitTexts({ problems, skippedSources, skippedPackages, onlyPackages }: AutoUpdates): string[] {
+  const { t } = i18n.global;
+  const excluded = problems.some(({ kind }) => kind === "sourcesExcluded");
+  return [
+    ...(skippedSources.length && !excluded ? [t("security.auto.limit.sources", { names: skippedSources.join(", ") })] : []),
+    ...(skippedPackages.length ? [t("security.auto.limit.skipped", { names: skippedPackages.join(", ") })] : []),
+    ...(onlyPackages.length ? [t("security.auto.limit.only", { names: onlyPackages.join(", ") })] : []),
+  ];
+}
+
 /** Мешают ли обновлениям настройки, которые может исправить само приложение. */
 export function canSwitchOn({ installed, problems }: AutoUpdates): boolean {
   return installed && problems.some(({ kind }) => kind === "switchedOff" || kind === "periodicOff" || kind === "listsOff");

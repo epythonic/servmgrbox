@@ -32,6 +32,8 @@ const others = computed(() => {
   if (!found || found.answer === "unread" || found.answer === "noLists") return null;
   const count = t("security.others.count", { count: format.number(found.others) }, found.others);
   if (found.answer === "untold") return found.others ? count : t("security.others.none");
+  // Без источника исправлений неизвестно, есть ли они среди этих обновлений.
+  if (found.answer === "noSource") return found.others ? count : null;
   return found.others ? t("security.others.rest", { upgrades: count }) : null;
 });
 /** О чём предупредить, даже если исправлений ноль. */

@@ -15,7 +15,7 @@ import type { SectionId } from "@/shared/sections";
 import AppButton from "@/shared/ui/AppButton.vue";
 import FailureReason from "@/shared/ui/FailureReason.vue";
 import ListFrame from "@/shared/ui/ListFrame.vue";
-import { acceptChange, askChange, declineChange, followAwaited, isOccupied, refreshLists } from "./actions";
+import { acceptChange, askChange, askProposed, declineChange, followAwaited, isOccupied, refreshLists } from "./actions";
 import PackageDetails from "./PackageDetails.vue";
 import { busyPeriodMs, countUpgrades, refreshPeriodMs, rowNamed, rowsOf, shortestQuery } from "./packages";
 import PackagesNotes from "./PackagesNotes.vue";
@@ -60,8 +60,7 @@ usePolling(async () => {
 }, busyPeriodMs);
 onMounted(() => {
   store.enter(server.id);
-  const proposed = store.takeProposed(server.id);
-  if (proposed) ask(proposed);
+  void askProposed(server.id);
 });
 
 let typing: number | undefined;

@@ -19,6 +19,8 @@
 #   pt-fix 1.1         исправление; обычный источник уже предлагает 2.0
 #   pt-only 1.1        исправление, поверх которого ничего не вышло
 #   pt-break 1.1       исправление, которое конфликтует с pt-rival
+#   pt-pin 2.0         исправление; в обычном источнике 1.0 и 1.1, а сценарии
+#                      не пускают 2.0 настройками APT
 set -e
 repo=/srv/repo
 fixes=/srv/fixes
@@ -88,6 +90,8 @@ build pt-fix 2.0
 build pt-only 1.0
 build pt-break 1.0
 build pt-rival 1.0
+build pt-pin 1.0
+build pt-pin 1.1
 
 # Имя выпуска APT берёт из Release, поэтому этому репозиторию нужна настоящая
 # раскладка с суммами. Date — сегодня: источник живой.
@@ -98,6 +102,7 @@ cd "$fixes"
 build pt-fix 1.1
 build pt-only 1.1
 build pt-break 1.1 "Conflicts: pt-rival"
+build pt-pin 2.0
 mv Packages "$lists/Packages"
 (
   cd dists/stable-security

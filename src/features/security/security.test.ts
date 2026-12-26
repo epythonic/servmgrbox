@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AutoProblem, AutoUpdates, OutdatedProgram, SecurityState, SecurityUpdates } from "@/shared/api/models";
 import { setLanguage } from "@/shared/i18n";
-import { areListsOld, autoNotice, canInstall, canSwitchOn, filesText, isSourceSilent, orderedPrograms, supportStage, verdictOf } from "./security";
+import { areListsOld, autoNotice, canInstall, canSwitchOn, filesText, isSourceSilent, limitTexts, orderedPrograms, supportStage, verdictOf } from "./security";
 
 const day = 86_400;
 const now = 1_798_200_000;
@@ -18,7 +18,7 @@ function state(updates: Partial<SecurityUpdates> | null = {}, change: Partial<Se
 
 /** Автоматические обновления с этими помехами. */
 function auto(...kinds: Exclude<AutoProblem["kind"], "timerOff">[]): AutoUpdates {
-  return { installed: !kinds.includes("programMissing"), switchedOn: !kinds.includes("switchedOff"), problems: kinds.map((kind) => ({ kind })), lastRunAt: null, reboots: false, rebootTime: null };
+  return { installed: !kinds.includes("programMissing"), switchedOn: !kinds.includes("switchedOff"), problems: kinds.map((kind) => ({ kind })), lastRunAt: null, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] };
 }
 const fix = { name: "libssl3", from: "1", to: "2", held: false };
 
@@ -70,6 +70,14 @@ describe("automatic updates", () => {
     expect(canSwitchOn(auto("listsOff"))).toBe(true);
     expect(canSwitchOn(auto("cronStopped"))).toBe(false);
     expect(canSwitchOn(auto("programMissing", "switchedOff"))).toBe(false);
+  });
+
+  it("tells what the program leaves out", () => {
+    expect(limitTexts(auto())).toEqual([]);
+    const limited = { ...auto(), skippedSources: ["noble-apps-security"], skippedPackages: ["linux-"], onlyPackages: ["^curl$"] };
+    expect(limitTexts(limited)).toHaveLength(3);
+    // О том, что не разрешён ни один источник, уже сказала помеха.
+    expect(limitTexts({ ...limited, problems: [{ kind: "sourcesExcluded" }] })).toHaveLength(2);
   });
 
   it("names the outcome by what was read, not by what was written", () => {

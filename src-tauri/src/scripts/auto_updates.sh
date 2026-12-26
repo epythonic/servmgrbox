@@ -1,15 +1,20 @@
 # Ставит ли APT обновления сам. Решает не скрипт, а auto_updates.rs: здесь только
 # факты.
 #
-# Не запускается сам: его текст стоит перед security_state.sh и
-# auto_updates_owner.sh, а у скрипта есть функция part. Ничего не меняет, root не
-# нужен.
+# Не запускается сам: его текст стоит после package_common.sh и перед
+# security_state.sh или auto_updates_state.sh, а у скрипта есть функция part.
+# Ничего не меняет, root не нужен.
 #
 # auto_updates печатает части:
 #
 #   auto-program    есть, если установлена программа unattended-upgrade
 #   auto-settings   действующие значения, а не записанные в одном из файлов: по
 #                   строке «ИМЯ=ЗНАЧЕНИЕ», незаданное отсутствует
+#   auto-rules      что программе разрешено: по строке «ИМЯ=ЗНАЧЕНИЕ» на каждый
+#                   источник и каждое имя пакета в её настройках
+#   auto-distro     имя и выпуск системы, которые она подставляет в правила
+#   auto-sources    источники исправлений, по строке из fix_targets. Эти три
+#                   части есть, только если программа установлена
 #   auto-timer      имя таймера systemd и слова is-active и is-enabled о нём, по
 #                   строке на таймер; без systemd — «cron yes», «cron no» или
 #                   «cron missing»
@@ -36,7 +41,16 @@ cron_works() {
 
 # auto_updates: части, перечисленные выше
 auto_updates() {
-  if command -v unattended-upgrade >/dev/null 2>&1; then part auto-program; fi
+  if command -v unattended-upgrade >/dev/null 2>&1; then
+    part auto-program
+    part auto-rules
+    apt-config dump --format '%f=%v%n' 2>/dev/null | grep -i '^Unattended-Upgrade::\(Allowed-Origins\|Origins-Pattern\|Package-Blacklist\|Package-Whitelist\)::'
+    part auto-distro
+    lsb_release -i -s 2>/dev/null
+    lsb_release -c -s 2>/dev/null
+    part auto-sources
+    fix_targets
+  fi
   part auto-settings
   for name in APT::Periodic::Enable APT::Periodic::Update-Package-Lists APT::Periodic::Unattended-Upgrade \
     Unattended-Upgrade::Automatic-Reboot Unattended-Upgrade::Automatic-Reboot-Time; do

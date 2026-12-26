@@ -126,7 +126,7 @@ pub(crate) fn fingerprint(key: &[u8]) -> String {
 }
 
 /// Подходит ли `text` под шаблон, где `*` — любая строка, `?` — любой символ.
-fn glob(pattern: &[u8], text: &[u8]) -> bool {
+pub(crate) fn glob(pattern: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0, 0);
     let mut star = None;
     while t < text.len() {

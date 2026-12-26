@@ -28,7 +28,15 @@ shown=$(cat)
 now=$(work)
 case $now in busy*) refuse busy "${now#busy }" ;; esac
 [ "$kind" = finish ] || ! interrupted || refuse interrupted
-planned=$(simulate "$kind" "$name" 2>/dev/null | plan_lines)
+# Исправления выбираются один раз: ставится ровно то, что сверено с планом. Имена
+# пакетов пробелов не содержат.
+fixable=
+if [ "$manager-$kind" = apt-upgrade-security ]; then
+  fixable=$(safe_fixes) || refuse changed
+  planned=$(simulate "$kind" $fixable 2>/dev/null | plan_lines)
+else
+  planned=$(simulate "$kind" "$name" 2>/dev/null | plan_lines)
+fi
 [ "$planned" = "$shown" ] || refuse changed "$name"
 
 # Оборванный вывод не должен помешать закончить начатое ниже. Обработчик, а не
@@ -56,7 +64,7 @@ if printf '%s\n' "$shown" | grep -qE '^(Remv|Purg) '; then keep=; fi
 case $manager-$kind in
   apt-upgrade) named=$name ;;
   apt-finish) named=$(damaged) ;;
-  apt-upgrade-security) named=$(safe_fixes) ;;
+  apt-upgrade-security) named=$fixable ;;
   *) named= ;;
 esac
 automatic=

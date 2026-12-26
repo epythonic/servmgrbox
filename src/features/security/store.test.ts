@@ -13,7 +13,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => undefined) }));
 
 const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
-const off: AutoUpdates = { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }], lastRunAt: null, reboots: false, rebootTime: null };
+const off: AutoUpdates = { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }], lastRunAt: null, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] };
 const on: AutoUpdates = { ...off, switchedOn: true, problems: [] };
 const quiet: OutdatedPrograms = { complete: true, gap: null, programs: [] };
 

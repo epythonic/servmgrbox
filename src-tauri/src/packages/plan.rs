@@ -166,7 +166,7 @@ fn parse(
             }
             return Err(rejected());
         }
-        PackageChange::UpgradeAll if lines("code") != ["0"] => {
+        PackageChange::UpgradeAll | PackageChange::UpgradeSecurity if lines("code") != ["0"] => {
             if state.manager == PackageManager::Apk && lines("code") == [APK_UNAVAILABLE] {
                 return Err(PackageFailure::about(
                     PackageReason::ListsUnavailable,
@@ -490,6 +490,11 @@ mod tests {
         let refused =
             read("Inst pt-fix [1.0] (2.0 localhost [all])\nRemv pt-app [1.0]").unwrap_err();
         assert_eq!(refused.reason, PackageReason::WouldRemove);
+        // Отказ менеджера — не «ставить нечего».
+        let broken = "M code\n100\nM lines\nM answer\nE: Unmet dependencies\n";
+        let failure = parse(broken, "M", &state, &change).unwrap_err();
+        assert_eq!(failure.reason, PackageReason::Rejected);
+        assert_eq!(failure.detail, "E: Unmet dependencies");
         let alpine = state_with(PackageManager::Apk, Vec::new());
         assert!(check_state(&alpine, &change).is_err());
         assert!(check_state(&state, &change).is_ok());

@@ -4781,6 +4781,10 @@
       await refresh();
       check(`security: '${answer}' is not called zero`, verdict() === answer && said().includes(words) && !said().includes("are installed"), said());
     }
+    Object.assign(updates, { answer: "noSource", others: 12 });
+    await refresh();
+    check("security: without a source other updates are not called harmless", flat(at("others")) === "12 updates", flat(at("others")));
+    updates.others = 5;
     check("security: the words of the manager are shown as text", flat(at("detail")).includes("<i>Malformed</i>") && page.count(`${at("detail")} i`) === 0, flat(at("detail")));
     updates.detail = "";
     updates.answer = "known";
@@ -4822,6 +4826,14 @@
     server.security.autoUpdates.rebootTime = "02:00";
     await refresh();
     check("security: working updates are told with the last run and the reboot", auto() === "works" && flat(at("auto-reboot")).includes("by itself at 02:00") && flat(at("last-run")).includes("last finished without errors") && page.count(at("auto-on")) === 0, flat(at("auto")));
+    Object.assign(server.security.autoUpdates, { skippedSources: ["noble-apps-security"], skippedPackages: ["linux-", "<b>"] });
+    await refresh();
+    const limits = () => page.texts(at("auto-limit")).join(" | ");
+    check("security: what the program leaves out is told", auto() === "works" && limits().includes("noble-apps-security") && limits().includes("linux-, <b>") && page.count(`${at("auto-limit")} b`) === 0, limits());
+    Object.assign(server.security.autoUpdates, { problems: [{ kind: "sourcesExcluded" }], skippedPackages: [] });
+    await refresh();
+    check("security: a program without an allowed source does not work", auto() === "blocked" && problems() === "sourcesExcluded" && page.count(at("auto-limit")) === 0 && page.count(at("auto-on")) === 0, flat(at("auto")));
+    Object.assign(server.security.autoUpdates, { problems: [], skippedSources: [] });
     server.autoOverride = "/etc/apt/apt.conf.d/99local";
     await page.click(at("auto-off"));
     await page.click('[data-shell="confirm-yes"]');
@@ -4846,7 +4858,7 @@
     check("security: extended support is told from regular", flat("[data-security-support]") === "Regular support ended on July 11, 2026, extended support lasts until June 30, 2028." && page.attr("[data-security-support]", "data-security-support") === "extended", flat("[data-security-support]"));
     server.security.support = { release: "Ubuntu 25.10", ends: "2026-07-09", extendedEnds: null };
     await refresh();
-    check("security: an unsupported release is told so", flat("[data-security-support]").includes("there will be no more fixes"), flat("[data-security-support]"));
+    check("security: an unsupported release is told so", flat("[data-security-support]").includes("only with paid support"), flat("[data-security-support]"));
     check("security: a needed reboot is told", flat(at("reboot")).includes("libc6") && page.count(at("to-maintenance")) === 1, flat(at("reboot")));
     const known = structuredClone(server.security);
     Object.assign(server.security, { manager: "apk", managerName: "apk", autoUpdates: null, updates: { ...updates, answer: "untold", others: 5, sourceChangedAt: null } });
@@ -4878,7 +4890,7 @@
     await page.click('[data-section="security"]');
     await calm();
     check("security: coming back reads the programs again", server.argsOf("get_outdated_programs").length === reads + 1);
-    server.security.autoUpdates = { installed: false, switchedOn: false, problems: [{ kind: "programMissing" }], lastRunAt: null, reboots: false, rebootTime: null };
+    server.security.autoUpdates = { installed: false, switchedOn: false, problems: [{ kind: "programMissing" }], lastRunAt: null, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] };
     await refresh();
     check("security: without the program there is nothing to turn on", page.count(at("auto-on")) === 0 && page.count(at("auto-reboot")) === 0 && flat(at("last-run")).includes("no record"), flat(at("auto")));
     await page.click(at("auto-install"));

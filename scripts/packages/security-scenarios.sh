@@ -40,7 +40,15 @@ quiet apt-get -y install pt-fix=1.1
 security
 expect "an installed fix is not waiting" "pt-break;pt-only" "$(joined fixes)"
 expect "though an upgrade is" yes "$(section upgrades /tmp/security | grep -q '^pt-fix/.* 2.0 ' && echo yes)"
-quiet apt-get -y --allow-downgrades install pt-fix=1.0
+quiet apt-get -y --allow-downgrades install pt-fix=1.0 pt-pin=1.0
+security
+expect "a fix that is offered" "pt-break;pt-fix;pt-only;pt-pin" "$(joined fixes)"
+printf 'Package: pt-pin\nPin: release n=test-security\nPin-Priority: 50\n\nPackage: pt-only\nPin: release n=test-security\nPin-Priority: 1001\n' > /etc/apt/preferences.d/pins
+security
+expect "a fix that the settings do not let in is not one" "pt-break;pt-fix;pt-only" "$(joined fixes)"
+expect "though an older version is offered" yes "$(section upgrades /tmp/security | grep -q '^pt-pin/.* 1.1 ' && echo yes)"
+rm /etc/apt/preferences.d/pins
+quiet apt-get -y remove pt-pin
 
 echo "S3. only fixes are installed"
 quiet apt-get -y --allow-downgrades install pt-app=1.0 pt-lib=1.0
@@ -58,6 +66,14 @@ expect "other upgrades wait" "1.0 1.0" "$(installed pt-app) $(installed pt-lib)"
 expect "a dependency stays a dependency" pt-only "$(apt-mark showauto pt-only)"
 expect "nothing more to install" "" "$(plan upgrade-security)"
 expect "an empty plan is not a failure" 0 "$(section code /tmp/plan)"
+quiet apt-get -y --allow-downgrades install pt-only=1.0
+quiet dpkg --force-depends -r pt-lib
+expect "APT refuses to upgrade" "" "$(plan upgrade-security)"
+expect "its refusal is not an empty plan" 100 "$(section code /tmp/plan)"
+expect "and it is told" yes "$(section answer /tmp/plan | grep -qi 'unmet dependencies' && echo yes)"
+expect "nothing is changed then" "12 refused changed " "$(change upgrade-security < /dev/null) $(cat /tmp/change)"
+expect "the fix still waits" 1.0 "$(installed pt-only)"
+quiet apt-get -y install pt-lib=1.0
 
 echo "S4. where fixes come from"
 sed -i '/fixes/d' /etc/apt/sources.list
@@ -88,6 +104,13 @@ touch /var/lib/apt/periodic/upgrade-stamp 2>/dev/null || { mkdir -p /var/lib/apt
 security
 expect "the program" "MM auto-program" "$(grep '^MM auto-program' /tmp/security)"
 expect "the settings" "APT::Periodic::Update-Package-Lists=1;APT::Periodic::Unattended-Upgrade=1;Unattended-Upgrade::Automatic-Reboot=true;Unattended-Upgrade::Automatic-Reboot-Time=02:00" "$(joined auto-settings)"
+expect "the source of fixes" "stable-security|Test|stable-security|test-security|Test-Security|main" "$(joined auto-sources | cut -d '|' -f 3-8)"
+expect "nothing is allowed yet" "" "$(joined auto-rules)"
+printf 'Unattended-Upgrade::Origins-Pattern { "label=Test-Security"; "o=a\\,b"; };\nUnattended-Upgrade::Package-Blacklist { "linux-"; };\nUnattended-Upgrade::Allowed-Origins:: "Old:old";\n' > $settings/51rules
+echo '#clear Unattended-Upgrade::Allowed-Origins;' > $settings/52clear
+security
+expect "what the program is allowed" 'Unattended-Upgrade::Origins-Pattern::=label=Test-Security;Unattended-Upgrade::Origins-Pattern::=o=a\,b;Unattended-Upgrade::Package-Blacklist::=linux-' "$(joined auto-rules)"
+rm $settings/51rules $settings/52clear
 expect "the last run" "" "$(joined auto-last-run | tr -d 0-9)"
 echo 'APT { Periodic { Unattended-Upgrade "0"; }; };' > $settings/99local
 security
@@ -95,6 +118,11 @@ expect "a later file wins" yes "$(joined auto-settings | grep -q 'Unattended-Upg
 # owner NAME: какой файл определяет значение
 owner() { su -s /bin/sh nobody -c "sh -s -- $1 < $S/auto_updates_owner.sh"; }
 expect "it is named" $settings/99local "$(owner APT::Periodic::Unattended-Upgrade)"
+for copy in 99local.bak 99local.dpkg-old 99z~ 99z+; do cp $settings/99local "$settings/$copy"; done
+expect "a copy that APT skips is not" $settings/99local "$(owner APT::Periodic::Unattended-Upgrade)"
+cp $settings/99local $settings/99z.conf
+expect "a file with the ending of settings is" $settings/99z.conf "$(owner APT::Periodic::Unattended-Upgrade)"
+rm $settings/99local.* $settings/99z*
 expect "another value has another owner" $settings/20auto-upgrades "$(owner APT::Periodic::Update-Package-Lists)"
 expect "a value that is not set" "" "$(owner APT::Periodic::Enable)"
 rm $settings/99local

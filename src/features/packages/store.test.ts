@@ -333,6 +333,31 @@ describe("repository lists", () => {
     expect(notice()).toContain("E: unreachable");
   });
 
+  it("asks about a proposed change even if the server was busy the last time it was seen", async () => {
+    const { store, state, askProposed, isOccupied } = await setup(packages(["bash"], busy));
+    expect(isOccupied("a")).toBe(true);
+    store.propose("a", { kind: "upgradeSecurity" });
+    void askProposed("a");
+    await settle();
+    await answer("plan_package_change", plan("bash"));
+    expect(state().question?.change).toEqual({ kind: "upgradeSecurity" });
+  });
+
+  it("tells that a proposed change has to wait for another one", async () => {
+    const { store, state, askChange, acceptChange, askProposed, notice } = await setup();
+    void askChange("a", jq);
+    await settle();
+    await answer("plan_package_change", plan("jq"));
+    void acceptChange("a");
+    await settle();
+    store.propose("a", { kind: "upgradeSecurity" });
+    void askProposed("a");
+    await settle();
+    expect(sent("plan_package_change")).toBe(1);
+    expect(state()).toMatchObject({ proposed: null, question: null });
+    expect(notice()).toContain("ещё не закончилось");
+  });
+
   it("hands the change asked for by another section over once", async () => {
     const { store, state, closeSession } = await setup();
     store.propose("b", { kind: "upgradeSecurity" });
