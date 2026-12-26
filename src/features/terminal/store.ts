@@ -57,6 +57,8 @@ export const useTerminals = defineStore("terminals", () => {
   const sinks = new Map<string, Sink>();
   /** Нынешний сеанс каждой вкладки. */
   const sessions = new Map<string, string>();
+  /** Последний размер экрана каждой вкладки. */
+  const sizes = new Map<string, { cols: number; rows: number }>();
   /** Конец очереди ввода каждого сеанса: порции не должны обогнать друг друга. */
   const inputs = new Map<string, Promise<void>>();
 
@@ -99,14 +101,22 @@ export const useTerminals = defineStore("terminals", () => {
     if (!view || view.state === "opening" || view.state === "open") return;
     const sessionId = crypto.randomUUID();
     sessions.set(id, sessionId);
+    sizes.set(id, { cols, rows });
     patch(id, { state: "opening", end: null, failure: null, inputLost: false });
     /** Нужен ли ещё этот сеанс: вкладку могли закрыть. */
     const wanted = (): boolean => sessions.get(id) === sessionId;
     try {
       await startTerminal({ sessionId, serverId: view.serverId, cols, rows, command: view.command }, slotOf(id));
-      if (!wanted()) closeTerminal(sessionId);
+      if (!wanted()) {
+        closeTerminal(sessionId);
+        return;
+      }
       // Команда могла закончиться раньше, чем пришёл ответ о её начале.
-      else if (viewOf(id)?.state === "opening") patch(id, { state: "open" });
+      if (viewOf(id)?.state !== "opening") return;
+      patch(id, { state: "open" });
+      // Пока терминал открывался, сообщать новый размер было некому.
+      const size = sizes.get(id);
+      if (size && (size.cols !== cols || size.rows !== rows)) resize(id, size.cols, size.rows);
     } catch (error) {
       if (!wanted()) return;
       sessions.delete(id);
@@ -128,16 +138,18 @@ export const useTerminals = defineStore("terminals", () => {
     void sent.then(() => { if (inputs.get(sessionId) === sent) inputs.delete(sessionId); });
   }
 
-  /** Сообщает программе новый размер экрана. */
+  /** Сообщает программе новый размер экрана. Терминал, который ещё открывается, узнает его, когда откроется. */
   function resize(id: string, cols: number, rows: number): void {
+    sizes.set(id, { cols, rows });
     const sessionId = sessions.get(id);
-    if (sessionId) void resizeTerminal(sessionId, cols, rows).catch(() => undefined);
+    if (sessionId && viewOf(id)?.state === "open") void resizeTerminal(sessionId, cols, rows).catch(() => undefined);
   }
 
   /** Закрывает терминал вместе с вкладкой. */
   function close(id: string): void {
     const sessionId = sessions.get(id);
     sessions.delete(id);
+    sizes.delete(id);
     cancelRead(slotOf(id));
     if (sessionId) closeTerminal(sessionId);
     const next = new Map(views.value);

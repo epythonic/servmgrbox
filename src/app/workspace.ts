@@ -101,6 +101,7 @@ export const useWorkspace = defineStore("workspace", () => {
     if (connected) void openSession(serverId).catch(() => undefined);
     if (tab) tab.section = target;
     activeId.value = tab ? tab.serverId : null;
+    dock.uncover();
     return true;
   }
 
@@ -135,6 +136,7 @@ export const useWorkspace = defineStore("workspace", () => {
   /** Переходит на вкладку, не подключаясь; `null` показывает список серверов. */
   function activate(serverId: string | null): void {
     if (serverId !== activeId.value) go(serverId);
+    else if (!locked()) dock.uncover();
   }
 
   /**
@@ -164,10 +166,16 @@ export const useWorkspace = defineStore("workspace", () => {
     try {
       await openSession(serverId);
     } catch {
+      // Причину показывает карточка сервера: панель не должна её заслонять.
+      dock.uncover();
       return;
     }
     // Пока шло подключение, вкладку сервера могли закрыть, а от него — отключиться.
-    if (opened.value.has(serverId)) dock.add(serverId, tool, target);
+    if (!opened.value.has(serverId)) return;
+    // Нетерпеливый второй щелчок ждал того же подключения.
+    const already = dock.existing(serverId, tool, target);
+    if (already) dock.select(already.id);
+    else dock.add(serverId, tool, target);
   }
 
   /** Открывает ещё один терминал на сервере: из панели, рядом с открытым окном экрана тоже. */
@@ -177,9 +185,10 @@ export const useWorkspace = defineStore("workspace", () => {
     try {
       await openSession(serverId);
     } catch {
+      dock.uncover();
       return;
     }
-    dock.add(serverId, "terminal");
+    if (opened.value.has(serverId)) dock.add(serverId, "terminal");
   }
 
   /** Убирает вкладку и показывает соседнюю, если убрана выбранная. */
@@ -200,10 +209,12 @@ export const useWorkspace = defineStore("workspace", () => {
    * `false` — пользователь остался.
    */
   async function leaveWork(serverId: string, confirmLabel: string): Promise<boolean> {
+    // Ответ терминалов идёт до двух секунд, и за это время могли начать новое
+    // действие: остальное смотрят после него.
+    const programs = await dock.losses((view) => view.serverId === serverId);
     const work = workOf(serverId);
     // Отключение остановит туннели, а ими могут пользоваться другие программы.
     const tunnels = useTunnels().activeOf(serverId);
-    const programs = await dock.losses((view) => view.serverId === serverId);
     if (!work.length && !tunnels.length && !programs.length) return true;
     const { t } = i18n.global;
     const names = (state: "running" | "queued"): string => work

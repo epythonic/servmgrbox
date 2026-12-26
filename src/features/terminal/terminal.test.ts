@@ -116,6 +116,22 @@ describe("terminals", () => {
     expect(store.viewOf("t")?.state).toBe("open");
   });
 
+  it("tell the size that changed while the terminal was opening", async () => {
+    const store = useTerminals();
+    store.add("t", shell);
+    let open: () => void = () => undefined;
+    api.startTerminal.mockImplementationOnce(({ sessionId, serverId }) => new Promise((resolve) => { open = () => { resolve({ sessionId, serverId }); }; }));
+    const opening = store.start("t", 100, 30);
+    store.resize("t", 100, 34);
+    // Сеанса ещё нет: сообщать размер некому.
+    expect(api.resizeTerminal).not.toHaveBeenCalled();
+    open();
+    await opening;
+    expect(api.resizeTerminal.mock.calls).toEqual([[lastSession(), 100, 34]]);
+    store.resize("t", 90, 34);
+    expect(api.resizeTerminal).toHaveBeenLastCalledWith(lastSession(), 90, 34);
+  });
+
   it("know what closing would interrupt", async () => {
     const store = await opened();
     const everything = () => store.busy(() => true);

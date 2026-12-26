@@ -342,14 +342,14 @@ fn live_a_connection_broken_while_sending_does_not_block_the_others() {
 }
 
 /// Как посредник обращается со связью.
-const PASSES: u8 = 0;
+pub(crate) const PASSES: u8 = 0;
 /// Данные не идут ни в одну сторону, но соединение не закрыто: так выглядит
 /// выдернутый кабель.
 pub(crate) const SILENT: u8 = 1;
 /// Соединения закрыты, новые не принимаются: так выглядит перезагрузка.
 pub(crate) const CUT: u8 = 2;
 /// К серверу проходит 40 КБ в секунду: так выглядит узкий исходящий канал.
-const NARROW: u8 = 3;
+pub(crate) const NARROW: u8 = 3;
 /// Новое соединение доходит до сервера через `LOGIN_DELAY`, прежние работают.
 const LATE_LOGIN: u8 = 4;
 /// Задержка нового соединения; больше срока, который туннель даёт цели.
@@ -414,6 +414,11 @@ pub(crate) fn middleman(server_port: u16) -> Wire {
         let _ = from.shutdown(Shutdown::Both);
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Маленький приёмный буфер: иначе система приложения копила бы мегабайты, и
+    // узкой связь была бы только на вид.
+    socket2::SockRef::from(&listener)
+        .set_recv_buffer_size(16 * 1024)
+        .unwrap();
     let wire = Wire {
         port: listener.local_addr().unwrap().port(),
         mood: Arc::new(std::sync::atomic::AtomicU8::new(PASSES)),

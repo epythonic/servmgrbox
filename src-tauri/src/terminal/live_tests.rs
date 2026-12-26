@@ -4,7 +4,7 @@
 use super::*;
 use crate::models::SessionEnd;
 use crate::ssh::live_tests::Live;
-use crate::tunnels::live_tests::{middleman, SILENT};
+use crate::tunnels::live_tests::{middleman, NARROW, PASSES, SILENT};
 use std::time::Instant;
 
 /// Порты Alpine и Debian: устройство процессов у них разное.
@@ -109,6 +109,38 @@ impl Screen {
     }
 }
 
+/// Размер, который меняют посреди большой вставки по узкой связи, доходит и не
+/// останавливает терминал: незаконченный пакет libssh2 нужно дослать первым.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_resize_during_a_large_paste_does_not_stop_the_terminal() {
+    const PASTED: usize = 900_000;
+    let wire = middleman(PORTS[0]);
+    let mut screen = Screen::open(wire.port, None);
+    screen.send(&format!(
+        "stty -icanon -echo; echo rea''dy; head -c {PASTED} >/dev/null; stty icanon echo; echo do''ne\r"
+    ));
+    screen.see("ready");
+    wire.set(NARROW);
+    // Мелкие порции: размер чаще приходится на полный буфер системы.
+    for _ in 0..PASTED / 600 {
+        screen.send(&"x".repeat(600));
+    }
+    for step in 0..300 {
+        let size = TerminalResize {
+            session_id: screen.id.clone(),
+            cols: 60 + step % 40,
+            rows: 20,
+        };
+        resize(&screen.sessions, &size).unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    wire.set(PASSES);
+    screen.until(20, |screen| screen.text.contains("done"));
+    screen.send("stty size\r");
+    screen.see("20 79");
+}
+
 /// Ввод, вывод с русскими буквами, размер экрана и конец оболочки с кодом.
 #[test]
 #[ignore = "needs the SSH test servers"]
@@ -191,7 +223,7 @@ fn live_an_endless_output_is_held_and_interrupted() {
     }
 }
 
-/// Простой, программа, фоновая задача; закрытие снимает то, что работало.
+/// Простой, программа, фоновая и остановленная; закрытие снимает то, что работало.
 #[test]
 #[ignore = "needs the SSH test servers"]
 fn live_the_program_of_a_terminal_is_named() {
@@ -200,13 +232,35 @@ fn live_the_program_of_a_terminal_is_named() {
         screen.send("echo re''ady\r");
         screen.see("ready");
         assert_eq!(screen.job(), TerminalJob::Idle);
+        // Переживёт закрытие терминала, и спрашивать о ней незачем.
+        screen.send("nohup sleep 70.5 >/dev/null 2>&1 &\r");
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(screen.job(), TerminalJob::Idle, "{port}");
+        let sleeps = || TerminalJob::Running {
+            name: Some("sleep".to_string()),
+        };
+        // Оболочка Alpine оставляет фоновую программу работать, bash обрывает.
         screen.send("sleep 71.5 &\r");
         thread::sleep(Duration::from_millis(400));
-        assert_eq!(screen.job(), TerminalJob::Idle);
+        let background = if port == PORTS[0] {
+            TerminalJob::Idle
+        } else {
+            sleeps()
+        };
+        assert_eq!(screen.job(), background, "{port}");
+        screen.send("kill $!; sleep 71.7\r");
+        thread::sleep(Duration::from_millis(400));
+        screen.send("\u{1a}");
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(screen.job(), sleeps(), "{port}");
+        screen.send("fg\r");
+        thread::sleep(Duration::from_millis(300));
+        screen.send("\u{3}");
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(screen.job(), TerminalJob::Idle, "{port}");
         screen.send("sleep 72.5\r");
         thread::sleep(Duration::from_millis(400));
-        let name = Some("sleep".to_string());
-        assert_eq!(screen.job(), TerminalJob::Running { name });
+        assert_eq!(screen.job(), sleeps(), "{port}");
         // Терминал после вопроса работает как прежде.
         screen.send("\u{3}");
         screen.send("echo af''ter; sleep 73.5\r");
@@ -219,6 +273,7 @@ fn live_the_program_of_a_terminal_is_named() {
             screen.sh("cat /proc/[0-9]*/cmdline | tr '\\0' ' ' | grep -o 'sleep 73[.]5'"),
             ""
         );
+        screen.sh("pkill -f 'sleep 70[.]5'");
         screen.sh("pkill -f 'sleep 71[.]5'");
     }
 }

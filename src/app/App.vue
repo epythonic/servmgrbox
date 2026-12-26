@@ -83,8 +83,9 @@ async function mayClose(): Promise<boolean> {
     });
     if (!agreed) return false;
   }
-  const running = operations.value.active.filter((operation) => operation.state === "running" && operation.kind !== "read");
+  // Ответ терминалов идёт до двух секунд: действия смотрят после него, чтобы не пропустить новое.
   const programs = await dock.losses(() => true);
+  const running = operations.value.active.filter((operation) => operation.state === "running" && operation.kind !== "read");
   if (!running.length && !programs.length) return true;
   return confirmAction({
     title: t("operations.confirmQuit.title"),
@@ -144,7 +145,8 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   event.stopPropagation();
   if (shortcut === "palette") open("palette");
-  else if (shortcut === "dock") dock.toggle();
+  // Окно выбора журнала лежит в панели: свёрнутое вместе с ней, оно держало бы всё приложение.
+  else if (shortcut === "dock") { if (!locked.value) dock.toggle(); }
   else if (shortcut === "scaleReset") settings.resetScale();
   else settings.stepScale(shortcut === "scaleUp" ? 1 : -1);
 }

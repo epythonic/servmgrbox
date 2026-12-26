@@ -201,6 +201,62 @@ describe("workspace", () => {
     expect(workspace.shown).toBe("screen");
   });
 
+  it("opens one terminal for two impatient clicks, and none for a tab closed meanwhile", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    let connected: () => void = () => undefined;
+    const slowly = (_command: string, args?: Record<string, unknown>) => new Promise((resolve) => { connected = () => { resolve({ serverId: args?.serverId, connectedAt: "now", capabilities: {} }); }; });
+    queue.runOperation.mockImplementationOnce(slowly);
+    workspace.openSection("terminal");
+    workspace.openSection("terminal");
+    connected();
+    await settle();
+    expect(dock.tabs).toHaveLength(1);
+    // Кнопка панели ждёт подключения, а вкладку сервера тем временем закрыли.
+    queue.runOperation.mockImplementationOnce(slowly);
+    const opening = workspace.openTerminal("c");
+    workspace.activate("c");
+    await workspace.closeTab("c");
+    connected();
+    await opening;
+    expect(dock.tabs).toHaveLength(1);
+  });
+
+  it("shows the section the user goes to when the panel covers it", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    workspace.openSection("terminal");
+    await settle();
+    dock.toggleMaximized();
+    // Другая вкладка панели остаётся на всю область: раздел никто не просил.
+    workspace.openSection("logs");
+    await settle();
+    expect(dock.mode).toBe("maximized");
+    workspace.openSection("cron");
+    expect(dock.mode).toBe("normal");
+    dock.toggleMaximized();
+    workspace.activate(workspace.activeId);
+    expect(dock.mode).toBe("normal");
+  });
+
+  it("asks about work that began while the terminals were answering", async () => {
+    const workspace = await start(threeTabs);
+    workspace.openSection("terminal");
+    await settle();
+    const [tab] = useDock().tabs;
+    await useTerminals().start(tab?.id ?? "", 80, 24);
+    let answer: () => void = () => undefined;
+    terminals.readTerminalJob.mockImplementationOnce(() => new Promise((resolve) => { answer = () => { resolve({ state: "idle" }); }; }));
+    const leaving = workspace.disconnect(tab?.serverId ?? "");
+    queue.workOf.mockReturnValue([work("run_package_change", "running")]);
+    answer();
+    await settle();
+    expect(openConfirm.value?.text.join(" ")).toContain("Changing packages");
+    openConfirm.value?.answer(false);
+    await leaving;
+    expect(useDock().tabs).toHaveLength(1);
+  });
+
   it("closes the panel tabs of one server with its tab, and asks about a running program", async () => {
     const workspace = await start(threeTabs);
     const dock = useDock();

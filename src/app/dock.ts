@@ -168,5 +168,10 @@ export const useDock = defineStore("dock", () => {
     mode.value = mode.value === "maximized" ? "normal" : "maximized";
   }
 
-  return { tabs, activeId, active, mode, visible, height, select, existing, add, serverName, titleOf, countOf, losses, close, closeServer, toggle, toggleMaximized };
+  /** Возвращает раздел на экран, если панель занимала его место: пользователь перешёл туда сам. */
+  function uncover(): void {
+    if (mode.value === "maximized") mode.value = "normal";
+  }
+
+  return { tabs, activeId, active, mode, visible, height, select, existing, add, serverName, titleOf, countOf, losses, close, closeServer, toggle, toggleMaximized, uncover };
 });

@@ -40,6 +40,16 @@ pub(crate) enum TerminalSignal {
     Ended(SessionEnd),
 }
 
+/// Отправка, которую libssh2 не закончил. Он требует повторить именно её: любой
+/// другой запрос он тоже попросит подождать, и терминал встал бы навсегда.
+#[derive(Clone, Copy)]
+enum Unfinished {
+    /// Сообщение об этом размере экрана.
+    Resize(u32, u32),
+    /// Порция ввода.
+    Write,
+}
+
 /// Соединение одного терминала и всё, что ждёт отправки.
 pub(super) struct Wire {
     client: SshClient,
@@ -51,9 +61,7 @@ pub(super) struct Wire {
     unseen: Arc<AtomicUsize>,
     size: Option<(u32, u32)>,
     questions: Vec<mpsc::Sender<TerminalJob>>,
-    /// Прошлая запись не закончена: libssh2 требует повторить именно её и не
-    /// начинать другую.
-    writing: bool,
+    unfinished: Option<Unfinished>,
     liveness: Liveness,
 }
 
@@ -75,7 +83,7 @@ impl Wire {
             unseen,
             size: None,
             questions: Vec::new(),
-            writing: false,
+            unfinished: None,
             liveness: Liveness::new(),
         }
     }
@@ -138,16 +146,20 @@ impl Wire {
     /// делать; ошибка — связь потеряна.
     fn step(&mut self, bytes: &mut Vec<u8>) -> Result<bool, String> {
         let mut moved = false;
-        // Пока запись или вопрос не закончены, другой запрос начинать нельзя.
-        if !self.writing && !self.liveness.is_asking() {
-            self.resize()?;
-            for answer in std::mem::take(&mut self.questions) {
-                // Спросивший мог не дождаться.
-                let _ = answer.send(job::read(&mut self.client));
-            }
-        }
+        // Пока отправка или вопрос не закончены, другой запрос начинать нельзя.
         if !self.liveness.is_asking() {
-            moved |= self.write()?;
+            if !matches!(self.unfinished, Some(Unfinished::Write)) {
+                self.resize()?;
+            }
+            if self.unfinished.is_none() {
+                for answer in std::mem::take(&mut self.questions) {
+                    // Спросивший мог не дождаться.
+                    let _ = answer.send(job::read(&mut self.client));
+                }
+            }
+            if !matches!(self.unfinished, Some(Unfinished::Resize(..))) {
+                moved |= self.write()?;
+            }
         }
         if self.unseen.load(Ordering::Relaxed) < UNSEEN_LIMIT {
             let read =
@@ -157,20 +169,29 @@ impl Wire {
             }
             moved |= read;
         }
-        if !self.writing {
+        if self.unfinished.is_none() {
             self.liveness.check(&mut self.channel)?;
         }
         Ok(moved)
     }
 
-    /// Сообщает серверу последний размер экрана.
+    /// Сообщает серверу последний размер экрана. Незаконченное сообщение сначала
+    /// дошлёт, а размер, который пришёл за это время, уйдёт следующим.
     fn resize(&mut self) -> Result<(), String> {
-        let Some((cols, rows)) = self.size else {
-            return Ok(());
+        let (cols, rows) = match (self.unfinished, self.size) {
+            (Some(Unfinished::Resize(cols, rows)), _) | (_, Some((cols, rows))) => (cols, rows),
+            _ => return Ok(()),
         };
         match self.channel.request_pty_size(cols, rows, None, None) {
-            Ok(()) => self.size = None,
-            Err(error) if asks_to_wait(&error) => {}
+            Ok(()) => {
+                self.unfinished = None;
+                if self.size == Some((cols, rows)) {
+                    self.size = None;
+                }
+            }
+            Err(error) if asks_to_wait(&error) => {
+                self.unfinished = Some(Unfinished::Resize(cols, rows));
+            }
             Err(error) => return Err(error.message().to_string()),
         }
         Ok(())
@@ -182,11 +203,11 @@ impl Wire {
             return Ok(false);
         };
         match self.channel.write(&data[*sent..]) {
-            Ok(0) => self.writing = true,
-            Err(error) if io_asks_to_wait(&error) => self.writing = true,
+            Ok(0) => self.unfinished = Some(Unfinished::Write),
+            Err(error) if io_asks_to_wait(&error) => self.unfinished = Some(Unfinished::Write),
             Err(error) => return Err(error.to_string()),
             Ok(size) => {
-                self.writing = false;
+                self.unfinished = None;
                 *sent += size;
                 self.pending_input.fetch_sub(size, Ordering::Relaxed);
                 if *sent == data.len() {

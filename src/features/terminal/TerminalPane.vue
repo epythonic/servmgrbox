@@ -35,8 +35,10 @@ const view = computed(() => store.viewOf(tabId));
 /** Терминал тёмный в обеих темах: программы на сервере рассчитывают цвета на тёмный фон. */
 const theme: ITheme = { background: "#0b1f1a", foreground: "#e8f1ec", cursor: "#ffc83d", selectionBackground: "#2b5b4a" };
 const font = "14px 'IBM Plex Mono'";
-/** Выход с дополнительного экрана и мягкий сброс: после обрыва `vim` новая оболочка рисовала бы поверх него. */
-const freshShell = "\u001b[?1049l\u001b[!p\r\n";
+/** Выход с дополнительного экрана, на котором рисуют `vim` и `less`. */
+const leaveProgram = "\u001b[?1049l";
+/** Мягкий сброс и отдельно мышь: её он не выключает, и щелчки уходили бы новой оболочке знаками. */
+const softReset = "\u001b[!p\u001b[?1000l\u001b[?1006l\r\n";
 
 const screen = new Terminal({ cursorBlink: true, fontFamily: "'IBM Plex Mono', 'SFMono-Regular', monospace", fontSize: 14, scrollback: 10_000, theme });
 const fitting = new FitAddon();
@@ -55,9 +57,13 @@ function launch(): void {
   void store.start(tabId, screen.cols, screen.rows);
 }
 
-/** Новая оболочка в той же вкладке: прежний текст остаётся выше. */
+/**
+ * Новая оболочка в той же вкладке: прежний текст остаётся выше. Выход с
+ * дополнительного экрана возвращает и курсор, поэтому на обычном экране он не
+ * нужен: курсор ушёл бы вверх, и новая оболочка писала бы поверх текста.
+ */
 function relaunch(): void {
-  screen.write(freshShell);
+  screen.write(`${screen.buffer.active.type === "alternate" ? leaveProgram : ""}${softReset}`);
   launch();
   screen.focus();
 }

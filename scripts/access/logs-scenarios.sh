@@ -143,7 +143,17 @@ expect "no /proc at all" unknown "$(job)"
 connection sshd-session
 expect "a shell that waits" idle "$(job)"
 process 401 sleep 400 401 34816 400
-expect "a program in the background does not count" idle "$(job)"
+expect "a program in the background or stopped is interrupted too" "running sleep" "$(job)"
+printf 'Name:\tsleep\nSigIgn:\t0000000000000001\n' > /tmp/proc/401/status
+expect "but not the one started with nohup" idle "$(job)"
+printf 'Name:\tsleep\nSigIgn:\t0000000000001006\n' > /tmp/proc/401/status
+expect "other ignored signals do not save it" "running sleep" "$(job)"
+ln -s /bin/busybox /tmp/proc/400/exe
+expect "a shell that leaves its background programs running" idle "$(job)"
+echo "401 (vim) T 400 401 401 34816 400 0" > /tmp/proc/401/stat
+expect "a stopped program is interrupted by every shell" "running vim" "$(job)"
+connection sshd; process 500 top 1 500 34817 500
+expect "a program in another terminal does not count" idle "$(job)"
 connection sshd 401; process 401 vim 400 401 34816 401
 expect "a program in front" "running vim" "$(job)"
 connection sshd 401; process 401 'tmux: a) b' 400 401 34816 401

@@ -5009,8 +5009,8 @@
     check("dock: the section always keeps its place", page.rect(".screen").height >= 119, String(page.rect(".screen").height));
     await page.click(shell("dock-maximize"));
     check("dock: maximized, it takes the place of the section", page.find(".screen").offsetHeight === 0 && height() > 500, String(height()));
-    await page.click(shell("dock-maximize"));
-    check("dock: and gives it back", page.find(".screen").offsetHeight > 0);
+    await page.click('[data-section="overview"]');
+    check("dock: going to a section uncovers it", page.find(".screen").offsetHeight > 0 && page.count("[data-dock-tab]") === 1);
 
     // Закрытие: простаивающая оболочка закрывается сразу, о программе спрашивают один раз.
     await page.click(shell("dock-new"));
@@ -5037,6 +5037,7 @@
     server.terminalJob = { state: "idle" };
 
     // Конец терминала: причина словами, прежний текст, новая оболочка в той же вкладке.
+    await print("\u001b[?1003h\u001b[?1006hlast words\r\n");
     server.emit("terminal-closed", { sessionId: session(), end: { kind: "lost", detail: "" } });
     await pause(100);
     check("dock: a lost connection is told and the text stays", page.text(pane("terminal", "end")).includes("connection to the server is lost") && page.text(".xterm-rows").includes("first line"), page.text(pane("terminal", "end")));
@@ -5044,6 +5045,13 @@
     await until(() => server.argsOf("start_terminal").length === 3, "the new shell");
     await calm();
     check("dock: a new shell opens in the same tab under the old text", page.count(pane("terminal", "end")) === 0 && page.text(".xterm-rows").includes("first line") && titles() === "Test Terminal");
+    const sizes = server.argsOf("terminal_resize").map(({ request }) => request).filter(({ sessionId }) => sessionId === server.argsOf("start_terminal").at(-1).request.sessionId);
+    check("dock: the new shell learns the size the screen took after the notice was gone", sizes.at(-1)?.rows > server.argsOf("start_terminal").at(-1).request.rows, `${JSON.stringify(sizes)} after ${server.argsOf("start_terminal").at(-1).request.rows} rows`);
+    server.emit("terminal-output", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, data: "$ fresh", size: 7 });
+    await pause(100);
+    const rows = [...page.find(".xterm-rows").children].map((row) => row.textContent.trimEnd()).filter(Boolean);
+    check("dock: the new shell writes under the old text, not over it", rows.at(-1) === "$ fresh" && rows.at(-2) === "last words", rows.join(" | "));
+    check("dock: and does not get the clicks of the program that is gone", !page.find(".xterm").classList.contains("enable-mouse-events"));
 
     // Журнал: строки, разметка, поиск, уровень, пауза, пропуски, обрыв.
     await page.click('[data-section="logs"]');
@@ -5099,6 +5107,8 @@
 
     // Выбор журнала: службы, файлы, путь, причины.
     await page.click(pane("logs", "choose"));
+    await keydown("`", { code: "Backquote", ctrlKey: true });
+    check("dock: the panel does not collapse with its own window open", page.find('[data-logs="dialog"]').offsetHeight > 0);
     await page.click('[data-logs-kind="service"]');
     await until(() => page.count("[data-logs-choice]") === 2, "the services");
     await page.fill('[data-logs="typed"]', "nginx");
