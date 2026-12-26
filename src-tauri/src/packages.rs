@@ -51,6 +51,7 @@ fn change_words(change: &PackageChange) -> (&'static str, Option<&str>) {
         PackageChange::Remove { name } => ("remove", Some(name)),
         PackageChange::Upgrade { name } => ("upgrade", Some(name)),
         PackageChange::UpgradeAll => ("upgrade-all", None),
+        PackageChange::UpgradeSecurity => ("upgrade-security", None),
         PackageChange::Finish => ("finish", None),
     }
 }

@@ -124,4 +124,13 @@ clean run packages
 expect "old files are removed" "before N;after N;code 0" "$(answer)"
 expect "the old version is gone" no "$([ -e /srv/cache/pt-app-0.1-r0.12345678.apk ] && echo yes || echo no)"
 
+. /scenarios/security-scenarios.sh
+
+echo "S2. apk does not tell what fixes vulnerabilities"
+security
+expect "the manager" apk "$(section manager /tmp/security)"
+expect "no marks" "" "$(grep '^MM fixes\|^MM sources\|^MM auto' /tmp/security)"
+expect "a plan of fixes" "" "$(plan upgrade-security)"
+expect "its refusal" "Unsupported package manager or action" "$(cat /tmp/err)"
+
 exit $failed

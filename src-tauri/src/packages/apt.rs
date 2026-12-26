@@ -2,18 +2,10 @@
 //! описание. Только разбор текста: команды стоят в `scripts/package_*.sh`.
 
 use super::plan::Step;
-use super::read::{Installed, Upgrade};
+use super::read::Installed;
 use crate::models::{PackageDetails, PlannedPackage};
+use crate::package_upgrades::{full_name, is_security};
 use std::collections::HashMap;
-
-/// Имя для команд: архитектура называется, только если она чужая серверу.
-fn full_name(name: &str, architecture: &str, native: &str) -> String {
-    if architecture == native || architecture == "all" || architecture.is_empty() {
-        name.to_string()
-    } else {
-        format!("{name}:{architecture}")
-    }
-}
 
 /// Разбирает строку `dpkg-query`. Состояние — три знака: чего хотели, что есть
 /// и нужна ли переустановка. `None` — пакета нет или от него остались только
@@ -38,37 +30,6 @@ pub(super) fn installed(line: &str, native: &str) -> Option<Installed> {
         held: wanted == 'h',
         unfinished: present != 'i' || damaged,
     })
-}
-
-/// Закрывает ли уязвимость пакет из этих источников: и Debian, и Ubuntu держат
-/// такие обновления в выпуске со словом `-security`.
-fn is_security(origins: &str) -> bool {
-    origins.contains("-security")
-}
-
-/// Разбирает строку `apt list --upgradable`:
-/// `имя/выпуск,выпуск версия архитектура [upgradable from: версия]`.
-pub(super) fn upgrade(line: &str, native: &str) -> Option<Upgrade> {
-    let (package, _) = line.split_once(" [upgradable from: ")?;
-    let (name, rest) = package.split_once('/')?;
-    let words: Vec<&str> = rest.split(' ').collect();
-    let &[origins, version, architecture] = words.as_slice() else {
-        return None;
-    };
-    Some(Upgrade {
-        name: full_name(name, architecture, native),
-        version: version.to_string(),
-        security: Some(is_security(origins)),
-    })
-}
-
-/// Слова `apt`, которые к списку обновлений не относятся. Предупреждения о
-/// самом выводе пользователю не нужны, а о репозиториях — нужны.
-pub(super) fn remark(line: &str) -> Option<Option<&str>> {
-    if line.trim().is_empty() || line.starts_with("Listing") || line.starts_with("WARNING: apt ") {
-        return Some(None);
-    }
-    (line.starts_with("W: ") || line.starts_with("N: ")).then_some(Some(line))
 }
 
 /// Разбирает строку плана: `Inst имя [версия] (версия источники [архитектура])`
@@ -210,43 +171,6 @@ mod tests {
         assert_eq!(name("amd64"), "libc6");
         assert_eq!(name("all"), "libc6");
         assert_eq!(name("i386"), "libc6:i386");
-    }
-
-    /// Строки сняты в Ubuntu 22.04 и 25.10.
-    #[test]
-    fn upgrades_are_read() {
-        let line = "libc6/jammy-updates,jammy-security 2.35-0ubuntu3.20 arm64 [upgradable from: 2.35-0ubuntu3.19]";
-        assert_eq!(
-            upgrade(line, "arm64"),
-            Some(Upgrade {
-                name: "libc6".to_string(),
-                version: "2.35-0ubuntu3.20".to_string(),
-                security: Some(true),
-            })
-        );
-        let line = "dbus/stable 1:1.16.2-1 i386 [upgradable from: 1:1.16.1-1]";
-        let read = upgrade(line, "amd64").unwrap();
-        assert_eq!(
-            (read.name.as_str(), read.security),
-            ("dbus:i386", Some(false))
-        );
-        for odd in ["Listing...", "", "curl 1 [upgradable from: 0]", "a/b c"] {
-            assert_eq!(upgrade(odd, "arm64"), None, "{odd}");
-        }
-    }
-
-    /// Слова `apt` отличаются от непонятных строк.
-    #[test]
-    fn remarks_are_told_from_unknown_lines() {
-        assert_eq!(remark("Listing..."), Some(None));
-        assert_eq!(
-            remark(
-                "WARNING: apt does not have a stable CLI interface. Use with caution in scripts."
-            ),
-            Some(None)
-        );
-        assert_eq!(remark("W: no key"), Some(Some("W: no key")));
-        assert_eq!(remark("curl 1 2 3"), None);
     }
 
     /// Строки плана сняты в Debian 12, 13 и Ubuntu 22.04.

@@ -12,8 +12,16 @@
 #   pt-slow            настраивается восемь секунд и пишет в /var/log/pt-slow
 #   pt-bad             не настраивается, пока нет /etc/pt-allow
 #   pt-c++             имя кончается знаком, который для APT означает действие
+#
+# Второй репозиторий — источник исправлений безопасности (выпуск
+# stable-security), как у Debian и Ubuntu:
+#
+#   pt-fix 1.1         исправление; обычный источник уже предлагает 2.0
+#   pt-only 1.1        исправление, поверх которого ничего не вышло
+#   pt-break 1.1       исправление, которое конфликтует с pt-rival
 set -e
 repo=/srv/repo
+fixes=/srv/fixes
 mkdir -p "$repo"
 cd "$repo"
 
@@ -75,7 +83,36 @@ build pt-half 1.0 "" "" "" '[ ! -e /etc/pt-half-slow ] || sleep 30'
 build pt-c++ 1.0
 build servmgrbox-demo 1.0
 build servmgrbox-demo 2.0
+build pt-fix 1.0
+build pt-fix 2.0
+build pt-only 1.0
+build pt-break 1.0
+build pt-rival 1.0
+
+# Имя выпуска APT берёт из Release, поэтому этому репозиторию нужна настоящая
+# раскладка с суммами. Date — сегодня: источник живой.
+lists=$fixes/dists/stable-security/main/binary-$(dpkg --print-architecture)
+mkdir -p "$lists"
+cd "$fixes"
+: > Packages
+build pt-fix 1.1
+build pt-only 1.1
+build pt-break 1.1 "Conflicts: pt-rival"
+mv Packages "$lists/Packages"
+(
+  cd dists/stable-security
+  file=main/binary-$(dpkg --print-architecture)/Packages
+  {
+    printf 'Origin: Test\nLabel: Test-Security\nSuite: stable-security\nCodename: test-security\n'
+    printf 'Date: %s\n' "$(LC_ALL=C date -Ru)"
+    printf 'Architectures: %s\nComponents: main\nSHA256:\n' "$(dpkg --print-architecture)"
+    printf ' %s %s %s\n' "$(sha256sum < "$file" | cut -d ' ' -f 1)" "$(stat -c %s "$file")" "$file"
+  } > Release
+)
 
 find /etc/apt/sources.list.d /var/lib/apt/lists -type f -delete
-echo "deb [trusted=yes] file:$repo ./" > /etc/apt/sources.list
+{
+  echo "deb [trusted=yes] file:$repo ./"
+  echo "deb [trusted=yes] file:$fixes stable-security main"
+} > /etc/apt/sources.list
 apt-get update

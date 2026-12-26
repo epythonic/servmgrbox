@@ -16,7 +16,7 @@ section() { awk -v name="MM $1" '/^MM / { on = ($0 == name); next } on && $0 != 
 # script NAME: скрипт вместе с общей частью, как его собирает приложение
 script() {
   cat "$S/package_common.sh"
-  if [ "$1" = state ]; then cat "$S/reboot_need.sh"; fi
+  if [ "$1" = state ]; then cat "$S/package_upgrades.sh" "$S/reboot_need.sh"; fi
   cat "$S/package_$1.sh"
 }
 # state: состояние от обычного пользователя, ответ в /tmp/state

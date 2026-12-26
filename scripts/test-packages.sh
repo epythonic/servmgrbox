@@ -15,7 +15,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="$(mktemp -d)"
 trap 'rm -r "$logs"' EXIT
 # Номер в имени образа растёт, когда меняются репозитории или этот список.
-version=2
+version=3
 
 # build NAME BASE MANAGER: собрать образ, если его ещё нет
 build() {

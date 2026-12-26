@@ -34,6 +34,7 @@ mod models;
 mod overview;
 mod package_failure;
 mod package_manager;
+mod package_upgrades;
 mod packages;
 mod power;
 mod power_failure;
@@ -44,6 +45,8 @@ mod reboot_need;
 mod remote_write;
 mod saved_commands;
 mod script_output;
+mod security;
+mod security_failure;
 mod services;
 mod sockets;
 mod ssh;
@@ -152,6 +155,9 @@ pub(crate) enum AppError {
     PowerFailed(power_failure::PowerFailure),
     /// Отказ в очистке; причину назначило приложение.
     CleanupFailed(cleanup_failure::CleanupFailure),
+    /// Настройка автоматических обновлений не изменена; причину назначило
+    /// приложение.
+    SecurityFailed(security_failure::SecurityFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -231,6 +237,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = cleanup_failure::CleanupFailure::parse(&value) {
             return AppError::CleanupFailed(failure);
+        }
+        if let Some(failure) = security_failure::SecurityFailure::parse(&value) {
+            return AppError::SecurityFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -1119,6 +1128,50 @@ fn get_security_snapshot(
     Ok(tier3::security(
         &state.store,
         &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Какие исправления безопасности ждут и ставятся ли они сами.
+#[tauri::command(async)]
+fn get_security_state(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<SecurityState, AppError> {
+    Ok(security::state(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Какие программы работают с файлами, которые уже заменены обновлением.
+#[tauri::command(async)]
+fn get_outdated_programs(
+    state: State<'_, AppState>,
+    server_id: String,
+    operation_id: Option<String>,
+) -> Result<OutdatedPrograms, AppError> {
+    Ok(security::outdated(
+        &state.store,
+        &server_id,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Включает или выключает автоматические обновления. Нужен root.
+#[tauri::command(async)]
+fn set_auto_updates(
+    state: State<'_, AppState>,
+    server_id: String,
+    enabled: bool,
+    operation_id: Option<String>,
+) -> Result<AutoUpdatesOutcome, AppError> {
+    Ok(security::set_auto_updates(
+        &state.store,
+        &server_id,
+        enabled,
         operation_id.as_deref(),
     )?)
 }
@@ -2539,6 +2592,9 @@ pub fn run() {
             add_authorized_key,
             remove_authorized_key,
             get_security_snapshot,
+            get_security_state,
+            get_outdated_programs,
+            set_auto_updates,
             get_power_state,
             check_access_after_reboot,
             change_power,

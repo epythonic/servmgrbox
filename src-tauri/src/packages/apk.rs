@@ -2,8 +2,9 @@
 //! описание. Только разбор текста: команды стоят в `scripts/package_*.sh`.
 
 use super::plan::Step;
-use super::read::{Installed, Upgrade};
+use super::read::Installed;
 use crate::models::{PackageDetails, PlannedPackage};
+use crate::package_upgrades::split_version;
 
 /// Разбирает строку базы установленных: имя, архитектура, версия, знаки
 /// поломки, описание. `held` приходит отдельно.
@@ -20,36 +21,6 @@ pub(super) fn installed(line: &str) -> Option<Installed> {
         held: false,
         unfinished: !broken.is_empty(),
     })
-}
-
-/// Делит `имя-версия-rN` на имя и версию: версия — два последних куска.
-fn split_version(package: &str) -> Option<(&str, &str)> {
-    let release = package.rfind('-')?;
-    let version = package[..release].rfind('-')?;
-    let (name, rest) = (&package[..version], &package[version + 1..]);
-    (!name.is_empty() && rest.starts_with(|sign: char| sign.is_ascii_digit()))
-        .then_some((name, rest))
-}
-
-/// Разбирает строку `apk list --upgradable`:
-/// `имя-версия архитектура {исходник} (лицензия) [upgradable from: имя-версия]`.
-pub(super) fn upgrade(line: &str) -> Option<Upgrade> {
-    line.contains(" [upgradable from: ").then_some(())?;
-    let (name, version) = split_version(line.split(' ').next()?)?;
-    Some(Upgrade {
-        name: name.to_string(),
-        version: version.to_string(),
-        security: None,
-    })
-}
-
-/// Слова apk, которые к списку обновлений не относятся; предупреждение о
-/// репозитории возвращается, чтобы его показать.
-pub(super) fn remark(line: &str) -> Option<Option<&str>> {
-    if line.trim().is_empty() {
-        return Some(None);
-    }
-    line.starts_with("WARNING: ").then_some(Some(line))
 }
 
 /// Разбирает строку плана: `Installing имя (версия)`,
@@ -158,44 +129,6 @@ pub(super) fn details(text: &str, name: &str) -> Option<PackageDetails> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Строки сняты в Alpine 3.20 и 3.25.
-    #[test]
-    fn upgrades_are_read() {
-        let line = "busybox-binsh-1.38.0-r13 aarch64 {busybox} (GPL-2.0-only) [upgradable from: busybox-binsh-1.38.0-r9]";
-        let read = upgrade(line).unwrap();
-        assert_eq!(
-            (read.name.as_str(), read.version.as_str(), read.security),
-            ("busybox-binsh", "1.38.0-r13", None)
-        );
-        for odd in [
-            "",
-            "musl-1.2.5-r4 aarch64 {musl} (MIT) [installed]",
-            "x [upgradable from: y]",
-        ] {
-            assert_eq!(upgrade(odd), None, "{odd}");
-        }
-        assert_eq!(
-            remark("WARNING: opening x: No such file"),
-            Some(Some("WARNING: opening x: No such file"))
-        );
-        assert_eq!(remark("ERROR: x"), None);
-    }
-
-    /// Имя с цифрами и дефисами не путается с версией.
-    #[test]
-    fn a_version_is_split_from_the_name() {
-        for (package, name, version) in [
-            ("7zip-doc-26.06-r0", "7zip-doc", "26.06-r0"),
-            ("openssh-10.6_p2-r0", "openssh", "10.6_p2-r0"),
-            ("lua5.1-resty-dns-0.18-r3", "lua5.1-resty-dns", "0.18-r3"),
-        ] {
-            assert_eq!(split_version(package), Some((name, version)));
-        }
-        for odd in ["", "curl", "curl-r0", "a-b-c", "-1-r0"] {
-            assert_eq!(split_version(odd), None, "{odd}");
-        }
-    }
 
     /// План читается целиком, а незнакомое действие — нет.
     #[test]

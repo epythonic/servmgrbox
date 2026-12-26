@@ -56,6 +56,7 @@ if printf '%s\n' "$shown" | grep -qE '^(Remv|Purg) '; then keep=; fi
 case $manager-$kind in
   apt-upgrade) named=$name ;;
   apt-finish) named=$(damaged) ;;
+  apt-upgrade-security) named=$(safe_fixes) ;;
   *) named= ;;
 esac
 automatic=
@@ -67,6 +68,7 @@ case $manager-$kind in
   apt-upgrade) apt_get $keep install --only-upgrade -- "$name" ;;
   apt-remove) apt_get remove -- "$name" ;;
   apt-upgrade-all) apt_get --no-remove --with-new-pkgs upgrade ;;
+  apt-upgrade-security) apt_get --no-remove install --only-upgrade -- $named ;;
   apt-finish)
     DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a </dev/null
     if [ -n "$named" ]; then apt_get --no-remove -f install --reinstall -- $named

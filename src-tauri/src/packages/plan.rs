@@ -7,8 +7,8 @@
 use super::read::{script, state};
 use super::{apk, apt, change_words, check_name};
 use crate::models::{
-    PackageChange, PackageManager, PackagePlan, PackageState, PackageWork, PlannedPackage,
-    StayingPackage,
+    PackageChange, PackageManager, PackagePlan, PackageState, PackageUpgrade, PackageWork,
+    PlannedPackage, StayingPackage,
 };
 use crate::package_failure::{PackageFailure, PackageReason};
 use crate::script_output::{new_mark, sections};
@@ -65,6 +65,14 @@ fn check_state(state: &PackageState, change: &PackageChange) -> Result<(), Packa
             PackageReason::Interrupted,
             state.unfinished.clone(),
             "",
+        ));
+    }
+    // apk не говорит, что закрывает уязвимости: «только исправлений» у него нет.
+    if *change == PackageChange::UpgradeSecurity && state.manager == PackageManager::Apk {
+        return Err(PackageFailure::about(
+            PackageReason::Rejected,
+            Vec::new(),
+            "apk does not tell which upgrades fix vulnerabilities",
         ));
     }
     let (PackageChange::Upgrade { name } | PackageChange::Remove { name }) = change else {
@@ -131,6 +139,15 @@ fn parse(
         }
     }
 
+    // Строка плана называет источник только новой версии, а список обновлений
+    // знает и об исправлении под ней.
+    for package in &mut plan.upgrades {
+        let known = state.packages.iter().find(|one| one.name == package.name);
+        if let Some(upgrade) = known.and_then(|one| one.upgrade.as_ref()) {
+            package.security = upgrade.security;
+        }
+    }
+
     match change {
         PackageChange::Install { name } if !has(&plan.installs, name) => {
             if state.packages.iter().any(|package| package.name == *name) {
@@ -159,7 +176,9 @@ fn parse(
             }
             return Err(rejected());
         }
-        PackageChange::UpgradeAll | PackageChange::Finish if !plan.removals.is_empty() => {
+        PackageChange::UpgradeAll | PackageChange::UpgradeSecurity | PackageChange::Finish
+            if !plan.removals.is_empty() =>
+        {
             return Err(PackageFailure::about(
                 PackageReason::WouldRemove,
                 names(&plan.removals),
@@ -215,12 +234,18 @@ fn parse(
         }
     }
 
-    if *change == PackageChange::UpgradeAll {
+    let staying: Option<fn(&PackageUpgrade) -> bool> = match change {
+        PackageChange::UpgradeAll => Some(|_| true),
+        PackageChange::UpgradeSecurity => Some(|upgrade| upgrade.security == Some(true)),
+        _ => None,
+    };
+    if let Some(expected) = staying {
         plan.approximate = state.manager == PackageManager::Apk && has(&plan.upgrades, APK_ITSELF);
         plan.staying = state
             .packages
             .iter()
-            .filter(|package| package.upgrade.is_some() && !has(&plan.upgrades, &package.name))
+            .filter(|package| package.upgrade.as_ref().is_some_and(expected))
+            .filter(|package| !has(&plan.upgrades, &package.name))
             .map(|package| StayingPackage {
                 name: package.name.clone(),
                 held: package.held,
@@ -427,6 +452,47 @@ mod tests {
         assert_eq!(failure.reason, PackageReason::ListsUnavailable);
         assert_eq!(failure.detail, "ERROR: Not continuing");
         assert_eq!(refused(PackageManager::Apt).reason, PackageReason::Rejected);
+    }
+
+    /// План одних исправлений: отметка берётся из списка обновлений, даже если
+    /// строка плана её не знает; оставшееся исправление названо, обычное
+    /// обновление — нет, а удаление и apk отклонены.
+    #[test]
+    fn only_fixes_are_planned() {
+        let with = |name: &str, security: Option<bool>, held: bool| {
+            let mut one = package(name, "1.0", Some("2.0"), held);
+            if let Some(upgrade) = &mut one.upgrade {
+                upgrade.security = security;
+            }
+            one
+        };
+        let state = state_with(
+            PackageManager::Apt,
+            vec![
+                with("pt-fix", Some(true), false),
+                with("pt-held", Some(true), true),
+                with("pt-app", Some(false), false),
+            ],
+        );
+        let change = PackageChange::UpgradeSecurity;
+        let read = |lines: &str| {
+            let output = format!("M code\n0\nM lines\n{lines}\nM guard\nsshd openssh-server\n");
+            parse(&output, "M", &state, &change)
+        };
+        let plan = read("Inst pt-fix [1.0] (2.0 localhost [all])").unwrap();
+        assert_eq!(plan.upgrades[0].security, Some(true));
+        let staying: Vec<_> = plan
+            .staying
+            .iter()
+            .map(|one| (one.name.as_str(), one.held))
+            .collect();
+        assert_eq!(staying, [("pt-held", true)]);
+        let refused =
+            read("Inst pt-fix [1.0] (2.0 localhost [all])\nRemv pt-app [1.0]").unwrap_err();
+        assert_eq!(refused.reason, PackageReason::WouldRemove);
+        let alpine = state_with(PackageManager::Apk, Vec::new());
+        assert!(check_state(&alpine, &change).is_err());
+        assert!(check_state(&state, &change).is_ok());
     }
 
     /// Не хватает места — отказ до начала.

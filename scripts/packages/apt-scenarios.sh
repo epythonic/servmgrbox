@@ -196,4 +196,6 @@ expect "a busy manager is left alone" "refused busy perl" "$(answer)"
 expect "nothing is removed" yes "$([ -e /var/cache/apt/archives/pt-old_1.0_all.deb ] && echo yes)"
 kill $holder
 
+. /scenarios/security-scenarios.sh
+
 exit $failed

@@ -82,6 +82,8 @@ pub(crate) const PROCESS_FAILED: &str = "PROCESS_FAILED:";
 pub(crate) const POWER_FAILED: &str = "POWER_FAILED:";
 /// Пометка отказа в очистке (`cleanup_failure::CleanupFailure`).
 pub(crate) const CLEANUP_FAILED: &str = "CLEANUP_FAILED:";
+/// Пометка отказа в изменении автоматических обновлений (`security_failure.rs`).
+pub(crate) const SECURITY_FAILED: &str = "SECURITY_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -1948,7 +1950,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 20] = [
+const CONTROL_MARKERS: [&str; 21] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -1966,6 +1968,7 @@ const CONTROL_MARKERS: [&str; 20] = [
     PROCESS_FAILED,
     POWER_FAILED,
     CLEANUP_FAILED,
+    SECURITY_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",

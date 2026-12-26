@@ -8,9 +8,10 @@ use crate::models::{
 };
 use crate::package_failure::{PackageFailure, PackageReason};
 use crate::package_manager;
+use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::ssh::SshClient;
 use std::collections::{HashMap, HashSet};
 
 /// Скрипты раздела; те же файлы проверяют сценарии в `scripts/packages/`.
@@ -41,59 +42,13 @@ pub(super) struct Installed {
     pub unfinished: bool,
 }
 
-/// Строка об обновлении.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Upgrade {
-    pub name: String,
-    pub version: String,
-    pub security: Option<bool>,
-}
-
 /// Менеджер по слову скрипта. Чужой и отсутствующий — отказ `Unsupported`.
 pub(super) fn manager_of(word: &str) -> Result<PackageManager, String> {
-    match word {
-        "apt" => Ok(PackageManager::Apt),
-        "apk" => Ok(PackageManager::Apk),
-        other => {
-            let names = Some(other.to_string()).filter(|name| !name.is_empty());
-            Err(
-                PackageFailure::about(PackageReason::Unsupported, names.into_iter().collect(), "")
-                    .into_error(),
-            )
-        }
-    }
-}
-
-/// Разбирает список обновлений. Рядом — предупреждения о репозиториях; ошибка —
-/// строка, которую приложение не поняло: лучше признаться, что обновления
-/// неизвестны, чем потерять одно из них.
-fn upgrades_of(
-    lines: &[&str],
-    manager: PackageManager,
-    native: &str,
-) -> Result<(HashMap<String, PackageUpgrade>, Vec<String>), String> {
-    let mut upgrades = HashMap::new();
-    let mut remarks = Vec::new();
-    for line in lines {
-        let (upgrade, remark) = match manager {
-            PackageManager::Apt => (apt::upgrade(line, native), apt::remark(line)),
-            PackageManager::Apk => (apk::upgrade(line), apk::remark(line)),
-        };
-        match (upgrade, remark) {
-            (Some(upgrade), _) => {
-                upgrades.insert(
-                    upgrade.name,
-                    PackageUpgrade {
-                        version: upgrade.version,
-                        security: upgrade.security,
-                    },
-                );
-            }
-            (None, Some(remark)) => remarks.extend(remark.map(str::to_string)),
-            (None, None) => return Err((*line).to_string()),
-        }
-    }
-    Ok((upgrades, remarks))
+    package_manager::supported(word).ok_or_else(|| {
+        let names = Some(word.to_string()).filter(|name| !name.is_empty());
+        PackageFailure::about(PackageReason::Unsupported, names.into_iter().collect(), "")
+            .into_error()
+    })
 }
 
 /// Собирает состояние из ответа скрипта.
@@ -103,17 +58,20 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
     let first = |name: &str| lines(name).first().copied().unwrap_or_default();
     let manager = manager_of(first("manager"))?;
     let native = first("native");
-    let pinned: HashSet<&str> = lines("held").iter().copied().collect();
     let work = package_manager::work(first("work"));
-
-    let (mut upgrades, detail, read) = match parts.get("failed") {
-        Some(answer) => (HashMap::new(), answer.join("\n"), false),
-        None => match upgrades_of(lines("upgrades"), manager, native) {
-            Ok((upgrades, remarks)) => (upgrades, remarks.join("\n"), true),
-            Err(line) => (HashMap::new(), line, false),
-        },
-    };
-    let lists_updated_at = first("lists").parse().ok();
+    let found = package_upgrades::read(&parts, manager);
+    let upgrades_known = found.known();
+    let mut upgrades: HashMap<String, PackageUpgrade> = found
+        .list
+        .into_iter()
+        .map(|upgrade| {
+            let known = PackageUpgrade {
+                version: upgrade.version,
+                security: upgrade.security,
+            };
+            (upgrade.name, known)
+        })
+        .collect();
     let mut unfinished = Vec::new();
     let mut packages = Vec::new();
     for line in lines("installed") {
@@ -129,7 +87,7 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
         }
         packages.push(Package {
             upgrade: upgrades.remove(&installed.name),
-            held: installed.held || pinned.contains(installed.name.as_str()),
+            held: installed.held || found.held.contains(&installed.name),
             name: installed.name,
             version: installed.version,
             architecture: installed.architecture,
@@ -146,9 +104,9 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
     Ok(PackageState {
         manager,
         packages,
-        upgrades_known: read && lists_updated_at.is_some(),
-        detail: sanitize_remote_message(detail.trim()),
-        lists_updated_at,
+        upgrades_known,
+        detail: found.detail,
+        lists_updated_at: found.lists_updated_at,
         work,
         unfinished,
         interrupted: !busy && parts.contains_key("interrupted"),
@@ -156,9 +114,10 @@ fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
     })
 }
 
-/// Скрипт состояния: перед ним стоит и проверка, нужна ли перезагрузка.
+/// Скрипт состояния: перед ним стоят чтение обновлений и проверка, нужна ли
+/// перезагрузка.
 fn state_script() -> String {
-    script(&format!("{}\n{STATE_SCRIPT}", reboot_need::SCRIPT))
+    script(&[package_upgrades::SCRIPT, reboot_need::SCRIPT, STATE_SCRIPT].join("\n"))
 }
 
 /// Читает состояние пакетов.

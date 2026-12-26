@@ -27,12 +27,12 @@ run() {
 # Запуски независимы, поэтому идут одновременно.
 status=0
 pids=
-for scenarios in access reading keys sockets tunnels processes disk power; do
+for scenarios in access reading keys sockets tunnels processes disk power outdated; do
   run alpine:3 $scenarios "$logs/$scenarios-alpine" & pids="$pids $!"
   run debian:stable-slim $scenarios "$logs/$scenarios-debian" & pids="$pids $!"
 done
 for pid in $pids; do wait "$pid" || status=1; done
-for name in access-alpine access-debian reading-alpine reading-debian keys-alpine keys-debian sockets-alpine sockets-debian tunnels-alpine tunnels-debian processes-alpine processes-debian disk-alpine disk-debian power-alpine power-debian; do
+for name in access-alpine access-debian reading-alpine reading-debian keys-alpine keys-debian sockets-alpine sockets-debian tunnels-alpine tunnels-debian processes-alpine processes-debian disk-alpine disk-debian power-alpine power-debian outdated-alpine outdated-debian; do
   echo
   echo "== $name"
   cat "$logs/$name"

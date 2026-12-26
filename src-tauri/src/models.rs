@@ -1686,6 +1686,9 @@ pub enum PackageChange {
     },
     /// Обновить всё, что можно, ничего не удаляя.
     UpgradeAll,
+    /// Обновить только пакеты с исправлениями безопасности и то, без чего они не
+    /// обновятся. Есть только у APT.
+    UpgradeSecurity,
     /// Довести до конца оборванную установку.
     Finish,
 }
@@ -2728,6 +2731,170 @@ pub struct SecuritySnapshot {
     pub container_version: Option<String>,
     pub container_update_available: bool,
     pub package_updates_available: bool,
+}
+
+/// Можно ли верить списку исправлений безопасности.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecurityAnswer {
+    /// Списки загружены, источник исправлений среди них есть.
+    Known,
+    /// Менеджер не говорит, что закрывает уязвимости (`apk`).
+    Untold,
+    /// Сервер ни разу не загружал списки репозиториев.
+    NoLists,
+    /// Источника исправлений нет в настройках APT.
+    NoSource,
+    /// Обновления прочитать не удалось; почему — в `detail`.
+    Unread,
+}
+
+/// Исправление, которое ждёт установки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingFix {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    /// Администратор удержал пакет: само оно не поставится.
+    pub held: bool,
+}
+
+/// Исправления безопасности и основания для ответа о них.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityUpdates {
+    pub answer: SecurityAnswer,
+    pub fixes: Vec<WaitingFix>,
+    /// Сколько ещё обновлений, не относящихся к безопасности. У `apk` — все.
+    pub others: usize,
+    /// Секунды эпохи Unix; `None` — списков нет.
+    pub lists_updated_at: Option<i64>,
+    /// Когда источник исправлений менялся последний раз; `None` — неизвестно.
+    pub source_changed_at: Option<i64>,
+    /// Слова менеджера: предупреждения или причина сбоя.
+    pub detail: String,
+}
+
+/// До какого дня выпуск поддерживают. Дни вида `ГГГГ-ММ-ДД` сообщает сам сервер;
+/// `None` — он этого не знает.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseSupport {
+    /// Название системы словами сервера; пусто, если его нет.
+    pub release: String,
+    pub ends: Option<String>,
+    /// Конец продлённой поддержки, которая входит в сам дистрибутив (Debian LTS).
+    pub extended_ends: Option<String>,
+}
+
+/// Что мешает обновлениям ставиться самим.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum AutoProblem {
+    /// Нет программы `unattended-upgrade`.
+    ProgramMissing,
+    /// Установка обновлений выключена.
+    SwitchedOff,
+    /// Выключено всё расписание APT.
+    PeriodicOff,
+    /// Списки сами не обновляются: ставить было бы нечего.
+    ListsOff,
+    /// Таймер systemd не идёт или не включён.
+    TimerOff { name: String },
+    /// Нет ни systemd, ни работающего cron.
+    CronStopped,
+    /// Нет задания, которое запускало бы обновления.
+    ScheduleMissing,
+}
+
+/// Автоматические обновления APT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoUpdates {
+    /// Программа, которая их ставит, есть.
+    pub installed: bool,
+    /// Действующие настройки их включают.
+    pub switched_on: bool,
+    /// Пусто — обновления ставятся сами.
+    pub problems: Vec<AutoProblem>,
+    /// Когда расписание последний раз закончило без ошибок, секунды эпохи Unix.
+    pub last_run_at: Option<i64>,
+    /// Перезагрузит ли сервер себя сам, если обновления этого просят.
+    pub reboots: bool,
+    /// Время суток для этого; `None` — сразу.
+    pub reboot_time: Option<String>,
+}
+
+/// Чем закончилось включение или выключение автоматических обновлений.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "status"
+)]
+pub enum AutoUpdatesOutcome {
+    /// Настройки записаны, а состояние прочитано снова.
+    Read {
+        auto_updates: AutoUpdates,
+        /// Файл, из-за которого записанное не подействовало.
+        overridden_by: Option<String>,
+    },
+    /// Ответ потерян: записано ли, неизвестно.
+    Unknown { detail: String },
+}
+
+/// Состояние защиты сервера.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityState {
+    /// `None` — менеджер не поддерживается или его нет.
+    pub manager: Option<PackageManager>,
+    /// Имя менеджера словами сервера; пусто, если его нет.
+    pub manager_name: String,
+    /// `None` вместе с `manager`.
+    pub updates: Option<SecurityUpdates>,
+    pub support: ReleaseSupport,
+    /// Есть только у APT.
+    pub auto_updates: Option<AutoUpdates>,
+    pub reboot: RebootNeed,
+    /// Часы сервера в секундах эпохи Unix: по ним считается возраст.
+    pub now: Option<i64>,
+}
+
+/// Кто запустил программу со старыми файлами.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum OutdatedOwner {
+    /// Служба systemd: её можно перезапустить.
+    Service { unit: SystemdUnit },
+    /// Первый процесс и то, что без него не перезапустить: поможет перезагрузка.
+    System,
+    /// Сеанс пользователя: поможет новый вход.
+    Session,
+    /// Владелец неизвестен: на сервере нет systemd или программа запущена не им.
+    Other,
+}
+
+/// Программа, которая работает с файлами, заменёнными при обновлении.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutdatedProgram {
+    pub owner: OutdatedOwner,
+    pub name: String,
+    pub processes: u32,
+    pub files: Vec<String>,
+}
+
+/// Все такие программы.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutdatedPrograms {
+    /// Прочитаны ли все процессы. Если нет, пустой список ничего не значит.
+    pub complete: bool,
+    /// Почему чужие процессы не прочитаны от root.
+    pub gap: Option<MeasureGap>,
+    pub programs: Vec<OutdatedProgram>,
 }
 
 /// Сохранённая команда.

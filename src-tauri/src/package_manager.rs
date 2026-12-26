@@ -3,11 +3,21 @@
 //! Перезагрузка и очистка посреди чужой установки оставили бы систему
 //! недоустановленной, поэтому о занятости спрашивают не только «Пакеты».
 
-use crate::models::PackageWork;
+use crate::models::{PackageManager, PackageWork};
 
 /// Общая часть скриптов: какой менеджер на сервере, занят ли он и прервана ли
 /// его работа. Стоит перед каждым скриптом, которому это нужно.
 pub(crate) const COMMON_SCRIPT: &str = include_str!("scripts/package_common.sh");
+
+/// Менеджер, с которым приложение умеет работать, по слову скрипта. `None` —
+/// чужой или никакой.
+pub(crate) fn supported(word: &str) -> Option<PackageManager> {
+    match word {
+        "apt" => Some(PackageManager::Apt),
+        "apk" => Some(PackageManager::Apk),
+        _ => None,
+    }
+}
 
 /// Занятость по строке функции `work`: «idle», «busy ПРОГРАММА» или «unknown».
 pub(crate) fn work(line: &str) -> PackageWork {

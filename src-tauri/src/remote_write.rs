@@ -14,11 +14,13 @@
 //! Это общий слой: разделы приложения (редактор, загрузка, SSH-ключи, cron)
 //! пишут на сервер только через него.
 
-use crate::models::WriteRefusal;
+use crate::models::{ServerProfile, WriteRefusal};
 use crate::ssh::{
-    ensure_not_cancelled, posix_script_command, sanitize_remote_message, SshClient,
-    LONG_COMMAND_TIMEOUT,
+    ensure_not_cancelled, error_text, is_control_error, posix_script_command,
+    sanitize_remote_message, SshClient, LONG_COMMAND_TIMEOUT,
 };
+use crate::storage::Store;
+use crate::sudo::run_root_script_with_data;
 use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, FileStat, OpenFlags, OpenType, Sftp};
 use std::io::{Read, Write};
@@ -29,6 +31,9 @@ use uuid::Uuid;
 
 /// Скрипт замены файла. Тот же файл запускают сценарии в `scripts/remote-writes/`.
 const REPLACE_SCRIPT: &str = include_str!("scripts/replace_file.sh");
+/// Приём содержимого от root; стоит перед скриптом замены. Его запускают сценарии в
+/// `scripts/packages/`.
+const STAGE_SCRIPT: &str = include_str!("scripts/stage_upload.sh");
 /// Предел вывода скрипта: он печатает одно слово или один путь.
 const SCRIPT_OUTPUT_LIMIT: usize = 64 * 1024;
 /// Код SFTP «нет такого файла».
@@ -451,6 +456,61 @@ pub(crate) fn interpret(status: i32, stdout: &str, stderr: &str) -> ReplaceOutco
         _ => ReplaceOutcome::Unknown {
             message: said("The server did not report whether the file was written"),
         },
+    }
+}
+
+/// Читает файл с сервера от имени пользователя соединения. `None` — файла нет.
+pub(crate) fn read_optional(
+    client: &SshClient,
+    path: &Path,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let sftp = client.sftp()?;
+    if let Err(error) = sftp.stat(path) {
+        if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) {
+            return Ok(None);
+        }
+    }
+    read_remote_bytes(&sftp, path, limit, client.cancellation_token().as_ref()).map(Some)
+}
+
+/// Заменяет файл, менять который может только root. Содержимое идёт через stdin
+/// и ложится в закрытый каталог рядом с целью (`scripts/stage_upload.sh`), а
+/// проверяет и подменяет его тот же скрипт, что и у остальных файлов. Каталог
+/// цели должен принадлежать root.
+///
+/// Новый файл получает права `0644`: так пишут настройки в `/etc`. Отмены не
+/// слушает. Ошибка — только служебный вопрос приложения; потерянный ответ —
+/// исход `Unknown`.
+pub(crate) fn replace_as_root(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    target: &Path,
+    expected: &Expected,
+    contents: &[u8],
+) -> Result<ReplaceOutcome, String> {
+    let expect = match expected {
+        Expected::Any => "any",
+        Expected::Sha256(sum) => sum,
+        Expected::Absent => "absent",
+    };
+    let verify = format!("sha256:{}", sha256_hex(contents));
+    let answer = run_root_script_with_data(
+        client,
+        profile,
+        store,
+        &format!("{STAGE_SCRIPT}\n{REPLACE_SCRIPT}"),
+        &[&target.to_string_lossy(), expect, &verify, "644"],
+        contents,
+        LONG_COMMAND_TIMEOUT,
+    );
+    match answer {
+        Ok(output) => Ok(interpret(output.exit_code, &output.stdout, &output.stderr)),
+        Err(error) if is_control_error(&error) => Err(error),
+        Err(error) => Ok(ReplaceOutcome::Unknown {
+            message: error_text(&error),
+        }),
     }
 }
 

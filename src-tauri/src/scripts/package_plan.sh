@@ -103,6 +103,7 @@ if [ "$manager" = apt ] && [ "$code" -eq 0 ]; then
     install) set -- install -- "$name" ;;
     upgrade) set -- install --only-upgrade -- "$name" ;;
     upgrade-all) set -- --with-new-pkgs upgrade ;;
+    upgrade-security) set -- install --only-upgrade -- $(safe_fixes) ;;
     *) set -- ;;
   esac
   if [ $# -gt 0 ]; then

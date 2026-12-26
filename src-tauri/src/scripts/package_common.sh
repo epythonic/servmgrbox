@@ -84,14 +84,44 @@ damaged() {
   dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null | sed -n 's/^..R //p'
 }
 
+# fixes LIST: имена пакетов из ответа `apt list --upgradable`, для которых вышло
+# исправление безопасности. Сам список называет источник только самой новой
+# версии, поэтому исправление, поверх которого вышла обычная версия, видно лишь
+# в таблице `apt-cache policy`: она идёт от новой версии к старой, а
+# установленная отмечена «***».
+fixes() {
+  set -- $(printf '%s\n' "$1" | awk '/ \[upgradable from: / { split($1, name, "/"); print name[1] ($3 == "all" ? "" : ":" $3) }')
+  [ $# -gt 0 ] || return 0
+  apt-cache policy -- "$@" 2>/dev/null | awk '
+    /^[^ ]/ { name = $0; sub(/:$/, "", name); newer = 1; next }
+    /^ \*\*\* / { newer = 0 }
+    # Строка источника: приоритет, адрес, выпуск/раздел. До Debian 11 выпуск
+    # исправлений назывался «buster/updates».
+    newer && /^        / && $3 ~ /-security\/|\/updates\// && !(name in met) { met[name] = 1; print name }
+  '
+}
+
+# safe_fixes: те из них, что обновляются без удаления других пакетов. Это же
+# исключает удержанные: `upgrade` не меняет их сам.
+safe_fixes() {
+  safe=$(apt-get -s --with-new-pkgs upgrade 2>/dev/null | sed -n 's/^Inst \([^ ]*\) \[.*/\1/p')
+  [ -n "$safe" ] || return 0
+  fixes "$(apt list --upgradable 2>/dev/null)" | grep -xF -- "$safe"
+}
+
 # simulate KIND [NAME]: план менеджера своими словами. Код — код менеджера.
-#   install, upgrade, remove — о пакете NAME; upgrade-all; finish
+#   install, upgrade, remove — о пакете NAME; upgrade-all; upgrade-security —
+#   только исправления безопасности; finish
 simulate() {
   case $manager-$1 in
     apt-install) apt-get -s install -- "$2" ;;
     apt-upgrade) apt-get -s install --only-upgrade -- "$2" ;;
     apt-remove) apt-get -s remove -- "$2" ;;
     apt-upgrade-all) apt-get -s --with-new-pkgs upgrade ;;
+    apt-upgrade-security)
+      set -- $(safe_fixes)
+      if [ $# -gt 0 ]; then apt-get -s --no-remove install --only-upgrade -- "$@"; fi
+      ;;
     apt-finish)
       # Имена пакетов пробелов не содержат.
       set -- $(damaged)
