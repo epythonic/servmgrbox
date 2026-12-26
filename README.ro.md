@@ -30,7 +30,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
 ---
 
 > [!WARNING]
-> Proiectul este în dezvoltare și are erori cunoscute care vă pot lăsa fără acces la un server sau fără datele de pe el. Sunt descrise în secțiunea 1 a [raportului de audit](docs/AUDIT.md) (în rusă). Până la remedierea lor, nu conectați servere de producție.
+> Proiectul este tânăr. Erorile din secțiunea 1 a [raportului de audit](docs/AUDIT.md) (în rusă), care puteau duce la pierderea accesului sau a datelor, sunt remediate, dar aplicația a fost verificată mai ales pe servere de test în containere. Începeți cu un server pe care vă permiteți să-l pierdeți și păstrați o altă cale de acces și o copie de rezervă. Ce s-a verificat pe fiecare sistem este scris la [Instalare](#instalare).
 
 ## Funcții
 
@@ -311,7 +311,7 @@ servmgrbox/
 - [x] Curățenie, logo și README proprii
 - [x] Nume și identificator proprii
 - [x] Actualizarea dependențelor cu vulnerabilități cunoscute
-- [ ] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
+- [x] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
 - [x] SOCKS5 pe macOS
 - [ ] Teste automate și CI
 - [x] Împărțirea `providers.rs` în module

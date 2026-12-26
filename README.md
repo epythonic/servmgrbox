@@ -30,7 +30,7 @@ Nothing to install on the servers: SSH is enough.
 ---
 
 > [!WARNING]
-> The project is in development and has known bugs that can cost you access to a server or data on it. Section 1 of the [audit report](docs/AUDIT.md) (in Russian) describes them. Until they are fixed, do not connect production servers.
+> The project is young. The bugs from section 1 of the [audit report](docs/AUDIT.md) (in Russian) that could cost access or data are fixed, but the app was checked mostly on test servers in containers. Start with a server you can afford to lose, and keep another way in and a backup. What was checked on each system is said under [Installation](#installation).
 
 ## Features
 
@@ -311,7 +311,7 @@ servmgrbox/
 - [x] Cleanup, a logo and a README of its own
 - [x] Its own name and identifier
 - [x] Update the dependencies with known vulnerabilities
-- [ ] Fix the bugs that can cost access or data
+- [x] Fix the bugs that can cost access or data
 - [x] SOCKS5 on macOS
 - [ ] Automated tests and CI
 - [x] Split `providers.rs` into modules
