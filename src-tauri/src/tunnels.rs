@@ -396,11 +396,6 @@ pub fn stop_server(server_id: &str) {
     stop_where(STOP_TIMEOUT, |config| config.server_id == server_id);
 }
 
-/// Останавливает все туннели.
-pub fn stop_all() {
-    stop_where(STOP_TIMEOUT, |_| true);
-}
-
 /// Состояния туннелей в том же порядке. Не запускавшийся туннель остановлен.
 pub(crate) fn states(configs: &[TunnelConfig]) -> Vec<TunnelReport> {
     let known = lock(tunnels()).clone();
@@ -459,7 +454,7 @@ fn may_retry(failure: &TunnelFailure) -> bool {
     match &failure.connection {
         Some(connection) => !matches!(
             connection.step,
-            ConnectionStep::Authentication | ConnectionStep::PrivateKey
+            ConnectionStep::Authentication | ConnectionStep::PrivateKey | ConnectionStep::NoSecret
         ),
         None => failure.reason != TunnelReason::NeedsUser,
     }

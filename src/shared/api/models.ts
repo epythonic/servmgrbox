@@ -22,9 +22,65 @@ export interface ServerProfile {
   lastConnectedAt?: string;
 }
 
+/** Что сделать с сохранённым секретом. Прежнего значения интерфейс не знает. */
+export type SecretChange = { kind: "keep" } | { kind: "set"; value: string } | { kind: "clear" };
+
+/** Выбор по каждому секрету сервера. */
+export interface SecretChanges {
+  password: SecretChange;
+  keyPassphrase: SecretChange;
+  sudoPassword: SecretChange;
+}
+
+/** Какие секреты сервера сохранены. */
+export type SavedSecrets = Record<keyof SecretChanges, boolean>;
+
+/** Сервер из формы. */
+export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "favorite"> {
+  /** Идентификатор нового сервера выбирает интерфейс: повтор не создаёт второго. */
+  isNew: boolean;
+  secrets: SecretChanges;
+  /** Сервер, с которого снимают копию: оставленные секреты берутся у него. */
+  secretsFrom?: string;
+}
+
+/** Сохранённый сервер и серверы, соединения которых закрыты. */
 export interface ServerSaveResult {
   server: ServerProfile;
   invalidatedServerIds: string[];
+}
+
+/** Итог удаления сервера. */
+export interface ServerDeleteResult {
+  invalidatedServerIds: string[];
+  /** `false` — секреты ещё в зашифрованном файле: их сотрёт следующее отпирание. */
+  secretsErased: boolean;
+}
+
+/** Почему сервер не сохранён или не удалён. */
+export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "jumpCycle" | "jumpGone" | "gone" | "notWritten";
+
+/** Поле формы сервера, к которому относится отказ. */
+export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "jumpHost" | "notes";
+
+/** Ошибка бэкенда «сервер не сохранён» (`AppError::ServerFailed`). */
+export interface ServerFailure {
+  kind: "serverFailed";
+  reason: ServerReason;
+  field: ServerField | null;
+  /** Слова базы без изменений; пусто, если их нет. */
+  detail: string;
+}
+
+/** Почему хранилище паролей не открыто или не изменено. */
+export type CredentialReason = "tooShort" | "notConfigured" | "unsupported" | "notRead" | "notWritten" | "notDeleted";
+
+/** Ошибка бэкенда о хранилище паролей (`AppError::CredentialFailed`). */
+export interface CredentialFailure {
+  kind: "credentialFailed";
+  reason: CredentialReason;
+  /** Слова системы без изменений; пусто, если их нет. */
+  detail: string;
 }
 
 /** Закрытый ключ из `~/.ssh`, с которым можно подключиться. */
@@ -78,7 +134,9 @@ export interface SshSources {
   entries: SshConfigEntry[];
 }
 
+/** Состояние хранилища паролей. */
 export interface CredentialStatus {
+  /** Файл хранилища есть; до первого секрета его не бывает. */
   configured: boolean;
   unlocked: boolean;
 }
@@ -104,7 +162,7 @@ export interface ServerCapabilities {
 }
 
 /** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
-export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "authentication" | "privateKey";
+export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "authentication" | "privateKey" | "noSecret";
 
 /** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
 export interface ConnectionFailure {

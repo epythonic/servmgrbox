@@ -297,10 +297,7 @@ mod tests {
         if let Some(password) = sudo_password {
             draft["sudoPassword"] = password.into();
         }
-        store
-            .save_server(&serde_json::from_value(draft).unwrap())
-            .unwrap()
-            .id
+        crate::storage::tests::save(store, &crate::storage::tests::server(draft)).id
     }
 
     /// Идентификаторы правил по порядку.
@@ -888,9 +885,7 @@ mod tests {
                 .unwrap();
             draft["sudoPassword"] = password.into();
         }
-        let profile = store
-            .save_server(&serde_json::from_value(draft).unwrap())
-            .unwrap();
+        let profile = crate::storage::tests::save(&store, &crate::storage::tests::server(draft));
         (store, profile, dir)
     }
 

@@ -26,12 +26,11 @@ fn code(run: &CommandRun) -> i32 {
 /// Профиль пользователя `sbx-alpine-fw` с этим паролем sudo.
 fn sudo_user(live: &Live, user: &str, sudo_password: &str) -> String {
     let server = live.trusted_server(2224);
-    let draft = serde_json::from_value(serde_json::json!({
+    let draft = crate::storage::tests::server(serde_json::json!({
         "id": server.id, "name": user, "host": "127.0.0.1", "username": user, "port": 2224,
         "password": "servmgrbox123", "sudoPassword": sudo_password,
-    }))
-    .unwrap();
-    live.store.save_server(&draft).unwrap().id
+    }));
+    crate::storage::tests::save(&live.store, &draft).id
 }
 
 /// Причина, по которой команда не запускалась.

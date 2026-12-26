@@ -231,12 +231,11 @@ fn live_ending_the_own_connection_is_not_called_a_refusal() {
     let _turn = firewall_server_turn();
     let live = Live::new();
     let server = live.trusted_server_as(2224, "fwpass");
-    let draft = serde_json::from_value(serde_json::json!({
+    let draft = crate::storage::tests::server(serde_json::json!({
         "id": server.id, "name": "own", "host": "127.0.0.1", "username": "fwpass", "port": 2224,
         "password": "servmgrbox123", "sudoPassword": "servmgrbox123",
-    }))
-    .unwrap();
-    let id = live.store.save_server(&draft).unwrap().id;
+    }));
+    let id = crate::storage::tests::save(&live.store, &draft).id;
     let before = list(&live.store, &id, false, None).unwrap();
     let guard = before
         .processes

@@ -129,7 +129,7 @@ export function endSessionAfter(serverId: string, error: unknown): boolean {
     return true;
   }
   const step = connectionFailureOf(error)?.step;
-  if (step !== "authentication" && step !== "privateKey") return false;
+  if (step !== "authentication" && step !== "privateKey" && step !== "noSecret") return false;
   closeSession(serverId);
   store(serverId, { state: "failed", failure: error });
   return true;

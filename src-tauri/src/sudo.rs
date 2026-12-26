@@ -7,6 +7,7 @@
 //! Команда запускается не больше одного раза. Если она завершилась ошибкой,
 //! повторять её от root вызывающий не должен, кроме чтения.
 
+use crate::credentials::SecretKind;
 use crate::models::ServerProfile;
 use crate::ssh::{
     command_error, is_control_error, posix_script_command, quote_shell, validate_script_output,
@@ -185,9 +186,7 @@ fn access(
         RootMethod::NeedsPassword => {}
     }
     let password = store
-        .get_secret(&profile.id, "sudo-password")?
-        .map(Zeroizing::new)
-        .filter(|value| !value.is_empty())
+        .get_secret(&profile.id, SecretKind::SudoPassword)?
         .ok_or_else(|| PASSWORD_MISSING.to_string())?;
     let limits = Limits {
         output: Some(64 * 1024),
@@ -548,12 +547,11 @@ pub(crate) mod live_tests {
             store
                 .unlock_credentials("master-password-for-tests")
                 .unwrap();
-            let draft = serde_json::from_value(serde_json::json!({
+            let draft = crate::storage::tests::server(serde_json::json!({
                 "name": user, "host": "127.0.0.1", "username": user, "port": 2224,
                 "sudoPassword": sudo_password,
-            }))
-            .unwrap();
-            let profile = store.save_server(&draft).unwrap();
+            }));
+            let profile = crate::storage::tests::save(&store, &draft);
             Self {
                 client,
                 store,

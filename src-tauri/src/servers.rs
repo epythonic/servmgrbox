@@ -1,0 +1,521 @@
+//! Сохранённые серверы: запись, копия, удаление и то, какие соединения при этом
+//! перестают быть верными.
+//!
+//! Сервер и его секреты сохраняются вместе: профиль пишется в транзакции, которая
+//! завершается только после записи хранилища паролей. Соединения модуль не
+//! закрывает, а называет серверы, у которых их надо закрыть.
+
+use crate::host_name::{self, HostProblem};
+use crate::models::{
+    AuthMethod, SecretChange, ServerDeleteResult, ServerDraft, ServerProfile, ServerSaveResult,
+};
+use crate::server_failure::{ServerFailure, ServerField, ServerReason};
+use crate::ssh;
+use crate::storage::{server_by_id, server_list, Store};
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use std::collections::HashSet;
+use std::net::Ipv6Addr;
+
+/// Самые длинные заметки, в байтах.
+const NOTES_LIMIT: usize = 100_000;
+
+/// Отказ базы: в списке осталось то, что было.
+fn not_written(error: rusqlite::Error) -> String {
+    ServerFailure::new(ServerReason::NotWritten, error).into_error()
+}
+
+/// Текст поля без пробелов по краям; пустой — отказ.
+fn required(value: &str, field: ServerField) -> Result<String, ServerFailure> {
+    match value.trim() {
+        "" => Err(ServerFailure::field(ServerReason::Empty, field)),
+        value => Ok(value.to_string()),
+    }
+}
+
+/// Адрес сервера. Кроме обычных бывают адреса IPv6 с названием сетевой карты
+/// (`fe80::1%en0`): без него к соседу по сети не подключиться.
+fn address(value: &str) -> Result<String, ServerFailure> {
+    let value = value.trim();
+    let is_scoped = value.split_once('%').is_some_and(|(address, scope)| {
+        address.parse::<Ipv6Addr>().is_ok()
+            && !scope.is_empty()
+            && scope.chars().all(|sign| sign.is_ascii_alphanumeric())
+    });
+    if is_scoped {
+        return Ok(value.to_string());
+    }
+    host_name::parse(value).map_err(|problem| {
+        let reason = match problem {
+            HostProblem::Empty => ServerReason::Empty,
+            HostProblem::Bad => ServerReason::BadHost,
+        };
+        ServerFailure::field(reason, ServerField::Host)
+    })
+}
+
+/// Текст поля, которое можно не заполнять.
+fn optional(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Проверяет, что путь через промежуточные серверы кончается и не возвращается к
+/// этому же серверу.
+fn check_jump(servers: &[ServerProfile], profile: &ServerProfile) -> Result<(), ServerFailure> {
+    let mut passed = HashSet::from([profile.id.as_str()]);
+    let mut next = profile.jump_host_id.as_deref();
+    while let Some(id) = next {
+        let failure = |reason| ServerFailure::field(reason, ServerField::JumpHost);
+        if !passed.insert(id) {
+            return Err(failure(ServerReason::JumpCycle));
+        }
+        next = servers
+            .iter()
+            .find(|server| server.id == id)
+            .ok_or_else(|| failure(ServerReason::JumpGone))?
+            .jump_host_id
+            .as_deref();
+    }
+    Ok(())
+}
+
+/// Сервер, каким он станет после сохранения, или отказ, который называет поле.
+fn check(draft: &ServerDraft, servers: &[ServerProfile]) -> Result<ServerProfile, ServerFailure> {
+    let existing = servers.iter().find(|server| server.id == draft.id);
+    if existing.is_none() && !draft.is_new {
+        return Err(ServerFailure::new(ServerReason::Gone, ""));
+    }
+    let key_path = match draft.auth_method {
+        AuthMethod::Password => None,
+        AuthMethod::PrivateKey => Some(required(
+            draft.key_path.as_deref().unwrap_or_default(),
+            ServerField::KeyPath,
+        )?),
+    };
+    if draft.notes.len() > NOTES_LIMIT {
+        return Err(ServerFailure::field(
+            ServerReason::NotesTooLong,
+            ServerField::Notes,
+        ));
+    }
+    let now = Utc::now().to_rfc3339();
+    let profile = ServerProfile {
+        id: draft.id.clone(),
+        name: required(&draft.name, ServerField::Name)?,
+        host: address(&draft.host)?,
+        username: required(&draft.username, ServerField::Username)?,
+        port: u16::try_from(draft.port)
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| ServerFailure::field(ServerReason::BadPort, ServerField::Port))?,
+        auth_method: draft.auth_method.clone(),
+        key_path,
+        jump_host_id: optional(draft.jump_host_id.as_deref()),
+        group_name: optional(draft.group_name.as_deref()),
+        tags: draft
+            .tags
+            .iter()
+            .map(|tag| tag.trim().trim_start_matches('#').to_lowercase())
+            .filter(|tag| !tag.is_empty())
+            .collect(),
+        notes: draft.notes.clone(),
+        favorite: draft.favorite,
+        created_at: existing.map_or_else(|| now.clone(), |server| server.created_at.clone()),
+        updated_at: now,
+        last_connected_at: existing.and_then(|server| server.last_connected_at.clone()),
+    };
+    check_jump(servers, &profile)?;
+    Ok(profile)
+}
+
+/// Этот сервер и все, кто подключается через него, в том числе через других.
+fn routed_through(servers: &[ServerProfile], server_id: &str) -> Vec<String> {
+    let mut affected = vec![server_id.to_string()];
+    let mut next = 0;
+    while let Some(id) = affected.get(next).cloned() {
+        let more = servers
+            .iter()
+            .filter(|server| server.jump_host_id.as_deref() == Some(id.as_str()))
+            .filter(|server| !affected.contains(&server.id))
+            .map(|server| server.id.clone())
+            .collect::<Vec<_>>();
+        affected.extend(more);
+        next += 1;
+    }
+    affected
+}
+
+/// Серверы, соединения которых сохранение сделает неверными. Имя, группа, метки,
+/// заметки и пароль sudo ничего не закрывают; секрет другого способа входа — тоже.
+fn affected(draft: &ServerDraft, next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
+    let Some(old) = servers.iter().find(|server| server.id == next.id) else {
+        return Vec::new();
+    };
+    let secret = match next.auth_method {
+        AuthMethod::Password => &draft.secrets.password,
+        AuthMethod::PrivateKey => &draft.secrets.key_passphrase,
+    };
+    let kept = matches!(secret, SecretChange::Keep);
+    if kept && ssh::profile_key(old) == ssh::profile_key(next) {
+        return Vec::new();
+    }
+    routed_through(servers, &next.id)
+}
+
+/// Какие серверы останутся без соединений, если сохранить этот черновик. Ничего
+/// не меняет; черновик с ошибкой отклоняется так же, как при сохранении.
+pub(crate) fn save_effect(store: &Store, draft: &ServerDraft) -> Result<Vec<String>, String> {
+    let servers = store.list_servers()?;
+    let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
+    Ok(affected(draft, &next, &servers))
+}
+
+/// Какие серверы останутся без соединений, если удалить этот.
+pub(crate) fn delete_effect(store: &Store, server_id: &str) -> Result<Vec<String>, String> {
+    Ok(routed_through(&store.list_servers()?, server_id))
+}
+
+/// Сохраняет сервер вместе с секретами или не меняет ничего. Повтор нового
+/// сервера с тем же идентификатором второго не создаёт.
+pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResult, String> {
+    let mut connection = store.connection()?;
+    let transaction = connection.transaction().map_err(not_written)?;
+    let servers = server_list(&transaction)?;
+    let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
+    write(&transaction, &next).map_err(not_written)?;
+    let server = server_by_id(&transaction, &next.id)?
+        .ok_or_else(|| ServerFailure::new(ServerReason::Gone, "").into_error())?;
+
+    let source = match &draft.secrets_from {
+        Some(source) if draft.is_new => source,
+        _ => &draft.id,
+    };
+    let credentials = store.credentials();
+    let undo = credentials.change(&next.id, source, &draft.secrets)?;
+    if let Err(error) = transaction.commit() {
+        if let Some(Err(undo_error)) = undo.map(|undo| credentials.undo(undo)) {
+            eprintln!("Could not restore the secrets of a server: {undo_error}");
+        }
+        return Err(not_written(error));
+    }
+    Ok(ServerSaveResult {
+        server,
+        invalidated_server_ids: affected(draft, &next, &servers),
+    })
+}
+
+/// Пишет профиль и заметки. Время последнего подключения у известного сервера не
+/// трогает: оно могло измениться, пока форма была открыта.
+fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()> {
+    let auth_method = match server.auth_method {
+        AuthMethod::Password => "password",
+        AuthMethod::PrivateKey => "privateKey",
+    };
+    connection.execute(
+        "INSERT INTO servers
+            (id, name, host, username, port, auth_method, key_path, group_name,
+             tags_json, favorite, created_at, updated_at, jump_host_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            host = excluded.host,
+            username = excluded.username,
+            port = excluded.port,
+            auth_method = excluded.auth_method,
+            key_path = excluded.key_path,
+            group_name = excluded.group_name,
+            tags_json = excluded.tags_json,
+            favorite = excluded.favorite,
+            jump_host_id = excluded.jump_host_id,
+            updated_at = excluded.updated_at",
+        params![
+            server.id,
+            server.name,
+            server.host,
+            server.username,
+            server.port,
+            auth_method,
+            server.key_path,
+            server.group_name,
+            serde_json::json!(server.tags).to_string(),
+            server.favorite,
+            server.created_at,
+            server.updated_at,
+            server.jump_host_id,
+        ],
+    )?;
+    connection.execute(
+        "INSERT INTO server_notes(server_id, notes, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(server_id) DO UPDATE SET notes = excluded.notes, updated_at = excluded.updated_at",
+        params![server.id, server.notes, server.updated_at],
+    )?;
+    Ok(())
+}
+
+/// Удаляет сервер. Мастер-пароль не нужен: при запертом хранилище секреты сотрёт
+/// следующее отпирание. Те, кто ходил через этот сервер, станут подключаться
+/// напрямую.
+pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResult, String> {
+    let connection = store.connection()?;
+    let invalidated_server_ids = routed_through(&server_list(&connection)?, server_id);
+    connection
+        .execute("DELETE FROM servers WHERE id = ?1", [server_id])
+        .map_err(not_written)?;
+    Ok(ServerDeleteResult {
+        secrets_erased: store.credentials().remove(server_id),
+        invalidated_server_ids,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credential_failure::CredentialFailure;
+    use crate::credentials::SecretKind;
+    use crate::storage::tests::{draft, server, TempStore};
+    use serde_json::json;
+
+    /// Поле и причина отказа.
+    fn refusal(error: &str) -> Option<(ServerReason, Option<ServerField>)> {
+        ServerFailure::parse(error).map(|failure| (failure.reason, failure.field))
+    }
+
+    /// Каждое негодное поле названо, а в базу ничего не попадает.
+    #[test]
+    fn a_wrong_field_is_named() {
+        let temp = TempStore::new();
+        let check = |change: fn(&mut ServerDraft)| {
+            let mut wrong = draft("web");
+            change(&mut wrong);
+            refusal(&save(&temp.store, &wrong).unwrap_err()).unwrap()
+        };
+        let field = |reason, field| (reason, Some(field));
+        assert_eq!(
+            check(|draft| draft.name = " ".to_string()),
+            field(ServerReason::Empty, ServerField::Name)
+        );
+        assert_eq!(
+            check(|draft| draft.host = "root@web".to_string()),
+            field(ServerReason::BadHost, ServerField::Host)
+        );
+        for port in [0, 70_000] {
+            let mut wrong = draft("web");
+            wrong.port = port;
+            assert_eq!(
+                refusal(&save(&temp.store, &wrong).unwrap_err()),
+                Some(field(ServerReason::BadPort, ServerField::Port))
+            );
+        }
+        assert_eq!(
+            check(|draft| draft.key_path = None),
+            field(ServerReason::Empty, ServerField::KeyPath)
+        );
+        assert_eq!(
+            check(|draft| draft.notes = "a".repeat(NOTES_LIMIT + 1)),
+            field(ServerReason::NotesTooLong, ServerField::Notes)
+        );
+        assert_eq!(
+            check(|draft| draft.is_new = false),
+            (ServerReason::Gone, None)
+        );
+        assert!(temp.store.list_servers().unwrap().is_empty());
+    }
+
+    /// Адрес IPv6 с сетевой картой остаётся как есть, скобки снимаются.
+    #[test]
+    fn addresses_are_tidied() {
+        for (text, wanted) in [
+            (" web.example ", Some("web.example")),
+            ("[2001:db8::1]", Some("2001:db8::1")),
+            ("fe80::1%en0", Some("fe80::1%en0")),
+            ("fe80::1%", None),
+            ("web%en0", None),
+            ("10.0.0.256", None),
+        ] {
+            assert_eq!(address(text).ok().as_deref(), wanted, "{text}");
+        }
+    }
+
+    /// Повтор того же нового сервера не создаёт второго, а правка сохраняет время
+    /// создания.
+    #[test]
+    fn a_repeated_save_makes_no_second_server() {
+        let temp = TempStore::new();
+        let mut draft = draft("web");
+        let first = save(&temp.store, &draft).unwrap().server;
+        save(&temp.store, &draft).unwrap();
+        draft.is_new = false;
+        draft.name = "renamed".to_string();
+        let changed = save(&temp.store, &draft).unwrap().server;
+        assert_eq!(changed.created_at, first.created_at);
+        let names: Vec<String> = temp
+            .store
+            .list_servers()
+            .unwrap()
+            .into_iter()
+            .map(|server| server.name)
+            .collect();
+        assert_eq!(names, ["renamed"]);
+    }
+
+    /// Незаписанный секрет не оставляет сервера, а повтор создаёт ровно один.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_vault_leaves_no_server() {
+        let temp = TempStore::new();
+        let draft = server(json!({
+            "name": "web", "host": "web", "username": "root", "port": 22, "password": "login",
+        }));
+        assert!(save(&temp.store, &draft)
+            .unwrap_err()
+            .starts_with("MASTER_PASSWORD_SETUP_REQUIRED:"));
+        temp.store.unlock_credentials("correct horse").unwrap();
+        // На месте файла хранилища папка: переименовать на неё новый файл нельзя.
+        let vault = temp.vault_path();
+        std::fs::create_dir(&vault).unwrap();
+        assert!(CredentialFailure::parse(&save(&temp.store, &draft).unwrap_err()).is_some());
+        assert!(temp.store.list_servers().unwrap().is_empty());
+        std::fs::remove_dir(&vault).unwrap();
+        save(&temp.store, &draft).unwrap();
+        assert_eq!(temp.store.list_servers().unwrap().len(), 1);
+    }
+
+    /// Если база не записана, секреты остаются прежними.
+    #[test]
+    fn a_failed_database_restores_the_secrets() {
+        let temp = TempStore::new();
+        temp.store.unlock_credentials("correct horse").unwrap();
+        let mut draft = server(json!({
+            "name": "web", "host": "web", "username": "root", "port": 22, "password": "old",
+        }));
+        save(&temp.store, &draft).unwrap();
+        temp.store
+            .connection()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        // Чтение, начатое другим соединением, не даёт завершить запись.
+        let reader = temp.second_connection();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM servers;")
+            .unwrap();
+        draft.secrets = server(json!({ "password": "new" })).secrets;
+        draft.name = "renamed".to_string();
+        let error = save(&temp.store, &draft).unwrap_err();
+        assert_eq!(refusal(&error), Some((ServerReason::NotWritten, None)));
+        drop(reader);
+        let secret = temp.store.get_secret(&draft.id, SecretKind::Password);
+        assert_eq!(secret.unwrap().unwrap().as_str(), "old");
+        assert_eq!(temp.store.get_server(&draft.id).unwrap().name, "web");
+    }
+
+    /// Соединения закрывает только то, от чего они зависят, и вместе с ними
+    /// соединения серверов, которые ходят через этот.
+    #[test]
+    fn only_a_real_change_affects_connections() {
+        let temp = TempStore::new();
+        temp.store.unlock_credentials("correct horse").unwrap();
+        let mut gate = draft("gate");
+        assert!(save_effect(&temp.store, &gate).unwrap().is_empty());
+        save(&temp.store, &gate).unwrap();
+        let mut inner = draft("inner");
+        inner.jump_host_id = Some(gate.id.clone());
+        save(&temp.store, &inner).unwrap();
+        let mut deep = draft("deep");
+        deep.jump_host_id = Some(inner.id.clone());
+        save(&temp.store, &deep).unwrap();
+
+        gate.is_new = false;
+        gate.name = "other name".to_string();
+        gate.notes = "other notes".to_string();
+        gate.secrets = server(json!({ "sudoPassword": "root", "password": "unused" })).secrets;
+        assert!(save_effect(&temp.store, &gate).unwrap().is_empty());
+        let saved = save(&temp.store, &gate).unwrap();
+        assert!(saved.invalidated_server_ids.is_empty());
+
+        let all = [gate.id.clone(), inner.id.clone(), deep.id.clone()];
+        let mut phrase = gate.clone();
+        phrase.secrets = server(json!({ "keyPassphrase": "phrase" })).secrets;
+        assert_eq!(save_effect(&temp.store, &phrase).unwrap(), all);
+        gate.host = "192.0.2.11".to_string();
+        assert_eq!(save_effect(&temp.store, &gate).unwrap(), all);
+        assert_eq!(
+            save(&temp.store, &gate).unwrap().invalidated_server_ids,
+            all
+        );
+        assert_eq!(delete_effect(&temp.store, &inner.id).unwrap(), all[1..]);
+
+        gate.jump_host_id = Some(deep.id.clone());
+        assert_eq!(
+            refusal(&save(&temp.store, &gate).unwrap_err()),
+            Some((ServerReason::JumpCycle, Some(ServerField::JumpHost)))
+        );
+        gate.jump_host_id = Some("nobody".to_string());
+        assert_eq!(
+            refusal(&save(&temp.store, &gate).unwrap_err()),
+            Some((ServerReason::JumpGone, Some(ServerField::JumpHost)))
+        );
+    }
+
+    /// Удаление не просит мастер-пароль, а секреты стирает следующее отпирание.
+    /// Сервер, который ходил через удалённый, остаётся.
+    #[test]
+    fn a_server_is_deleted_with_a_locked_vault() {
+        let temp = TempStore::new();
+        temp.store.unlock_credentials("correct horse").unwrap();
+        let gate = server(json!({
+            "name": "gate", "host": "gate", "username": "root", "port": 22, "password": "login",
+        }));
+        save(&temp.store, &gate).unwrap();
+        let mut inner = draft("inner");
+        inner.jump_host_id = Some(gate.id.clone());
+        save(&temp.store, &inner).unwrap();
+        temp.store.credentials().lock();
+        let deleted = delete(&temp.store, &gate.id).unwrap();
+        assert!(!deleted.secrets_erased);
+        assert_eq!(
+            deleted.invalidated_server_ids,
+            [gate.id.clone(), inner.id.clone()]
+        );
+        assert_eq!(temp.store.get_server(&inner.id).unwrap().jump_host_id, None);
+        temp.store.unlock_credentials("correct horse").unwrap();
+        assert!(!temp.store.credentials().saved(&gate.id).unwrap().password);
+        assert!(delete(&temp.store, &inner.id).unwrap().secrets_erased);
+    }
+
+    /// Копия получает секреты источника, кроме введённых заново.
+    #[test]
+    fn a_copy_takes_the_secrets() {
+        let temp = TempStore::new();
+        temp.store.unlock_credentials("correct horse").unwrap();
+        let source = server(json!({
+            "name": "web", "host": "web", "username": "root", "port": 22,
+            "password": "login", "sudoPassword": "root",
+        }));
+        save(&temp.store, &source).unwrap();
+        let mut copy = server(json!({
+            "name": "web 2", "host": "web2", "username": "root", "port": 22, "password": "other",
+        }));
+        copy.secrets_from = Some(source.id.clone());
+        save(&temp.store, &copy).unwrap();
+        let secret = |id: &str, kind| {
+            let secret = temp.store.get_secret(id, kind).unwrap();
+            secret.map(|value| value.to_string())
+        };
+        assert_eq!(
+            secret(&copy.id, SecretKind::Password).as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            secret(&copy.id, SecretKind::SudoPassword).as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            secret(&source.id, SecretKind::Password).as_deref(),
+            Some("login")
+        );
+    }
+}

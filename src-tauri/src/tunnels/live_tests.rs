@@ -113,12 +113,11 @@ impl Running {
 
     /// Меняет сохранённый пароль на неверный: следующий вход сервер отклонит.
     fn spoil_password(&self, ssh_port: u16) {
-        let draft = serde_json::from_value(serde_json::json!({
+        let draft = crate::storage::tests::server(serde_json::json!({
             "id": self.config.server_id, "name": "server", "host": "127.0.0.1", "username": "root",
             "port": ssh_port, "password": "wrong",
-        }))
-        .unwrap();
-        self.live.store.save_server(&draft).unwrap();
+        }));
+        crate::storage::tests::save(&self.live.store, &draft);
     }
 
     /// Всё, что ответила цель.
@@ -540,12 +539,11 @@ fn live_a_tunnel_that_cannot_work_says_why() {
     // Сервера по этому адресу нет.
     let live = Live::new();
     let profile = |port: u16, password: &str| {
-        serde_json::from_value(serde_json::json!({
+        crate::storage::tests::server(serde_json::json!({
             "name": "server", "host": "127.0.0.1", "username": "root", "port": port, "password": password,
         }))
-        .unwrap()
     };
-    let gone = live.store.save_server(&profile(free_port(), "x")).unwrap();
+    let gone = crate::storage::tests::save(&live.store, &profile(free_port(), "x"));
     let tunnel = Running::start_at(
         live,
         &gone.id,
@@ -560,10 +558,7 @@ fn live_a_tunnel_that_cannot_work_says_why() {
 
     // Незнакомый ключ — вопрос пользователю, а не состояние.
     let live = Live::new();
-    let stranger = live
-        .store
-        .save_server(&profile(2224, "servmgrbox123"))
-        .unwrap();
+    let stranger = crate::storage::tests::save(&live.store, &profile(2224, "servmgrbox123"));
     let tunnel = Running::start_at(
         live,
         &stranger.id,

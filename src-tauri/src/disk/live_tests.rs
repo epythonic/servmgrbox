@@ -25,12 +25,11 @@ fn at<'a>(found: &'a DiskMeasurement, path: &str) -> Option<&'a DiskEntry> {
 /// Профиль пользователя `fwpass` с этим паролем sudo; без пароля — `None`.
 fn with_password(live: &Live, password: Option<&str>) -> String {
     let server = live.trusted_server_as(2224, "fwpass");
-    let draft = serde_json::from_value(serde_json::json!({
+    let draft = crate::storage::tests::server(serde_json::json!({
         "id": server.id, "name": "disk", "host": "127.0.0.1", "username": "fwpass", "port": 2224,
         "password": "servmgrbox123", "sudoPassword": password.unwrap_or_default(),
-    }))
-    .unwrap();
-    live.store.save_server(&draft).unwrap().id
+    }));
+    crate::storage::tests::save(&live.store, &draft).id
 }
 
 /// Папка на Alpine с закрытой частью: 3 МБ видны всем, 5 МБ — только root.

@@ -12,6 +12,7 @@ mod container_items;
 mod container_runtime;
 mod container_usage;
 mod containers;
+mod credential_failure;
 mod credentials;
 mod cron_failure;
 mod cron_jobs;
@@ -24,6 +25,7 @@ mod file_systems;
 mod file_transfer;
 mod firewall;
 mod firewall_failure;
+mod host_name;
 mod journal_access;
 mod kernel_address;
 mod key_failure;
@@ -51,6 +53,8 @@ mod saved_commands;
 mod script_output;
 mod security;
 mod security_failure;
+mod server_failure;
+mod servers;
 mod services;
 mod sockets;
 mod ssh;
@@ -69,7 +73,7 @@ mod workspace;
 use log_stream::{LogSessions, LogSignal};
 use models::*;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::{
@@ -167,6 +171,10 @@ pub(crate) enum AppError {
     TerminalFailed(terminal_failure::TerminalFailure),
     /// Журнал не открыт.
     LogFailed(log_failure::LogFailure),
+    /// Сервер не сохранён или не удалён; причину назначило приложение.
+    ServerFailed(server_failure::ServerFailure),
+    /// Хранилище паролей не открыто или не изменено; причину назначило приложение.
+    CredentialFailed(credential_failure::CredentialFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -255,6 +263,12 @@ impl From<String> for AppError {
         }
         if let Some(failure) = log_failure::LogFailure::parse(&value) {
             return AppError::LogFailed(failure);
+        }
+        if let Some(failure) = server_failure::ServerFailure::parse(&value) {
+            return AppError::ServerFailed(failure);
+        }
+        if let Some(failure) = credential_failure::CredentialFailure::parse(&value) {
+            return AppError::CredentialFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -368,11 +382,13 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<()
     Ok(workspace::save_settings(&state.store, &settings)?)
 }
 
+/// Есть ли хранилище паролей и открыто ли оно.
 #[tauri::command(async)]
 fn get_credential_status(state: State<'_, AppState>) -> CredentialStatus {
-    state.store.credential_status()
+    state.store.credentials().status()
 }
 
+/// Открывает хранилище паролей или назначает мастер-пароль будущему.
 #[tauri::command(async)]
 fn unlock_credentials(
     state: State<'_, AppState>,
@@ -382,6 +398,13 @@ fn unlock_credentials(
     Ok(state.store.unlock_credentials(master_password.as_str())?)
 }
 
+/// Запирает хранилище паролей; открытые соединения работают дальше.
+#[tauri::command(async)]
+fn lock_credentials(state: State<'_, AppState>) -> CredentialStatus {
+    state.store.credentials().lock()
+}
+
+/// Меняет мастер-пароль; соединений не касается.
 #[tauri::command(async)]
 fn change_master_password(
     state: State<'_, AppState>,
@@ -390,23 +413,16 @@ fn change_master_password(
 ) -> Result<CredentialStatus, AppError> {
     let current_password = Zeroizing::new(current_password);
     let new_password = Zeroizing::new(new_password);
-    tunnels::stop_all();
-    log_stream::close_all(&state.log_streams);
-    terminal::close_all(&state.terminals);
-    ssh::disconnect_all();
     Ok(state
         .store
+        .credentials()
         .change_master_password(current_password.as_str(), new_password.as_str())?)
 }
 
+/// Удаляет все сохранённые секреты. Подтверждение спрашивает интерфейс.
 #[tauri::command(async)]
-fn reset_credentials(state: State<'_, AppState>, master_password: String) -> Result<(), AppError> {
-    let master_password = Zeroizing::new(master_password);
-    tunnels::stop_all();
-    log_stream::close_all(&state.log_streams);
-    terminal::close_all(&state.terminals);
-    ssh::disconnect_all();
-    Ok(state.store.reset_credentials(master_password.as_str())?)
+fn reset_credentials(state: State<'_, AppState>) -> Result<CredentialStatus, AppError> {
+    Ok(state.store.credentials().reset()?)
 }
 
 /// Сохранённые серверы: избранные впереди, дальше по имени.
@@ -431,73 +447,56 @@ fn inspect_private_key(path: String) -> KeyFileCheck {
     private_keys::inspect(&ssh::expand_path(&path))
 }
 
+/// Какие секреты сервера сохранены; `None`, если хранилище заперто.
+#[tauri::command(async)]
+fn get_saved_secrets(state: State<'_, AppState>, server_id: String) -> Option<SavedSecrets> {
+    state.store.credentials().saved(&server_id)
+}
+
+/// У каких серверов сохранение этого черновика закроет соединения. Ничего не
+/// меняет.
+#[tauri::command(async)]
+fn get_server_change_effect(
+    state: State<'_, AppState>,
+    draft: ServerDraft,
+) -> Result<Vec<String>, AppError> {
+    Ok(servers::save_effect(&state.store, &draft)?)
+}
+
+/// У каких серверов соединения закроет удаление этого. Ничего не меняет.
+#[tauri::command(async)]
+fn get_server_delete_effect(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<String>, AppError> {
+    Ok(servers::delete_effect(&state.store, &server_id)?)
+}
+
+/// Сохраняет сервер вместе с секретами и закрывает соединения, которые относились
+/// к прежним настройкам.
 #[tauri::command(async)]
 fn save_server(
     state: State<'_, AppState>,
     draft: ServerDraft,
 ) -> Result<ServerSaveResult, AppError> {
-    let credentials_changed = draft.password.is_some() || draft.key_passphrase.is_some();
-    let previous = draft
-        .id
-        .as_deref()
-        .and_then(|id| state.store.get_server(id).ok());
-    let saved = state.store.save_server(&draft)?;
-    // Изменение параметров подключения сбрасывает соединения этого сервера и
-    // всех профилей, идущих через него. Правка одних метаданных не должна
-    // мешать посторонней работе.
-    let changed = credentials_changed
-        || previous
-            .as_ref()
-            .is_none_or(|old| ssh::profile_key(old) != ssh::profile_key(&saved));
-    let invalidated_server_ids = if changed {
-        let affected = affected_server_ids(&state.store, &saved.id)?;
-        close_server_activity(&state, &affected)?;
-        affected
-    } else {
-        Vec::new()
-    };
-    Ok(ServerSaveResult {
-        server: saved,
-        invalidated_server_ids,
-    })
+    let saved = servers::save(&state.store, &draft)?;
+    close_server_activity(&state, &saved.invalidated_server_ids)?;
+    Ok(saved)
 }
 
+/// Удаляет сервер, а затем закрывает его соединения и соединения тех, кто ходил
+/// через него.
 #[tauri::command(async)]
-fn delete_server(state: State<'_, AppState>, server_id: String) -> Result<(), AppError> {
-    let affected = affected_server_ids(&state.store, &server_id)?;
-    close_server_activity(&state, &affected)?;
-    state.store.delete_server(&server_id)?;
-    Ok(())
+fn delete_server(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<ServerDeleteResult, AppError> {
+    let deleted = servers::delete(&state.store, &server_id)?;
+    close_server_activity(&state, &deleted.invalidated_server_ids)?;
+    Ok(deleted)
 }
 
-fn affected_server_ids(
-    store: &storage::Store,
-    changed_server_id: &str,
-) -> Result<Vec<String>, AppError> {
-    let profiles = store.list_servers()?;
-    let mut affected = HashSet::from([changed_server_id.to_string()]);
-    loop {
-        let mut added = false;
-        for profile in &profiles {
-            if !affected.contains(&profile.id)
-                && profile
-                    .jump_host_id
-                    .as_ref()
-                    .is_some_and(|jump_id| affected.contains(jump_id))
-            {
-                affected.insert(profile.id.clone());
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-    let mut affected = affected.into_iter().collect::<Vec<_>>();
-    affected.sort_unstable();
-    Ok(affected)
-}
-
+/// Закрывает всё, что открыто на этих серверах.
 fn close_server_activity(state: &AppState, server_ids: &[String]) -> Result<(), AppError> {
     for server_id in server_ids {
         tunnels::stop_server(server_id);
@@ -506,14 +505,6 @@ fn close_server_activity(state: &AppState, server_ids: &[String]) -> Result<(), 
         ssh::disconnect_server(server_id)?;
     }
     Ok(())
-}
-
-#[tauri::command(async)]
-fn duplicate_server(
-    state: State<'_, AppState>,
-    server_id: String,
-) -> Result<ServerProfile, AppError> {
-    Ok(state.store.duplicate_server(&server_id)?)
 }
 
 /// Задачи подключённого пользователя и системные задачи.
@@ -2465,14 +2456,17 @@ pub fn run() {
             save_settings,
             get_credential_status,
             unlock_credentials,
+            lock_credentials,
             change_master_password,
             reset_credentials,
             list_servers,
             read_ssh_sources,
             inspect_private_key,
+            get_saved_secrets,
+            get_server_change_effect,
+            get_server_delete_effect,
             save_server,
             delete_server,
-            duplicate_server,
             cancel_operation,
             disconnect_server,
             connect_server,

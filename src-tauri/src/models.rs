@@ -1,3 +1,4 @@
+use crate::credentials::{Secret, SecretKind};
 use crate::cron_failure::CronFailure;
 use crate::cron_schedule::{CronKind, CronSummary};
 use crate::tunnel_failure::TunnelFailure;
@@ -32,6 +33,8 @@ pub struct ServerProfile {
     pub last_connected_at: Option<String>,
 }
 
+/// Сохранённый сервер и серверы, соединения которых закрыты: они относились к
+/// прежним настройкам.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSaveResult {
@@ -39,10 +42,64 @@ pub struct ServerSaveResult {
     pub invalidated_server_ids: Vec<String>,
 }
 
+/// Итог удаления сервера.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDeleteResult {
+    pub invalidated_server_ids: Vec<String>,
+    /// `false` — секреты ещё в зашифрованном файле: хранилище заперто, и сотрёт их
+    /// следующее отпирание.
+    pub secrets_erased: bool,
+}
+
+/// Что сделать с сохранённым секретом.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum SecretChange {
+    #[default]
+    Keep,
+    Set(Secret),
+    Clear,
+}
+
+/// Выбор по каждому секрету сервера. Прежние значения интерфейсу не отдаются,
+/// поэтому «оставить» — отдельный ответ, а не пустая строка.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SecretChanges {
+    pub password: SecretChange,
+    pub key_passphrase: SecretChange,
+    pub sudo_password: SecretChange,
+}
+
+impl SecretChanges {
+    /// Выбор вместе с видом секрета.
+    pub(crate) fn each(&self) -> [(SecretKind, &SecretChange); 3] {
+        [
+            (SecretKind::Password, &self.password),
+            (SecretKind::KeyPassphrase, &self.key_passphrase),
+            (SecretKind::SudoPassword, &self.sudo_password),
+        ]
+    }
+}
+
+/// Какие секреты сервера сохранены.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSecrets {
+    pub password: bool,
+    pub key_passphrase: bool,
+    pub sudo_password: bool,
+}
+
+/// Сервер из формы.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerDraft {
-    pub id: Option<String>,
+    /// Идентификатор нового сервера выбирает интерфейс: повтор после потерянного
+    /// ответа тогда не создаёт второго.
+    pub id: String,
+    pub is_new: bool,
     pub name: String,
     pub host: String,
     pub username: String,
@@ -51,9 +108,11 @@ pub struct ServerDraft {
     pub port: u32,
     #[serde(default)]
     pub auth_method: AuthMethod,
+    #[serde(default)]
     pub key_path: Option<String>,
     #[serde(default)]
     pub jump_host_id: Option<String>,
+    #[serde(default)]
     pub group_name: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -61,17 +120,11 @@ pub struct ServerDraft {
     pub notes: String,
     #[serde(default)]
     pub favorite: bool,
-    pub password: Option<String>,
-    pub key_passphrase: Option<String>,
-    pub sudo_password: Option<String>,
-}
-
-impl Drop for ServerDraft {
-    fn drop(&mut self) {
-        self.password.zeroize();
-        self.key_passphrase.zeroize();
-        self.sudo_password.zeroize();
-    }
+    #[serde(default)]
+    pub secrets: SecretChanges,
+    /// Сервер, с которого снимают копию: оставленные секреты берутся у него.
+    #[serde(default)]
+    pub secrets_from: Option<String>,
 }
 
 /// Закрытый ключ из `~/.ssh`, с которым можно подключиться.
@@ -151,9 +204,11 @@ pub struct SshConfigJump {
     pub several: bool,
 }
 
+/// Состояние хранилища паролей.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialStatus {
+    /// Файл хранилища есть; до первого секрета его не бывает.
     pub configured: bool,
     pub unlocked: bool,
 }

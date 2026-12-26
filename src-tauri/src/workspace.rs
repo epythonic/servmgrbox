@@ -208,7 +208,7 @@ mod tests {
     fn three_servers() -> (TempStore, Vec<String>) {
         let temp = TempStore::new();
         let ids = ["alpha", "beta", "gamma"]
-            .map(|name| temp.store.save_server(&draft(name)).unwrap().id)
+            .map(|name| crate::storage::tests::save(&temp.store, &draft(name)).id)
             .to_vec();
         (temp, ids)
     }
@@ -238,7 +238,7 @@ mod tests {
             active_server_id: Some(ids[1].clone()),
         };
         save(&temp.store, &state).unwrap();
-        temp.store.delete_server(&ids[1]).unwrap();
+        crate::servers::delete(&temp.store, &ids[1]).unwrap();
         let expected = WorkspaceState {
             tabs: vec![tab(&ids[0], "files"), tab(&ids[2], "files")],
             active_server_id: None,

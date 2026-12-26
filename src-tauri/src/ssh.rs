@@ -1,3 +1,4 @@
+use crate::credentials::SecretKind;
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
 use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
 use crate::storage::Store;
@@ -16,7 +17,6 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Из какого промежутка берётся случайный порт этого компьютера: он отведён для
@@ -88,6 +88,10 @@ pub(crate) const SECURITY_FAILED: &str = "SECURITY_FAILED:";
 pub(crate) const TERMINAL_FAILED: &str = "TERMINAL_FAILED:";
 /// Начало ошибки о журнале; дальше идёт JSON `LogFailure`.
 pub(crate) const LOG_FAILED: &str = "LOG_FAILED:";
+/// Начало ошибки о сохранении сервера; дальше идёт JSON `ServerFailure`.
+pub(crate) const SERVER_FAILED: &str = "SERVER_FAILED:";
+/// Начало ошибки о хранилище паролей; дальше идёт JSON `CredentialFailure`.
+pub(crate) const CREDENTIAL_FAILED: &str = "CREDENTIAL_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -110,6 +114,8 @@ pub(crate) enum ConnectionStep {
     Authentication,
     /// Файл ключа не прочитан или не расшифрован; до сервера дело не дошло.
     PrivateKey,
+    /// В настройках сервера нет ни пароля, ни файла ключа: входить нечем.
+    NoSecret,
 }
 
 /// Причина, по которой не удалось подключиться. Интерфейс называет её на своём
@@ -147,6 +153,9 @@ impl ConnectionFailure {
             }
             ConnectionStep::PrivateKey => {
                 format!("The SSH private key for {} could not be used", profile.name)
+            }
+            ConnectionStep::NoSecret => {
+                format!("No password or private key is stored for {}", profile.name)
             }
         };
         let message = if detail.is_empty() {
@@ -320,14 +329,6 @@ impl<C> ConnectionCache<C> {
         .filter_map(|purpose| self.entries.remove(&(server_id.to_string(), purpose)))
         .map(|cached| cached.client)
         .collect()
-    }
-
-    /// Забирает из кэша все соединения.
-    fn take_all(&mut self) -> Vec<Arc<Mutex<C>>> {
-        self.entries
-            .drain()
-            .map(|(_, cached)| cached.client)
-            .collect()
     }
 }
 
@@ -1266,15 +1267,12 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
         matches!(step, ConnectionStep::Timeout | ConnectionStep::Handshake)
             .then(|| ConnectionFailure::new(step, profile, error.message()).into_error())
     }
+    let nothing = || ConnectionFailure::new(ConnectionStep::NoSecret, profile, "").into_error();
     match profile.auth_method {
         AuthMethod::Password => {
-            let password =
-                Zeroizing::new(store.get_secret(&profile.id, "password")?.ok_or_else(|| {
-                    format!(
-                        "No password is stored for {}. Edit its connection to add it.",
-                        profile.name
-                    )
-                })?);
+            let password = store
+                .get_secret(&profile.id, SecretKind::Password)?
+                .ok_or_else(nothing)?;
 
             let methods = match session.auth_methods(&profile.username) {
                 Ok(methods) => methods,
@@ -1341,11 +1339,7 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
             }
         }
         AuthMethod::PrivateKey => {
-            let key_path = profile
-                .key_path
-                .as_deref()
-                .ok_or_else(|| format!("Choose an SSH private key for {}", profile.name))?;
-            let key_path = expand_path(key_path);
+            let key_path = expand_path(profile.key_path.as_deref().ok_or_else(nothing)?);
             // Файл открывается заранее, чтобы причину назвала система:
             // libssh2 о ненайденном и о закрытом файле говорит одно и то же.
             if let Err(error) = std::fs::File::open(&key_path) {
@@ -1356,9 +1350,7 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                 )
                 .into_error());
             }
-            let passphrase = store
-                .get_secret(&profile.id, "key-passphrase")?
-                .map(Zeroizing::new);
+            let passphrase = store.get_secret(&profile.id, SecretKind::KeyPassphrase)?;
             session
                 .userauth_pubkey_file(
                     &profile.username,
@@ -1719,19 +1711,13 @@ fn is_retryable_connection_error(error: &str) -> bool {
     if let Some(failure) = ConnectionFailure::parse(error) {
         return !matches!(
             failure.step,
-            ConnectionStep::Authentication | ConnectionStep::PrivateKey
+            ConnectionStep::Authentication | ConnectionStep::PrivateKey | ConnectionStep::NoSecret
         );
     }
     let error = error.to_ascii_lowercase();
-    ![
-        "no password is stored",
-        "choose an ssh private key",
-        "host_key_",
-        "master_password_",
-        "marked as revoked",
-    ]
-    .iter()
-    .any(|message| error.contains(message))
+    !["host_key_", "master_password_", "marked as revoked"]
+        .iter()
+        .any(|message| error.contains(message))
 }
 
 pub fn cancel_operation(operation_id: &str) -> Result<(), String> {
@@ -1760,15 +1746,6 @@ pub fn disconnect_server(server_id: &str) -> Result<(), String> {
         .take_server(server_id);
     disconnect_idle(clients);
     Ok(())
-}
-
-/// Закрывает соединения всех серверов; занятые доводят свою команду до конца.
-pub fn disconnect_all() {
-    if let Ok(mut cache) = connections().lock() {
-        let clients = cache.take_all();
-        drop(cache);
-        disconnect_idle(clients);
-    }
 }
 
 /// Рвёт свободные соединения. Занятое закроется само, когда команда отпустит
@@ -1946,7 +1923,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 23] = [
+const CONTROL_MARKERS: [&str; 25] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -1967,6 +1944,8 @@ const CONTROL_MARKERS: [&str; 23] = [
     SECURITY_FAILED,
     TERMINAL_FAILED,
     LOG_FAILED,
+    SERVER_FAILED,
+    CREDENTIAL_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -2400,8 +2379,6 @@ mod tests {
             .reusable("a", ConnectionUse::LongWork, "key")
             .is_none());
         assert!(cache.reusable("b", ConnectionUse::Screens, "key").is_some());
-        assert_eq!(cache.take_all().len(), 1);
-        assert!(cache.reusable("b", ConnectionUse::Screens, "key").is_none());
     }
 
     /// Вопрос о ключе промежуточного сервера доходит до интерфейса, а обычная
@@ -2443,6 +2420,7 @@ mod tests {
             (ConnectionStep::Handshake, "handshake"),
             (ConnectionStep::Authentication, "authentication"),
             (ConnectionStep::PrivateKey, "privateKey"),
+            (ConnectionStep::NoSecret, "noSecret"),
         ] {
             let error = ConnectionFailure::new(step, &profile, "detail").into_error();
             let payload: serde_json::Value =
@@ -2618,9 +2596,9 @@ mod tests {
         assert!(is_retryable_connection_error(&error(
             ConnectionStep::Handshake
         )));
-        assert!(!is_retryable_connection_error(
-            "No password is stored for web. Edit its connection to add it."
-        ));
+        assert!(!is_retryable_connection_error(&error(
+            ConnectionStep::NoSecret
+        )));
         assert!(is_retryable_connection_error("Could not reach web: reset"));
     }
 
@@ -2896,12 +2874,11 @@ pub(crate) mod live_tests {
             live.real_line(address, WITH_CERTIFICATE, "ssh-ed25519"),
         ]);
         let gate = live.server(GATE, None);
-        let draft = serde_json::from_value(json!({
+        let draft = crate::storage::tests::server(json!({
             "name": "behind the gate", "host": address, "username": "root", "port": 22,
             "password": "servmgrbox123", "jumpHostId": gate.id,
-        }))
-        .unwrap();
-        let server = live.store.save_server(&draft).unwrap();
+        }));
+        let server = crate::storage::tests::save(&live.store, &draft);
         (live, server.id)
     }
 
@@ -2926,12 +2903,11 @@ pub(crate) mod live_tests {
 
         /// Сохраняет профиль root на этом порту.
         fn server(&self, port: u16, jump: Option<&str>) -> ServerProfile {
-            let draft = serde_json::from_value(json!({
+            let draft = crate::storage::tests::server(json!({
                 "name": format!("port {port}"), "host": "127.0.0.1", "username": "root",
                 "port": port, "password": "servmgrbox123", "jumpHostId": jump,
-            }))
-            .unwrap();
-            self.store.save_server(&draft).unwrap()
+            }));
+            crate::storage::tests::save(&self.store, &draft)
         }
 
         /// То же, но ключ сервера уже записан: подключение идёт без вопросов.
@@ -2944,13 +2920,12 @@ pub(crate) mod live_tests {
         /// записан.
         pub(crate) fn trusted_server_as(&self, port: u16, username: &str) -> ServerProfile {
             self.write(&[self.real_line(&format!("[127.0.0.1]:{port}"), port, "ssh-ed25519")]);
-            let draft = serde_json::from_value(json!({
+            let draft = crate::storage::tests::server(json!({
                 "name": format!("{username} on port {port}"), "host": "127.0.0.1",
                 "username": username, "port": port, "password": "servmgrbox123",
                 "sudoPassword": "servmgrbox123",
-            }))
-            .unwrap();
-            self.store.save_server(&draft).unwrap()
+            }));
+            crate::storage::tests::save(&self.store, &draft)
         }
 
         /// Подключается со входом; возвращает текст ошибки.
@@ -3200,10 +3175,8 @@ pub(crate) mod live_tests {
 
     /// Причина сбоя подключения к серверу из этого описания профиля.
     fn failure_of(live: &Live, draft: serde_json::Value) -> ConnectionFailure {
-        let profile = live
-            .store
-            .save_server(&serde_json::from_value(draft).unwrap())
-            .unwrap();
+        let profile =
+            crate::storage::tests::save(&live.store, &crate::storage::tests::server(draft));
         let error = live.connect(&profile).unwrap_err();
         ConnectionFailure::parse(&error).unwrap_or_else(|| panic!("no reason in: {error}"))
     }
@@ -3242,16 +3215,13 @@ pub(crate) mod live_tests {
 
         // Через `with_client`, как из команды: причина доходит целиком, а
         // отклонённый вход не пробуется второй раз.
-        let wrong = live
-            .store
-            .save_server(
-                &serde_json::from_value(json!({
-                    "name": "wrong password", "host": "127.0.0.1", "username": "root",
-                    "port": REJECTING, "password": "not-the-password",
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        let wrong = crate::storage::tests::save(
+            &live.store,
+            &crate::storage::tests::server(json!({
+                "name": "wrong password", "host": "127.0.0.1", "username": "root",
+                "port": REJECTING, "password": "not-the-password",
+            })),
+        );
         let error = with_client(&live.store, &wrong.id, None, |_, _| Ok(())).unwrap_err();
         let rejected = ConnectionFailure::parse(&error).expect(&error);
         assert_eq!(rejected.step, ConnectionStep::Authentication);
@@ -3364,16 +3334,13 @@ pub(crate) mod live_tests {
             REJECTING,
             "ssh-ed25519",
         )]);
-        let gate = live
-            .store
-            .save_server(
-                &serde_json::from_value(json!({
-                    "name": "gate", "host": "127.0.0.1", "username": "root", "port": REJECTING,
-                    "password": "not-the-password",
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        let gate = crate::storage::tests::save(
+            &live.store,
+            &crate::storage::tests::server(json!({
+                "name": "gate", "host": "127.0.0.1", "username": "root", "port": REJECTING,
+                "password": "not-the-password",
+            })),
+        );
         let failure = failure_of(
             &live,
             json!({ "name": "behind", "host": "127.0.0.1", "username": "root", "port": 22, "password": "servmgrbox123", "jumpHostId": gate.id }),

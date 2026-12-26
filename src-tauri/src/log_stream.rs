@@ -303,11 +303,6 @@ pub fn close_server(sessions: &LogSessions, server_id: &str) {
     close_where(sessions, |_, session| session.server_id == server_id);
 }
 
-/// Заканчивает все слежения.
-pub fn close_all(sessions: &LogSessions) {
-    close_where(sessions, |_, _| true);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

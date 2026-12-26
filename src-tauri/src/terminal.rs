@@ -224,11 +224,6 @@ pub fn close_server(sessions: &TerminalSessions, server_id: &str) {
     close_where(sessions, |_, session| session.server_id == server_id);
 }
 
-/// Закрывает все терминалы.
-pub fn close_all(sessions: &TerminalSessions) {
-    close_where(sessions, |_, _| true);
-}
-
 /// Занимает место в очереди ввода; ошибка — места нет.
 fn reserve_input(pending: &AtomicUsize, length: usize) -> Result<(), ()> {
     change(pending, |current| {

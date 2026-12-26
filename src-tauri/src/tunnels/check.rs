@@ -1,35 +1,19 @@
 //! Проверка полей туннеля до сохранения.
 
+use crate::host_name::{self, HostProblem};
 use crate::models::{TunnelConfig, TunnelInput, TunnelKind};
 use crate::tunnel_failure::{TunnelFailure, TunnelField, TunnelReason};
 use std::net::IpAddr;
 
-/// Самое длинное имя компьютера (RFC 1035).
-const HOST_LIMIT: usize = 253;
-
-/// Адрес или имя компьютера без пробелов по краям и скобок вокруг IPv6.
-/// Существует ли такой компьютер, здесь не проверяется.
+/// Адрес или имя компьютера из поля формы.
 fn host(text: &str, field: TunnelField) -> Result<String, TunnelFailure> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(TunnelFailure::field(TunnelReason::Empty, field));
-    }
-    let bare = text
-        .strip_prefix('[')
-        .and_then(|text| text.strip_suffix(']'))
-        .unwrap_or(text);
-    let is_name = bare.len() <= HOST_LIMIT
-        && !bare.starts_with(['-', '.'])
-        && bare
-            .chars()
-            .all(|sign| sign.is_alphanumeric() || matches!(sign, '-' | '_' | '.'))
-        // Четыре числа через точку — адрес с опиской, а не имя.
-        && !bare.chars().all(|sign| sign.is_ascii_digit() || sign == '.');
-    if bare.parse::<IpAddr>().is_ok() || (bare == text && is_name) {
-        Ok(bare.to_string())
-    } else {
-        Err(TunnelFailure::field(TunnelReason::BadHost, field))
-    }
+    host_name::parse(text).map_err(|problem| {
+        let reason = match problem {
+            HostProblem::Empty => TunnelReason::Empty,
+            HostProblem::Bad => TunnelReason::BadHost,
+        };
+        TunnelFailure::field(reason, field)
+    })
 }
 
 /// Номер порта.

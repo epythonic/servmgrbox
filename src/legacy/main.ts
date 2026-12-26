@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { icon } from "./icons";
 import { runLocal, setPrompts } from "../shared/api/operations";
-import { closeAllSessions, closeSession, disconnectSession } from "../shared/api/sessions";
+import { closeSession, disconnectSession } from "../shared/api/sessions";
 import { errorText } from "../shared/lib/error-text";
 import { OperationCancelledError } from "../shared/lib/operation-queue";
 import { closeCustomSelects, enhanceSelects, syncCustomSelect } from "./select-controls";
@@ -13,6 +13,7 @@ import type {
   CredentialStatus,
   ServerProfile,
   ServerSaveResult,
+  SecretChange,
   SshConfigEntry,
   SshSources,
 } from "../shared/api/models";
@@ -327,7 +328,7 @@ function renderChangePasswordModal(): string {
 }
 
 function renderResetCredentialsModal(): string {
-  return renderModalShell("Reset all saved credentials", "This permanently removes every saved secret from this device.", `<form class="modal-body form-stack" data-form="reset-credentials">${renderCredentialWarning()}${credentialSettingsError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(credentialSettingsError)}</span></div>` : ""}<label class="field"><span>Master password</span><input name="masterPassword" type="password" required autocomplete="current-password"/></label><label class="field"><span>Type RESET to confirm</span><input name="confirmation" required autocomplete="off" placeholder="RESET"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Keep credentials</button><button type="submit" class="button button-danger">Delete saved credentials</button></div></form>`, "modal-security");
+  return renderModalShell("Reset all saved credentials", "This permanently removes every saved secret from this device.", `<form class="modal-body form-stack" data-form="reset-credentials">${renderCredentialWarning()}${credentialSettingsError ? `<div class="inline-error">${icon("info")}<span>${escapeHtml(credentialSettingsError)}</span></div>` : ""}<label class="field"><span>Type RESET to confirm</span><input name="confirmation" required autocomplete="off" placeholder="RESET"/></label><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Keep credentials</button><button type="submit" class="button button-danger">Delete saved credentials</button></div></form>`, "modal-security");
 }
 
 function renderAuthFieldsForForm(form: HTMLFormElement): void {
@@ -456,7 +457,6 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
   if (credentialSettingsError) { render(); return; }
   try {
     credentialStatus = await invoke<CredentialStatus>("change_master_password", { currentPassword, newPassword });
-    forgetAllConnections();
     errorMessage = "";
     credentialSettingsError = "";
     credentialSettingsNotice = "Master password changed. All saved credentials were re-encrypted with the new password.";
@@ -472,15 +472,12 @@ async function changeMasterPasswordForm(form: HTMLFormElement): Promise<void> {
 
 async function resetCredentialsForm(form: HTMLFormElement): Promise<void> {
   const data = new FormData(form);
-  const password = String(data.get("masterPassword") ?? "");
   const confirmation = String(data.get("confirmation") ?? "");
   credentialSettingsError = "";
   if (confirmation !== "RESET") credentialSettingsError = "Type RESET exactly to confirm this irreversible action.";
   if (credentialSettingsError) { render(); return; }
   try {
-    await invoke("reset_credentials", { masterPassword: password });
-    forgetAllConnections();
-    credentialStatus = { configured: false, unlocked: false };
+    credentialStatus = await invoke<CredentialStatus>("reset_credentials");
     errorMessage = "";
     credentialSettingsError = "";
     credentialSettingsNotice = "All saved credentials were deleted. Your server profiles are still here.";
@@ -503,7 +500,8 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
   const keyPassphrase = String(data.get("keyPassphrase") ?? "");
   const sudoPassword = String(data.get("sudoPassword") ?? "");
   const payload: Record<string, unknown> = {
-    id: editingServer?.id,
+    id: editingServer?.id ?? crypto.randomUUID(),
+    isNew: !editingServer,
     name: String(data.get("name") ?? ""),
     host: String(data.get("host") ?? ""),
     username: String(data.get("username") ?? ""),
@@ -516,9 +514,8 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
     notes: String(data.get("notes") ?? ""),
     favorite: data.get("favorite") === "on",
   };
-  if (!editingServer || password) payload.password = password;
-  if (!editingServer || keyPassphrase) payload.keyPassphrase = keyPassphrase;
-  if (!editingServer || sudoPassword) payload.sudoPassword = sudoPassword;
+  const secret = (value: string): SecretChange => (value ? { kind: "set", value } : { kind: "keep" });
+  payload.secrets = { password: secret(password), keyPassphrase: secret(keyPassphrase), sudoPassword: secret(sudoPassword) };
   errorMessage = ""; render();
   try {
     const result = await runLocal<ServerSaveResult>("save_server", { draft: payload });
@@ -535,7 +532,10 @@ async function saveServerForm(form: HTMLFormElement, testAfter: boolean): Promis
 
 async function duplicateServer(serverId: string): Promise<void> {
   try {
-    const duplicated = await runLocal<ServerProfile>("duplicate_server", { serverId });
+    const source = snapshot.servers.find((server) => server.id === serverId);
+    if (!source) return;
+    const draft = { ...source, id: crypto.randomUUID(), isNew: true, name: `${source.name} copy`, favorite: false, secretsFrom: serverId };
+    const { server: duplicated } = await runLocal<ServerSaveResult>("save_server", { draft });
     await refreshSnapshot();
     editingServer = duplicated;
     modal = "server";
@@ -570,12 +570,6 @@ async function deleteServer(serverId: string): Promise<void> {
 function forgetConnection(serverId: string): void {
   closeSession(serverId);
   reportConnectionClosed(serverId);
-}
-
-/** То же для всех серверов: сменили мастер-пароль или стёрли сохранённые пароли. */
-function forgetAllConnections(): void {
-  closeAllSessions();
-  for (const server of snapshot.servers) reportConnectionClosed(server.id);
 }
 
 /** Закрывает подключение сервера. Вызывает каркас: и для «Отключиться», и при закрытии вкладки. */

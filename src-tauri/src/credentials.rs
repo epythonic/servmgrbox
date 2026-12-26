@@ -1,4 +1,12 @@
-use crate::models::CredentialStatus;
+//! Хранилище секретов серверов: один файл, зашифрованный ключом из
+//! мастер-пароля.
+//!
+//! Заперто оно или нет, на открытые соединения не влияет: секрет нужен только в
+//! момент входа. Файл всегда заменяется новым целиком, а содержимое в памяти
+//! меняется после того, как файл записан, поэтому сбой оставляет прежнее.
+
+use crate::credential_failure::{CredentialFailure, CredentialReason};
+use crate::models::{CredentialStatus, SavedSecrets, SecretChange, SecretChanges};
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
@@ -6,50 +14,41 @@ use aes_gcm::{
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
 
-pub const MASTER_PASSWORD_REQUIRED: &str = "MASTER_PASSWORD_REQUIRED";
-pub const MASTER_PASSWORD_SETUP_REQUIRED: &str = "MASTER_PASSWORD_SETUP_REQUIRED";
-pub const MASTER_PASSWORD_INVALID: &str = "MASTER_PASSWORD_INVALID";
-pub const MASTER_PASSWORD_NOT_CONFIGURED: &str = "MASTER_PASSWORD_NOT_CONFIGURED";
-
-/// Identifies the vault format, not the app. It keeps the name of Serverbox, the
-/// project this one is based on, so that its vaults stay readable.
+/// Отметка формата, а не приложения: в ней имя Serverbox, на котором основан этот
+/// проект, чтобы его хранилища оставались читаемыми.
 const FILE_MAGIC: &[u8] = b"SERVERBOX-CREDENTIALS";
 const FILE_VERSION: u8 = 1;
 const SALT_LENGTH: usize = 16;
 const NONCE_LENGTH: usize = 12;
 const KEY_LENGTH: usize = 32;
+/// Сколько знаков в мастер-пароле не меньше.
 const MIN_MASTER_PASSWORD_LENGTH: usize = 8;
 
-#[derive(Clone)]
-pub struct CredentialStore {
-    inner: Arc<Mutex<CredentialState>>,
+/// Соль, из которой вместе с мастер-паролем получается ключ.
+type Salt = [u8; SALT_LENGTH];
+/// Ключ шифрования; стирается из памяти вместе с последним владельцем.
+type Key = Zeroizing<[u8; KEY_LENGTH]>;
+
+/// Секрет сервера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretKind {
+    Password,
+    KeyPassphrase,
+    SudoPassword,
 }
 
-struct CredentialState {
-    path: PathBuf,
-    key: Option<Zeroizing<[u8; KEY_LENGTH]>>,
-    salt: Option<[u8; SALT_LENGTH]>,
-    document: CredentialDocument,
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-struct CredentialDocument {
-    #[serde(default)]
-    servers: HashMap<String, ServerCredentials>,
-}
-
-/// A plaintext secret that is wiped from memory when its last reference is
-/// dropped. Used for every stored password and passphrase in the vault.
-#[derive(Clone, Default, Deserialize, Serialize)]
-struct Secret(String);
+/// Секрет открытым текстом; стирается из памяти, когда больше не нужен.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Secret(String);
 
 impl Drop for Secret {
     fn drop(&mut self) {
@@ -65,14 +64,136 @@ impl std::ops::Deref for Secret {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+impl fmt::Debug for Secret {
+    /// Сам секрет в отладочный вывод не попадает.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret(..)")
+    }
+}
+
+/// Секреты одного сервера.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct ServerCredentials {
     password: Option<Secret>,
     key_passphrase: Option<Secret>,
     sudo_password: Option<Secret>,
 }
 
+/// Содержимое файла после расшифровки.
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct CredentialDocument {
+    #[serde(default)]
+    servers: HashMap<String, ServerCredentials>,
+}
+
+/// Открытое хранилище.
+struct Unlocked {
+    key: Key,
+    salt: Salt,
+    document: CredentialDocument,
+}
+
+/// Файл и то, что из него сейчас в памяти.
+struct CredentialState {
+    path: PathBuf,
+    /// `None`, пока хранилище заперто.
+    unlocked: Option<Unlocked>,
+}
+
+/// Секреты сервера до изменения: ими отменяют запись, если сервер сохранить не
+/// удалось.
+pub(crate) struct Undo {
+    server_id: String,
+    previous: Option<ServerCredentials>,
+}
+
+/// Хранилище секретов; копии ведут к одному и тому же.
+#[derive(Clone)]
+pub struct CredentialStore {
+    inner: Arc<Mutex<CredentialState>>,
+}
+
+impl ServerCredentials {
+    /// Место секрета такого вида.
+    fn slot(&mut self, kind: SecretKind) -> &mut Option<Secret> {
+        match kind {
+            SecretKind::Password => &mut self.password,
+            SecretKind::KeyPassphrase => &mut self.key_passphrase,
+            SecretKind::SudoPassword => &mut self.sudo_password,
+        }
+    }
+
+    /// Секрет такого вида; пустая строка секретом не считается: её могла
+    /// записать прежняя версия.
+    fn get(&self, kind: SecretKind) -> Option<&Secret> {
+        match kind {
+            SecretKind::Password => self.password.as_ref(),
+            SecretKind::KeyPassphrase => self.key_passphrase.as_ref(),
+            SecretKind::SudoPassword => self.sudo_password.as_ref(),
+        }
+        .filter(|secret| !secret.is_empty())
+    }
+
+    /// Применяет выбор из формы.
+    fn apply(&mut self, changes: &SecretChanges) {
+        for (kind, change) in changes.each() {
+            match change {
+                SecretChange::Keep => {}
+                SecretChange::Set(secret) if !secret.is_empty() => {
+                    *self.slot(kind) = Some(secret.clone());
+                }
+                SecretChange::Set(_) | SecretChange::Clear => *self.slot(kind) = None,
+            }
+        }
+    }
+}
+
+impl CredentialDocument {
+    /// Записывает секреты сервера; сервер без секретов в файле не остаётся.
+    fn put(&mut self, server_id: &str, credentials: Option<ServerCredentials>) {
+        match credentials.filter(|value| *value != ServerCredentials::default()) {
+            Some(value) => self.servers.insert(server_id.to_string(), value),
+            None => self.servers.remove(server_id),
+        };
+    }
+}
+
+impl CredentialState {
+    /// Ошибка, с которой ворота вопросов попросят мастер-пароль или предложат
+    /// придумать его.
+    fn locked(&self) -> String {
+        if self.path.exists() {
+            "MASTER_PASSWORD_REQUIRED: Unlock the credential vault to continue.".to_string()
+        } else {
+            "MASTER_PASSWORD_SETUP_REQUIRED: Create a master password to protect saved credentials."
+                .to_string()
+        }
+    }
+
+    /// Записывает изменённое содержимое; в памяти оно меняется только вместе с
+    /// файлом.
+    fn change(&mut self, change: impl FnOnce(&mut CredentialDocument)) -> Result<(), String> {
+        let Some(unlocked) = self.unlocked.as_mut() else {
+            return Err(self.locked());
+        };
+        let mut document = unlocked.document.clone();
+        change(&mut document);
+        write_file(&self.path, &unlocked.key, &unlocked.salt, &document)?;
+        unlocked.document = document;
+        Ok(())
+    }
+
+    /// Что видно о хранилище снаружи.
+    fn status(&self) -> CredentialStatus {
+        CredentialStatus {
+            configured: self.path.exists(),
+            unlocked: self.unlocked.is_some(),
+        }
+    }
+}
+
 impl CredentialStore {
+    /// Хранилище по этому пути. Файла может ещё не быть, и он не читается.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -81,349 +202,311 @@ impl CredentialStore {
         Ok(Self {
             inner: Arc::new(Mutex::new(CredentialState {
                 path: path.to_path_buf(),
-                key: None,
-                salt: None,
-                document: CredentialDocument::default(),
+                unlocked: None,
             })),
         })
     }
 
+    /// Состояние под замком. Паника под ним ничего не портит: содержимое
+    /// меняется одним присваиванием.
+    fn state(&self) -> MutexGuard<'_, CredentialState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Есть ли файл и открыт ли он.
     pub fn status(&self) -> CredentialStatus {
-        let Ok(state) = self.inner.lock() else {
-            return CredentialStatus {
-                configured: self.path_exists(),
-                unlocked: false,
+        self.state().status()
+    }
+
+    /// Открывает хранилище, а если его ещё нет, назначает мастер-пароль будущему:
+    /// файл появится с первым секретом.
+    pub fn unlock(&self, password: &str) -> Result<CredentialStatus, String> {
+        let mut state = self.state();
+        state.unlocked = Some(if state.path.exists() {
+            read_file(&state.path, password)?
+        } else {
+            check_new_password(password)?;
+            let salt = new_salt();
+            Unlocked {
+                key: derive_key(password, &salt)?,
+                salt,
+                document: CredentialDocument::default(),
+            }
+        });
+        Ok(state.status())
+    }
+
+    /// Стирает ключ и секреты из памяти. Открытые соединения живут дальше.
+    pub(crate) fn lock(&self) -> CredentialStatus {
+        let mut state = self.state();
+        state.unlocked = None;
+        state.status()
+    }
+
+    /// Стирает секреты серверов, которых больше нет: их удалили, пока хранилище
+    /// было заперто. Неудача не мешает работе, следующее отпирание повторит.
+    pub(crate) fn forget_unknown(&self, known: &HashSet<String>) {
+        let mut state = self.state();
+        let stale = state
+            .unlocked
+            .as_ref()
+            .is_some_and(|open| open.document.servers.keys().any(|id| !known.contains(id)));
+        if stale {
+            if let Err(error) =
+                state.change(|document| document.servers.retain(|id, _| known.contains(id)))
+            {
+                eprintln!("Could not erase the secrets of deleted servers: {error}");
+            }
+        }
+    }
+
+    /// Секрет сервера; `None`, если он не сохранён.
+    pub(crate) fn get(
+        &self,
+        server_id: &str,
+        kind: SecretKind,
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        let state = self.state();
+        let Some(unlocked) = &state.unlocked else {
+            return if state.path.exists() {
+                Err(state.locked())
+            } else {
+                Ok(None)
             };
         };
-        CredentialStatus {
-            configured: state.path.exists(),
-            unlocked: state.key.is_some(),
-        }
+        Ok(unlocked
+            .document
+            .servers
+            .get(server_id)
+            .and_then(|credentials| credentials.get(kind))
+            .map(|secret| Zeroizing::new(secret.to_string())))
     }
 
-    pub fn ensure_unlocked(&self) -> Result<(), String> {
-        let state = self
-            .inner
-            .lock()
-            .map_err(|_| "Credential vault lock was poisoned".to_string())?;
-        if state.key.is_some() {
-            Ok(())
-        } else if state.path.exists() {
-            Err(format!(
-                "{MASTER_PASSWORD_REQUIRED}: Unlock the credential vault to continue."
-            ))
-        } else {
-            Err(format!(
-                "{MASTER_PASSWORD_SETUP_REQUIRED}: Create a master password to protect saved credentials."
-            ))
-        }
-    }
-
-    pub fn unlock(&self, password: &str) -> Result<CredentialStatus, String> {
-        validate_password(password)?;
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| "Credential vault lock was poisoned".to_string())?;
-        if state.path.exists() {
-            let (salt, document) = decrypt_file(&state.path, password)?;
-            let key = derive_key(password, &salt)?;
-            state.salt = Some(salt);
-            state.key = Some(key);
-            state.document = document;
-        } else {
-            let mut salt = [0u8; SALT_LENGTH];
-            OsRng.fill_bytes(&mut salt);
-            state.salt = Some(salt);
-            state.key = Some(derive_key(password, &salt)?);
-            state.document = CredentialDocument::default();
-        }
-        Ok(CredentialStatus {
-            configured: state.path.exists(),
-            unlocked: true,
+    /// Какие секреты сервера сохранены; `None`, если хранилище заперто и узнать
+    /// это нельзя.
+    pub(crate) fn saved(&self, server_id: &str) -> Option<SavedSecrets> {
+        let state = self.state();
+        let nothing = CredentialDocument::default();
+        let document = match &state.unlocked {
+            Some(unlocked) => &unlocked.document,
+            None if state.path.exists() => return None,
+            None => &nothing,
+        };
+        let credentials = document.servers.get(server_id);
+        let has = |kind| credentials.is_some_and(|value| value.get(kind).is_some());
+        Some(SavedSecrets {
+            password: has(SecretKind::Password),
+            key_passphrase: has(SecretKind::KeyPassphrase),
+            sudo_password: has(SecretKind::SudoPassword),
         })
     }
 
-    pub fn get(&self, server_id: &str, slot: &str) -> Result<Option<String>, String> {
-        let state = self
-            .inner
-            .lock()
-            .map_err(|_| "Credential vault lock was poisoned".to_string())?;
-        if state.key.is_none() {
-            if !state.path.exists() {
-                return Ok(None);
-            }
-            return Err(format!(
-                "{MASTER_PASSWORD_REQUIRED}: Unlock the credential vault to continue."
-            ));
-        }
-        let Some(credentials) = state.document.servers.get(server_id) else {
-            return Ok(None);
-        };
-        let value = match slot {
-            "password" => credentials.password.as_deref(),
-            "key-passphrase" => credentials.key_passphrase.as_deref(),
-            "sudo-password" => credentials.sudo_password.as_deref(),
-            _ => return Err("Unknown credential type".to_string()),
-        };
-        Ok(value.filter(|value| !value.is_empty()).map(str::to_string))
-    }
-
-    pub fn update_server(
+    /// Записывает секреты сервера по выбору из формы. Оставленные берутся у
+    /// `source`: у самого сервера или у того, с которого снимают копию. Ответ
+    /// возвращает прежнее, если сервер сохранить не удастся; `None`, если
+    /// менять было нечего и мастер-пароль не нужен.
+    pub(crate) fn change(
         &self,
         server_id: &str,
-        is_new: bool,
-        password: Option<&str>,
-        key_passphrase: Option<&str>,
-        sudo_password: Option<&str>,
-    ) -> Result<(), String> {
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| "Credential vault lock was poisoned".to_string())?;
-        ensure_unlocked_state(&state)?;
-        let previous = state.document.clone();
-        let credentials = state
-            .document
-            .servers
-            .entry(server_id.to_string())
-            .or_default();
-        if is_new || password.is_some() {
-            credentials.password = normalize_secret(password);
+        source: &str,
+        changes: &SecretChanges,
+    ) -> Result<Option<Undo>, String> {
+        let mut state = self.state();
+        let sets = changes
+            .each()
+            .iter()
+            .any(|(_, change)| matches!(change, SecretChange::Set(secret) if !secret.is_empty()));
+        // Своё, которое велено оставить, и так на месте.
+        let untouched = source == server_id
+            && changes
+                .each()
+                .iter()
+                .all(|(_, change)| matches!(change, SecretChange::Keep));
+        let empty = state.unlocked.is_none() && !state.path.exists();
+        if untouched || (empty && !sets) {
+            return Ok(None);
         }
-        if is_new || key_passphrase.is_some() {
-            credentials.key_passphrase = normalize_secret(key_passphrase);
+        let Some(unlocked) = &state.unlocked else {
+            return Err(state.locked());
+        };
+        let servers = &unlocked.document.servers;
+        let previous = servers.get(server_id).cloned();
+        let mut next = servers.get(source).cloned().unwrap_or_default();
+        next.apply(changes);
+        if next == previous.clone().unwrap_or_default() {
+            return Ok(None);
         }
-        if is_new || sudo_password.is_some() {
-            credentials.sudo_password = normalize_secret(sudo_password);
-        }
-        remove_empty_server(&mut state.document, server_id);
-        if let Err(error) = persist_state(&state) {
-            state.document = previous;
-            return Err(error);
-        }
-        Ok(())
+        state.change(|document| document.put(server_id, Some(next)))?;
+        Ok(Some(Undo {
+            server_id: server_id.to_string(),
+            previous,
+        }))
     }
 
-    pub fn remove_server(&self, server_id: &str) -> Result<(), String> {
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| "Credential vault lock was poisoned".to_string())?;
-        if !state.path.exists() {
-            state.document.servers.remove(server_id);
-            return Ok(());
-        }
-        ensure_unlocked_state(&state)?;
-        let previous = state.document.clone();
-        state.document.servers.remove(server_id);
-        if let Err(error) = persist_state(&state) {
-            state.document = previous;
-            return Err(error);
-        }
-        Ok(())
+    /// Возвращает секреты, какими они были до [`Self::change`].
+    pub(crate) fn undo(&self, undo: Undo) -> Result<(), String> {
+        self.state()
+            .change(|document| document.put(&undo.server_id, undo.previous))
     }
 
-    pub fn change_master_password(
+    /// Стирает секреты сервера. `false` — они ещё в файле: хранилище заперто или
+    /// файл не записан, и сотрёт их следующее отпирание.
+    pub(crate) fn remove(&self, server_id: &str) -> bool {
+        let mut state = self.state();
+        match &state.unlocked {
+            Some(unlocked) if !unlocked.document.servers.contains_key(server_id) => true,
+            Some(_) => state
+                .change(|document| document.put(server_id, None))
+                .is_ok(),
+            None => !state.path.exists(),
+        }
+    }
+
+    /// Перешифровывает хранилище новым мастер-паролем. При отказе остаются и
+    /// прежний файл, и прежний пароль.
+    pub(crate) fn change_master_password(
         &self,
         current: &str,
         new: &str,
     ) -> Result<CredentialStatus, String> {
-        validate_password(current)?;
-        validate_password(new)?;
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| "Credential vault lock was poisoned".to_string())?;
+        check_new_password(new)?;
+        let mut state = self.state();
         if !state.path.exists() {
-            return Err(format!(
-                "{MASTER_PASSWORD_NOT_CONFIGURED}: There is no saved credential vault to change."
-            ));
+            return Err(CredentialFailure::new(CredentialReason::NotConfigured, "").into_error());
         }
-        let (_, document) = decrypt_file(&state.path, current)?;
-        let mut salt = [0u8; SALT_LENGTH];
-        OsRng.fill_bytes(&mut salt);
+        let Unlocked { document, .. } = read_file(&state.path, current)?;
+        let salt = new_salt();
         let key = derive_key(new, &salt)?;
-        persist_document(&state.path, &key, &salt, &document)?;
-        state.key = Some(key);
-        state.salt = Some(salt);
-        state.document = document;
-        Ok(CredentialStatus {
-            configured: true,
-            unlocked: true,
-        })
+        write_file(&state.path, &key, &salt, &document)?;
+        state.unlocked = Some(Unlocked {
+            key,
+            salt,
+            document,
+        });
+        Ok(state.status())
     }
 
-    pub fn reset(&self, password: &str) -> Result<(), String> {
-        validate_password(password)?;
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| "Credential vault lock was poisoned".to_string())?;
-        if !state.path.exists() {
-            state.key = None;
-            state.salt = None;
-            state.document = CredentialDocument::default();
-            return Ok(());
+    /// Удаляет хранилище со всеми секретами. Мастер-пароль не нужен: файл и так
+    /// может удалить любой, кто сидит за этим компьютером, а забывший пароль
+    /// остался бы без выхода.
+    pub(crate) fn reset(&self) -> Result<CredentialStatus, String> {
+        let mut state = self.state();
+        match fs::remove_file(&state.path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(CredentialFailure::new(CredentialReason::NotDeleted, error).into_error())
+            }
+            _ => {
+                state.unlocked = None;
+                Ok(state.status())
+            }
         }
-        let _ = decrypt_file(&state.path, password)?;
-        fs::remove_file(&state.path)
-            .map_err(|error| format!("Could not reset the encrypted credential vault: {error}"))?;
-        state.key = None;
-        state.salt = None;
-        state.document = CredentialDocument::default();
-        Ok(())
-    }
-
-    fn path_exists(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|state| state.path.exists())
-            .unwrap_or(false)
     }
 }
 
-fn ensure_unlocked_state(state: &CredentialState) -> Result<(), String> {
-    if state.key.is_some() {
-        Ok(())
-    } else if state.path.exists() {
-        Err(format!(
-            "{MASTER_PASSWORD_REQUIRED}: Unlock the credential vault to continue."
-        ))
-    } else {
-        Err(format!("{MASTER_PASSWORD_SETUP_REQUIRED}: Create a master password to protect saved credentials."))
-    }
-}
-
-fn validate_password(password: &str) -> Result<(), String> {
+/// Годится ли новый мастер-пароль.
+fn check_new_password(password: &str) -> Result<(), String> {
     if password.chars().count() < MIN_MASTER_PASSWORD_LENGTH {
-        return Err(format!(
-            "A master password must be at least {MIN_MASTER_PASSWORD_LENGTH} characters long."
-        ));
+        return Err(CredentialFailure::new(CredentialReason::TooShort, "").into_error());
     }
     Ok(())
 }
 
-fn normalize_secret(value: Option<&str>) -> Option<Secret> {
-    value
-        .filter(|value| !value.is_empty())
-        .map(|value| Secret(value.to_string()))
+/// Случайная соль для нового мастер-пароля.
+fn new_salt() -> Salt {
+    let mut salt = [0; SALT_LENGTH];
+    OsRng.fill_bytes(&mut salt);
+    salt
 }
 
-fn remove_empty_server(document: &mut CredentialDocument, server_id: &str) {
-    let remove = document.servers.get(server_id).is_some_and(|credentials| {
-        credentials.password.is_none()
-            && credentials.key_passphrase.is_none()
-            && credentials.sudo_password.is_none()
-    });
-    if remove {
-        document.servers.remove(server_id);
-    }
-}
-
-fn derive_key(
-    password: &str,
-    salt: &[u8; SALT_LENGTH],
-) -> Result<Zeroizing<[u8; KEY_LENGTH]>, String> {
-    let params = Params::new(64 * 1024, 3, 1, Some(KEY_LENGTH))
-        .map_err(|error| format!("Could not configure the credential key derivation: {error}"))?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = Zeroizing::new([0u8; KEY_LENGTH]);
-    argon
-        .hash_password_into(password.as_bytes(), salt, &mut *key)
+/// Ключ шифрования из мастер-пароля. Работает долго нарочно: подбор обходится
+/// дорого.
+fn derive_key(password: &str, salt: &Salt) -> Result<Key, String> {
+    let mut key = Zeroizing::new([0; KEY_LENGTH]);
+    Params::new(64 * 1024, 3, 1, Some(KEY_LENGTH))
+        .and_then(|params| {
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params).hash_password_into(
+                password.as_bytes(),
+                salt,
+                &mut *key,
+            )
+        })
         .map_err(|error| format!("Could not derive the credential encryption key: {error}"))?;
     Ok(key)
 }
 
-fn decrypt_file(
-    path: &Path,
-    password: &str,
-) -> Result<([u8; SALT_LENGTH], CredentialDocument), String> {
+/// Читает и расшифровывает файл. Неверный пароль и испорченный файл шифр не
+/// различает.
+fn read_file(path: &Path, password: &str) -> Result<Unlocked, String> {
     let bytes = fs::read(path)
-        .map_err(|error| format!("Could not read the encrypted credential vault: {error}"))?;
-    let (salt, nonce, ciphertext) = parse_file(&bytes)?;
+        .map_err(|error| CredentialFailure::new(CredentialReason::NotRead, error).into_error())?;
+    let unsupported = || CredentialFailure::new(CredentialReason::Unsupported, "").into_error();
+    let (salt, nonce, ciphertext) = parse_file(&bytes).ok_or_else(unsupported)?;
     let key = derive_key(password, &salt)?;
-    let cipher = Aes256Gcm::new_from_slice(&*key)
-        .map_err(|_| "Could not initialize credential encryption".to_string())?;
     let plaintext = Zeroizing::new(
-        cipher
+        Aes256Gcm::new_from_slice(&*key)
+            .map_err(|_| "Could not initialize credential encryption".to_string())?
             .decrypt(Nonce::from_slice(&nonce), ciphertext)
-            .map_err(|_| format!("{MASTER_PASSWORD_INVALID}: The master password is incorrect or the credential vault is damaged."))?,
+            .map_err(|_| {
+                "MASTER_PASSWORD_INVALID: The master password is incorrect or the vault is damaged."
+                    .to_string()
+            })?,
     );
-    let document = serde_json::from_slice(&plaintext)
-        .map_err(|_| "The encrypted credential vault could not be decoded.".to_string())?;
-    Ok((salt, document))
+    Ok(Unlocked {
+        key,
+        salt,
+        // Содержимое подлинное, раз расшифровалось, но приложение его не знает.
+        document: serde_json::from_slice(&plaintext).map_err(|_| unsupported())?,
+    })
 }
 
 /// Части файла хранилища: соль, nonce и зашифрованное содержимое.
-type VaultParts<'a> = ([u8; SALT_LENGTH], [u8; NONCE_LENGTH], &'a [u8]);
+type VaultParts<'a> = (Salt, [u8; NONCE_LENGTH], &'a [u8]);
 
-/// Разбирает файл хранилища на части, не расшифровывая его. Ошибка, если
-/// файл короче заголовка или начинается не с отметки формата.
-fn parse_file(bytes: &[u8]) -> Result<VaultParts<'_>, String> {
-    let header_length = FILE_MAGIC.len() + 1 + SALT_LENGTH + NONCE_LENGTH;
-    if bytes.len() <= header_length || &bytes[..FILE_MAGIC.len()] != FILE_MAGIC {
-        return Err("The encrypted credential vault has an unsupported format.".to_string());
-    }
-    let version_index = FILE_MAGIC.len();
-    if bytes[version_index] != FILE_VERSION {
-        return Err("The encrypted credential vault has an unsupported version.".to_string());
-    }
-    let salt_start = version_index + 1;
-    let nonce_start = salt_start + SALT_LENGTH;
-    let mut salt = [0u8; SALT_LENGTH];
-    let mut nonce = [0u8; NONCE_LENGTH];
-    salt.copy_from_slice(&bytes[salt_start..nonce_start]);
-    nonce.copy_from_slice(&bytes[nonce_start..header_length]);
-    Ok((salt, nonce, &bytes[header_length..]))
+/// Разбирает файл хранилища на части, не расшифровывая его. `None`, если файл
+/// короче заголовка, начинается не с отметки формата или записан новой версией.
+fn parse_file(bytes: &[u8]) -> Option<VaultParts<'_>> {
+    let rest = bytes
+        .strip_prefix(FILE_MAGIC)?
+        .strip_prefix(&[FILE_VERSION])?;
+    let (salt, rest) = rest.split_first_chunk()?;
+    let (nonce, ciphertext) = rest.split_first_chunk()?;
+    (!ciphertext.is_empty()).then_some((*salt, *nonce, ciphertext))
 }
 
-fn persist_state(state: &CredentialState) -> Result<(), String> {
-    let key = state
-        .key
-        .as_ref()
-        .ok_or_else(|| "The credential vault is locked".to_string())?;
-    let salt = state
-        .salt
-        .as_ref()
-        .ok_or_else(|| "The credential vault has no encryption salt".to_string())?;
-    persist_document(&state.path, key, salt, &state.document)
-}
-
-fn persist_document(
+/// Шифрует содержимое и заменяет им файл.
+fn write_file(
     path: &Path,
-    key: &[u8; KEY_LENGTH],
-    salt: &[u8; SALT_LENGTH],
+    key: &Key,
+    salt: &Salt,
     document: &CredentialDocument,
 ) -> Result<(), String> {
+    let failure =
+        |error: String| CredentialFailure::new(CredentialReason::NotWritten, error).into_error();
     let plaintext =
-        Zeroizing::new(serde_json::to_vec(document).map_err(|error| {
-            format!("Could not encode the encrypted credential vault: {error}")
-        })?);
-    let mut nonce = [0u8; NONCE_LENGTH];
+        Zeroizing::new(serde_json::to_vec(document).map_err(|error| failure(error.to_string()))?);
+    let mut nonce = [0; NONCE_LENGTH];
     OsRng.fill_bytes(&mut nonce);
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|_| "Could not initialize credential encryption".to_string())?;
-    let ciphertext = cipher
+    let ciphertext = Aes256Gcm::new_from_slice(&**key)
+        .map_err(|error| failure(error.to_string()))?
         .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
-        .map_err(|_| "Could not encrypt the credential vault".to_string())?;
-    let mut bytes =
-        Vec::with_capacity(FILE_MAGIC.len() + 1 + SALT_LENGTH + NONCE_LENGTH + ciphertext.len());
-    bytes.extend_from_slice(FILE_MAGIC);
-    bytes.push(FILE_VERSION);
-    bytes.extend_from_slice(salt);
-    bytes.extend_from_slice(&nonce);
-    bytes.extend_from_slice(&ciphertext);
-    atomic_write(path, &bytes)
+        .map_err(|error| failure(error.to_string()))?;
+    let bytes = [
+        FILE_MAGIC,
+        &[FILE_VERSION],
+        salt.as_slice(),
+        &nonce,
+        &ciphertext,
+    ]
+    .concat();
+    replace_file(path, &bytes).map_err(|error| failure(error.to_string()))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("credentials");
-    let temporary_path = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let result = (|| -> Result<(), String> {
+/// Заменяет файл целиком: новый пишется рядом и встаёт на место переименованием.
+/// До этого прежний не трогают, поэтому сбой в любой момент оставляет один из двух.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4()));
+    let written = (|| {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -431,27 +514,281 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options
-            .open(&temporary_path)
-            .map_err(|error| format!("Could not create the encrypted credential vault: {error}"))?;
-        file.write_all(bytes)
-            .map_err(|error| format!("Could not write the encrypted credential vault: {error}"))?;
-        file.sync_all()
-            .map_err(|error| format!("Could not flush the encrypted credential vault: {error}"))?;
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path).map_err(|error| {
-                format!("Could not replace the encrypted credential vault: {error}")
-            })?;
-        }
-        fs::rename(&temporary_path, path).map_err(|error| {
-            format!("Could not finalize the encrypted credential vault: {error}")
-        })?;
-        Ok(())
+        fs::rename(&temporary, path)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary_path);
+    if written.is_err() {
+        // Недописанный файл никому не нужен, а важна здесь первая ошибка.
+        let _ = fs::remove_file(&temporary);
     }
-    result
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    /// Хранилище прежней версии с паролем `correct horse`: у `one` пароль `login`
+    /// и пароль sudo `root`, у `two` фраза ключа `phrase`.
+    const OLD_VAULT: &str = "U0VSVkVSQk9YLUNSRURFTlRJQUxTAefIJuIjfbwgfKwhKNn0T/+kGywCkoRgzGBRKtfVagEDl+LsW0uY0Sj6tyqRQaiKNbn6MpXImNPgZj3viCBfPhND/S0/YxJ7yHv0vvb9AZTfm61IZqmZNvl1RbtLSuaBGjOdKfMu3hWMiaMRxR9R0L5nqVmimmmTsICM5xtCTNR/74yVnkbVWWZ029o+cEMZO0/4i7n2LYzabKY4nIX8iRTQYAfzAR8wdaDtp/suGSS0hI/hbQWBawOqWOsqu6WFQMkyUwVROG/m";
+
+    /// Временная папка с хранилищем прежней версии.
+    struct Vault {
+        folder: PathBuf,
+        store: CredentialStore,
+    }
+
+    impl Vault {
+        /// Создаёт папку без хранилища.
+        fn empty() -> Self {
+            let folder = std::env::temp_dir().join(format!("sbx-vault-{}", Uuid::new_v4()));
+            let store = CredentialStore::open(&folder.join("vault")).unwrap();
+            Self { folder, store }
+        }
+
+        /// Кладёт в папку хранилище прежней версии; оно заперто.
+        fn old() -> Self {
+            let vault = Self::empty();
+            fs::write(vault.path(), STANDARD.decode(OLD_VAULT).unwrap()).unwrap();
+            vault
+        }
+
+        /// Файл хранилища.
+        fn path(&self) -> PathBuf {
+            self.folder.join("vault")
+        }
+
+        /// Секрет открытым текстом.
+        fn secret(&self, server: &str, kind: SecretKind) -> Option<String> {
+            let secret = self.store.get(server, kind).unwrap();
+            secret.map(|secret| secret.to_string())
+        }
+
+        /// Запрещает или снова разрешает создавать файлы в папке.
+        #[cfg(unix)]
+        fn writable(&self, yes: bool) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = if yes { 0o700 } else { 0o500 };
+            fs::set_permissions(&self.folder, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    impl Drop for Vault {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            self.writable(true);
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// Выбор «записать» для одного секрета.
+    fn set(value: &str) -> SecretChange {
+        SecretChange::Set(Secret(value.to_string()))
+    }
+
+    /// Причина отказа; у просьбы о мастер-пароле её нет.
+    fn reason(error: String) -> Option<CredentialReason> {
+        CredentialFailure::parse(&error).map(|failure| failure.reason)
+    }
+
+    /// Файл прежней версии открывается тем же паролем, а чужой пароль и чужой
+    /// файл названы по-разному.
+    #[test]
+    fn a_vault_of_the_previous_version_is_read() {
+        let vault = Vault::old();
+        assert!(vault.store.saved("one").is_none());
+        let error = vault.store.unlock("wrong horse").unwrap_err();
+        assert!(error.starts_with("MASTER_PASSWORD_INVALID:"));
+        assert!(!vault.store.status().unlocked);
+        vault.store.unlock("correct horse").unwrap();
+        assert_eq!(
+            vault.secret("one", SecretKind::Password).as_deref(),
+            Some("login")
+        );
+        assert_eq!(
+            vault.secret("two", SecretKind::KeyPassphrase).as_deref(),
+            Some("phrase")
+        );
+        let saved = vault.store.saved("one").unwrap();
+        assert!(saved.password && saved.sudo_password && !saved.key_passphrase);
+        fs::write(vault.path(), b"something else").unwrap();
+        let error = vault.store.unlock("correct horse").unwrap_err();
+        assert_eq!(reason(error), Some(CredentialReason::Unsupported));
+    }
+
+    /// Без секретов мастер-пароль не спрашивают, а с первым просят придумать.
+    #[test]
+    fn the_master_password_is_asked_only_for_a_secret() {
+        let vault = Vault::empty();
+        let mut changes = SecretChanges::default();
+        assert!(vault
+            .store
+            .change("new", "new", &changes)
+            .unwrap()
+            .is_none());
+        changes.password = SecretChange::Clear;
+        assert!(vault
+            .store
+            .change("new", "new", &changes)
+            .unwrap()
+            .is_none());
+        assert!(vault.store.remove("new"));
+        assert!(!vault.store.saved("new").unwrap().password);
+        changes.password = set("login");
+        let error = vault.store.change("new", "new", &changes).err().unwrap();
+        assert!(error.starts_with("MASTER_PASSWORD_SETUP_REQUIRED:"));
+        assert_eq!(
+            reason(vault.store.unlock("short").unwrap_err()),
+            Some(CredentialReason::TooShort)
+        );
+        vault.store.unlock("long enough").unwrap();
+        vault.store.change("new", "new", &changes).unwrap();
+        vault.store.lock();
+        let kept = SecretChanges::default();
+        assert!(vault.store.change("new", "new", &kept).unwrap().is_none());
+        assert!(vault.store.get("new", SecretKind::Password).is_err());
+    }
+
+    /// Каждый секрет меняется отдельно, копия берёт оставленное у источника, а
+    /// отмена возвращает прежнее.
+    #[test]
+    fn secrets_are_changed_one_by_one() {
+        let vault = Vault::old();
+        vault.store.unlock("correct horse").unwrap();
+        let changes = SecretChanges {
+            sudo_password: SecretChange::Clear,
+            ..SecretChanges::default()
+        };
+        let undo = vault.store.change("one", "one", &changes).unwrap().unwrap();
+        assert_eq!(vault.secret("one", SecretKind::SudoPassword), None);
+        assert_eq!(
+            vault.secret("one", SecretKind::Password).as_deref(),
+            Some("login")
+        );
+        vault.store.undo(undo).unwrap();
+        assert_eq!(
+            vault.secret("one", SecretKind::SudoPassword).as_deref(),
+            Some("root")
+        );
+        let changes = SecretChanges {
+            password: set("other"),
+            ..SecretChanges::default()
+        };
+        let undo = vault
+            .store
+            .change("copy", "one", &changes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vault.secret("copy", SecretKind::Password).as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            vault.secret("copy", SecretKind::SudoPassword).as_deref(),
+            Some("root")
+        );
+        vault.store.undo(undo).unwrap();
+        assert_eq!(vault.secret("copy", SecretKind::Password), None);
+    }
+
+    /// Секреты сервера, удалённого при запертом хранилище, стирает отпирание.
+    #[test]
+    fn secrets_of_deleted_servers_go_with_the_next_unlock() {
+        let vault = Vault::old();
+        assert!(!vault.store.remove("one"));
+        vault.store.unlock("correct horse").unwrap();
+        vault
+            .store
+            .forget_unknown(&HashSet::from(["two".to_string()]));
+        vault.store.lock();
+        vault.store.unlock("correct horse").unwrap();
+        assert_eq!(vault.secret("one", SecretKind::Password), None);
+        assert_eq!(
+            vault.secret("two", SecretKind::KeyPassphrase).as_deref(),
+            Some("phrase")
+        );
+        assert!(vault.store.remove("two"));
+    }
+
+    /// Смена требует нынешний пароль и сохраняет секреты, сброс пароля не
+    /// требует.
+    #[test]
+    fn the_master_password_is_changed_and_reset() {
+        let vault = Vault::old();
+        let change = |current, new| vault.store.change_master_password(current, new);
+        assert!(change("wrong horse", "new password")
+            .unwrap_err()
+            .starts_with("MASTER_PASSWORD_INVALID:"));
+        assert_eq!(
+            reason(change("correct horse", "short").unwrap_err()),
+            Some(CredentialReason::TooShort)
+        );
+        change("correct horse", "new password").unwrap();
+        vault.store.lock();
+        assert!(vault.store.unlock("correct horse").is_err());
+        vault.store.unlock("new password").unwrap();
+        assert_eq!(
+            vault.secret("one", SecretKind::Password).as_deref(),
+            Some("login")
+        );
+        vault.store.lock();
+        let status = vault.store.reset().unwrap();
+        assert!(!status.configured && !status.unlocked);
+        assert!(!vault.path().exists());
+        assert_eq!(
+            reason(change("new password", "other password").unwrap_err()),
+            Some(CredentialReason::NotConfigured)
+        );
+        vault.store.reset().unwrap();
+    }
+
+    /// Незаписанный файл оставляет прежнее и в памяти, и на диске, и мусора после
+    /// него нет.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_keeps_everything() {
+        let vault = Vault::old();
+        vault.store.unlock("correct horse").unwrap();
+        vault.writable(false);
+        if fs::write(vault.folder.join("probe"), b"").is_ok() {
+            eprintln!("SKIPPED: root ignores the permissions of a folder");
+            return;
+        }
+        let changes = SecretChanges {
+            password: set("other"),
+            ..SecretChanges::default()
+        };
+        let error = vault.store.change("one", "one", &changes).err().unwrap();
+        assert_eq!(reason(error), Some(CredentialReason::NotWritten));
+        let error = vault
+            .store
+            .change_master_password("correct horse", "new password")
+            .unwrap_err();
+        assert_eq!(reason(error), Some(CredentialReason::NotWritten));
+        assert_eq!(
+            reason(vault.store.reset().unwrap_err()),
+            Some(CredentialReason::NotDeleted)
+        );
+        assert_eq!(
+            vault.secret("one", SecretKind::Password).as_deref(),
+            Some("login")
+        );
+        vault.writable(true);
+        assert_eq!(fs::read_dir(&vault.folder).unwrap().count(), 1);
+        vault.store.unlock("correct horse").unwrap();
+        assert_eq!(
+            vault.secret("one", SecretKind::Password).as_deref(),
+            Some("login")
+        );
+    }
+
+    /// В отладочный вывод секрет не попадает.
+    #[test]
+    fn a_secret_is_not_printed() {
+        assert!(!format!("{:?}", set("login")).contains("login"));
+    }
 }

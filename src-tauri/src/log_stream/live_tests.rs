@@ -199,16 +199,13 @@ fn live_a_closed_file_needs_the_sudo_password() {
     log.see("hidden");
     log.close();
     await_no_reader(&live, &root, "dock-secret.log");
-    let without = live
-        .store
-        .save_server(
-            &serde_json::from_value(json!({
-                "name": "no sudo password", "host": "127.0.0.1", "username": "fwpass",
-                "port": 2224, "password": PASSWORD,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    let without = crate::storage::tests::save(
+        &live.store,
+        &crate::storage::tests::server(json!({
+            "name": "no sudo password", "host": "127.0.0.1", "username": "fwpass",
+            "port": 2224, "password": PASSWORD,
+        })),
+    );
     let refusal = Viewer::open(&live.store, &without.id, file(path)).err();
     assert_eq!(refusal, Some(LogReason::PasswordMissing));
     sh(&live, &root, &format!("rm {path}"));

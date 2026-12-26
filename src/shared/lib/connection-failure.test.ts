@@ -16,7 +16,7 @@ function title(error: unknown, language: "ru" | "en"): string {
   return text.coded ? i18n.global.t(text.key, text.params) : i18n.global.t("connect.failure.other");
 }
 
-const steps: ConnectionStep[] = ["resolve", "refused", "timeout", "unreachable", "handshake", "authentication", "privateKey"];
+const steps: ConnectionStep[] = ["resolve", "refused", "timeout", "unreachable", "handshake", "authentication", "privateKey", "noSecret"];
 
 describe("connection failure", () => {
   it("names every step in both languages and its own way", () => {
@@ -57,7 +57,7 @@ describe("connection failure", () => {
   });
 
   it("shows a reason without a code by its own text", () => {
-    expect(describeFailure({ kind: "message", message: "No password is stored for web-1." })).toEqual({ coded: false, detail: "No password is stored for web-1." });
+    expect(describeFailure({ kind: "message", message: "Could not lock the connection." })).toEqual({ coded: false, detail: "Could not lock the connection." });
     expect(describeFailure("plain text")).toEqual({ coded: false, detail: "plain text" });
     expect(describeFailure(new Error("boom"))).toEqual({ coded: false, detail: "boom" });
     // Шаг, которого интерфейс не знает, показан английской строкой бэкенда, а не пустым местом.

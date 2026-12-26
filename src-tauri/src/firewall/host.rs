@@ -401,11 +401,10 @@ pub(crate) mod testing {
             let dir =
                 std::env::temp_dir().join(format!("servmgrbox-test-{}", uuid::Uuid::new_v4()));
             let store = Store::open(&dir.join("servmgrbox.db"), &dir.join("vault.bin")).unwrap();
-            let draft = serde_json::from_value(serde_json::json!({
+            let draft = crate::storage::tests::server(serde_json::json!({
                 "name": "firewall", "host": "127.0.0.1", "username": "root", "port": 2224,
-            }))
-            .unwrap();
-            let profile = store.save_server(&draft).unwrap();
+            }));
+            let profile = crate::storage::tests::save(&store, &draft);
             Self {
                 client,
                 profile,

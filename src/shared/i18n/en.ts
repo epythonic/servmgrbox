@@ -115,6 +115,7 @@ export const en: Messages = {
       handshake: "“{server}” answered at {host}:{port}, but the SSH connection was not established",
       authentication: "“{server}” rejected the login",
       privateKey: "The key file for “{server}” could not be used",
+      noSecret: "“{server}” has no saved password and no key file. Add one in its settings.",
       via: "The connection to “{target}” goes through “{server}”, and it stopped there.",
       other: "Could not connect",
       detail: "Message from the system or the server",
