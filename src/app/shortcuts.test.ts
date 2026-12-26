@@ -27,6 +27,12 @@ describe("shortcuts", () => {
     expect(shortcutFor(press("Backquote", "`", { metaKey: true }), "macos", false)).toBeNull();
   });
 
+  it("open the help with F1, but not over a program in the terminal", () => {
+    expect(shortcutFor(press("F1", "F1"), "macos", false)).toBe("help");
+    expect(shortcutFor(press("F1", "F1"), "linux", true)).toBeNull();
+    expect(shortcutFor(press("F1", "F1", { ctrlKey: true }), "linux", false)).toBeNull();
+  });
+
   it("change the scale", () => {
     expect(shortcutFor(press("Equal", "=", { ctrlKey: true }), "linux", true)).toBe("scaleUp");
     expect(shortcutFor(press("Minus", "-", { metaKey: true }), "macos", false)).toBe("scaleDown");

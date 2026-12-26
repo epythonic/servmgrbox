@@ -37,6 +37,10 @@ describe("palette", () => {
     expect(keys("", null).some((key) => key.startsWith("section:"))).toBe(false);
   });
 
+  it("offers the help with and without a server", () => {
+    for (const query of ["справ", "help"]) expect(keys(query, null), query).toContain("app:help");
+  });
+
   it("says what a section lacks", () => {
     const entries = searchPalette("docker", { servers: [], current: web, capabilities: bare }).flatMap((group) => group.entries);
     expect(entries.length).toBe(5);

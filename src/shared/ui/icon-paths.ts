@@ -47,6 +47,7 @@ export const iconPaths = {
   disk: '<path d="M5 4h14v16H5zM8 7h8M8 11h8"/><circle cx="16" cy="17" r="1" fill="currentColor" stroke="none"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9h.01"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.4 9.4a2.7 2.7 0 1 1 3.9 2.5c-.9.4-1.3 1-1.3 1.9m0 2.9h.01"/>',
   terminalSmall: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   collapse: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m7-11-3 3 3 3"/>',

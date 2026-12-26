@@ -75,6 +75,12 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
       Tuneluri SSH locale și la distanță și un proxy SOCKS5: un tunel este numit activ doar când funcționează, spune de ce o conexiune nu a trecut și revine singur după ce legătura se pierde. Parolele rămân pe calculatorul dumneavoastră, într-un fișier criptat, protejat de o parolă principală.
     </td>
   </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <h3>Ajutor în aplicație</h3>
+      Un articol despre fiecare secțiune, în rusă și engleză: ce se afișează, ce se schimbă pe server, când este nevoie de root, ce poate merge prost și cum se anulează. Se deschide lângă secțiune, are căutare și funcționează fără internet.
+    </td>
+  </tr>
 </table>
 
 Aplicația detectează ce există pe server și explică ce lipsește. Este gândită pentru Debian și Ubuntu, Fedora și RHEL, openSUSE, Arch și Alpine; gestionarea pachetelor funcționează cu APT și apk.
@@ -221,7 +227,7 @@ servmgrbox/
 ├── src/                      # interfața
 │   ├── main.ts               # punctul de intrare
 │   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, panoul de jos, paleta, bara operațiilor
-│   ├── features/             # secțiuni: sumarul, fișierele, serviciile, containerele, terminalul, jurnalele, lista și formularul serverelor, seiful de parole, setări
+│   ├── features/             # secțiuni: sumarul, fișierele, serviciile, containerele, terminalul, jurnalele, lista și formularul serverelor, seiful de parole, setări, ajutor
 │   ├── shared/               # comenzile backendului și tipurile răspunsurilor, sesiunile serverelor, coada operațiilor, componente comune, funcții, dicționare ru și en
 │   └── styles/               # teme și stiluri de bază
 ├── src-tauri/

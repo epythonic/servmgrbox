@@ -5723,7 +5723,128 @@
     many.close();
   }
 
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios, summaryScenarios];
+  /** Справка: откуда открывается, что показывает, поиск, возврат и место рядом с разделом. */
+  async function helpScenarios() {
+    const page = await openFrame("problems", '[data-shell="help"]');
+    const { fake: server } = page;
+    const document = page.window.document;
+    const help = (name) => `[data-help="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const f1 = async (target = document.body) => { target.dispatchEvent(new KeyboardEvent("keydown", { key: "F1", code: "F1", bubbles: true, cancelable: true })); await pause(100); };
+    const articleOf = () => flat(help("title"));
+
+    // Низ бокового меню: статья о текущем разделе, без подключения к серверу.
+    await page.click('[data-shell="help"]');
+    await until(() => page.count("[data-help-part]") === 5, "the article about the section");
+    check("help: the link in the menu opens the article about the section", articleOf() === "File browser", articleOf());
+    check("help: it answers the five questions in order", page.attrs("[data-help-part]", "data-help-part").join() === "shows,changes,root,risks,undo" && page.texts("[data-help-part] > h3")[4] === "How to undo it");
+    check("help: it needs no connection", server.argsOf("connect_server").length === 0);
+    check("help: the title has the focus", document.activeElement === page.find(help("title")));
+
+    // Рядом с разделом: экран работает, а статья остаётся.
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the server");
+    await calm();
+    const [panel, main] = [page.rect(help("panel")), page.rect("main")];
+    const shownBefore = articleOf();
+    check("help: it stands beside the section", panel.left >= main.right - 1 && panel.right <= 1100 && articleOf() === shownBefore, `${main.right} ${panel.left} ${panel.right}`);
+    await page.click('[data-section="disk"]');
+    await calm();
+    check("help: another section does not change the article but is offered", articleOf() === shownBefore && flat(help("current")).includes("Disk usage"), flat(help("current")));
+    await page.click(help("current"));
+    check("help: the offered article opens and there is a way back", articleOf() !== shownBefore && page.count(help("current")) === 0 && page.count(help("back")) === 1, articleOf());
+    const content = page.find(`${help("panel")} .content`);
+    content.scrollTop = 120;
+    await page.click(help("contents"));
+    check("help: the contents follow the menu", articleOf() === "Help" && page.count("[data-help-article]") === 30 && page.attr("[data-help-article]", "data-help-article") === "start", String(page.count("[data-help-article]")));
+    await page.click(help("back"));
+    check("help: the way back leads to the same place", content.scrollTop === 120, String(content.scrollTop));
+
+    // Поиск.
+    await page.fill(`input${help("search")}`, "nftables");
+    check("help: a word of the text is found and shown", page.count('[data-help-article="firewall"]') === 1 && flat('[data-help-article="firewall"]').includes("nftables"), flat(help("outcome")));
+    await page.fill(`input${help("search")}`, "qqqqqq");
+    check("help: nothing found is said and the contents stay", flat(help("outcome")).includes("Nothing found") && page.count("[data-help-article]") === 30, flat(help("outcome")));
+    await page.fill(`input${help("search")}`, "firewall");
+    await page.click('[data-help-article="firewall"]');
+    check("help: a found article opens and the search is cleared", articleOf() === "Firewall" && page.value(`input${help("search")}`) === "", articleOf());
+    check("help: the names of buttons come from the interface", page.texts("[data-help-part=changes] strong").includes("Add rule"), page.texts("[data-help-part=changes] strong").join());
+
+    // Escape: сначала поиск, затем сама справка; фокус возвращается.
+    await page.fill(`input${help("search")}`, "root");
+    page.find(`input${help("search")}`).focus();
+    await page.key(`input${help("search")}`, "Escape");
+    check("help: Escape first clears the search", page.count(help("panel")) === 1 && page.value(`input${help("search")}`) === "");
+    await page.key(`input${help("search")}`, "Escape");
+    check("help: the second Escape closes the help", page.count(help("panel")) === 0);
+
+    // F1 и палитра.
+    page.find('[data-shell="settings"]').focus();
+    await f1(page.find('[data-shell="settings"]'));
+    await until(() => page.count("[data-help-part]") === 5, "the article after F1");
+    check("help: F1 opens the article about the section", articleOf().includes("Disk"), articleOf());
+    await f1(page.find(help("title")));
+    check("help: F1 closes it and returns the focus", page.count(help("panel")) === 0 && document.activeElement === page.find('[data-shell="settings"]'));
+    await page.click('[data-shell="palette"]');
+    await page.click('[data-palette="app:help"]');
+    await until(() => page.count(help("panel")) === 1, "the help from the palette");
+    check("help: the palette opens it too", articleOf().includes("Disk"), articleOf());
+    await page.click('[data-shell="palette"]');
+    await page.click('[data-palette="app:settings"]');
+    check("palette: the settings open from it", page.count('[data-shell="close-settings"]') === 1 && page.count(".command-palette") === 0);
+    await page.click('[data-shell="close-settings"]');
+
+    // Вопрос операции лежит поверх и ждёт ответа, а справка остаётся.
+    await page.click('[data-section="commands"]');
+    await calm();
+    await page.click('[data-commands="add"]');
+    await until(() => page.count("dialog[open]") === 1, "a window over the help");
+    await f1();
+    check("help: a window lies over the help and F1 waits", page.count("dialog[open]") === 1 && page.count(help("panel")) === 1);
+    await page.key("dialog[open]", "Escape");
+    page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await until(() => page.count("dialog[open]") === 0, "the window to close");
+    check("help: it is still there after the window", page.count(help("panel")) === 1);
+
+    // Наименьшее окно: поверх раздела, в пределах окна, ссылка видна в узком меню.
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await pause(250);
+    const small = page.rect(help("panel"));
+    const close = page.rect(help("close"));
+    check("help: in the smallest window it lies over the section and can be closed", small.left >= 0 && small.right <= 640 && small.bottom <= 480 && close.right <= 640 && close.width > 0 && page.find(`${help("panel")} .content`).scrollHeight > page.find(`${help("panel")} .content`).clientHeight, `${small.left} ${small.right} ${small.bottom}`);
+    await page.click(help("close"));
+    check("help: the narrow menu keeps the link", page.rect('[data-shell="help"]').width > 0 && page.attr('[data-shell="help"]', "aria-label").includes("Saved commands"), page.attr('[data-shell="help"]', "aria-label"));
+    Object.assign(page.window.frameElement.style, { width: "1100px", height: "700px" });
+
+    // Со списка серверов — начало работы; язык меняется вместе с интерфейсом.
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-shell="list-help"]');
+    await until(() => articleOf() === "Getting started", "the first article");
+    await page.click('[data-help-link="vault"]');
+    check("help: a link inside an article leads to another one", articleOf() === "Passwords and the vault");
+    await page.click('[data-shell="settings"]');
+    [...document.querySelectorAll('input[name="language"]')][1].click();
+    await until(() => page.text(`${help("panel")} .content`).includes("Мастер-пароль"), "the article in Russian");
+    check("help: the language changes and the article stays", articleOf() === "Пароли и хранилище", articleOf());
+    page.close();
+
+    // F1 в терминале принадлежит программе на сервере.
+    const dock = await openFrame("dock", '[data-shell="connect"]');
+    await dock.click('[data-shell="connect"]');
+    await until(() => dock.count('[data-tab="s1"] .status-dot.connected') === 1, "the server of the terminal");
+    await dock.click('[data-section="terminal"]');
+    const keys = await until(() => dock.find(".xterm-helper-textarea"), "the terminal");
+    keys.focus();
+    const event = new KeyboardEvent("keydown", { key: "F1", code: "F1", keyCode: 112, bubbles: true, cancelable: true });
+    keys.dispatchEvent(event);
+    await pause(150);
+    const sent = dock.fake.argsOf("terminal_input").map((args) => JSON.stringify(args)).join();
+    check("help: F1 in a terminal goes to the program on the server", dock.count(help("panel")) === 0 && sent.includes("OP"), sent);
+    dock.close();
+  }
+
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

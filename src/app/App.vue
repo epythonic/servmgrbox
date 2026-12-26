@@ -6,6 +6,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import HelpPanel from "@/features/help/HelpPanel.vue";
+import { useHelp } from "@/features/help/store";
 import NewsStack from "@/features/problems/NewsStack.vue";
 import ServerSummary from "@/features/problems/ServerSummary.vue";
 import { useProblems } from "@/features/problems/store";
@@ -55,6 +57,7 @@ const settings = useSettings();
 const workspace = useWorkspace();
 const dock = useDock();
 const servers = useServers();
+const help = useHelp();
 const { titleOf, serverName } = useOperationTexts();
 const { checkAll } = useProblemWatch();
 useSummaryWatch();
@@ -68,6 +71,8 @@ const overlay = ref<"palette" | "settings" | "vault" | null>(null);
 const ready = computed(() => workspace.restored && servers.ready);
 /** Экран раздела выбранной вкладки; `null` — ни одна вкладка не выбрана. */
 const screen = computed(() => (workspace.active ? screens[workspace.active.section] : null));
+/** О чём справка сейчас: об открытом разделе, а без него — о начале работы. */
+const helpTopic = computed(() => workspace.active?.section ?? "start");
 /** Навигация запрещена: открыт вопрос операции или окно с несохранённым или незавершённым. */
 const locked = computed(() => questionOpen.value || navigationHeld.value);
 /** Почему не прочитан список серверов. */
@@ -147,6 +152,12 @@ function open(name: "palette" | "settings"): void {
   if (ready.value && !locked.value) overlay.value = name;
 }
 
+/** Меняет палитру на справку. Палитра сначала возвращает фокус туда, где он был: туда же его вернёт справка. */
+function helpFromPalette(): void {
+  overlay.value = null;
+  void nextTick(() => { help.ask(helpTopic.value); });
+}
+
 /** Вносит сохранённый сервер и закрывает форму. */
 function onServerSaved(result: ServerSaveResult, created: boolean, connect: boolean): void {
   // Форма держит навигацию: вкладка откроется, только когда её уже нет.
@@ -162,6 +173,7 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   event.stopPropagation();
   if (shortcut === "palette") open("palette");
+  else if (shortcut === "help") { if (ready.value && !locked.value) help.toggle(helpTopic.value); }
   // Окно выбора журнала лежит в панели: свёрнутое вместе с ней, оно держало бы всё приложение.
   else if (shortcut === "dock") { if (!locked.value) dock.toggle(); }
   else if (shortcut === "scaleReset") settings.resetScale();
@@ -206,7 +218,7 @@ onBeforeUnmount(() => {
             <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
             <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</p>
             <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="servers.openForm('edit', workspace.active.serverId)" />
-            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer">
+            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
               <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
             </ServerList>
           </template>
@@ -219,10 +231,11 @@ onBeforeUnmount(() => {
         </div>
         <DockPanel v-if="ready" />
       </main>
+      <HelpPanel v-if="ready && help.open" :current="helpTopic" />
     </div>
     <!-- Не блокируется окнами: отменить операцию нужно и тогда, когда открыт редактор. -->
     <OperationBar v-if="ready" />
-    <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" />
+    <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" @help="helpFromPalette" />
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
     <VaultDialog v-if="overlay === 'vault'" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
@@ -241,6 +254,7 @@ onBeforeUnmount(() => {
   }
 
   .workspace {
+    position: relative;
     display: flex;
     flex: 1;
     min-height: 0;

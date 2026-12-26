@@ -11,7 +11,7 @@ import { missingText } from "./missing";
 import { searchPalette, type PaletteEntry } from "./palette";
 import { useWorkspace } from "./workspace";
 
-const emit = defineEmits<{ close: []; settings: [] }>();
+const emit = defineEmits<{ close: []; settings: []; help: [] }>();
 const { t } = useI18n();
 const workspace = useWorkspace();
 const servers = useServers();
@@ -55,14 +55,19 @@ function hint(entry: PaletteEntry): string {
   return group ? t(`groups.${group}`) : "";
 }
 
-/** Закрывает палитру и переходит. Сначала закрытие: переход может открыть своё окно. */
+/**
+ * Закрывает палитру и переходит. Сначала закрытие: переход может открыть своё
+ * окно. Окна самого приложения открывает каркас, и палитру тогда убирает он:
+ * событие от уже снятого компонента до него бы не дошло.
+ */
 async function run(entry: PaletteEntry | undefined): Promise<void> {
   if (!entry || !selectable(entry)) return;
+  if (entry.kind === "app" && entry.id === "settings") { emit("settings"); return; }
+  if (entry.kind === "app" && entry.id === "help") { emit("help"); return; }
   emit("close");
   await nextTick();
   if (entry.kind === "server") workspace.connect(entry.server.id);
   else if (entry.kind === "section") workspace.openSection(entry.id);
-  else if (entry.id === "settings") emit("settings");
   else workspace.activate(null);
 }
 

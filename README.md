@@ -75,6 +75,12 @@ Nothing to install on the servers: SSH is enough.
       Local and remote SSH tunnels and a SOCKS5 proxy: a tunnel is called running only when it works, says why a connection did not get through, and comes back by itself after the link is lost. Passwords stay on your computer, in an encrypted file behind a master password.
     </td>
   </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <h3>Help inside the app</h3>
+      An article about every section, in Russian and English: what is shown, what changes on the server, when root is needed, what can go wrong and how to undo it. It opens beside the section, has a search and works without the internet.
+    </td>
+  </tr>
 </table>
 
 The app detects what each server has and explains what is missing. It is meant for Debian and Ubuntu, Fedora and RHEL, openSUSE, Arch and Alpine; package management works with APT and apk.
@@ -221,7 +227,7 @@ servmgrbox/
 ├── src/                      # interface
 │   ├── main.ts               # entry point
 │   ├── app/                  # shell: header, server tabs, section tree, bottom panel, palette, operation bar
-│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list and form, password vault, settings
+│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list and form, password vault, settings, help
 │   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
 │   └── styles/               # themes and base styles
 ├── src-tauri/

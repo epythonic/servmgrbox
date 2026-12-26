@@ -5,6 +5,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { useHelp } from "@/features/help/store";
 import { useSettings } from "@/features/settings/store";
 import ProblemMark from "@/features/problems/ProblemMark.vue";
 import { worstOf } from "@/features/problems/rules";
@@ -28,6 +29,9 @@ const workspace = useWorkspace();
 const servers = useServers();
 const dock = useDock();
 const problems = useProblems();
+const help = useHelp();
+/** Открыта ли сейчас статья об этом разделе. */
+const helpShown = computed(() => help.open && help.place.article === section);
 /** Разделы, куда ведут проблемы сервера, и самый тяжёлый уровень каждого. */
 const marks = computed<ReadonlyMap<SectionId, ProblemLevel>>(() => problems.sectionsOf(server.id));
 /** Сколько терминалов и журналов этого сервера открыто в нижней панели. */
@@ -119,8 +123,12 @@ function title(id: SectionId): string {
       </template>
     </div>
 
-    <div v-if="!windowIsNarrow" class="foot">
-      <button type="button" class="icon-row wide" data-shell="collapse" :aria-label="narrow ? t('sidebar.expand') : t('sidebar.collapse')" :title="narrow ? t('sidebar.expand') : t('sidebar.collapse')" @click="settings.sidebarCollapsed = !settings.sidebarCollapsed">
+    <div class="foot">
+      <button type="button" :class="['icon-row', 'wide', { selected: helpShown }]" data-shell="help" :aria-label="t('help.open', { section: t(`sections.${section}`) })" :title="t('help.open', { section: t(`sections.${section}`) })" :aria-expanded="helpShown" @click="help.toggle(section)">
+        <AppIcon name="help" />
+        <span v-if="!narrow">{{ t("help.title") }}</span>
+      </button>
+      <button v-if="!windowIsNarrow" type="button" class="icon-row wide" data-shell="collapse" :aria-label="narrow ? t('sidebar.expand') : t('sidebar.collapse')" :title="narrow ? t('sidebar.expand') : t('sidebar.collapse')" @click="settings.sidebarCollapsed = !settings.sidebarCollapsed">
         <AppIcon :name="narrow ? 'expand' : 'collapse'" />
         <span v-if="!narrow">{{ t("sidebar.collapse") }}</span>
       </button>
@@ -206,6 +214,11 @@ function title(id: SectionId): string {
     overflow-y: auto;
     scrollbar-color: var(--line-strong) transparent;
     scrollbar-width: thin;
+
+    /* В низком окне значки прокручиваются, а не сжимаются. */
+    > * {
+      flex: none;
+    }
   }
 
   .side-bar :deep(.icon-row) {

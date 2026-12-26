@@ -12,7 +12,7 @@ import { useServers } from "./store";
 defineProps<{ openIds: readonly string[] }>();
 /** Место под сводку сервера: что в ней, решает каркас. */
 defineSlots<{ summary: (props: { serverId: string }) => unknown }>();
-const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string] }>();
+const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string]; help: [] }>();
 const { t } = useI18n();
 const query = ref("");
 const servers = useServers();
@@ -24,7 +24,8 @@ const groups = computed(() => groupServers(servers.list, query.value));
     <header>
       <h1 id="server-list-title">{{ t("servers.title") }}</h1>
       <span v-if="servers.list.length" class="count">{{ t("servers.count", { count: servers.list.length }, servers.list.length) }}</span>
-      <AppButton variant="primary" icon="plus" class="add" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
+      <AppButton variant="quiet" icon="help" class="help" data-shell="list-help" @click="emit('help')">{{ t("help.title") }}</AppButton>
+      <AppButton variant="primary" icon="plus" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
     </header>
 
     <div v-if="!servers.list.length" class="empty">
@@ -100,7 +101,7 @@ const groups = computed(() => groupServers(servers.list, query.value));
     color: var(--muted);
   }
 
-  .add {
+  .help {
     margin-left: auto;
   }
 
@@ -198,10 +199,10 @@ const groups = computed(() => groupServers(servers.list, query.value));
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+  }
 
-    :deep(.app-icon) {
-      color: var(--warn);
-    }
+  .name :deep(.app-icon) {
+    color: var(--warn);
   }
 
   .address {

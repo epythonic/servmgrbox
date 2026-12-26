@@ -159,7 +159,7 @@ function onKeydown(event: KeyboardEvent, row: Row): void {
       color: var(--text);
       font-weight: 600;
 
-      > :deep(.app-icon:first-child) {
+      > .app-icon:first-child {
         color: var(--acc);
       }
     }
@@ -168,7 +168,7 @@ function onKeydown(event: KeyboardEvent, row: Row): void {
       cursor: not-allowed;
 
       .label,
-      > :deep(.app-icon) {
+      > .app-icon {
         opacity: 0.65;
       }
     }
