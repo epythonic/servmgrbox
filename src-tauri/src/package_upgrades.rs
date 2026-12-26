@@ -7,7 +7,7 @@
 //! исправления приходят отдельной частью: их скрипт находит в таблице
 //! `apt-cache policy`.
 
-use crate::models::PackageManager;
+use crate::models::{PackageManager, SecurityAnswer, SecurityUpdates, WaitingFix};
 use crate::ssh::sanitize_remote_message;
 use std::collections::{HashMap, HashSet};
 
@@ -168,6 +168,53 @@ pub(crate) fn read(parts: &HashMap<&str, Vec<&str>>, manager: PackageManager) ->
         detail: sanitize_remote_message(detail.trim()),
         lists_updated_at: lines("lists").first().and_then(|time| time.parse().ok()),
         held: lines("held").iter().map(ToString::to_string).collect(),
+    }
+}
+
+/// Можно ли верить списку исправлений. «Их нет» — это ответ, только если списки
+/// загружены и среди них есть источник исправлений.
+fn answer_of(upgrades: &Upgrades, manager: PackageManager, sources: usize) -> SecurityAnswer {
+    if !upgrades.read {
+        SecurityAnswer::Unread
+    } else if upgrades.lists_updated_at.is_none() {
+        SecurityAnswer::NoLists
+    } else if manager == PackageManager::Apk {
+        SecurityAnswer::Untold
+    } else if sources == 0 {
+        SecurityAnswer::NoSource
+    } else {
+        SecurityAnswer::Known
+    }
+}
+
+/// Исправления безопасности по частям `package_upgrades.sh` и `sources`: что
+/// ждёт установки и можно ли верить ответу «ничего».
+pub(crate) fn security_updates(
+    parts: &HashMap<&str, Vec<&str>>,
+    manager: PackageManager,
+) -> SecurityUpdates {
+    let found = read(parts, manager);
+    let sources = parts.get("sources").map(Vec::as_slice).unwrap_or_default();
+    let answer = answer_of(&found, manager, sources.len());
+    let all = found.list.len();
+    let fixes: Vec<WaitingFix> = found
+        .list
+        .into_iter()
+        .filter(|upgrade| upgrade.security == Some(true))
+        .map(|upgrade| WaitingFix {
+            held: found.held.contains(&upgrade.name),
+            name: upgrade.name,
+            from: upgrade.from,
+            to: upgrade.version,
+        })
+        .collect();
+    SecurityUpdates {
+        answer,
+        others: all - fixes.len(),
+        fixes,
+        lists_updated_at: found.lists_updated_at,
+        source_changed_at: sources.iter().filter_map(|time| time.parse().ok()).max(),
+        detail: found.detail,
     }
 }
 

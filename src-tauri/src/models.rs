@@ -3479,3 +3479,134 @@ pub enum StartupError {
     /// Не удалось создать папку с данными.
     DataFolder { path: String, detail: String },
 }
+
+/// Какую часть признаков прочитать: у каждой свой период и своя причина сбоя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProblemPart {
+    /// Память, нагрузка, диски, службы.
+    System,
+    Containers,
+    /// Исправления безопасности и перезагрузка.
+    Updates,
+}
+
+/// Факты, по которым интерфейс решает, что с сервером не так.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "part", rename_all = "camelCase")]
+pub enum ProblemSignals {
+    System(SystemSignals),
+    Containers(ContainerSignals),
+    Updates(UpdateSignals),
+}
+
+/// Частые признаки. `None` — сервер этого не сообщил.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSignals {
+    pub memory: Option<MemoryStats>,
+    /// Средняя нагрузка за пять минут.
+    pub load: Option<f64>,
+    pub cores: Option<u32>,
+    pub disks: Vec<FileSystem>,
+    pub services: FailedServices,
+}
+
+/// Службы systemd в состоянии сбоя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum FailedServices {
+    /// На сервере нет systemd.
+    Absent,
+    /// systemd не ответил; почему — его словами.
+    Unread {
+        detail: String,
+    },
+    Known {
+        names: Vec<String>,
+    },
+}
+
+/// Что не так с контейнером.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerTrouble {
+    /// Работает, но собственную проверку не проходит.
+    Unhealthy,
+    /// Завершается, и программа запускает его снова.
+    Restarting,
+}
+
+/// Контейнер, с которым что-то не так.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TroubledContainer {
+    pub name: String,
+    pub trouble: ContainerTrouble,
+}
+
+/// Признаки контейнеров.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ContainerSignals {
+    /// На сервере нет ни Docker, ни Podman.
+    Absent,
+    /// Среда доступна только root, а проверка по расписанию его не использует.
+    NeedsRoot,
+    /// Среда не ответила; почему — её словами.
+    Failed { detail: String },
+    Known {
+        troubled: Vec<TroubledContainer>,
+        /// Проверены ли все контейнеры: очень длинный список читается не весь.
+        complete: bool,
+    },
+}
+
+/// Редкие признаки. Поля те же, что у [`SecurityState`]: два места не должны
+/// отвечать по-разному.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSignals {
+    pub manager: Option<PackageManager>,
+    pub manager_name: String,
+    pub updates: Option<SecurityUpdates>,
+    pub reboot: RebootNeed,
+    pub now: Option<i64>,
+}
+
+/// Насколько проблема серьёзна.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProblemLevel {
+    /// Сведения: действовать можно, когда удобно.
+    Notice,
+    Attention,
+    Critical,
+}
+
+impl ProblemLevel {
+    /// Слово, которым уровень записан в базе.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Attention => "attention",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Уровень по слову из базы; `None` — слово написала другая версия.
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::Notice, Self::Attention, Self::Critical]
+            .into_iter()
+            .find(|level| level.word() == word)
+    }
+}
+
+/// Проблема, которую пользователь скрыл, и уровень, который она тогда имела.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenProblem {
+    pub server_id: String,
+    pub problem: String,
+    pub level: ProblemLevel,
+}

@@ -58,7 +58,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Starea serverului</h3>
-      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat.
+      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat. Clopoțelul din antet adună problemele tuturor serverelor conectate, orice ar fi deschis: discuri, memorie, încărcare, servicii căzute, containere. Ce nu s-a putut verifica este numit, nu considerat sănătos.
     </td>
     <td valign="top">
       <h3>Loguri</h3>
@@ -251,6 +251,8 @@ servmgrbox/
 │   │   ├── authorized_keys.rs # chei SSH: lista, dacă o cheie este acceptată, adăugarea și ștergerea
 │   │   ├── key_failure.rs    # motivul pentru care citirea sau modificarea cheilor SSH a fost refuzată
 │   │   ├── overview.rs       # conectarea și sumarul
+│   │   ├── problems.rs       # faptele pentru centrul de probleme: discuri, memorie, încărcare, servicii, containere, remedieri
+│   │   ├── memory_load.rs    # memoria și încărcarea; comun pentru sumar și centrul de probleme
 │   │   ├── processes.rs      # procese: încărcarea curentă din /proc, detalii, încheierea unuia
 │   │   ├── process_failure.rs # motivul pentru care un proces nu a primit semnalul
 │   │   ├── process_group.rs  # al cui este procesul: un serviciu systemd sau un container

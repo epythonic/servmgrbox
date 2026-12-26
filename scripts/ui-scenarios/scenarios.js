@@ -5506,7 +5506,111 @@
     broken.close();
   }
 
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios];
+  /** Центр проблем: число и список, переход, отметки, скрытие, сообщение и то, чего проверить не удалось. */
+  async function problemsScenarios() {
+    const page = await openFrame("problems", '[data-shell="connect"]');
+    const server = page.fake;
+    const bell = '[data-shell="problems"]';
+    const list = '[data-problems="list"]';
+    const of = (id) => `[data-problems-server="${id}"]`;
+    const problem = (key) => `[data-problem="${key}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = () => until(() => server.busy() === 0, "the checks to finish").then(() => pause(100));
+    const asked = (part) => server.argsOf("read_problem_signals").filter((args) => args.part === part);
+
+    await page.click(bell);
+    check("problems: without a connected server the list does not say that all is well", flat(list).includes("No server is connected") && asked("system").length === 0, flat(list));
+    page.find(list).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await until(() => page.count(list) === 0, "Escape to close the list");
+    check("problems: Escape closes the list and returns the focus", page.find(bell) === page.find(bell).ownerDocument.activeElement);
+
+    // Первая проверка идёт сразу после подключения и сообщает о критическом.
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count("[data-problem-news]") === 1, "the message about the failed service");
+    await calm();
+    check("problems: every part is checked at once after the connection", ["system", "containers", "updates"].every((part) => asked(part).length === 1), JSON.stringify(server.argsOf("read_problem_signals")));
+    check("problems: the message names the server and the problem", ["Test", "nginx.service"].every((word) => flat("[data-problem-news]").includes(word)), flat("[data-problem-news]"));
+    check("problems: the message does not take the focus", !page.find("[data-problem-news]").contains(page.find("[data-problem-news]").ownerDocument.activeElement));
+    check("problems: notices are not in the count", page.text('[data-problems="count"]') === "3" && page.attr(bell, "aria-label") === "Problems: 3", page.text(bell));
+    check("problems: the checks do not disturb the operation bar", page.text(".operation-bar").includes("No operations"), page.text(".operation-bar"));
+    check("problems: the tab carries the worst mark", page.attr('[data-tab="s1"] [data-problem-mark]', "data-problem-mark") === "critical" && page.count('[data-tab="s2"] [data-problem-mark]') === 0);
+    check("problems: a closed group is marked for its section", page.attr('[data-group="system"] [data-problem-mark]', "data-problem-mark") === "critical" && page.attr('[data-section="disk"] [data-problem-mark]', "data-problem-mark") === "attention" && page.count('[data-group="storage"] [data-problem-mark]') === 0);
+    await page.click('[data-group="system"]');
+    check("problems: an open group leaves the mark to its section", page.count('[data-group="system"] [data-problem-mark]') === 0 && page.attr('[data-section="services"] [data-problem-mark]', "data-problem-mark") === "critical");
+    check("problems: the mark says in words what it means", page.attr('[data-section="services"] [data-problem-mark]', "aria-label") === "There is a critical problem");
+
+    // Список: порядок, слова, непроверенное.
+    await page.click(bell);
+    check("problems: opening the list takes the message away", page.count("[data-problem-news]") === 0);
+    check("problems: critical ones come first, notices last", page.attrs(`${of("s1")} [data-problem]`, "data-problem").join() === "service:nginx.service,disk:/,container:<b>api</b>,fixes", page.attrs(`${of("s1")} [data-problem]`, "data-problem").join());
+    check("problems: the level is told in words", flat(problem("service:nginx.service")).startsWith("Critical.") && flat(problem("disk:/")).includes("92% of the space"), flat(of("s1")));
+    check("problems: a name from the server stays a text", page.count(`${of("s1")} b b`) === 0 && flat(of("s1")).includes("<b>api</b>"));
+    check("problems: what was not checked is named", ["/mnt/nas: the network file system does not answer", "reboot"].every((word) => flat(`${of("s1")} [data-problems="unchecked"]`).includes(word)), flat(`${of("s1")} [data-problems="unchecked"]`));
+    check("problems: the time of the check is there", /Checked at \d/.test(flat(`${of("s1")} [data-problems="checked"]`)));
+
+    // Скрытие и возврат.
+    await page.click('[data-problem-hide="disk:/"]');
+    check("problems: a hidden one leaves the count and the marks", page.text('[data-problems="count"]') === "2" && page.count('[data-section="disk"] [data-problem-mark]') === 0 && flat(`${of("s1")} [data-problems="hidden"]`).includes("Hidden: 1"), flat(of("s1")));
+    check("problems: it is saved with its level", JSON.stringify(server.hiddenProblems) === JSON.stringify([{ serverId: "s1", problem: "disk:/", level: "attention" }]), JSON.stringify(server.hiddenProblems));
+    await page.click('[data-problem-unhide="disk:/"]');
+    check("problems: a returned one is counted again", page.text('[data-problems="count"]') === "3" && server.hiddenProblems.length === 0);
+
+    // Переход: раздел и поиск внутри него.
+    await page.click(problem("service:nginx.service"));
+    await until(() => page.attr('[aria-selected=true][data-section]', "data-section") === "services", "the services");
+    await calm();
+    check("problems: a problem leads to its section with the search filled in", page.count(list) === 0 && [...page.find("main").querySelectorAll("input")].some((input) => input.value === "nginx.service"));
+
+    // Починили — проверка идёт сразу, ждать минуту не нужно.
+    const before = asked("system").length;
+    server.signals.s1.system.services.names = [];
+    await page.click('[data-services-unit="nginx.service"]');
+    await until(() => page.find('[data-services-action="start"]'), "the start button");
+    await page.click('[data-services-action="start"]');
+    await until(() => asked("system").length > before, "the check after the action");
+    await calm();
+    check("problems: a repaired service leaves at once", page.count('[data-section="services"] [data-problem-mark]') === 0 && page.text('[data-problems="count"]') === "2", page.text(bell));
+
+    // Второй сервер: проблем нет, но проверено не всё.
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s2"] .status-dot.connected') === 1, "the second server");
+    await calm();
+    await page.click(bell);
+    check("problems: 'none' stands together with what was not checked", flat(`${of("s2")} [data-problems="none"]`) === "No problems found." && flat(`${of("s2")} [data-problems="unchecked"]`).includes("only root"), flat(of("s2")));
+    check("problems: both servers are in the list", page.attrs("[data-problems-server]", "data-problems-server").join() === "s1,s2");
+    await page.click(problem("disk:/"));
+    check("problems: a problem of another server opens its tab", page.count('[data-tab="s1"].active') === 1 && page.attr('[aria-selected=true][data-section]', "data-section") === "disk");
+
+    // Неудачное чтение ничего не снимает.
+    await page.click(bell);
+    server.next.read_problem_signals = () => { throw { kind: "message", message: "the server is silent" }; };
+    await page.click('[data-problems="check"]');
+    await calm();
+    check("problems: a failed check keeps the problems and says why", page.count(problem("disk:/")) === 1 && flat(list).includes("the server is silent") && flat(problem("disk:/")).includes("Last seen at"), flat(list));
+
+    // Стало хуже: сообщение приходит, а несколько бед дают одно сообщение со списком.
+    server.signals.s1.system.disks[0].space.percent = 97;
+    server.signals.s1.system.services.names = ["a.service", "b.service"];
+    await page.click('[data-problems="check"]');
+    await page.click('[data-problems="close"]');
+    await until(() => page.count("[data-problem-news]") === 1, "the message about several problems");
+    check("problems: several new ones give one message with their number", flat("[data-problem-news]").includes("3 critical problems"), flat("[data-problem-news]"));
+    await page.click("[data-problem-news-open]");
+    check("problems: it opens the list", page.count(list) === 1 && page.count("[data-problem-news]") === 0);
+    await page.click('[data-problems="close"]');
+    await calm();
+
+    // Окно экрана держит навигацию: список закрыт, и открыть его нельзя.
+    server.signals.s1.system.services.names = ["a.service", "b.service", "c.service"];
+    await page.click('[data-section="commands"]');
+    await page.click('[data-commands="add"]');
+    await until(() => page.count("dialog[open]") === 1, "the form of a command");
+    check("problems: the button waits while a dialog holds the navigation", page.find(bell).closest("[inert]") !== null);
+    page.close();
+  }
+
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

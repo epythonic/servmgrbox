@@ -105,6 +105,13 @@
       autoUpdates: { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }, { kind: "timerOff", name: "apt-daily-upgrade.timer" }], lastRunAt: 1798000000, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] },
       reboot: { state: "unknown", running: "6.1.0-9-amd64" }, now: 1798200000,
     },
+    /**
+     * Признаки бед по серверам: чего здесь нет, то спокойно. `system` и `containers`
+     * дополняют обычный ответ, `updates` заменяет его.
+     */
+    signals: {},
+    /** Проблемы, которые скрыл пользователь. */
+    hiddenProblems: [],
     /** Файл, который отменяет записанную настройку автоматических обновлений. */
     autoOverride: null,
     /** Программы со старыми файлами. */
@@ -391,6 +398,23 @@
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
     /** Окно macOS: рамку и кнопки рисует система, интерфейс увеличен. */
     macos: () => { fake.system = "Macintosh; Intel Mac OS X 10_15_7"; fake.settings.scale = 160; },
+    /**
+     * Беды двух серверов: у первого полный диск, упавшая служба, больной контейнер
+     * и ждущие исправления, у второго Docker доступен только root.
+     */
+    problems: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "files" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" };
+      fake.settings.expandedGroups = ["storage"];
+      fake.units = [{ name: "nginx.service", description: "A web server", active: "failed", sub: "failed" }, { name: "ssh.service", description: "OpenBSD Secure Shell server" }];
+      fake.signals = {
+        s1: {
+          system: { disks: [fileSystem("/", "/dev/sda2", 92, 8), { ...fileSystem("/mnt/nas", "nas:/srv", 1, 1), silent: true, space: null, inodes: null }], services: { status: "known", names: ["nginx.service"] } },
+          containers: { status: "known", troubled: [{ name: "<b>api</b>", trouble: "restarting" }], complete: true },
+          updates: { manager: "apt", managerName: "apt", now: 1798200000, reboot: { state: "unknown", running: "6.1.0-9-amd64" }, updates: { answer: "known", fixes: [{ name: "libssl3", from: "1", to: "2", held: false }], others: 0, listsUpdatedAt: 1798195328, sourceChangedAt: 1798190000, detail: "" } },
+        },
+        s2: { containers: { status: "needsRoot" } },
+      };
+    },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
     /** Прежняя версия сохранила вкладку на терминале: теперь он открывается в нижней панели. */
@@ -1022,6 +1046,19 @@
       const beforeBytes = fake.cleanup[key];
       fake.cleanup[key] = job.kind === "journal" ? Math.min(beforeBytes, job.keepMegabytes * 1024 ** 2) : 0;
       return { outcome: "measured", beforeBytes, afterBytes: fake.cleanup[key] };
+    },
+    read_problem_signals: ({ serverId, part }) => {
+      const own = fake.signals[serverId]?.[part];
+      if (part === "containers") return structuredClone({ part, ...(own ?? { status: "known", troubled: [], complete: true }) });
+      if (part === "updates") return structuredClone({ part, ...(own ?? { manager: "apt", managerName: "apt", now: 1798200000, reboot: { state: "notNeeded", running: "6.1.0-9-amd64" }, updates: { answer: "known", fixes: [], others: 0, listsUpdatedAt: 1798195328, sourceChangedAt: 1798190000, detail: "" } }) });
+      const memory = { usedBytes: 3 * 1024 ** 3, freeBytes: 5 * 1024 ** 3, totalBytes: 8 * 1024 ** 3, percent: 37.5 };
+      return structuredClone({ part, memory, load: 0.5, cores: 4, disks: [fileSystem("/", "/dev/sda2", 18, 22)], services: { status: "known", names: [] }, ...own });
+    },
+    get_hidden_problems: () => structuredClone(fake.hiddenProblems),
+    set_hidden_problem: ({ serverId, problem, level }) => {
+      fake.hiddenProblems = fake.hiddenProblems.filter((item) => item.serverId !== serverId || item.problem !== problem);
+      if (level) fake.hiddenProblems.push({ serverId, problem, level });
+      return null;
     },
     get_security_state: () => structuredClone(fake.security),
     get_outdated_programs: () => structuredClone(fake.outdated),

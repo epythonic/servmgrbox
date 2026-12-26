@@ -2195,3 +2195,50 @@ export interface AppSettings {
 export type StartupError =
   | { kind: "databaseTooNew"; path: string }
   | { kind: "databaseUnreadable" | "credentialsUnreadable" | "dataFolder"; path: string; detail: string };
+
+/** Часть признаков для центра проблем: у каждой свой период и своя причина сбоя. */
+export type ProblemPart = "system" | "containers" | "updates";
+
+/**
+ * Службы systemd в сбое. `absent` — на сервере нет systemd, `unread` — systemd не
+ * ответил, причина его словами.
+ */
+export type FailedServices = { status: "absent" } | { status: "unread"; detail: string } | { status: "known"; names: string[] };
+
+/** Частые признаки; `null` — сервер этого не сообщил. */
+export interface SystemSignals {
+  memory: MemoryStats | null;
+  /** Средняя нагрузка за пять минут. */
+  load: number | null;
+  cores: number | null;
+  disks: FileSystem[];
+  services: FailedServices;
+}
+
+/** Контейнер, который не проходит свою проверку или перезапускается по кругу. */
+export interface TroubledContainer { name: string; trouble: "unhealthy" | "restarting" }
+
+/**
+ * Признаки контейнеров. `absent` — нет ни Docker, ни Podman; `needsRoot` — среда
+ * доступна только root, а проверка по расписанию его не использует. `complete` —
+ * проверены ли все контейнеры.
+ */
+export type ContainerSignals =
+  | { status: "absent" | "needsRoot" }
+  | { status: "failed"; detail: string }
+  | { status: "known"; troubled: TroubledContainer[]; complete: boolean };
+
+/** Редкие признаки: те же поля, что у `SecurityState`. */
+export type UpdateSignals = Pick<SecurityState, "manager" | "managerName" | "updates" | "reboot" | "now">;
+
+/** Ответ на вопрос об одной части признаков. */
+export type ProblemSignals =
+  | ({ part: "system" } & SystemSignals)
+  | ({ part: "containers" } & ContainerSignals)
+  | ({ part: "updates" } & UpdateSignals);
+
+/** Насколько проблема серьёзна: сведения, внимание, критично. */
+export type ProblemLevel = "notice" | "attention" | "critical";
+
+/** Проблема, которую пользователь скрыл, и уровень, который она тогда имела. */
+export interface HiddenProblem { serverId: string; problem: string; level: ProblemLevel }

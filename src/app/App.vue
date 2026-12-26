@@ -6,6 +6,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import NewsStack from "@/features/problems/NewsStack.vue";
+import { useProblems } from "@/features/problems/store";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
 import ServerDialog from "@/features/servers/ServerDialog.vue";
 import ServerList from "@/features/servers/ServerList.vue";
@@ -35,6 +37,7 @@ import DockPanel from "./DockPanel.vue";
 import { mayChange } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
+import { useProblemWatch } from "./problem-watch";
 import QuestionDialogs from "./QuestionDialogs.vue";
 import { prompts, questionOpen } from "@/shared/lib/questions";
 import { removeServer } from "./remove-server";
@@ -49,7 +52,8 @@ const settings = useSettings();
 const workspace = useWorkspace();
 const dock = useDock();
 const servers = useServers();
-const { titleOf } = useOperationTexts();
+const { titleOf, serverName } = useOperationTexts();
+const { checkAll } = useProblemWatch();
 
 const startupError = shallowRef<StartupError | null>(null);
 /** Сбой запуска, который бэкенд не предусмотрел. */
@@ -117,6 +121,7 @@ async function start(): Promise<void> {
     await useLogs().watch();
     await onCloseRequested(mayClose);
     await servers.load();
+    await useProblems().load();
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);
@@ -176,7 +181,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app">
-    <AppHeader :ready="ready" :blocked="locked" @palette="open('palette')" @settings="open('settings')" />
+    <AppHeader :ready="ready" :blocked="locked" @palette="open('palette')" @settings="open('settings')" @check="checkAll" />
     <div v-if="saveFailure" class="notice" role="alert">
       <span>{{ t("app.saveFailed", { reason: saveFailure }) }}</span>
       <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" @click="saveFailure = null" />
@@ -215,6 +220,7 @@ onBeforeUnmount(() => {
     <VaultDialog v-if="overlay === 'vault'" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
     <ConfirmDialog />
+    <NewsStack :name-of="serverName" @open="workspace.openOn" />
     <QuestionDialogs />
   </div>
 </template>

@@ -37,6 +37,7 @@ mod log_failure;
 mod log_stream;
 mod logs;
 mod long_session;
+mod memory_load;
 mod migrations;
 mod models;
 mod overview;
@@ -47,6 +48,7 @@ mod packages;
 mod power;
 mod power_failure;
 mod private_keys;
+mod problems;
 mod process_failure;
 mod process_group;
 mod processes;
@@ -1154,6 +1156,45 @@ fn get_security_state(
         &state.store,
         &server_id,
         operation_id.as_deref(),
+    )?)
+}
+
+/// Часть признаков, по которым видно, что с сервером не так. Идёт по расписанию
+/// и от root ничего не выполняет.
+#[tauri::command]
+fn read_problem_signals(
+    state: State<'_, AppState>,
+    server_id: String,
+    part: ProblemPart,
+    operation_id: Option<String>,
+) -> Result<ProblemSignals, AppError> {
+    Ok(problems::read(
+        &state.store,
+        &server_id,
+        part,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Проблемы, которые пользователь скрыл, на всех серверах.
+#[tauri::command]
+fn get_hidden_problems(state: State<'_, AppState>) -> Result<Vec<HiddenProblem>, AppError> {
+    Ok(problems::hidden::list(&state.store)?)
+}
+
+/// Скрывает проблему сервера с её уровнем; без уровня — возвращает.
+#[tauri::command]
+fn set_hidden_problem(
+    state: State<'_, AppState>,
+    server_id: String,
+    problem: String,
+    level: Option<ProblemLevel>,
+) -> Result<(), AppError> {
+    Ok(problems::hidden::set(
+        &state.store,
+        &server_id,
+        &problem,
+        level,
     )?)
 }
 
@@ -2418,6 +2459,9 @@ pub fn run() {
             add_authorized_key,
             remove_authorized_key,
             get_security_state,
+            read_problem_signals,
+            get_hidden_problems,
+            set_hidden_problem,
             get_outdated_programs,
             set_auto_updates,
             get_power_state,

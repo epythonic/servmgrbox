@@ -5,13 +5,15 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import type { ServerCapabilities } from "@/shared/api/models";
+import ProblemMark from "@/features/problems/ProblemMark.vue";
+import { worstOf } from "@/features/problems/rules";
+import type { ProblemLevel, ServerCapabilities } from "@/shared/api/models";
 import { groupOf, isTool, missingRequirement, navigation, sections, type GroupId, type Requirement, type SectionId, type ToolId } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import type { IconName } from "@/shared/ui/icon-paths";
 import { missingText } from "./missing";
 
-const { current, expanded, capabilities, opened } = defineProps<{
+const { current, expanded, capabilities, opened, marks } = defineProps<{
   current: SectionId;
   /** Раскрытые группы. */
   expanded: readonly string[];
@@ -19,6 +21,8 @@ const { current, expanded, capabilities, opened } = defineProps<{
   capabilities: ServerCapabilities | null;
   /** Сколько вкладок нижней панели открыто у сервера: терминалов и журналов. */
   opened: Readonly<Record<ToolId, number>>;
+  /** Разделы, где есть проблема, и её уровень. */
+  marks: ReadonlyMap<SectionId, ProblemLevel>;
 }>();
 const emit = defineEmits<{ select: [section: SectionId]; toggle: [group: GroupId] }>();
 const { t } = useI18n();
@@ -45,6 +49,14 @@ const rows = computed<Row[]>(() =>
 
 /** Сколько вкладок панели открывает эта строка; ноль — нечего показывать. */
 const openedBy = (row: Row): number => (row.kind === "section" && isTool(row.id) ? opened[row.id] : 0);
+
+/** Отметка строки. Раскрытая группа молчит: отметка стоит на её разделе. */
+function markOf(row: Row): ProblemLevel | null {
+  if (row.kind === "section") return marks.get(row.id) ?? null;
+  if (row.open) return null;
+  const item = navigation.find((one) => one.kind === "group" && one.id === row.id);
+  return item?.kind === "group" ? worstOf(item.children.flatMap((id) => marks.get(id) ?? [])) : null;
+}
 
 /** Строка, на которую попадает Tab. */
 const focusedId = ref<string>(current);
@@ -107,6 +119,7 @@ function onKeydown(event: KeyboardEvent, row: Row): void {
         <span class="label">{{ row.kind === "group" ? t(`groups.${row.id}`) : t(`sections.${row.id}`) }}</span>
         <small v-if="row.missing && (row.kind === 'group' || row.level === 1 || !rows.some((item) => item.kind === 'group' && item.id === row.group && item.missing))">{{ missingText(row.missing, capabilities) }}</small>
       </span>
+      <ProblemMark v-if="markOf(row)" :level="markOf(row) ?? 'attention'" />
       <span v-if="openedBy(row)" class="count" :aria-label="t('dock.opened', { count: openedBy(row) })" data-shell="opened">{{ openedBy(row) }}</span>
       <AppIcon v-if="row.kind === 'group'" name="chevron" :size="14" :class="['chevron', { open: row.open }]" />
     </li>

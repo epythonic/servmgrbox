@@ -9,6 +9,7 @@ use crate::storage::Store;
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// Скрипт, который читает список одного вида ресурсов.
 const ITEMS_SCRIPT: &str = include_str!("scripts/container_items.sh");
@@ -47,6 +48,31 @@ pub(crate) fn read_items(
         return Err("The container runtime returned an incomplete resource response".to_string());
     }
     Ok((output, mark))
+}
+
+/// Все контейнеры сервера без root и с коротким сроком: для проверки по
+/// расписанию. Второе значение — уместились ли все.
+pub(crate) fn containers_without_root(
+    client: &mut SshClient,
+    runtime: &ContainerRuntime,
+    patience: Duration,
+) -> Result<(Vec<Container>, bool), String> {
+    let mark = new_mark();
+    let limit = (ITEM_LIMIT + 1).to_string();
+    let room = STATES_LIMIT_BYTES.to_string();
+    let output = container_runtime::run_script_without_root(
+        client,
+        ITEMS_SCRIPT,
+        &[&runtime.program, &mark, "containers", &limit, &room],
+        ITEMS_LIMIT_BYTES,
+        patience,
+    )?;
+    let parts = sections(&output, &mark);
+    if !parts.contains_key("end") {
+        return Err("The container runtime returned an incomplete resource response".to_string());
+    }
+    let complete = !parts.contains_key("cut") && records(&parts, "items").len() <= ITEM_LIMIT;
+    Ok((parse_containers(&parts), complete))
 }
 
 /// Контейнер по имени или полному идентификатору; `None` — его нет.

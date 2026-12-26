@@ -6,8 +6,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
+import ProblemMenu from "@/features/problems/ProblemMenu.vue";
+import { useServers } from "@/features/servers/store";
 import { useSettings } from "@/features/settings/store";
 import { platform, watchFullscreen } from "@/shared/api/window";
+import { isConnected } from "@/shared/api/sessions";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import ServerTabs from "./ServerTabs.vue";
@@ -16,10 +19,13 @@ import { useWorkspace } from "./workspace";
 
 /** `ready` — список серверов загружен; `blocked` — открыт вопрос, навигация недоступна. */
 defineProps<{ ready: boolean; blocked: boolean }>();
-const emit = defineEmits<{ palette: []; settings: [] }>();
+const emit = defineEmits<{ palette: []; settings: []; check: [] }>();
 const { t } = useI18n();
 const workspace = useWorkspace();
 const settings = useSettings();
+const servers = useServers();
+/** Подключённые серверы в порядке вкладок: за ними следит список проблем. */
+const watched = computed(() => workspace.tabs.flatMap(({ serverId }) => (isConnected(serverId) ? [{ id: serverId, name: servers.find(serverId)?.name ?? "" }] : [])));
 const shortcut = platform === "macos" ? "⌘ K" : "Ctrl K";
 
 /** Сколько точек экрана слева занимают системные кнопки вместе с полями. */
@@ -65,6 +71,7 @@ if (platform === "macos") {
         <span class="text">{{ t("header.search") }}</span>
         <kbd>{{ shortcut }}</kbd>
       </button>
+      <ProblemMenu :servers="watched" @open="workspace.openOn" @check="emit('check')" />
       <AppButton variant="quiet" icon="settings" data-shell="settings" :label="t('header.settings')" @click="emit('settings')" />
     </div>
     <WindowControls v-if="platform !== 'macos'" />

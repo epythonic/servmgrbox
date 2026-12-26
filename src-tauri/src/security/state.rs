@@ -1,12 +1,10 @@
-//! Состояние защиты: исправления, основания для ответа «их нет» и срок поддержки
-//! выпуска.
+//! Состояние защиты: исправления, срок поддержки выпуска, автоматические
+//! обновления. Основания для ответа «исправлений нет» — в `package_upgrades.rs`.
 
 use super::auto;
-use crate::models::{
-    PackageManager, ReleaseSupport, SecurityAnswer, SecurityState, SecurityUpdates, WaitingFix,
-};
+use crate::models::{PackageManager, ReleaseSupport, SecurityState};
 use crate::package_manager;
-use crate::package_upgrades::{self, Upgrades};
+use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
@@ -35,22 +33,6 @@ pub(super) fn read(client: &mut SshClient) -> Result<SecurityState, String> {
     let mark = new_mark();
     let output = client.exec_posix_script_bounded(&script(), &[&mark], OUTPUT_LIMIT)?;
     Ok(parse(&output, &mark))
-}
-
-/// Можно ли верить списку исправлений. «Их нет» — это ответ, только если списки
-/// загружены и среди них есть источник исправлений.
-fn answer_of(upgrades: &Upgrades, manager: PackageManager, sources: usize) -> SecurityAnswer {
-    if !upgrades.read {
-        SecurityAnswer::Unread
-    } else if upgrades.lists_updated_at.is_none() {
-        SecurityAnswer::NoLists
-    } else if manager == PackageManager::Apk {
-        SecurityAnswer::Untold
-    } else if sources == 0 {
-        SecurityAnswer::NoSource
-    } else {
-        SecurityAnswer::Known
-    }
 }
 
 /// День `ГГГГ-ММ-ДД`, если такой бывает: дни приходят из файлов сервера.
@@ -96,31 +78,7 @@ fn parse(output: &str, mark: &str) -> SecurityState {
     };
     let word = first("manager");
     let manager = package_manager::supported(word);
-    let updates = manager.map(|manager| {
-        let found = package_upgrades::read(&parts, manager);
-        let sources = parts.get("sources").map(Vec::as_slice).unwrap_or_default();
-        let answer = answer_of(&found, manager, sources.len());
-        let all = found.list.len();
-        let fixes: Vec<WaitingFix> = found
-            .list
-            .into_iter()
-            .filter(|upgrade| upgrade.security == Some(true))
-            .map(|upgrade| WaitingFix {
-                held: found.held.contains(&upgrade.name),
-                name: upgrade.name,
-                from: upgrade.from,
-                to: upgrade.version,
-            })
-            .collect();
-        SecurityUpdates {
-            answer,
-            others: all - fixes.len(),
-            fixes,
-            lists_updated_at: found.lists_updated_at,
-            source_changed_at: sources.iter().filter_map(|time| time.parse().ok()).max(),
-            detail: found.detail,
-        }
-    });
+    let updates = manager.map(|manager| package_upgrades::security_updates(&parts, manager));
     SecurityState {
         manager,
         manager_name: word.to_string(),
@@ -135,6 +93,7 @@ fn parse(output: &str, mark: &str) -> SecurityState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::SecurityAnswer;
 
     /// Ответ скрипта на Ubuntu: исправление, перекрытое обычной версией,
     /// удержанное исправление и обычное обновление.

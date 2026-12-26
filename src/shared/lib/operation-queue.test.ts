@@ -74,7 +74,7 @@ describe("command kinds", () => {
 
   it("never calls a changing command a read", () => {
     // `*_plan` только выясняет, что будет сделано: это чтение перед действием.
-    const changing = Object.entries(operationKinds).filter(([command]) => /action|write|create|delete|upload|run_|signal|save|reset|set_|pull/.test(command) && !command.endsWith("_plan"));
+    const changing = Object.entries(operationKinds).filter(([command]) => /action|write|create|delete|upload|run_|signal_|save|reset|set_|pull/.test(command) && !command.endsWith("_plan"));
     expect(changing.filter(([, kind]) => kind === "read")).toEqual([]);
   });
 

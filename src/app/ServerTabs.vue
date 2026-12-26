@@ -5,6 +5,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import ProblemMark from "@/features/problems/ProblemMark.vue";
+import { useProblems } from "@/features/problems/store";
 import { useServers } from "@/features/servers/store";
 import { isConnected } from "@/shared/api/sessions";
 import AppIcon from "@/shared/ui/AppIcon.vue";
@@ -17,12 +19,13 @@ const dragThreshold = 6;
 const { t } = useI18n();
 const workspace = useWorkspace();
 const servers = useServers();
+const problems = useProblems();
 const list = useTemplateRef("list");
 
 const tabs = computed(() =>
   workspace.tabs.flatMap(({ serverId }) => {
     const server = servers.find(serverId);
-    return server ? [{ id: serverId, name: server.name, group: server.groupName ?? "", connected: isConnected(serverId) }] : [];
+    return server ? [{ id: serverId, name: server.name, group: server.groupName ?? "", connected: isConnected(serverId), problem: problems.levelOf(serverId) }] : [];
   }),
 );
 
@@ -118,6 +121,7 @@ watch(() => workspace.activeId, async (id) => {
     >
       <StatusDot :connected="tab.connected" />
       <span class="name">{{ tab.name }}</span>
+      <ProblemMark v-if="tab.problem" :level="tab.problem" :size="14" />
       <span v-if="tab.group" class="group">{{ tab.group }}</span>
       <button type="button" class="close" tabindex="-1" :aria-label="t('tabs.close', { name: tab.name })" :title="t('tabs.close', { name: tab.name })" @pointerdown.stop @click.stop="workspace.closeTab(tab.id)">
         <AppIcon name="close" :size="12" />

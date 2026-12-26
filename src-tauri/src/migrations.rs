@@ -11,7 +11,12 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 type Step = fn(&Transaction) -> rusqlite::Result<()>;
 
 /// Шаги по порядку: первый даёт версию 1, второй версию 2 и так далее.
-const STEPS: &[Step] = &[create_profiles, add_workspace, mark_commands];
+const STEPS: &[Step] = &[
+    create_profiles,
+    add_workspace,
+    mark_commands,
+    remember_hidden_problems,
+];
 
 /// Почему базу не удалось привести к нужной схеме.
 #[derive(Debug)]
@@ -169,6 +174,18 @@ fn mark_commands(transaction: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Версия 4: проблемы серверов, которые пользователь скрыл.
+fn remember_hidden_problems(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE hidden_problems (
+            server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            problem TEXT NOT NULL,
+            level TEXT NOT NULL,
+            PRIMARY KEY (server_id, problem)
+         );",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +281,20 @@ mod tests {
             ),
             1
         );
+    }
+
+    /// База версии 2.0.0 получает таблицу скрытых проблем и сохраняет остальное.
+    #[test]
+    fn the_previous_version_gets_hidden_problems() {
+        let mut connection = first_release();
+        run(&mut connection, &STEPS[..3]).unwrap();
+        assert!(!has_table(&connection, "hidden_problems").unwrap());
+        upgrade(&mut connection).unwrap();
+        assert_eq!(
+            count(&connection, "SELECT COUNT(*) FROM hidden_problems"),
+            0
+        );
+        assert_eq!(count(&connection, "SELECT COUNT(*) FROM servers"), 1);
     }
 
     /// Сломавшийся шаг отменяет и те, что выполнились до него.

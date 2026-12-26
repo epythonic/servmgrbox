@@ -150,6 +150,11 @@ export const useWorkspace = defineStore("workspace", () => {
     else go(activeId.value, section, inside);
   }
 
+  /** Переходит к разделу другого сервера: туда ведёт список проблем. Вкладка у сервера уже есть. */
+  function openOn(serverId: string, section: ScreenId, inside?: SectionTarget): void {
+    if (tabs.value.some((tab) => tab.serverId === serverId)) go(serverId, section, inside);
+  }
+
   /**
    * Показывает терминал или журнал сервера в нижней панели. Просьба без цели
    * возвращает к последней такой вкладке. К серверу сначала подключаются: не
@@ -321,5 +326,5 @@ export const useWorkspace = defineStore("workspace", () => {
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openTool, openTerminal, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
 });

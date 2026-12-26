@@ -58,7 +58,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Server state</h3>
-      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected.
+      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected. A bell in the header gathers the problems of all connected servers, whatever is open: disks, memory, load, failed services, containers. What could not be checked is named, not taken for healthy.
     </td>
     <td valign="top">
       <h3>Logs</h3>
@@ -251,6 +251,8 @@ servmgrbox/
 │   │   ├── authorized_keys.rs # SSH keys: the list, whether a key is accepted, adding and removing
 │   │   ├── key_failure.rs    # the reason reading or changing the SSH keys was refused
 │   │   ├── overview.rs       # connecting and the overview
+│   │   ├── problems.rs       # the facts for the problem center: disks, memory, load, services, containers, fixes
+│   │   ├── memory_load.rs    # memory and load; shared by the overview and the problem center
 │   │   ├── processes.rs      # processes: their current load from /proc, details, ending one
 │   │   ├── process_failure.rs # the reason a process got no signal
 │   │   ├── process_group.rs  # whose process it is: a systemd unit or a container

@@ -22,28 +22,10 @@
 mark=$1
 part() { printf '%s %s\n' "$mark" "$1"; }
 
-# security_sources: даты загруженных источников исправлений
-security_sources() {
-  fix_targets | while IFS='|' read -r file key rest; do
-    # Имя файла — адрес папки выпуска, «_» и путь списка внутри неё.
-    base=${file%"$(printf %s "$key" | tr / _)"*}
-    changed=
-    for candidate in "${base}InRelease" "${base}Release"; do
-      [ -r "$candidate" ] || continue
-      changed=$(sed -n 's/^Date: //p' "$candidate" | head -n 1)
-      break
-    done
-    if [ -n "$changed" ]; then date -d "$changed" +%s 2>/dev/null || echo '?'; else echo '?'; fi
-  done | sort -u
-}
-
 part manager
 echo "$manager"
 package_upgrades
-if [ "$manager" = apt ]; then
-  part sources
-  security_sources
-fi
+security_sources
 part now
 date +%s
 (
