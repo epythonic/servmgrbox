@@ -64,6 +64,24 @@ function mentions(query: string, texts: readonly (string | null)[]): boolean {
   return needle === "" || texts.some((text) => text?.toLowerCase().includes(needle));
 }
 
+/**
+ * Опубликован ли этот порт сервера. Соседние порты Docker пишет промежутком:
+ * `0.0.0.0:8000-8010->8000-8010/tcp`.
+ */
+function publishes({ ports }: Container, port: number): boolean {
+  return ports.some((text) => {
+    const [, first, last] = /:(\d+)(?:-(\d+))?->/u.exec(text) ?? [];
+    return first !== undefined && Number(first) <= port && port <= Number(last ?? first);
+  });
+}
+
+/** Подходит ли контейнер под поиск; `:8080` ищет опубликованный порт, остальное — часть текста. */
+function found(item: Container, query: string): boolean {
+  const port = /^:(\d+)$/u.exec(query.trim())?.[1];
+  if (port !== undefined) return publishes(item, Number(port));
+  return mentions(query, [item.name, item.image, item.project, item.id, ...item.ports]);
+}
+
 /** Место контейнера в списке: сначала требующие внимания, потом работающие. */
 function rank(container: Container): number {
   if (inTrouble(container)) return 0;
@@ -73,7 +91,7 @@ function rank(container: Container): number {
 /** Контейнеры, подходящие под поиск и отбор, по порядку показа. */
 export function visibleContainers(containers: readonly Container[], query: string, filter: ContainerFilter): Container[] {
   return containers
-    .filter((item) => fits(item, filter) && mentions(query, [item.name, item.image, item.project, item.id]))
+    .filter((item) => fits(item, filter) && found(item, query))
     .sort((left, right) => rank(left) - rank(right) || left.name.localeCompare(right.name));
 }
 

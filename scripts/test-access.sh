@@ -15,7 +15,10 @@ trap 'rm -r "$logs"' EXIT
 
 # run IMAGE SCENARIOS LOG: один файл сценариев на одном образе
 run() {
-  docker run --rm --init --network none --tmpfs /small:size=64k,mode=1777 \
+  # Подключать файловые системы нужно только сценариям диска.
+  local rights=()
+  if [ "$2" = disk ]; then rights=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined); fi
+  docker run --rm --init --network none --tmpfs /small:size=64k,mode=1777 ${rights[@]+"${rights[@]}"} \
     -v "$root/src-tauri/src/scripts:/scripts:ro" \
     -v "$root/scripts/access/$2-scenarios.sh:/scenarios.sh:ro" \
     "$1" sh /scenarios.sh >"$3" 2>&1
@@ -24,12 +27,12 @@ run() {
 # Запуски независимы, поэтому идут одновременно.
 status=0
 pids=
-for scenarios in access reading keys; do
+for scenarios in access reading keys sockets tunnels processes disk power outdated logs; do
   run alpine:3 $scenarios "$logs/$scenarios-alpine" & pids="$pids $!"
   run debian:stable-slim $scenarios "$logs/$scenarios-debian" & pids="$pids $!"
 done
 for pid in $pids; do wait "$pid" || status=1; done
-for name in access-alpine access-debian reading-alpine reading-debian keys-alpine keys-debian; do
+for name in access-alpine access-debian reading-alpine reading-debian keys-alpine keys-debian sockets-alpine sockets-debian tunnels-alpine tunnels-debian processes-alpine processes-debian disk-alpine disk-debian power-alpine power-debian outdated-alpine outdated-debian logs-alpine logs-debian; do
   echo
   echo "== $name"
   cat "$logs/$name"

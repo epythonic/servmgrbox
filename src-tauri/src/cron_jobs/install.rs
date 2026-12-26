@@ -7,11 +7,11 @@ use super::crontab::EditError;
 use crate::cron_failure::{CronFailure, CronReason};
 use crate::models::CronWriteResult;
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
+use crate::server_path::ServerPath;
 use crate::ssh::{
     error_text, is_control_error, sanitize_remote_message, RawOutput, SshClient, COMMAND_TIMEOUT,
 };
 use std::io::Write;
-use std::path::PathBuf;
 use uuid::Uuid;
 
 /// Скрипт установки crontab. Тот же файл запускают сценарии в
@@ -121,10 +121,10 @@ pub(super) fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>
 /// Временный файл, в который загружается новый crontab.
 struct StagedCrontab {
     /// Путь файла на сервере.
-    path: PathBuf,
+    path: ServerPath,
     /// Закрытый каталог в `/tmp`, если файл лежит в нём, а не в домашнем
     /// каталоге. Его надо удалить вместе с файлом.
-    dir: Option<PathBuf>,
+    dir: Option<ServerPath>,
     /// Открытый для записи файл.
     writer: Box<dyn Write>,
 }
@@ -152,7 +152,7 @@ fn stage_crontab(remote: &mut SshRemote<'_>) -> Result<StagedCrontab, String> {
         }
         Err(error) => error,
     };
-    let dir = PathBuf::from(format!("/tmp/.servmgrbox-{}", Uuid::new_v4()));
+    let dir = ServerPath::new(&format!("/tmp/.servmgrbox-{}", Uuid::new_v4()));
     if remote.create_private_dir(&dir).is_err() {
         return Err(home_error);
     }
@@ -224,7 +224,7 @@ pub(super) fn change_user_crontab(
         }
         return Err(not_sent(error));
     }
-    let staging_argument = staging.to_string_lossy().to_string();
+    let staging_argument = staging.text().into_owned();
     // С этого места установка идёт до конца: вызывающий должен получить её
     // настоящий результат, даже если пользователь нажал отмену.
     remote.begin_commit();

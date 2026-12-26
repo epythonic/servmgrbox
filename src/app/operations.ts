@@ -4,7 +4,7 @@
  */
 import { computed, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { legacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import { cancelOperation, operations } from "@/shared/api/operations";
 import { isRemoteCommand, type Operation } from "@/shared/lib/operation-queue";
 import { confirmAction } from "@/shared/ui/confirm";
@@ -17,6 +17,7 @@ export function isTransfer(command: string | undefined): boolean {
 /** Имена операций и серверов и отмена с подтверждением. */
 export function useOperationTexts() {
   const { t } = useI18n();
+  const servers = useServers();
 
   /** Название команды; у сообщения экрана команды нет, а незнакомая команда показана как есть. */
   function nameOf(command: string | undefined): string {
@@ -31,7 +32,7 @@ export function useOperationTexts() {
 
   /** Имя сервера; пустая строка, если операция без сервера или сервер удалён. */
   function serverName(serverId: string | undefined): string {
-    return legacy.value.servers.find((server) => server.id === serverId)?.name ?? "";
+    return servers.find(serverId)?.name ?? "";
   }
 
   /**

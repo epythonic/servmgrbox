@@ -55,6 +55,17 @@ describe("operations", () => {
     expect(operations.value.results).toMatchObject([{ command: "signal_process", outcome: "interrupted", serverId: "a" }]);
   });
 
+  it("tells a failure inside the app in words, and the next command runs", async () => {
+    const { operations, runOperation } = await load();
+    tauri.invoke.mockRejectedValueOnce({ kind: "crashed", message: "The app failed inside the command" });
+    tauri.invoke.mockResolvedValueOnce("done");
+    const broken = runOperation("signal_process", { serverId: "a" });
+    const next = runOperation("signal_process", { serverId: "a" });
+    await expect(broken).rejects.toMatchObject({ kind: "crashed", message: "The app failed inside. What was done is unknown: check the state before you repeat it." });
+    await expect(next).resolves.toBe("done");
+    expect(operations.value.results.map(({ outcome, message }) => [outcome, message?.includes("check the state") ?? false])).toContainEqual(["failed", true]);
+  });
+
   it("puts the progress of a transfer on its operation", async () => {
     const { operations, runOperation, watchTransfers } = await load();
     await watchTransfers();
@@ -86,17 +97,17 @@ describe("operations", () => {
     const { operations, runLocal, setPrompts } = await load();
     const unlock = vi.fn(() => Promise.resolve());
     setPrompts({ unlock, trustHostKey: () => Promise.resolve(false), replaceHostKey: () => Promise.resolve(false) });
-    tauri.invoke.mockRejectedValueOnce({ kind: "masterPasswordRequired", message: "locked" }).mockResolvedValueOnce({ servers: [] });
-    await expect(runLocal("get_state")).resolves.toEqual({ servers: [] });
+    tauri.invoke.mockRejectedValueOnce({ kind: "masterPasswordRequired", message: "locked" }).mockResolvedValueOnce([]);
+    await expect(runLocal("list_servers")).resolves.toEqual([]);
     expect(unlock).toHaveBeenCalledTimes(1);
     expect(operations.value.active).toEqual([]);
-    expect(tauri.invoke).toHaveBeenLastCalledWith("get_state", undefined);
+    expect(tauri.invoke).toHaveBeenLastCalledWith("list_servers", undefined);
   });
 
   it("drops the queue of a server and keeps what the screens report", async () => {
     const { operations, runOperation, dropQueuedOperations, reportOutcome, dismissResult, markResultsSeen } = await load();
     tauri.invoke.mockImplementation(() => new Promise(() => undefined));
-    void runOperation("package_action", { serverId: "a" });
+    void runOperation("run_package_change", { serverId: "a" });
     const upload = runOperation("upload_path", { serverId: "a" });
     dropQueuedOperations("a");
     await expect(upload).rejects.toThrow("Operation cancelled");

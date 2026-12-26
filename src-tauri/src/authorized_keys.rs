@@ -24,6 +24,7 @@ use crate::models::{
     KeyRisk, KeySettings, KeyVerdict, SshdSettings,
 };
 use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote, SFTP_NO_SUCH_FILE};
+use crate::server_path::ServerPath;
 use crate::ssh::{is_control_error, with_client, SshClient};
 use crate::storage::Store;
 use access::{read_access, read_settings, Access};
@@ -32,7 +33,6 @@ use options::{parse_options, KeyOptions};
 use own_key::{connection_key, ConnectionKey};
 use ssh2::ErrorCode;
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 /// Предел размера файла ключей. Тысячи ключей укладываются в него с запасом.
 const AUTHORIZED_KEYS_LIMIT: usize = 1024 * 1024;
@@ -148,7 +148,7 @@ fn describe(file: Option<&[u8]>, rules: &Rules<'_>, own: &ConnectionKey) -> KeyL
 }
 
 /// Путь к каталогу `~/.ssh` и к файлу ключей в нём.
-fn key_file(remote: &mut SshRemote<'_>) -> Result<(PathBuf, PathBuf), String> {
+fn key_file(remote: &mut SshRemote<'_>) -> Result<(ServerPath, ServerPath), String> {
     let ssh_directory = remote.home()?.join(".ssh");
     let path = ssh_directory.join("authorized_keys");
     Ok((ssh_directory, path))
@@ -160,7 +160,7 @@ fn read_key_file(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> {
     let cancellation = client.cancellation_token();
     let mut remote = SshRemote::new(client)?;
     let (_, path) = key_file(&mut remote)?;
-    let shown = path.to_string_lossy().to_string();
+    let shown = path.text().into_owned();
     let refused =
         |detail: &str| KeyFailure::at(KeyReason::Unreadable, shown.clone(), detail).into_error();
     let explain = |error: ssh2::Error| match error.code() {

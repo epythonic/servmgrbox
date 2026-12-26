@@ -7,6 +7,7 @@
 //! Команда запускается не больше одного раза. Если она завершилась ошибкой,
 //! повторять её от root вызывающий не должен, кроме чтения.
 
+use crate::credentials::SecretKind;
 use crate::models::ServerProfile;
 use crate::ssh::{
     command_error, is_control_error, posix_script_command, quote_shell, validate_script_output,
@@ -185,9 +186,7 @@ fn access(
         RootMethod::NeedsPassword => {}
     }
     let password = store
-        .get_secret(&profile.id, "sudo-password")?
-        .map(Zeroizing::new)
-        .filter(|value| !value.is_empty())
+        .get_secret(&profile.id, SecretKind::SudoPassword)?
         .ok_or_else(|| PASSWORD_MISSING.to_string())?;
     let limits = Limits {
         output: Some(64 * 1024),
@@ -239,13 +238,23 @@ pub(crate) fn root_gap(
     if root_method(client)? != RootMethod::NeedsPassword {
         return Ok(None);
     }
+    Ok(root_or_gap(client, profile, store)?.err())
+}
+
+/// Способ запускать команды от root или причина, по которой его нет. Ошибка —
+/// то же, что у `root_gap`.
+pub(crate) fn root_or_gap(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<Result<RootAccess, RootGap>, String> {
     match root_access(client, profile, store) {
-        Ok(_) => Ok(None),
+        Ok(access) => Ok(Ok(access)),
         Err(error) if is_control_error(&error) => Err(error),
         // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-        Err(error) if error == PASSWORD_MISSING => Ok(Some(RootGap::PasswordMissing)),
-        Err(error) if error == PASSWORD_REJECTED => Ok(Some(RootGap::PasswordRejected)),
-        Err(error) => Ok(Some(RootGap::NeedsRoot(error))),
+        Err(error) if error == PASSWORD_MISSING => Ok(Err(RootGap::PasswordMissing)),
+        Err(error) if error == PASSWORD_REJECTED => Ok(Err(RootGap::PasswordRejected)),
+        Err(error) => Ok(Err(RootGap::NeedsRoot(error))),
     }
 }
 
@@ -310,46 +319,6 @@ pub(crate) fn execute_privileged(
     run_as(client, profile, store, true, command, None, COMMAND_TIMEOUT).and_then(successful)
 }
 
-/// Как `execute_privileged`, но терпит долгие паузы в выводе (сборки,
-/// загрузки, обновления пакетов). Отмена по-прежнему прерывает сразу.
-pub(crate) fn execute_privileged_long(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-) -> Result<String, String> {
-    run_as(
-        client,
-        profile,
-        store,
-        true,
-        command,
-        None,
-        LONG_COMMAND_TIMEOUT,
-    )
-    .and_then(successful)
-}
-
-/// Как `execute_privileged`, но сохраняет не больше `max_output_bytes`.
-pub(crate) fn execute_privileged_bounded(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    command: &str,
-    max_output_bytes: usize,
-) -> Result<String, String> {
-    run_as(
-        client,
-        profile,
-        store,
-        true,
-        command,
-        Some(max_output_bytes),
-        COMMAND_TIMEOUT,
-    )
-    .and_then(successful)
-}
-
 /// Команда, которая выполняет POSIX-скрипт из stdin.
 fn script_command(arguments: &[&str]) -> String {
     posix_script_command("env LC_ALL=C sh -s", arguments)
@@ -412,11 +381,6 @@ pub(crate) fn run_root_script(
 
 /// Как `run_root_script`, но на stdin скрипту достаются `data`: так передают
 /// то, чему нельзя быть среди аргументов.
-///
-/// Скрипт стоит во вводе первым. `dd` забирает его побайтно: оболочка или
-/// `head` прочли бы ввод блоками и съели бы начало данных. Текст скрипта в
-/// команду не ставится: оболочка пользователя бывает csh, а она не понимает
-/// перевод строки в кавычках.
 pub(crate) fn run_root_script_with_data(
     client: &mut SshClient,
     profile: &ServerProfile,
@@ -431,6 +395,43 @@ pub(crate) fn run_root_script_with_data(
         idle,
         cancellable: false,
     };
+    execute_script_with_data(client, profile, store, script, arguments, data, limits)
+}
+
+/// То же для работы, которая на сервере дойдёт до конца и без приложения:
+/// отмена операции прекращает ожидание, но не скрипт. Терпит долгие паузы в
+/// выводе.
+pub(crate) fn await_root_script_with_data(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+    arguments: &[&str],
+    data: &[u8],
+) -> Result<ExecOutput, String> {
+    let limits = Limits {
+        output: None,
+        idle: LONG_COMMAND_TIMEOUT,
+        cancellable: true,
+    };
+    execute_script_with_data(client, profile, store, script, arguments, data, limits)
+}
+
+/// Запускает скрипт от root и отдаёт ему `data` на stdin.
+///
+/// Скрипт стоит во вводе первым. `dd` забирает его побайтно: оболочка или
+/// `head` прочли бы ввод блоками и съели бы начало данных. Текст скрипта в
+/// команду не ставится: оболочка пользователя бывает csh, а она не понимает
+/// перевод строки в кавычках.
+fn execute_script_with_data(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+    arguments: &[&str],
+    data: &[u8],
+    limits: Limits,
+) -> Result<ExecOutput, String> {
     let loader = format!(
         "script=$(dd bs=1 count={} 2>/dev/null); eval \"$script\"",
         script.len()
@@ -546,12 +547,11 @@ pub(crate) mod live_tests {
             store
                 .unlock_credentials("master-password-for-tests")
                 .unwrap();
-            let draft = serde_json::from_value(serde_json::json!({
+            let draft = crate::storage::tests::server(serde_json::json!({
                 "name": user, "host": "127.0.0.1", "username": user, "port": 2224,
                 "sudoPassword": sudo_password,
-            }))
-            .unwrap();
-            let profile = store.save_server(&draft).unwrap();
+            }));
+            let profile = crate::storage::tests::save(&store, &draft);
             Self {
                 client,
                 store,

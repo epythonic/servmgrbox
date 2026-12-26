@@ -9,12 +9,12 @@
 use crate::file_failure::{FileFailure, FileReason};
 use crate::models::{LineEnding, RemoteFileContent, RemoteWriteResult};
 use crate::remote_write::{
-    read_remote_bytes, remote_path, replace_file, sha256_hex, Expected, Links, NewFileMode,
-    ReplaceOutcome, SshRemote, Verify,
+    read_remote_bytes, replace_file, sha256_hex, Expected, Links, NewFileMode, ReplaceOutcome,
+    SshRemote, Verify,
 };
+use crate::server_path::ServerPath;
 use crate::ssh::{ensure_not_cancelled, with_client, OPERATION_CANCELLED};
 use crate::storage::Store;
-use std::path::Path;
 
 /// Предел размера файла для редактора: он целиком держится в памяти и в окне.
 const EDITOR_LIMIT_BYTES: usize = 5 * 1024 * 1024;
@@ -63,7 +63,7 @@ fn is_sha256(value: &str) -> bool {
 
 /// Отказ в чтении файла для редактора. Отмена остаётся отменой: её ждёт
 /// очередь операций.
-fn editor_read_failure(error: String, path: &Path) -> String {
+fn editor_read_failure(error: String, path: &ServerPath) -> String {
     match FileFailure::from_error(error, path) {
         failure if failure.reason == FileReason::Cancelled => OPERATION_CANCELLED.to_string(),
         failure => failure.into_error(),
@@ -79,7 +79,7 @@ pub fn read_file(
     path: &str,
     operation_id: Option<&str>,
 ) -> Result<RemoteFileContent, String> {
-    let path = remote_path(path)?;
+    let path = ServerPath::parse(path)?;
     with_client(store, server_id, operation_id, |client, _| {
         client.check_cancelled()?;
         let cancellation = client.cancellation_token();
@@ -130,7 +130,7 @@ pub fn write_file(
 ) -> Result<RemoteWriteResult, String> {
     let bytes = encode_text(content, line_ending);
     if bytes.len() > EDITOR_LIMIT_BYTES {
-        return Err(FileFailure::new(FileReason::TooLarge, Path::new(path)).into_error());
+        return Err(FileFailure::new(FileReason::TooLarge, &ServerPath::new(path)).into_error());
     }
     let expected = match expected_sha256 {
         Some(sum) if is_sha256(sum) => Expected::Sha256(sum.to_ascii_lowercase()),
@@ -138,7 +138,7 @@ pub fn write_file(
         None => Expected::Absent,
     };
     let sum = sha256_hex(&bytes);
-    let path = remote_path(path)?;
+    let path = ServerPath::parse(path)?;
     with_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
@@ -153,7 +153,7 @@ pub fn write_file(
                     ensure_not_cancelled(cancellation.as_ref())?;
                     writer
                         .write_all(chunk)
-                        .map_err(|error| format!("Could not upload {}: {error}", path.display()))?;
+                        .map_err(|error| format!("Could not upload {}: {error}", path))?;
                 }
                 Ok(Verify::Sha256(sum.clone()))
             },

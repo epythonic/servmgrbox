@@ -15,15 +15,16 @@ part() { awk -v name="$1" '/^__SERVMGRBOX_OVERVIEW_V1__/ { on = ($0 == "__SERVMG
 value() { part "$1" | awk -F '\t' -v key="$2" '$1 == key { print $2; exit }'; }
 
 echo "1. the overview"
-sh -s <$O >/tmp/overview 2>/tmp/err
+# Диски дописывает приложение; сам file_systems.sh проверяют disk-scenarios.sh
+{ cat $O; echo patience=1; echo disks_only=yes; cat /scripts/file_systems.sh; } | sh -s >/tmp/overview 2>/tmp/err
 expect "nothing in stderr" "" "$(cat /tmp/err)"
-expect "every section" "profile memory storage images uptime network cpu" \
+expect "every section" "profile memory uptime network cpu disks" \
   "$(sed -n 's/^__SERVMGRBOX_OVERVIEW_V1__//p' /tmp/overview | paste -s -d ' ' -)"
 expect "hostname" "$(hostname)" "$(value profile hostname)"
 expect "kernel" "$(uname -r)" "$(value profile kernel)"
 expect "no placeholder" 0 "$(part profile | grep -ci 'unknown')"
 expect "memory" 1 "$(part memory | grep -c '^MemTotal:')"
-expect "the root disk" 1 "$(part storage | awk '$6 == "/"' | wc -l | tr -d ' ')"
+expect "the root disk" 1 "$(part disks | awk -F '\t' '$1 == "mount" && $6 == "/"' | wc -l | tr -d ' ')"
 expect "uptime is a number" 1 "$(part uptime | sed -n 1p | grep -Ec '^[0-9]+$')"
 expect "two readings of the processor" 2 "$(part cpu | grep -Ec '^(before|after)	[0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9]+')"
 expect "processor cores" 1 "$(value cpu cores | grep -Ec '^[1-9][0-9]*$')"
@@ -121,6 +122,7 @@ UNITS
 A=/scripts/service_access.sh
 U=/scripts/service_units.sh
 D=/scripts/service_details.sh
+J=/scripts/journal_access.sh
 cat > /tmp/files <<'FILES'
 a.service                              enabled         enabled
 c-failed.service                       disabled        enabled
@@ -231,7 +233,7 @@ expect "a process that is gone" "" "$(who)"
 
 echo "5. one service"
 # details ARGS...: выполнить скрипт сведений через stdin; печатает код
-details() { cat $A $D | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
+details() { cat $A $J $D | sh -s -- "$@" >/tmp/out 2>/tmp/err; echo $?; }
 cat > /usr/bin/journalctl <<'FAKE'
 #!/bin/sh
 echo "$*" > /tmp/journal-asked
@@ -241,10 +243,11 @@ FAKE
 chmod 755 /usr/bin/journalctl
 fake_proc
 expect "exit status" 0 "$(details MARK a.service)"
-expect "every part in order" "properties journal access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+expect "every part in order" "properties journal visibility access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
 expect "the name comes after the options" 1 "$(grep -c -- '-- a.service$' /tmp/asked)"
 expect "the time is asked as a number" 1 "$(grep -c -- '--timestamp=unix' /tmp/asked)"
 expect "the journal of this service" 1 "$(grep -c -- '-u a.service -n 60' /tmp/journal-asked)"
+expect "root sees the whole journal" full "$(section visibility)"
 expect "a line of the journal" 1 "$(section journal | grep -c 'Started a.service')"
 touch /tmp/old
 expect "a systemd that cannot give the time as a number" 0 "$(details MARK a.service)"
@@ -253,7 +256,7 @@ expect "and still answers" 1 "$(section properties | grep -c '^Id=a.service$')"
 rm /tmp/old
 touch /tmp/nojournal
 expect "a journal that cannot be read" 0 "$(details MARK a.service)"
-expect "is an empty part, not an error" "properties journal access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
+expect "is an empty part, not an error" "properties journal visibility access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"
 rm /tmp/nojournal /usr/bin/journalctl
 expect "a server without journalctl" 0 "$(details MARK a.service)"
 expect "has no journal part" "properties access end" "$(sed -n 's/^MARK //p' /tmp/out | paste -s -d ' ' -)"

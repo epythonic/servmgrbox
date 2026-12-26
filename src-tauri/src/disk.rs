@@ -1,356 +1,231 @@
+//! Раздел «Место на диске»: какие диски есть, что на них занимает место и
+//! сколько его у контейнеров.
+//!
+//! Список дисков дешёвый и читается по соединению экранов. Обход папок нагружает
+//! диск, поэтому его начинает пользователь, и идёт он по второму соединению.
+//! Ничего на сервере раздел не меняет.
+
+mod containers;
+mod parse;
+
+use crate::file_systems;
 use crate::models::{
-    DiskExplorerSnapshot, DiskMount, DockerDiskUsage, LargestDirectory, LargestFile,
+    DiskMeasurement, FileSystem, MeasureGap, MeasureOutcome, RightsGap, ServerProfile,
 };
-use crate::ssh::{with_client, COMMAND_TIMEOUT};
+use crate::script_output::{new_mark, over_stdin};
+use crate::ssh::{
+    is_control_error, with_client, with_long_work_client, LiveStep, SshClient, OPERATION_CANCELLED,
+};
 use crate::storage::Store;
-use std::collections::HashMap;
-use std::time::Duration;
+use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
-const DISK_SECTION_MARKER: &str = "__SERVMGRBOX_DISK_V1__";
-/// Disk scans are verbose by nature, but the bounded script keeps the real
-/// output far below this; the cap only stops a misbehaving host from growing
-/// buffers without end.
-const MAX_DISK_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-/// The script's own global deadline is 120 seconds, so this must be longer to
-/// let the deadline (not the SSH idle timer) end a stalled scan gracefully.
-const DISK_SCAN_IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+pub(crate) use containers::usage as container_usage;
 
-// One self-contained POSIX shell script gathers mounts, inode pressure,
-// largest files, largest directories, and Docker disk usage in a single SSH
-// round trip. Sections are framed by unique markers parsed in Rust.
-//
-// Design constraints:
-// - Depth-limited `find` and filesystem-bound `du` keep huge servers bounded;
-//   per-command `timeout` plus a global deadline stop one slow subtree from
-//   wedging the scan.
-// - GNU `find -printf` is used when available; BusyBox falls back to batched
-//   `ls -dn` (no modified times).
-// - `du` depth flags differ across implementations, so directory depth is
-//   limited after the fact in awk — du must walk everything anyway.
-const DISK_SCAN_SCRIPT: &str = r#"marker() { printf '\n__SERVMGRBOX_DISK_V1__%s\n' "$1"; }
-guard=''
-command -v timeout >/dev/null 2>&1 && guard='timeout 25'
-deadline=$(( $(date +%s 2>/dev/null || echo 0) + 120 ))
+/// Скрипт обхода вместе с опросом удалённых файлов; их же проверяют сценарии в
+/// `scripts/access/`.
+const MEASURE_SCRIPT: &str = concat!(
+    include_str!("scripts/disk_measure.sh"),
+    include_str!("scripts/disk_held_files.sh")
+);
+/// Предел списка дисков.
+const LIST_LIMIT: usize = 1024 * 1024;
+/// Сколько секунд ждать одну сетевую файловую систему.
+const PATIENCE: u8 = 3;
+/// Предел ответа обхода: пять тысяч записей с длинными путями.
+const MEASURE_LIMIT: usize = 64 * 1024 * 1024;
+/// Срок обхода на сервере.
+const WALK_LIMIT: Duration = Duration::from_secs(600);
+/// Сколько сверх срока ждать конец ответа: за обходом идёт опрос процессов.
+const ANSWER_MARGIN: Duration = Duration::from_secs(90);
+/// Сколько ждать, что обход прекратится, после просьбы об этом.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+/// Самая мелкая запись, которую показывать, килобайт.
+const SMALLEST: u64 = 1024;
+/// Во сколько раз запись может быть меньше ожидаемого размера папки. Занято на
+/// диске бывает намного больше, чем лежит в папке, поэтому запас большой, а длину
+/// списка ограничивает сам скрипт.
+const FINEST_SHARE: u64 = 100_000;
 
-marker mounts
-df -Pk 2>/dev/null || df -kP 2>/dev/null || true
-
-marker inodes
-# Inodes are only meaningful on local filesystems; skip virtual/special mounts.
-for dev in $(df -Pk 2>/dev/null | awk 'NR>1 && $1 !~ /^(tmpfs|devtmpfs|overlay|squashfs|proc|sysfs|devpts|mqueue|debugfs|configfs|binfmt_misc|nsfs|cgroup|pstore|bpf|tracefs|securityfs|hugetlbfs|ramfs|autofs|efivarfs|fusectl)/ {print $1}'); do
-  df -i -P "$dev" 2>/dev/null | awk -v dev="$dev" 'NR==2 && $1 == dev {m=$6; for(i=7;i<=NF;i++) m=m" " $i; printf "inode\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $5, m}'
-done
-
-marker largest_files
-if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then
-  for root in /var /opt /srv /home /usr/local /root; do
-    now=$(date +%s 2>/dev/null || echo 0)
-    [ "$deadline" -gt 0 ] && [ "$now" -ge "$deadline" ] && break
-    [ -d "$root" ] || continue
-    $guard find "$root" -xdev -maxdepth 4 -type f -printf '%s\t%T@\t%p\n' 2>/dev/null || true
-  done | sort -rn | head -n 80
-else
-  # No GNU find: batched ls is slower but portable. Modified times are omitted.
-  for root in /var /opt /srv /home /usr/local /root; do
-    now=$(date +%s 2>/dev/null || echo 0)
-    [ "$deadline" -gt 0 ] && [ "$now" -ge "$deadline" ] && break
-    [ -d "$root" ] || continue
-    $guard find "$root" -xdev -maxdepth 4 -type f -exec ls -dn {} + 2>/dev/null | awk '{name=""; for(i=9;i<=NF;i++) name=name (name?" ":"")$i; if(name!="") printf "%s\t0\t%s\n", $5, name}' || true
-  done | sort -rn | head -n 80
-fi
-
-marker largest_dirs
-for root in /var /opt /srv /home /usr/local /tmp; do
-  now=$(date +%s 2>/dev/null || echo 0)
-  [ "$deadline" -gt 0 ] && [ "$now" -ge "$deadline" ] && break
-  [ -d "$root" ] || continue
-  # Depth is limited here (not via du flags) because every implementation of
-  # du walks the whole tree regardless; printing fewer lines keeps it bounded.
-  $guard du -xk "$root" 2>/dev/null | awk -v base="$root" '
-    {
-      i = index($0, "\t")
-      if (!i) next
-      size = substr($0, 1, i - 1) + 0
-      path = substr($0, i + 1)
-      if (substr(path, 1, length(base)) != base) next
-      rest = substr(path, length(base) + 1)
-      n = 0
-      for (j = 1; j <= length(rest); j++) if (substr(rest, j, 1) == "/") n++
-      if (n <= 3 && size >= 10240) print size "\t" path
-    }' || true
-done | sort -rn | head -n 80
-
-marker docker_usage
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  $guard docker system df --format '{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}' 2>/dev/null || true
-fi
-exit 0"#;
-
-// Depth below /var/log is limited after the fact for the same reason as the
-// main scan: every du implementation walks the whole tree anyway.
-const VARLOG_SCRIPT: &str = r#"guard=''
-command -v timeout >/dev/null 2>&1 && guard='timeout 20'
-$guard du -xk /var/log 2>/dev/null | awk '
-  {
-    i = index($0, "\t")
-    if (!i) next
-    size = substr($0, 1, i - 1) + 0
-    path = substr($0, i + 1)
-    n = -1
-    for (j = 2; j <= length(path); j++) if (substr(path, j, 1) == "/") n++
-    if (path == "/var/log" || (n >= 0 && n <= 2)) print size "\t" path
-  }' | sort -rn | head -n 40
-exit 0"#;
-
-pub fn disk_snapshot(
+/// Файловые системы сервера. Root не нужен.
+pub(crate) fn list(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<DiskExplorerSnapshot, String> {
+) -> Result<Vec<FileSystem>, String> {
     with_client(store, server_id, operation_id, |client, _| {
-        client.check_cancelled()?;
-        let output = client.exec_posix_script_bounded_with_timeout(
-            DISK_SCAN_SCRIPT,
+        let output = client.exec_posix_script_bounded(
+            &file_systems::script(PATIENCE, false),
             &[],
-            MAX_DISK_OUTPUT_BYTES,
-            DISK_SCAN_IDLE_TIMEOUT,
+            LIST_LIMIT,
         )?;
-        Ok(parse_disk_scan(&output))
-    })
-}
-
-pub fn varlog_usage(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<LargestDirectory>, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        client.check_cancelled()?;
-        let output = client.exec_posix_script_bounded_with_timeout(
-            VARLOG_SCRIPT,
-            &[],
-            128 * 1024,
-            COMMAND_TIMEOUT,
-        )?;
-        Ok(parse_size_lines(&output)
-            .into_iter()
-            .map(|(path, size)| LargestDirectory {
-                depth: path_depth(&path),
-                path,
-                size_bytes: size,
-            })
-            .collect())
-    })
-}
-
-fn parse_disk_scan(text: &str) -> DiskExplorerSnapshot {
-    let sections = parse_marker_sections(text);
-    let mut snapshot = DiskExplorerSnapshot {
-        mounts: parse_mounts(section(&sections, "mounts"), section(&sections, "inodes")),
-        largest_files: parse_largest_files(section(&sections, "largest_files")),
-        largest_dirs: parse_size_lines(section(&sections, "largest_dirs"))
-            .into_iter()
-            .map(|(path, size_bytes)| LargestDirectory {
-                depth: path_depth(&path),
-                path,
-                size_bytes,
-            })
-            .collect(),
-        docker_usage: parse_docker_usage(section(&sections, "docker_usage")),
-    };
-    snapshot.largest_dirs.truncate(60);
-    snapshot.largest_files.truncate(60);
-    snapshot.mounts.truncate(24);
-    snapshot
-}
-
-fn parse_marker_sections(output: &str) -> HashMap<String, String> {
-    let mut sections = HashMap::new();
-    let mut current: Option<String> = None;
-    for line in output.lines() {
-        if let Some(name) = line.strip_prefix(DISK_SECTION_MARKER) {
-            current = Some(name.trim().to_string());
-            sections
-                .entry(name.trim().to_string())
-                .or_insert_with(String::new);
-        } else if let Some(name) = current.as_ref() {
-            let value = sections.entry(name.clone()).or_insert_with(String::new);
-            value.push_str(line);
-            value.push('\n');
+        let found = file_systems::parse(&output.lines().collect::<Vec<_>>());
+        if found.is_empty() {
+            return Err("The server did not report its file systems".to_string());
         }
+        Ok(found)
+    })
+}
+
+/// Обходит папку и называет самое большое в ней. `expected_bytes` — сколько в ней
+/// примерно занято: от этого зависит, что считать мелким. Отмена операции
+/// останавливает обход на сервере.
+pub(crate) fn measure(
+    store: &Store,
+    server_id: &str,
+    folder: &str,
+    expected_bytes: u64,
+    operation_id: Option<&str>,
+) -> Result<MeasureOutcome, String> {
+    if !folder.starts_with('/') || folder.contains(['\n', '\r', '\0']) {
+        return Err("The folder must be an absolute path on one line".to_string());
     }
-    sections
-}
-
-fn section<'a>(sections: &'a HashMap<String, String>, name: &str) -> &'a str {
-    sections.get(name).map(String::as_str).unwrap_or_default()
-}
-
-fn parse_mounts(df_text: &str, inode_text: &str) -> Vec<DiskMount> {
-    let mut mounts: Vec<DiskMount> = df_text
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() < 6 {
-                return None;
-            }
-            let total = fields[1].parse::<u64>().ok()? * 1024;
-            if total == 0 {
-                return None;
-            }
-            Some(DiskMount {
-                filesystem: fields[0].to_string(),
-                mount: fields[5..].join(" "),
-                total_bytes: total,
-                used_bytes: fields[2].parse::<u64>().ok()? * 1024,
-                available_bytes: fields[3].parse::<u64>().ok()? * 1024,
-                percent: fields[4].trim_end_matches('%').parse().unwrap_or(0.0),
-                ..DiskMount::default()
-            })
+    with_long_work_client(store, server_id, operation_id, |client, profile| {
+        let (mark, spelled) = (new_mark(), spelled(folder));
+        let floor = (expected_bytes / 1024 / FINEST_SHARE).max(SMALLEST);
+        let work = format!("{folder}\n{spelled}\n{floor}\n{}", WALK_LIMIT.as_secs());
+        let (command, input) = over_stdin(MEASURE_SCRIPT, &work, &mark);
+        let Launch {
+            gap,
+            command,
+            input,
+        } = with_best_rights(client, profile, store, command, input)?;
+        let output = follow(client, &command, &input, &mark)?;
+        Ok(match parse::measurement(&output, &mark, folder, &spelled) {
+            Some(measured) => MeasureOutcome::Measured {
+                measurement: Box::new(DiskMeasurement { gap, ..measured }),
+            },
+            None => MeasureOutcome::NoFolder,
         })
-        .collect();
-    // Merge per-device inode figures onto matching (filesystem, mount) rows.
-    for line in inode_text.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 6 || fields[0] != "inode" {
-            continue;
+    })
+}
+
+/// Папка в необычном написании: к пути дописаны `/.` и `//.` в случайном порядке.
+/// du повторяет его в каждой строке, а имя файла угадать его не может.
+fn spelled(folder: &str) -> String {
+    let chance = uuid::Uuid::new_v4().as_u128();
+    let mut text = folder.trim_end_matches('/').to_string();
+    for bit in 0..40 {
+        text.push_str(if chance >> bit & 1 == 1 { "//." } else { "/." });
+    }
+    text
+}
+
+/// Готовая к запуску команда обхода.
+struct Launch {
+    /// Почему она идёт без root.
+    gap: Option<MeasureGap>,
+    command: String,
+    /// Ввод; с sudo в нём стоит пароль.
+    input: Zeroizing<Vec<u8>>,
+}
+
+/// Та же команда от root, если он доступен без вопросов; иначе от пользователя
+/// соединения. Пароль проверяется один раз, до обхода.
+fn with_best_rights(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    command: String,
+    input: Vec<u8>,
+) -> Result<Launch, String> {
+    let (reason, detail) = match root_access(client, profile, store) {
+        Ok(access) => {
+            let (command, input) = access.wrap(&command, Some(&input));
+            return Ok(Launch {
+                gap: None,
+                command,
+                input: input.unwrap_or_default(),
+            });
         }
-        let filesystem = fields[1];
-        let inode_total = fields[2].parse::<u64>().ok();
-        let inode_used = fields[3].parse::<u64>().ok();
-        let inode_percent = fields[4].trim_end_matches('%').parse::<f64>().ok();
-        let mount = fields[5..].join(" ");
-        if let Some(entry) = mounts
-            .iter_mut()
-            .find(|entry| entry.filesystem == filesystem && entry.mount == mount)
+        Err(error) if is_control_error(&error) => return Err(error),
+        Err(error) if error == PASSWORD_MISSING => (RightsGap::PasswordMissing, String::new()),
+        Err(error) if error == PASSWORD_REJECTED => (RightsGap::PasswordRejected, String::new()),
+        Err(error) => (RightsGap::NeedsRoot, error),
+    };
+    Ok(Launch {
+        gap: Some(MeasureGap { reason, detail }),
+        command,
+        input: Zeroizing::new(input),
+    })
+}
+
+/// Ведёт обход до конца ответа. При отмене просит скрипт остановиться и ждёт его
+/// последнего слова: только тогда ясно, что диск больше не читают.
+fn follow(
+    client: &mut SshClient,
+    command: &str,
+    input: &[u8],
+    mark: &str,
+) -> Result<String, String> {
+    let cancelled = client.cancellation_token();
+    let is_cancelled = || {
+        cancelled
+            .as_ref()
+            .is_some_and(|token| token.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    client.check_cancelled()?;
+    let channel = client.open_channel()?;
+    let end = format!("\n{mark} end\n");
+    let (mut output, mut complaint) = (Vec::new(), Vec::new());
+    let started = Instant::now();
+    let mut stopping: Option<Instant> = None;
+    let mut late = false;
+    client.exec_live(channel, command, input, |printed, said| {
+        output.extend_from_slice(printed);
+        if complaint.len() < 4096 {
+            complaint.extend_from_slice(said);
+        }
+        if output.ends_with(end.as_bytes()) || output.len() > MEASURE_LIMIT {
+            return LiveStep::Finish;
+        }
+        if started.elapsed() > WALK_LIMIT + ANSWER_MARGIN
+            || stopping.is_some_and(|since| since.elapsed() > STOP_PATIENCE)
         {
-            entry.inode_total = inode_total;
-            entry.inode_used = inode_used;
-            entry.inode_percent = inode_percent;
+            late = true;
+            return LiveStep::Finish;
         }
-    }
-    // Most useful first: fullest local filesystems lead the overview.
-    mounts.sort_by(|left, right| right.percent.total_cmp(&left.percent));
-    mounts
-}
-
-fn parse_largest_files(text: &str) -> Vec<LargestFile> {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let size_bytes = fields.next()?.parse::<u64>().ok()?;
-            let modified_raw = fields.next()?.trim();
-            // GNU find %T@ carries fractional seconds; a plain integer parse
-            // fails on that, so take the part before the decimal point.
-            let modified_at = modified_raw
-                .split('.')
-                .next()
-                .and_then(|value| value.parse::<i64>().ok())
-                .filter(|value| *value > 0);
-            let path = fields.next()?.trim().to_string();
-            if path.is_empty() {
-                return None;
-            }
-            Some(LargestFile {
-                path,
-                size_bytes,
-                modified_at,
-            })
-        })
-        .collect()
-}
-
-fn parse_size_lines(text: &str) -> Vec<(String, u64)> {
-    let mut entries: Vec<(String, u64)> = text
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(2, '\t');
-            let size_bytes = fields.next()?.parse::<u64>().ok()?;
-            let path = fields.next()?.trim().to_string();
-            if path.is_empty() {
-                return None;
-            }
-            Some((path, size_bytes * 1024))
-        })
-        .collect();
-    entries.dedup_by(|a, b| a.0 == b.0);
-    entries
-}
-
-fn path_depth(path: &str) -> u32 {
-    path.split('/').filter(|part| !part.is_empty()).count() as u32
-}
-
-fn parse_docker_usage(text: &str) -> Option<DockerDiskUsage> {
-    let mut usage = DockerDiskUsage::default();
-    let mut found = false;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 5 {
-            continue;
+        if stopping.is_none() && is_cancelled() {
+            stopping = Some(Instant::now());
+            return LiveStep::Send(b"stop\n");
         }
-        let size = parse_docker_size(fields[3]);
-        let reclaimable = parse_docker_size(fields[4]);
-        match fields[0] {
-            "Images" => usage.images_bytes = size,
-            "Containers" => usage.containers_bytes = size,
-            "Local Volumes" => usage.volumes_bytes = size,
-            "Build Cache" => usage.build_cache_bytes = size,
-            _ => usage.other_bytes += size,
-        }
-        usage.reclaimable_bytes += reclaimable;
-        found = true;
+        LiveStep::Wait
+    })?;
+    if is_cancelled() {
+        return Err(OPERATION_CANCELLED.to_string());
     }
-    if !found {
-        return None;
+    if output.ends_with(end.as_bytes()) {
+        return Ok(String::from_utf8_lossy(&output).into_owned());
     }
-    usage.total_bytes = usage.images_bytes
-        + usage.containers_bytes
-        + usage.volumes_bytes
-        + usage.build_cache_bytes
-        + usage.other_bytes;
-    usage.reclaimable_bytes = usage.reclaimable_bytes.min(usage.total_bytes);
-    Some(usage)
+    let complaint = String::from_utf8_lossy(&complaint);
+    Err(if output.len() > MEASURE_LIMIT {
+        "The answer of the server is too large".to_string()
+    } else if late {
+        "The server did not finish measuring in time".to_string()
+    } else if complaint.trim().is_empty() {
+        "The server ended the measuring without an answer".to_string()
+    } else {
+        complaint.trim().to_string()
+    })
 }
 
-/// Parses Docker's human size strings ("897B", "12.34kB", "1.5GB", and
-/// reclaimable values that carry a percentage suffix like "208.4MB (45%)").
-/// Docker's units.HumanSize uses decimal (1000-based) multipliers; a space
-/// before the unit is tolerated just in case.
-fn parse_docker_size(value: &str) -> u64 {
-    let value = value.trim();
-    let split = value
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii_digit() && *character != '.')
-        .map(|(index, _)| index)
-        .unwrap_or(value.len());
-    let (number, unit) = value.split_at(split);
-    let number: f64 = number.parse().unwrap_or(0.0);
-    // Only the alphabetic unit prefix matters; anything after it (for example
-    // "MB (8%)") is decoration.
-    let multiplier = match unit
-        .trim_start()
-        .chars()
-        .take_while(|character| character.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" => 1.0,
-        "b" => 1.0,
-        "k" | "kb" => 1e3,
-        "m" | "mb" => 1e6,
-        "g" | "gb" => 1e9,
-        "t" | "tb" => 1e12,
-        "p" | "pb" => 1e15,
-        "e" | "eb" => 1e18,
-        // Fallback for unexpected binary-style suffixes.
-        "ki" | "kib" => 1024.0,
-        "mi" | "mib" => 1024.0 * 1024.0,
-        "gi" | "gib" => 1024.0 * 1024.0 * 1024.0,
-        "ti" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        _ => 1.0,
-    };
-    (number * multiplier).round() as u64
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Написание папки каждый раз новое, ведёт в неё же и для корня не теряет
+    /// первой черты.
+    #[test]
+    fn a_folder_is_spelled_anew_every_time() {
+        let (one, other) = (spelled("/srv/data/"), spelled("/srv/data"));
+        assert_ne!(one, other);
+        assert!(one.starts_with("/srv/data/") && one.ends_with("/."));
+        assert_eq!(one["/srv/data".len()..].replace(['/', '.'], ""), "");
+        assert_eq!(one.matches('.').count(), 40);
+        assert!(spelled("/").starts_with('/'));
+    }
 }
+
+#[cfg(test)]
+mod live_tests;

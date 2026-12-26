@@ -1,17 +1,18 @@
 <!--
   Файловые системы: смонтированная в «/» и до пяти самых заполненных остальных.
-  Занятая больше чем на 90 % выделена, и не только цветом: рядом стоит подпись.
+  Занятая больше чем на 90 % и молчащая выделены, и не только цветом: рядом стоит подпись.
 -->
 <script setup lang="ts">
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
-import type { DiskUsage } from "@/shared/api/models";
+import type { FileSystem } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
+import { fullPercent } from "@/shared/lib/file-systems";
 import MeterBar from "@/shared/ui/MeterBar.vue";
 import PanelBox from "@/shared/ui/PanelBox.vue";
-import { fullDiskPercent, pickDisks } from "./metrics";
+import { pickDisks } from "./metrics";
 
-const { disks } = defineProps<{ disks: readonly DiskUsage[] }>();
+const { disks } = defineProps<{ disks: readonly FileSystem[] }>();
 const emit = defineEmits<{
   /** Пользователь просит раздел «Место на диске»; его открывает каркас. */
   more: [];
@@ -29,12 +30,19 @@ const rows = computed(() => [...(shown.value.root ? [shown.value.root] : []), ..
       <button type="button" class="link" data-overview="open-disk" @click="emit('more')">{{ t("overview.disks.more") }}</button>
     </template>
     <ul v-if="rows.length" class="rows">
-      <li v-for="disk in rows" :key="disk.mount" :class="{ full: disk.percent > fullDiskPercent }" :data-overview-disk="disk.mount">
+      <li v-for="disk in rows" :key="disk.mount" :data-overview-disk="disk.mount">
         <span class="mount">{{ disk.mount }}</span>
-        <strong>{{ format.percent(disk.percent) }}</strong>
-        <MeterBar :share="disk.percent / 100" :tone="disk.percent > fullDiskPercent ? 'warn' : 'normal'" :label="t('overview.disk.meter', { mount: disk.mount })" />
-        <span class="amount">{{ t("overview.usedOf", { used: format.bytes(disk.usedBytes), total: format.bytes(disk.totalBytes) }) }} · {{ disk.filesystem }}</span>
-        <span v-if="disk.percent > fullDiskPercent" class="warning" data-overview="disk-warning">{{ t("overview.disk.nearlyFull", { percent: format.percent(fullDiskPercent) }) }}</span>
+        <template v-if="disk.space">
+          <strong>{{ format.percent(disk.space.percent) }}</strong>
+          <MeterBar :share="disk.space.percent / 100" :tone="disk.space.percent > fullPercent ? 'warn' : 'normal'" :label="t('overview.disk.meter', { mount: disk.mount })" />
+          <span class="amount">{{ t("overview.usedOf", { used: format.bytes(disk.space.usedBytes), total: format.bytes(disk.space.totalBytes) }) }} · {{ disk.source }}</span>
+          <span v-if="disk.space.percent > fullPercent" class="warning" data-overview="disk-warning">{{ t("overview.disk.nearlyFull", { percent: format.percent(fullPercent) }) }}</span>
+        </template>
+        <template v-else>
+          <span class="amount">{{ disk.source }}</span>
+          <span v-if="disk.silent" class="warning" data-overview="disk-silent">{{ t("overview.disk.silent") }}</span>
+          <span v-else class="amount">{{ t("overview.disk.noSize") }}</span>
+        </template>
       </li>
     </ul>
     <p v-else class="empty">{{ t("overview.disks.empty") }}</p>

@@ -1,14 +1,15 @@
+use crate::credentials::SecretKind;
+use crate::dial::{dial, note_login, was_rejected_recently, DialFailure, Entry, Route};
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
 use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
+use crate::server_files::ServerFiles;
 use crate::storage::Store;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use socket2::{Domain, Protocol, Socket, Type};
-use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, MethodType, Prompt, Session, Sftp};
+use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, MethodType, Prompt, Session};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -16,14 +17,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-/// Из какого промежутка берётся случайный порт этого компьютера: он отведён для
-/// временных портов (RFC 6335).
-const RANDOM_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
-/// Сколько случайных портов пробовать, если они заняты.
-const RANDOM_PORT_TRIES: u32 = 10;
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
 /// Таймаут простоя для действительно долгих операций: пересборки Compose,
@@ -68,6 +62,30 @@ pub(crate) const FIREWALL_FAILED: &str = "FIREWALL_FAILED:";
 /// Пометка отказа в чтении или изменении учётных записей и групп
 /// (`account_failure::AccountFailure`).
 pub(crate) const ACCOUNT_FAILED: &str = "ACCOUNT_FAILED:";
+/// Пометка отказа в чтении или изменении пакетов
+/// (`package_failure::PackageFailure`).
+pub(crate) const PACKAGE_FAILED: &str = "PACKAGE_FAILED:";
+/// Пометка отказа туннеля (`tunnel_failure::TunnelFailure`).
+pub(crate) const TUNNEL_FAILED: &str = "TUNNEL_FAILED:";
+/// Пометка отказа сохранить или запустить команду пользователя
+/// (`command_failure::CommandFailure`).
+pub(crate) const COMMAND_FAILED: &str = "COMMAND_FAILED:";
+/// Пометка отказа в действии с процессом (`process_failure::ProcessFailure`).
+pub(crate) const PROCESS_FAILED: &str = "PROCESS_FAILED:";
+/// Пометка отказа в перезагрузке или выключении (`power_failure::PowerFailure`).
+pub(crate) const POWER_FAILED: &str = "POWER_FAILED:";
+/// Пометка отказа в очистке (`cleanup_failure::CleanupFailure`).
+pub(crate) const CLEANUP_FAILED: &str = "CLEANUP_FAILED:";
+/// Пометка отказа в изменении автоматических обновлений (`security_failure.rs`).
+pub(crate) const SECURITY_FAILED: &str = "SECURITY_FAILED:";
+/// Начало ошибки о терминале; дальше идёт JSON `TerminalFailure`.
+pub(crate) const TERMINAL_FAILED: &str = "TERMINAL_FAILED:";
+/// Начало ошибки о журнале; дальше идёт JSON `LogFailure`.
+pub(crate) const LOG_FAILED: &str = "LOG_FAILED:";
+/// Начало ошибки о сохранении сервера; дальше идёт JSON `ServerFailure`.
+pub(crate) const SERVER_FAILED: &str = "SERVER_FAILED:";
+/// Начало ошибки о хранилище паролей; дальше идёт JSON `CredentialFailure`.
+pub(crate) const CREDENTIAL_FAILED: &str = "CREDENTIAL_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -86,10 +104,15 @@ pub(crate) enum ConnectionStep {
     Unreachable,
     /// Соединение есть, но обмен ключами SSH не состоялся или прервался вход.
     Handshake,
+    /// Сервер закрыл соединение до приветствия вскоре после отклонённого входа:
+    /// вероятно, на время он не принимает соединений с этого адреса.
+    Penalized,
     /// Сервер отклонил вход.
     Authentication,
     /// Файл ключа не прочитан или не расшифрован; до сервера дело не дошло.
     PrivateKey,
+    /// В настройках сервера нет ни пароля, ни файла ключа: входить нечем.
+    NoSecret,
 }
 
 /// Причина, по которой не удалось подключиться. Интерфейс называет её на своём
@@ -122,11 +145,18 @@ impl ConnectionFailure {
                 format!("Could not reach {}", profile.host)
             }
             ConnectionStep::Handshake => format!("SSH handshake with {} failed", profile.host),
+            ConnectionStep::Penalized => format!(
+                "{} closes connections at once, probably because of the logins it rejected",
+                profile.host
+            ),
             ConnectionStep::Authentication => {
                 format!("Authentication was rejected by {}", profile.name)
             }
             ConnectionStep::PrivateKey => {
                 format!("The SSH private key for {} could not be used", profile.name)
+            }
+            ConnectionStep::NoSecret => {
+                format!("No password or private key is stored for {}", profile.name)
             }
         };
         let message = if detail.is_empty() {
@@ -179,6 +209,25 @@ fn connect_step(kind: ErrorKind) -> Option<ConnectionStep> {
     }
 }
 
+/// Шаг сбоя рукопожатия. Соединение, закрытое вскоре после отклонённого входа,
+/// объясняется им: сам сервер причины не называет. Так ведут себя и
+/// `PerSourcePenalties` в OpenSSH 9.8 и новее, и `fail2ban`.
+fn handshake_failure_step(code: ErrorCode, rejected_recently: bool) -> ConnectionStep {
+    // Коды из `libssh2.h`: нет приветствия, соединение закрыто при записи и чтении.
+    const BANNER_RECV: i32 = -2;
+    const SOCKET_SEND: i32 = -7;
+    const SOCKET_DISCONNECT: i32 = -13;
+    const SOCKET_RECV: i32 = -43;
+    match code {
+        ErrorCode::Session(BANNER_RECV | SOCKET_SEND | SOCKET_DISCONNECT | SOCKET_RECV)
+            if rejected_recently =>
+        {
+            ConnectionStep::Penalized
+        }
+        _ => ConnectionStep::Handshake,
+    }
+}
+
 /// Шаг сбоя входа по коду libssh2: файл ключа не прочитан или не расшифрован,
 /// сервер замолчал, соединение оборвалось; всё остальное — отказ сервера.
 ///
@@ -208,8 +257,11 @@ fn login_failure_step(code: ErrorCode) -> ConnectionStep {
 pub(crate) enum ConnectionUse {
     /// Чтения и короткие действия экранов.
     Screens,
-    /// Передача файлов, пакеты, Compose, загрузка образа, произвольные команды.
+    /// Передача файлов, пакеты, Compose, загрузка образа, файрвол.
     LongWork,
+    /// Сохранённые команды: `tail -f` работает, пока его не остановят, и держал
+    /// бы на общем соединении, например, запрет в файрволе.
+    Commands,
 }
 
 /// Соединение из кэша и профиль, с которым оно открыто.
@@ -234,7 +286,8 @@ impl<C> ConnectionCache<C> {
 
     /// Соединение сервера для этого назначения, если оно открыто с тем же
     /// профилем. Соединение с прежним профилем из кэша убирается: адрес или
-    /// вход изменились.
+    /// вход изменились. Убирается и то, работа с которым оборвалась паникой: в
+    /// каком оно состоянии, неизвестно.
     fn reusable(
         &mut self,
         server_id: &str,
@@ -245,7 +298,7 @@ impl<C> ConnectionCache<C> {
         if self
             .entries
             .get(&slot)
-            .is_some_and(|cached| cached.profile_key != profile_key)
+            .is_some_and(|cached| cached.profile_key != profile_key || cached.client.is_poisoned())
         {
             self.entries.remove(&slot);
         }
@@ -288,19 +341,15 @@ impl<C> ConnectionCache<C> {
 
     /// Забирает из кэша все соединения сервера.
     fn take_server(&mut self, server_id: &str) -> Vec<Arc<Mutex<C>>> {
-        [ConnectionUse::Screens, ConnectionUse::LongWork]
-            .into_iter()
-            .filter_map(|purpose| self.entries.remove(&(server_id.to_string(), purpose)))
-            .map(|cached| cached.client)
-            .collect()
-    }
-
-    /// Забирает из кэша все соединения.
-    fn take_all(&mut self) -> Vec<Arc<Mutex<C>>> {
-        self.entries
-            .drain()
-            .map(|(_, cached)| cached.client)
-            .collect()
+        [
+            ConnectionUse::Screens,
+            ConnectionUse::LongWork,
+            ConnectionUse::Commands,
+        ]
+        .into_iter()
+        .filter_map(|purpose| self.entries.remove(&(server_id.to_string(), purpose)))
+        .map(|cached| cached.client)
+        .collect()
     }
 }
 
@@ -357,6 +406,9 @@ pub(crate) struct ContainerRuntime {
 
 pub struct SshClient {
     session: Session,
+    /// Адрес, с которым соединён этот компьютер: сервера или первого из
+    /// промежуточных.
+    address: SocketAddr,
     cancellation: Option<Arc<AtomicBool>>,
     capabilities: Option<ServerCapabilities>,
     /// Docker или Podman и права, с которыми он доступен.
@@ -376,27 +428,25 @@ impl SshClient {
         store: &Store,
     ) -> Result<Self, String> {
         let mut visited = Vec::new();
-        Self::connect_profile(
-            profile,
-            cancellation,
-            store,
-            &mut visited,
-            SourcePort::System,
-        )
+        Self::connect_profile(profile, cancellation, store, &mut visited, Entry::Fresh)
     }
 
-    /// Подключается со случайного порта этого компьютера. Нужно проверке
-    /// файрвола: система выдаёт порты подряд, и два соединения с соседних
-    /// портов ошиблись бы вместе (`firewall/enable.rs`).
-    ///
-    /// При подключении через промежуточный сервер случаен только порт на
-    /// участке до него.
-    pub(crate) fn connect_from_random_port(
+    /// Подключается ещё раз туда же, куда ведёт это соединение: проверка, что
+    /// сервер по-прежнему пускает. При подключении через промежуточный сервер
+    /// это относится к участку до него.
+    pub(crate) fn connect_again(
+        &self,
         profile: &ServerProfile,
         store: &Store,
     ) -> Result<Self, String> {
         let mut visited = Vec::new();
-        Self::connect_profile(profile, None, store, &mut visited, SourcePort::Random)
+        Self::connect_profile(
+            profile,
+            None,
+            store,
+            &mut visited,
+            Entry::Again(self.address),
+        )
     }
 
     /// Подключается и входит; промежуточные серверы подключаются так же.
@@ -406,7 +456,7 @@ impl SshClient {
         cancellation: Option<&Arc<AtomicBool>>,
         store: &Store,
         visited: &mut Vec<String>,
-        source: SourcePort,
+        entry: Entry,
     ) -> Result<Self, String> {
         if visited.iter().any(|id| id == &profile.id) {
             return Err("Bastion profiles contain a connection cycle".to_string());
@@ -415,14 +465,23 @@ impl SshClient {
             return Err("Bastion chains are limited to 16 profiles".to_string());
         }
         visited.push(profile.id.clone());
-        let session = open_session(profile, cancellation, store, visited, source)?;
+        let (session, address) = open_session(profile, cancellation, store, visited, entry)?;
         verify_host_key(&session, profile, store)?;
-        authenticate(&session, profile, store)?;
+        let login = authenticate(&session, profile, store);
+        let rejected = login.as_ref().is_err_and(|error| {
+            ConnectionFailure::parse(error)
+                .is_some_and(|failure| failure.step == ConnectionStep::Authentication)
+        });
+        if rejected || login.is_ok() {
+            note_login(route_of(profile), rejected);
+        }
+        login?;
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
         ensure_not_cancelled(cancellation)?;
         visited.pop();
         Ok(Self {
             session,
+            address,
             cancellation: None,
             capabilities: None,
             container_runtime: None,
@@ -455,6 +514,7 @@ impl SshClient {
         session.set_timeout(0);
         Ok(Self {
             session,
+            address,
             cancellation: None,
             capabilities: None,
             container_runtime: None,
@@ -568,14 +628,6 @@ impl SshClient {
             max_output_bytes,
             idle_timeout,
         )
-    }
-
-    pub(crate) fn exec_bounded(
-        &mut self,
-        command: &str,
-        max_output_bytes: usize,
-    ) -> Result<ExecOutput, String> {
-        self.exec_with_input_limited(command, None, Some(max_output_bytes.saturating_add(1)))
     }
 
     pub(crate) fn exec_bounded_with_timeout(
@@ -709,9 +761,16 @@ impl SshClient {
             }
             Ok(())
         })();
-        let blocking_result = self.set_blocking();
-        read_result?;
-        blocking_result?;
+        if let Err(error) = read_result {
+            // Канал закрывается, пока сессия не ждёт: ждущая простояла бы, пока
+            // на сервере жив процесс, а он после отмены может работать ещё
+            // долго (установка пакетов идёт до конца).
+            drop(stderr_channel);
+            drop(channel);
+            self.set_blocking()?;
+            return Err(error);
+        }
+        self.set_blocking()?;
         if cancellable {
             self.check_cancelled()?;
         }
@@ -737,6 +796,70 @@ impl SshClient {
             exit_code,
             truncated,
         })
+    }
+
+    /// Выполняет команду, отдавая её stdout и stderr по мере прихода. После
+    /// каждого чтения, в том числе пустого, `watch` решает, что делать дальше.
+    /// Срока ожидания и отмены здесь нет: за ними следит вызывающий.
+    ///
+    /// Канал открывает вызывающий: пока его нет, команда точно не отправлена.
+    /// Ввод остаётся открытым до конца. `Ok` — `watch` закончил сам или сервер
+    /// закрыл вывод; ошибка — связь оборвалась, и что стало с командой,
+    /// неизвестно.
+    pub(crate) fn exec_live(
+        &mut self,
+        mut channel: Channel,
+        command: &str,
+        input: &[u8],
+        mut watch: impl FnMut(&[u8], &[u8]) -> LiveStep,
+    ) -> Result<(), String> {
+        channel
+            .exec(command)
+            .map_err(|error| format!("Could not execute remote command: {error}"))?;
+        channel
+            .write_all(input)
+            .map_err(|error| format!("Could not send command input: {error}"))?;
+        let mut aside = channel.stderr();
+        let (mut output, mut complaint) = ([0u8; 32 * 1024], [0u8; 32 * 1024]);
+        let mut unsent: Vec<u8> = Vec::new();
+        self.set_nonblocking()?;
+        let result = loop {
+            // Конец вывода проверяется до чтения: после него новых данных нет.
+            let finished = channel.eof();
+            let sizes = read_available(&mut channel, &mut output)
+                .and_then(|size| Ok((size, read_available(&mut aside, &mut complaint)?)));
+            let (printed, said) = match sizes {
+                Ok(sizes) => sizes,
+                Err(error) => break Err(format!("Could not read remote output: {error}")),
+            };
+            match watch(&output[..printed], &complaint[..said]) {
+                LiveStep::Finish => break Ok(()),
+                LiveStep::Send(bytes) => unsent.extend_from_slice(bytes),
+                LiveStep::Wait => {}
+            }
+            if !unsent.is_empty() {
+                match channel.write(&unsent) {
+                    Ok(size) => {
+                        unsent.drain(..size);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    // Команда могла закончиться раньше, чем дошло слово.
+                    Err(_) => unsent.clear(),
+                }
+            }
+            if printed == 0 && said == 0 {
+                if finished {
+                    break Ok(());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        // Канал закрывается, пока сессия не ждёт: на сервере его могут держать
+        // процессы, оставшиеся в фоне.
+        drop(aside);
+        drop(channel);
+        self.set_blocking()?;
+        result
     }
 
     /// Маска прав (umask) подключённого пользователя. Команда `umask` есть и
@@ -782,9 +905,10 @@ impl SshClient {
             .map_err(|error| format!("Could not open forwarded SSH channel: {error}"))
     }
 
-    pub fn sftp(&self) -> Result<Sftp, String> {
+    pub fn sftp(&self) -> Result<ServerFiles, String> {
         self.session
             .sftp()
+            .map(ServerFiles::new)
             .map_err(|error| format!("Could not open SFTP subsystem: {error}"))
     }
 
@@ -818,6 +942,26 @@ impl SshClient {
     }
 }
 
+/// Что делать дальше команде, вывод которой читается по ходу (`exec_live`).
+pub(crate) enum LiveStep {
+    /// Читать дальше.
+    Wait,
+    /// Дописать это во ввод команды и читать дальше.
+    Send(&'static [u8]),
+    /// Закончить, не дожидаясь конца вывода.
+    Finish,
+}
+
+/// Читает то, что уже пришло; ноль, если ничего.
+fn read_available(stream: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    match stream.read(buffer) {
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+            Ok(0)
+        }
+        answer => answer,
+    }
+}
+
 /// Дописывает часть вывода до предела и сообщает, были ли отброшены байты.
 fn append_output(buffer: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) -> bool {
     let Some(limit) = limit else {
@@ -830,36 +974,41 @@ fn append_output(buffer: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) -> bo
     kept < chunk.len()
 }
 
-/// Откуда берётся порт этого компьютера для нового соединения.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SourcePort {
-    /// Выбирает система, обычно подряд.
-    System,
-    /// Случайный, не связанный с портами прежних соединений.
-    Random,
+/// Каким путём приходят на сервер этого профиля.
+fn route_of(profile: &ServerProfile) -> Route {
+    Route {
+        jump: profile.jump_host_id.clone(),
+        host: profile.host.clone(),
+        port: profile.port,
+    }
 }
 
-/// Открывает соединение и согласует ключи; входа ещё нет.
+/// Открывает соединение и согласует ключи; входа ещё нет. Вместе с сеансом
+/// отдаёт адрес, с которым соединён этот компьютер.
 fn open_session(
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
     store: &Store,
     visited: &mut Vec<String>,
-    source: SourcePort,
-) -> Result<Session, String> {
+    entry: Entry,
+) -> Result<(Session, SocketAddr), String> {
     ensure_not_cancelled(cancellation)?;
-    let tcp = if let Some(jump_host_id) = profile.jump_host_id.as_deref() {
+    let (tcp, address) = if let Some(jump_host_id) = profile.jump_host_id.as_deref() {
         let jump_profile = store
             .get_server(jump_host_id)
             .map_err(|_| format!("The bastion selected for {} no longer exists", profile.name))?;
         // Промежуточные узлы всегда сверяются с known_hosts; проверку
         // пропускает только первое знакомство и только для своей цели.
         let jump_client =
-            SshClient::connect_profile(&jump_profile, cancellation, store, visited, source)
+            SshClient::connect_profile(&jump_profile, cancellation, store, visited, entry)
                 .map_err(|error| through_bastion(&jump_profile.name, &profile.name, error))?;
-        jump_stream(jump_client, profile, cancellation.cloned())?
+        let address = jump_client.address;
+        (
+            jump_stream(jump_client, profile, cancellation.cloned())?,
+            address,
+        )
     } else {
-        direct_stream(profile, cancellation, source)?
+        direct_stream(profile, cancellation, entry)?
     };
     ensure_not_cancelled(cancellation)?;
     tcp.set_read_timeout(Some(COMMAND_TIMEOUT)).ok();
@@ -870,10 +1019,11 @@ fn open_session(
     session.set_timeout(COMMAND_TIMEOUT.as_millis().min(u32::MAX as u128) as u32);
     prefer_known_key_types(&session, profile, store)?;
     session.handshake().map_err(|error| {
-        ConnectionFailure::new(ConnectionStep::Handshake, profile, error.message()).into_error()
+        let step = handshake_failure_step(error.code(), was_rejected_recently(route_of(profile)));
+        ConnectionFailure::new(step, profile, error.message()).into_error()
     })?;
     ensure_not_cancelled(cancellation)?;
-    Ok(session)
+    Ok((session, address))
 }
 
 /// Служебная ли это ошибка: отмена или ошибка с пометкой, по которой
@@ -904,71 +1054,22 @@ fn through_bastion(name: &str, target: &str, error: String) -> String {
     }
 }
 
-/// Случайный порт этого компьютера; свободен ли он, неизвестно.
-fn random_port() -> u16 {
-    rand::thread_rng().gen_range(RANDOM_PORTS)
-}
-
-/// Соединяется с порта, который называет `next_port`. Занятый порт заменяется
-/// следующим; если свободного не нашлось, порт выбирает система: проверка
-/// доступа не должна срываться из-за порта.
-fn connect_from(
-    address: &SocketAddr,
-    timeout: Duration,
-    mut next_port: impl FnMut() -> u16,
-) -> std::io::Result<TcpStream> {
-    for _ in 0..RANDOM_PORT_TRIES {
-        let port = next_port();
-        let local: SocketAddr = if address.is_ipv4() {
-            (Ipv4Addr::UNSPECIFIED, port).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, port).into()
-        };
-        let socket = Socket::new(
-            Domain::for_address(*address),
-            Type::STREAM,
-            Some(Protocol::TCP),
-        )?;
-        if socket.bind(&local.into()).is_err() {
-            continue;
-        }
-        match socket.connect_timeout(&(*address).into(), timeout) {
-            // Порт свободен, но прежнее соединение с него к этому же адресу
-            // система ещё помнит.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable
-                ) => {}
-            result => return result.map(|()| socket.into()),
-        }
-    }
-    TcpStream::connect_timeout(address, timeout)
-}
-
 /// Открывает соединение с самим сервером, без промежуточного.
 fn direct_stream(
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
-    source: SourcePort,
-) -> Result<TcpStream, String> {
-    let unresolved = |detail: String| {
-        ConnectionFailure::new(ConnectionStep::Resolve, profile, detail).into_error()
-    };
-    let address = format!("{}:{}", profile.host, profile.port);
-    let address = address
-        .to_socket_addrs()
-        .map_err(|error| unresolved(error.to_string()))?
-        .next()
-        .ok_or_else(|| unresolved(String::new()))?;
-    ensure_not_cancelled(cancellation)?;
-    let stream = match source {
-        SourcePort::System => TcpStream::connect_timeout(&address, CONNECT_TIMEOUT),
-        SourcePort::Random => connect_from(&address, CONNECT_TIMEOUT, random_port),
-    };
-    stream.map_err(|error| match connect_step(error.kind()) {
-        Some(step) => ConnectionFailure::new(step, profile, &error).into_error(),
-        None => format!("Could not reach {}: {error}", profile.host),
+    entry: Entry,
+) -> Result<(TcpStream, SocketAddr), String> {
+    let may_continue = || ensure_not_cancelled(cancellation);
+    dial(&profile.host, profile.port, entry, may_continue).map_err(|failure| match failure {
+        DialFailure::Stopped(error) => error,
+        DialFailure::Unresolved(detail) => {
+            ConnectionFailure::new(ConnectionStep::Resolve, profile, detail).into_error()
+        }
+        DialFailure::Unreachable(kind, detail) => match connect_step(kind) {
+            Some(step) => ConnectionFailure::new(step, profile, detail).into_error(),
+            None => format!("Could not reach {}: {detail}", profile.host),
+        },
     })
 }
 
@@ -1156,15 +1257,12 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
         matches!(step, ConnectionStep::Timeout | ConnectionStep::Handshake)
             .then(|| ConnectionFailure::new(step, profile, error.message()).into_error())
     }
+    let nothing = || ConnectionFailure::new(ConnectionStep::NoSecret, profile, "").into_error();
     match profile.auth_method {
         AuthMethod::Password => {
-            let password =
-                Zeroizing::new(store.get_secret(&profile.id, "password")?.ok_or_else(|| {
-                    format!(
-                        "No password is stored for {}. Edit its connection to add it.",
-                        profile.name
-                    )
-                })?);
+            let password = store
+                .get_secret(&profile.id, SecretKind::Password)?
+                .ok_or_else(nothing)?;
 
             let methods = match session.auth_methods(&profile.username) {
                 Ok(methods) => methods,
@@ -1231,11 +1329,7 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
             }
         }
         AuthMethod::PrivateKey => {
-            let key_path = profile
-                .key_path
-                .as_deref()
-                .ok_or_else(|| format!("Choose an SSH private key for {}", profile.name))?;
-            let key_path = expand_path(key_path);
+            let key_path = expand_path(profile.key_path.as_deref().ok_or_else(nothing)?);
             // Файл открывается заранее, чтобы причину назвала система:
             // libssh2 о ненайденном и о закрытом файле говорит одно и то же.
             if let Err(error) = std::fs::File::open(&key_path) {
@@ -1246,9 +1340,7 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                 )
                 .into_error());
             }
-            let passphrase = store
-                .get_secret(&profile.id, "key-passphrase")?
-                .map(Zeroizing::new);
+            let passphrase = store.get_secret(&profile.id, SecretKind::KeyPassphrase)?;
             session
                 .userauth_pubkey_file(
                     &profile.username,
@@ -1363,7 +1455,7 @@ fn confirmed_host_key(
         // На самом узле вход не выполняется, а промежуточные до него
         // `open_session` проверяет как обычно.
         let mut visited = vec![node.id.clone()];
-        let session = open_session(node, None, store, &mut visited, SourcePort::System)?;
+        let (session, _) = open_session(node, None, store, &mut visited, Entry::Fresh)?;
         let Some((key, _)) = session.host_key() else {
             return Err("The SSH server did not present a host key".to_string());
         };
@@ -1441,6 +1533,26 @@ where
         store,
         server_id,
         ConnectionUse::LongWork,
+        operation_id,
+        operation,
+    )
+}
+
+/// Выполняет команду, которую написал пользователь, на её собственном
+/// соединении: срока у неё нет.
+pub(crate) fn with_command_client<T, F>(
+    store: &Store,
+    server_id: &str,
+    operation_id: Option<&str>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+{
+    with_cached_client(
+        store,
+        server_id,
+        ConnectionUse::Commands,
         operation_id,
         operation,
     )
@@ -1589,19 +1701,16 @@ fn is_retryable_connection_error(error: &str) -> bool {
     if let Some(failure) = ConnectionFailure::parse(error) {
         return !matches!(
             failure.step,
-            ConnectionStep::Authentication | ConnectionStep::PrivateKey
+            ConnectionStep::Authentication
+                | ConnectionStep::Penalized
+                | ConnectionStep::PrivateKey
+                | ConnectionStep::NoSecret
         );
     }
     let error = error.to_ascii_lowercase();
-    ![
-        "no password is stored",
-        "choose an ssh private key",
-        "host_key_",
-        "master_password_",
-        "marked as revoked",
-    ]
-    .iter()
-    .any(|message| error.contains(message))
+    !["host_key_", "master_password_", "marked as revoked"]
+        .iter()
+        .any(|message| error.contains(message))
 }
 
 pub fn cancel_operation(operation_id: &str) -> Result<(), String> {
@@ -1630,15 +1739,6 @@ pub fn disconnect_server(server_id: &str) -> Result<(), String> {
         .take_server(server_id);
     disconnect_idle(clients);
     Ok(())
-}
-
-/// Закрывает соединения всех серверов; занятые доводят свою команду до конца.
-pub fn disconnect_all() {
-    if let Ok(mut cache) = connections().lock() {
-        let clients = cache.take_all();
-        drop(cache);
-        disconnect_idle(clients);
-    }
 }
 
 /// Рвёт свободные соединения. Занятое закроется само, когда команда отпустит
@@ -1743,6 +1843,32 @@ pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Re
     }
 }
 
+/// Есть ли чем войти на этот сервер заново: доступны ли секреты его и
+/// промежуточных серверов. Ошибка — просьба отпереть хранилище.
+///
+/// Спрашивают об этом до изменения, которое проверяется новым входом. Соединение
+/// могло открыться раньше, чем хранилище заперли, и тогда проверка не удалась бы
+/// уже после изменения.
+pub(crate) fn ensure_login_secrets(profile: &ServerProfile, store: &Store) -> Result<(), String> {
+    let mut visited = Vec::new();
+    let mut next = Some(profile.clone());
+    while let Some(profile) = next.filter(|profile| !visited.contains(&profile.id)) {
+        let kind = match profile.auth_method {
+            AuthMethod::Password => SecretKind::Password,
+            AuthMethod::PrivateKey => SecretKind::KeyPassphrase,
+        };
+        store.get_secret(&profile.id, kind)?;
+        next = profile
+            .jump_host_id
+            .as_deref()
+            .map(|id| store.get_server(id))
+            .transpose()?;
+        visited.push(profile.id);
+    }
+    Ok(())
+}
+
+/// То, от чего зависит соединение: сменилось — прежнее уже не годится.
 pub(crate) fn profile_key(profile: &ServerProfile) -> String {
     format!(
         "{}:{}:{}:{:?}:{}:{}",
@@ -1816,7 +1942,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 14] = [
+const CONTROL_MARKERS: [&str; 25] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -1828,6 +1954,17 @@ const CONTROL_MARKERS: [&str; 14] = [
     KEY_FAILED,
     FIREWALL_FAILED,
     ACCOUNT_FAILED,
+    PACKAGE_FAILED,
+    TUNNEL_FAILED,
+    COMMAND_FAILED,
+    PROCESS_FAILED,
+    POWER_FAILED,
+    CLEANUP_FAILED,
+    SECURITY_FAILED,
+    TERMINAL_FAILED,
+    LOG_FAILED,
+    SERVER_FAILED,
+    CREDENTIAL_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",
@@ -2022,7 +2159,6 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
     let mut docker = false;
     let mut podman = false;
     let mut sudo = false;
-    let mut network_tool = None;
     let mut journalctl = false;
     let mut logread = false;
     let mut cron = false;
@@ -2043,9 +2179,6 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
                 "docker" => docker = true,
                 "podman" => podman = true,
                 "sudo" => sudo = true,
-                "ss" | "netstat" if network_tool.is_none() => {
-                    network_tool = Some(value.trim().to_string())
-                }
                 "journalctl" => journalctl = true,
                 "crontab" => cron = true,
                 _ => {}
@@ -2071,7 +2204,6 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
         docker,
         podman,
         sudo,
-        network_tool,
         journalctl,
         logread,
         cron,
@@ -2085,50 +2217,25 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
 mod tests {
     use super::*;
 
-    /// Соединение приходит со случайного порта, а занятый порт заменяется
-    /// следующим.
+    /// О паузе сказано, только если вход недавно отклоняли и соединение закрыто:
+    /// несовпавшие алгоритмы и молчание с ней не связаны.
     #[test]
-    fn a_connection_comes_from_a_random_free_port() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let from = |next: &mut dyn FnMut() -> u16| {
-            let stream = connect_from(&address, Duration::from_secs(5), next).unwrap();
-            let (_, peer) = listener.accept().unwrap();
-            assert_eq!(peer.port(), stream.local_addr().unwrap().port());
-            (stream, peer.port())
-        };
-        let (_open, first) = from(&mut random_port);
-        assert!(RANDOM_PORTS.contains(&first), "{first}");
-        // Порт первого соединения ещё занят.
-        let mut asked = 0;
-        let (_second, port) = from(&mut || {
-            asked += 1;
-            if asked == 1 {
-                first
-            } else {
-                random_port()
-            }
-        });
-        assert!(asked > 1 && port != first && RANDOM_PORTS.contains(&port));
-        // Свободного не нашлось: порт выбирает система.
-        let (_third, port) = from(&mut || first);
-        assert_ne!(port, first);
-    }
-
-    /// Причина сбоя называется так же, откуда бы ни взялся порт.
-    #[test]
-    fn a_refused_connection_is_named_alike_from_any_port() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        let error = connect_from(&address, Duration::from_secs(5), random_port).unwrap_err();
-        assert_eq!(connect_step(error.kind()), Some(ConnectionStep::Refused));
+    fn a_closed_connection_is_a_penalty_only_after_a_rejection() {
+        for code in [-2, -7, -13, -43] {
+            let step = |rejected| handshake_failure_step(ErrorCode::Session(code), rejected);
+            assert_eq!(step(true), ConnectionStep::Penalized, "{code}");
+            assert_eq!(step(false), ConnectionStep::Handshake, "{code}");
+        }
+        for code in [-5, -9, -30] {
+            let step = handshake_failure_step(ErrorCode::Session(code), true);
+            assert_eq!(step, ConnectionStep::Handshake, "{code}");
+        }
     }
 
     /// Вывод пробы возможностей на Debian с systemd и Docker.
     #[test]
     fn capabilities_are_read_from_the_probe() {
-        let probe = "distro\tDebian GNU/Linux 12 (bookworm)\narchitecture\tx86_64\ncommand\tsystemctl\ncommand\tdocker\ncommand\tsudo\ncommand\tss\ncommand\tnetstat\ncommand\tjournalctl\ncommand\tcrontab\nroot\tfalse\nlogread\tfalse\ncoreutils\tGNU\npackageManager\tapt-get\n";
+        let probe = "distro\tDebian GNU/Linux 12 (bookworm)\narchitecture\tx86_64\ncommand\tsystemctl\ncommand\tdocker\ncommand\tsudo\ncommand\tjournalctl\ncommand\tcrontab\nroot\tfalse\nlogread\tfalse\ncoreutils\tGNU\npackageManager\tapt-get\n";
         let capabilities = parse_capabilities_probe(probe);
         assert_eq!(
             capabilities.distro.as_deref(),
@@ -2139,8 +2246,6 @@ mod tests {
         assert!(capabilities.journalctl && capabilities.cron);
         assert!(!capabilities.podman && !capabilities.root && !capabilities.logread);
         assert_eq!(capabilities.init_system.as_deref(), Some("systemd"));
-        // Из двух программ для портов берётся первая названная.
-        assert_eq!(capabilities.network_tool.as_deref(), Some("ss"));
         assert_eq!(capabilities.package_manager.as_deref(), Some("apt-get"));
         assert_eq!(capabilities.coreutils_variant, "GNU");
     }
@@ -2153,7 +2258,6 @@ mod tests {
         assert_eq!(capabilities.distro, None);
         assert_eq!(capabilities.architecture, None);
         assert_eq!(capabilities.package_manager, None);
-        assert_eq!(capabilities.network_tool, None);
         assert_eq!(capabilities.init_system, None);
         assert!(capabilities.root && !capabilities.systemd);
 
@@ -2238,6 +2342,27 @@ mod tests {
         assert!(cache.reusable("a", ConnectionUse::Screens, "old").is_none());
     }
 
+    /// Соединение, работа с которым оборвалась паникой, больше не берут: иначе
+    /// сервер не отвечал бы до перезапуска приложения.
+    #[test]
+    fn a_connection_left_by_a_panic_is_not_reused() {
+        let mut cache = ConnectionCache::new();
+        let client = Arc::new(Mutex::new(1));
+        cache.remember("a", ConnectionUse::Screens, "key".into(), client.clone());
+        crate::crash::survive(|| {
+            let _held = client.lock().unwrap();
+            panic!("a test panic");
+        });
+        assert!(cache.reusable("a", ConnectionUse::Screens, "key").is_none());
+        cache.remember(
+            "a",
+            ConnectionUse::Screens,
+            "key".into(),
+            Arc::new(Mutex::new(2)),
+        );
+        assert!(cache.reusable("a", ConnectionUse::Screens, "key").is_some());
+    }
+
     /// Отказавшее соединение убирается, только если его ещё не заменили.
     #[test]
     fn only_the_same_connection_is_forgotten() {
@@ -2269,8 +2394,6 @@ mod tests {
             .reusable("a", ConnectionUse::LongWork, "key")
             .is_none());
         assert!(cache.reusable("b", ConnectionUse::Screens, "key").is_some());
-        assert_eq!(cache.take_all().len(), 1);
-        assert!(cache.reusable("b", ConnectionUse::Screens, "key").is_none());
     }
 
     /// Вопрос о ключе промежуточного сервера доходит до интерфейса, а обычная
@@ -2310,8 +2433,10 @@ mod tests {
             (ConnectionStep::Timeout, "timeout"),
             (ConnectionStep::Unreachable, "unreachable"),
             (ConnectionStep::Handshake, "handshake"),
+            (ConnectionStep::Penalized, "penalized"),
             (ConnectionStep::Authentication, "authentication"),
             (ConnectionStep::PrivateKey, "privateKey"),
+            (ConnectionStep::NoSecret, "noSecret"),
         ] {
             let error = ConnectionFailure::new(step, &profile, "detail").into_error();
             let payload: serde_json::Value =
@@ -2487,9 +2612,9 @@ mod tests {
         assert!(is_retryable_connection_error(&error(
             ConnectionStep::Handshake
         )));
-        assert!(!is_retryable_connection_error(
-            "No password is stored for web. Edit its connection to add it."
-        ));
+        assert!(!is_retryable_connection_error(&error(
+            ConnectionStep::NoSecret
+        )));
         assert!(is_retryable_connection_error("Could not reach web: reset"));
     }
 
@@ -2672,6 +2797,67 @@ pub(crate) mod live_tests {
         Some((live, server.id, turn))
     }
 
+    /// Очередь к `sbx-debian-logind`: тесты назначают на нём перезагрузку и
+    /// перезагружают его.
+    static LOGIND_SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Сервер, который держит срок перезагрузки и возвращается после неё; план
+    /// прошлых тестов снят. `None` — сервера нет: ему нужен Docker, который умеет
+    /// запускать systemd в контейнере.
+    pub(crate) fn logind_server() -> Option<(Live, String, std::sync::MutexGuard<'static, ()>)> {
+        if TcpStream::connect(("127.0.0.1", 2228)).is_err() {
+            eprintln!(
+                "SKIPPED: start sbx-debian-logind with ./scripts/alpine-ssh-test-servers.sh up-logind"
+            );
+            return None;
+        }
+        let turn = LOGIND_SERVER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = Live::new();
+        let server = live.trusted_server(2228);
+        with_client(&live.store, &server.id, None, |client, _| {
+            client.exec_ok("shutdown -c 2>&1; systemctl enable ssh.service 2>&1; rm -f /etc/ssh/sshd_config.d/zz-broken.conf")
+        })
+        .unwrap();
+        Some((live, server.id, turn))
+    }
+
+    /// Ставит на сервер `program` перед настоящей (`real`) подставную: на словах
+    /// `words` она отмечает начало и ждёт две секунды. Дождавшись отметки,
+    /// отменяет операцию: отмена приходит точно посреди изменения. Подставную
+    /// убирает сама, ещё до конца паузы: оболочка её уже прочла.
+    pub(crate) fn cancel_in_the_middle(
+        address: &str,
+        program: &str,
+        real: &str,
+        words: &str,
+        operation: &'static str,
+    ) -> thread::JoinHandle<()> {
+        let mut client = SshClient::connect_for_tests(address, "root", "servmgrbox123").unwrap();
+        let text = format!(
+            "#!/bin/sh\ncase \"$*\" in {words}) touch /tmp/sbx-middle; sleep 2 ;; esac\nexec {} \"$@\"",
+            quote_shell(real)
+        );
+        let program = quote_shell(program);
+        client
+            .exec_ok(&format!(
+                "rm -f /tmp/sbx-middle; printf '%s\\n' {} > {program} && chmod 755 {program}",
+                quote_shell(&text)
+            ))
+            .unwrap();
+        thread::spawn(move || {
+            let seen = client.exec_ok(
+                "for i in $(seq 1 300); do if [ -e /tmp/sbx-middle ]; then exit 0; fi; sleep 0.1; done; exit 1",
+            );
+            let _ = cancel_operation(operation);
+            client
+                .exec_ok(&format!("rm -f /tmp/sbx-middle {program}"))
+                .unwrap();
+            seen.expect("the change has never begun");
+        })
+    }
+
     /// Очищает таблицу соединений тестового сервера с файрволом. Тесты включают
     /// и выключают его сотни раз, и ядро копит записи о закрытых соединениях:
     /// одни пропускают новое соединение сквозь закрытый порт, другие вешают и
@@ -2704,12 +2890,11 @@ pub(crate) mod live_tests {
             live.real_line(address, WITH_CERTIFICATE, "ssh-ed25519"),
         ]);
         let gate = live.server(GATE, None);
-        let draft = serde_json::from_value(json!({
+        let draft = crate::storage::tests::server(json!({
             "name": "behind the gate", "host": address, "username": "root", "port": 22,
             "password": "servmgrbox123", "jumpHostId": gate.id,
-        }))
-        .unwrap();
-        let server = live.store.save_server(&draft).unwrap();
+        }));
+        let server = crate::storage::tests::save(&live.store, &draft);
         (live, server.id)
     }
 
@@ -2734,12 +2919,11 @@ pub(crate) mod live_tests {
 
         /// Сохраняет профиль root на этом порту.
         fn server(&self, port: u16, jump: Option<&str>) -> ServerProfile {
-            let draft = serde_json::from_value(json!({
+            let draft = crate::storage::tests::server(json!({
                 "name": format!("port {port}"), "host": "127.0.0.1", "username": "root",
                 "port": port, "password": "servmgrbox123", "jumpHostId": jump,
-            }))
-            .unwrap();
-            self.store.save_server(&draft).unwrap()
+            }));
+            crate::storage::tests::save(&self.store, &draft)
         }
 
         /// То же, но ключ сервера уже записан: подключение идёт без вопросов.
@@ -2752,13 +2936,12 @@ pub(crate) mod live_tests {
         /// записан.
         pub(crate) fn trusted_server_as(&self, port: u16, username: &str) -> ServerProfile {
             self.write(&[self.real_line(&format!("[127.0.0.1]:{port}"), port, "ssh-ed25519")]);
-            let draft = serde_json::from_value(json!({
+            let draft = crate::storage::tests::server(json!({
                 "name": format!("{username} on port {port}"), "host": "127.0.0.1",
                 "username": username, "port": port, "password": "servmgrbox123",
                 "sudoPassword": "servmgrbox123",
-            }))
-            .unwrap();
-            self.store.save_server(&draft).unwrap()
+            }));
+            crate::storage::tests::save(&self.store, &draft)
         }
 
         /// Подключается со входом; возвращает текст ошибки.
@@ -3008,10 +3191,8 @@ pub(crate) mod live_tests {
 
     /// Причина сбоя подключения к серверу из этого описания профиля.
     fn failure_of(live: &Live, draft: serde_json::Value) -> ConnectionFailure {
-        let profile = live
-            .store
-            .save_server(&serde_json::from_value(draft).unwrap())
-            .unwrap();
+        let profile =
+            crate::storage::tests::save(&live.store, &crate::storage::tests::server(draft));
         let error = live.connect(&profile).unwrap_err();
         ConnectionFailure::parse(&error).unwrap_or_else(|| panic!("no reason in: {error}"))
     }
@@ -3050,16 +3231,13 @@ pub(crate) mod live_tests {
 
         // Через `with_client`, как из команды: причина доходит целиком, а
         // отклонённый вход не пробуется второй раз.
-        let wrong = live
-            .store
-            .save_server(
-                &serde_json::from_value(json!({
-                    "name": "wrong password", "host": "127.0.0.1", "username": "root",
-                    "port": REJECTING, "password": "not-the-password",
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        let wrong = crate::storage::tests::save(
+            &live.store,
+            &crate::storage::tests::server(json!({
+                "name": "wrong password", "host": "127.0.0.1", "username": "root",
+                "port": REJECTING, "password": "not-the-password",
+            })),
+        );
         let error = with_client(&live.store, &wrong.id, None, |_, _| Ok(())).unwrap_err();
         let rejected = ConnectionFailure::parse(&error).expect(&error);
         assert_eq!(rejected.step, ConnectionStep::Authentication);
@@ -3096,6 +3274,48 @@ pub(crate) mod live_tests {
             json!({ "name": "nowhere", "host": "servmgrbox-test.invalid", "username": "root", "port": 22, "password": "x" }),
         );
         assert_eq!(unknown.step, ConnectionStep::Resolve);
+    }
+
+    /// OpenSSH, который после отклонённых входов закрывает соединения сразу,
+    /// объяснён этими входами, а не только несостоявшимся рукопожатием. Свой
+    /// `sshd` со штрафом стоит за промежуточным сервером: остальных тестов штраф
+    /// не касается.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_pause_after_rejected_logins_is_explained() {
+        const STRICT: u16 = 2299;
+        let _turn = firewall_server_turn();
+        let mut root =
+            SshClient::connect_for_tests("127.0.0.1:2224", "root", "servmgrbox123").unwrap();
+        root.exec_ok("/usr/sbin/sshd -p 2299 -o ListenAddress=127.0.0.1 -o PidFile=/run/sbx-strict.pid -o 'PerSourcePenalties=authfail:60s min:1s'")
+            .unwrap();
+        let live = Live::new();
+        live.write(&[
+            live.real_line(
+                &format!("[127.0.0.1]:{WITH_CERTIFICATE}"),
+                WITH_CERTIFICATE,
+                "ssh-ed25519",
+            ),
+            live.real_line(
+                &format!("[127.0.0.1]:{STRICT}"),
+                WITH_CERTIFICATE,
+                "ssh-ed25519",
+            ),
+        ]);
+        let gate = live.server(WITH_CERTIFICATE, None);
+        let good = live.server(STRICT, Some(&gate.id));
+        let before = live.connect(&good);
+        let wrong = json!({
+            "name": "wrong", "host": "127.0.0.1", "username": "root", "port": STRICT,
+            "password": "not-the-password", "jumpHostId": gate.id,
+        });
+        let first = failure_of(&live, wrong);
+        let paused = live.connect(&good);
+        root.exec_ok("kill $(cat /run/sbx-strict.pid)").unwrap();
+        assert_eq!(before, Ok(()));
+        assert_eq!(first.step, ConnectionStep::Authentication);
+        let failure = ConnectionFailure::parse(&paused.unwrap_err()).unwrap();
+        assert_eq!(failure.step, ConnectionStep::Penalized, "{failure:?}");
     }
 
     /// Чем заканчивается соединение посреди входа.
@@ -3172,16 +3392,13 @@ pub(crate) mod live_tests {
             REJECTING,
             "ssh-ed25519",
         )]);
-        let gate = live
-            .store
-            .save_server(
-                &serde_json::from_value(json!({
-                    "name": "gate", "host": "127.0.0.1", "username": "root", "port": REJECTING,
-                    "password": "not-the-password",
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        let gate = crate::storage::tests::save(
+            &live.store,
+            &crate::storage::tests::server(json!({
+                "name": "gate", "host": "127.0.0.1", "username": "root", "port": REJECTING,
+                "password": "not-the-password",
+            })),
+        );
         let failure = failure_of(
             &live,
             json!({ "name": "behind", "host": "127.0.0.1", "username": "root", "port": 22, "password": "servmgrbox123", "jumpHostId": gate.id }),

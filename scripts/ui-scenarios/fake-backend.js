@@ -15,9 +15,26 @@
  */
 (() => {
   const now = new Date().toISOString();
+  /** Файловая система с этими занятыми и доступными гигабайтами. */
+  const fileSystem = (mount, source, used, available) => ({
+    mount, otherMounts: [], source, fileSystem: "ext4", kind: "disk", silent: false, inodes: { total: 1000000, used: 120000, percent: 12 },
+    space: { totalBytes: (used + available) * 1024 ** 3, usedBytes: used * 1024 ** 3, availableBytes: available * 1024 ** 3, reservedBytes: 0, percent: (used / (used + available)) * 100 },
+  });
   const fake = {
     /** Все вызовы команд по порядку. */
     calls: [],
+    /** Что работает в каждом терминале. */
+    terminalJob: { state: "idle" },
+    /** Что работает в отдельных терминалах, по сеансу; важнее общего ответа. */
+    terminalJobs: {},
+    /** Журналы: первые строки, чем читается системный, видны ли все записи, файлы и последнее слежение. */
+    logs: {
+      text: "Dec 26 12:00:00 web sshd[70]: Server listening\nDec 26 12:00:01 web sshd[70]: 0 errors\n",
+      system: "journal",
+      partial: false,
+      files: { files: [{ path: "/var/log/nginx/access.log", size: 20480, modified: 1798200000, readable: true }, { path: "/var/log/auth.log", size: 512, modified: 1798100000, readable: false }], closedFolders: true, truncated: false },
+      session: null,
+    },
     /** Команды, для которых нет обработчика: сценарий считает это ошибкой. */
     unmocked: [],
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
@@ -57,8 +74,50 @@
     keySettings: { status: "read", settings: { keyFiles: [".ssh/authorized_keys"], keyCommand: false, pubkey: true, keyAlone: true, password: true, strictModes: true, requiredRsaSize: 1024, algorithms: ["ssh-ed25519"] } },
     /** Задачи cron «сервера» и то, что сказано вокруг них; чего в задаче нет, добавляет `fake.cronJob`. */
     cron: { clock: "2026-12-24T12:00:00+03:00", program: "debian", daemon: "running", jobs: [], userFailure: null, unread: [], cut: [] },
-    /** Сохранённые команды. */
+    /** Сохранённые команды и то, чем они кончаются на «сервере», по имени; чего здесь нет, то выполнено. */
     commands: [],
+    /** Ответ чтения процессов и сведения о них по номеру. */
+    /** Файловые системы, измерения по папкам и место контейнеров. */
+    disk: {
+      systems: [fileSystem("/", "/dev/sda2", 18, 22)],
+      measured: {},
+      containers: { program: "docker", kinds: [
+        { name: "Images", count: 12, active: 3, size: "1.2GB", reclaimable: "900MB (75%)" },
+        { name: "Containers", count: 5, active: 3, size: "4.1MB", reclaimable: "0B (0%)" },
+        { name: "Build Cache", count: null, active: null, size: "300MB", reclaimable: "300MB" },
+      ] },
+    },
+    /** Питание «сервера»: что назначено, кто работает и вернётся ли доступ. */
+    power: {
+      serverTime: 1798200000, boot: { bootId: "one", initStarted: "5" }, keepsTime: true, plan: { state: "nothing" }, loginClosed: false,
+      people: [], holders: [], work: { status: "idle" }, interrupted: false, accessUnit: "ssh.service", autostart: "yes", reboot: { state: "unknown", running: "6.1.0-9-amd64" },
+    },
+    forecast: { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" },
+    /** Защита «сервера»: исправления, автоматические обновления и срок поддержки. */
+    security: {
+      manager: "apt", managerName: "apt",
+      updates: { answer: "known", fixes: [{ name: "libssl3", from: "3.0.14", to: "3.0.15", held: false }, { name: "mysql-server", from: "8.0", to: "8.4", held: true }], others: 5, listsUpdatedAt: 1798196000, sourceChangedAt: 1798120000, detail: "" },
+      support: { release: "Debian GNU/Linux 13 (trixie)", ends: null, extendedEnds: null },
+      autoUpdates: { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }, { kind: "timerOff", name: "apt-daily-upgrade.timer" }], lastRunAt: 1798000000, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] },
+      reboot: { state: "unknown", running: "6.1.0-9-amd64" }, now: 1798200000,
+    },
+    /** Файл, который отменяет записанную настройку автоматических обновлений. */
+    autoOverride: null,
+    /** Программы со старыми файлами. */
+    outdated: {
+      complete: true, gap: null,
+      programs: [
+        { owner: { kind: "system" }, name: "systemd", processes: 1, files: ["/usr/lib/libc.so.6"] },
+        { owner: { kind: "session" }, name: "<b>bash</b>", processes: 1, files: ["/usr/lib/libc.so.6"] },
+        { owner: { kind: "other" }, name: "crond", processes: 1, files: ["/usr/lib/libc.so.6"] },
+        { owner: { kind: "service", unit: { name: "nginx.service", user: false } }, name: "nginx", processes: 3, files: ["/usr/lib/a.so", "/usr/lib/b.so", "/usr/lib/c.so", "/usr/lib/d.so"] },
+      ],
+    },
+    /** Размеры для очистки. */
+    cleanup: { gap: null, journalBytes: 900 * 1024 ** 2, manager: "apt", packagesBytes: 50 * 1024 ** 2, containers: { program: "docker", images: 2, buildCache: "49.15kB" }, containersClosed: false, containersDetail: "" },
+    processes: { processes: [], uptimeSeconds: 1000, earlierUptimeSeconds: null, ticksPerSecond: 100, cores: 4, memoryTotalBytes: 8 * 1024 ** 3, ownOnly: false },
+    processDetails: {},
+    commandRuns: {},
     /** Что вернёт окно выбора файлов; `null` — пользователь закрыл окно. */
     picked: null,
     /** Файрвол «сервера» и порт, на который пришло SSH-соединение; чего в правиле нет, добавляет `fake.rule`. */
@@ -73,13 +132,33 @@
     loginsGap: null,
     /** Что в плане удаления отличается от обычного, по имени. */
     removal: {},
+    /** Пакеты «сервера» и то, что есть в его репозиториях. */
+    packages: { manager: "apt", packages: [], upgradesKnown: true, detail: "", listsUpdatedAt: 1798195328, work: { status: "idle" }, unfinished: [], interrupted: false, reboot: { state: "unknown", running: "6.1.0-9-amd64" } },
+    repository: [],
+    /** Что уйдёт вместе с пакетом, по имени. */
+    needs: {},
+    /** Порты и соединения «сервера» и программы, которые видит только root. */
+    sockets: { listeners: [], outgoing: [], outgoingTotal: { active: 0, opening: 0, closing: 0, addresses: 0 }, programs: [], allPrograms: false, sshPort: 22 },
+    socketOwners: { status: "read", programs: [] },
+    /** Сохранённые туннели, их состояния по идентификатору и номер последней перемены. */
+    tunnels: [],
+    tunnelStates: {},
+    tunnelRevision: 0,
+    /** Чем кончится запуск туннеля, по имени; чего здесь нет, то работает. */
+    tunnelOutcomes: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
-    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
+    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
     /** Ошибка, с которой «запустилось» приложение. */
     startupError: null,
     /** Хранилище паролей заперто: команды к серверам отвечают просьбой о мастер-пароле. */
     locked: false,
+    /** Хранилище паролей: есть ли файл и какой мастер-пароль; `null` — подойдёт любой. */
+    vault: { configured: true, setUp: false, password: null },
+    /** Какие секреты сохранены у сервера. */
+    secrets: {},
+    /** Что есть в `~/.ssh` этого компьютера и что за файлы по этим путям. */
+    ssh: { sources: { keys: [], entries: [] }, files: {} },
     /** Команды, которые сейчас выполняются; задержанные сценарием не считаются. */
     running: 0,
     /** Событие Tauri, ближайшая подписка на которое завершится ошибкой. */
@@ -87,7 +166,7 @@
     /** Сохранённые серверы. */
     servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
     /** Возможности «сервера»: они приходят с подключением. */
-    capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
+    capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     /**
      * Обзор «сервера». Сценарий меняет поля, чтобы показать сервер, который
      * чего-то не сообщил; `overviewOf[serverId]` задаёт отличия одного сервера.
@@ -98,9 +177,9 @@
       memory: { usedBytes: 3 * 1024 ** 3, freeBytes: 5 * 1024 ** 3, totalBytes: 8 * 1024 ** 3, percent: 37.5 },
       swap: { usedBytes: 0, totalBytes: 2 * 1024 ** 3, percent: 0 },
       disks: [
-        { mount: "/boot", filesystem: "/dev/sda1", usedBytes: 200 * 1024 ** 2, availableBytes: 300 * 1024 ** 2, totalBytes: 500 * 1024 ** 2, percent: 40 },
-        { mount: "/", filesystem: "/dev/sda2", usedBytes: 18 * 1024 ** 3, availableBytes: 22 * 1024 ** 3, totalBytes: 40 * 1024 ** 3, percent: 45 },
-        { mount: "/data", filesystem: "/dev/sdb1", usedBytes: 95 * 1024 ** 3, availableBytes: 5 * 1024 ** 3, totalBytes: 100 * 1024 ** 3, percent: 95 },
+        fileSystem("/boot", "/dev/sda1", 0.2, 0.3),
+        fileSystem("/", "/dev/sda2", 18, 22),
+        fileSystem("/data", "/dev/sdb1", 95, 5),
       ],
       uptimeSeconds: 169330,
       loadAverages: [2, 1, 0.5],
@@ -168,6 +247,126 @@
       fake.logins = { bob: { state: "keyOnly" }, "www-data": { state: "keyOnly" } };
       fake.removal = { eve: { homeKept: "notOwned", crontab: true } };
     },
+    /** Пакеты, с которыми бывает всякое. */
+    packages: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "packages" }, { serverId: "s2", section: "packages" }], activeServerId: "s1" };
+      const upgrade = (version, security = false) => ({ upgrade: { version, security } });
+      fake.packages.packages = [
+        fake.package("bash", "Shell <b>of</b> the server"),
+        fake.package("curl", "Command line tool for URLs", upgrade("8.1")),
+        fake.package("libssl3", "TLS library", upgrade("3.0.15", true)),
+        fake.package("mysql-server", "Database", { ...upgrade("8.4"), held: true }),
+        fake.package("nginx", "Web server", upgrade("1.26")),
+        fake.package("openssh-server", "SSH server"),
+        fake.package("shop", "Our shop"),
+      ];
+      fake.repository = [["nginx", "Web server"], ["nginx-doc", "Documentation"], ["jq", "JSON processor"], ["exim4", "Mail server"]].map(([name, description]) => ({ name, description }));
+      fake.needs = { libssl3: ["curl", "nginx"] };
+    },
+    /** Порты, с которыми бывает всякое: служба, база, контейнер, сокет systemd, чужая программа. */
+    sockets: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "sockets" }, { serverId: "s2", section: "sockets" }], activeServerId: "s1" };
+      const clients = (address, count, states) => ({ protocol: "tcp", address, port: null, count, states });
+      fake.sockets.listeners = [
+        fake.listener("0.0.0.0", 22, { unit: { name: "ssh.service", user: false }, total: { active: 2, opening: 0, closing: 1, addresses: 2 }, peers: [clients("10.0.0.1", 2, [{ state: "established", count: 1 }, { state: "timeWait", count: 1 }]), clients("192.0.2.7", 1, [{ state: "established", count: 1 }])] }),
+        fake.listener("::", 22, { unit: { name: "ssh.service", user: false } }),
+        fake.listener("0.0.0.0", 80, { unit: { name: "nginx.service", user: false }, total: { active: 1200, opening: 3, closing: 0, addresses: 300 }, peers: [clients("198.51.100.20", 700, [{ state: "established", count: 700 }]), clients("198.51.100.21", 100, [{ state: "established", count: 97 }, { state: "synReceived", count: 3 }])] }),
+        fake.listener("127.0.0.1", 5432, { owner: { id: 999, name: "postgres" } }),
+        fake.listener("0.0.0.0", 5353, { protocol: "udp", owner: { id: 110, name: null } }),
+        fake.listener("::", 7777, { unit: { name: "late.socket", user: false }, alsoIpv4: null }),
+        fake.listener("0.0.0.0", 8080, { container: { engine: "docker", id: null, address: "172.18.0.2", port: 80 } }),
+        fake.listener("fd12:3456:789a:bcde:f012:3456:789a:bcde", 9000, { owner: { id: 1000, name: "admin" } }),
+      ];
+      fake.sockets.programs = [{ socket: "tcp fd12:3456:789a:bcde:f012:3456:789a:bcde 9000", name: "<b>my</b> \"odd) app", pids: [500], unit: null, container: null }];
+      fake.sockets.outgoing = [{ protocol: "tcp", address: "10.0.0.3", port: 5432, count: 4, states: [{ state: "established", count: 4 }] }, { protocol: "udp", address: "fd00::53", port: 53, count: 1, states: [{ state: "established", count: 1 }] }];
+      fake.sockets.outgoingTotal = { active: 7, opening: 0, closing: 0, addresses: 4 };
+      const owner = (socket, name, pids, unit = null) => ({ socket, name, pids, unit: unit && { name: unit, user: false }, container: null });
+      fake.socketOwners.programs = [
+        owner("tcp 0.0.0.0 22", "sshd", [70], "ssh.service"), owner("tcp :: 22", "sshd", [70], "ssh.service"), owner("tcp 0.0.0.0 80", "nginx", [80, 81, 82], "nginx.service"),
+        owner("tcp 127.0.0.1 5432", "postgres", [99]), owner("tcp :: 7777", "systemd", [1]), owner("tcp 0.0.0.0 8080", "docker-proxy", [88], "docker.service"),
+      ];
+      fake.containers = [{ name: "shop-web-1", ports: ["0.0.0.0:8080->80/tcp"] }, { name: "other", ports: ["127.0.0.1:18080->80/tcp"] }];
+    },
+    /** Процессы: служба, глухой, sshd подключения, поток ядра, зомби и с именем, похожим на разметку. */
+    maintenance: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "maintenance" }, { serverId: "s2", section: "maintenance" }], activeServerId: "s1" };
+    },
+    /** Защита сервера; пакеты те же, что у него ждут исправлений. */
+    security: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "security" }, { serverId: "s2", section: "security" }], activeServerId: "s1" };
+      const upgrade = (version, security) => ({ upgrade: { version, security } });
+      fake.packages.packages = [
+        fake.package("curl", "Command line tool for URLs", upgrade("8.1", false)),
+        fake.package("libssl3", "TLS library", upgrade("3.0.15", true)),
+        fake.package("mysql-server", "Database", { ...upgrade("8.4", true), held: true }),
+      ];
+    },
+    disk: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "disk" }, { serverId: "s2", section: "disk" }], activeServerId: "s1" };
+      const silent = { space: null, inodes: null, kind: "network" };
+      fake.disk.systems = [
+        { ...fileSystem("/", "/dev/sda2", 30, 8), space: { totalBytes: 40 * 1024 ** 3, usedBytes: 30 * 1024 ** 3, availableBytes: 8 * 1024 ** 3, reservedBytes: 2 * 1024 ** 3, percent: 79 } },
+        { ...fileSystem("/data", "/dev/sdb1", 95, 5), otherMounts: ["/srv/data"], fileSystem: "btrfs", inodes: null },
+        { ...fileSystem("/mnt/dead", "files:/srv", 0, 0), ...silent, fileSystem: "nfs4", silent: true },
+        { ...fileSystem("/mnt/closed", "me@there:/", 0, 0), ...silent, fileSystem: "fuse.sshfs" },
+        { ...fileSystem("/run", "tmpfs", 0.1, 0.9), fileSystem: "tmpfs", kind: "memory" },
+      ];
+      fake.disk.measured = {
+        "/": () => fake.measured("/", {
+          entries: [
+            fake.diskEntry("/", 22, "folder"), fake.diskEntry("/var", 13, "folder"), fake.diskEntry("/var/lib", 12, "folder"),
+            fake.diskEntry("/var/lib/two  spaces <b>x.bin", 10, "file"), fake.diskEntry("/home", 5, "folder"), { ...fake.diskEntry("/swap.img", 2, "file"), lengthBytes: 8 * 1024 ** 3 },
+          ],
+          unnamed: [{ folder: "/", beginning: "/odd", bytes: 1024 ** 3 }],
+        }),
+        "/var/lib": () => fake.measured("/var/lib", { entries: [fake.diskEntry("/var/lib", 4, "folder"), fake.diskEntry("/var/lib/left.bin", 4, "file")], whole: false }),
+      };
+    },
+    processes: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "processes" }, { serverId: "s2", section: "processes" }], activeServerId: "s1" };
+      fake.processes.processes = [
+        fake.process(1, "systemd", { parent: 0, command: "/sbin/init" }),
+        fake.process(2, "kthreadd", { parent: 0, kernel: true, memoryBytes: null }),
+        fake.process(70, "sshd", { command: "sshd: admin [priv]", guardsAccess: true }),
+        fake.process(80, "nginx", { command: "nginx: master process /usr/sbin/nginx", cpuTicks: 500, earlierCpuTicks: 455, memoryBytes: 80 * 1024 ** 2 }),
+        fake.process(81, "nginx", { parent: 80, command: "nginx: worker process", user: "www-data", userId: 33, cpuTicks: 100, earlierCpuTicks: 95 }),
+        fake.process(90, "<b>odd</b> app", { command: "<i>odd</i> --flag", user: null, userId: 1234, memoryBytes: 2 * 1024 ** 3 }),
+        fake.process(95, "defunct", { state: "zombie", memoryBytes: null }),
+      ];
+      fake.processDetails[80] = { command: "nginx: master process /usr/sbin/nginx -g daemon on;", folder: "/", program: "/usr/sbin/nginx", unit: { name: "nginx.service", user: false }, container: null };
+    },
+    /** Команды: своя, общая, от root с вопросом и с именем, похожим на разметку. */
+    commands: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "commands" }, { serverId: "s2", section: "commands" }], activeServerId: "s1" };
+      fake.commands = [
+        fake.command("c1", "<b>Disk</b>", "df -h"),
+        fake.command("c2", "Clean up", "docker system prune -f\necho done", { serverId: null, asRoot: true, ask: true }),
+        fake.command("c3", "Follow the log", "tail -f /var/log/nginx/access.log"),
+      ];
+    },
+    /** Туннели всех трёх видов; имя одного похоже на разметку. */
+    tunnels: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "tunnels" }, { serverId: "s2", section: "tunnels" }], activeServerId: "s1" };
+      const tunnel = (id, name, change) => ({ id, serverId: "s1", name, kind: "local", bindHost: "localhost", bindPort: 5432, targetHost: "127.0.0.1", targetPort: 5432, ...change });
+      fake.tunnels = [
+        tunnel("t1", "Database", {}),
+        tunnel("t2", "<b>Proxy</b>", { kind: "socks", bindPort: 1080, targetHost: "", targetPort: 0 }),
+        tunnel("t3", "Preview", { kind: "remote", bindHost: "0.0.0.0", bindPort: 8080, targetHost: "localhost", targetPort: 3000 }),
+      ];
+      fake.sockets.listeners = [fake.listener("0.0.0.0", 80), fake.listener("0.0.0.0", 53, { protocol: "udp" })];
+    },
+    /** Сотни портов и адресов: по ним видно, что прокручивается. */
+    manySockets: () => {
+      seeds.sockets();
+      fake.sockets.listeners.push(...Array.from({ length: 700 }, (_, index) => fake.listener("0.0.0.0", 20_000 + index, { owner: { id: 1000, name: "admin" } })));
+      fake.sockets.listeners[0].peers = Array.from({ length: 200 }, (_, index) => ({ protocol: "tcp", address: `10.9.${index}.7`, port: null, count: 1, states: [{ state: "established", count: 1 }] }));
+      fake.sockets.listeners[0].total = { active: 230, opening: 0, closing: 0, addresses: 230 };
+    },
+    /** Две тысячи пакетов: по ним видно, не запаздывает ли список. */
+    manyPackages: () => {
+      seeds.packages();
+      fake.packages.packages.push(...Array.from({ length: 2000 }, (_, index) => fake.package(`lib-number-${String(index).padStart(4, "0")}`, "One of many libraries with a rather long description of what it is for", index % 40 ? {} : { upgrade: { version: "2.0", security: index % 80 === 0 } })));
+    },
     /** Ключи, с которыми бывает всякое. */
     keys: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "ssh-keys" }, { serverId: "s2", section: "ssh-keys" }], activeServerId: "s1" };
@@ -188,10 +387,17 @@
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
-    /** Единственная вкладка прошлого запуска стоит на терминале. */
+    /** Прежняя версия сохранила вкладку на терминале: теперь он открывается в нижней панели. */
     terminal: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "terminal" }], activeServerId: "s1" }; },
-    /** Старым экранам не удалось подписаться на события бэкенда. */
-    noEvents: () => { fake.failListen = "log-stream-output"; },
+    /** Две вкладки прошлого запуска, службы и контейнеры: для нижней панели. */
+    dock: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" };
+      Object.assign(fake.capabilities, { systemd: true, journalctl: true, docker: true });
+      fake.units = [{ name: "ssh.service", description: "OpenBSD Secure Shell server" }, { name: "nginx.service", description: "A web server" }];
+      fake.containers = [{ name: "web", image: "nginx:1" }];
+    },
+    /** При первой загрузке окна не удалось подписаться на события бэкенда; повтор проходит. */
+    noEvents: () => { if (performance.getEntriesByType("navigation")[0].type !== "reload") fake.failListen = "log-stream-output"; },
     /** Сервер без systemd и контейнеров. */
     bare: () => { Object.assign(fake.capabilities, { systemd: false, docker: false, podman: false, packageManager: "apk" }); },
     /** Две вкладки прошлого запуска стоят на обзоре. */
@@ -271,6 +477,26 @@
     },
     /** Проектов Compose нет ни среди контейнеров, ни на диске. */
     noCompose: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "compose" }], activeServerId: "s1" }; },
+    /** Три сервера, третий ходит через второй; в `~/.ssh` есть ключи и настройки. */
+    servers: () => {
+      fake.settings.language = "ru";
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Inner", host: "10.0.0.3", port: 22, jumpHostId: "s2", groupName: "Home", tags: ["db"], notes: "first line" });
+      fake.secrets = { s1: { password: true, sudoPassword: true } };
+      const entry = (alias, change) => ({ alias, host: alias, username: null, port: 22, keyPath: null, jump: null, partial: false, ...change });
+      fake.ssh = {
+        sources: {
+          keys: [{ path: "/home/u/.ssh/id_ed25519", name: "id_ed25519", algorithm: "ssh-ed25519", encrypted: true }],
+          entries: [
+            entry("web", { host: "10.0.0.9", username: "anna", port: 2200, keyPath: "/home/u/.ssh/id_ed25519" }),
+            entry("inside", { partial: true, jump: { name: "bastion", host: "bastion.example", username: null, port: 22, several: true } }),
+            entry("nested", { jump: { name: "other", host: "localhost", username: "root", port: 2222, several: false } }),
+          ],
+        },
+        files: { "/home/u/.ssh/id_ed25519": { state: "encrypted", algorithm: "ssh-ed25519" }, "/home/u/.ssh/id_ed25519.pub": { state: "publicKey" } },
+      };
+    },
+    /** Список серверов с первого раза не читается. */
+    listFails: () => { fake.next.list_servers = () => { throw { kind: "message", message: "Could not read servers: database is locked" }; }; },
     bareContainers: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }], activeServerId: "s1" }; },
     bareFiles: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "files" }], activeServerId: "s1" }; },
   };
@@ -299,6 +525,27 @@
     const server = fake.servers.find((item) => item.id === serverId);
     return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
   };
+  /** Сохранённая команда сервера `s1`. */
+  fake.command = (id, name, command, change = {}) => ({ id, serverId: "s1", name, command, asRoot: false, ask: false, ...change });
+  /** Вывод команды, которая сейчас выполняется. */
+  /** Процесс списка. */
+  fake.process = (pid, name, change = {}) => ({
+    pid, name, startedTicks: 1000 + pid, parent: 1, command: null, userId: 0, user: "root", state: "sleeping", kernel: false,
+    threads: 1, cpuTicks: 10, earlierCpuTicks: 10, memoryBytes: 1024 ** 2, guardsAccess: false, ...change,
+  });
+  fake.print = (text, skipped = 0) => fake.emit("command-output", { operationId: fake.argsOf("run_saved_command").at(-1).operationId, text, skipped });
+  /** Отказ туннеля в том виде, в каком его отдаёт бэкенд. */
+  fake.tunnelFailure = (reason, change = {}) => ({ reason, field: null, target: "", detail: "", connection: null, ...change });
+  /** Меняет состояние туннеля и сообщает о нём событием. Возвращает то же, что команда запуска. */
+  fake.setTunnel = (id, state) => {
+    fake.tunnelRevision += 1;
+    const report = { id, serverId: fake.tunnels.find((tunnel) => tunnel.id === id).serverId, revision: fake.tunnelRevision, state };
+    fake.tunnelStates[id] = report;
+    fake.emit("tunnel-changed", structuredClone(report));
+    return report;
+  };
+  /** Состояние работающего туннеля. */
+  fake.runningTunnel = (change = {}) => ({ status: "running", since: 1798200000000, connections: 0, listens: null, narrowed: false, lastRefusal: null, ...change });
   /** Отказ в действии с файлом в том виде, в каком его отдаёт бэкенд. */
   fake.fileFailure = (reason, path, detail = "") => ({ kind: "fileFailed", reason, path, detail });
   /** Есть ли на «сервере» запись с таким путём. */
@@ -323,7 +570,7 @@
     return {
       unit, since: 1700000000, mainPid: running ? 4242 : null, memoryBytes: running ? 36 * 1024 ** 2 : null, tasks: running ? 3 : null,
       command: `/usr/sbin/${name.replace(".service", "")} -D`, unitFile: `/lib/systemd/system/${name}`, result: "success", exitStatus: 0, canReload: true,
-      journal: [`2026-12-24T07:39:03+0000 host systemd[1]: Started ${name}.`], ...fake.profiles[name],
+      journalPartial: false, journal: [`2026-12-24T07:39:03+0000 host systemd[1]: Started ${name}.`], ...fake.profiles[name],
     };
   };
   /** Отказ в действии со службой в том виде, в каком его отдаёт бэкенд. */
@@ -347,6 +594,40 @@
     return { ...fake.key(comment, { kind, options, fingerprint: `SHA256:${data}` }), id: `line of ${text.trim()}` };
   };
   /** Отказ в действии с учётной записью: код причины и то, к чему он относится. */
+  fake.packageFailure = (reason, names = [], detail = "") => ({ kind: "packageFailed", reason, names, detail });
+  /** Открытый порт с соединениями; чего не сказано, то обычное. */
+  fake.listener = (address, port, change = {}) => {
+    const protocol = change.protocol ?? "tcp";
+    const scope = ["0.0.0.0", "::"].includes(address) ? "all" : address.startsWith("127.") ? "loopback" : "address";
+    return { protocol, address, port, scope, alsoIpv4: false, socket: `${protocol} ${address} ${port}`, owner: { id: 0, name: "root" }, unit: null, container: null, total: { active: 0, opening: 0, closing: 0, addresses: 0 }, peers: [], ...change };
+  };
+  /** Установленный пакет «сервера». */
+  fake.package = (name, description, change = {}) => ({ name, version: "1.0", architecture: "all", description, held: false, upgrade: null, ...change });
+  /** План изменения: как настоящий, он называет всех, кого заденет. */
+  fake.packagePlan = (change) => {
+    const { packages } = fake.packages;
+    const planned = ({ name, version, upgrade }, kind) => ({ name, from: kind === "install" ? null : version, to: kind === "remove" ? null : (upgrade?.version ?? "1.0"), security: kind === "upgrade" ? upgrade.security : null });
+    const plan = { installs: [], upgrades: [], removals: [], staying: [], approximate: false, accessUnknown: false, downloadBytes: null };
+    if (change.kind === "install") {
+      plan.installs.push(planned({ name: change.name, version: null }, "install"));
+      plan.downloadBytes = 2048;
+    }
+    if (change.kind === "remove") plan.removals = packages.filter(({ name }) => name === change.name || fake.needs[change.name]?.includes(name)).map((item) => planned(item, "remove"));
+    const wanted = { upgrade: (item) => item.name === change.name, upgradeAll: () => true, upgradeSecurity: (item) => item.upgrade.security }[change.kind];
+    if (wanted) {
+      plan.upgrades = packages.filter((item) => item.upgrade && !item.held && wanted(item)).map((item) => planned(item, "upgrade"));
+      if (change.kind !== "upgrade") plan.staying = packages.filter((item) => item.upgrade && item.held && wanted(item)).map(({ name, held }) => ({ name, held }));
+    }
+    plan.lines = [...plan.installs, ...plan.upgrades, ...plan.removals].map(({ name, from, to }) => `${name} ${from} ${to}`);
+    return plan;
+  };
+  /** Делает с пакетами «сервера» то, что обещал план. */
+  fake.applyPlan = (plan) => {
+    const gone = new Set(plan.removals.map(({ name }) => name));
+    fake.packages.packages = fake.packages.packages.filter(({ name }) => !gone.has(name));
+    for (const { name, to } of plan.upgrades) Object.assign(fake.packages.packages.find((item) => item.name === name), { version: to, upgrade: null });
+    for (const { name } of plan.installs) fake.packages.packages.push(fake.package(name, fake.repository.find((item) => item.name === name)?.description ?? ""));
+  };
   fake.accountFailure = (reason, target = "", detail = "") => ({ kind: "accountFailed", reason, target, detail });
   /** Обычный местный пользователь. */
   fake.user = (name, uid, change = {}) => ({
@@ -424,6 +705,26 @@
   };
   /** Аргументы всех вызовов команды. */
   fake.argsOf = (command) => fake.calls.filter((call) => call.command === command).map((call) => call.args);
+  /** Запись измерения: размер в гигабайтах. */
+  fake.diskEntry = (path, gigabytes, kind) => ({ path, bytes: gigabytes * 1024 ** 3, kind, modifiedAt: 1798000000, lengthBytes: kind === "file" ? gigabytes * 1024 ** 3 : 4096 });
+  /** Удачное измерение папки; занято 30 ГБ, две папки закрыты, один файл удалён, но открыт. */
+  fake.measured = (folder, change = {}) => ({
+    status: "measured",
+    measurement: {
+      folder, entries: [], unnamed: [], walked: 120345, unread: 2, cut: false, capped: false, whole: true, fileSystem: "ext4", usedBytes: 30 * 1024 ** 3,
+      held: [{ path: "/var/log/nginx/access.log", bytes: 3 * 1024 ** 3, mounts: ["/"], processes: [{ pid: 80, name: "nginx" }, { pid: 81, name: null }], holders: 23 }],
+      gap: { reason: "passwordRejected", detail: "" },
+      ...change,
+    },
+  });
+  /** Состояние хранилища паролей. */
+  fake.vaultStatus = () => ({ configured: fake.vault.configured, unlocked: !fake.locked && (fake.vault.configured || fake.vault.setUp) });
+  /** Сервер и все, кто подключается через него. */
+  fake.routedThrough = (serverId) => {
+    const affected = [serverId];
+    for (const id of affected) affected.push(...fake.servers.filter((server) => server.jumpHostId === id && !affected.includes(server.id)).map((server) => server.id));
+    return affected;
+  };
   // Начальное состояние собирается помощниками, поэтому задаётся после них.
   seeds[new URLSearchParams(location.search).get("seed")]?.();
 
@@ -434,17 +735,58 @@
     save_workspace: ({ workspace }) => { fake.workspace = structuredClone(workspace); return null; },
     get_settings: () => structuredClone(fake.settings),
     save_settings: ({ settings }) => { fake.settings = structuredClone(settings); return null; },
-    get_state: () => ({ version: 1, sshKeys: [], sshConfigEntries: [], servers: structuredClone(fake.servers) }),
-    // Как настоящий бэкенд: изменённый сервер теряет подключение.
-    save_server: ({ draft }) => {
+    list_servers: () => structuredClone(fake.servers),
+    read_ssh_sources: () => structuredClone(fake.ssh.sources),
+    inspect_private_key: ({ path }) => ({ state: "missing", algorithm: null, ...fake.ssh.files[path] }),
+    get_saved_secrets: ({ serverId }) => (fake.locked ? null : { password: false, keyPassphrase: false, sudoPassword: false, ...fake.secrets[serverId] }),
+    get_server_change_effect: ({ draft }) => {
       const known = fake.servers.find((server) => server.id === draft.id);
-      const server = { ...(known ?? { id: `s${fake.servers.length + 1}`, createdAt: now }), ...draft, updatedAt: now };
-      if (known) Object.assign(known, server);
-      else fake.servers.push(server);
-      return { server: structuredClone(server), invalidatedServerIds: known ? [server.id] : [] };
+      const secret = draft.secrets[draft.authMethod === "password" ? "password" : "keyPassphrase"];
+      const same = known && ["host", "port", "username", "authMethod", "keyPath", "jumpHostId"].every((name) => (known[name] ?? "") === (draft[name] ?? ""));
+      return !known || (same && secret.kind === "keep") ? [] : fake.routedThrough(draft.id);
     },
-    get_credential_status: () => ({ configured: true, unlocked: !fake.locked }),
-    unlock_credentials: () => { fake.locked = false; return { configured: true, unlocked: true }; },
+    get_server_delete_effect: ({ serverId }) => fake.routedThrough(serverId),
+    // Как настоящий бэкенд: всё или ничего, а соединения закрывает только то, от чего они зависят.
+    save_server: ({ draft }) => {
+      const invalidatedServerIds = handlers.get_server_change_effect({ draft });
+      const { secrets, secretsFrom, isNew, ...fields } = draft;
+      const kept = Object.values(secrets).every(({ kind }) => kind === "keep");
+      if (!kept || (secretsFrom && fake.vault.configured)) {
+        if (!fake.vault.configured && !fake.vault.setUp) throw { kind: "masterPasswordSetupRequired", message: "Create a master password" };
+        if (fake.locked) throw { kind: "masterPasswordRequired", message: "Unlock the credential vault" };
+        const saved = { ...fake.secrets[secretsFrom ?? draft.id] };
+        for (const [name, change] of Object.entries(secrets)) if (change.kind !== "keep") saved[name] = change.kind === "set";
+        fake.secrets[draft.id] = saved;
+        fake.vault.configured = true;
+      }
+      const known = fake.servers.find((server) => server.id === draft.id);
+      const server = { ...(known ?? { createdAt: now }), ...fields, updatedAt: now };
+      if (known) Object.assign(known, server);
+      else if (isNew) fake.servers.push(server);
+      return { server: structuredClone(server), invalidatedServerIds };
+    },
+    delete_server: ({ serverId }) => {
+      const invalidatedServerIds = fake.routedThrough(serverId);
+      fake.servers = fake.servers.filter((server) => server.id !== serverId);
+      if (!fake.locked) delete fake.secrets[serverId];
+      return { invalidatedServerIds, secretsErased: !fake.locked };
+    },
+    get_credential_status: () => fake.vaultStatus(),
+    unlock_credentials: ({ masterPassword }) => {
+      if (fake.vault.configured && fake.vault.password && masterPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };
+      fake.vault.password ??= masterPassword;
+      fake.vault.setUp = true;
+      fake.locked = false;
+      return fake.vaultStatus();
+    },
+    lock_credentials: () => { fake.locked = fake.vault.configured; fake.vault.setUp = false; return fake.vaultStatus(); },
+    change_master_password: ({ currentPassword, newPassword }) => {
+      if (fake.vault.password && currentPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };
+      fake.vault.password = newPassword;
+      fake.locked = false;
+      return fake.vaultStatus();
+    },
+    reset_credentials: () => { fake.vault = { configured: false, setUp: false, password: null }; fake.secrets = {}; fake.locked = false; return fake.vaultStatus(); },
     connect_server: ({ serverId }) => ({ serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) }),
     disconnect_server: () => null,
     cancel_operation: () => null,
@@ -471,7 +813,7 @@
         return a < b ? -1 : a > b ? 1 : left.name.localeCompare(right.name);
       });
       const items = shown.slice(request.offset, request.offset + request.limit);
-      return { items, hasMore: request.offset + items.length < shown.length, total: shown.length, hiddenCount: all.filter((entry) => entry.hidden).length, truncated: false };
+      return { items, hasMore: request.offset + items.length < shown.length, total: shown.length, hiddenCount: all.filter((entry) => entry.hidden).length, truncated: false, unnamed: fake.unnamed ?? 0 };
     },
     create_remote_folder: ({ path }) => { if (fake.exists(path)) throw fake.fileFailure("exists", path); fake.entries[path] = { kind: "directory" }; return null; },
     create_remote_file: ({ path }) => { if (fake.exists(path)) throw fake.fileFailure("exists", path); fake.files[path] = { content: "", sha: `sha-${++shaCounter}`, lineEnding: "lf" }; return null; },
@@ -627,15 +969,82 @@
       }
       return { kind: "present", project: structuredClone(project) };
     },
-    get_saved_commands: () => structuredClone(fake.commands),
-    run_saved_command: ({ serverId, command }) => ({ serverId, serverName: fake.servers.find((server) => server.id === serverId)?.name ?? "", stdout: `output of ${command} on ${serverId}`, stderr: "", exitCode: 0 }),
-    get_disk_snapshot: () => ({ mounts: [], largestFiles: [{ path: "/var/lib/big.img", sizeBytes: 1024, modifiedAt: null }], largestDirs: [], dockerUsage: null, scanWarnings: [] }),
+    get_saved_commands: ({ serverId }) => structuredClone(fake.commands.filter((command) => command.serverId === null || command.serverId === serverId)),
+    // Как настоящий бэкенд: поля проверяются при сохранении, и отказ называет поле.
+    save_saved_command: ({ input }) => {
+      const field = !input.name.trim() ? "name" : !input.command.trim() ? "command" : null;
+      if (field) throw { kind: "commandFailed", reason: "empty", field, detail: "" };
+      const saved = { ...input, id: input.id ?? `c${fake.commands.length + 10}` };
+      fake.commands = [...fake.commands.filter(({ id }) => id !== saved.id), saved].sort((left, right) => left.name.localeCompare(right.name));
+      return saved;
+    },
+    delete_saved_command: ({ id }) => { fake.commands = fake.commands.filter((command) => command.id !== id); },
+    run_saved_command: ({ serverId, command }) => {
+      const name = fake.commands.find((item) => item.command === command)?.name;
+      return { outcome: { status: "finished", exitCode: 0, background: 0 }, output: `output of ${command} on ${serverId}\n`, dropped: 0, ...fake.commandRuns[name] };
+    },
+    get_terminal_command: ({ command, asRoot }) => (asRoot ? `sudo sh -c '${command}'` : command),
+    list_file_systems: () => structuredClone(fake.disk.systems),
+    measure_folder: ({ folder }) => (fake.disk.measured[folder]?.() ?? fake.measured(folder)),
+    get_container_disk_usage: () => structuredClone(fake.disk.containers),
+    get_power_state: () => structuredClone(fake.power),
+    check_access_after_reboot: () => structuredClone(fake.forecast),
+    // Как настоящий бэкенд: занятое не заменяется, а риск без согласия — отказ.
+    change_power: ({ request }) => {
+      const refuse = (reason, detail = "") => { throw { kind: "powerFailed", reason, detail }; };
+      if ((fake.forecast.config.state === "invalid" || fake.forecast.autostart === "no") && !request.accessLossAccepted) refuse("accessAtRisk");
+      if (fake.power.plan.state === "planned") refuse("occupied");
+      if (request.minutes === null) return { outcome: "started" };
+      const word = request.kind === "reboot" ? "reboot" : "poweroff";
+      fake.power.plan = { state: "planned", plan: { kind: request.kind, word, atMicros: (fake.power.serverTime + request.minutes * 60) * 1e6, message: "Scheduled by servmgrbox" } };
+      return { outcome: "planned", state: structuredClone(fake.power) };
+    },
+    cancel_power: ({ plan }) => {
+      if (fake.power.plan.plan?.atMicros !== plan.atMicros) throw { kind: "powerFailed", reason: "changed", detail: "" };
+      fake.power.plan = { state: "nothing" };
+      return structuredClone(fake.power);
+    },
+    probe_boot: () => structuredClone(fake.power.boot),
+    get_cleanup_sizes: () => structuredClone(fake.cleanup),
+    run_cleanup: ({ job }) => {
+      if (job.kind === "containers") {
+        fake.cleanup.containers = { program: "docker", images: 0, buildCache: "0B" };
+        return { outcome: "containers", imagesRemoved: 2, imagesFreed: "12.5MB", cacheFreed: "49.15kB", problem: "" };
+      }
+      const key = job.kind === "journal" ? "journalBytes" : "packagesBytes";
+      const beforeBytes = fake.cleanup[key];
+      fake.cleanup[key] = job.kind === "journal" ? Math.min(beforeBytes, job.keepMegabytes * 1024 ** 2) : 0;
+      return { outcome: "measured", beforeBytes, afterBytes: fake.cleanup[key] };
+    },
+    get_security_state: () => structuredClone(fake.security),
+    get_outdated_programs: () => structuredClone(fake.outdated),
+    // Как настоящий бэкенд: записанное действует, только если его не отменяет другой файл.
+    set_auto_updates: ({ enabled }) => {
+      const auto = fake.security.autoUpdates;
+      if (!fake.autoOverride) {
+        auto.switchedOn = enabled;
+        auto.problems = auto.problems.filter(({ kind }) => kind !== "switchedOff");
+        if (!enabled) auto.problems.unshift({ kind: "switchedOff" });
+      }
+      return { status: "read", autoUpdates: structuredClone(auto), overriddenBy: fake.autoOverride };
+    },
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,
-    start_log_stream: ({ request }) => ({ sessionId: request.sessionId }),
+    get_terminal_job: ({ sessionId }) => structuredClone(fake.terminalJobs[sessionId] ?? fake.terminalJob),
+    // Как настоящий бэкенд: строки приходят событиями, а чего показать нельзя — отказ с причиной.
+    start_log_stream: ({ request: { sessionId, log } }) => {
+      const { kind } = log.source;
+      const origin = kind === "file" ? { kind: "file", path: log.source.path } : { kind: kind === "container" || kind === "compose" ? "program" : fake.logs.system };
+      fake.logs.session = sessionId;
+      setTimeout(() => { fake.emit("log-stream-output", { sessionId, text: fake.logs.text, dropped: 0 }); }, 0);
+      return { sessionId, origin, partial: fake.logs.partial && origin.kind === "journal" };
+    },
     close_log_stream: () => null,
+    log_stream_shown: () => null,
+    get_log_files: () => structuredClone(fake.logs.files),
     terminal_input: () => null,
     terminal_resize: () => null,
+    terminal_seen: () => null,
     list_cron_jobs: () => structuredClone(fake.cron),
     // Как настоящий бэкенд: строка с новым содержимым получает новый идентификатор, а прежний ничего не находит.
     save_cron_job: ({ input }) => {
@@ -676,7 +1085,64 @@
       if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
       return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
     },
-    get_packages: () => ({ manager: "APT", pendingUpgrades: 0, packages: { items: [{ name: "nginx", version: "1.0", architecture: "all", description: "web server", installed: true }], hasMore: false } }),
+    list_processes: ({ twice }) => structuredClone({ ...fake.processes, earlierUptimeSeconds: twice ? fake.processes.uptimeSeconds - 0.5 : null }),
+    read_process: ({ pid, startedTicks }) => {
+      if (!fake.processes.processes.some((one) => one.pid === pid && one.startedTicks === startedTicks)) throw { kind: "processFailed", reason: "gone", detail: "" };
+      return structuredClone(fake.processDetails[pid] ?? { command: null, folder: null, program: null, unit: null, container: null });
+    },
+    signal_process: ({ pid, startedTicks }) => {
+      const { processes } = fake.processes;
+      if (!processes.some((one) => one.pid === pid && one.startedTicks === startedTicks)) throw { kind: "processFailed", reason: "gone", detail: "" };
+      fake.processes.processes = processes.filter((one) => one.pid !== pid);
+      return "ended";
+    },
+    get_tunnels: ({ serverId }) => structuredClone(fake.tunnels.filter((tunnel) => tunnel.serverId === serverId)),
+    get_tunnel_states: ({ serverId }) => structuredClone(Object.values(fake.tunnelStates).filter((report) => report.serverId === serverId)),
+    // Как настоящий бэкенд: поля проверяются при сохранении, и отказ называет поле.
+    save_tunnel: ({ input }) => {
+      const refuse = (reason, field) => { throw { kind: "tunnelFailed", ...fake.tunnelFailure(reason, { field }) }; };
+      if (!input.name.trim()) refuse("empty", "name");
+      if (!input.bindPort) refuse("badPort", "bindPort");
+      if (input.kind === "socks" && !["localhost", "127.0.0.1", "::1"].includes(input.bindHost)) refuse("notLoopback", "bindHost");
+      if (input.kind !== "socks" && !input.targetHost) refuse("empty", "targetHost");
+      if (input.kind !== "socks" && !input.targetPort) refuse("badPort", "targetPort");
+      const saved = { ...input, id: input.id ?? `t${fake.tunnels.length + 10}`, ...(input.kind === "socks" ? { targetHost: "", targetPort: 0 } : {}) };
+      fake.tunnels = [...fake.tunnels.filter(({ id }) => id !== saved.id), saved].sort((left, right) => left.name.localeCompare(right.name));
+      return saved;
+    },
+    delete_tunnel: ({ id }) => { fake.tunnels = fake.tunnels.filter((tunnel) => tunnel.id !== id); delete fake.tunnelStates[id]; },
+    start_tunnel: ({ id }) => {
+      const { name } = fake.tunnels.find((tunnel) => tunnel.id === id);
+      return fake.setTunnel(id, fake.tunnelOutcomes[name] ?? fake.runningTunnel());
+    },
+    stop_tunnel: ({ id }) => { fake.setTunnel(id, { status: "stopped" }); },
+    read_sockets: () => structuredClone(fake.sockets),
+    read_socket_owners: () => structuredClone(fake.socketOwners),
+    read_packages: () => structuredClone(fake.packages),
+    search_packages: ({ query }) => ({ packages: fake.repository.filter(({ name }) => name.includes(query)), more: false }),
+    read_package: ({ name }) => ({ version: "1.0", description: `All about ${name}`, homepage: `https://example.com/${name}`, installedBytes: 1048576, depends: ["libc6"] }),
+    // Как настоящий бэкенд: занятый менеджер и доступ к серверу проверяются до плана.
+    plan_package_change: ({ change }) => {
+      const { work } = fake.packages;
+      if (work.status === "busy") throw fake.packageFailure("busy", work.program ? [work.program] : []);
+      const plan = fake.packagePlan(change);
+      if (plan.removals.some(({ name }) => name === "openssh-server")) throw fake.packageFailure("protected", ["openssh-server"]);
+      return plan;
+    },
+    // Как настоящий бэкенд: другой план останавливает изменение.
+    run_package_change: ({ change, lines }) => {
+      const plan = fake.packagePlan(change);
+      if (plan.lines.join() !== lines.join()) throw fake.packageFailure("changed", [change.name ?? ""]);
+      fake.applyPlan(plan);
+      if (change.kind === "finish") Object.assign(fake.packages, { interrupted: false, unfinished: [] });
+      return { status: "done", newSettings: [] };
+    },
+    check_package_change: ({ plan }) => {
+      const names = new Set(fake.packages.packages.map(({ name }) => name));
+      const remaining = plan.installs.map(({ name }) => name).filter((name) => !names.has(name));
+      return remaining.length ? { status: "partly", remaining, detail: "", newSettings: null } : { status: "done", newSettings: null };
+    },
+    refresh_package_lists: () => { Object.assign(fake.packages, { upgradesKnown: true, detail: "", listsUpdatedAt: 1798200000 }); return { complete: true, detail: "" }; },
     read_accounts: () => structuredClone({ ...fake.accounts, users: fake.accounts.users.map((user) => ({ ...user, protection: user.uid === 0 ? "root" : user.name === fake.accounts.active ? "active" : null })) }),
     read_account_logins: () => {
       if (fake.loginsGap) return structuredClone(fake.loginsGap);

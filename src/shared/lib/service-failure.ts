@@ -6,7 +6,7 @@
 import type { ServiceFailure, ServiceReason } from "../api/models";
 import { errorText } from "./error-text";
 
-const reasons: ReadonlySet<string> = new Set<ServiceReason>(["notFound", "masked", "failed", "accessUnit", "invalidName", "noSystemd"]);
+const reasons: ReadonlySet<string> = new Set<ServiceReason>(["notFound", "masked", "failed", "accessUnit", "configInvalid", "invalidName", "noSystemd"]);
 
 /** Отличает известную причину от той, которую интерфейс назвать не сумеет. */
 function isReason(value: unknown): value is ServiceReason {

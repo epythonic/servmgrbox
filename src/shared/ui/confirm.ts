@@ -4,6 +4,7 @@
  * любой код каркаса, в том числе хранилище, у которого своего окна нет.
  */
 import { shallowRef, watch } from "vue";
+import { questionOpen } from "@/shared/lib/questions";
 
 /** Что спросить. */
 export interface ConfirmRequest {
@@ -48,11 +49,16 @@ export function confirmAction(request: ConfirmRequest): Promise<boolean> {
 /** Конец последнего вопроса, заданного по очереди: следующий ждёт его. */
 let turn: Promise<unknown> = Promise.resolve();
 
+/** Есть ли на экране вопрос: каркаса или операции. */
+function asked(): boolean {
+  return openConfirm.value !== null || questionOpen.value;
+}
+
 /** Ждёт, пока на экране не останется вопроса, кем бы он ни был задан. */
 function untilFree(): Promise<void> {
-  if (!openConfirm.value) return Promise.resolve();
+  if (!asked()) return Promise.resolve();
   return new Promise((resolve) => {
-    const stop = watch(openConfirm, (open) => {
+    const stop = watch(asked, (open) => {
       if (open) return;
       stop();
       resolve();
@@ -70,15 +76,11 @@ function untilFree(): Promise<void> {
  *
  * Вопрос ждёт и того, что уже на экране, даже заданного не по очереди: иначе
  * он сменил бы его на глазах, и щелчок, нацеленный на «Удалить», пришёлся бы
- * на «Заменить».
+ * на «Заменить». Вопроса операции он ждёт по той же причине: мастер-пароль
+ * допечатывали бы уже в другое окно.
  */
 export function confirmInTurn(request: ConfirmRequest, stillWanted: () => boolean = () => true): Promise<boolean> {
   const answer = turn.then(untilFree).then(() => (stillWanted() ? confirmAction(request) : false));
   turn = answer;
   return answer;
-}
-
-/** Отвечает отказом на открытый вопрос: его заслонило окно, которое важнее. */
-export function dismissConfirm(): void {
-  openConfirm.value?.answer(false);
 }

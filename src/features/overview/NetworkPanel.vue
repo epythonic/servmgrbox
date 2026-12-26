@@ -6,8 +6,6 @@ import PanelBox from "@/shared/ui/PanelBox.vue";
 
 defineProps<{
   interfaces: readonly OverviewInterface[];
-  /** На сервере есть чем посмотреть порты: ссылка на раздел имеет смысл. */
-  portsAvailable: boolean;
 }>();
 const emit = defineEmits<{
   /** Пользователь просит раздел «Порты»; его открывает каркас. */
@@ -18,7 +16,7 @@ const { t } = useI18n();
 
 <template>
   <PanelBox :title="t('overview.network.title')" data-overview="network">
-    <template v-if="portsAvailable" #actions>
+    <template #actions>
       <button type="button" class="link" data-overview="open-ports" @click="emit('ports')">{{ t("overview.network.ports") }}</button>
     </template>
     <ul v-if="interfaces.length" class="rows">

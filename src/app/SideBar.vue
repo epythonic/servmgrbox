@@ -6,13 +6,15 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useSettings } from "@/features/settings/store";
-import { useLegacy } from "@/legacy/bridge";
+import { useServers } from "@/features/servers/store";
 import type { ServerProfile } from "@/shared/api/models";
 import { capabilitiesOf, isConnected } from "@/shared/api/sessions";
 import { groupOf, missingRequirement, navigation, sections, type SectionId } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import PopupMenu, { type MenuItem } from "@/shared/ui/PopupMenu.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
+import { useDock } from "./dock";
+import { missingText } from "./missing";
 import SectionTree from "./SectionTree.vue";
 import { useWorkspace } from "./workspace";
 
@@ -20,6 +22,10 @@ const { server, section } = defineProps<{ server: ServerProfile; section: Sectio
 const { t } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
+const servers = useServers();
+const dock = useDock();
+/** Сколько терминалов и журналов этого сервера открыто в нижней панели. */
+const opened = computed(() => ({ terminal: dock.countOf(server.id, "terminal"), logs: dock.countOf(server.id, "logs") }));
 
 /** В узком окне полное меню не оставило бы места содержимому. */
 const narrowWindow = window.matchMedia("(max-width: 899px)");
@@ -53,21 +59,21 @@ function run(action: ServerAction): void {
   if (action === "connect") workspace.connect(server.id);
   else if (action === "disconnect") void workspace.disconnect(server.id);
   else if (action === "close") void workspace.closeTab(server.id);
-  else useLegacy().editServer(server.id);
+  else servers.openForm("edit", server.id);
 }
 
 /** Разделы группы для всплывающего меню узкого вида. */
 function groupItems(children: readonly SectionId[]): MenuItem<SectionId>[] {
   return children.map((id) => {
     const missing = missingRequirement(id, capabilities.value);
-    return { id, label: t(`sections.${id}`), icon: sections[id].icon, selected: id === section, unavailable: missing ? t(`missing.${missing}`) : undefined };
+    return { id, label: t(`sections.${id}`), icon: sections[id].icon, selected: id === section, unavailable: missing ? missingText(missing, capabilities.value) : undefined };
   });
 }
 
 /** Подпись раздела верхнего уровня в узком виде вместе с причиной недоступности. */
 function title(id: SectionId): string {
   const missing = missingRequirement(id, capabilities.value);
-  return missing ? `${t(`sections.${id}`)}. ${t(`missing.${missing}`)}` : t(`sections.${id}`);
+  return missing ? `${t(`sections.${id}`)}. ${missingText(missing, capabilities.value)}` : t(`sections.${id}`);
 }
 </script>
 
@@ -87,7 +93,7 @@ function title(id: SectionId): string {
     </div>
 
     <div class="sections">
-      <SectionTree v-if="!narrow" :current="section" :expanded="settings.expandedGroups" :capabilities="capabilities" @select="workspace.openSection" @toggle="settings.toggleGroup($event)" />
+      <SectionTree v-if="!narrow" :current="section" :expanded="settings.expandedGroups" :capabilities="capabilities" :opened="opened" @select="workspace.openSection" @toggle="settings.toggleGroup($event)" />
       <template v-for="item in navigation" v-else :key="item.id">
         <button v-if="item.kind === 'section'" type="button" :class="['icon-row', { selected: item.id === section }]" :data-section="item.id" :aria-label="title(item.id)" :title="title(item.id)" :aria-current="item.id === section ? 'page' : undefined" @click="workspace.openSection(item.id)">
           <AppIcon :name="sections[item.id].icon" />

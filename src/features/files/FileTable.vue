@@ -174,6 +174,7 @@ function ariaSort(column: FolderSort): "ascending" | "descending" | "none" {
 
   .sort {
     display: inline-flex;
+    align-items: center;
     gap: 6px;
     min-height: 26px;
     margin: 0 -6px;

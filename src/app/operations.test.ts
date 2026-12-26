@@ -24,7 +24,7 @@ describe("operation summary", () => {
   it("counts the action next to a background read as before", () => {
     const refresh = operation("get_overview", "read", 1000, true);
     const restart = operation("signal_process", "action", 900);
-    const waiting = operation("package_action", "long");
+    const waiting = operation("run_package_change", "long");
     expect(summarize([refresh, restart, waiting], 1500)).toEqual({ main: restart, running: 1, queued: 1 });
     // Затянувшееся обновление входит в счёт, но главной остаётся действие.
     expect(summarize([refresh, restart, waiting], 9000)).toEqual({ main: restart, running: 2, queued: 1 });

@@ -20,10 +20,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Оболочки, которые ищутся в контейнере, по порядку.
 const SHELLS: [&str; 4] = ["/bin/sh", "/bin/bash", "/bin/ash", "/bin/zsh"];
 
-/// Ошибка для мест, где у отказа нет кода.
-const NO_SHELL: &str =
-    "No supported command shell was found in this container. It may use a distroless image.";
-
 /// Ответ `docker ps` или `podman ps`.
 #[derive(Debug, PartialEq, Eq)]
 enum Probe {
@@ -188,20 +184,8 @@ fn first_shell(
     Ok(None)
 }
 
-/// Ищет оболочку в контейнере по имени или идентификатору; её отсутствие —
-/// ошибка с текстом.
-pub(crate) fn container_shell(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    runtime: &ContainerRuntime,
-    container: &str,
-) -> Result<&'static str, String> {
-    shell_in(client, profile, store, runtime, container)?.ok_or_else(|| NO_SHELL.to_string())
-}
-
 /// Ищет оболочку в контейнере; `None` — нет ни одной.
-fn shell_in(
+pub(crate) fn find_shell(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
@@ -268,7 +252,7 @@ pub(crate) fn terminal_command(
     if state.stdout.trim() != "true" {
         return Err(ContainerFailure::new(ContainerReason::NotRunning, container).into_error());
     }
-    let shell = shell_in(client, profile, store, &runtime, container)?
+    let shell = find_shell(client, profile, store, &runtime, container)?
         .ok_or_else(|| ContainerFailure::new(ContainerReason::NoShell, container).into_error())?;
     let command = format!(
         "exec {} exec -it {} {}",
@@ -311,38 +295,12 @@ pub(crate) fn run_container_log_command(
     }
 }
 
-/// Фильтр времени в записи, понятной Docker. `None`, если он не задан.
-fn docker_since_argument(since: Option<&str>) -> Result<Option<String>, String> {
-    let Some(value) = since.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    if value
-        .chars()
-        .any(|character| matches!(character, '\0' | '\n' | '\r'))
-    {
-        return Err("Invalid log time filter".to_string());
-    }
-    let value = match value {
-        "1 hour ago" => "1h".to_string(),
-        "today" => "today".to_string(),
-        _ => value.to_string(),
-    };
-    Ok(Some(value))
-}
-
-/// Фильтр времени для `--since`, готовый для команды. Начало сегодняшнего дня
-/// вычисляет сервер по своим часам.
-pub(crate) fn docker_since_shell_argument(since: Option<&str>) -> Result<Option<String>, String> {
-    let Some(value) = docker_since_argument(since)? else {
-        return Ok(None);
-    };
-    if value == "today" {
-        return Ok(Some(
-            "\"$(date '+%Y-%m-%dT00:00:00%z' | sed 's/\\([+-][0-9][0-9]\\)\\([0-9][0-9]\\)$/\\1:\\2/')\""
-                .to_string(),
-        ));
-    }
-    Ok(Some(quote_shell(&value)))
+/// Команда, которая читает последние строки журнала контейнера.
+pub(crate) fn container_log_command(runtime: &str, container: &str, lines: u32) -> String {
+    format!(
+        "{runtime} logs --tail {lines} {} 2>&1",
+        quote_shell(container)
+    )
 }
 
 #[cfg(test)]
@@ -391,22 +349,6 @@ mod tests {
         assert_eq!(
             first_shell(|_| Ok(output(1, "no such container"))),
             Err("no such container".to_string())
-        );
-    }
-
-    /// Фильтр времени: «сегодня» считает сервер, остальное экранируется.
-    #[test]
-    fn the_time_filter_is_quoted() {
-        assert_eq!(docker_since_shell_argument(None), Ok(None));
-        assert_eq!(docker_since_shell_argument(Some(" ")), Ok(None));
-        assert_eq!(
-            docker_since_shell_argument(Some("2h; id")),
-            Ok(Some("'2h; id'".to_string()))
-        );
-        let today = docker_since_shell_argument(Some("today")).unwrap().unwrap();
-        assert!(
-            today.starts_with("\"$(date '+%Y-%m-%dT00:00:00%z'"),
-            "{today}"
         );
     }
 }

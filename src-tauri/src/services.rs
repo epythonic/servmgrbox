@@ -1,13 +1,15 @@
 //! Раздел «Службы»: службы systemd.
 
+use crate::journal_access;
 use crate::models::*;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, with_long_work_client, SshClient,
-    LONG_COMMAND_TIMEOUT, SERVICE_FAILED,
+    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT, SERVICE_FAILED,
 };
+use crate::ssh_config_check;
 use crate::storage::Store;
-use crate::sudo::run_as;
+use crate::sudo::{self, run_as};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -19,6 +21,8 @@ const ACCESS_SCRIPT: &str = include_str!("scripts/service_access.sh");
 const UNITS_SCRIPT: &str = include_str!("scripts/service_units.sh");
 /// Скрипт, который читает сведения об одной службе и её журнал.
 const DETAILS_SCRIPT: &str = include_str!("scripts/service_details.sh");
+/// Сколько последних строк журнала в сведениях; то же число стоит в скрипте.
+const JOURNAL_LINES: u32 = 60;
 /// Предел вывода скрипта сведений: свойства и шестьдесят строк журнала.
 const DETAILS_LIMIT_BYTES: usize = 1024 * 1024;
 /// Сколько служб уходит в интерфейс; сверх этого список помечен неполным.
@@ -40,6 +44,9 @@ pub(crate) enum ServiceReason {
     /// Остановка или выключение службы, через которую подключено приложение,
     /// без согласия на потерю доступа.
     AccessUnit,
+    /// С нынешними настройками служба доступа не запустится; слова sshd в
+    /// `detail`.
+    ConfigInvalid,
     InvalidName,
     NoSystemd,
 }
@@ -276,15 +283,23 @@ fn parse_profile(output: &str, mark: &str, service: &str) -> Option<ServiceProfi
         result: text("Result").map(str::to_string),
         exit_status: text("ExecMainStatus").and_then(|value| value.parse().ok()),
         can_reload: text("CanReload") == Some("yes"),
-        journal: parts.get("journal").map(|lines| {
-            lines
-                .iter()
-                // Строки вида «-- No entries --» пишет сам journalctl.
-                .filter(|line| !line.starts_with("-- ") && !line.trim().is_empty())
-                .map(|line| line.to_string())
-                .collect()
+        journal: parts
+            .get("journal")
+            .map(|lines| journal_lines(lines.iter().copied())),
+        journal_partial: parts.get("visibility").is_some_and(|lines| {
+            !lines
+                .first()
+                .is_some_and(|word| journal_access::is_full(word))
         }),
     })
+}
+
+/// Записи журнала без строк вида «-- No entries --»: их пишет сам journalctl.
+fn journal_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    lines
+        .filter(|line| !line.starts_with("-- ") && !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Все службы сервера с состоянием автозапуска, упавшие первыми. Ничего не
@@ -322,7 +337,10 @@ pub fn list_services(
 fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, String> {
     let mark = new_mark();
     let output = client.exec_posix_script_bounded(
-        &format!("{ACCESS_SCRIPT}\n{DETAILS_SCRIPT}"),
+        &format!(
+            "{ACCESS_SCRIPT}\n{}\n{DETAILS_SCRIPT}",
+            journal_access::SCRIPT
+        ),
         &[&mark, service],
         DETAILS_LIMIT_BYTES,
     )?;
@@ -334,18 +352,57 @@ fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, S
     Ok(profile)
 }
 
-/// Сведения о службе и последние строки её журнала. Ничего не меняет и root
-/// не требует: журнал, который пользователю соединения читать нельзя, придёт
-/// пустым.
+/// Дочитывает журнал службы от root, если пользователю соединения видны только
+/// свои записи, а root доступен. Иначе сведения остаются с пометкой о неполноте.
+fn complete_journal(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    details: &mut ServiceProfile,
+) -> Result<(), String> {
+    if !details.journal_partial || sudo::root_gap(client, profile, store)?.is_some() {
+        return Ok(());
+    }
+    let command = format!(
+        "journalctl -u {} -n {JOURNAL_LINES} --no-pager -o short-iso",
+        quote_shell(&details.unit.name)
+    );
+    let output = run_as(
+        client,
+        profile,
+        store,
+        true,
+        &command,
+        Some(DETAILS_LIMIT_BYTES),
+        COMMAND_TIMEOUT,
+    )?;
+    // Неудача чтения оставляет пометку: о записях по-прежнему ничего не известно.
+    if output.exit_code == 0 {
+        details.journal = Some(journal_lines(output.stdout.lines()));
+        details.journal_partial = false;
+    }
+    Ok(())
+}
+
+/// Сведения о службе и последние строки её журнала. Ничего не меняет.
+///
+/// `whole_journal` — прочитать журнал от root, если пользователю соединения видны
+/// не все записи. Каждое такое чтение остаётся в журнале сервера, поэтому при
+/// обновлении по расписанию его не просят.
 pub fn read_service(
     store: &Store,
     server_id: &str,
     service: &str,
+    whole_journal: bool,
     operation_id: Option<&str>,
 ) -> Result<ServiceProfile, String> {
     check_service_name(service)?;
-    with_client(store, server_id, operation_id, |client, _| {
-        profile_on(client, service)
+    with_client(store, server_id, operation_id, |client, profile| {
+        let mut details = profile_on(client, service)?;
+        if whole_journal {
+            complete_journal(client, profile, store, &mut details)?;
+        }
+        Ok(details)
     })
 }
 
@@ -359,6 +416,12 @@ fn verb(action: ServiceAction) -> &'static str {
         ServiceAction::Enable => "enable",
         ServiceAction::Disable => "disable",
     }
+}
+
+/// Прочтёт ли служба свои настройки заново. С ошибкой в них сервер SSH после
+/// этого не поднимется.
+fn rereads_settings(action: ServiceAction) -> bool {
+    matches!(action, ServiceAction::Restart | ServiceAction::Reload)
 }
 
 /// Отказ, который виден по состоянию службы до действия; `None` — действие
@@ -390,7 +453,8 @@ fn refusal(
 /// состояние после него.
 ///
 /// До действия проба выясняет, что служба есть, не замаскирована и что это не
-/// служба доступа без согласия `access_loss_accepted`. Идёт по соединению для
+/// служба доступа без согласия `access_loss_accepted`. Перед перезапуском службы
+/// доступа проверяются её настройки. Идёт по соединению для
 /// долгой работы и ждёт службу, которая останавливается дольше обычного срока
 /// команды. Успех — systemctl ответил нулём, а после запуска, перезапуска и
 /// перечитывания служба ещё и не упала; иначе отказ `Failed` с сообщением
@@ -409,6 +473,16 @@ pub fn run_service_action(
         let before = profile_on(client, service)?;
         if let Some(reason) = refusal(&before, action, access_loss_accepted) {
             return Err(ServiceFailure::new(reason, service).into_error());
+        }
+        if before.unit.guards_access && rereads_settings(action) {
+            let verdict = ssh_config_check::check(client, profile, store)?;
+            if let SshConfigVerdict::Invalid { detail } = verdict {
+                return Err(ServiceFailure {
+                    detail,
+                    ..ServiceFailure::new(ServiceReason::ConfigInvalid, service)
+                }
+                .into_error());
+            }
         }
         client.check_cancelled()?;
         // Автозапуск до перезагрузки обычный `disable` не трогает и всё равно
@@ -431,7 +505,11 @@ pub fn run_service_action(
             None,
             LONG_COMMAND_TIMEOUT,
         )?;
-        let after = profile_on(client, service);
+        let after = profile_on(client, service).map(|mut after| {
+            // Действие уже выполнено: без журнала сведения всё равно верны.
+            let _ = complete_journal(client, profile, store, &mut after);
+            after
+        });
         let must_run = matches!(
             action,
             ServiceAction::Start | ServiceAction::Restart | ServiceAction::Reload
@@ -878,7 +956,7 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_a_service_is_described_by_what_the_server_reports() {
         let (live, id, _turn) = systemd_server();
-        let read = |name: &str| read_service(&live.store, &id, name, None);
+        let read = |name: &str| read_service(&live.store, &id, name, true, None);
         let act = |action| {
             run_service_action(&live.store, &id, "zz-running.service", action, false, None)
         };
@@ -1074,7 +1152,7 @@ mod live_tests {
         );
         let brief = "zz-brief.service";
         assert_eq!(
-            read_service(&live.store, &id, brief, None)
+            read_service(&live.store, &id, brief, true, None)
                 .unwrap()
                 .unit
                 .autostart,
@@ -1092,7 +1170,7 @@ mod live_tests {
             ("zz-many@b.service", Autostart::Disabled),
         ] {
             assert_eq!(find(&units, name).unwrap().autostart, Some(state), "{name}");
-            let details = read_service(&live.store, &id, name, None).unwrap();
+            let details = read_service(&live.store, &id, name, true, None).unwrap();
             assert_eq!(details.unit.autostart, Some(state), "{name}");
         }
         assert!(find(&units, "zz-many@.service").is_none());
@@ -1139,7 +1217,7 @@ mod live_tests {
         let error = refused.unwrap_err();
         assert_eq!(ServiceFailure::parse(&error), None, "{error}");
         assert_eq!(
-            read_service(&live.store, &id, brief, None)
+            read_service(&live.store, &id, brief, true, None)
                 .unwrap()
                 .unit
                 .active,
@@ -1150,7 +1228,7 @@ mod live_tests {
         client
             .exec_ok("rm /etc/systemd/system/zz-fell.service && systemctl daemon-reload")
             .unwrap();
-        let left = read_service(&live.store, &id, "zz-fell.service", None).unwrap();
+        let left = read_service(&live.store, &id, "zz-fell.service", true, None).unwrap();
         assert_eq!(
             (left.unit.load, left.unit.active),
             (LoadState::NotFound, ActiveState::Failed)
@@ -1159,6 +1237,37 @@ mod live_tests {
             reason(act("zz-fell.service", ServiceAction::Start)).reason,
             ServiceReason::NotFound
         );
+    }
+
+    /// С ошибкой в настройках служба SSH не перезапускается: она продолжает
+    /// работать, и новое подключение проходит. Чужой службе это не мешает.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_the_access_service_keeps_running_with_broken_settings() {
+        let (live, id, _turn) = systemd_server();
+        let broken = "/etc/ssh/sshd_config.d/zz-broken.conf";
+        let sh = |command: &str| {
+            with_client(&live.store, &id, None, |client, _| client.exec_ok(command)).unwrap()
+        };
+        let act =
+            |name: &str, action| run_service_action(&live.store, &id, name, action, true, None);
+        let before = read_service(&live.store, &id, "ssh.service", true, None).unwrap();
+        sh(&format!("echo 'Nonsense yes' > {broken}"));
+        let refused = [ServiceAction::Restart, ServiceAction::Reload]
+            .map(|action| act("ssh.service", action));
+        let other = act("zz-running.service", ServiceAction::Restart);
+        sh(&format!("rm {broken}"));
+        for answer in refused {
+            let failure = reason(answer);
+            assert_eq!(failure.reason, ServiceReason::ConfigInvalid);
+            assert!(failure.detail.contains("Nonsense"), "{}", failure.detail);
+        }
+        assert_eq!(other.unwrap().unit.active, ActiveState::Active);
+        crate::ssh::disconnect_server(&id).unwrap();
+        let after = read_service(&live.store, &id, "ssh.service", true, None).unwrap();
+        assert_eq!(after.main_pid, before.main_pid);
+        let restarted = act("ssh.service", ServiceAction::Restart).unwrap();
+        assert!(restarted.main_pid.is_some() && restarted.main_pid != before.main_pid);
     }
 
     /// Службу, через которую подключено приложение, без согласия не

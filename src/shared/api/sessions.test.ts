@@ -16,7 +16,7 @@ async function load() {
   return { ...sessions, OperationCancelledError };
 }
 
-const capabilities: ServerCapabilities = { distro: "Alpine Linux v3.21", packageManager: "apk", initSystem: null, systemd: false, docker: false, podman: false, sudo: false, networkTool: "ss", journalctl: false, logread: true, cron: true, architecture: "x86_64", coreutilsVariant: "BusyBox", root: true };
+const capabilities: ServerCapabilities = { distro: "Alpine Linux v3.21", packageManager: "apk", initSystem: null, systemd: false, docker: false, podman: false, sudo: false, journalctl: false, logread: true, cron: true, architecture: "x86_64", coreutilsVariant: "BusyBox", root: true };
 
 /** Ответ бэкенда на подключение, которым управляет тест. */
 function heldConnection() {
@@ -83,7 +83,7 @@ describe("sessions", () => {
   });
 
   it("forget what the server has when the session is closed", async () => {
-    const { openSession, closeSession, closeAllSessions, sessionOf, capabilitiesOf } = await load();
+    const { openSession, closeSession, sessionOf, capabilitiesOf } = await load();
     acceptNext("a");
     await openSession("a");
     closeSession("a");
@@ -93,9 +93,8 @@ describe("sessions", () => {
       acceptNext(serverId);
       await openSession(serverId);
     }
-    expect([sessionOf("a")?.state, sessionOf("b")?.state]).toEqual(["connected", "connected"]);
-    closeAllSessions();
-    expect([sessionOf("a"), sessionOf("b")]).toEqual([null, null]);
+    closeSession("a");
+    expect([sessionOf("a"), sessionOf("b")?.state]).toEqual([null, "connected"]);
   });
 
   it("do not come back when the answer arrives after closing", async () => {
@@ -146,7 +145,7 @@ describe("sessions", () => {
       expect(sessionOf("a")).toMatchObject({ state: "connected" });
     }
     // Вход отклонён: причина остаётся у сеанса.
-    for (const step of ["authentication", "privateKey"]) {
+    for (const step of ["authentication", "penalized", "privateKey", "noSecret"]) {
       expect(endSessionAfter("a", failure(step))).toBe(true);
       expect(sessionOf("a")).toEqual({ state: "failed", failure: failure(step) });
       acceptNext("a");

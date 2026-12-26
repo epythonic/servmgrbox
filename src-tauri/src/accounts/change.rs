@@ -7,7 +7,7 @@ use super::server::{unverified, ActiveUser, Change, Server};
 use super::{check_known_name, check_new_name};
 use crate::account_failure::{AccountFailure, AccountReason};
 use crate::models::{AccountOutcome, LoginState};
-use crate::ssh::sanitize_remote_message;
+use crate::ssh::{ensure_login_secrets, sanitize_remote_message};
 use zeroize::Zeroizing;
 
 /// Скрипт изменения одной записи или группы; тот же файл проверяют сценарии в
@@ -155,6 +155,9 @@ pub(super) fn set_shell(
         return refuse(AccountReason::OwnShell, shell);
     }
     let uid = uid.to_string();
+    if own {
+        ensure_login_secrets(server.profile, server.store)?;
+    }
     server.begin()?;
     let change = |server: &mut Server, from: &str, to: &str| {
         server.change(CHANGE_SCRIPT, &["shell", name, &uid, from, to], name)
@@ -165,7 +168,7 @@ pub(super) fn set_shell(
     if !own {
         return Ok(AccountOutcome::Done);
     }
-    let probed = probe(server.profile, server.store);
+    let probed = probe(server);
     // От оболочки root не зависит: вопроса о нём здесь не бывает.
     let undone = settle(probed, true, Vec::new(), || {
         match change(server, shell, expected)? {
@@ -229,6 +232,9 @@ pub(super) fn set_groups(
     if !lost.is_empty() && !accept_loss {
         return Ok(AccountOutcome::AdminAccessAtRisk { groups: lost });
     }
+    if name == active.name {
+        ensure_login_secrets(server.profile, server.store)?;
+    }
     server.begin()?;
     let change = |server: &mut Server, from: &[String], to: &[String]| {
         server.change(GROUPS_SCRIPT, &[name, &from.join(","), &to.join(",")], name)
@@ -250,7 +256,7 @@ pub(super) fn set_groups(
     if name != active.name {
         return Ok(outcome);
     }
-    let probed = probe(server.profile, server.store);
+    let probed = probe(server);
     let undone = settle(
         probed,
         accept_loss,

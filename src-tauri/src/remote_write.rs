@@ -14,21 +14,27 @@
 //! Это общий слой: разделы приложения (редактор, загрузка, SSH-ключи, cron)
 //! пишут на сервер только через него.
 
-use crate::models::WriteRefusal;
+use crate::models::{ServerProfile, WriteRefusal};
+use crate::server_files::ServerFiles;
+use crate::server_path::ServerPath;
 use crate::ssh::{
-    ensure_not_cancelled, posix_script_command, sanitize_remote_message, SshClient,
-    LONG_COMMAND_TIMEOUT,
+    ensure_not_cancelled, error_text, is_control_error, posix_script_command,
+    sanitize_remote_message, SshClient, LONG_COMMAND_TIMEOUT,
 };
+use crate::storage::Store;
+use crate::sudo::run_root_script_with_data;
 use sha2::{Digest, Sha256};
-use ssh2::{ErrorCode, FileStat, OpenFlags, OpenType, Sftp};
+use ssh2::{ErrorCode, FileStat};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 use uuid::Uuid;
 
 /// Скрипт замены файла. Тот же файл запускают сценарии в `scripts/remote-writes/`.
 const REPLACE_SCRIPT: &str = include_str!("scripts/replace_file.sh");
+/// Приём содержимого от root; стоит перед скриптом замены. Его запускают сценарии в
+/// `scripts/packages/`.
+const STAGE_SCRIPT: &str = include_str!("scripts/stage_upload.sh");
 /// Предел вывода скрипта: он печатает одно слово или один путь.
 const SCRIPT_OUTPUT_LIMIT: usize = 64 * 1024;
 /// Код SFTP «нет такого файла».
@@ -113,28 +119,28 @@ pub(crate) trait Remote {
     /// Ошибка, если пользователь отменил операцию.
     fn check_cancelled(&self) -> Result<(), String>;
     /// Существует ли путь; символическая ссылка считается существующей.
-    fn exists(&mut self, path: &Path) -> Result<bool, String>;
+    fn exists(&mut self, path: &ServerPath) -> Result<bool, String>;
     /// Настоящий путь файла после раскрытия символических ссылок.
-    fn realpath(&mut self, path: &Path) -> Result<PathBuf, String>;
+    fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, String>;
     /// Домашний каталог подключённого пользователя.
-    fn home(&mut self) -> Result<PathBuf, String>;
+    fn home(&mut self) -> Result<ServerPath, String>;
     /// Создаёт каталог, доступный только владельцу. Ошибка, если путь уже
     /// занят.
-    fn create_private_dir(&mut self, path: &Path) -> Result<(), String>;
+    fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), String>;
     /// Получился ли каталог закрытым. На файловых системах, где права задаёт
     /// монтирование (vfat, CIFS), каталог нельзя закрыть от других.
-    fn is_private_dir(&mut self, path: &Path) -> bool;
+    fn is_private_dir(&mut self, path: &ServerPath) -> bool;
     /// Удаляет пустой каталог, если он есть.
-    fn remove_dir(&mut self, path: &Path);
+    fn remove_dir(&mut self, path: &ServerPath);
     /// Создаёт новый файл, доступный только владельцу. Ошибка, если файл
     /// уже существует: чужой файл с таким именем не будет перезаписан.
-    fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String>;
+    fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, String>;
     /// Удаляет файл, если он есть. Используется для уборки временных файлов.
-    fn remove(&mut self, path: &Path);
+    fn remove(&mut self, path: &ServerPath);
     /// Маска прав (umask) подключённого пользователя на сервере.
     fn umask(&mut self) -> Result<u32, String>;
     /// Выставляет права доступа.
-    fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), String>;
+    fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), String>;
     /// Отмечает, что дальше начинается замена, которую нельзя отменить: с этого
     /// места вызывающий обязан получить настоящий результат, а не «отменено».
     fn begin_commit(&mut self);
@@ -152,41 +158,6 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Проверяет путь, пришедший из интерфейса, и превращает его в путь на
-/// сервере. Вызывается до открытия соединения: отказ не стоит обращения к
-/// серверу.
-///
-/// Строка используется байт в байт. Пробел на краю имени — часть имени: после
-/// обрезки удаление каталога `data␠` попало бы в соседний `data` (пункт 1.7
-/// аудита). Пустой и относительный путь отклоняются: SFTP считал бы их от
-/// домашнего каталога, и удаление пустого пути стёрло бы его содержимое.
-/// Компоненты `.` и `..` отклоняются, чтобы путь называл ровно то, что видел
-/// пользователь; интерфейс переход вверх считает сам.
-pub(crate) fn remote_path(value: &str) -> Result<PathBuf, String> {
-    if value.is_empty() {
-        return Err("The remote path is empty".to_string());
-    }
-    if value.contains('\0') {
-        return Err("The remote path contains a NUL byte".to_string());
-    }
-    // Проверка по строке, а не через `Path::is_absolute`: в Windows путь
-    // `/var` абсолютным не считается.
-    if !value.starts_with('/') {
-        return Err(format!(
-            "The remote path must be absolute, starting with a slash: {value}"
-        ));
-    }
-    if value
-        .split('/')
-        .any(|component| component == "." || component == "..")
-    {
-        return Err(format!(
-            "The remote path must be written out in full, without . or .. parts: {value}"
-        ));
-    }
-    Ok(PathBuf::from(value))
-}
-
 /// Каталог ли это, судя по правам из ответа SFTP. Без прав в ответе считается,
 /// что не каталог.
 pub(crate) fn is_directory(perm: Option<u32>) -> bool {
@@ -196,21 +167,21 @@ pub(crate) fn is_directory(perm: Option<u32>) -> bool {
 /// Читает файл с сервера целиком. Файл больше `limit` байт отклоняется, а не
 /// обрезается: обрезанное содержимое нельзя ни править, ни сверять.
 pub(crate) fn read_remote_bytes(
-    sftp: &Sftp,
-    path: &Path,
+    sftp: &ServerFiles,
+    path: &ServerPath,
     limit: usize,
     cancellation: Option<&Arc<AtomicBool>>,
 ) -> Result<Vec<u8>, String> {
     let mut file = sftp
         .open(path)
-        .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+        .map_err(|error| format!("Could not open {path}: {error}"))?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 128 * 1024];
     loop {
         ensure_not_cancelled(cancellation)?;
         let size = file
             .read(&mut buffer)
-            .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+            .map_err(|error| format!("Could not read {path}: {error}"))?;
         if size == 0 {
             break;
         }
@@ -218,7 +189,7 @@ pub(crate) fn read_remote_bytes(
         if bytes.len() > limit {
             return Err(format!(
                 "{} is larger than {} MB",
-                path.display(),
+                path,
                 limit / (1024 * 1024)
             ));
         }
@@ -234,7 +205,7 @@ fn staging_dir_name() -> String {
 
 /// Удаляет загрузку и её закрытый каталог. Копию прежнего содержимого не
 /// трогает: если она есть, каталог останется, и её путь показан пользователю.
-fn discard_staging(remote: &mut dyn Remote, dir: &Path) {
+fn discard_staging(remote: &mut dyn Remote, dir: &ServerPath) {
     remote.remove(&dir.join(UPLOAD_NAME));
     remote.remove_dir(dir);
 }
@@ -250,7 +221,7 @@ fn discard_staging(remote: &mut dyn Remote, dir: &Path) {
 /// которого раньше не было.
 pub(crate) fn replace_file(
     remote: &mut dyn Remote,
-    target: &Path,
+    target: &ServerPath,
     expected: &Expected,
     new_file_mode: NewFileMode,
     links: Links,
@@ -263,10 +234,7 @@ pub(crate) fn replace_file(
     // Скрипт переходит в каталог загрузки и видит цель оттуда: относительный
     // путь указал бы на файл внутри этого каталога, а не на настоящий.
     if !target.is_absolute() {
-        return Err(format!(
-            "{} is not an absolute path on the server",
-            target.display()
-        ));
+        return Err(format!("{} is not an absolute path on the server", target));
     }
     let exists = remote.exists(target)?;
     match (expected, exists) {
@@ -281,7 +249,7 @@ pub(crate) fn replace_file(
     let real = if exists && links == Links::Follow {
         remote.realpath(target)?
     } else {
-        target.to_path_buf()
+        target.clone()
     };
 
     let beside = real.with_file_name(staging_dir_name());
@@ -294,7 +262,7 @@ pub(crate) fn replace_file(
             remote.remove_dir(&beside);
             Err(format!(
                 "A private upload directory cannot be made next to {}",
-                real.display()
+                real
             ))
         }
     });
@@ -362,8 +330,8 @@ pub(crate) fn replace_file(
         Verify::Sha256(sum) => format!("sha256:{sum}"),
         Verify::Size(size) => format!("size:{size}"),
     };
-    let target_argument = real.to_string_lossy().to_string();
-    let dir_argument = dir.to_string_lossy().to_string();
+    let target_argument = real.text().into_owned();
+    let dir_argument = dir.text().into_owned();
     remote.begin_commit();
     let result = remote.run_replace(&[
         &target_argument,
@@ -392,7 +360,7 @@ pub(crate) fn replace_file(
             // файл, прежнее содержимое лежит в копии.
             message: format!(
                 "{message}. If the file was being rewritten in place, a copy of its previous content may be at {}",
-                dir.join(BACKUP_NAME).display()
+                dir.join(BACKUP_NAME)
             ),
         },
         kept @ (ReplaceOutcome::Restored { .. } | ReplaceOutcome::Damaged { .. }) => kept,
@@ -454,10 +422,64 @@ pub(crate) fn interpret(status: i32, stdout: &str, stderr: &str) -> ReplaceOutco
     }
 }
 
+/// Читает файл с сервера от имени пользователя соединения. `None` — файла нет.
+pub(crate) fn read_optional(
+    client: &SshClient,
+    path: &ServerPath,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let sftp = client.sftp()?;
+    if let Err(error) = sftp.stat(path) {
+        if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) {
+            return Ok(None);
+        }
+    }
+    read_remote_bytes(&sftp, path, limit, client.cancellation_token().as_ref()).map(Some)
+}
+
+/// Заменяет файл, менять который может только root. Содержимое идёт через stdin
+/// и ложится в закрытый каталог рядом с целью (`scripts/stage_upload.sh`), а
+/// проверяет и подменяет его тот же скрипт, что и у остальных файлов. Каталог
+/// цели должен принадлежать root.
+///
+/// Новый файл получает права `0644`: так пишут настройки в `/etc`. Отмены не
+/// слушает. Ошибка — только служебный вопрос приложения; потерянный ответ —
+/// исход `Unknown`.
+pub(crate) fn replace_as_root(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    target: &ServerPath,
+    expected: &Expected,
+    contents: &[u8],
+) -> Result<ReplaceOutcome, String> {
+    let expect = match expected {
+        Expected::Any => "any",
+        Expected::Sha256(sum) => sum,
+        Expected::Absent => "absent",
+    };
+    let verify = format!("sha256:{}", sha256_hex(contents));
+    let answer = run_root_script_with_data(
+        client,
+        profile,
+        store,
+        &format!("{STAGE_SCRIPT}\n{REPLACE_SCRIPT}"),
+        &[&target.text(), expect, &verify, "644"],
+        contents,
+        LONG_COMMAND_TIMEOUT,
+    );
+    match answer {
+        Ok(output) => Ok(interpret(output.exit_code, &output.stdout, &output.stderr)),
+        Err(error) if is_control_error(&error) => Err(error),
+        Err(error) => Ok(ReplaceOutcome::Unknown {
+            message: error_text(&error),
+        }),
+    }
+}
+
 /// Текст ошибки для записи, которая не удалась, для вызывающих, которые
 /// сообщают обычные ошибки. `None`, если содержимое записано.
-pub(crate) fn write_failure(path: &Path, outcome: &ReplaceOutcome) -> Option<String> {
-    let path = path.display();
+pub(crate) fn write_failure(path: &ServerPath, outcome: &ReplaceOutcome) -> Option<String> {
     Some(match outcome {
         ReplaceOutcome::Written { .. } => return None,
         ReplaceOutcome::Changed { current: Some(_) } => {
@@ -485,7 +507,7 @@ pub(crate) fn write_failure(path: &Path, outcome: &ReplaceOutcome) -> Option<Str
 /// Реализация `Remote` поверх живого SSH-соединения.
 pub(crate) struct SshRemote<'a> {
     client: &'a mut SshClient,
-    sftp: Sftp,
+    sftp: ServerFiles,
 }
 
 impl<'a> SshRemote<'a> {
@@ -497,16 +519,16 @@ impl<'a> SshRemote<'a> {
 
     /// Является ли путь символической ссылкой. Пути, которого нет, ссылкой
     /// не считается.
-    pub(crate) fn is_link(&mut self, path: &Path) -> Result<bool, String> {
+    pub(crate) fn is_link(&mut self, path: &ServerPath) -> Result<bool, String> {
         match self.sftp.lstat(path) {
             Ok(stat) => Ok(stat.file_type().is_symlink()),
             Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => Ok(false),
-            Err(error) => Err(format!("Could not look up {}: {error}", path.display())),
+            Err(error) => Err(format!("Could not look up {path}: {error}")),
         }
     }
 
     /// Канал SFTP этого соединения, для чтения файлов и работы с каталогами.
-    pub(crate) fn sftp(&self) -> &Sftp {
+    pub(crate) fn sftp(&self) -> &ServerFiles {
         &self.sftp
     }
 
@@ -562,36 +584,36 @@ impl Remote for SshRemote<'_> {
         self.client.check_cancelled()
     }
 
-    fn exists(&mut self, path: &Path) -> Result<bool, String> {
+    fn exists(&mut self, path: &ServerPath) -> Result<bool, String> {
         match self.sftp.lstat(path) {
             Ok(_) => Ok(true),
             Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => Ok(false),
-            Err(error) => Err(format!("Could not look up {}: {error}", path.display())),
+            Err(error) => Err(format!("Could not look up {path}: {error}")),
         }
     }
 
-    fn realpath(&mut self, path: &Path) -> Result<PathBuf, String> {
+    fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, String> {
         self.sftp
             .realpath(path)
-            .map_err(|error| format!("Could not resolve {}: {error}", path.display()))
+            .map_err(|error| format!("Could not resolve {path}: {error}"))
     }
 
-    fn home(&mut self) -> Result<PathBuf, String> {
+    fn home(&mut self) -> Result<ServerPath, String> {
         self.sftp
-            .realpath(Path::new("."))
+            .realpath(&ServerPath::new("."))
             .map_err(|error| format!("Could not find the home directory: {error}"))
     }
 
-    fn create_private_dir(&mut self, path: &Path) -> Result<(), String> {
+    fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), String> {
         // Права задаются только при создании. Менять их потом по пути
         // нельзя: владелец родительского каталога мог бы подставить ссылку.
         // Бит setgid и группу каталог наследует от родителя сам.
         self.sftp
             .mkdir(path, 0o700)
-            .map_err(|error| format!("Could not write next to {}: {error}", path.display()))
+            .map_err(|error| format!("Could not write next to {path}: {error}"))
     }
 
-    fn is_private_dir(&mut self, path: &Path) -> bool {
+    fn is_private_dir(&mut self, path: &ServerPath) -> bool {
         // Проверка по пути годится только для выбора способа записи: сам
         // скрипт проверяет каталог ещё раз, уже находясь внутри него.
         self.sftp.lstat(path).is_ok_and(|stat| {
@@ -599,7 +621,7 @@ impl Remote for SshRemote<'_> {
         })
     }
 
-    fn remove_dir(&mut self, path: &Path) {
+    fn remove_dir(&mut self, path: &ServerPath) {
         let _ = self.sftp.rmdir(path);
     }
 
@@ -611,23 +633,18 @@ impl Remote for SshRemote<'_> {
         self.client.mark_committed();
     }
 
-    fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String> {
+    fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, String> {
         self.sftp
-            .open_mode(
-                path,
-                OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
-                0o600,
-                OpenType::File,
-            )
+            .create(path, 0o600)
             .map(|file| Box::new(file) as Box<dyn Write>)
-            .map_err(|error| format!("Could not write next to {}: {error}", path.display()))
+            .map_err(|error| format!("Could not write next to {path}: {error}"))
     }
 
-    fn remove(&mut self, path: &Path) {
+    fn remove(&mut self, path: &ServerPath) {
         let _ = self.sftp.unlink(path);
     }
 
-    fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), String> {
+    fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), String> {
         self.sftp
             .setstat(
                 path,
@@ -640,7 +657,7 @@ impl Remote for SshRemote<'_> {
                     mtime: None,
                 },
             )
-            .map_err(|error| format!("Could not set permissions on {}: {error}", path.display()))
+            .map_err(|error| format!("Could not set permissions on {path}: {error}"))
     }
 
     fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String> {
@@ -648,7 +665,7 @@ impl Remote for SshRemote<'_> {
         // срока ожидания; если его не узнать, действует обычный срок.
         let size = arguments
             .get(1)
-            .and_then(|dir| self.sftp.stat(&Path::new(dir).join(UPLOAD_NAME)).ok())
+            .and_then(|dir| self.sftp.stat(&ServerPath::new(dir).join(UPLOAD_NAME)).ok())
             .and_then(|stat| stat.size)
             .unwrap_or(0);
         self.run_script_within(REPLACE_SCRIPT, arguments, script_timeout(size))
@@ -668,22 +685,22 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Vec<String>,
-        files: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>>,
-        dirs: Vec<PathBuf>,
+        files: Rc<RefCell<HashMap<ServerPath, Vec<u8>>>>,
+        dirs: Vec<ServerPath>,
         umask: u32,
         cancel_after_upload: Rc<RefCell<bool>>,
         cancelled: Rc<RefCell<bool>>,
-        unwritable_dirs: Vec<PathBuf>,
+        unwritable_dirs: Vec<ServerPath>,
         /// Каталоги на файловой системе, где права задаёт монтирование.
-        unprotectable_dirs: Vec<PathBuf>,
+        unprotectable_dirs: Vec<ServerPath>,
         upload_refused: bool,
         script: Option<Result<(i32, String, String), String>>,
     }
 
     /// Файл подставного сервера: пишет в общую таблицу файлов.
     struct FakeFile {
-        path: PathBuf,
-        files: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>>,
+        path: ServerPath,
+        files: Rc<RefCell<HashMap<ServerPath, Vec<u8>>>>,
     }
 
     impl Write for FakeFile {
@@ -706,7 +723,7 @@ mod tests {
             let fake = Fake::default();
             fake.files
                 .borrow_mut()
-                .insert(PathBuf::from(path), content.to_vec());
+                .insert(ServerPath::new(path), content.to_vec());
             fake
         }
 
@@ -715,7 +732,7 @@ mod tests {
             self.files
                 .borrow()
                 .keys()
-                .filter(|path| path.to_string_lossy().contains("servmgrbox"))
+                .filter(|path| path.text().contains("servmgrbox"))
                 .count()
                 + self.dirs.len()
         }
@@ -745,48 +762,48 @@ mod tests {
                 Ok(())
             }
         }
-        fn exists(&mut self, path: &Path) -> Result<bool, String> {
-            self.calls.push(format!("exists {}", path.display()));
+        fn exists(&mut self, path: &ServerPath) -> Result<bool, String> {
+            self.calls.push(format!("exists {}", path));
             Ok(self.files.borrow().contains_key(path))
         }
-        fn realpath(&mut self, path: &Path) -> Result<PathBuf, String> {
-            self.calls.push(format!("realpath {}", path.display()));
-            Ok(if path == Path::new("/etc/link") {
-                PathBuf::from("/srv/real/conf")
+        fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, String> {
+            self.calls.push(format!("realpath {}", path));
+            Ok(if path == &ServerPath::new("/etc/link") {
+                ServerPath::new("/srv/real/conf")
             } else {
-                path.to_path_buf()
+                path.clone()
             })
         }
-        fn home(&mut self) -> Result<PathBuf, String> {
+        fn home(&mut self) -> Result<ServerPath, String> {
             self.calls.push("home".to_string());
-            Ok(PathBuf::from("/home/deploy"))
+            Ok(ServerPath::new("/home/deploy"))
         }
-        fn create_private_dir(&mut self, path: &Path) -> Result<(), String> {
-            self.calls.push(format!("mkdir {}", path.display()));
+        fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), String> {
+            self.calls.push(format!("mkdir {}", path));
             if self
                 .unwritable_dirs
                 .iter()
-                .any(|dir| path.parent() == Some(dir.as_path()))
+                .any(|dir| path.parent().as_ref() == Some(dir))
             {
                 return Err("Permission denied".to_string());
             }
-            self.dirs.push(path.to_path_buf());
+            self.dirs.push(path.clone());
             Ok(())
         }
-        fn is_private_dir(&mut self, path: &Path) -> bool {
+        fn is_private_dir(&mut self, path: &ServerPath) -> bool {
             !self
                 .unprotectable_dirs
                 .iter()
-                .any(|dir| path.parent() == Some(dir.as_path()))
+                .any(|dir| path.parent().as_ref() == Some(dir))
         }
-        fn remove_dir(&mut self, path: &Path) {
-            self.calls.push(format!("rmdir {}", path.display()));
+        fn remove_dir(&mut self, path: &ServerPath) {
+            self.calls.push(format!("rmdir {}", path));
             // Как на сервере: непустой каталог не удаляется.
             if !self
                 .files
                 .borrow()
                 .keys()
-                .any(|file| file.starts_with(path))
+                .any(|file| file.parent().as_ref() == Some(path))
             {
                 self.dirs.retain(|dir| dir != path);
             }
@@ -798,25 +815,23 @@ mod tests {
         fn begin_commit(&mut self) {
             self.calls.push("commit".to_string());
         }
-        fn create_private(&mut self, path: &Path) -> Result<Box<dyn Write>, String> {
-            self.calls.push(format!("create {}", path.display()));
+        fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, String> {
+            self.calls.push(format!("create {}", path));
             if self.upload_refused {
                 return Err("No space left on device".to_string());
             }
-            self.files
-                .borrow_mut()
-                .insert(path.to_path_buf(), Vec::new());
+            self.files.borrow_mut().insert(path.clone(), Vec::new());
             Ok(Box::new(FakeFile {
-                path: path.to_path_buf(),
+                path: path.clone(),
                 files: self.files.clone(),
             }))
         }
-        fn remove(&mut self, path: &Path) {
-            self.calls.push(format!("remove {}", path.display()));
+        fn remove(&mut self, path: &ServerPath) {
+            self.calls.push(format!("remove {}", path));
             self.files.borrow_mut().remove(path);
         }
-        fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), String> {
-            self.calls.push(format!("mode {mode:o} {}", path.display()));
+        fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), String> {
+            self.calls.push(format!("mode {mode:o} {}", path));
             Ok(())
         }
         fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String> {
@@ -834,7 +849,7 @@ mod tests {
         let cancelled = fake.cancelled.clone();
         replace_file(
             fake,
-            Path::new(target),
+            &ServerPath::new(target),
             &expected,
             NewFileMode::Umask,
             Links::Follow,
@@ -1030,7 +1045,10 @@ mod tests {
             ["exists", "realpath", "mkdir", "create", "remove", "rmdir"]
         );
         assert_eq!(fake.staging_files(), 0);
-        assert_eq!(fake.files.borrow()[Path::new("/etc/app.conf")], b"old");
+        assert_eq!(
+            fake.files.borrow()[&ServerPath::new("/etc/app.conf")],
+            b"old"
+        );
     }
 
     /// Сбой загрузки не оставляет каталог загрузки на сервере.
@@ -1039,7 +1057,7 @@ mod tests {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
         let result = replace_file(
             &mut fake,
-            Path::new("/etc/app.conf"),
+            &ServerPath::new("/etc/app.conf"),
             &Expected::Any,
             NewFileMode::Umask,
             Links::Follow,
@@ -1103,7 +1121,7 @@ mod tests {
     #[test]
     fn an_unwritable_directory_stages_in_home_and_writes_in_place() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
-        fake.unwritable_dirs.push(PathBuf::from("/etc"));
+        fake.unwritable_dirs.push(ServerPath::new("/etc"));
         fake.script = Some(Ok((0, "inplace\n".to_string(), String::new())));
         let outcome = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap();
         assert_eq!(outcome, ReplaceOutcome::Written { in_place: true });
@@ -1133,7 +1151,7 @@ mod tests {
         let mut fake = Fake::with_file("/etc/link", b"old");
         replace_file(
             &mut fake,
-            Path::new("/etc/link"),
+            &ServerPath::new("/etc/link"),
             &Expected::Any,
             NewFileMode::Umask,
             Links::Refuse,
@@ -1157,7 +1175,7 @@ mod tests {
         // vfat или CIFS: права задаёт монтирование, каталог рядом с файлом
         // виден всем. Загрузка уходит в домашний каталог.
         let mut fake = Fake::with_file("/boot/config.txt", b"old");
-        fake.unprotectable_dirs.push(PathBuf::from("/boot"));
+        fake.unprotectable_dirs.push(ServerPath::new("/boot"));
         fake.script = Some(Ok((0, "inplace\n".to_string(), String::new())));
         let outcome = upload(&mut fake, "/boot/config.txt", Expected::Any).unwrap();
         assert_eq!(outcome, ReplaceOutcome::Written { in_place: true });
@@ -1168,7 +1186,7 @@ mod tests {
 
         // Так же создаётся и новый файл.
         let mut fake = Fake::default();
-        fake.unprotectable_dirs.push(PathBuf::from("/boot"));
+        fake.unprotectable_dirs.push(ServerPath::new("/boot"));
         upload(&mut fake, "/boot/new.txt", Expected::Absent).unwrap();
         assert!(fake.call("script").ends_with(" absent size:3 inplace 666"));
     }
@@ -1193,7 +1211,7 @@ mod tests {
         let mut fake = Fake::default();
         replace_file(
             &mut fake,
-            Path::new("/srv/a.txt"),
+            &ServerPath::new("/srv/a.txt"),
             &Expected::Absent,
             NewFileMode::Private,
             Links::Follow,
@@ -1270,7 +1288,7 @@ mod tests {
         let mut remote = Fake::default();
         let error = replace_file(
             &mut remote,
-            Path::new("data/app.conf"),
+            &ServerPath::new("data/app.conf"),
             &Expected::Any,
             NewFileMode::Umask,
             Links::Refuse,
@@ -1288,48 +1306,6 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-    }
-
-    /// Обычный абсолютный путь проходит без изменений.
-    #[test]
-    fn an_absolute_path_is_kept_as_it_is() {
-        assert_eq!(remote_path("/etc/hosts"), Ok(PathBuf::from("/etc/hosts")));
-        assert_eq!(remote_path("/"), Ok(PathBuf::from("/")));
-    }
-
-    /// Пробелы на краях имени остаются: иначе действие попало бы в соседний файл.
-    #[test]
-    fn spaces_at_the_edges_of_a_path_are_kept() {
-        assert_eq!(remote_path("/srv/data "), Ok(PathBuf::from("/srv/data ")));
-        assert_eq!(remote_path("/srv/ data"), Ok(PathBuf::from("/srv/ data")));
-        assert!(remote_path(" /srv/data").is_err());
-    }
-
-    /// Пустой и относительный путь SFTP считал бы от домашнего каталога.
-    #[test]
-    fn an_empty_or_relative_path_is_refused() {
-        assert!(remote_path("").is_err());
-        assert!(remote_path("etc/hosts").is_err());
-        assert!(remote_path("~/notes").is_err());
-        assert!(remote_path(".").is_err());
-    }
-
-    /// Путь с `.` или `..` называет не то, что видел пользователь.
-    #[test]
-    fn a_path_with_dot_parts_is_refused() {
-        assert!(remote_path("/var/www/..").is_err());
-        assert!(remote_path("/var/../etc").is_err());
-        assert!(remote_path("/var/./www").is_err());
-        assert!(remote_path("/var/www/.").is_err());
-        // Имя, которое только начинается с точек, обычное.
-        assert_eq!(remote_path("/srv/..data"), Ok(PathBuf::from("/srv/..data")));
-        assert_eq!(remote_path("/srv/.env"), Ok(PathBuf::from("/srv/.env")));
-    }
-
-    /// Нулевой байт обрезал бы путь на стороне сервера.
-    #[test]
-    fn a_path_with_a_nul_byte_is_refused() {
-        assert!(remote_path("/srv/a\0b").is_err());
     }
 
     /// Каталог определяется по типу в правах; без прав это не каталог.
@@ -1398,7 +1374,7 @@ pub(crate) mod live_tests {
         let mut remote = SshRemote::new(client).unwrap();
         replace_file(
             &mut remote,
-            Path::new(path),
+            &ServerPath::new(path),
             &expected,
             NewFileMode::Umask,
             Links::Follow,
@@ -1413,7 +1389,7 @@ pub(crate) mod live_tests {
     /// Читает файл с сервера целиком.
     pub(crate) fn get(client: &mut SshClient, path: &str) -> Vec<u8> {
         let sftp = client.sftp().unwrap();
-        read_remote_bytes(&sftp, Path::new(path), 8 * 1024 * 1024, None).unwrap()
+        read_remote_bytes(&sftp, &ServerPath::new(path), 8 * 1024 * 1024, None).unwrap()
     }
 
     /// Записывает файл так, как это делает загрузка: по частям, со сверкой
@@ -1434,7 +1410,7 @@ pub(crate) mod live_tests {
         let mut remote = SshRemote::new(client).unwrap();
         replace_file(
             &mut remote,
-            Path::new(path),
+            &ServerPath::new(path),
             &expected,
             NewFileMode::Umask,
             Links::Refuse,
@@ -1695,7 +1671,7 @@ pub(crate) mod live_tests {
         let mut remote = SshRemote::new(&mut client).unwrap();
         let outcome = replace_file(
             &mut remote,
-            Path::new(&format!("{dir}/again")),
+            &ServerPath::new(&format!("{dir}/again")),
             &Expected::Absent,
             NewFileMode::Private,
             Links::Follow,
@@ -1808,7 +1784,11 @@ pub(crate) mod live_tests {
             &format!("echo x >{dir}/file; ln -s file {dir}/link; ln -s /nowhere {dir}/dangling"),
         );
         let mut remote = SshRemote::new(&mut client).unwrap();
-        let mut is_link = |name: &str| remote.is_link(Path::new(&format!("{dir}/{name}"))).unwrap();
+        let mut is_link = |name: &str| {
+            remote
+                .is_link(&ServerPath::new(&format!("{dir}/{name}")))
+                .unwrap()
+        };
         assert!(is_link("link"));
         assert!(is_link("dangling"));
         assert!(!is_link("file"));
@@ -1869,7 +1849,7 @@ pub(crate) mod live_tests {
 
         // Пока идёт загрузка, временный файл доступен только владельцу.
         let mut remote = SshRemote::new(&mut client).unwrap();
-        let staging = PathBuf::from(format!("{dir}/.probe.servmgrbox-test.tmp"));
+        let staging = ServerPath::new(&format!("{dir}/.probe.servmgrbox-test.tmp"));
         drop(remote.create_private(&staging).unwrap());
         assert!(
             remote.create_private(&staging).is_err(),

@@ -35,6 +35,8 @@ export interface FolderState {
   hiddenCount: number;
   hasMore: boolean;
   truncated: boolean;
+  /** Сколько записей пропущено из-за имён. */
+  unnamed: number;
   /** Есть ли удачное чтение для нынешних пути, порядка и поиска. */
   loaded: boolean;
   /** Ошибка последнего чтения как есть; `null`, если оно удалось. */
@@ -48,7 +50,7 @@ export interface FolderState {
 
 const empty: FolderState = {
   path: "/", sort: "name", descending: false, showHidden: false, filter: "",
-  entries: [], total: 0, hiddenCount: 0, hasMore: false, truncated: false,
+  entries: [], total: 0, hiddenCount: 0, hasMore: false, truncated: false, unnamed: 0,
   loaded: false, error: null, reading: false, selected: new Set(), notice: null,
 };
 
@@ -123,7 +125,7 @@ export const useFiles = defineStore("files", () => {
       const entries = append ? [...now.entries, ...page.items.filter((entry) => !known.has(entry.path))] : page.items;
       const present = new Set(entries.map((entry) => entry.path));
       patch(serverId, {
-        entries, total: page.total, hiddenCount: page.hiddenCount, hasMore: page.hasMore, truncated: page.truncated,
+        entries, total: page.total, hiddenCount: page.hiddenCount, hasMore: page.hasMore, truncated: page.truncated, unnamed: page.unnamed,
         loaded: true, error: null, reading,
         selected: new Set([...now.selected].filter((path) => present.has(path))),
       });

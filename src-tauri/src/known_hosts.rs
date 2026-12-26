@@ -8,6 +8,7 @@
 //! Строки хранятся байт в байт, поэтому правка меняет только то, что нужно.
 //! Модуль ничего не знает о соединениях.
 
+use crate::wildcard;
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine as _,
@@ -125,29 +126,6 @@ pub(crate) fn fingerprint(key: &[u8]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)))
 }
 
-/// Подходит ли `text` под шаблон, где `*` — любая строка, `?` — любой символ.
-fn glob(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0, 0);
-    let mut star = None;
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == b'*' {
-            star = Some((p, t));
-            p += 1;
-        } else if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if let Some((star_p, star_t)) = star {
-            // Последняя звёздочка забирает на символ больше.
-            p = star_p + 1;
-            t = star_t + 1;
-            star = Some((star_p, t));
-        } else {
-            return false;
-        }
-    }
-    pattern[p..].iter().all(|symbol| *symbol == b'*')
-}
-
 /// Совпадает ли хешированное имя `|1|соль|хеш` с `name`.
 fn hashed_name_matches(field: &str, name: &str) -> Option<bool> {
     let (salt, hash) = field.strip_prefix("|1|")?.split_once('|')?;
@@ -174,7 +152,7 @@ fn match_names(names: &[u8], name: &str) -> NameMatch {
             Some(pattern) => (true, pattern),
             None => (false, item.as_slice()),
         };
-        if !glob(pattern, name.as_bytes()) {
+        if !wildcard::matches(pattern, name.as_bytes()) {
             continue;
         }
         if negated {

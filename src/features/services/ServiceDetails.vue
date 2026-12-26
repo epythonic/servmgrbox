@@ -18,7 +18,7 @@ const { name, profile, error } = defineProps<{
   /** Ошибка последнего чтения сведений; прежние сведения при ней остаются. */
   error: unknown;
 }>();
-const emit = defineEmits<{ close: []; retry: [] }>();
+const emit = defineEmits<{ close: []; retry: []; follow: [] }>();
 const { t } = useI18n();
 const format = useFormatters();
 
@@ -77,16 +77,27 @@ const rows = computed(() => {
           <dd :class="{ code: row.code && row.value, muted: row.value === null }">{{ row.value ?? t("services.noData") }}</dd>
         </div>
       </dl>
-      <h3>{{ t("services.details.journal") }}</h3>
+      <div class="journal-head">
+        <h3>{{ t("services.details.journal") }}</h3>
+        <AppButton v-if="profile.journal !== null" icon="logs" data-services="follow-journal" @click="emit('follow')">{{ t("services.details.follow") }}</AppButton>
+      </div>
       <p v-if="profile.journal === null" class="muted" data-services="no-journal">{{ t("services.details.noJournal") }}</p>
-      <p v-else-if="!profile.journal.length" class="muted" data-services="empty-journal">{{ t("services.details.emptyJournal") }}</p>
-      <pre v-else tabindex="0" data-services="journal">{{ profile.journal.join("\n") }}</pre>
+      <p v-if="profile.journal !== null && profile.journalPartial" class="muted" data-services="partial-journal">{{ t("services.details.partialJournal") }}</p>
+      <p v-else-if="profile.journal?.length === 0" class="muted" data-services="empty-journal">{{ t("services.details.emptyJournal") }}</p>
+      <pre v-if="profile.journal?.length" tabindex="0" data-services="journal">{{ profile.journal.join("\n") }}</pre>
     </template>
   </section>
 </template>
 
 <style scoped>
 @layer components {
+  .journal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
   .details {
     display: flex;
     flex: 0 0 400px;

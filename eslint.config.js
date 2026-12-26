@@ -1,20 +1,14 @@
-/**
- * Правила для нового интерфейса. Старый код (`src/legacy`) проверяется только
- * на границы слоёв: его не чинят, а заменяют по одному экрану.
- */
+/** Правила для кода интерфейса и границы его слоёв. */
 import js from "@eslint/js";
 import vue from "eslint-plugin-vue";
 import ts from "typescript-eslint";
 import { layers } from "./eslint-rules/layers.js";
-
-const isLegacy = "src/legacy/**";
 
 export default ts.config(
   { ignores: ["dist/**", "src-tauri/**", "scripts/**", "node_modules/**", ".agents/**", ".claude/**"] },
   { linterOptions: { reportUnusedDisableDirectives: "error" } },
   {
     files: ["src/**/*.{ts,vue}"],
-    ignores: [isLegacy],
     extends: [js.configs.recommended, ...ts.configs.strict, ...vue.configs["flat/recommended"]],
     languageOptions: { parserOptions: { parser: ts.parser } },
     rules: {
@@ -36,6 +30,5 @@ export default ts.config(
     plugins: { local: { rules: { layers } } },
     rules: { "local/layers": "error" },
   },
-  { files: [isLegacy], languageOptions: { parser: ts.parser } },
   { files: ["*.js", "eslint-rules/*.js"], extends: [js.configs.recommended] },
 );

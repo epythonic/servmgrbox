@@ -44,6 +44,16 @@ describe("containers", () => {
     expect(countContainers(all)).toEqual({ all: 7, trouble: 3, running: 4, stopped: 3 });
   });
 
+  it("are found by a published port, also inside a range, and not by a part of another number", () => {
+    const published = [
+      container("web", { ports: ["0.0.0.0:80->80/tcp", "[::]:80->80/tcp"] }), container("near", { ports: ["0.0.0.0:8080->80/tcp"] }),
+      container("range", { ports: ["0.0.0.0:8000-8002->9000-9002/tcp", "[::]:8000-8002->9000-9002/tcp"] }), container("closed", { ports: ["80/tcp"] }),
+    ];
+    const found = (query: string): string => names(visibleContainers(published, query, "all"));
+    expect([found(":80"), found(":8001"), found(":9001"), found(":8003")]).toEqual(["web", "range", "", ""]);
+    expect(found("8080")).toBe("near");
+  });
+
   it("offer only the actions that can succeed", () => {
     const offered: [ContainerState, string][] = [
       ["running", "stop restart pause"], ["restarting", "stop restart"], ["paused", "unpause"], ["exited", "start remove"],

@@ -152,16 +152,11 @@ export async function chooseAndUpload(serverId: string, folder: string, kind: "f
   if (picked) uploadPaths(serverId, folder, picked);
 }
 
-/** Соединяет локальную папку и имя разделителем этой системы. */
-function localChild(folder: string, name: string): string {
-  const separator = platform === "windows" ? "\\" : "/";
-  return folder.endsWith("/") || folder.endsWith("\\") ? `${folder}${name}` : `${folder}${separator}${name}`;
-}
-
 /**
  * Скачивает выбранные записи. Одна запись — окно «сохранить как» для файла
- * или выбор папки для папки; несколько — одна локальная папка на все. Каждая
- * запись — своя передача. Существующее локальное назначение бэкенд не
+ * или выбор папки для папки; несколько — одна локальная папка на все. Имя в
+ * папке строит бэкенд: он знает, какие имена система принимает. Каждая запись —
+ * своя передача. Существующее локальное назначение бэкенд не
  * заменяет: такая передача кончается ошибкой, остальные идут дальше.
  */
 export async function downloadEntries(serverId: string, entries: readonly FolderEntry[]): Promise<void> {
@@ -169,19 +164,13 @@ export async function downloadEntries(serverId: string, entries: readonly Folder
   const [single] = entries;
   if (!single) return;
   const isFolder = (entry: FolderEntry): boolean => entry.kind === "directory" || entry.link?.end === "directory";
-  /** Локальное назначение записи: для папки — каталог, в котором она появится. */
-  let targetOf: (entry: FolderEntry) => string;
-  if (entries.length === 1 && !isFolder(single)) {
-    const target = await choose(serverId, () => pickSaveTarget(single.name), "downloadFile", (path) => path);
-    if (target === null) return;
-    targetOf = () => target;
-  } else {
-    const folder = await choose(serverId, pickFolder, "downloadFolder", (path) => path);
-    if (folder === null) return;
-    targetOf = (entry) => (isFolder(entry) ? folder : localChild(folder, entry.name));
-  }
+  const intoFolder = entries.length > 1 || isFolder(single);
+  const localPath = intoFolder
+    ? await choose(serverId, pickFolder, "downloadFolder", (path) => path)
+    : await choose(serverId, () => pickSaveTarget(single.name), "downloadFile", (path) => path);
+  if (localPath === null) return;
   for (const entry of entries) {
-    void runOperation<TransferProgress>("download_path", { serverId, remotePath: entry.path, localPath: targetOf(entry) }, { subject: entry.name }).catch((error: unknown) => {
+    void runOperation<TransferProgress>("download_path", { serverId, remotePath: entry.path, localPath, intoFolder }, { subject: entry.name }).catch((error: unknown) => {
       // Неудача уже в списке операций; на экране она нужна, только пока на эту папку смотрят.
       if (!(error instanceof OperationCancelledError) && files.shows(serverId, files.stateOf(serverId).path)) files.setNotice(serverId, { text: failureLines(error), failed: true });
     });

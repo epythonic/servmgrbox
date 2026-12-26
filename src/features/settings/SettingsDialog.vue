@@ -8,7 +8,7 @@ import ModalDialog from "@/shared/ui/ModalDialog.vue";
 import { scaleLevels, useSettings } from "./store";
 
 const emit = defineEmits<{ close: []; vault: [] }>();
-const { t, locale } = useI18n();
+const { t } = useI18n();
 const settings = useSettings();
 
 /** Имена языков пишутся на них самих: их должен узнать тот, кто не знает текущего. */
@@ -33,7 +33,6 @@ const largest = computed(() => settings.scale >= (scaleLevels.at(-1) ?? 100));
             <span :lang="item.id ?? undefined">{{ item.name ?? t("settings.languageSystem") }}</span>
           </label>
         </div>
-        <p v-if="locale === 'ru'" class="note">{{ t("settings.legacyLanguage") }}</p>
       </fieldset>
       <fieldset>
         <legend>{{ t("settings.theme") }}</legend>

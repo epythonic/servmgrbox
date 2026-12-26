@@ -205,6 +205,8 @@ else
   release
   # После перезапуска действуют постоянные настройки: порта 8080 в них нет.
   run docker exec "$tag-fwd" systemctl start firewalld
+  # systemctl отвечает раньше, чем правила встали на место; firewall-cmd ждёт их.
+  run docker exec "$tag-fwd" firewall-cmd --state
   forgotten "$f" 8080
 fi
 

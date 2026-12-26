@@ -17,7 +17,7 @@ vi.mock("@/shared/api/local-files", () => local);
 // Разделитель локальных путей зависит от системы; тест проверяет его на одной.
 vi.mock("@/shared/api/window", () => ({ platform: "linux" }));
 
-const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
+const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
 const done = { transferId: "t", direction: "upload", path: "", completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
 
 /** Запись папки `/srv` с этим именем. */
@@ -74,7 +74,7 @@ describe("file transfers", () => {
     tauri.invoke.mockImplementation((command, args) => {
       const serverId = typeof args?.serverId === "string" ? args.serverId : "";
       if (command === "connect_server") return Promise.resolve({ serverId, connectedAt: "now", capabilities });
-      if (command === "list_remote_folder") return Promise.resolve({ items: [], hasMore: false, total: 0, hiddenCount: 0, truncated: false });
+      if (command === "list_remote_folder") return Promise.resolve({ items: [], hasMore: false, total: 0, hiddenCount: 0, truncated: false, unnamed: 0 });
       try {
         return Promise.resolve(reply(command, args ?? {}));
       } catch (error) {
@@ -170,10 +170,11 @@ describe("file transfers", () => {
     local.pickFolder.mockResolvedValueOnce("/local/dl");
     await downloadEntries("a", [entry("notes.txt"), entry("alpha", "directory")]);
     await settle();
-    expect(argsOf("download_path").map((args) => [args.remotePath, args.localPath])).toEqual([
-      ["/srv/notes.txt", "/local/saved.txt"],
-      ["/srv/notes.txt", "/local/dl/notes.txt"],
-      ["/srv/alpha", "/local/dl"],
+    expect(argsOf("download_path").map((args) => [args.remotePath, args.localPath, args.intoFolder])).toEqual([
+      ["/srv/notes.txt", "/local/saved.txt", false],
+      // Имя в папке строит бэкенд: он знает, какое имя система примет.
+      ["/srv/notes.txt", "/local/dl", true],
+      ["/srv/alpha", "/local/dl", true],
     ]);
   });
 

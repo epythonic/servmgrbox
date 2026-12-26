@@ -1,596 +1,636 @@
-//! Раздел «Журналы»: журналы системы, контейнеров, проектов Compose и файлов.
+//! Раздел «Журналы»: откуда читать журнал, чьими правами и какой командой, и
+//! список файлов в `/var/log`.
 //!
-//! Живую передачу новых строк ведёт `log_stream.rs`; команду для неё собирает этот
-//! модуль.
+//! Источник и права выясняет проба, которая ничего не меняет; само чтение ведёт
+//! `log_stream.rs`.
 
-use crate::compose_target;
+use crate::compose_target::{
+    compose_command, find_program, is_project_name, running_sources, ComposeSource,
+};
 use crate::container_runtime;
-use crate::container_runtime::{docker_since_shell_argument, run_container_log_command};
-use crate::models::*;
-use crate::remote_write::is_directory;
+use crate::journal_access;
+use crate::log_failure::{LogFailure, LogReason};
+use crate::models::{
+    LogFile, LogFiles, LogLevel, LogOrigin, LogPeriod, LogRequest, LogSource, ServerProfile,
+};
 use crate::ssh::{
-    bounded_output, command_error, detect_capabilities, is_permission_error, quote_shell,
-    validate_unit_name, with_client, MAX_LOG_OUTPUT_BYTES,
+    command_error, quote_shell, validate_unit_name, with_client, ContainerRuntime, SshClient,
+    COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
-use crate::sudo::execute_privileged_bounded;
-use ssh2::ErrorCode;
-use std::path::{Path, PathBuf};
+use crate::sudo::{self, RootAccess};
 
-/// Последние строки журнала системы, контейнера, проекта Compose или файла.
-pub fn logs(
+/// Узнаёт источник системного журнала и доступность файла.
+const SOURCE_SCRIPT: &str = include_str!("scripts/log_source.sh");
+/// Последние строки памяти `syslogd` из BusyBox.
+const BUFFER_SCRIPT: &str = include_str!("scripts/log_buffer.sh");
+/// Чтение файла внутри контейнера.
+const CONTAINER_FILE_SCRIPT: &str = include_str!("scripts/log_container_file.sh");
+/// Список файлов журналов.
+const FILES_SCRIPT: &str = include_str!("scripts/log_files.sh");
+/// Предел ответа пробы: одна строка с путём.
+const SOURCE_LIMIT_BYTES: usize = 64 * 1024;
+/// Предел списка файлов.
+const FILES_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+/// Сколько файлов показывать.
+const FILE_COUNT: &str = "500";
+/// Больше последних строк не запрашивается.
+const MAX_LINES: u32 = 5000;
+/// Начало сегодняшнего дня по часам сервера в записи, понятной Docker и Podman.
+const TODAY: &str =
+    r#""$(date '+%Y-%m-%dT00:00:00%z' | sed 's/\([+-][0-9][0-9]\)\([0-9][0-9]\)$/\1:\2/')""#;
+
+/// Готовое к запуску чтение журнала.
+pub(crate) struct Reading {
+    /// Команда, которая не заканчивается сама.
+    pub command: String,
+    /// Права root, если без них журнал не прочитать.
+    pub root: Option<RootAccess>,
+    /// Что именно будет показано.
+    pub origin: LogOrigin,
+    /// Видны только записи пользователя соединения.
+    pub partial: bool,
+}
+
+/// Ответ пробы `log_source.sh`.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    Journal {
+        full: bool,
+    },
+    /// Память `syslogd`; `whole` — `logread` отдаёт её только целиком.
+    Buffer {
+        whole: bool,
+    },
+    Readable(String),
+    Denied,
+    /// Не файл.
+    Other,
+    Missing,
+    /// Системного журнала нет.
+    Nothing,
+}
+
+impl Found {
+    /// Разбирает строку ответа; `None` — ответа нет или он незнаком.
+    fn parse(answer: &str) -> Option<Self> {
+        let answer = answer.trim_end_matches('\n');
+        let (word, rest) = answer.split_once(' ').unwrap_or((answer, ""));
+        Some(match word {
+            "journal" => Self::Journal {
+                full: journal_access::is_full(rest),
+            },
+            "buffer" => Self::Buffer {
+                whole: rest == "whole",
+            },
+            "readable" => Self::Readable(rest.to_string()),
+            "denied" => Self::Denied,
+            "other" => Self::Other,
+            "missing" => Self::Missing,
+            "none" => Self::Nothing,
+            _ => return None,
+        })
+    }
+
+    /// Может ли root найти больше.
+    fn is_better_as_root(&self) -> bool {
+        matches!(
+            self,
+            Self::Journal { full: false } | Self::Denied | Self::Nothing
+        )
+    }
+}
+
+/// Отказ без слов сервера в виде ошибки бэкенда.
+fn refused(reason: LogReason) -> String {
+    LogFailure::new(reason, "").into_error()
+}
+
+/// Запуск скрипта из текста с этими аргументами в другой оболочке.
+fn script_call(script: &str, arguments: &[&str]) -> String {
+    let mut call = format!("-c {} sh", quote_shell(script));
+    for argument in arguments {
+        call.push(' ');
+        call.push_str(&quote_shell(argument));
+    }
+    call
+}
+
+/// Выясняет, откуда и чьими правами читать этот журнал. Ничего не меняет. Ошибка —
+/// `LogFailure` или сбой связи.
+pub(crate) fn prepare(
+    client: &mut SshClient,
+    profile: &ServerProfile,
     store: &Store,
-    server_id: &str,
-    request: &LogsRequest,
-    operation_id: Option<&str>,
-) -> Result<String, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        let command = log_command(client, profile, store, request, false)?;
-        if reads_container(request) {
-            let runtime = container_runtime::detect(client)?;
-            run_container_log_command(client, profile, store, &runtime, &command)
-        } else if needs_root(client, request)? {
-            execute_privileged_bounded(client, profile, store, &command, MAX_LOG_OUTPUT_BYTES)
-                .map(bounded_output)
-        } else {
-            run_log_command(client, profile, store, &command)
+    request: &LogRequest,
+) -> Result<Reading, String> {
+    let lines = request.lines.clamp(1, MAX_LINES);
+    match &request.source {
+        LogSource::System => {
+            let found = locate(client, profile, store, &["system"])?;
+            local(found, request, None, lines)
         }
+        LogSource::Service { name } => {
+            validate_unit_name(name).map_err(|_| refused(LogReason::BadName))?;
+            let found = locate(client, profile, store, &["system"])?;
+            // Память и файл syslogd записей по службам не различают.
+            if !matches!(found.0, Found::Journal { .. }) {
+                return Err(refused(LogReason::NoSystemLog));
+            }
+            local(found, request, Some(name), lines)
+        }
+        LogSource::File {
+            path,
+            container: None,
+        } => {
+            check_path(path)?;
+            let found = locate(client, profile, store, &["file", path])?;
+            local(found, request, None, lines)
+        }
+        LogSource::File {
+            path,
+            container: Some(name),
+        } => {
+            check_path(path)?;
+            container_file(client, profile, store, (name, path), lines)
+        }
+        LogSource::Container { name } => {
+            let runtime = runtime_of(client)?;
+            container_state(client, profile, store, &runtime, name)?;
+            let command = format!(
+                "exec {} logs --follow --tail {lines}{} {}",
+                runtime.program,
+                since_argument(request.since),
+                quote_shell(name)
+            );
+            through_runtime(client, profile, store, &runtime, command)
+        }
+        LogSource::Compose { project, service } => {
+            let mut arguments = format!(
+                "logs --follow --tail {lines}{}",
+                since_argument(request.since)
+            );
+            if let Some(service) = service {
+                check_name(service)?;
+                arguments.push_str(&format!(" {}", quote_shell(service)));
+            }
+            let runtime = runtime_of(client)?;
+            let command = project_command(client, profile, store, &runtime, project, &arguments)?;
+            through_runtime(client, profile, store, &runtime, command)
+        }
+    }
+}
+
+/// Спрашивает пробу от пользователя соединения, а если root увидит больше и он
+/// доступен — ещё раз от root. Причина, по которой root нет, возвращается только
+/// когда он нужен.
+fn locate(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    arguments: &[&str],
+) -> Result<(Found, Option<RootAccess>, Option<LogFailure>), String> {
+    let script = format!("{}\n{SOURCE_SCRIPT}", journal_access::SCRIPT);
+    let read = |answer: String| {
+        Found::parse(&answer)
+            .ok_or_else(|| LogFailure::new(LogReason::NotStarted, &answer).into_error())
+    };
+    let found = read(client.exec_posix_script_bounded(&script, arguments, SOURCE_LIMIT_BYTES)?)?;
+    if !found.is_better_as_root() {
+        return Ok((found, None, None));
+    }
+    let root = match sudo::root_or_gap(client, profile, store)? {
+        Ok(root) => root,
+        Err(gap) => return Ok((found, None, Some(LogFailure::without_root(gap)))),
+    };
+    let found = read(sudo::execute_privileged_posix_script_bounded(
+        client,
+        profile,
+        store,
+        &script,
+        arguments,
+        SOURCE_LIMIT_BYTES,
+    )?)?;
+    Ok((found, Some(root), None))
+}
+
+/// Чтение журнала самого сервера по ответу пробы.
+fn local(
+    (found, root, gap): (Found, Option<RootAccess>, Option<LogFailure>),
+    request: &LogRequest,
+    service: Option<&str>,
+    lines: u32,
+) -> Result<Reading, String> {
+    let (command, origin) = match &found {
+        Found::Journal { .. } => (journal_command(request, service, lines), LogOrigin::Journal),
+        Found::Buffer { whole: false } => {
+            (format!("exec logread -l {lines} -f"), LogOrigin::Buffer)
+        }
+        Found::Buffer { whole: true } => (
+            format!(
+                "exec sh {}",
+                script_call(BUFFER_SCRIPT, &[&lines.to_string()])
+            ),
+            LogOrigin::Buffer,
+        ),
+        Found::Readable(path) => (
+            format!("exec tail -n {lines} -F -- {}", quote_shell(path)),
+            LogOrigin::File { path: path.clone() },
+        ),
+        Found::Denied => {
+            return Err(gap
+                .unwrap_or_else(|| LogFailure::new(LogReason::NeedsRoot, ""))
+                .into_error())
+        }
+        Found::Other => return Err(refused(LogReason::NotAFile)),
+        Found::Missing => return Err(refused(LogReason::NotFound)),
+        Found::Nothing => return Err(refused(LogReason::NoSystemLog)),
+    };
+    Ok(Reading {
+        command,
+        root,
+        origin,
+        partial: found == Found::Journal { full: false },
     })
 }
 
-/// Команда чтения журнала. С `follow` она не завершается и передаёт новые строки.
-pub(crate) fn log_command(
-    client: &mut crate::ssh::SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    request: &LogsRequest,
-    follow: bool,
-) -> Result<String, String> {
-    let lines = if follow {
-        request.lines.min(5000)
-    } else {
-        request.lines.clamp(1, 5000)
-    };
-    match resolved_log_source(request) {
-        "container" | "docker" => {
-            let container =
-                required_log_value(request.container.as_deref(), "Choose a container first")?;
-            let runtime = container_runtime::detect(client)?;
-            let mut command =
-                docker_logs_command(&runtime.program, container, lines, request.since.as_deref())?;
-            if follow {
-                command = command.replacen(" logs ", " logs --follow ", 1);
-                if lines == 0 {
-                    command = command.replacen("--tail 1", "--tail 0", 1);
-                }
-            }
-            Ok(command)
-        }
-        "compose" => {
-            let mut args = format!("logs --tail {lines}");
-            if follow {
-                args.push_str(" --follow");
-            }
-            if let Some(since) = docker_since_shell_argument(request.since.as_deref())? {
-                args.push_str(&format!(" --since {since}"));
-            }
-            if let Some(service) = request
-                .service
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                validate_simple_log_name(service, "Compose service")?;
-                args.push_str(&format!(" {}", quote_shell(service)));
-            }
-            compose_log_command(client, profile, store, request, &args)
-        }
-        "file" => {
-            let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
-            validate_log_path(path)?;
-            let tail_flag = if follow { "-F" } else { "" };
-            let tail = format!("tail -n {lines} {tail_flag} -- {}", quote_shell(path));
-            if let Some(container) = request
-                .container
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                let runtime = container_runtime::detect(client)?;
-                let shell = container_runtime::container_shell(
-                    client, profile, store, &runtime, container,
-                )?;
-                let program = &runtime.program;
-                Ok(format!(
-                    "{program} exec {} {} -c {}",
-                    quote_shell(container),
-                    quote_shell(shell),
-                    quote_shell(&tail)
-                ))
-            } else {
-                Ok(tail)
-            }
-        }
-        "system" => {
-            let capabilities = detect_capabilities(client)?;
-            if capabilities.journalctl {
-                let mut command = format!("journalctl -n {lines} --no-pager -o short-iso");
-                if follow {
-                    command.push_str(" --follow");
-                }
-                if let Some(service) = request
-                    .service
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    validate_unit_name(service)?;
-                    command.push_str(&format!(" -u {}", quote_shell(service)));
-                }
-                if let Some(since) = request
-                    .since
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    command.push_str(&format!(" --since {}", quote_shell(since)));
-                }
-                if let Some(query) = request
-                    .query
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    command.push_str(&format!(
-                        " --grep {}",
-                        quote_shell(&journal_grep_pattern(query))
-                    ));
-                }
-                match request.severity.as_deref() {
-                    Some("error") => command.push_str(" -p err"),
-                    Some("warn") => command.push_str(" -p warning"),
-                    Some("all") | None => {}
-                    Some(_) => return Err("Unsupported log severity".to_string()),
-                }
-                Ok(command)
-            } else if capabilities.logread {
-                if follow {
-                    return Err("Live streaming is unavailable for this syslog buffer".to_string());
-                }
-                Ok(format!("logread -l {lines}"))
-            } else {
-                Err("No supported system log source is available on this server".to_string())
-            }
-        }
-        _ => Err("Unsupported log source".to_string()),
+/// Команда чтения журнала systemd. `-q` убирает строки, которые journalctl пишет от
+/// себя.
+fn journal_command(request: &LogRequest, service: Option<&str>, lines: u32) -> String {
+    let mut command = format!("exec journalctl -q -f -n {lines} --no-pager -o short-iso");
+    if let Some(service) = service {
+        command.push_str(&format!(" -u {}", quote_shell(service)));
+    }
+    match request.since {
+        Some(LogPeriod::Hour) => command.push_str(" --since '1 hour ago'"),
+        Some(LogPeriod::Today) => command.push_str(" --since today"),
+        None => {}
+    }
+    match request.level {
+        Some(LogLevel::Error) => command.push_str(" -p err"),
+        Some(LogLevel::Warning) => command.push_str(" -p warning"),
+        None => {}
+    }
+    command
+}
+
+/// Начальное время для Docker, Podman и Compose.
+fn since_argument(since: Option<LogPeriod>) -> String {
+    match since {
+        Some(LogPeriod::Hour) => " --since 1h".to_string(),
+        Some(LogPeriod::Today) => format!(" --since {TODAY}"),
+        None => String::new(),
     }
 }
 
-/// Команда Compose для проекта, который назван в запросе.
-fn compose_log_command(
-    client: &mut crate::ssh::SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    request: &LogsRequest,
-    args: &str,
-) -> Result<String, String> {
-    let name = required_log_value(
-        request.compose_project.as_deref(),
-        "Choose a Compose project first",
-    )?;
-    compose_target::project_log_command(client, profile, store, name, args)
-}
-
-/// Команда, которая ничего не меняет и показывает, хватает ли пользователю прав
-/// на этот журнал. Нужна живым логам: их команду нельзя повторить от root.
-pub(crate) fn log_access_command(
-    client: &mut crate::ssh::SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    request: &LogsRequest,
-) -> Result<String, String> {
-    match resolved_log_source(request) {
-        "system" => Ok("journalctl -n 1 --no-pager >/dev/null".to_string()),
-        "container" | "docker" => {
-            let container =
-                required_log_value(request.container.as_deref(), "Choose a container first")?;
-            Ok(format!(
-                "{} inspect {} >/dev/null",
-                container_runtime::detect(client)?.program,
-                quote_shell(container)
-            ))
-        }
-        "compose" => {
-            let command = compose_log_command(client, profile, store, request, "ps")?;
-            Ok(format!("{command} >/dev/null"))
-        }
-        "file" => {
-            let path = required_log_value(request.file_path.as_deref(), "Choose a log file first")?;
-            validate_log_path(path)?;
-            if let Some(container) = request
-                .container
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                let runtime = container_runtime::detect(client)?;
-                let shell = container_runtime::container_shell(
-                    client, profile, store, &runtime, container,
-                )?;
-                let program = &runtime.program;
-                Ok(format!(
-                    "{program} exec {} {} -c {}",
-                    quote_shell(container),
-                    quote_shell(shell),
-                    quote_shell(&format!(
-                        "if [ ! -e {path} ] || [ -r {path} ]; then exit 0; else echo 'Permission denied' >&2; exit 1; fi",
-                        path = quote_shell(path)
-                    ))
-                ))
-            } else {
-                let path = quote_shell(path);
-                Ok(format!(
-                    "if [ ! -e {path} ] || [ -r {path} ]; then exit 0; else echo 'Permission denied' >&2; exit 1; fi"
-                ))
-            }
-        }
-        _ => Err("Unsupported log source".to_string()),
-    }
-}
-
-/// Идёт ли журнал сразу от root. Так читается журнал проекта Compose, если root
-/// нужен самой среде: программу искали с его правами, и у пользователя
-/// соединения её может не быть.
-pub(crate) fn needs_root(
-    client: &mut crate::ssh::SshClient,
-    request: &LogsRequest,
-) -> Result<bool, String> {
-    Ok(resolved_log_source(request) == "compose" && container_runtime::detect(client)?.as_root)
-}
-
-/// Берётся ли журнал через Docker или Podman: сам журнал контейнера либо файл
-/// внутри него.
-fn reads_container(request: &LogsRequest) -> bool {
-    match resolved_log_source(request) {
-        "container" | "docker" => true,
-        "file" => request
-            .container
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty()),
-        _ => false,
-    }
-}
-
-/// Настоящий источник журнала: заполненное поле важнее названия источника.
-fn resolved_log_source(request: &LogsRequest) -> &str {
-    if request
-        .file_path
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        "file"
-    } else if request
-        .compose_project
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        "compose"
-    } else if request
-        .container
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        "container"
-    } else {
-        request.source.as_str()
-    }
-}
-
-/// Обязательное поле запроса без пробелов по краям.
-fn required_log_value<'a>(value: Option<&'a str>, message: &str) -> Result<&'a str, String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| message.to_string())
-}
-
-/// Проверяет, что путь к журналу абсолютный и занимает одну строку.
-fn validate_log_path(path: &str) -> Result<(), String> {
+/// Путь к файлу абсолютный и занимает одну строку.
+fn check_path(path: &str) -> Result<(), String> {
     if !path.starts_with('/') || path.contains(['\n', '\r', '\0']) {
-        return Err("Enter an absolute log file path".to_string());
+        return Err(refused(LogReason::BadPath));
     }
     Ok(())
 }
 
-/// Проверяет имя из букв, цифр, `_`, `-` и `.`.
-fn validate_simple_log_name(value: &str, label: &str) -> Result<(), String> {
-    if value
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
+/// Имя контейнера или службы Compose: буквы, цифры, `_`, `-` и `.`, начинается с
+/// буквы или цифры, иначе программа приняла бы его за ключ.
+fn check_name(name: &str) -> Result<(), String> {
+    let known = |letter: char| letter.is_ascii_alphanumeric() || "_-.".contains(letter);
+    if name.starts_with(|letter: char| letter.is_ascii_alphanumeric() || letter == '_')
+        && name.chars().all(known)
     {
         Ok(())
     } else {
-        Err(format!("Invalid {label}"))
+        Err(refused(LogReason::BadName))
     }
 }
 
-/// Экранирует текст поиска: `journalctl --grep` ждёт регулярное выражение.
-fn journal_grep_pattern(value: &str) -> String {
-    let mut pattern = String::with_capacity(value.len());
-    for character in value.chars() {
-        if matches!(
-            character,
-            '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?'
-        ) {
-            pattern.push('\\');
-        }
-        pattern.push(character);
-    }
-    pattern
+/// Среда контейнеров сервера.
+fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+    container_runtime::find(client)?
+        .map_err(|words| LogFailure::new(LogReason::NoRuntime, &words).into_error())
 }
 
-/// Команда `logs` для контейнера.
-fn docker_logs_command(
-    runtime: &str,
-    container: &str,
-    lines: u32,
-    since: Option<&str>,
-) -> Result<String, String> {
-    let mut command = format!("{runtime} logs --tail {}", lines.clamp(1, 5000));
-    if let Some(since) = docker_since_shell_argument(since)? {
-        command.push_str(&format!(" --since {since}"));
-    }
-    // Строки, которые программа в контейнере написала в stderr, отдаются тоже
-    // через stderr: без перенаправления они пропали бы.
-    command.push_str(&format!(" {} 2>&1", quote_shell(container)));
-    Ok(command)
-}
-
-/// Команда, которая читает последние строки журнала контейнера.
-pub(crate) fn container_log_command(runtime: &str, container: &str, lines: u32) -> String {
-    format!(
-        "{runtime} logs --tail {lines} {} 2>&1",
-        quote_shell(container)
-    )
-}
-
-/// Читает журнал сначала от пользователя соединения, при отказе — от root.
-/// Повтор допустим, потому что команда только читает.
-fn run_log_command(
-    client: &mut crate::ssh::SshClient,
+/// Работает ли контейнер. Отказ — контейнера нет или среда не отвечает.
+fn container_state(
+    client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-    command: &str,
-) -> Result<String, String> {
-    let output = client.exec_bounded(command, MAX_LOG_OUTPUT_BYTES)?;
-    if output.exit_code == 0 {
-        Ok(bounded_output(output.stdout))
-    } else if is_permission_error(&output) {
-        execute_privileged_bounded(client, profile, store, command, MAX_LOG_OUTPUT_BYTES)
-            .map(bounded_output)
-    } else {
-        Err(command_error(&output))
+    runtime: &ContainerRuntime,
+    name: &str,
+) -> Result<bool, String> {
+    check_name(name)?;
+    let mut ask = |command: String| {
+        container_runtime::run(
+            client,
+            profile,
+            store,
+            runtime,
+            &command,
+            Some(SOURCE_LIMIT_BYTES),
+            COMMAND_TIMEOUT,
+        )
+    };
+    let state = ask(format!(
+        "{} inspect --type container --format {} {}",
+        runtime.program,
+        quote_shell("{{.State.Running}}"),
+        quote_shell(name)
+    ))?;
+    if state.exit_code == 0 {
+        return Ok(state.stdout.trim() == "true");
     }
+    // Контейнера нет или не отвечает сама программа: слова её для этого не
+    // разбираются.
+    let listed = ask(format!("{} ps -q >/dev/null", runtime.program))?;
+    Err(if listed.exit_code == 0 {
+        refused(LogReason::NotFound)
+    } else {
+        LogFailure::new(LogReason::NoRuntime, &command_error(&listed)).into_error()
+    })
 }
 
-/// Файлы в `/var/log`, не глубже четырёх каталогов и не больше пятисот.
-/// Недоступные вложенные каталоги пропускаются.
+/// Чтение через среду контейнеров, при нужде от root.
+fn through_runtime(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    command: String,
+) -> Result<Reading, String> {
+    let root = if runtime.as_root {
+        let access = sudo::root_or_gap(client, profile, store)?;
+        Some(access.map_err(|gap| LogFailure::without_root(gap).into_error())?)
+    } else {
+        None
+    };
+    Ok(Reading {
+        command,
+        root,
+        origin: LogOrigin::Program,
+        partial: false,
+    })
+}
+
+/// Команда Compose для запущенного проекта. Программе, которая знает проект по
+/// имени, файлы не нужны: журнал виден и у испорченного.
+fn project_command(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    project: &str,
+    arguments: &str,
+) -> Result<String, String> {
+    if !is_project_name(project) {
+        return Err(refused(LogReason::BadName));
+    }
+    let program = find_program(client, profile, store, runtime)?
+        .ok_or_else(|| refused(LogReason::NoCompose))?;
+    let source = if program.works_by_name() {
+        ComposeSource::by_name(project)
+    } else {
+        running_sources(client, profile, store, runtime)?
+            .into_iter()
+            .find(|source| source.name.as_deref() == Some(project))
+            .ok_or_else(|| refused(LogReason::NotFound))?
+    };
+    Ok(compose_command(program, &source, arguments))
+}
+
+/// Чтение файла внутри работающего контейнера. Оно идёт от root контейнера: кто
+/// управляет Docker, и так может там всё, а журнал бывает закрыт от пользователя
+/// образа.
+fn container_file(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    (name, path): (&str, &str),
+    lines: u32,
+) -> Result<Reading, String> {
+    let runtime = runtime_of(client)?;
+    if !container_state(client, profile, store, &runtime, name)? {
+        return Err(refused(LogReason::NotRunning));
+    }
+    let shell = container_runtime::find_shell(client, profile, store, &runtime, name)?
+        .ok_or_else(|| refused(LogReason::NoShell))?;
+    let inside = |interactive: &str, script: &str, arguments: &[&str]| {
+        format!(
+            "{} exec{interactive} --user 0 {} {} {}",
+            runtime.program,
+            quote_shell(name),
+            quote_shell(shell),
+            script_call(script, arguments)
+        )
+    };
+    let answer = container_runtime::run(
+        client,
+        profile,
+        store,
+        &runtime,
+        &inside("", SOURCE_SCRIPT, &["file", path]),
+        Some(SOURCE_LIMIT_BYTES),
+        COMMAND_TIMEOUT,
+    )?;
+    match Found::parse(&answer.stdout) {
+        Some(Found::Readable(_)) => {}
+        Some(Found::Missing) => return Err(refused(LogReason::NotFound)),
+        Some(Found::Denied) => return Err(refused(LogReason::NeedsRoot)),
+        Some(_) => return Err(refused(LogReason::NotAFile)),
+        None => {
+            return Err(
+                LogFailure::new(LogReason::NotStarted, &command_error(&answer)).into_error(),
+            )
+        }
+    }
+    // Связь с приложением `log_follow.sh` держит в дескрипторе 3.
+    let command = format!(
+        "exec {} <&3",
+        inside(" -i", CONTAINER_FILE_SCRIPT, &[&lines.to_string(), path])
+    );
+    let origin = LogOrigin::File {
+        path: path.to_string(),
+    };
+    through_runtime(client, profile, store, &runtime, command)
+        .map(|reading| Reading { origin, ..reading })
+}
+
+/// Файлы журналов из `/var/log`, свежие первыми. Читается от root, если он
+/// доступен: иначе закрытые папки не видны. Отказ — папки нет.
 pub fn log_files(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<Vec<String>, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        let sftp = client.sftp()?;
-        let mut pending = std::collections::VecDeque::from([(PathBuf::from("/var/log"), 0_u8)]);
-        let mut files = Vec::new();
-        while let Some((path, depth)) = pending.pop_front() {
-            client.check_cancelled()?;
-            let Ok(mut directory) = sftp.opendir(&path) else {
-                if depth == 0 {
-                    return Err("The remote /var/log directory is unavailable".to_string());
-                }
-                continue;
-            };
-            loop {
-                client.check_cancelled()?;
-                let (filename, stat) = match directory.readdir() {
-                    Ok(entry) => entry,
-                    Err(error) if error.code() == ErrorCode::Session(-16) => break,
-                    Err(_) => break,
-                };
-                if filename == Path::new(".") || filename == Path::new("..") {
-                    continue;
-                }
-                let full_path = path.join(filename);
-                if is_directory(stat.perm) {
-                    if depth < 4 {
-                        pending.push_back((full_path, depth + 1));
-                    }
-                } else {
-                    files.push(full_path.to_string_lossy().to_string());
-                    if files.len() >= 500 {
-                        pending.clear();
-                        break;
-                    }
-                }
-            }
+) -> Result<LogFiles, String> {
+    with_client(store, server_id, operation_id, |client, profile| {
+        let list = client.exec_posix_script_bounded(FILES_SCRIPT, &[FILE_COUNT], FILES_LIMIT_BYTES);
+        let files = parse_files(&list?);
+        let closed = files.closed_folders || files.files.iter().any(|file| !file.readable);
+        if !closed || sudo::root_gap(client, profile, store)?.is_some() {
+            return Ok(files);
         }
-        files.sort();
-        Ok(files)
+        sudo::execute_privileged_posix_script_bounded(
+            client,
+            profile,
+            store,
+            FILES_SCRIPT,
+            &[FILE_COUNT],
+            FILES_LIMIT_BYTES,
+        )
+        .map(|list| parse_files(&list))
     })
+}
+
+/// Разбирает ответ `log_files.sh`; испорченная строка пропускается.
+fn parse_files(output: &str) -> LogFiles {
+    let file = |line: &str| {
+        let fields: Vec<&str> = line.strip_prefix("file\t")?.splitn(4, '\t').collect();
+        let [size, modified, readable, path] = fields[..] else {
+            return None;
+        };
+        Some(LogFile {
+            path: path.to_string(),
+            size: size.parse().ok()?,
+            modified: modified.parse().ok()?,
+            readable: readable == "yes",
+        })
+    };
+    LogFiles {
+        files: output.lines().filter_map(file).collect(),
+        closed_folders: output.lines().any(|line| line == "closed"),
+        truncated: output.lines().any(|line| line == "more"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Запрос журнала с этими полями.
-    fn request(fields: serde_json::Value) -> LogsRequest {
-        let mut request = serde_json::json!({ "source": "system", "lines": 100 });
-        request
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        serde_json::from_value(request).unwrap()
+    /// Запрос этого источника.
+    fn request(source: LogSource) -> LogRequest {
+        LogRequest {
+            source,
+            lines: 100,
+            since: None,
+            level: None,
+        }
     }
 
-    /// Источник определяется заполненным полем: файл важнее Compose, а Compose
-    /// важнее контейнера.
+    /// Причина отказа из ошибки.
+    fn reason(error: &str) -> LogReason {
+        LogFailure::parse(error).unwrap().reason
+    }
+
+    /// Ответ пробы разбирается целиком, вместе с пробелами пути.
     #[test]
-    fn the_source_follows_the_filled_field() {
-        for (fields, source, in_container) in [
-            (serde_json::json!({}), "system", false),
-            (serde_json::json!({ "container": " " }), "system", false),
-            (serde_json::json!({ "container": "web" }), "container", true),
+    fn the_answer_of_the_probe_is_read() {
+        for (answer, found) in [
+            ("journal full\n", Some(Found::Journal { full: true })),
+            ("journal own\n", Some(Found::Journal { full: false })),
+            ("buffer whole\n", Some(Found::Buffer { whole: true })),
+            ("buffer lines\n", Some(Found::Buffer { whole: false })),
             (
-                serde_json::json!({ "container": "web", "composeProject": "shop" }),
-                "compose",
-                false,
+                "readable /var/log/my app .log\n",
+                Some(Found::Readable("/var/log/my app .log".to_string())),
             ),
-            (
-                serde_json::json!({ "composeProject": "shop", "filePath": "/b.log" }),
-                "file",
-                false,
-            ),
-            (
-                serde_json::json!({ "container": "web", "filePath": "/b.log" }),
-                "file",
-                true,
-            ),
+            ("denied /x\n", Some(Found::Denied)),
+            ("other /x\n", Some(Found::Other)),
+            ("missing /x\n", Some(Found::Missing)),
+            ("none\n", Some(Found::Nothing)),
+            ("", None),
+            ("sh: not found", None),
         ] {
-            let request = request(fields.clone());
-            assert_eq!(resolved_log_source(&request), source, "{fields}");
-            assert_eq!(reads_container(&request), in_container, "{fields}");
+            assert_eq!(Found::parse(answer), found, "{answer:?}");
         }
     }
 
-    /// Команда журнала контейнера: число строк ограничено, значения
-    /// экранированы, stderr программы не теряется.
+    /// Журнал systemd отбирается службой, временем и уровнем, а неполный назван
+    /// неполным.
     #[test]
-    fn container_logs_are_requested_with_limits() {
-        assert_eq!(
-            docker_logs_command("docker", "web", 0, None).unwrap(),
-            "docker logs --tail 1 'web' 2>&1"
-        );
-        assert_eq!(
-            docker_logs_command("podman", "a b", 9000, Some("1 hour ago")).unwrap(),
-            "podman logs --tail 5000 --since '1h' 'a b' 2>&1"
-        );
-        assert!(docker_logs_command("docker", "web", 5, Some("a\nb")).is_err());
-    }
-
-    /// Текст поиска в журнале — не регулярное выражение.
-    #[test]
-    fn the_search_text_is_not_a_pattern() {
-        assert_eq!(journal_grep_pattern("a.b*[c] (d)"), r"a\.b\*\[c\] \(d\)");
-    }
-
-    /// Путь журнала абсолютный и в одну строку, имя службы Compose простое.
-    #[test]
-    fn paths_and_names_are_checked() {
-        assert!(validate_log_path("/var/log/my app.log").is_ok());
-        for path in ["", "var/log/a", "/a\nb", "/a\0b"] {
-            assert!(validate_log_path(path).is_err(), "{path:?}");
-        }
-        assert!(validate_simple_log_name("web_1.a-b", "Compose service").is_ok());
-        assert_eq!(
-            validate_simple_log_name("a b", "Compose service"),
-            Err("Invalid Compose service".to_string())
-        );
-    }
-}
-
-/// Сквозные тесты на настоящем sshd; серверы и запуск описаны в
-/// `remote_write::live_tests`.
-#[cfg(test)]
-mod live_tests {
-    use super::*;
-    use crate::remote_write::live_tests::{firewall_server_turn, sh};
-    use crate::ssh::live_tests::{fw_server, systemd_server};
-    use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
-
-    /// Журнал из файла читается от пользователя соединения, а закрытый — от
-    /// root; список журналов находит файл.
-    #[test]
-    #[ignore = "needs the SSH test servers"]
-    fn live_a_log_file_is_read_with_the_needed_rights() {
-        let _turn = firewall_server_turn();
-        let mut root = root_client();
-        sh(
-            &mut root,
-            "mkdir -p /var/log/live-test && seq 1 20 > /var/log/live-test/open.log && cp /var/log/live-test/open.log /var/log/live-test/closed.log && chmod 600 /var/log/live-test/closed.log",
-        );
-        let mut live = LiveAccount::connect("fwadmin", PASSWORD);
-        for name in ["open", "closed"] {
-            let request: LogsRequest = serde_json::from_value(serde_json::json!({
-                "source": "file", "lines": 3, "filePath": format!("/var/log/live-test/{name}.log"),
-            }))
-            .unwrap();
-            let command = log_command(
-                &mut live.client,
-                &live.profile,
-                &live.store,
-                &request,
-                false,
-            )
-            .unwrap();
-            let text =
-                run_log_command(&mut live.client, &live.profile, &live.store, &command).unwrap();
-            assert_eq!(text.trim(), "18\n19\n20", "{name}");
-            let access =
-                log_access_command(&mut live.client, &live.profile, &live.store, &request).unwrap();
-            let readable = live.client.exec(&access).unwrap().exit_code == 0;
-            assert_eq!(readable, name == "open");
-        }
-        let (live, id) = fw_server();
-        let files = log_files(&live.store, &id, None).unwrap();
-        assert!(files.contains(&"/var/log/live-test/open.log".to_string()));
-        sh(&mut root, "rm -r /var/log/live-test");
-    }
-
-    /// Журнал systemd: отбор по службе, тексту, важности и времени.
-    #[test]
-    #[ignore = "needs the SSH test servers"]
-    fn live_the_journal_is_filtered() {
-        let (live, id, _turn) = systemd_server();
-        let mark = uuid::Uuid::new_v4().simple().to_string();
-        crate::tier3::run_command(
-            &live.store,
-            &id,
-            &format!("echo 'plain {mark} a.b' | systemd-cat -p info; echo 'broken {mark} axb' | systemd-cat -p err; journalctl --sync"),
+    fn the_journal_is_asked_with_its_filters() {
+        let mut wanted = request(LogSource::System);
+        let whole = local(
+            (Found::Journal { full: true }, None, None),
+            &wanted,
             None,
+            100,
         )
         .unwrap();
-        let read = |fields: serde_json::Value| {
-            let mut request = serde_json::json!({ "source": "system", "lines": 200 });
-            request
-                .as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            let request: LogsRequest = serde_json::from_value(request).unwrap();
-            logs(&live.store, &id, &request, None)
+        assert_eq!(
+            whole.command,
+            "exec journalctl -q -f -n 100 --no-pager -o short-iso"
+        );
+        assert!(!whole.partial);
+        wanted.since = Some(LogPeriod::Hour);
+        wanted.level = Some(LogLevel::Error);
+        let own = local(
+            (Found::Journal { full: false }, None, None),
+            &wanted,
+            Some("a b.service"),
+            5,
+        )
+        .unwrap();
+        assert!(own.command.ends_with(
+            " -n 5 --no-pager -o short-iso -u 'a b.service' --since '1 hour ago' -p err"
+        ));
+        assert!(own.partial);
+    }
+
+    /// Каждый ответ без журнала — своя причина, а закрытый файл называет, почему
+    /// нет root.
+    #[test]
+    fn what_cannot_be_read_is_named() {
+        let wanted = request(LogSource::System);
+        let refusal = |found, gap| {
+            reason(
+                &local((found, None, gap), &wanted, None, 5)
+                    .err()
+                    .expect("no log"),
+            )
         };
-        let all = read(serde_json::json!({ "query": mark })).unwrap();
-        assert!(all.contains("plain") && all.contains("broken"), "{all}");
-        // Точка в запросе — это точка, а не любой символ.
-        let exact = read(serde_json::json!({ "query": format!("{mark} a.b") })).unwrap();
-        assert!(
-            exact.contains("plain") && !exact.contains("broken"),
-            "{exact}"
+        let gap = LogFailure::new(LogReason::PasswordMissing, "");
+        assert_eq!(
+            refusal(Found::Denied, Some(gap)),
+            LogReason::PasswordMissing
         );
-        let errors = read(serde_json::json!({ "query": mark, "severity": "error" })).unwrap();
-        assert!(
-            !errors.contains("plain") && errors.contains("broken"),
-            "{errors}"
+        assert_eq!(refusal(Found::Denied, None), LogReason::NeedsRoot);
+        assert_eq!(refusal(Found::Other, None), LogReason::NotAFile);
+        assert_eq!(refusal(Found::Missing, None), LogReason::NotFound);
+        assert_eq!(refusal(Found::Nothing, None), LogReason::NoSystemLog);
+    }
+
+    /// Путь файла абсолютный и в одну строку; имя не похоже на ключ программы.
+    #[test]
+    fn paths_and_names_are_checked() {
+        assert!(check_path("/var/log/my app.log").is_ok());
+        for path in ["", "var/log/a", "/a\nb", "/a\0b"] {
+            assert_eq!(reason(&check_path(path).unwrap_err()), LogReason::BadPath);
+        }
+        for name in ["web_1.a-b", "0ab", "_x"] {
+            assert!(check_name(name).is_ok(), "{name}");
+        }
+        for name in ["", "-f", "a b", "a;b", "a/b"] {
+            assert_eq!(
+                reason(&check_name(name).unwrap_err()),
+                LogReason::BadName,
+                "{name}"
+            );
+        }
+    }
+
+    /// Список файлов: табуляция в имени остаётся в имени, неизвестное пропущено.
+    #[test]
+    fn the_list_of_files_is_read() {
+        let list =
+            parse_files("closed\nfile\t5\t17\tyes\t/var/log/a\tb.log\nfile\tx\t1\tno\t/c\nmore\n");
+        assert_eq!(
+            list.files,
+            [LogFile {
+                path: "/var/log/a\tb.log".to_string(),
+                size: 5,
+                modified: 17,
+                readable: true,
+            }]
         );
-        let unit = read(serde_json::json!({ "service": "zz-failed.service" })).unwrap();
-        assert!(
-            unit.contains("zz-failed.service") && !unit.contains(&mark),
-            "{unit}"
-        );
-        let recent = read(serde_json::json!({ "query": mark, "since": "1 hour ago" })).unwrap();
-        assert!(recent.contains("plain"));
-        assert!(read(serde_json::json!({ "severity": "loud" })).is_err());
+        assert!(list.closed_folders && list.truncated);
     }
 }

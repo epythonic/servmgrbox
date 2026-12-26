@@ -13,8 +13,6 @@ use crate::storage::Store;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Ошибка, когда на сервере нет ни одной программы Compose.
-pub(crate) const NO_COMPOSE: &str = "Docker Compose is unavailable";
 /// Имена, которые программа находит в папке сама, вместе с дополнительным
 /// файлом и тем, что перечислено в `COMPOSE_FILE`; первое найденное главнее.
 pub(crate) const DEFAULT_FILES: [&str; 4] = [
@@ -248,31 +246,6 @@ pub(crate) fn newest_sources(states: &[Value]) -> Vec<ComposeSource> {
         }
     }
     newest.into_values().map(|(_, source)| source).collect()
-}
-
-/// Команда, которая читает журнал запущенного проекта. Программе, которая
-/// знает проект по имени, файлы не нужны: журнал виден и у испорченного.
-pub(crate) fn project_log_command(
-    client: &mut SshClient,
-    profile: &ServerProfile,
-    store: &Store,
-    name: &str,
-    args: &str,
-) -> Result<String, String> {
-    if !is_project_name(name) {
-        return Err("Choose a valid Compose project".to_string());
-    }
-    let runtime = container_runtime::detect(client)?;
-    let program = find_program(client, profile, store, &runtime)?.ok_or(NO_COMPOSE)?;
-    let source = if program.works_by_name() {
-        ComposeSource::by_name(name)
-    } else {
-        running_sources(client, profile, store, &runtime)?
-            .into_iter()
-            .find(|source| source.name.as_deref() == Some(name))
-            .ok_or_else(|| format!("The Compose project {name} is not running"))?
-    };
-    Ok(compose_command(program, &source, args))
 }
 
 #[cfg(test)]

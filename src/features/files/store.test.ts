@@ -9,7 +9,7 @@ const tauri = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => undefined) }));
 
-const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
+const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
 
 /** Запись папки с этим путём. */
 function entry(path: string): FolderEntry {
@@ -19,7 +19,7 @@ function entry(path: string): FolderEntry {
 
 /** Страница папки из этих путей. */
 function page(paths: string[], extra: Partial<FolderPage> = {}): FolderPage {
-  return { items: paths.map(entry), hasMore: false, total: paths.length, hiddenCount: 0, truncated: false, ...extra };
+  return { items: paths.map(entry), hasMore: false, total: paths.length, hiddenCount: 0, truncated: false, unnamed: 0, ...extra };
 }
 
 /** Чтения папок, на которые бэкенд ещё не ответил. */

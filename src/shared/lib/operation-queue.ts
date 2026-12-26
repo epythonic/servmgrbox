@@ -33,7 +33,8 @@ export type OperationKind = "read" | "action" | "long";
 export const operationKinds = {
   connect_server: "read",
   get_overview: "read",
-  get_processes: "read",
+  list_processes: "read",
+  read_process: "read",
   signal_process: "action",
   list_services: "read",
   read_service: "read",
@@ -51,9 +52,11 @@ export const operationKinds = {
   create_container_resource: "long",
   remove_container_resource: "long",
   container_exec: "read",
-  get_logs: "read",
   get_log_files: "read",
-  get_ports: "read",
+  // Чтение: отмена бросает вход, а начатое слежение закрывает его вкладка.
+  start_log_stream: "read",
+  read_sockets: "read",
+  read_socket_owners: "read",
   list_remote_folder: "read",
   create_remote_folder: "action",
   create_remote_file: "action",
@@ -64,15 +67,23 @@ export const operationKinds = {
   write_remote_file: "action",
   upload_path: "long",
   download_path: "long",
-  get_disk_snapshot: "read",
-  get_disk_varlog: "read",
+  list_file_systems: "read",
+  // На сервере ничего не меняют, но идут минутами: им нужно второе соединение.
+  measure_folder: "long",
+  get_container_disk_usage: "long",
   start_terminal: "read",
+  // На сервере ничего не меняет, а отмена бросает вход: как и подключение.
+  start_tunnel: "read",
   list_cron_jobs: "read",
   save_cron_job: "action",
   run_cron_action: "action",
-  get_packages: "read",
-  get_package_details: "read",
-  package_action: "long",
+  read_packages: "read",
+  search_packages: "read",
+  read_package: "read",
+  plan_package_change: "read",
+  check_package_change: "read",
+  refresh_package_lists: "long",
+  run_package_change: "long",
   read_accounts: "read",
   read_account_logins: "read",
   create_account: "action",
@@ -98,8 +109,17 @@ export const operationKinds = {
   read_key_settings: "read",
   add_authorized_key: "action",
   remove_authorized_key: "action",
-  get_security_snapshot: "read",
-  run_quick_action: "long",
+  get_security_state: "read",
+  get_outdated_programs: "read",
+  set_auto_updates: "action",
+  get_power_state: "read",
+  check_access_after_reboot: "read",
+  change_power: "action",
+  cancel_power: "action",
+  probe_boot: "read",
+  // Ничего не меняет, но у Docker на большом сервере идёт минутами.
+  get_cleanup_sizes: "long",
+  run_cleanup: "long",
   run_saved_command: "long",
 } as const satisfies Record<string, OperationKind>;
 
@@ -137,6 +157,15 @@ const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
   "change_account_groups",
   "create_account_group",
   "delete_account_group",
+  "run_package_change",
+  "run_saved_command",
+  "measure_folder",
+  "get_container_disk_usage",
+  "change_power",
+  "cancel_power",
+  "get_cleanup_sizes",
+  "run_cleanup",
+  "set_auto_updates",
 ]);
 
 /** Аргументы команды в том виде, в каком их получает бэкенд. */
@@ -235,6 +264,8 @@ export interface OperationResult {
   outcome: Outcome;
   /** Текст ошибки или сообщение экрана. */
   message?: string;
+  /** Итог назвал экран (`RunOptions.judge`): всё сказано в `message`. */
+  judged?: boolean;
   finishedAt: number;
   /** Пользователь открывал список после этого итога. Спокойный итог считается виденным сразу. */
   seen: boolean;
@@ -248,8 +279,22 @@ export interface OperationsView {
   results: readonly OperationResult[];
 }
 
-/** Что вызывающий сообщает об операции. */
-export interface RunOptions {
+/** Чем назвать действие, которое ответило, но не обычным успехом. */
+export interface Judgement {
+  outcome: Outcome;
+  /** Весь смысл итога словами экрана. */
+  message: string;
+}
+
+/** Что вызывающий сообщает об операции; `T` — её ответ. */
+export interface RunOptions<T = unknown> {
+  /** Идентификатор, если он нужен вызывающему до ответа: по нему приходят события. */
+  id?: string;
+  /**
+   * Называет итог действия по его ответу; `null` — обычное «выполнено». Нужна
+   * действию, у которого ответ без ошибки ещё не успех.
+   */
+  judge?: (answer: T) => Judgement | null;
   /**
    * Ячейка чтения: новое чтение в той же ячейке отменяет прежнее. Экран
    * называет так место, куда попадёт результат. У действий не используется.
@@ -299,14 +344,20 @@ export function isQuiet(outcome: Outcome): boolean {
 /** Сколько спокойных итогов хранится. Остальные итоги хранятся, пока их не закроют. */
 export const keptQuietResults = 20;
 
+/** Ответ бэкенда: функция, которая отдаёт его вызывающему, и итог словами экрана. */
+interface Delivery {
+  deliver: () => void;
+  judgement: Judgement | null;
+}
+
 /** Операция вместе с тем, что нужно для её запуска и ответа вызывающему. */
 interface Entry {
   operation: Operation;
   expects?: (error: unknown) => boolean;
   /** Чтение вытеснено или отменено: его ответ никому не нужен. */
   dropped: boolean;
-  /** Вызывает команду. Результат — функция, которая отдаёт ответ вызывающему: его тип знает только `run`. */
-  call: () => Promise<() => void>;
+  /** Вызывает команду. Тип ответа знает только `run`, поэтому ответ уже разобран. */
+  call: () => Promise<Delivery>;
   reject: (error: unknown) => void;
 }
 
@@ -318,7 +369,7 @@ export interface OperationQueue {
    * настоящим ответом бэкенда; `OperationCancelledError` оно получает, только
    * если действие убрали из очереди или бэкенд сам ответил «отменено».
    */
-  run: <T>(command: string, args?: CommandArguments, options?: RunOptions) => Promise<T>;
+  run: <T>(command: string, args?: CommandArguments, options?: RunOptions<T>) => Promise<T>;
   /** Отменяет операцию: ожидающую убирает, идущую просит отменить у бэкенда. */
   cancel: (operationId: string) => void;
   /** Отменяет идущее чтение ячейки; с идентификатором — только если оно всё ещё то самое. */
@@ -371,9 +422,9 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
   }
 
   /** Итог действия; чтения итогов не оставляют. */
-  function recordOutcome({ operation }: Entry, outcome: Outcome, message?: string): void {
+  function recordOutcome({ operation }: Entry, outcome: Outcome, message?: string, judged = false): void {
     if (operation.kind === "read") return;
-    record({ id: operation.id, command: operation.command, serverId: operation.serverId, subject: operation.subject, outcome, message });
+    record({ id: operation.id, command: operation.command, serverId: operation.serverId, subject: operation.subject, outcome, message, ...(judged ? { judged } : {}) });
   }
 
   /** Убирает операцию из списка и запускает следующую на её дорожке. */
@@ -390,13 +441,13 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
     operation.state = "running";
     operation.startedAt = dependencies.now();
     void entry.call().then(
-      (deliver) => { finish(entry, { deliver }); },
+      (delivery) => { finish(entry, delivery); },
       (error: unknown) => { finish(entry, { error }); },
     );
   }
 
   /** Разбирает ответ бэкенда. */
-  function finish(entry: Entry, answer: { deliver: () => void } | { error: unknown }): void {
+  function finish(entry: Entry, answer: Delivery | { error: unknown }): void {
     const { operation } = entry;
     if (operation.kind === "read") {
       // Вытесненное или отменённое чтение из списка уже убрано, и вызывающий об этом знает.
@@ -405,7 +456,9 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
       if ("error" in answer) entry.reject(answer.error);
       else answer.deliver();
     } else if (!("error" in answer)) {
-      recordOutcome(entry, "done");
+      const { judgement } = answer;
+      if (judgement) recordOutcome(entry, judgement.outcome, judgement.message, true);
+      else recordOutcome(entry, "done");
       leave(entry);
       answer.deliver();
     } else if (isBackendCancellation(answer.error) || answer.error instanceof OperationCancelledError) {
@@ -446,10 +499,10 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
   }
 
   return {
-    run<T>(command: string, args: CommandArguments = {}, options: RunOptions = {}): Promise<T> {
+    run<T>(command: string, args: CommandArguments = {}, options: RunOptions<T> = {}): Promise<T> {
       const kind = kindOf(command);
       const operation: Operation = {
-        id: dependencies.newId(),
+        id: options.id ?? dependencies.newId(),
         command,
         kind,
         serverId: serverOf(args),
@@ -468,7 +521,7 @@ export function createOperationQueue(dependencies: QueueDependencies): Operation
           dropped: false,
           call: () => dependencies
             .execute<T>(command, { ...args, operationId: operation.id }, operation.serverId, () => !entry.dropped && !operation.cancelling)
-            .then((value) => () => { resolve(value); }),
+            .then((value) => ({ deliver: () => { resolve(value); }, judgement: options.judge?.(value) ?? null })),
           reject,
         };
         const lane = laneOf(operation);

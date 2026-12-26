@@ -1,9 +1,9 @@
+use crate::credentials::{Secret, SecretKind};
 use crate::cron_failure::CronFailure;
 use crate::cron_schedule::{CronKind, CronSummary};
+use crate::tunnel_failure::TunnelFailure;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
-
-pub const APP_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +33,8 @@ pub struct ServerProfile {
     pub last_connected_at: Option<String>,
 }
 
+/// Сохранённый сервер и серверы, соединения которых закрыты: они относились к
+/// прежним настройкам.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSaveResult {
@@ -40,10 +42,64 @@ pub struct ServerSaveResult {
     pub invalidated_server_ids: Vec<String>,
 }
 
+/// Итог удаления сервера.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDeleteResult {
+    pub invalidated_server_ids: Vec<String>,
+    /// `false` — секреты ещё в зашифрованном файле: хранилище заперто, и сотрёт их
+    /// следующее отпирание.
+    pub secrets_erased: bool,
+}
+
+/// Что сделать с сохранённым секретом.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum SecretChange {
+    #[default]
+    Keep,
+    Set(Secret),
+    Clear,
+}
+
+/// Выбор по каждому секрету сервера. Прежние значения интерфейсу не отдаются,
+/// поэтому «оставить» — отдельный ответ, а не пустая строка.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SecretChanges {
+    pub password: SecretChange,
+    pub key_passphrase: SecretChange,
+    pub sudo_password: SecretChange,
+}
+
+impl SecretChanges {
+    /// Выбор вместе с видом секрета.
+    pub(crate) fn each(&self) -> [(SecretKind, &SecretChange); 3] {
+        [
+            (SecretKind::Password, &self.password),
+            (SecretKind::KeyPassphrase, &self.key_passphrase),
+            (SecretKind::SudoPassword, &self.sudo_password),
+        ]
+    }
+}
+
+/// Какие секреты сервера сохранены.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSecrets {
+    pub password: bool,
+    pub key_passphrase: bool,
+    pub sudo_password: bool,
+}
+
+/// Сервер из формы.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerDraft {
-    pub id: Option<String>,
+    /// Идентификатор нового сервера выбирает интерфейс: повтор после потерянного
+    /// ответа тогда не создаёт второго.
+    pub id: String,
+    pub is_new: bool,
     pub name: String,
     pub host: String,
     pub username: String,
@@ -52,9 +108,11 @@ pub struct ServerDraft {
     pub port: u32,
     #[serde(default)]
     pub auth_method: AuthMethod,
+    #[serde(default)]
     pub key_path: Option<String>,
     #[serde(default)]
     pub jump_host_id: Option<String>,
+    #[serde(default)]
     pub group_name: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -62,50 +120,95 @@ pub struct ServerDraft {
     pub notes: String,
     #[serde(default)]
     pub favorite: bool,
-    pub password: Option<String>,
-    pub key_passphrase: Option<String>,
-    pub sudo_password: Option<String>,
+    #[serde(default)]
+    pub secrets: SecretChanges,
+    /// Сервер, с которого снимают копию: оставленные секреты берутся у него.
+    #[serde(default)]
+    pub secrets_from: Option<String>,
 }
 
-impl Drop for ServerDraft {
-    fn drop(&mut self) {
-        self.password.zeroize();
-        self.key_passphrase.zeroize();
-        self.sudo_password.zeroize();
-    }
-}
-
+/// Закрытый ключ из `~/.ssh`, с которым можно подключиться.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshKey {
     pub path: String,
     pub name: String,
-    pub kind: String,
-    pub size_bytes: u64,
+    /// Тип ключа так, как его называет OpenSSH; `None`, если файл его не говорит.
+    pub algorithm: Option<String>,
+    /// Ключ открывается фразой.
+    pub encrypted: bool,
 }
 
+/// Что за файл указан закрытым ключом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyFileState {
+    Ready,
+    /// Закрытый ключ с фразой.
+    Encrypted,
+    /// Открытая половина ключа: войти с ней нельзя.
+    PublicKey,
+    /// Формат PuTTY, приложение его не читает.
+    Putty,
+    /// Ключ в аппаратном брелоке, приложение с ними не работает.
+    Hardware,
+    NotAKey,
+    Missing,
+    /// Файл есть, но прочитать его не дают.
+    Forbidden,
+}
+
+/// Ответ о файле ключа. Содержимого в нём нет.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyFileCheck {
+    pub state: KeyFileState,
+    /// Тип ключа так, как его называет OpenSSH.
+    pub algorithm: Option<String>,
+}
+
+/// Что для формы сервера нашлось в `~/.ssh`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshSources {
+    pub keys: Vec<SshKey>,
+    pub entries: Vec<SshConfigEntry>,
+}
+
+/// Имя из `~/.ssh/config` с настройками, с которыми к нему подключился бы `ssh`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshConfigEntry {
     pub alias: String,
-    pub host: Option<String>,
+    /// Без `HostName` адресом служит само имя.
+    pub host: String,
     pub username: Option<String>,
-    pub port: Option<u16>,
+    pub port: u16,
     pub key_path: Option<String>,
+    pub jump: Option<SshConfigJump>,
+    /// В файле есть то, что приложение не вычисляет: условия `Match`, своя
+    /// программа подключения, недоступный файл. Настройки могут отличаться.
+    pub partial: bool,
 }
 
+/// Промежуточный сервер из `ProxyJump`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AppStateSnapshot {
-    pub version: u32,
-    pub servers: Vec<ServerProfile>,
-    pub ssh_keys: Vec<SshKey>,
-    pub ssh_config_entries: Vec<SshConfigEntry>,
+pub struct SshConfigJump {
+    /// Как он записан в файле.
+    pub name: String,
+    pub host: String,
+    pub username: Option<String>,
+    pub port: u16,
+    /// Промежуточных серверов несколько, этот из них последний.
+    pub several: bool,
 }
 
+/// Состояние хранилища паролей.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialStatus {
+    /// Файл хранилища есть; до первого секрета его не бывает.
     pub configured: bool,
     pub unlocked: bool,
 }
@@ -120,7 +223,6 @@ pub struct ServerCapabilities {
     pub docker: bool,
     pub podman: bool,
     pub sudo: bool,
-    pub network_tool: Option<String>,
     pub journalctl: bool,
     pub logread: bool,
     pub cron: bool,
@@ -157,14 +259,58 @@ pub struct SwapStats {
     pub percent: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Файловая система сервера: одна запись, сколько бы раз она ни была подключена.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DiskUsage {
+pub struct FileSystem {
+    /// Главное место подключения.
     pub mount: String,
-    pub filesystem: String,
-    pub used_bytes: u64,
-    pub available_bytes: u64,
+    /// Остальные папки, где она подключена.
+    pub other_mounts: Vec<String>,
+    /// Устройство, папка на другом сервере или другое имя источника.
+    pub source: String,
+    /// Вид, как его называет ядро: `ext4`, `btrfs`, `nfs4`.
+    pub file_system: String,
+    pub kind: FileSystemKind,
+    /// `None` — сервер размера не сообщил.
+    pub space: Option<SpaceUsage>,
+    /// `None` — файловая система inode не считает.
+    pub inodes: Option<InodeUsage>,
+    /// Не ответила в срок.
+    pub silent: bool,
+}
+
+/// Где лежат данные файловой системы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileSystemKind {
+    Disk,
+    /// На другом сервере: чтение идёт через сеть и может не закончиться.
+    Network,
+    /// В оперативной памяти.
+    Memory,
+}
+
+/// Место на файловой системе.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceUsage {
     pub total_bytes: u64,
+    pub used_bytes: u64,
+    /// Доступно обычному пользователю.
+    pub available_bytes: u64,
+    /// Оставлено для root и служебных данных: размер минус занятое и доступное.
+    pub reserved_bytes: u64,
+    /// Доля занятого, как в `df`: без оставленного для root.
+    pub percent: f64,
+}
+
+/// Число файлов, которое файловая система ещё может создать.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InodeUsage {
+    pub total: u64,
+    pub used: u64,
     pub percent: f64,
 }
 
@@ -217,89 +363,237 @@ pub struct ServerOverview {
     pub memory: Option<MemoryStats>,
     /// `None` — сведений нет; нулевой объём — подкачка не настроена.
     pub swap: Option<SwapStats>,
-    pub disks: Vec<DiskUsage>,
+    pub disks: Vec<FileSystem>,
     pub uptime_seconds: Option<u64>,
     /// Средняя нагрузка за 1, 5 и 15 минут.
     pub load_averages: Option<[f64; 3]>,
     pub interfaces: Vec<OverviewInterface>,
 }
 
-/// Ограниченный по объёму снимок для раздела «Диск»: точки монтирования
-/// (вместе с занятостью inode), самые большие файлы и каталоги в обычно
-/// разрастающихся местах и место, занятое Docker, если он доступен.
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DiskExplorerSnapshot {
-    pub mounts: Vec<DiskMount>,
-    pub largest_files: Vec<LargestFile>,
-    pub largest_dirs: Vec<LargestDirectory>,
-    pub docker_usage: Option<DockerDiskUsage>,
+/// Ответ на измерение папки.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum MeasureOutcome {
+    Measured {
+        measurement: Box<DiskMeasurement>,
+    },
+    /// Папки нет, или войти в неё нельзя.
+    NoFolder,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DiskMount {
-    pub mount: String,
-    pub filesystem: String,
-    pub used_bytes: u64,
-    pub available_bytes: u64,
-    pub total_bytes: u64,
-    pub percent: f64,
-    /// Данные об inode заполняются, только если `df -i` сработал для устройства:
-    /// многие сетевые и виртуальные файловые системы их не сообщают.
-    pub inode_used: Option<u64>,
-    pub inode_total: Option<u64>,
-    pub inode_percent: Option<f64>,
-}
-
+/// Чем занята папка: самое большое в ней и чего измерить не удалось.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LargestFile {
+pub struct DiskMeasurement {
+    pub folder: String,
+    /// Папки и файлы от больших к меньшим. Мелких здесь нет; сама папка есть,
+    /// если обход закончен.
+    pub entries: Vec<DiskEntry>,
+    /// Записи, имя которых нельзя передать одной строкой.
+    pub unnamed: Vec<UnnamedEntry>,
+    /// Сколько файлов и папок обойдено.
+    pub walked: u64,
+    /// Сколько папок не прочитано.
+    pub unread: u64,
+    /// Обход прерван по сроку: чего в нём нет, то не измерено.
+    pub cut: bool,
+    /// Записей было больше, чем показано.
+    pub capped: bool,
+    /// Измерена вся файловая система, и найденное можно сверить с занятым.
+    pub whole: bool,
+    /// Вид файловой системы, если папка — место подключения.
+    pub file_system: Option<String>,
+    /// Занято на файловой системе после обхода.
+    pub used_bytes: Option<u64>,
+    /// Удалённые файлы, которые держат процессы, со всех дисков сервера.
+    pub held: Vec<HeldFile>,
+    /// Почему обход шёл без root; `None` — он шёл от root.
+    pub gap: Option<MeasureGap>,
+}
+
+/// Почему измерение шло с правами пользователя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasureGap {
+    pub reason: RightsGap,
+    /// Слова sudo; пусто, если их нет.
+    pub detail: String,
+}
+
+/// Папка или файл и занятое ими место.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskEntry {
     pub path: String,
-    pub size_bytes: u64,
-    /// Секунды эпохи Unix; отсутствует на запасном пути без GNU find или stat.
+    /// Занятое место; у папки — вместе с содержимым.
+    pub bytes: u64,
+    pub kind: DiskEntryKind,
+    /// Секунды эпохи Unix; `None`, если запись исчезла после обхода.
     pub modified_at: Option<i64>,
+    /// Длина файла: у разреженного она больше занятого места.
+    pub length_bytes: Option<u64>,
 }
 
+/// Что занимает место.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiskEntryKind {
+    Folder,
+    File,
+    /// Ни файл, ни папка, или сервер вида не сообщил.
+    Other,
+}
+
+/// Запись, в имени которой есть перевод строки.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LargestDirectory {
+pub struct UnnamedEntry {
+    /// Папка, где она лежит.
+    pub folder: String,
+    /// Путь до перевода строки; он не настоящий.
+    pub beginning: String,
+    pub bytes: u64,
+}
+
+/// Удалённый файл, место которого ещё занято.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldFile {
+    /// Путь до удаления.
     pub path: String,
-    pub size_bytes: u64,
-    /// Число компонентов пути ниже корня (у `/var/log` глубина 1).
-    pub depth: u32,
+    pub bytes: u64,
+    /// Где подключён его диск, главное место первым; пусто, если соединению его не
+    /// видно.
+    pub mounts: Vec<String>,
+    /// Процессы, у которых он открыт, не больше двадцати.
+    pub processes: Vec<HeldProcess>,
+    /// Сколько процессов держат его всего.
+    pub holders: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+/// Процесс, который держит удалённый файл.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DockerDiskUsage {
-    pub images_bytes: u64,
-    pub containers_bytes: u64,
-    pub volumes_bytes: u64,
-    pub build_cache_bytes: u64,
-    /// Размеры всех прочих типов, чтобы сумма сходилась.
-    pub other_bytes: u64,
-    pub total_bytes: u64,
-    pub reclaimable_bytes: u64,
+pub struct HeldProcess {
+    pub pid: u32,
+    pub name: Option<String>,
 }
 
+/// Место, занятое контейнерами, словами самой программы.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerDiskUsage {
+    /// `docker` или `podman`.
+    pub program: String,
+    pub kinds: Vec<ContainerUsageKind>,
+}
+
+/// Образы, контейнеры, тома или кэш сборки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerUsageKind {
+    /// Название вида, как его пишет программа: `Images`, `Local Volumes`.
+    pub name: String,
+    pub count: Option<u64>,
+    /// Сколько из них используется.
+    pub active: Option<u64>,
+    /// Округлённый размер, например `1.2GB`.
+    pub size: String,
+    pub reclaimable: String,
+}
+
+/// Состояние процесса по букве ядра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProcessState {
+    Running,
+    Sleeping,
+    /// Ждёт диска или сети и до конца ожидания не замечает даже KILL.
+    Waiting,
+    Stopped,
+    /// Уже завершён; запись уберёт родитель.
+    Zombie,
+    /// Главный поток завершился, остальные работают.
+    Headless,
+    Idle,
+    Other,
+}
+
+/// Процесс сервера. Узнаётся по паре «номер, время запуска»: один номер по
+/// очереди достаётся разным процессам.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessInfo {
     pub pid: u32,
-    pub user: String,
-    pub cpu_percent: f64,
-    pub memory_percent: f64,
-    pub rss_bytes: u64,
-    pub runtime_seconds: u64,
-    pub command: String,
+    /// Время запуска в тиках от включения сервера.
+    pub started_ticks: u64,
+    pub parent: u32,
+    pub name: String,
+    /// Начало командной строки; `None`, если её нет или ей нельзя верить.
+    pub command: Option<String>,
+    pub user_id: u32,
+    /// Имя пользователя; `None`, если сервер его не знает.
+    pub user: Option<String>,
+    pub state: ProcessState,
+    pub kernel: bool,
+    pub threads: u32,
+    /// Сколько тиков процессора процесс занял с запуска.
+    pub cpu_ticks: u64,
+    /// То же полсекунды назад, если счётчики читались дважды.
+    pub earlier_cpu_ticks: Option<u64>,
+    /// Занятая память вместе с общей; у потоков ядра её нет.
+    pub memory_bytes: Option<u64>,
+    /// Через процесс идёт это подключение.
+    pub guards_access: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Процессы сервера и то, без чего их счётчики ничего не значат.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub has_more: bool,
+pub struct ProcessList {
+    pub processes: Vec<ProcessInfo>,
+    /// Время работы сервера в секундах, когда прочитаны счётчики.
+    pub uptime_seconds: f64,
+    /// То же для `earlier_cpu_ticks`.
+    pub earlier_uptime_seconds: Option<f64>,
+    pub ticks_per_second: u32,
+    pub cores: Option<u32>,
+    pub memory_total_bytes: Option<u64>,
+    /// Сервер показывает пользователю только его собственные процессы.
+    pub own_only: bool,
+}
+
+/// Контейнер, в котором работает процесс.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessContainer {
+    pub engine: ContainerEngine,
+    /// Начало идентификатора.
+    pub id: String,
+}
+
+/// Сведения о процессе, которых нет в списке.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDetails {
+    /// Полная командная строка; `None`, если её нет.
+    pub command: Option<String>,
+    /// Рабочая папка и файл программы; чужие видны не всем.
+    pub folder: Option<String>,
+    pub program: Option<String>,
+    pub unit: Option<SystemdUnit>,
+    pub container: Option<ProcessContainer>,
+}
+
+/// Чем закончилось завершение процесса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SignalOutcome {
+    Ended,
+    /// Через три секунды процесс ещё работает.
+    Running,
+    /// Завершён, но родитель ещё не убрал запись.
+    Zombie,
 }
 
 /// Загружен ли юнит службы и почему нет.
@@ -397,6 +691,8 @@ pub struct ServiceProfile {
     /// Последние строки журнала службы; `None`, если на сервере нет
     /// `journalctl`.
     pub journal: Option<Vec<String>>,
+    /// В `journal` только записи пользователя соединения: остальные ему не видны.
+    pub journal_partial: bool,
 }
 
 /// Действие со службой.
@@ -505,6 +801,9 @@ pub struct FolderPage {
     pub hidden_count: usize,
     /// Папка больше предела чтения: порядок и счёт относятся к прочитанной части.
     pub truncated: bool,
+    /// Сколько записей пропущено: их имена не в UTF-8 или система этого
+    /// компьютера их не принимает.
+    pub unnamed: usize,
 }
 
 /// Чем кончилось действие над несколькими путями. Возвращается значением:
@@ -762,57 +1061,299 @@ pub struct ContainerExec {
     pub shell: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Протокол открытого порта или соединения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PortInfo {
-    pub protocol: String,
-    pub state: String,
-    pub local_address: String,
-    pub remote_address: String,
-    pub process: String,
-    pub pid: Option<u32>,
+pub enum SocketProtocol {
+    Tcp,
+    Udp,
 }
 
+/// На каких адресах ждёт порт. Пускает ли к нему файрвол, отсюда не видно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ListenScope {
+    /// Только сам сервер.
+    Loopback,
+    /// Один адрес сервера.
+    Address,
+    /// Все адреса.
+    All,
+}
+
+/// Состояние соединения TCP; у UDP бывает только `Established`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SocketState {
+    Established,
+    SynSent,
+    SynReceived,
+    FinWait1,
+    FinWait2,
+    TimeWait,
+    CloseWait,
+    LastAck,
+    Closing,
+    Closed,
+}
+
+/// Сколько соединений с одним адресом в этом состоянии.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerState {
+    pub state: SocketState,
+    pub count: u64,
+}
+
+/// Соединения с одним удалённым адресом, сложенные вместе.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Peer {
+    pub protocol: SocketProtocol,
+    pub address: String,
+    /// Удалённый порт; у клиентов открытого порта он случайный и не назван.
+    pub port: Option<u16>,
+    pub count: u64,
+    pub states: Vec<PeerState>,
+}
+
+/// Полный счёт соединений, даже если адреса перечислены не все.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketCount {
+    pub active: u64,
+    pub opening: u64,
+    pub closing: u64,
+    /// Число разных удалённых адресов.
+    pub addresses: u64,
+}
+
+/// Чем запущен контейнер.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerEngine {
+    Docker,
+    Podman,
+}
+
+/// Контейнер, которому принадлежит порт.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketContainer {
+    pub engine: ContainerEngine,
+    /// Начало идентификатора; известно, если контейнер живёт в сети сервера.
+    pub id: Option<String>,
+    /// Адрес и порт контейнера; известны, если порт опубликовал Docker. По
+    /// адресу различаются контейнеры на одном порту разных адресов сервера.
+    pub address: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// Служба или сокет systemd, которым принадлежит порт или процесс.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemdUnit {
+    pub name: String,
+    /// Служба пользователя, а не системы: в «Службах» её нет.
+    pub user: bool,
+}
+
+/// Учётная запись, от имени которой открыт порт.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketOwner {
+    pub id: u32,
+    pub name: Option<String>,
+}
+
+/// Открытый порт на одном адресе.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listener {
+    pub protocol: SocketProtocol,
+    pub address: String,
+    pub port: u16,
+    pub scope: ListenScope,
+    /// Принимает ли порт на `::` и IPv4; `None` — узнать не удалось.
+    pub also_ipv4: Option<bool>,
+    /// Номер сокета в ядре: пока порт открыт, он не меняется.
+    pub socket: String,
+    pub owner: SocketOwner,
+    pub unit: Option<SystemdUnit>,
+    pub container: Option<SocketContainer>,
+    pub total: SocketCount,
+    /// Самые частые адреса; все посчитаны в `total`.
+    pub peers: Vec<Peer>,
+}
+
+/// Программа, которая держит открытый порт.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketProgram {
+    pub socket: String,
+    pub name: String,
+    /// Процессы программы: один и тот же может держать несколько сокетов порта.
+    pub pids: Vec<u32>,
+    pub unit: Option<SystemdUnit>,
+    pub container: Option<SocketContainer>,
+}
+
+/// Открытые порты и соединения сервера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketList {
+    pub listeners: Vec<Listener>,
+    /// Куда подключается сам сервер; самые частые первыми.
+    pub outgoing: Vec<Peer>,
+    pub outgoing_total: SocketCount,
+    /// Программы, которые видит пользователь соединения.
+    pub programs: Vec<SocketProgram>,
+    /// Читал root: других программ, чем в `programs`, уже не узнать.
+    pub all_programs: bool,
+    /// Порт, через который подключено приложение.
+    pub ssh_port: Option<u16>,
+}
+
+/// Программы открытых портов, прочитанные от root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum SocketOwners {
+    Read { programs: Vec<SocketProgram> },
+    Unknown { reason: RightsGap, detail: String },
+}
+
+/// Откуда журнал.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum LogSource {
+    /// Системный журнал: journald, а без него память или файл `syslogd`.
+    System,
+    /// Записи одной службы systemd.
+    Service {
+        name: String,
+    },
+    Container {
+        name: String,
+    },
+    /// Запущенный проект Compose; `service` оставляет одну его службу.
+    Compose {
+        project: String,
+        service: Option<String>,
+    },
+    /// Файл сервера, а с `container` — файл внутри контейнера.
+    File {
+        path: String,
+        container: Option<String>,
+    },
+}
+
+/// С какого времени показывать записи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogPeriod {
+    /// За последний час.
+    Hour,
+    /// С начала дня по часам сервера.
+    Today,
+}
+
+/// Наименьшая важность записи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogLevel {
+    Error,
+    Warning,
+}
+
+/// Какой журнал показать. Время и уровень действуют, только если источник их
+/// понимает: время — у journald, контейнеров и Compose, уровень — у journald.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LogsRequest {
-    pub source: String,
-    pub service: Option<String>,
-    pub container: Option<String>,
-    /// Запущенный проект Compose; `service` оставляет одну его службу.
-    #[serde(default)]
-    pub compose_project: Option<String>,
-    pub file_path: Option<String>,
+pub struct LogRequest {
+    pub source: LogSource,
+    /// Сколько последних строк показать до новых.
     pub lines: u32,
-    pub since: Option<String>,
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub severity: Option<String>,
+    pub since: Option<LogPeriod>,
+    pub level: Option<LogLevel>,
 }
 
+/// Просьба следить за журналом.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogStreamRequest {
     pub session_id: String,
     pub server_id: String,
-    pub logs: LogsRequest,
+    pub log: LogRequest,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Что на самом деле показано.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum LogOrigin {
+    /// Журнал systemd.
+    Journal,
+    /// Память `syslogd`.
+    Buffer,
+    File {
+        path: String,
+    },
+    /// Docker, Podman или Compose.
+    Program,
+}
+
+/// Слежение началось.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogStreamStarted {
     pub session_id: String,
-    pub server_id: String,
+    pub origin: LogOrigin,
+    /// Показаны только записи пользователя соединения: остальные ему не видны.
+    pub partial: bool,
 }
 
+/// Новые строки журнала. Следующие придут, когда интерфейс покажет эти.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LogStreamEvent {
+pub struct LogOutput {
     pub session_id: String,
-    pub data: String,
+    pub text: String,
+    /// Сколько строк перед этими отброшено: их было больше предела.
+    pub dropped: u64,
 }
 
+/// Событие о конце слежения.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogStreamClosed {
+    pub session_id: String,
+    pub end: SessionEnd,
+}
+
+/// Файл журнала из `/var/log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFile {
+    pub path: String,
+    /// Байт.
+    pub size: u64,
+    /// Время изменения, секунды с начала эпохи.
+    pub modified: i64,
+    /// Может ли читать его тот, от чьего имени прочитан список.
+    pub readable: bool,
+}
+
+/// Файлы журналов, свежие первыми.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFiles {
+    pub files: Vec<LogFile>,
+    /// Есть папки, в которые войти нельзя: файлы в них не названы.
+    pub closed_folders: bool,
+    /// Файлов больше предела.
+    pub truncated: bool,
+}
+
+/// Просьба открыть терминал.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalRequest {
@@ -820,9 +1361,11 @@ pub struct TerminalRequest {
     pub server_id: String,
     pub cols: u32,
     pub rows: u32,
+    /// Команда вместо оболочки.
     pub command: Option<String>,
 }
 
+/// Терминал открыт.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalStarted {
@@ -830,6 +1373,7 @@ pub struct TerminalStarted {
     pub server_id: String,
 }
 
+/// Новый размер экрана терминала, знакомест.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalResize {
@@ -838,11 +1382,46 @@ pub struct TerminalResize {
     pub rows: u32,
 }
 
+/// Вывод терминала. `size` интерфейс возвращает, когда показал его.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TerminalEvent {
+pub struct TerminalOutput {
     pub session_id: String,
     pub data: String,
+    pub size: usize,
+}
+
+/// Чем закончился долгий сеанс: терминал или слежение за журналом.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum SessionEnd {
+    /// Оболочка или команда закончилась; без кода, если он не пришёл или
+    /// программу убил сигнал.
+    Exited { status: Option<i32> },
+    /// Связь потеряна: что стало с программой, неизвестно.
+    Lost { detail: String },
+    /// Закрыт приложением.
+    Closed,
+}
+
+/// Событие о конце терминала.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalClosed {
+    pub session_id: String,
+    pub end: SessionEnd,
+}
+
+/// Что сейчас работает в терминале.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum TerminalJob {
+    /// Ждёт только оболочка: закрытие ничего не оборвёт.
+    Idle,
+    /// Работает программа; имени нет, если сервер его не назвал.
+    Running { name: Option<String> },
+    /// Узнать не удалось.
+    Unknown,
 }
 
 /// Работает ли программа cron.
@@ -985,23 +1564,447 @@ pub struct CronJobInput {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Менеджер пакетов, с которым умеет работать приложение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PackageInfo {
+pub enum PackageManager {
+    Apt,
+    Apk,
+}
+
+/// Новая версия установленного пакета.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageUpgrade {
+    pub version: String,
+    /// Закрывает ли обновление уязвимость; `None` — менеджер этого не говорит.
+    pub security: Option<bool>,
+}
+
+/// Установленный пакет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Package {
+    /// Имя, которое понимает менеджер: у пакета чужой архитектуры — вместе с
+    /// ней (`libc6:armhf`).
     pub name: String,
     pub version: String,
     pub architecture: String,
     pub description: String,
-    pub installed: bool,
-    pub upgrade_version: Option<String>,
+    /// Администратор удержал пакет на этой версии.
+    pub held: bool,
+    pub upgrade: Option<PackageUpgrade>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Работает ли сейчас с пакетами какая-нибудь программа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum PackageWork {
+    Idle,
+    /// Работает; имя программы известно не всегда.
+    Busy {
+        program: Option<String>,
+    },
+    /// Сервер не показывает, кто держит замки.
+    Unknown,
+}
+
+/// Состояние пакетов сервера.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PackagePage {
+pub struct PackageState {
+    pub manager: PackageManager,
+    pub packages: Vec<Package>,
+    /// Прочитаны ли обновления. Если нет, то отсутствие `upgrade` у пакета
+    /// ничего не значит.
+    pub upgrades_known: bool,
+    /// Что менеджер сказал о репозиториях; пусто, если всё в порядке.
+    pub detail: String,
+    /// Когда сервер обновлял списки репозиториев, секунды Unix; `None` — ни
+    /// разу.
+    pub lists_updated_at: Option<i64>,
+    pub work: PackageWork,
+    /// Ненастроенные пакеты. Пусто, пока с пакетами кто-то работает.
+    pub unfinished: Vec<String>,
+    /// Работа менеджера оборвана: без её окончания он ничего не изменит.
+    pub interrupted: bool,
+    /// Нужна ли серверу перезагрузка.
+    pub reboot: RebootNeed,
+}
+
+/// Нужна ли серверу перезагрузка. `running` — версия работающего ядра; пусто,
+/// если сервер её не назвал.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RebootNeed {
+    Needed {
+        running: String,
+        reason: RebootReason,
+    },
+    /// Так сказал сам сервер.
+    NotNeeded { running: String },
+    /// Признаков нет, но и узнать наверняка нечем.
+    Unknown { running: String },
+}
+
+/// Почему серверу нужна перезагрузка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RebootReason {
+    /// Сервер отметил это сам; `packages` — кто попросил, если известно.
+    Flag { packages: Vec<String> },
+    /// Установлено ядро того же вида новее работающего.
+    NewerKernel { installed: String },
+    /// Файлов работающего ядра больше нет: на его месте другое.
+    KernelRemoved,
+    /// Так ответила программа `needs-restarting`.
+    Tool,
+}
+
+/// Запустится ли сервер SSH со своими настройками.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum SshConfigVerdict {
+    Valid,
+    /// Не запустится; `detail` — слова sshd.
+    Invalid {
+        detail: String,
+    },
+    /// Проверить нечем: соединение обслуживает другая программа.
+    Unknown,
+}
+
+/// Что сделать с питанием сервера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PowerKind {
+    Reboot,
+    PowerOff,
+}
+
+/// Назначенное на сервере, кем бы оно ни было назначено.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerPlan {
+    /// Вид; `None` — незнакомый приложению, его имя в `word`.
+    pub kind: Option<PowerKind>,
+    /// Вид словом logind.
+    pub word: String,
+    /// Срок в микросекундах Unix по часам сервера.
+    pub at_micros: u64,
+    /// Сообщение тому, кто работает на сервере; пусто, если его нет.
+    pub message: String,
+}
+
+/// Что известно о назначенном.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum PlanReading {
+    Planned {
+        plan: PowerPlan,
+    },
+    Nothing,
+    /// Узнать не у кого: срок на этом сервере держит не logind.
+    Unknown,
+}
+
+/// Признак загрузки: у новой загрузки он другой.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootSign {
+    /// `boot_id` ядра. В контейнере он общий с хозяином.
+    pub boot_id: String,
+    /// Когда запущен PID 1, в тактах ядра; пусто, если сервер это скрывает.
+    pub init_started: String,
+}
+
+/// Кто работает на сервере за терминалом.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedIn {
+    pub name: String,
+    pub terminal: String,
+    /// Откуда подключён; пусто, если сервер не сказал.
+    pub from: String,
+}
+
+/// Программа, которая просит не выключать сервер.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownHolder {
+    pub who: String,
+    pub why: String,
+}
+
+/// Запустится ли служба доступа сама.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccessAutostart {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Всё, что нужно знать до перезагрузки или выключения.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerState {
+    /// Часы сервера, секунды Unix.
+    pub server_time: i64,
+    pub boot: BootSign,
+    /// Может ли сервер держать срок.
+    pub keeps_time: bool,
+    pub plan: PlanReading,
+    /// Обычным пользователям вход уже закрыт.
+    pub login_closed: bool,
+    /// `None` — сервер не умеет этого сказать.
+    pub people: Option<Vec<SignedIn>>,
+    pub holders: Vec<ShutdownHolder>,
+    pub work: PackageWork,
+    /// Установка пакетов оборвана.
+    pub interrupted: bool,
+    /// Служба, через которую пришло соединение; `None`, если не узнать.
+    pub access_unit: Option<String>,
+    pub autostart: AccessAutostart,
+    pub reboot: RebootNeed,
+}
+
+/// Вернётся ли доступ к серверу после перезагрузки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessForecast {
+    pub config: SshConfigVerdict,
+    pub access_unit: Option<String>,
+    pub autostart: AccessAutostart,
+}
+
+/// Просьба перезагрузить или выключить сервер.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerRequest {
+    pub kind: PowerKind,
+    /// Через сколько минут; `None` — сразу.
+    pub minutes: Option<u32>,
+    /// Пользователь согласен, что доступ к серверу может пропасть.
+    #[serde(default)]
+    pub access_loss_accepted: bool,
+}
+
+/// Чем закончилась просьба.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum PowerOutcome {
+    /// Назначено: это прочитано с сервера.
+    Planned { state: Box<PowerState> },
+    /// Сервер начал перезагрузку или выключение, связь с ним прервётся.
+    Started,
+    /// Связь пропала раньше ответа. Команда не повторяется.
+    Unknown { detail: String },
+}
+
+/// Готовая очистка.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CleanupJob {
+    /// Старые файлы журнала systemd, пока он больше `keep_megabytes`.
+    Journal { keep_megabytes: u32 },
+    /// Скачанные файлы пакетов.
+    Packages,
+    /// Образы без имени и кэш сборки.
+    Containers,
+}
+
+/// Сколько места могут освободить очистки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupSizes {
+    /// Почему не прочитано то, что закрыто для пользователя соединения.
+    pub gap: Option<MeasureGap>,
+    /// `None` — журнала systemd здесь нет или он не прочитан.
+    pub journal_bytes: Option<u64>,
+    /// Менеджер пакетов; пусто, если его нет или он не прочитан.
     pub manager: String,
-    pub packages: Page<PackageInfo>,
-    pub pending_upgrades: usize,
+    /// `None` — менеджер не хранит скачанное, не поддержан или не прочитан.
+    pub packages_bytes: Option<u64>,
+    /// `None` — на сервере нет ни Docker, ни Podman, или они не ответили.
+    pub containers: Option<ContainerLeftovers>,
+    /// Docker или Podman есть, но отвечает только root, а он недоступен.
+    pub containers_closed: bool,
+    /// Почему не ответили Docker и Podman; пусто, если их нет.
+    pub containers_detail: String,
+}
+
+/// Что осталось от сборок и замен образов.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerLeftovers {
+    pub program: String,
+    /// Сколько образов без имени; `None`, если программа не ответила.
+    pub images: Option<u32>,
+    /// Размер кэша сборки словами программы; `None`, если его нет.
+    pub build_cache: Option<String>,
+}
+
+/// Чем закончилась очистка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CleanupOutcome {
+    /// Журнал или файлы пакетов: занятое до и после.
+    Measured { before_bytes: u64, after_bytes: u64 },
+    /// Образы и кэш сборки: освобождённое словами программы.
+    Containers {
+        images_removed: Option<u32>,
+        images_freed: Option<String>,
+        cache_freed: Option<String>,
+        /// Что программа не смогла удалить; пусто, если ошибок не было.
+        problem: String,
+    },
+    /// Связь пропала раньше ответа. Очистка не повторяется.
+    Unknown { detail: String },
+}
+
+/// Пакет, найденный в репозиториях.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundPackage {
+    pub name: String,
+    pub description: String,
+}
+
+/// Итог поиска в репозиториях.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageSearch {
+    pub packages: Vec<FoundPackage>,
+    /// Найдено больше, чем показано.
+    pub more: bool,
+}
+
+/// Сведения о пакете из репозитория или из базы установленных.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageDetails {
+    pub version: String,
+    /// Полное описание, абзацы разделены пустой строкой.
+    pub description: String,
+    pub homepage: Option<String>,
+    pub installed_bytes: Option<u64>,
+    pub depends: Vec<String>,
+}
+
+/// Что сделать с пакетами.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PackageChange {
+    Install {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+    Upgrade {
+        name: String,
+    },
+    /// Обновить всё, что можно, ничего не удаляя.
+    UpgradeAll,
+    /// Обновить только пакеты с исправлениями безопасности и то, без чего они не
+    /// обновятся. Есть только у APT.
+    UpgradeSecurity,
+    /// Довести до конца оборванную установку.
+    Finish,
+}
+
+/// Пакет в плане изменения.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedPackage {
+    pub name: String,
+    /// Версия сейчас; `None` у нового пакета.
+    pub from: Option<String>,
+    /// Версия после изменения; `None` у удаляемого.
+    pub to: Option<String>,
+    pub security: Option<bool>,
+}
+
+/// Пакет, который «Обновить всё» оставит на прежней версии.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StayingPackage {
+    pub name: String,
+    pub held: bool,
+}
+
+/// План изменения: что с пакетами сделает менеджер сервера.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackagePlan {
+    pub installs: Vec<PlannedPackage>,
+    pub upgrades: Vec<PlannedPackage>,
+    pub removals: Vec<PlannedPackage>,
+    pub staying: Vec<StayingPackage>,
+    /// Менеджер сначала обновит себя, и состав обновлений может измениться.
+    pub approximate: bool,
+    /// Не удалось узнать, какому пакету принадлежит SSH-сервер или оболочка:
+    /// удаление может отрезать доступ.
+    pub access_unknown: bool,
+    pub download_bytes: Option<u64>,
+    /// Строки менеджера, из которых собран план. С ними сервер сверяет план
+    /// перед самым изменением.
+    pub lines: Vec<String>,
+}
+
+/// Чем закончилось изменение пакетов.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "status"
+)]
+pub enum PackageOutcome {
+    /// Состояние пакетов такое, как обещал план.
+    Done {
+        /// Файлы с новой версией настроек рядом с изменёнными
+        /// администратором; `None` — ответ сервера потерян.
+        new_settings: Option<Vec<String>>,
+    },
+    /// Сделано не всё: `remaining` не установлены, не обновлены, не удалены
+    /// или не настроены.
+    Partly {
+        remaining: Vec<String>,
+        /// Последние строки ответа менеджера.
+        detail: String,
+        new_settings: Option<Vec<String>>,
+    },
+    /// Приложение перестало ждать, а менеджер на сервере ещё работает.
+    Continues,
+    /// Узнать, что стало с пакетами, не удалось.
+    Unknown { detail: String },
+}
+
+/// Итог обновления списков репозиториев.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListsRefresh {
+    /// Загружены ли списки всех репозиториев.
+    pub complete: bool,
+    /// Ответ менеджера, если не всех.
+    pub detail: String,
 }
 
 /// Пускает ли оболочка учётной записи.
@@ -1122,10 +2125,11 @@ pub struct AccountLogin {
     pub expires_on: Option<String>,
 }
 
-/// Почему состояние входа неизвестно.
+/// Почему от root ничего не прочитать: состояние входа пользователей, чужие
+/// программы, открывшие порты.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum AccountGap {
+pub enum RightsGap {
     NeedsRoot,
     PasswordMissing,
     PasswordRejected,
@@ -1136,7 +2140,7 @@ pub enum AccountGap {
 #[serde(rename_all = "camelCase", tag = "status")]
 pub enum AccountLogins {
     Read { logins: Vec<AccountLogin> },
-    Unknown { reason: AccountGap, detail: String },
+    Unknown { reason: RightsGap, detail: String },
 }
 
 /// Почему домашний каталог останется на сервере.
@@ -1953,80 +2957,377 @@ pub enum KeyRemoveResult {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Можно ли верить списку исправлений безопасности.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SecuritySnapshot {
-    pub updates: usize,
-    pub security_updates: usize,
-    pub reboot_required: bool,
-    pub last_package_update: Option<String>,
-    pub kernel_version: String,
-    pub container_version: Option<String>,
-    pub container_update_available: bool,
-    pub package_updates_available: bool,
+pub enum SecurityAnswer {
+    /// Списки загружены, источник исправлений среди них есть.
+    Known,
+    /// Менеджер не говорит, что закрывает уязвимости (`apk`).
+    Untold,
+    /// Сервер ни разу не загружал списки репозиториев.
+    NoLists,
+    /// Источника исправлений нет в настройках APT.
+    NoSource,
+    /// Обновления прочитать не удалось; почему — в `detail`.
+    Unread,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Исправление, которое ждёт установки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingFix {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    /// Администратор удержал пакет: само оно не поставится.
+    pub held: bool,
+}
+
+/// Исправления безопасности и основания для ответа о них.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityUpdates {
+    pub answer: SecurityAnswer,
+    pub fixes: Vec<WaitingFix>,
+    /// Сколько ещё обновлений, не относящихся к безопасности. У `apk` — все.
+    pub others: usize,
+    /// Секунды эпохи Unix; `None` — списков нет.
+    pub lists_updated_at: Option<i64>,
+    /// Когда источник исправлений менялся последний раз; `None` — неизвестно.
+    pub source_changed_at: Option<i64>,
+    /// Слова менеджера: предупреждения или причина сбоя.
+    pub detail: String,
+}
+
+/// До какого дня выпуск поддерживают. Дни вида `ГГГГ-ММ-ДД` сообщает сам сервер;
+/// `None` — он этого не знает.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseSupport {
+    /// Название системы словами сервера; пусто, если его нет.
+    pub release: String,
+    pub ends: Option<String>,
+    /// Конец продлённой поддержки, которая входит в сам дистрибутив (Debian LTS).
+    pub extended_ends: Option<String>,
+}
+
+/// Что мешает обновлениям ставиться самим.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum AutoProblem {
+    /// Нет программы `unattended-upgrade`.
+    ProgramMissing,
+    /// Установка обновлений выключена.
+    SwitchedOff,
+    /// Выключено всё расписание APT.
+    PeriodicOff,
+    /// Списки сами не обновляются: ставить было бы нечего.
+    ListsOff,
+    /// Таймер systemd не идёт или не включён.
+    TimerOff { name: String },
+    /// Нет ни systemd, ни работающего cron.
+    CronStopped,
+    /// Нет задания, которое запускало бы обновления.
+    ScheduleMissing,
+    /// В настройках APT нет источника исправлений.
+    NoSource,
+    /// Программе не разрешён ни один источник исправлений.
+    SourcesExcluded,
+}
+
+/// Автоматические обновления APT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoUpdates {
+    /// Программа, которая их ставит, есть.
+    pub installed: bool,
+    /// Действующие настройки их включают.
+    pub switched_on: bool,
+    /// Пусто — обновления ставятся сами.
+    pub problems: Vec<AutoProblem>,
+    /// Когда расписание последний раз закончило без ошибок, секунды эпохи Unix.
+    pub last_run_at: Option<i64>,
+    /// Перезагрузит ли сервер себя сам, если обновления этого просят.
+    pub reboots: bool,
+    /// Время суток для этого; `None` — сразу.
+    pub reboot_time: Option<String>,
+    /// Выпуски источников исправлений, которые программе не разрешены.
+    pub skipped_sources: Vec<String>,
+    /// Имена пакетов, которые она не обновляет: выражения, как в настройках.
+    pub skipped_packages: Vec<String>,
+    /// Имена, кроме которых она не обновляет ничего; пусто — любые.
+    pub only_packages: Vec<String>,
+}
+
+/// Чем закончилось включение или выключение автоматических обновлений.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "status"
+)]
+pub enum AutoUpdatesOutcome {
+    /// Настройки записаны, а состояние прочитано снова.
+    Read {
+        auto_updates: AutoUpdates,
+        /// Файл, из-за которого записанное не подействовало.
+        overridden_by: Option<String>,
+    },
+    /// Ответ потерян: записано ли, неизвестно.
+    Unknown { detail: String },
+}
+
+/// Состояние защиты сервера.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityState {
+    /// `None` — менеджер не поддерживается или его нет.
+    pub manager: Option<PackageManager>,
+    /// Имя менеджера словами сервера; пусто, если его нет.
+    pub manager_name: String,
+    /// `None` вместе с `manager`.
+    pub updates: Option<SecurityUpdates>,
+    pub support: ReleaseSupport,
+    /// Есть только у APT.
+    pub auto_updates: Option<AutoUpdates>,
+    pub reboot: RebootNeed,
+    /// Часы сервера в секундах эпохи Unix: по ним считается возраст.
+    pub now: Option<i64>,
+}
+
+/// Кто запустил программу со старыми файлами.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum OutdatedOwner {
+    /// Служба systemd: её можно перезапустить.
+    Service { unit: SystemdUnit },
+    /// Первый процесс и то, что без него не перезапустить: поможет перезагрузка.
+    System,
+    /// Сеанс пользователя: поможет новый вход.
+    Session,
+    /// Владелец неизвестен: на сервере нет systemd или программа запущена не им.
+    Other,
+}
+
+/// Программа, которая работает с файлами, заменёнными при обновлении.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutdatedProgram {
+    pub owner: OutdatedOwner,
+    pub name: String,
+    pub processes: u32,
+    pub files: Vec<String>,
+}
+
+/// Все такие программы.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutdatedPrograms {
+    /// Прочитаны ли все процессы. Если нет, пустой список ничего не значит.
+    pub complete: bool,
+    /// Почему чужие процессы не прочитаны от root.
+    pub gap: Option<MeasureGap>,
+    pub programs: Vec<OutdatedProgram>,
+}
+
+/// Сохранённая команда.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCommand {
     pub id: String,
+    /// Сервер, у которого она есть; `None` — у всех.
     pub server_id: Option<String>,
     pub name: String,
     pub command: String,
+    /// Выполнять от root.
+    pub as_root: bool,
+    /// Спрашивать согласия перед запуском.
+    pub ask: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Поля формы команды; у новой нет `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCommandInput {
     pub id: Option<String>,
     pub server_id: Option<String>,
     pub name: String,
     pub command: String,
+    pub as_root: bool,
+    pub ask: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Чем закончилась сохранённая команда.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CommandOutcome {
+    /// Закончилась сама. Код больше 128 оболочка даёт и команде, убитой
+    /// сигналом. `background` — сколько процессов она оставила работать.
+    Finished { exit_code: i32, background: usize },
+    /// Остановлена по просьбе пользователя; `remains` — не вся.
+    Stopped { remains: bool },
+    /// Связь потеряна: команда могла и закончиться, и работать дальше.
+    Unknown,
+}
+
+/// Законченный запуск сохранённой команды.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandRun {
+    pub outcome: CommandOutcome,
+    /// Конец вывода команды вместе с её ошибками.
+    pub output: String,
+    /// Сколько байт перед ним отброшено.
+    pub dropped: usize,
+}
+
+/// Порция вывода команды, которая ещё выполняется.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandOutput {
+    pub operation_id: String,
+    pub text: String,
+    /// Сколько байт пропущено между прошлой порцией и этой.
+    pub skipped: usize,
+}
+
+/// Куда ведёт туннель.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TunnelKind {
+    /// Порт этого компьютера ведёт к цели, видной с сервера.
+    Local,
+    /// Порт сервера ведёт к цели, видной с этого компьютера.
+    Remote,
+    /// Прокси SOCKS5 на этом компьютере: цель называет программа.
+    Socks,
+}
+
+impl TunnelKind {
+    /// Слово, которым вид записан в базе.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Socks => "socks",
+        }
+    }
+
+    /// Вид по слову из базы; `None`, если слово незнакомо.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Local, Self::Remote, Self::Socks]
+            .into_iter()
+            .find(|kind| kind.word() == word)
+    }
+}
+
+/// Сохранённый туннель.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelConfig {
     pub id: String,
     pub server_id: String,
     pub name: String,
-    pub kind: String,
+    pub kind: TunnelKind,
+    /// Где принимаются соединения: на этом компьютере, у обратного — на сервере.
     pub bind_host: String,
     pub bind_port: u16,
+    /// Цель; у SOCKS5 пуста.
     pub target_host: String,
     pub target_port: u16,
 }
 
+/// Поля формы туннеля; проверяет их `tunnels::check`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelInput {
+    /// `None` у нового туннеля.
     pub id: Option<String>,
     pub server_id: String,
     pub name: String,
-    pub kind: String,
+    pub kind: TunnelKind,
     pub bind_host: String,
     pub bind_port: u32,
     pub target_host: String,
     pub target_port: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Почему соединение через работающий туннель не состоялось.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TunnelStatus {
-    pub id: String,
-    pub running: bool,
-    pub error: Option<String>,
+pub enum TunnelRefusalReason {
+    /// Пересылку запрещает sshd.
+    Forbidden,
+    /// Сервер не смог подключиться к цели: порт закрыт или имя не найдено.
+    Unreachable,
+    /// Ответа о цели нет слишком долго.
+    Silent,
+    /// Цель на этом компьютере не отвечает (обратный туннель).
+    Local,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Последнее несостоявшееся соединение туннеля.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CommandResult {
+pub struct TunnelRefusal {
+    /// Когда, в миллисекундах от 1970 года.
+    pub at: i64,
+    pub target: String,
+    pub reason: TunnelRefusalReason,
+    /// Сообщение системы; пусто, если его нет.
+    pub detail: String,
+}
+
+/// Можно ли пользоваться туннелем.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum TunnelState {
+    Stopped,
+    Starting,
+    /// Порт слушается, вход на сервер выполнен.
+    Running {
+        /// С какого времени, в миллисекундах от 1970 года.
+        since: i64,
+        /// Сколько соединений открыто.
+        connections: usize,
+        /// Адреса, на которых туннель слушает на самом деле; `None` — у
+        /// обратного их узнать не удалось.
+        listens: Option<Vec<String>>,
+        /// Сервер слушает только у себя, хотя просили шире (`GatewayPorts`).
+        narrowed: bool,
+        last_refusal: Option<TunnelRefusal>,
+    },
+    /// Связь потеряна, порт этого компьютера занят, попытки продолжаются.
+    Reconnecting {
+        failure: TunnelFailure,
+        /// Когда следующая попытка, в миллисекундах от 1970 года.
+        retry_at: i64,
+    },
+    /// Не запустился или остановился сам.
+    Failed {
+        failure: TunnelFailure,
+    },
+}
+
+/// Состояние туннеля с номером изменения.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TunnelReport {
+    pub id: String,
     pub server_id: String,
-    pub server_name: String,
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-    pub error: Option<String>,
+    /// Растёт с каждым изменением любого туннеля: по нему опоздавшее состояние
+    /// отличается от нового.
+    pub revision: u64,
+    pub state: TunnelState,
 }
 
 /// Как заканчиваются строки в файле, открытом в редакторе. Сам редактор
@@ -2157,6 +3458,8 @@ pub struct AppSettings {
     pub sidebar_collapsed: Option<bool>,
     /// Раскрытые группы в дереве разделов.
     pub expanded_groups: Option<Vec<String>>,
+    /// Высота нижней панели, точек.
+    pub dock_height: Option<u32>,
 }
 
 /// Почему приложение не смогло открыть свои данные при запуске.

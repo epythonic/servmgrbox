@@ -1,4 +1,4 @@
-/* Базовые правила каркаса. Внутрь #legacy они не заходят. */
+/* Базовые правила интерфейса. */
 @import "@fontsource/ibm-plex-sans/latin-400.css";
 @import "@fontsource/ibm-plex-sans/latin-500.css";
 @import "@fontsource/ibm-plex-sans/latin-600.css";
@@ -35,28 +35,28 @@
     box-sizing: border-box;
   }
 
-  :where(h1, h2, h3, p, ul, fieldset):where(:not(#legacy *)) {
+  :where(h1, h2, h3, p, ul, fieldset) {
     margin: 0;
     padding: 0;
   }
 
-  :where(fieldset):where(:not(#legacy *)) {
+  :where(fieldset) {
     border: 0;
     min-width: 0;
   }
 
-  :where(ul):where(:not(#legacy *)) {
+  :where(ul) {
     list-style: none;
   }
 
   /* WebKit сам даёт спискам и многострочным полям шрифт в 11 px. */
-  :where(button, input, select, textarea):where(:not(#legacy *)) {
+  :where(button, input, select, textarea) {
     margin: 0;
     font: inherit;
     color: inherit;
   }
 
-  :where(button):where(:not(#legacy *)) {
+  :where(button) {
     padding: 0;
     border: 0;
     background: none;
@@ -64,7 +64,7 @@
     cursor: pointer;
   }
 
-  :where(button:disabled):where(:not(#legacy *)) {
+  :where(button:disabled) {
     cursor: not-allowed;
     opacity: 0.5;
   }
@@ -74,7 +74,7 @@
     opacity: 1;
   }
 
-  :where(button, input, a, [tabindex]):where(:not(#legacy *)):focus-visible {
+  :where(button, input, select, textarea, a, [tabindex]):focus-visible {
     outline: 2px solid var(--acc);
     outline-offset: -2px;
   }
@@ -89,7 +89,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    :where(*):where(:not(#legacy *)) {
+    :where(*) {
       animation-duration: 0.01ms;
       transition-duration: 0.01ms;
     }

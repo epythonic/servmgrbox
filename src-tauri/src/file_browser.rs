@@ -4,16 +4,19 @@
 
 use crate::file_failure::{FileFailure, FileReason};
 use crate::models::*;
-use crate::paging::page_limit;
-use crate::remote_write::{is_directory, read_remote_bytes, remote_path};
+use crate::remote_write::{is_directory, read_remote_bytes};
+use crate::server_files::{ServerFiles, UNSUPPORTED_NAME};
+use crate::server_path::ServerPath;
 use crate::ssh::{ensure_not_cancelled, quote_shell, with_client, with_long_work_client};
 use crate::storage::Store;
 use crate::sudo::execute_privileged;
-use ssh2::{ErrorCode, FileStat, OpenFlags, OpenType, RenameFlags};
+use ssh2::FileStat;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
+
+/// Больше записей папки за один запрос не отдаётся.
+const MAX_PAGE_SIZE: usize = 5_000;
 
 /// Читает права в восьмеричной записи: `644`, `0755`, `000`.
 fn parse_mode(text: &str) -> Result<u32, String> {
@@ -33,17 +36,14 @@ fn parse_mode(text: &str) -> Result<u32, String> {
 /// Отклоняется корень `/` и путь с косой чертой в конце. С такой чертой
 /// `lstat` проходит сквозь символическую ссылку, и вместо ссылки стёрлось бы
 /// содержимое каталога, на который она ведёт.
-fn check_deletable(path: &Path) -> Result<(), String> {
-    let named = path
-        .components()
-        .any(|component| matches!(component, std::path::Component::Normal(_)));
-    if !named {
+fn check_deletable(path: &ServerPath) -> Result<(), String> {
+    if path.file_name().is_none() {
         return Err("The root folder of the server cannot be deleted".to_string());
     }
-    if path.to_string_lossy().ends_with('/') {
+    if path.text().ends_with('/') {
         return Err(format!(
             "The path to delete must not end with a slash: {}",
-            path.display()
+            path
         ));
     }
     Ok(())
@@ -56,21 +56,41 @@ fn check_deletable(path: &Path) -> Result<(), String> {
 /// не атомарно: отмена или ошибка оставляют каталог удалённым наполовину.
 /// Отказ называет запись, на которой удаление остановилось.
 fn delete_remote(
-    sftp: &ssh2::Sftp,
-    path: &Path,
+    sftp: &ServerFiles,
+    path: &ServerPath,
     cancellation: Option<&Arc<AtomicBool>>,
 ) -> Result<(), FileFailure> {
     ensure_not_cancelled(cancellation).map_err(|error| FileFailure::from_error(error, path))?;
     let failed = |error: ssh2::Error| FileFailure::from_sftp(&error, path);
     let stat = sftp.lstat(path).map_err(failed)?;
     if is_directory(stat.perm) {
-        for (child, _) in sftp.readdir(path).map_err(failed)? {
-            delete_remote(sftp, &path.join(child), cancellation)?;
+        for (child, _) in sftp.read_folder(path).map_err(failed)? {
+            delete_remote(sftp, &child, cancellation)?;
         }
         sftp.rmdir(path).map_err(failed)
     } else {
         sftp.unlink(path).map_err(failed)
     }
+}
+
+/// Проверяет до удаления, что каждое имя внутри дойдёт до сервера точно. Ничего
+/// не меняет.
+///
+/// Нужна там, где имён, которые не передать, хватает: в Windows. Иначе удаление
+/// остановилось бы на таком имени, когда соседи уже стёрты.
+fn check_names(
+    sftp: &ServerFiles,
+    path: &ServerPath,
+    cancellation: Option<&Arc<AtomicBool>>,
+) -> Result<(), FileFailure> {
+    ensure_not_cancelled(cancellation).map_err(|error| FileFailure::from_error(error, path))?;
+    let failed = |error: ssh2::Error| FileFailure::from_sftp(&error, path);
+    if is_directory(sftp.lstat(path).map_err(failed)?.perm) {
+        for (child, _) in sftp.read_folder(path).map_err(failed)? {
+            check_names(sftp, &child, cancellation)?;
+        }
+    }
+    Ok(())
 }
 
 /// Больше записей из одной папки не читается: дальше список помечается
@@ -92,21 +112,12 @@ fn entry_kind(perm: Option<u32>) -> EntryKind {
 
 /// Запись папки по её свойствам. Имена владельцев и цель ссылки добавляются
 /// позже и только записям отдаваемой страницы.
-/// Путь записи внутри папки сервера. Склеивается строкой через `/`:
-/// `Path::join` в Windows поставил бы обратную черту, а путь уходит в
-/// интерфейс и в команды оболочки сервера.
-fn child_path(folder: &Path, name: &str) -> PathBuf {
-    let folder = folder.to_string_lossy();
-    PathBuf::from(format!("{}/{name}", folder.trim_end_matches('/')))
-}
-
-fn folder_entry(folder: &Path, filename: &Path, stat: &FileStat) -> Option<FolderEntry> {
-    let name = filename.file_name()?.to_string_lossy().to_string();
+fn folder_entry(folder: &ServerPath, name: &str, stat: &FileStat) -> FolderEntry {
     let kind = entry_kind(stat.perm);
-    Some(FolderEntry {
-        path: child_path(folder, &name).to_string_lossy().to_string(),
+    FolderEntry {
+        path: folder.join(name).text().into_owned(),
         hidden: name.starts_with('.'),
-        name,
+        name: name.to_string(),
         kind,
         // Размер папки — служебное число файловой системы, а не её объём.
         size_bytes: stat.size.filter(|_| kind != EntryKind::Directory),
@@ -117,7 +128,7 @@ fn folder_entry(folder: &Path, filename: &Path, stat: &FileStat) -> Option<Folde
         owner: None,
         group: None,
         link: None,
-    })
+    }
 }
 
 /// Сравнивает имена без учёта регистра; при равенстве — как есть, чтобы
@@ -176,7 +187,7 @@ fn arrange(mut entries: Vec<FolderEntry>, request: &FolderRequest) -> Arranged {
             .then_with(|| by_column(left, right))
     });
     let total = entries.len();
-    let limit = page_limit(request.limit);
+    let limit = request.limit.clamp(1, MAX_PAGE_SIZE);
     let items: Vec<FolderEntry> = entries
         .into_iter()
         .skip(request.offset)
@@ -211,20 +222,25 @@ fn parse_names(text: &str) -> HashMap<u32, String> {
 /// Читает имена по номерам из файла сервера. Любая неудача — пустой список:
 /// владельцы тогда показаны числами, а список папки всё равно отдаётся.
 fn read_names(
-    sftp: &ssh2::Sftp,
+    sftp: &ServerFiles,
     file: &str,
     cancellation: Option<&Arc<AtomicBool>>,
 ) -> HashMap<u32, String> {
-    read_remote_bytes(sftp, Path::new(file), NAMES_LIMIT_BYTES, cancellation)
-        .map(|bytes| parse_names(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_default()
+    read_remote_bytes(
+        sftp,
+        &ServerPath::new(file),
+        NAMES_LIMIT_BYTES,
+        cancellation,
+    )
+    .map(|bytes| parse_names(&String::from_utf8_lossy(&bytes)))
+    .unwrap_or_default()
 }
 
 /// Куда ведёт ссылка и что там лежит. Нечитаемая ссылка считается оборванной.
-fn link_target(sftp: &ssh2::Sftp, path: &Path) -> LinkTarget {
+fn link_target(sftp: &ServerFiles, path: &ServerPath) -> LinkTarget {
     let target = sftp
         .readlink(path)
-        .map(|target| target.to_string_lossy().to_string())
+        .map(|target| target.text().into_owned())
         .unwrap_or_default();
     let end = match sftp.stat(path) {
         Ok(stat) if is_directory(stat.perm) => LinkEnd::Directory,
@@ -236,7 +252,7 @@ fn link_target(sftp: &ssh2::Sftp, path: &Path) -> LinkTarget {
 
 /// Отказ в чтении папки. Ответ сервера уточняется: если путь есть и это не
 /// папка, причина так и названа.
-fn listing_failure(sftp: &ssh2::Sftp, path: &Path, error: &ssh2::Error) -> String {
+fn listing_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -> String {
     let mut failure = FileFailure::from_sftp(error, path);
     // OpenSSH отвечает на файл вместо папки «нет такого файла».
     if matches!(failure.reason, FileReason::Other | FileReason::NotFound)
@@ -258,32 +274,38 @@ pub fn list_folder(
     request: &FolderRequest,
     operation_id: Option<&str>,
 ) -> Result<FolderPage, String> {
-    let path = remote_path(&request.path)?;
+    let path = ServerPath::parse(&request.path)?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
         let mut directory = sftp
-            .opendir(&path)
+            .open_folder(&path)
             .map_err(|error| listing_failure(&sftp, &path, &error))?;
         let mut entries = Vec::new();
         let mut truncated = false;
-        loop {
+        let mut unnamed = 0;
+        while let Some(entry) = directory.next() {
             client.check_cancelled()?;
-            let (filename, stat) = match directory.readdir() {
+            let (name, stat) = match entry {
                 Ok(entry) => entry,
-                // libssh2 сообщает о конце каталога кодом LIBSSH2_ERROR_FILE.
-                Err(error) if error.code() == ErrorCode::Session(-16) => break,
+                Err(error) if error.code() == UNSUPPORTED_NAME => {
+                    unnamed += 1;
+                    continue;
+                }
                 Err(error) => return Err(FileFailure::from_sftp(&error, &path).into_error()),
             };
-            if filename == Path::new(".") || filename == Path::new("..") {
-                continue;
-            }
             if entries.len() == FOLDER_READ_LIMIT {
                 truncated = true;
                 break;
             }
-            entries.extend(folder_entry(&path, &filename, &stat));
+            // Интерфейс знает имя только текстом. С заменёнными знаками действие
+            // попало бы на другую запись.
+            let Ok(name) = std::str::from_utf8(&name) else {
+                unnamed += 1;
+                continue;
+            };
+            entries.push(folder_entry(&path, name, &stat));
         }
         let mut arranged = arrange(entries, request);
         if !arranged.items.is_empty() {
@@ -294,7 +316,7 @@ pub fn list_folder(
                 entry.group = entry.gid.and_then(|gid| groups.get(&gid).cloned());
                 if entry.kind == EntryKind::Symlink {
                     client.check_cancelled()?;
-                    entry.link = Some(link_target(&sftp, Path::new(&entry.path)));
+                    entry.link = Some(link_target(&sftp, &ServerPath::new(&entry.path)));
                 }
             }
         }
@@ -304,13 +326,14 @@ pub fn list_folder(
             total: arranged.total,
             hidden_count: arranged.hidden_count,
             truncated,
+            unnamed,
         })
     })
 }
 
 /// Проверяет имя новой записи: оно называет одну запись в своей папке и
 /// ничего больше. Пробелы на краях — часть имени и не обрезаются.
-fn check_name(name: &str, folder: &Path) -> Result<(), FileFailure> {
+fn check_name(name: &str, folder: &ServerPath) -> Result<(), FileFailure> {
     let valid = !name.is_empty()
         && name != "."
         && name != ".."
@@ -328,23 +351,23 @@ fn check_name(name: &str, folder: &Path) -> Result<(), FileFailure> {
 }
 
 /// Делит путь новой записи на папку и имя и проверяет имя.
-fn new_entry(path: &Path) -> Result<(), FileFailure> {
+fn new_entry(path: &ServerPath) -> Result<(), FileFailure> {
     let invalid = || FileFailure::new(FileReason::InvalidName, path);
-    let text = path.to_string_lossy();
+    let text = path.text();
     // Имя берётся из строки, а не через `file_name`: тот молча отбросил бы
     // косую черту в конце.
     let (folder, name) = text.rsplit_once('/').ok_or_else(invalid)?;
-    check_name(name, Path::new(folder)).map_err(|_| invalid())
+    check_name(name, &ServerPath::new(folder)).map_err(|_| invalid())
 }
 
 /// Занят ли путь: файлом, папкой или ссылкой, пусть и оборванной.
-fn is_taken(sftp: &ssh2::Sftp, path: &Path) -> bool {
+fn is_taken(sftp: &ServerFiles, path: &ServerPath) -> bool {
     sftp.lstat(path).is_ok()
 }
 
 /// Отказ в создании или переименовании. Сервер отвечает на занятое имя общим
 /// отказом, поэтому занятость проверяется здесь ещё раз, уже после неудачи.
-fn creation_failure(sftp: &ssh2::Sftp, path: &Path, error: &ssh2::Error) -> String {
+fn creation_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -> String {
     if is_taken(sftp, path) {
         return FileFailure::new(FileReason::Exists, path).into_error();
     }
@@ -359,7 +382,7 @@ pub fn create_folder(
     path: &str,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
-    let path = remote_path(path)?;
+    let path = ServerPath::parse(path)?;
     new_entry(&path).map_err(FileFailure::into_error)?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
@@ -381,7 +404,7 @@ pub fn create_file(
     path: &str,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
-    let path = remote_path(path)?;
+    let path = ServerPath::parse(path)?;
     new_entry(&path).map_err(FileFailure::into_error)?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
@@ -389,14 +412,9 @@ pub fn create_file(
         if is_taken(&sftp, &path) {
             return Err(FileFailure::new(FileReason::Exists, &path).into_error());
         }
-        sftp.open_mode(
-            &path,
-            OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
-            0o644,
-            OpenType::File,
-        )
-        .map(|_| ())
-        .map_err(|error| creation_failure(&sftp, &path, &error))
+        sftp.create(&path, 0o644)
+            .map(|_| ())
+            .map_err(|error| creation_failure(&sftp, &path, &error))
     })
 }
 
@@ -410,24 +428,24 @@ pub fn rename_path(
     new_name: &str,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
-    let path = remote_path(path)?;
+    let path = ServerPath::parse(path)?;
     check_deletable(&path)
         .map_err(|_| FileFailure::new(FileReason::ProtectedPath, &path).into_error())?;
-    let folder = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let folder = path.parent().unwrap_or_else(|| ServerPath::new("/"));
     check_name(new_name, &folder).map_err(FileFailure::into_error)?;
-    let destination = child_path(&folder, new_name);
+    let destination = ServerPath::parse(folder.join(new_name).text().as_ref())?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let sftp = client.sftp()?;
         sftp.lstat(&path)
             .map_err(|error| FileFailure::from_sftp(&error, &path).into_error())?;
-        if destination == path {
+        if path.file_name() == Some(new_name.as_bytes()) {
             return Ok(());
         }
         if is_taken(&sftp, &destination) {
             return Err(FileFailure::new(FileReason::Exists, &destination).into_error());
         }
-        sftp.rename(&path, &destination, Some(RenameFlags::empty()))
+        sftp.rename(&path, &destination)
             .map_err(|error| creation_failure(&sftp, &destination, &error))
     })
 }
@@ -435,8 +453,8 @@ pub fn rename_path(
 /// Собирает итог действия над несколькими путями: `act` вызывается для
 /// каждого по порядку до первой неудачи. `Ok(false)` — путь пропущен.
 fn batch(
-    paths: &[PathBuf],
-    mut act: impl FnMut(&Path) -> Result<bool, FileFailure>,
+    paths: &[ServerPath],
+    mut act: impl FnMut(&ServerPath) -> Result<bool, FileFailure>,
 ) -> BatchOutcome {
     let mut outcome = BatchOutcome {
         done: 0,
@@ -447,7 +465,7 @@ fn batch(
     for path in paths {
         match act(path) {
             Ok(true) => outcome.done += 1,
-            Ok(false) => outcome.skipped.push(path.to_string_lossy().to_string()),
+            Ok(false) => outcome.skipped.push(path.text().into_owned()),
             Err(failure) => {
                 outcome.stopped = Some(failure);
                 break;
@@ -459,11 +477,11 @@ fn batch(
 
 /// Проверяет пути действия над несколькими записями: каждый записан целиком,
 /// и ни один не корень и не кончается косой чертой.
-fn batch_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
+fn batch_paths(paths: &[String]) -> Result<Vec<ServerPath>, String> {
     paths
         .iter()
         .map(|path| {
-            let path = remote_path(path)?;
+            let path = ServerPath::parse(path)?;
             check_deletable(&path)
                 .map_err(|_| FileFailure::new(FileReason::ProtectedPath, &path).into_error())?;
             Ok(path)
@@ -493,6 +511,9 @@ pub fn delete_paths(
         // узнать, сколько удалено и на чём действие остановилось.
         client.mark_committed();
         Ok(batch(&paths, |path| {
+            if cfg!(windows) {
+                check_names(&sftp, path, cancellation.as_ref())?;
+            }
             delete_remote(&sftp, path, cancellation.as_ref()).map(|()| true)
         }))
     })
@@ -520,8 +541,12 @@ fn parse_owner(text: &str) -> Result<Option<&str>, ()> {
 
 /// Команда смены владельца и группы самой записи, не цели ссылки (`-h`).
 /// `None`, если менять нечего.
-fn ownership_command(owner: Option<&str>, group: Option<&str>, path: &Path) -> Option<String> {
-    let path = quote_shell(&path.to_string_lossy());
+fn ownership_command(
+    owner: Option<&str>,
+    group: Option<&str>,
+    path: &ServerPath,
+) -> Option<String> {
+    let path = quote_shell(&path.text());
     match (owner, group) {
         (Some(owner), Some(group)) => Some(format!(
             "chown -h -- {} {path}",
@@ -600,7 +625,7 @@ pub fn change_access(
                     let command = match mode {
                         Some(mode) => format!(
                             "{command} && chmod -- {mode:o} {}",
-                            quote_shell(&path.to_string_lossy())
+                            quote_shell(&path.text())
                         ),
                         None => command,
                     };
@@ -635,30 +660,17 @@ mod tests {
     /// Косая черта в конце провела бы удаление сквозь ссылку.
     #[test]
     fn a_path_ending_with_a_slash_is_never_deleted() {
-        assert!(check_deletable(Path::new("/srv/link/")).is_err());
-        assert!(check_deletable(Path::new("/srv/link//")).is_err());
+        assert!(check_deletable(&ServerPath::new("/srv/link/")).is_err());
+        assert!(check_deletable(&ServerPath::new("/srv/link//")).is_err());
     }
 
     /// Корень удалить нельзя, как бы он ни был записан.
     #[test]
     fn the_root_folder_is_never_deleted() {
-        assert!(check_deletable(Path::new("/")).is_err());
-        assert!(check_deletable(Path::new("//")).is_err());
-        assert!(check_deletable(Path::new("/srv")).is_ok());
-        assert!(check_deletable(Path::new("/srv/data ")).is_ok());
-    }
-
-    /// Путь записи склеивается через `/` и не удваивает черту у корня.
-    #[test]
-    fn a_child_path_is_joined_with_a_slash() {
-        for (folder, name, path) in [
-            ("/", "etc", "/etc"),
-            ("/srv", "app", "/srv/app"),
-            ("/srv/", "my file ", "/srv/my file "),
-            ("/srv", "a\\b", "/srv/a\\b"),
-        ] {
-            assert_eq!(child_path(Path::new(folder), name), PathBuf::from(path));
-        }
+        assert!(check_deletable(&ServerPath::new("/")).is_err());
+        assert!(check_deletable(&ServerPath::new("//")).is_err());
+        assert!(check_deletable(&ServerPath::new("/srv")).is_ok());
+        assert!(check_deletable(&ServerPath::new("/srv/data ")).is_ok());
     }
 
     /// Права читаются как восьмеричное число, включая полный запрет.
@@ -820,7 +832,7 @@ mod tests {
                 atime: None,
                 mtime: Some(7),
             };
-            let entry = folder_entry(Path::new("/srv"), Path::new(".my file "), &stat).unwrap();
+            let entry = folder_entry(&ServerPath::new("/srv"), ".my file ", &stat);
             assert_eq!(
                 (entry.name.as_str(), entry.path.as_str()),
                 (".my file ", "/srv/.my file ")
@@ -842,7 +854,7 @@ mod tests {
             atime: None,
             mtime: None,
         };
-        let entry = folder_entry(Path::new("/"), Path::new("su"), &special).unwrap();
+        let entry = folder_entry(&ServerPath::new("/"), "su", &special);
         assert_eq!((entry.mode, entry.path.as_str()), (Some(0o4755), "/su"));
     }
 
@@ -866,16 +878,19 @@ mod tests {
     #[test]
     fn a_new_name_names_one_entry() {
         for name in ["a", " a ", "a b", ".env", "файл", "..."] {
-            assert!(check_name(name, Path::new("/srv")).is_ok(), "{name:?}");
+            assert!(
+                check_name(name, &ServerPath::new("/srv")).is_ok(),
+                "{name:?}"
+            );
         }
         for name in ["", ".", "..", "a/b", "/a", "a/", "a\0b"] {
-            let failure = check_name(name, Path::new("/srv")).unwrap_err();
+            let failure = check_name(name, &ServerPath::new("/srv")).unwrap_err();
             assert_eq!(failure.reason, FileReason::InvalidName, "{name:?}");
         }
-        assert!(new_entry(Path::new("/srv/new")).is_ok());
-        assert!(new_entry(Path::new("/new")).is_ok());
+        assert!(new_entry(&ServerPath::new("/srv/new")).is_ok());
+        assert!(new_entry(&ServerPath::new("/new")).is_ok());
         for path in ["/", "/srv/", "/srv//"] {
-            assert!(new_entry(Path::new(path)).is_err(), "{path}");
+            assert!(new_entry(&ServerPath::new(path)).is_err(), "{path}");
         }
     }
 
@@ -906,7 +921,7 @@ mod tests {
     /// Команда меняет саму запись и не даёт пути стать ключом.
     #[test]
     fn the_ownership_command_changes_the_entry_itself() {
-        let path = Path::new("/srv/it's -R");
+        let path = &ServerPath::new("/srv/it's -R");
         assert_eq!(
             ownership_command(Some("app"), Some("www"), path).as_deref(),
             Some("chown -h -- 'app:www' '/srv/it'\\''s -R'")
@@ -926,13 +941,16 @@ mod tests {
     /// считает только сделанное.
     #[test]
     fn a_batch_stops_at_the_first_failure() {
-        let paths: Vec<PathBuf> = ["/a", "/b", "/c", "/d"].iter().map(PathBuf::from).collect();
+        let paths: Vec<ServerPath> = ["/a", "/b", "/c", "/d"]
+            .iter()
+            .map(|path| ServerPath::new(path))
+            .collect();
         let mut visited = Vec::new();
         let outcome = batch(&paths, |path| {
-            visited.push(path.to_path_buf());
-            match path.to_str() {
-                Some("/b") => Ok(false),
-                Some("/c") => Err(FileFailure::new(FileReason::PermissionDenied, path)),
+            visited.push(path.clone());
+            match path.text().as_ref() {
+                "/b" => Ok(false),
+                "/c" => Err(FileFailure::new(FileReason::PermissionDenied, path)),
                 _ => Ok(true),
             }
         });
@@ -957,7 +975,7 @@ mod tests {
         }
         assert_eq!(
             batch_paths(&["/srv/a ".to_string()]).unwrap(),
-            [PathBuf::from("/srv/a ")]
+            [ServerPath::new("/srv/a ")]
         );
     }
 }
@@ -982,7 +1000,7 @@ mod live_tests {
             &mut client,
             &format!("mkdir '{dir}/data' '{dir}/data ' && echo keep > '{dir}/data/a' && echo drop > '{dir}/data /a'"),
         );
-        let path = remote_path(&format!("{dir}/data ")).unwrap();
+        let path = ServerPath::parse(&format!("{dir}/data ")).unwrap();
         check_deletable(&path).unwrap();
         let sftp = client.sftp().unwrap();
         delete_remote(&sftp, &path, None).unwrap();
@@ -998,6 +1016,31 @@ mod live_tests {
         );
     }
 
+    /// Папка удаляется и тогда, когда имена в ней не текст или с обратной чертой:
+    /// байты имени доходят до сервера точно, и соседи `data?` и `b` целы.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_folder_with_names_that_are_not_text_is_deleted() {
+        let mut client = connect();
+        let dir = workspace(&mut client, "delete-bytes");
+        sh(
+            &mut client,
+            &format!("cd '{dir}' && mkdir -p data/a && touch \"data/$(printf 'caf\\351')\" 'data/a\\b' data/a/b && touch keep"),
+        );
+        let sftp = client.sftp().unwrap();
+        let folder = ServerPath::parse(&format!("{dir}/data")).unwrap();
+        let slash = ServerPath::parse(&format!("{dir}/data/a\\b")).unwrap();
+        delete_remote(&sftp, &slash, None).unwrap();
+        assert!(sftp.lstat(&folder.join("a").join("b")).is_ok());
+        // Проверка имён обходит всю папку и ничего не трогает.
+        check_names(&sftp, &folder, None).unwrap();
+        assert!(sftp.lstat(&folder.join("a").join("b")).is_ok());
+        delete_remote(&sftp, &folder, None).unwrap();
+        drop(sftp);
+        assert_eq!(sh(&mut client, &format!("ls -A '{dir}'")), "keep");
+    }
+
     /// Удаление ссылки на каталог убирает только саму ссылку, а её путь с
     /// косой чертой в конце отклоняется.
     #[test]
@@ -1009,8 +1052,8 @@ mod live_tests {
             &mut client,
             &format!("mkdir '{dir}/target' && echo keep > '{dir}/target/a' && ln -s '{dir}/target' '{dir}/link'"),
         );
-        assert!(check_deletable(&remote_path(&format!("{dir}/link/")).unwrap()).is_err());
-        let path = remote_path(&format!("{dir}/link")).unwrap();
+        assert!(check_deletable(&ServerPath::parse(&format!("{dir}/link/")).unwrap()).is_err());
+        let path = ServerPath::parse(&format!("{dir}/link")).unwrap();
         check_deletable(&path).unwrap();
         let sftp = client.sftp().unwrap();
         delete_remote(&sftp, &path, None).unwrap();
@@ -1117,6 +1160,18 @@ mod live_tests {
             (found("file").size_bytes, found("closed").mode),
             (Some(6), Some(0o700))
         );
+
+        // Имя не из текста с заменёнными знаками назвало бы другую запись:
+        // такая не показана, а посчитана. Её сосед с таким именем на месте.
+        assert_eq!(page.unnamed, 0);
+        sh(
+            &mut client,
+            &format!("touch \"{dir}/sub/$(printf 'caf\\351')\" \"{dir}/sub/$(printf 'caf\\357\\277\\275')\""),
+        );
+        let odd = folder(&live, &id, &format!("{dir}/sub")).unwrap();
+        assert_eq!((odd.unnamed, odd.total), (1, 1));
+        assert_eq!(odd.items[0].name, "caf\u{fffd}");
+        sh(&mut client, &format!("rm '{dir}/sub/'*"));
 
         // Папка открывается и по пути через ссылку.
         assert_eq!(

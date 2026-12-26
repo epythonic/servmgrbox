@@ -8,7 +8,7 @@ import { errorText } from "./error-text";
 
 const reasons: ReadonlySet<string> = new Set<FileReason>([
   "notFound", "permissionDenied", "notDirectory", "exists", "invalidName", "invalidMode", "invalidOwner",
-  "protectedPath", "tooLarge", "binary", "notUtf8", "mixedLineEndings", "cancelled", "other",
+  "protectedPath", "tooLarge", "binary", "notUtf8", "mixedLineEndings", "unsupportedName", "cancelled", "other",
 ]);
 
 /** Отличает известную причину от той, которую интерфейс назвать не сумеет. */

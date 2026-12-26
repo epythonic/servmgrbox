@@ -2,10 +2,9 @@
  * Сеансы серверов: единственное место, где интерфейс знает, подключён ли
  * сервер, что на нём есть и почему к нему не удалось подключиться.
  *
- * Сеанс открывает только просьба пользователя. Каркас, экраны разделов и
- * старый код читают его отсюда и сами не подключаются: два хозяина признака
- * «подключён» однажды уже разошлись (сервер снова «подключён» после
- * отключения).
+ * Сеанс открывает только просьба пользователя. Каркас и экраны разделов читают
+ * его отсюда и сами не подключаются: два хозяина признака «подключён» однажды
+ * уже разошлись (сервер снова «подключён» после отключения).
  */
 import { invoke } from "@tauri-apps/api/core";
 import { shallowRef } from "vue";
@@ -129,15 +128,10 @@ export function endSessionAfter(serverId: string, error: unknown): boolean {
     return true;
   }
   const step = connectionFailureOf(error)?.step;
-  if (step !== "authentication" && step !== "privateKey") return false;
+  if (step !== "authentication" && step !== "penalized" && step !== "privateKey" && step !== "noSecret") return false;
   closeSession(serverId);
   store(serverId, { state: "failed", failure: error });
   return true;
-}
-
-/** Закрывает все сеансы: сменили мастер-пароль или стёрли сохранённые пароли. */
-export function closeAllSessions(): void {
-  for (const serverId of new Set([...sessions.value.keys(), ...pending.keys()])) closeSession(serverId);
 }
 
 /**

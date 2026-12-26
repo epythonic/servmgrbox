@@ -1,4 +1,4 @@
-/** Команды бэкенда, которые вызывает каркас. Команды серверов пока вызывает только старый код. */
+/** Команды бэкенда о самом приложении: запуск, вкладки, настройки вида. */
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, StartupError, WorkspaceState } from "./models";
 

@@ -16,14 +16,14 @@ Nothing to install on the servers: SSH is enough.
 ![Status](https://img.shields.io/badge/status-in%20development-1FB57A?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0B1F1A?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-FFC83D?style=flat-square)
-![Rust](https://img.shields.io/badge/Rust-1.88%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.89%2B-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6?style=flat-square&logo=typescript&logoColor=white)
 ![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=flat-square&logo=vite&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)
 
-[Features](#features) · [How it works](#how-it-works) · [Decisions](#decisions) · [Tech stack](#tech-stack) · [Quick start](#quick-start) · [Development](#development) · [Project structure](#project-structure) · [Roadmap](#roadmap) · [License](#license)
+[Features](#features) · [How it works](#how-it-works) · [Decisions](#decisions) · [Tech stack](#tech-stack) · [Installation](#installation) · [Quick start](#quick-start) · [Development](#development) · [Project structure](#project-structure) · [Roadmap](#roadmap) · [License](#license)
 
 </div>
 
@@ -42,13 +42,13 @@ Nothing to install on the servers: SSH is enough.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
-      Several tabs per server, with resizing, copy and paste, keepalive and reconnect.
+      In a panel at the bottom, beside any section, with tabs of several servers at once. Before a tab closes the app finds out what is running in it and never interrupts a program silently; several pasted lines are shown first.
     </td>
   </tr>
   <tr>
     <td valign="top">
       <h3>Files and disks</h3>
-      Browse and edit files over SFTP, upload and download folders, change permissions and owners. A separate view shows what takes up space: large files and directories, inodes, Docker, <code>/var/log</code>.
+      Browse and edit files over SFTP, upload and download folders, change permissions and owners. A separate screen shows every disk once and, when asked, measures what takes the space: folders of any depth, large files, deleted files a process still holds, Docker.
     </td>
     <td valign="top">
       <h3>Containers</h3>
@@ -58,26 +58,26 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Server state</h3>
-      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes, systemd services, open ports and connections.
+      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected.
     </td>
     <td valign="top">
       <h3>Logs</h3>
-      The systemd journal, containers, Compose and files in one viewer, with live follow, search and a severity filter.
+      The systemd or syslogd log, services, containers, Compose and files in the same panel, with live follow, pause, search and severity. When some entries are not visible or lines may be missing, it says so. Nothing is left on the server after a log is closed.
     </td>
   </tr>
   <tr>
     <td valign="top">
       <h3>Administration</h3>
-      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT packages. Users and groups with an answer whether each user can log in; a change to your own account that would lock you out is undone. UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands.
+      Cron jobs with their next runs and the reason a job will not run. SSH keys with an answer whether the server accepts each of them. APT and apk packages: the plan is shown before a change, a removal that would cut off access is refused, and the outcome is known even when the connection was lost halfway. A reboot now or later, with an answer whether SSH will come back after it, and a wait until the server has really booted again. Cleanup of the journal, downloaded packages and leftover images. Users and groups with an answer whether each user can log in; a change to your own account that would lock you out is undone. UFW and firewalld rules, where a change that would lock you out is undone, pending updates, saved commands with live output, a stop that ends them on the server, and an exact outcome.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
-      Local and remote SSH tunnels and a SOCKS5 proxy. Passwords stay on your computer, in an encrypted file behind a master password.
+      Local and remote SSH tunnels and a SOCKS5 proxy: a tunnel is called running only when it works, says why a connection did not get through, and comes back by itself after the link is lost. Passwords stay on your computer, in an encrypted file behind a master password.
     </td>
   </tr>
 </table>
 
-The app detects what each server has and explains what is missing. It is meant for Debian and Ubuntu, Fedora and RHEL, openSUSE, Arch and Alpine; package management works with APT only.
+The app detects what each server has and explains what is missing. It is meant for Debian and Ubuntu, Fedora and RHEL, openSUSE, Arch and Alpine; package management works with APT and apk.
 
 ## How it works
 
@@ -94,7 +94,7 @@ flowchart LR
     B -->|SSH| J[Bastion host] -->|SSH| S
 ```
 
-The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own. Long work — file transfers, package operations, Compose, image pulls, saved and quick commands — runs over a second connection and does not hold up the screens.
+The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own. Long work — file transfers, package operations, Compose, image pulls, quick commands — runs over a second connection and does not hold up the screens. Saved commands have a third one: they may run for as long as they like.
 
 Every command sent to a server is an operation of its own. A read that is no longer needed is cancelled automatically; actions and file transfers wait in their server's queue and are not cancelled when you leave the screen. The list of operations shows what is running, what is waiting and how each one ended, and closing a tab or the window while work is running asks first.
 
@@ -123,24 +123,45 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall and the users are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
-| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
+| The whole interface is Vue 3 components, and every text lives in a dictionary | A change on one screen does not break another, and Russian and English stay equally complete | A new text has to be written in both languages at once |
+| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
-| Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
+| Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered: only deleting all saved passwords is left, and it does not need that password |
 
 ## Tech stack
 
 | Layer | Technologies |
 | --- | --- |
 | Application | Tauri 2 |
-| Backend | Rust 1.88+, `ssh2` (libssh2) |
+| Backend | Rust 1.89+, `ssh2` (libssh2) |
 | Interface | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, plain CSS |
 | Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
 | Checks | `tsc`, `cargo check`, `cargo test`, Alpine and Debian containers in Docker |
 
+## Installation
+
+There are no releases yet: the installer is built from the sources, as described below. What changes between versions is in the [changelog](CHANGELOG.md) (in Russian).
+
+| System | File | What was checked |
+| --- | --- | --- |
+| macOS 13 or newer, Intel and Apple Silicon | `servmgrbox_<version>_universal.dmg` | The window and work with servers on Apple Silicon; never started on Intel |
+| Linux x86_64 with WebKitGTK 4.1: Debian 12, Ubuntu 22.04 or newer, Fedora | `.deb`, `.rpm`, `.AppImage` | Installation on clean systems and the window on a virtual X11 screen; not checked on a real desktop or on Wayland |
+| Windows 10 and 11, x64 | `servmgrbox_<version>_x64-setup.exe` | Not checked: nobody has opened the window on Windows yet, the [checklist](docs/WINDOWS-CHECK.md) (in Russian) is waiting |
+
+The app is not signed with paid certificates, so the system warns at the first start:
+
+- **macOS** says it cannot verify the developer. Open System Settings → Privacy & Security and press “Open Anyway”.
+- **Windows** shows SmartScreen: “More info”, then “Run anyway”.
+
+The AppImage takes the graphics libraries (`libGLESv2`) and FUSE from the system; without FUSE start it with `--appimage-extract-and-run`.
+
+Trust the file only if you trust where it came from. `SHA256SUMS` lies next to the installer: `shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, `Get-FileHash` in PowerShell.
+
+The app does not look for updates. A new version is installed over the old one, and the servers and passwords stay.
+
 ## Quick start
 
-You need Node.js, Rust 1.88 or newer and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/).
+You need Node.js, Rust 1.89 or newer and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 git clone git@github.com:epythonic/servmgrbox.git
@@ -159,9 +180,16 @@ To try things out, there are three disposable Alpine servers in Docker:
 
 In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `servmgrbox123`. The same command with `down` removes the servers.
 
-A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password. `up` also starts a server with UFW (port `2224`) and one with systemd and firewalld (port `2227`).
+A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password. `up` also starts a server with UFW (port `2224`) one with systemd and firewalld (port `2227`), and one that can be rebooted (port `2228`).
 
-`npm run tauri build` makes an installer for the current system.
+Scripts build the installers and put them into `release/`:
+
+```bash
+./scripts/release/build-macos.sh    # macOS, needs both Rust targets: aarch64- and x86_64-apple-darwin
+./scripts/release/build-linux.sh    # Linux, in Docker on any system
+```
+
+The Windows installer is built by the `release-windows.yml` job in GitHub Actions, which starts only by hand.
 
 ## Development
 
@@ -174,11 +202,13 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests agai
 ./scripts/test-firewall.sh                               # the firewall scripts and the effect of rules, in Docker
 ./scripts/test-accounts.sh                               # the account scripts and real logins, in Docker
 ./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
+./scripts/test-commands.sh                               # the script that runs saved commands, in Docker
+./scripts/test-packages.sh                               # the package scripts with real APT and apk, in Docker
 ```
 
 Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`; without `up-docker` the container tests are skipped and say so.
 
-The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. An address with `#cron` or the name of another section runs only its scenarios. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
+The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. An address with `#cron` or the name of another section runs only its scenarios, and `#shared` runs those of the shell; in separate tabs they run at the same time. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
 
 Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
 
@@ -190,15 +220,18 @@ Logos are in `docs/brand/`, the app icons in `src-tauri/icons/`, and the logo sh
 servmgrbox/
 ├── src/                      # interface
 │   ├── main.ts               # entry point
-│   ├── app/                  # shell: header, server tabs, section tree, palette, operation bar
-│   ├── features/             # sections in Vue: overview, files, services, containers, server list, settings
+│   ├── app/                  # shell: header, server tabs, section tree, bottom panel, palette, operation bar
+│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list and form, password vault, settings
 │   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
-│   ├── styles/               # themes and base styles
-│   └── legacy/               # the old views and the bridge to them; they move to Vue one at a time
+│   └── styles/               # themes and base styles
 ├── src-tauri/
 │   ├── src/
-│   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
+│   │   ├── lib.rs            # Tauri commands, errors, window
 │   │   ├── ssh.rs            # connections, checking the host key, running commands
+│   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
+│   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
+│   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
+│   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
 │   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
 │   │   ├── sudo.rs           # running commands as root, checking the sudo password
 │   │   ├── container_runtime.rs  # Docker or Podman and the rights they need
@@ -218,31 +251,54 @@ servmgrbox/
 │   │   ├── authorized_keys.rs # SSH keys: the list, whether a key is accepted, adding and removing
 │   │   ├── key_failure.rs    # the reason reading or changing the SSH keys was refused
 │   │   ├── overview.rs       # connecting and the overview
-│   │   ├── processes.rs      # processes
+│   │   ├── processes.rs      # processes: their current load from /proc, details, ending one
+│   │   ├── process_failure.rs # the reason a process got no signal
+│   │   ├── process_group.rs  # whose process it is: a systemd unit or a container
 │   │   ├── services.rs       # systemd services
-│   │   ├── packages.rs       # APT packages
+│   │   ├── packages.rs       # APT and apk packages: the list, the plan, a change by the plan, its outcome
+│   │   ├── package_failure.rs # the reason an action on packages was refused
+│   │   ├── package_upgrades.rs # what can be updated and which updates fix vulnerabilities; shared with the security updates
+│   │   ├── tunnel_failure.rs # the reason a tunnel cannot be used
+│   │   ├── saved_commands.rs # saved commands: a run, its live output, a stop, the outcome
+│   │   ├── command_failure.rs # the reason a command was not saved or not run
+│   │   ├── utf8_stream.rs    # text from bytes that come in portions
+│   │   ├── kernel_address.rs # addresses as the Linux kernel writes them
 │   │   ├── containers.rs     # Docker and Podman containers, images, volumes, networks
-│   │   ├── logs.rs           # system, container and file logs
-│   │   ├── ports.rs          # open ports
+│   │   ├── logs.rs           # where a log is read from and by which command, the log files
+│   │   ├── journal_access.rs # whether the user of the connection sees the whole systemd journal; shared with services
+│   │   ├── log_failure.rs    # why a log is not shown
+│   │   ├── sockets.rs        # open ports, whose they are, and connections, from /proc/net
 │   │   ├── file_browser.rs   # the file list and actions on files
-│   │   ├── paging.rs         # splitting long lists into pages
 │   │   ├── firewall.rs       # firewall: the state, rules, changes with a rollback
 │   │   ├── firewall_failure.rs # the reason reading or changing the firewall was refused
 │   │   ├── accounts.rs       # users and groups: who can log in, creation, changes, the own account
 │   │   ├── account_failure.rs # the reason reading or changing the accounts was refused
 │   │   ├── compose.rs        # Docker Compose projects
-│   │   ├── tier3.rs          # updates, quick actions
-│   │   ├── disk.rs           # disk usage
-│   │   ├── terminal.rs       # terminals
-│   │   ├── log_stream.rs     # live logs
-│   │   ├── tunnels.rs        # tunnels and SOCKS5
+│   │   ├── power.rs          # reboot and shutdown: the plan, the access after it, the sign of a new boot
+│   │   ├── cleanup.rs        # ready cleanups: the journal, package files, leftovers of images
+│   │   ├── reboot_need.rs    # whether a reboot is needed and why; shared with the packages
+│   │   ├── ssh_config_check.rs # whether sshd will start with its settings; shared with the services
+│   │   ├── security.rs       # security updates: waiting fixes, automatic updates, programs with old files
+│   │   ├── security_failure.rs # the reason the automatic updates were not changed
+│   │   ├── disk.rs           # disk usage: measuring a folder, deleted files still held, containers
+│   │   ├── file_systems.rs   # file systems, each told once; shared with the overview
+│   │   ├── long_session.rs   # the own SSH sessions of terminals and logs
+│   │   ├── terminal.rs       # terminals: input and output, what is running in one
+│   │   ├── terminal_failure.rs # why a terminal did not open
+│   │   ├── log_stream.rs     # following a log
+│   │   ├── tunnels.rs        # tunnels and SOCKS5: shared SSH sessions, state, reconnecting
+│   │   ├── servers.rs        # saved servers: saving, copying, deleting, which connections a change closes
+│   │   ├── server_failure.rs # the reason a server was not saved
+│   │   ├── ssh_config.rs     # ~/.ssh/config by the rules of OpenSSH
+│   │   ├── private_keys.rs   # what the chosen key file is and whether it needs a passphrase
+│   │   ├── credential_failure.rs # the reason the password vault was not opened or changed
 │   │   ├── credentials.rs    # encrypted secrets
 │   │   ├── migrations.rs     # database schema upgrades, step by step
 │   │   ├── workspace.rs      # open tabs and appearance settings
 │   │   ├── storage.rs        # SQLite
 │   │   └── models.rs         # data models
 │   └── icons/                # app icons
-├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios
+├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios, installer builds (`release/`)
 └── docs/
     ├── AUDIT.md              # known bugs and the work plan (in Russian)
     ├── brand/                # logos, mark, social preview images
@@ -259,8 +315,8 @@ servmgrbox/
 - [x] SOCKS5 on macOS
 - [ ] Automated tests and CI
 - [x] Split `providers.rs` into modules
-- [ ] Move the interface to Vue 3, one screen at a time
-- [ ] Its own installer builds
+- [x] Move the interface to Vue 3
+- [x] Its own installer builds
 
 Details and the order of work are in the [audit report](docs/AUDIT.md).
 

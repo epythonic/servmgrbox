@@ -297,15 +297,73 @@ mod tests {
         if let Some(password) = sudo_password {
             draft["sudoPassword"] = password.into();
         }
-        store
-            .save_server(&serde_json::from_value(draft).unwrap())
-            .unwrap()
-            .id
+        crate::storage::tests::save(store, &crate::storage::tests::server(draft)).id
     }
 
     /// Идентификаторы правил по порядку.
     fn ids(firewall: &Firewall) -> Vec<&str> {
         firewall.rules.iter().map(|rule| rule.id.as_str()).collect()
+    }
+
+    /// Хранилище заперли при открытых соединениях: проверить изменение новым
+    /// входом нечем, поэтому мастер-пароль просят до него, и на сервере ничего
+    /// не меняется.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_locked_vault_asks_before_a_narrowing_change() {
+        let _turn = crate::remote_write::live_tests::firewall_server_turn();
+        let (live, root) = crate::ssh::live_tests::fw_server();
+        let rule = |effect, port| NewFirewallRule {
+            effect,
+            port,
+            protocol: RuleProtocol::Tcp,
+            source: None,
+        };
+        let sh = |command: &str| {
+            with_client(&live.store, &root, None, |client, _| {
+                client.exec_ok(command)
+            })
+            .unwrap()
+        };
+        sh("ufw --force reset >/dev/null 2>&1; ufw allow 22/tcp >/dev/null && ufw --force enable >/dev/null");
+        // Соединение для долгой работы открывается этим действием.
+        add_rule(
+            &live.store,
+            &root,
+            &rule(RuleEffect::Allow, 8081),
+            false,
+            None,
+        )
+        .unwrap();
+        live.store.credentials().lock();
+        let locked = add_rule(
+            &live.store,
+            &root,
+            &rule(RuleEffect::Deny, 8082),
+            false,
+            None,
+        );
+        let rules = sh("ufw show added");
+        // Правило, которое доступа не сужает, пароля не требует.
+        let widened = add_rule(
+            &live.store,
+            &root,
+            &rule(RuleEffect::Allow, 8083),
+            false,
+            None,
+        );
+        sh("ufw --force reset >/dev/null 2>&1");
+        assert!(
+            locked
+                .as_ref()
+                .is_err_and(|error| error.starts_with("MASTER_PASSWORD_REQUIRED:")),
+            "{locked:?}"
+        );
+        assert!(!rules.contains("8082"), "{rules}");
+        assert!(
+            matches!(widened, Ok(FirewallRuleResult::Done { .. })),
+            "{widened:?}"
+        );
     }
 
     /// На сервере с UFW: правила выключенного файрвола прочитаны; root, sudo
@@ -888,9 +946,7 @@ mod tests {
                 .unwrap();
             draft["sudoPassword"] = password.into();
         }
-        let profile = store
-            .save_server(&serde_json::from_value(draft).unwrap())
-            .unwrap();
+        let profile = crate::storage::tests::save(&store, &crate::storage::tests::server(draft));
         (store, profile, dir)
     }
 

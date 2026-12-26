@@ -200,7 +200,7 @@ fn write_keys(
 ) -> Result<bool, String> {
     let mut remote = SshRemote::new(client)?;
     let (ssh_directory, path) = key_file(&mut remote)?;
-    let shown = path.to_string_lossy().to_string();
+    let shown = path.text().into_owned();
     let sum = sha256_hex(updated);
     let mut write = || {
         let expected = match existing {

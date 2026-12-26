@@ -55,11 +55,21 @@ describe("command kinds", () => {
     expect(kindOf("brand_new_command")).toBe("action");
     expect(isRemoteCommand("brand_new_command")).toBe(false);
     expect(kindOf("list_services")).toBe("read");
-    expect(kindOf("package_action")).toBe("long");
+    expect(kindOf("run_package_change")).toBe("long");
   });
 
-  it("keeps out a command that only starts background work and names no server", () => {
-    expect(isRemoteCommand("start_tunnel")).toBe(false);
+  it("keeps out a command that never leaves this computer", () => {
+    expect(isRemoteCommand("stop_tunnel")).toBe(false);
+    expect(kindOf("start_tunnel")).toBe("read");
+  });
+
+  it("lets the caller name the operation and judge its answer", async () => {
+    const { queue, calls } = setup();
+    const run = queue.run<number>("run_saved_command", { serverId: "a" }, { id: "mine", judge: (code) => (code ? { outcome: "failed", message: `code ${String(code)}` } : null) });
+    expect(queue.view().active[0]?.id).toBe("mine");
+    calls[0]?.answer(3);
+    await expect(run).resolves.toBe(3);
+    expect(queue.view().results[0]).toMatchObject({ id: "mine", outcome: "failed", message: "code 3", judged: true });
   });
 
   it("never calls a changing command a read", () => {
@@ -79,11 +89,11 @@ describe("reads", () => {
   it("replaces the earlier read of the same slot and leaves other reads alone", async () => {
     const { queue, cancelled, calls, states } = setup();
     const first = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
-    const other = queue.run("get_ports", { serverId: "a" }, { slot: "side" });
+    const other = queue.run("read_sockets", { serverId: "a" }, { slot: "side" });
     const free = queue.run("get_logs", { serverId: "a" });
-    const second = queue.run("get_processes", { serverId: "a" }, { slot: "screen" });
+    const second = queue.run("list_processes", { serverId: "a" }, { slot: "screen" });
     expect(cancelled).toEqual(["op-1"]);
-    expect(states()).toEqual(["get_ports:running", "get_logs:running", "get_processes:running"]);
+    expect(states()).toEqual(["read_sockets:running", "get_logs:running", "list_processes:running"]);
     expect(calls[0]?.wanted()).toBe(false);
 
     calls[0]?.answer("late");
@@ -139,7 +149,7 @@ describe("reads", () => {
     queue.cancel("op-1");
     await expect(cancelled).rejects.toBeInstanceOf(OperationCancelledError);
     const replaced = queue.run("list_services", { serverId: "a" }, { slot: "screen" });
-    const fresh = queue.run("get_ports", { serverId: "a" }, { slot: "screen" });
+    const fresh = queue.run("read_sockets", { serverId: "a" }, { slot: "screen" });
     await expect(replaced).rejects.toBeInstanceOf(OperationCancelledError);
     // Опоздавший ответ отменённого чтения ничего не меняет.
     calls[0]?.answer("late");
@@ -176,8 +186,8 @@ describe("actions", () => {
     const { queue, calls } = setup();
     void queue.run("signal_process", { serverId: "a" });
     void queue.run("signal_process", { serverId: "b" });
-    void queue.run("package_action", { serverId: "a" });
-    expect(calls.map((call) => call.command)).toEqual(["signal_process", "signal_process", "package_action"]);
+    void queue.run("run_package_change", { serverId: "a" });
+    expect(calls.map((call) => call.command)).toEqual(["signal_process", "signal_process", "run_package_change"]);
   });
 
   it("go on after an earlier one failed, and the failure stays in the results", async () => {
@@ -204,7 +214,7 @@ describe("actions", () => {
 
   it("never reach the server when cancelled in the queue", async () => {
     const { queue, cancelled, calls, outcomes, sent } = setup();
-    const first = queue.run("package_action", { serverId: "a" });
+    const first = queue.run("run_package_change", { serverId: "a" });
     const waiting = queue.run("upload_path", { serverId: "a" }, { subject: "a.txt" });
     queue.cancel("op-2");
     await expect(waiting).rejects.toBeInstanceOf(OperationCancelledError);
@@ -212,7 +222,7 @@ describe("actions", () => {
     calls[0]?.answer("done");
     await first;
     expect(sent("upload_path")).toEqual([]);
-    expect(outcomes()).toEqual(["package_action:done"]);
+    expect(outcomes()).toEqual(["run_package_change:done"]);
   });
 
   it("are called interrupted when the backend only says it stopped the command", async () => {
@@ -240,6 +250,15 @@ describe("actions", () => {
     expect(queue.view().results[0]?.seen).toBe(true);
   });
 
+  it("know that a saved command cancelled before its start did not run", async () => {
+    const { queue, calls, outcomes } = setup();
+    const run = queue.run("run_saved_command", { serverId: "a" });
+    queue.cancel("op-1");
+    calls[0]?.fail(backendCancelled);
+    await expect(run).rejects.toMatchObject({ outcome: "cancelled" });
+    expect(outcomes()).toEqual(["run_saved_command:cancelled"]);
+  });
+
   it("report what the server did when the cancellation came too late", async () => {
     const { queue, calls, outcomes } = setup();
     const save = queue.run("write_remote_file", { serverId: "a" });
@@ -262,14 +281,14 @@ describe("actions", () => {
 describe("the queue of a server", () => {
   it("is dropped without reaching the server, while the running operation goes on", async () => {
     const { queue, cancelled, calls, outcomes, states } = setup();
-    const upgrade = queue.run("package_action", { serverId: "a" });
+    const upgrade = queue.run("run_package_change", { serverId: "a" });
     const upload = queue.run("upload_path", { serverId: "a" });
     const elsewhere = queue.run("upload_path", { serverId: "b" });
     void queue.run("upload_path", { serverId: "b" }).catch(() => undefined);
     queue.dropQueued("a");
     await expect(upload).rejects.toBeInstanceOf(OperationCancelledError);
     expect(cancelled).toEqual([]);
-    expect(states()).toEqual(["package_action:running", "upload_path:running", "upload_path:queued"]);
+    expect(states()).toEqual(["run_package_change:running", "upload_path:running", "upload_path:queued"]);
     expect(outcomes()).toEqual(["upload_path:notStarted"]);
     calls[0]?.answer("upgraded");
     await expect(upgrade).resolves.toBe("upgraded");

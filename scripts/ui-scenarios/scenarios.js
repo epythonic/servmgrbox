@@ -53,8 +53,9 @@
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await pause();
   };
-  const acceptDialog = () => click('[data-action="accept-app-dialog"]');
-  const declineDialog = () => click('[data-app-dialog] .modal-actions [data-action="cancel-app-dialog"]');
+  /** Кнопки вопроса операции: о ключе сервера и о мастер-пароле. */
+  const agree = '[data-question="agree"]';
+  const refuse = '[data-question="refuse"]';
 
   const editorArea = '[data-files="editor-text"]';
   const editorNotice = '[data-files="editor-notice"]';
@@ -362,8 +363,6 @@
     await click(`[data-cron-action="${action}"]`);
   };
 
-  const dialogTitle = () => text("[data-app-dialog] h2");
-  const dialogText = () => text("[data-app-dialog] .app-dialog-message");
   /** Открывает «Файрвол» с выключенным UFW и начинает включение; ответ сервера придержан. */
   const startEnabling = async () => {
     fake.firewall.enabled = false;
@@ -456,14 +455,22 @@
     await until(folderShown, "the folder after the refresh");
   }
 
+  /** Отказ в вопросе о ключе отключает сервер; подключает его снова, если так вышло. */
+  const connectAgain = async () => {
+    await until(idle, "the refused read");
+    await pause(150);
+    if ($('[data-shell="connect"]')) await click('[data-shell="connect"]');
+    await until(() => !$('[data-shell="connect"]') && idle(), "the server to be connected again");
+  };
+
   /** Вопросы о ключе сервера: новый, изменившийся и отозванный. */
   async function hostKeyScenarios() {
     /** Кнопка согласия, если вопрос о ключе открыт. */
-    const asked = () => $('[data-action="trust-host-key"]');
+    const asked = () => $(agree);
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_packages = () => { throw error; };
-      await openSection("packages");
+      fake.next.list_file_systems = () => { throw error; };
+      await openSection("disk");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -473,21 +480,22 @@
     await openSection("files");
     await open({ kind: "hostKeyMismatch", host: "web", port: 2222, keyType: "Ed25519", oldFingerprints: ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA"], newFingerprint: "SHA256:NEW" });
     await until(asked, "the changed key question");
-    const comparison = text(".host-key-comparison");
+    const comparison = text('[data-question="host-key"]');
     check("host keys: a changed key shows the old keys with their types", ["ssh-ed25519 SHA256:OLD", "ssh-rsa SHA256:OLDRSA", "SHA256:NEW"].every((part) => comparison.includes(part)), comparison);
-    await click('[data-action="reject-host-key"]');
+    await click(refuse);
     check("host keys: refusing changes nothing", fake.argsOf("replace_host_key").length === 0);
+    await connectAgain();
 
     // Сначала неизвестен ключ промежуточного сервера, затем ключ цели.
     await openSection("files");
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
-    await click('[data-action="trust-host-key"]');
-    await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
-    await click('[data-action="trust-host-key"]');
-    await until(() => $("[data-package-details]"), "the package list");
+    fake.next.list_file_systems = () => { throw question("web", "SHA256:WEB"); };
+    await click(agree);
+    await until(() => text('[data-question="host-key"]').includes("SHA256:WEB"), "the target question");
+    await click(agree);
+    await until(() => $('[data-disk="body"]') && idle(), "the disks");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -495,10 +503,11 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_packages = () => { throw question("web", "SHA256:WEB"); };
-    await click('[data-action="trust-host-key"]');
+    fake.next.list_file_systems = () => { throw question("web", "SHA256:WEB"); };
+    await click(agree);
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
+    await connectAgain();
   }
 
   /** Переходит на вкладку сервера (или открывает её) и ждёт, пока экран загрузится. */
@@ -511,7 +520,7 @@
   const drop = async (path) => { fake.emit("tauri://drag-drop", { paths: [path] }); await pause(); };
   const uploads = () => fake.argsOf("upload_path");
   const conflict = () => { throw { kind: "uploadConflict", message: "1 remote file already exists", paths: ["/etc/app.conf"], count: 1 }; };
-  const notice = () => `${text(".error-state")}${text(".inline-error")}${text(".screen > .error")}${filesNotice()}`;
+  const notice = () => `${text(".failure-reason")}${text('[data-shell="connect-failure"]')}${filesNotice()}`;
 
   /**
    * Действие начато на одном сервере, а ответ пришёл, когда открыт другой:
@@ -544,7 +553,6 @@
     const uploadOutcome = await outcomeWith("nothing was uploaded");
     check("upload: the outcome names the server it belongs to", uploadOutcome.includes("Test") && uploadOutcome.includes("app.conf") && !notice().includes("nothing was uploaded"), uploadOutcome);
     await clearOutcomes();
-    if ($("[data-app-dialog]")) await declineDialog();
 
     // Отмена загрузки: часть файлов могла быть записана, поэтому список перечитывается.
     await switchTo("s1");
@@ -635,6 +643,7 @@
       /** Тексты всех найденных элементов без пробелов по краям. */
       texts: (selector) => [...page.querySelectorAll(selector)].map((element) => element.textContent.replace(/\s+/g, " ").trim()),
       attr: (selector, name) => page.querySelector(selector)?.getAttribute(name) ?? null,
+      attrs: (selector, name) => [...page.querySelectorAll(selector)].map((element) => element.getAttribute(name)),
       click: async (selector) => { (await until(() => page.querySelector(selector), selector)).click(); await pause(); },
       /** Двойной щелчок, как его присылает браузер: два щелчка и `dblclick`. */
       dblclick: async (selector) => {
@@ -646,6 +655,10 @@
       },
       /** Окно кадра снова видно: экран, который обновляется сам, читает сразу. */
       wake: async () => { page.dispatchEvent(new Event("visibilitychange")); await pause(100); },
+      /** Окно кадра: клавиши каркаса приходят ему. */
+      window: frame.contentWindow,
+      /** Сам элемент. */
+      find: (selector) => page.querySelector(selector),
       /** Место элемента в окне кадра. */
       rect: (selector) => page.querySelector(selector).getBoundingClientRect(),
       /** Значение поля; `undefined`, если поля нет. */
@@ -659,6 +672,8 @@
       },
       /** Нажимает клавишу в элементе. */
       key: async (selector, key) => { page.querySelector(selector)?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); await pause(); },
+      /** Отправляет форму вокруг элемента так, как это делает Enter в её поле. */
+      enter: async (selector) => { page.querySelector(selector).form.requestSubmit(); await pause(); },
       close: () => frame.remove(),
     };
   };
@@ -690,14 +705,6 @@
     await pause(200);
     check("shell: a late answer of one server is not shown on another", !document.body.textContent.includes("only-on-the-first"));
 
-    // Переход внутри старого экрана ведёт за собой дерево.
-    await openSection("disk");
-    await click('[data-disk-tab="files"]');
-    await click("[data-disk-open-path]");
-    await until(folderShown, "the folder the old screen asked for");
-    check("shell: the tree follows a move made inside a screen", section() === "files", section());
-    check("files: the old disk screen opens the folder of what it found", Boolean($('[data-files-part="/var/lib"][aria-current="location"]')) && fake.argsOf("list_remote_folder").at(-1).request.path === "/var/lib", text('[data-files="path"]'));
-
     // Открытый редактор: уйти нельзя, набранное цело.
     await showFiles();
     await openEditor();
@@ -727,6 +734,7 @@
     check("shell: Ctrl+K in the terminal does not open the palette", !$("dialog[open]"));
     await press(screen, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     check("shell: Ctrl+Shift+K opens the palette from the terminal", Boolean($("dialog[open]")));
+    check("shell: the terminal keeps the section on its place", section() === "cron", section());
     await click('dialog[open] [data-palette="section:files"]');
 
     // Настройки применяются сразу и сохраняются.
@@ -749,16 +757,17 @@
     check("shell: a failed save is reported and does not stop the work", section() === "cron");
     await click(".notice button");
 
-    // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_packages");
-    fake.next.get_packages = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("packages");
+    // Вопрос операции важнее палитры: она закрывается, и на экране он один.
+    fake.hold("list_file_systems");
+    fake.next.list_file_systems = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("disk");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_packages");
-    await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
-    check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
-    await click('[data-action="reject-host-key"]');
+    fake.release("list_file_systems");
+    await until(() => $(agree), "the question that arrives later");
+    check("shell: a question that arrives later closes the palette", paletteWasOpen && count("dialog[open]") === 1);
+    await click(refuse);
+    await connectAgain();
 
     // Папка, открытая на одном сервере, не переходит на другой.
     fake.entries["/srv"] = { kind: "directory" };
@@ -795,13 +804,13 @@
     // Подключение не состоялось: снова карточка сервера, а не пустой экран.
     restored.fake.next.connect_server = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:FIRST" }; };
     await restored.click('[data-shell="connect"]');
-    await restored.click('[data-action="reject-host-key"]');
+    await restored.click(refuse);
     await until(() => restored.count('[data-shell="connect"]') === 1, "the connect card after a refusal");
     check("start: refusing the host key returns to the connect card", restored.count(".status-dot.connected") === 0 && restored.fake.argsOf("accept_host_key").length === 0);
     restored.fake.next.connect_server = () => { throw { kind: "message", message: "No password is stored for Test." }; };
     await restored.click('[data-shell="connect"]');
     await until(() => restored.text('[data-shell="connect-failure"]').includes("No password is stored"), "the connection error");
-    check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1 && restored.text('[data-shell="connect-failure"] strong') === "Подключиться не удалось" && restored.count(".screen > .error") === 0, restored.text('[data-shell="connect-failure"]'));
+    check("start: a failed connection says why and offers to connect again", restored.count('[data-shell="connect"]') === 1 && restored.text('[data-shell="connect-failure"] strong') === "Подключиться не удалось", restored.text('[data-shell="connect-failure"]'));
     await restored.click('[data-shell="connect"]');
     await until(() => restored.fake.argsOf("list_services").length === 1, "the restored section to load");
     check("start: connecting opens the restored section", restored.fake.argsOf("connect_server")[0]?.serverId === "s1");
@@ -944,29 +953,28 @@
     fake.locked = true;
     fake.emit("tauri://drag-drop", { paths: ["/local/locked.bin"] });
     $('[data-section="cron"]').click();
-    await until(() => $('form[data-form="master-password"]'), "the master password question");
+    await until(() => $('[data-question="unlock"]'), "the master password question");
     await pause(150);
-    check("operations: two operations ask for the master password once", count('form[data-form="master-password"]') === 1);
-    await fill('form[data-form="master-password"] input', "master-password");
-    await submit('form[data-form="master-password"]');
-    await until(() => !$('form[data-form="master-password"]') && idle() && count("[data-cron-row]") === 2, "both operations to go on");
-    check("operations: after one answer both operations go on", fake.argsOf("unlock_credentials").length === unlocks + 1 && uploads().length === lockedUploads + 2 && !$("[data-app-dialog]"), `${fake.argsOf("unlock_credentials").length - unlocks} unlocks, ${uploads().length - lockedUploads} upload calls`);
+    check("operations: two operations ask for the master password once", count('[data-question="unlock"]') === 1);
+    await fill('[data-question="password"]', "master-password");
+    await submit('[data-question="unlock"] form');
+    await until(() => !$('[data-question="unlock"]') && idle() && count("[data-cron-row]") === 2, "both operations to go on");
+    check("operations: after one answer both operations go on", fake.argsOf("unlock_credentials").length === unlocks + 1 && uploads().length === lockedUploads + 2 && !$("dialog[open]"), `${fake.argsOf("unlock_credentials").length - unlocks} unlocks, ${uploads().length - lockedUploads} upload calls`);
     await clearOutcomes();
 
-    // Вопрос старого экрана закрывает список, но список можно открыть снова.
+    // Вопрос каркаса ложится поверх списка операций, и после отказа список на месте.
     await showFiles();
     fake.hold("upload_path");
     await drop("/local/one.bin");
     await drop("/local/two.bin");
-    await openSection("maintenance");
-    await until(() => $('[data-quick-action="reboot"]'), "the maintenance actions");
+    await click('[data-shell="server-list"]');
+    await until(() => $('[data-server="s2"] [data-server-action="delete"]'), "the list of servers");
     await showOperations();
-    await click('[data-quick-action="reboot"]');
-    await until(() => $("[data-app-dialog]"), "the question before the restart");
-    check("operations: a question closes the list", !$('[data-shell="operation-list"]'));
-    await click('[data-shell="operations"]');
-    check("operations: the list can be opened and an operation cancelled while a question is open", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')));
-    await declineDialog();
+    await click('[data-server="s2"] [data-server-action="delete"]');
+    await until(() => $('[data-shell="confirm"]'), "the question before the removal");
+    await confirmNo();
+    check("operations: a refused question leaves the list and what waits in it", Boolean(rowOf("two.bin")?.querySelector('[data-shell="cancel-one"]')) && fake.argsOf("delete_server").length === 0);
+    await switchTo("s1");
 
     // Закрытие вкладки при незавершённой работе.
     await click(`${tab("s1")} .close`);
@@ -1018,8 +1026,10 @@
     const screen = () => text(".content-area");
     const filesShown = () => until(folderShown, "the file list");
     const hostKey = (fingerprint) => ({ kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint });
-    const asked = () => $('[data-action="trust-host-key"]');
-    fake.commands = [{ id: "c1", name: "uptime", command: "uptime", serverId: null }];
+    const asked = () => $(agree);
+    fake.commands = [fake.command("c1", "uptime", "uptime", { serverId: null })];
+    /** Выбирает сохранённую команду и запускает её. */
+    const runUptime = async () => { if (!$('[data-commands="run"]')) await click('[data-commands-row="uptime"]'); await click('[data-commands="run"]'); };
     await switchTo("s1");
     await clearOutcomes();
     await showFiles();
@@ -1046,12 +1056,12 @@
     const runOnFirst = async () => {
       await switchTo("s1");
       await openSection("commands");
-      await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands of the first server");
+      await until(() => $('[data-commands-row="uptime"]') && idle(), "the saved commands of the first server");
       fake.hold("run_saved_command");
-      await click('[data-command-run="c1"]');
+      await runUptime();
       await switchTo("s2");
       await openSection("commands");
-      await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands of the second server");
+      await until(() => $('[data-commands-row="uptime"]') && idle(), "the saved commands of the second server");
       fake.release("run_saved_command");
       await quiet("the command to finish");
     };
@@ -1106,14 +1116,14 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_packages = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("packages");
+    fake.next.list_file_systems = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("disk");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
     const stillAsked = Boolean(asked());
     check("background: an action that ends does not close a question it did not ask", stillAsked && !("/etc/tmp.txt" in fake.files));
-    if (stillAsked) await click('[data-action="trust-host-key"]');
+    if (stillAsked) await click(agree);
     await quiet("the answer to be used");
     check("background: the answer reaches the operation that asked", fake.argsOf("accept_host_key").some((args) => JSON.stringify(args).includes("SHA256:BACKGROUND")));
 
@@ -1131,16 +1141,16 @@
     check("files: a drop over the open editor uploads nothing", uploads().length === droppedBefore);
     fake.release("upload_path");
     await until(asked, "the host key question over the editor");
-    await click('[data-action="trust-host-key"]');
+    await click(agree);
     await quiet("the upload after the answer");
     check("background: the editor comes back with its text after a question of another operation", editorText() === "unsaved text\n", JSON.stringify(editorText()));
 
-    // Escape в вопросе каркаса не закрывает окно старого экрана под ним.
+    // Escape в вопросе каркаса не закрывает редактор под ним.
     await closeEditor();
     await openSection("commands");
-    await until(() => $('[data-command-run="c1"]') && idle(), "the saved commands");
+    await until(() => $('[data-commands-row="uptime"]') && idle(), "the saved commands");
     fake.hold("run_saved_command");
-    await click('[data-command-run="c1"]');
+    await runUptime();
     await showFiles();
     await filesShown();
     await openEditor();
@@ -1203,10 +1213,10 @@
     await page.click('[data-shell="connect"]');
     await until(() => reason() !== "", "the reason of the failed connection");
     check("connection: a rejected login is named in Russian", reason() === "Сервер «Other» отклонил вход", reason());
-    check("connection: the message of the server is shown as it is and asks nothing", page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === hostile && page.count('[data-shell="connect-failure"] b') === 0 && page.count(".stage dialog[open], .stage .backdrop") === 0, page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]'));
+    check("connection: the message of the server is shown as it is and asks nothing", page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === hostile && page.count('[data-shell="connect-failure"] b') === 0 && page.count("dialog[open]") === 0, page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]'));
     check("connection: a rejected login is tried once", page.fake.argsOf("connect_server").length === 1 && page.count(`${tab("s2")} .status-dot.connected`) === 0, String(page.fake.argsOf("connect_server").length));
     await page.click(tab("s1"));
-    check("connection: the failure of one server is not shown on another", page.count('[data-shell="connect-failure"]') === 0 && page.count(".screen > .error") === 0, page.text(".screen"));
+    check("connection: the failure of one server is not shown on another", page.count('[data-shell="connect-failure"]') === 0, page.text(".screen"));
     await page.click(tab("s2"));
     check("connection: the reason stays with its server and nothing connects on its own", reason() === "Сервер «Other» отклонил вход" && page.fake.argsOf("connect_server").length === 1, `${reason()} | ${page.fake.argsOf("connect_server").length} attempts`);
     await page.click('[data-shell="settings"]');
@@ -1219,6 +1229,11 @@
     await page.click('[data-shell="connect"]');
     await until(() => reason().includes("не отвечает"), "the server that does not answer");
     check("connection: a silent server is named with its address and port", reason() === "Сервер «Other» не отвечает по адресу localhost:2222", reason());
+    // Сервер закрывает соединения сразу после отклонённого входа: сказано о паузе и о том, что делать.
+    page.fake.next.connect_server = () => { throw page.fake.connectionFailure("penalized", "s2", "Connection reset by peer"); };
+    await page.click('[data-shell="connect"]');
+    await until(() => reason().includes("сразу закрывает"), "the server that refuses this computer for a time");
+    check("connection: a server that refuses this computer for a time says so and what to do", reason().includes("Сервер «Other» сразу закрывает соединения") && reason().includes("подождите несколько минут") && page.text('[data-shell="connect-failure"] [data-shell="failure-detail"]') === "Connection reset by peer", reason());
     page.fake.next.connect_server = () => { throw page.fake.connectionFailure("authentication", "s1", "denied", "Other"); };
     await page.click('[data-shell="connect"]');
     await until(() => reason().includes("Test"), "the failure on the bastion");
@@ -1227,34 +1242,38 @@
     await page.click('[data-shell="connect"]');
     await until(() => page.count(`${tab("s2")} .status-dot.connected`) === 1, "the second server to connect");
 
-    // «Сохранить и проверить» у подключённого сервера: прежнее подключение закрыто, новое открывается.
+    // «Сохранить и подключиться» с другим портом: прежнее подключение закрыто, новое открывается.
     const connects = page.fake.argsOf("connect_server").length;
     await page.click('[data-shell="server-list"]');
     await page.click('[data-server="s2"] [data-server-action="edit"]');
-    await page.click('[data-action="save-and-test"]');
+    await page.fill('[data-server-field="port"]', "2229");
+    await page.click('[data-server-form="save-connect"]');
     await pause(300);
     await quiet(page);
-    check("connection: 'Save & test' connects to a server that was connected", page.count(`${tab("s2")}.active .status-dot.connected`) === 1 && page.count('[data-shell="connect"]') === 0 && page.fake.argsOf("connect_server").length === connects + 1, `${page.fake.argsOf("connect_server").length - connects} new connections, ${page.count('[data-shell="connect"]')} connect cards`);
+    check("connection: 'Save and connect' connects to a server that was connected", page.count(`${tab("s2")}.active .status-dot.connected`) === 1 && page.count('[data-shell="connect"]') === 0 && page.fake.argsOf("connect_server").length === connects + 1, `${page.fake.argsOf("connect_server").length - connects} new connections, ${page.count('[data-shell="connect"]')} connect cards`);
     page.close();
 
-    // Терминал — первый раздел после запуска, и сервер отклонил вход. Вход
+    // Терминал — первое, что открыли после запуска, и сервер отклонил вход. Вход
     // один: терминал не пробует войти вторым соединением.
     const shell = await openFrame("terminal", '[data-shell="connect"]');
+    const shells = () => shell.fake.argsOf("start_terminal").length;
     shell.fake.next.connect_server = () => { throw shell.fake.connectionFailure("authentication", "s1", "denied"); };
-    await shell.click('[data-shell="connect"]');
+    await shell.click('[data-section="terminal"]');
     await pause(300);
     await quiet(shell);
-    check("connection: a terminal that could not connect says why and offers to connect again", shell.text('[data-shell="connect-failure"] strong').includes("Test") && shell.count('[data-shell="connect"]') === 1, `${shell.text('[data-shell="connect-failure"]')} | ${shell.count('[data-shell="connect"]')} connect cards`);
-    check("connection: a rejected login is not repeated by the terminal", shell.fake.argsOf("connect_server").length === 1 && shell.fake.argsOf("start_terminal").length === 0, `${shell.fake.argsOf("connect_server").length} logins, ${shell.fake.argsOf("start_terminal").length} terminals`);
-    if (shell.count('[data-shell="connect"]')) await shell.click('[data-shell="connect"]');
-    await pause(300);
-    check("connection: the next attempt opens the terminal", shell.fake.argsOf("start_terminal").length === 1 && shell.count(".xterm") === 1 && shell.count(".terminal-tab") === 1 && shell.count('[data-shell="connect-failure"]') === 0, `${shell.fake.argsOf("start_terminal").length} attempts, ${shell.count(".terminal-tab")} terminal tabs`);
+    check("connection: a terminal that could not connect says why and offers to connect again", shell.text('[data-shell="connect-failure"] strong').includes("Test") && shell.count('[data-shell="connect"]') === 1 && shell.count("[data-dock-tab]") === 0, `${shell.text('[data-shell="connect-failure"]')} | ${shell.count("[data-dock-tab]")} tabs`);
+    check("connection: a rejected login is not repeated by the terminal", shell.fake.argsOf("connect_server").length === 1 && shells() === 0, `${shell.fake.argsOf("connect_server").length} logins, ${shells()} terminals`);
+    await shell.click('[data-section="terminal"]');
+    await until(() => shells() === 1, "the terminal");
+    await quiet(shell);
+    check("connection: the next attempt opens the terminal over the overview", shell.count(".xterm") === 1 && shell.count("[data-dock-tab]") === 1 && shell.count('[data-shell="connect-failure"]') === 0 && shell.count('[data-section="overview"][aria-selected=true]') === 1, `${shell.count("[data-dock-tab]")} tabs`);
     check("connection: a server opened on the terminal is shown as connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1);
     // Терминал не открылся у подключённого сервера: это уже не сбой подключения.
-    shell.fake.next.start_terminal = failure("PTY allocation failed");
-    await shell.click('[data-action="new-terminal"]');
+    shell.fake.next.start_terminal = () => { throw { kind: "terminalFailed", reason: "refused", detail: "PTY allocation failed" }; };
+    await shell.click('[data-shell="dock-new"]');
     await pause(300);
-    check("connection: a terminal that failed on a connected server keeps the server connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1 && shell.count('[data-shell="connect"]') === 0 && shell.text(".stage").includes("PTY allocation failed"), shell.text(".stage").slice(0, 200));
+    const refusal = shell.texts('[data-terminal="end"]').join(" ");
+    check("connection: a terminal that failed on a connected server keeps the server connected", shell.count(`${tab("s1")} .status-dot.connected`) === 1 && shell.count('[data-shell="connect"]') === 0 && refusal.includes("refused a terminal") && refusal.includes("PTY allocation failed"), refusal);
     shell.close();
 
     // Первым открыт не обзор: дерево разделов узнаёт, чего на сервере нет, от подключения.
@@ -1269,9 +1288,10 @@
     const silent = await openFrame("noEvents", ".boot");
     await pause(300);
     check("start: a failed subscription to backend events is reported", silent.text(".boot").includes("event.listen not allowed"), silent.text(".boot"));
-    if (silent.count(".boot button")) await silent.click(".boot button");
-    await pause(300);
-    check("start: trying again loads the server list", silent.count('[data-server-open="s1"]') === 1 && silent.fake.listeners["terminal-output"]?.size > 0);
+    // Повтор загружает окно заново, поэтому дальше читается новый документ кадра.
+    await silent.click(".boot button");
+    await until(() => silent.window.document.querySelector('[data-server-open="s1"]'), "the server list after the retry");
+    check("start: trying again loads the server list, and nothing is listened to twice", silent.window.__fake.listeners["terminal-output"]?.size === 1 && silent.window.__fake.listeners["log-stream-output"]?.size === 1);
     silent.close();
   }
 
@@ -1339,6 +1359,9 @@
     check("overview: memory that could not be read is no data, not zero", value("memory") === "no data" && !page.text('[data-overview="memory"]').includes("0\u00a0B of"), page.text('[data-overview="memory"]'));
     check("overview: a server without swap says so", page.text('[data-overview="swap"]').trim() === "No swap", page.text('[data-overview="swap"]'));
     check("overview: an unknown load has no scale and no number", value("load-card") === "no data" && page.count('[data-overview="load"] [role="meter"]') === 0 && page.text('[data-overview="uptime"]') === "no data", page.text('[data-overview="load"]'));
+    server.overviewOf.s1 = { disks: [server.overview.disks[1], { ...server.overview.disks[0], mount: "/mnt/dead", space: null, silent: true }] };
+    await refresh();
+    check("overview: a silent file system is told in words beside the healthy one", page.text('[data-overview-disk="/mnt/dead"] [data-overview="disk-silent"]') === "Does not respond" && page.count('[data-overview-disk="/"]') === 1, page.text('[data-overview="disks"]'));
     server.overviewOf.s1 = { swap: null };
     await refresh();
     check("overview: swap that was not reported is told from no swap", page.text('[data-overview="swap"]').trim() === "Swap: no data", page.text('[data-overview="swap"]'));
@@ -1360,19 +1383,19 @@
     // Вопрос о ключе хоста над обзором: навигация закрыта, после ответа обзор на месте.
     server.next.get_overview = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:OVER" }; };
     await page.click('[data-overview="refresh"]');
-    await until(() => page.count('[data-action="reject-host-key"]') === 1, "the host key question over the overview");
+    await until(() => page.count(refuse) === 1, "the host key question over the overview");
     await page.click('[data-section="files"]');
     await page.click(tab("s2"));
-    check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count(".screen[inert]") === 1 && server.argsOf("list_remote_folder").length === 0);
-    await page.click('[data-action="trust-host-key"]');
-    await until(() => page.count(".screen[inert]") === 0 && server.busy() === 0, "the reading after the answer");
+    check("overview: a question over the overview blocks navigation", page.count(`${tab("s1")}.active`) === 1 && page.count('[data-overview="cpu"]') === 1 && page.count("dialog[open]") === 1 && server.argsOf("list_remote_folder").length === 0);
+    await page.click(agree);
+    await until(() => page.count("dialog[open]") === 0 && server.busy() === 0, "the reading after the answer");
     await pause(100);
-    check("overview: after the answer the overview is still there and reports no failure", page.count('[data-overview="cpu"]') === 1 && page.count('[data-overview="stale"]') === 0 && page.count(".screen[inert]") === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
+    check("overview: after the answer the overview is still there and reports no failure", page.count('[data-overview="cpu"]') === 1 && page.count('[data-overview="stale"]') === 0 && page.count("dialog[open]") === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 1);
 
-    // В старый раздел и обратно: подключение и история на месте, а пока обзора нет на экране, он не читается.
+    // В другой раздел и обратно: подключение и история на месте, а пока обзора нет на экране, он не читается.
     const connects = server.argsOf("connect_server").length;
     await page.click('[data-overview="open-ports"]');
-    await until(() => page.count('[data-section="sockets"][aria-selected=true]') === 1 && server.argsOf("get_ports").length === 1, "the ports section");
+    await until(() => page.count('[data-section="sockets"][aria-selected=true]') === 1 && server.argsOf("read_sockets").length === 1, "the ports section");
     check("overview: the link to the ports opens the section through the shell", page.count(".overview") === 0);
     const away = reads();
     await pause(5600);
@@ -1436,13 +1459,13 @@
       server.next.get_overview = () => { throw error; };
       await page.click('[data-overview="refresh"]');
       if (!reason) {
-        await until(() => page.count('[data-action="reject-host-key"]') === 1, "the question about the changed key");
-        await page.click('[data-action="reject-host-key"]');
+        await until(() => page.count(refuse) === 1, "the question about the changed key");
+        await page.click(refuse);
       }
       await until(() => page.count('[data-shell="connect"]') === 1, `the connect card after ${what}`);
       const [asked, logins] = [reads(), server.argsOf("connect_server").length];
       await pause(5600);
-      check(`overview: ${what} is not tried again until the user asks`, reads() === asked && server.argsOf("connect_server").length === logins && page.count('[data-action="reject-host-key"]') === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 0, `${reads() - asked} readings`);
+      check(`overview: ${what} is not tried again until the user asks`, reads() === asked && server.argsOf("connect_server").length === logins && page.count(refuse) === 0 && page.count(`${tab("s1")} .status-dot.connected`) === 0, `${reads() - asked} readings`);
       if (reason) check("overview: the connect card says why the session ended", page.text('[data-shell="connect-failure"] strong') === reason, page.text('[data-shell="connect-failure"]'));
       await page.click('[data-shell="connect"]');
       await until(() => page.count('[data-overview="cpu"]') === 1 && server.busy() === 0, "the overview after connecting again");
@@ -1502,6 +1525,16 @@
     check("files: the hidden entries are shown on request", names().includes(".cache") && names().includes(".profile") && page.count(at("hidden-count")) === 0 && reads().at(-1).request.showHidden === true, names().join(" "));
     await page.click(at("hidden"));
     await calm();
+
+    // Записи, чьих имён система не принимает, посчитаны, а не пропущены молча.
+    page.fake.unnamed = 2;
+    await page.click(at("hidden"));
+    await calm();
+    check("files: entries with names that do not fit this system are counted", page.text(at("unnamed")).includes("2 entries are not shown"), page.text(at("unnamed")));
+    page.fake.unnamed = 0;
+    await page.click(at("hidden"));
+    await calm();
+    check("files: nothing is said when every name fits", page.count(at("unnamed")) === 0);
 
     await page.click('[data-files-sort="size"]');
     await calm();
@@ -1565,8 +1598,9 @@
     check("files: a drop on a folder that was not read uploads nothing", server.argsOf("upload_path").length === 0 && server.busy() === 0);
     server.release("upload_path");
     await page.click(at("open-terminal"));
-    await until(() => page.attr("[data-section][aria-selected=true]", "data-section") === "terminal", "the terminal section");
-    check("files: the terminal is offered where the rights end", page.count("[data-files-server]") === 0);
+    await until(() => page.count('[data-dock-kind="terminal"]') === 1, "the terminal in the panel");
+    check("files: the terminal is offered where the rights end, and the files stay", page.count("[data-files-server]") === 1);
+    await page.click('[data-section="cron"]');
     server.emit("tauri://drag-drop", { paths: ["/local/elsewhere.bin"] });
     await pause(120);
     check("files: a drop outside the files screen uploads nothing", server.argsOf("upload_path").length === 0);
@@ -1664,6 +1698,12 @@
     await until(() => page.count(at("notice")) === 1 && server.busy() === 0, "the outcome of the deletion");
     check("files: a deletion that stopped says how far it got and where", noticeText().includes("1 of 3") && noticeText().includes("/srv/Beta") && noticeText().includes("may be partly deleted") && page.attr(at("notice"), "role") === "alert" && page.count(row("alpha")) === 0 && page.count(row("Beta")) === 1, noticeText());
     check("files: what was deleted leaves the selection, the rest stays selected", page.text(at("selected")) === "Entries selected: 2", page.text(at("selected")));
+    // Имя, которое система приложения не передаст точно: действие не начато, и путь назван.
+    server.next.delete_remote_paths = () => ({ done: 0, total: 2, skipped: [], stopped: server.fileFailure("unsupportedName", "/srv/a\\b", "") });
+    await page.click('[data-files-action="delete"]');
+    await page.click('[data-shell="confirm-yes"]');
+    await until(() => noticeText().includes("a\\b") && server.busy() === 0, "the refusal of a name that does not fit");
+    check("files: a name that does not fit this system is refused before the action, with its path", noticeText().includes("does not fit the system the app runs on") && noticeText().includes("was not started") && page.attr(at("notice"), "role") === "alert", noticeText());
     await page.click('[data-shell="operations"]');
     check("files: the list of operations does not call a partial deletion a success", page.texts("[data-result]").some((line) => line.includes("1 of 3")), page.texts("[data-result]").join(" | "));
     await page.click('[data-shell="clear-results"]');
@@ -1724,7 +1764,7 @@
     const many = server.argsOf("download_path").slice(one.length).map((args) => `${args.remotePath}>${args.localPath}`).sort();
     check("files: a closed 'save as' window downloads nothing", cancelled === 0);
     check("files: one file is saved where the user said", one.length === 1 && one[0].remotePath === "/srv/notes.txt" && one[0].localPath === "/local/saved.txt", JSON.stringify(one));
-    check("files: several entries go into one local folder, a folder as itself", many.join(" ") === "/srv/Beta>/local/dl /srv/notes.txt>/local/dl/notes.txt", many.join(" "));
+    check("files: several entries go into one local folder, where the backend names them", many.join(" ") === "/srv/Beta>/local/dl /srv/notes.txt>/local/dl" && one[0].intoFolder === false && server.argsOf("download_path").slice(one.length).every(({ intoFolder }) => intoFolder), many.join(" "));
     server.picked = null;
 
     // Две вкладки: у каждого сервера своя папка, выбор и порядок.
@@ -1879,6 +1919,10 @@
     check("services: what a stopped service has not is 'no data', not zero", ["pid", "memory", "tasks", "autostart"].every((key) => fact(key) === "no data"), ["pid", "memory", "tasks", "autostart"].map(fact).join("|"));
     await pick("odd");
     check("services: the open details follow the chosen service", page.text(`${at("details")} h2`).trim() === "odd.service" && fact("pid") === "4242" && fact("memory").includes("36") && fact("command") === "/usr/sbin/odd -D" && page.text(at("journal")).includes("Started odd.service"), page.text(at("details")));
+    await page.click(at("follow-journal"));
+    await until(() => server.argsOf("start_log_stream").length === 1, "the followed journal");
+    check("services: the journal of a service is followed in the panel, and the details stay", JSON.stringify(server.argsOf("start_log_stream")[0].request.log.source) === '{"kind":"service","name":"odd.service"}' && page.count(at("details")) === 1 && page.count("[data-dock-tab]") === 1);
+    await page.click("[data-dock-tab] .close");
     server.profiles["odd.service"] = { journal: null };
     server.profiles["tty.service"] = { journal: [], result: "exit-code", exitStatus: 3 };
     await pick("tty");
@@ -2237,12 +2281,15 @@
     const room = page.rect(`${row("job")} ${at("state")}`);
     check("containers: the longest state is not cut", cell("job", "state") === "остановлен, код 7, не хватило памяти" && longest.right <= room.right, `${longest.right} ${room.right}`);
 
-    // Слежение за журналом и терминал открываются в старых разделах.
+    // Слежение за журналом и терминал открываются в нижней панели, а список остаётся.
     await pick("db");
     await page.click(at("open-logs"));
     await until(() => server.argsOf("start_log_stream").length === 1, "the followed log");
-    check("containers: following a log opens the logs on this container", server.argsOf("start_log_stream")[0].request.logs.container === "db" && page.value('[data-field="log-container"]') === "db", JSON.stringify(server.argsOf("start_log_stream")[0]));
-    await go("containers");
+    check("containers: following a log opens it in the panel, and the list stays", JSON.stringify(server.argsOf("start_log_stream")[0].request.log.source) === '{"kind":"container","name":"db"}' && page.text("[data-dock-tab][aria-selected=true] .title") === "db" && page.count(at("table")) === 1, JSON.stringify(server.argsOf("start_log_stream")[0]));
+    await pick("db");
+    await page.click(at("open-logs"));
+    await pause(150);
+    check("containers: the same log is not opened twice", page.count("[data-dock-tab]") === 1 && server.argsOf("start_log_stream").length === 1);
     server.next.container_exec = () => { throw server.containerFailure("noShell", "db"); };
     await pick("db");
     await page.click(at("open-terminal"));
@@ -2476,17 +2523,15 @@
     await go("compose");
     await page.click(at("open-logs"));
     await until(() => server.argsOf("start_log_stream").length === 1, "the followed log");
-    const followed = server.argsOf("start_log_stream")[0].request.logs;
-    check("compose: following a project opens the logs of all its services by its name", followed.source === "compose" && followed.composeProject === "staging" && followed.service === undefined && page.text(".log-head h2") === "staging", JSON.stringify(followed));
-    await go("compose");
+    const followed = JSON.stringify(server.argsOf("start_log_stream")[0].request.log.source);
+    check("compose: following a project opens the logs of all its services by its name", followed === '{"kind":"compose","project":"staging","service":null}' && page.text("[data-dock-tab][aria-selected=true] .title") === "staging", followed);
     await page.click(service("web"));
     await page.click('[data-compose-service-action="start"]');
     await until(() => page.count('[data-compose-service-action="terminal"]') === 1, "the running service");
     await calm();
     await page.click('[data-compose-service-action="logs"]');
     await until(() => server.argsOf("start_log_stream").length === 2, "the log of the service");
-    check("compose: the log of a service follows only it", server.argsOf("start_log_stream")[1].request.logs.service === "web" && page.value('[data-field="log-service"]') === "web", JSON.stringify(server.argsOf("start_log_stream")[1].request.logs));
-    await go("compose");
+    check("compose: the log of a service follows only it", server.argsOf("start_log_stream")[1].request.log.source.service === "web" && page.text("[data-dock-tab][aria-selected=true] .title") === "staging / web", JSON.stringify(server.argsOf("start_log_stream")[1].request.log));
     server.next.container_exec = () => { throw server.containerFailure("noShell", "staging-web-1"); };
     await page.click('[data-compose-service-action="terminal"]');
     await until(() => page.count(at("notice")) === 1, "the refused terminal");
@@ -3451,8 +3496,2001 @@
     page.close();
   }
 
+  /**
+   * Пакеты: списки и поиск, план до согласия, отказы, занятый сервер, работа,
+   * которой приложение не дождалось, и чьи это данные.
+   */
+  async function packagesScenarios() {
+    const page = await openFrame("packages", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-packages="${name}"]`;
+    const row = (name) => `[data-packages-row="${name}"]`;
+    const cell = (name, what) => page.text(`${row(name)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const shown = () => page.texts(`[data-packages-row] ${at("name")} .text`).join();
+    const said = () => page.text(at("notice"));
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const tab = (kind) => page.click(`[data-packages-tab="${kind}"]`);
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); await calm(); };
+    const act = async (name, kind) => { await pick(name); await page.click(`[data-packages-change="${kind}"]`); await calm(); };
+    const planOpen = () => page.count(at("plan")) === 1;
+    const planned = (kind) => page.texts(`[data-packages-plan="${kind}"] .name`).join();
+    const plan = () => page.text(at("plan")).replace(/\s+/g, " ");
+    const mainAnswer = () => page.attr(`${at("plan")} .primary`, "data-packages");
+    const accept = async () => { await page.click(at("accept")); await calm(); };
+    const disabled = (name) => page.attr(at(name), "disabled") !== null;
+    const args = (command) => server.argsOf(command);
+
+    // Первое чтение не удалось: это не «пакетов нет».
+    server.next.read_packages = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("packages: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the packages");
+    await calm();
+
+    // Списки.
+    check("packages: updates come first, security ones on top", shown() === "libssl3,curl,mysql-server,nginx" && cell("libssl3", "security") === "security", shown());
+    check("packages: the summary counts the updates and dates the lists", page.text(at("headline")).includes("4 updates are available, security updates among them: 1") && page.text(at("headline")).includes("APT") && page.text(at("lists")).includes("2026"), page.text(at("headline")));
+    check("packages: both versions are in the row", cell("curl", "version") === "1.0" && cell("curl", "upgrade") === "8.1");
+    await tab("installed");
+    check("packages: all installed packages are listed and the text of the server is not markup", shown().split(",").length === 7 && cell("bash", "description").includes("<b>of</b>") && page.count(`${row("bash")} b`) === 0, shown());
+    const reads = args("read_packages").length;
+    await page.fill(at("search"), "server web");
+    const found = shown();
+    await page.fill(at("search"), "zzz");
+    check("packages: a search looks at descriptions, names an empty query and asks the server nothing", found === "nginx" && page.text(at("empty")).includes("“zzz”") && args("read_packages").length === reads, found);
+    await page.fill(at("search"), "");
+
+    // Поиск в репозиториях спрашивает сервер, но не на каждую букву.
+    await tab("repositories");
+    check("packages: the search in repositories says what to type", page.text(at("empty")).includes("two letters"), page.text(at("empty")));
+    for (const text of ["n", "ng", "ngi"]) await page.fill(at("search"), text);
+    await until(() => shown() !== "", "the found packages");
+    check("packages: the server is asked once after the typing stops", args("search_packages").map(({ query }) => query).join() === "ngi" && shown() === "nginx,nginx-doc", JSON.stringify(args("search_packages")));
+    check("packages: what is installed already is marked", cell("nginx", "installed") === "installed" && page.count(`${row("nginx-doc")} ${at("installed")}`) === 0);
+    await page.fill(at("search"), "jq");
+    await until(() => shown() === "jq", "the other package");
+    await pick("jq");
+    check("packages: the details come from the server and the site is plain text", page.text('[data-packages-fact="homepage"]') === "https://example.com/jq" && page.count(`${at("facts")} a`) === 0 && page.text('[data-packages-fact="description"]') === "All about jq", page.text(at("facts")));
+
+    // С экрана ушли посреди поиска и чтения сведений: по возвращении то и
+    // другое повторяется, а не выдаётся за «ничего не нашлось».
+    server.hold("search_packages");
+    server.hold("read_package");
+    await page.fill(at("search"), "ngi");
+    await page.click(at("clear"));
+    await page.click(row("jq"));
+    check("packages: a search that has not been answered is not an empty one", !page.text("#app").includes("Nothing matches"), page.text(at("empty")));
+    await page.click('[data-section="overview"]');
+    server.release("search_packages");
+    server.release("read_package");
+    await calm();
+    await page.click('[data-section="packages"]');
+    await until(() => shown() === "nginx,nginx-doc", "the repeated search");
+    await calm();
+    check("packages: leaving in the middle of a search does not lose it", args("search_packages").at(-1).query === "ngi" && page.text(at("empty")) === "", shown());
+    await page.fill(at("search"), "jq");
+    await until(() => shown() === "jq", "the package again");
+    await calm();
+    check("packages: the details are read again as well", page.text(at("selected")) === "jq" && page.count(at("details-reading")) === 0 && page.text('[data-packages-fact="description"]') === "All about jq", page.text(at("selection")));
+
+    // Установка: план, согласие, исход.
+    await act("jq", "install");
+    check("packages: nothing is installed before the plan is agreed to", planOpen() && planned("installs") === "jq" && args("run_package_change").length === 0 && mainAnswer() === "accept", plan());
+    check("packages: the plan says how much to download and that the work cannot be stopped", plan().includes("2 KB will be downloaded") && plan().includes("cannot be stopped"), plan());
+    await page.click(at("decline"));
+    check("packages: a refusal sends nothing", !planOpen() && args("run_package_change").length === 0);
+    await act("jq", "install");
+    await accept();
+    check("packages: the package is installed once with the shown plan", args("run_package_change").length === 1 && args("run_package_change")[0].lines.join() === "jq null 1.0" && said().includes("jq is installed"), JSON.stringify(args("run_package_change")));
+
+    // Удаление забирает других: об этом сказано, и главная кнопка — отказ.
+    await tab("installed");
+    await act("libssl3", "remove");
+    check("packages: everyone who goes along is named", planned("removals") === "curl,libssl3,nginx" && page.count(at("others")) === 1 && page.texts('[data-packages-plan="removals"] .marked .name').join() === "curl,nginx", plan());
+    check("packages: the main answer to such a plan is a refusal", mainAnswer() === "decline", mainAnswer());
+    await page.click(at("decline"));
+    await act("shop", "remove");
+    check("packages: a removal that takes nobody else is an ordinary question", planned("removals") === "shop" && page.count(at("others")) === 0 && mainAnswer() === "accept", plan());
+    await accept();
+    check("packages: the removed package leaves the list and the choice", !shown().includes("shop") && page.count(at("selection")) === 0 && said().includes("shop is removed"), said());
+
+    // Доступ к серверу.
+    await act("openssh-server", "remove");
+    check("packages: the SSH server is not removed and it is said why", !planOpen() && said().includes("openssh-server") && said().includes("the app refuses") && shown().includes("openssh-server"), said());
+    await pick("mysql-server");
+    check("packages: a held package offers no update and says who holds it", page.count('[data-packages-change="upgrade"]') === 0 && page.count('[data-packages-change="remove"]') === 1 && page.text(at("held-note")).includes("administrator"), page.text(at("held-note")));
+
+    // План устарел, пока пользователь решал.
+    await act("curl", "upgrade");
+    check("packages: an update of one package shows both versions", planned("upgrades") === "curl" && plan().includes("1.0 → 8.1") && plan().includes("Settings you have edited will stay"), plan());
+    server.packages.packages.find(({ name }) => name === "curl").upgrade.version = "8.2";
+    await accept();
+    await until(planOpen, "the new plan");
+    check("packages: another plan stops the change and is asked about anew", page.count(at("plan-changed")) === 1 && plan().includes("1.0 → 8.2") && server.packages.packages.find(({ name }) => name === "curl").version === "1.0", plan());
+    server.next.run_package_change = ({ change }) => { server.applyPlan(server.packagePlan(change)); return { status: "done", newSettings: ["/etc/curl/curlrc.dpkg-dist"] }; };
+    await accept();
+    check("packages: the new settings files are named", said().includes("curl is updated") && said().includes("/etc/curl/curlrc.dpkg-dist"), said());
+
+    // Обновить всё; часть остаётся.
+    await page.click(at("upgrade-all"));
+    await calm();
+    check("packages: an update of everything names what stays", planned("upgrades") === "libssl3,nginx" && page.text(at("staying")).includes("mysql-server (held)"), plan());
+    server.next.run_package_change = () => ({ status: "partly", remaining: ["nginx"], detail: "dpkg: <i>error</i>", newSettings: [] });
+    await accept();
+    check("packages: an incomplete update is not called a success", page.attr(at("notice"), "role") === "alert" && said().includes("Left: nginx") && said().includes("<i>error</i>") && page.count(`${at("notice")} i`) === 0, said());
+
+    // Прерванная установка.
+    Object.assign(server.packages, { interrupted: true, unfinished: ["nginx"] });
+    await refresh();
+    check("packages: a cut installation is told and stops the update of everything", page.text(at("broken")).includes("cut short") && page.text(at("broken")).includes("nginx") && disabled("upgrade-all"), page.text(at("broken")));
+    await page.click(at("finish"));
+    await calm();
+    check("packages: it is finished only after a question", planOpen() && plan().includes("Nothing will be removed") && args("run_package_change").at(-1).change.kind === "upgradeAll", plan());
+    await accept();
+    check("packages: and the warning goes away", page.count(at("broken")) === 0 && said().includes("installation is finished"), said());
+
+    // Занят ли менеджер, не видно: сломанное названо, но не объявлено брошенным.
+    Object.assign(server.packages, { work: { status: "unknown" }, unfinished: ["nginx"] });
+    await refresh();
+    check("packages: a cut installation may still be going on when nobody can tell", page.text(at("broken")).includes("or is still going on") && page.text(at("broken")).includes("nginx") && page.count(at("work")) === 1, page.text(at("broken")));
+    Object.assign(server.packages, { work: { status: "idle" }, manager: "apk" });
+    const { version: kept } = server.packages.packages.find(({ name }) => name === "nginx");
+    server.next.plan_package_change = () => ({ installs: [], upgrades: [{ name: "nginx", from: kept, to: kept, security: null }], removals: [], staying: [], approximate: false, accessUnknown: false, downloadBytes: null, lines: ["again"] });
+    server.next.run_package_change = () => { server.packages.unfinished = []; return { status: "done", newSettings: [] }; };
+    await refresh();
+    await page.click(at("finish"));
+    await calm();
+    check("packages: a package installed again is not called an update", planned("reinstalls") === "nginx" && planned("upgrades") === "" && !plan().includes("→"), plan());
+    await accept();
+    check("packages: what apk does not repeat is told", said().includes("does not repeat") && said().includes("nginx") && !said().includes("is finished"), said());
+    server.packages.manager = "apt";
+
+    // Занятый сервер, репозитории и перезагрузка.
+    server.packages.work = { status: "busy", program: "unattended-upgr" };
+    server.packages.reboot = { state: "needed", running: "6.1.0-9-amd64", reason: { kind: "flag", packages: ["libc6"] } };
+    await refresh();
+    await tab("installed");
+    await pick("nginx");
+    check("packages: who works with packages is named and changes wait", page.text(at("work")).includes("unattended-upgr") && disabled("upgrade-all") && disabled("refresh-lists") && page.attr('[data-packages-change="remove"]', "disabled") !== null, page.text(at("work")));
+    check("packages: a needed reboot is told with who asks for it", page.text(at("reboot")).includes("reboot is needed") && page.text(at("reboot")).includes("libc6") && page.count(at("to-maintenance")) === 1, page.text(at("reboot")));
+    server.packages.work = { status: "idle" };
+    Object.assign(server.packages, { upgradesKnown: false, listsUpdatedAt: null, packages: server.packages.packages.map((item) => ({ ...item, upgrade: null })) });
+    await refresh();
+    await tab("upgrades");
+    check("packages: unknown updates are not called no updates", page.text(at("headline")).includes("not known") && page.text(at("empty")).includes("did not say") && page.text(at("lists")).includes("never"), `${page.text(at("headline"))} ${page.text(at("empty"))}`);
+    server.next.refresh_package_lists = () => ({ complete: false, detail: "E: 127.0.0.1:9 unreachable" });
+    await page.click(at("refresh-lists"));
+    await calm();
+    check("packages: a partial refresh of the lists is not a success", page.attr(at("notice"), "role") === "alert" && said().includes("Not all repository lists") && said().includes("127.0.0.1:9"), said());
+    await page.click(at("refresh-lists"));
+    await calm();
+    check("packages: a full one is", page.text(at("headline")).includes("No updates") && said().includes("lists are refreshed"), said());
+
+    // Приложение не дождалось: исход узнаётся, когда сервер освободится.
+    await tab("repositories");
+    await page.fill(at("search"), "exim");
+    await until(() => shown() === "exim4", "the mail server");
+    await act("exim4", "install");
+    server.next.run_package_change = () => { server.packages.work = { status: "busy", program: "apt-get" }; return { status: "continues" }; };
+    await accept();
+    check("packages: work that goes on without the app is not called a failure", page.text(at("work")).includes("Installing exim4: the server is still working") && said() === "" && disabled("refresh-lists"), `${page.text(at("work"))} ${said()}`);
+    server.packages.work = { status: "idle" };
+    server.applyPlan(server.packagePlan({ kind: "install", name: "exim4" }));
+    await refresh();
+    check("packages: its outcome is told when the server is free", page.count(at("work")) === 0 && said().includes("exim4 is installed") && args("run_package_change").filter(({ change }) => change.name === "exim4").length === 1, said());
+
+    // Две вкладки: исход одного сервера не показан под именем другого.
+    await tab("installed");
+    await act("nginx", "remove");
+    server.hold("run_package_change");
+    server.next.run_package_change = () => ({ status: "unknown", detail: "connection reset" });
+    await page.click(at("accept"));
+    await pause(60);
+    check("packages: nothing else can be started meanwhile", disabled("refresh-lists") && page.attr('[data-packages-change="remove"]', "disabled") !== null);
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("run_package_change");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-packages-server="s2"]') === 1 && page.count(at("headline")) === 1, "the packages of the second server");
+    await calm();
+    check("packages: the second server starts afresh and says nothing about the first", page.attr('[data-packages-tab="upgrades"]', "aria-pressed") === "true" && page.count(at("selection")) === 0 && said() === "", said());
+    if (page.count('[data-shell="operation-list"]') === 0) await page.click('[data-shell="operations"]');
+    const elsewhere = page.texts("[data-result]").join(" ");
+    check("packages: the outcome of the first server is kept with its name", elsewhere.includes("Removing nginx: the outcome is unknown"), elsewhere.slice(0, 120));
+    page.close();
+  }
+
+  /**
+   * Порты и соединения: слова об адресах, чей порт, программы без root и с ним,
+   * клиенты, переходы, закрывшийся порт и чьи это данные.
+   */
+  async function socketsScenarios() {
+    const page = await openFrame("sockets", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-sockets="${name}"]`;
+    const row = (port) => `[data-sockets-row="${port}"]`;
+    const cell = (port, what) => page.text(`${row(port)} ${at(what)}`).replace(/\s+/g, " ").trim();
+    const fact = (name) => page.text(`[data-sockets-fact="${name}"]`);
+    const shown = () => page.texts(`[data-sockets-row] ${at("name")} .text`).join();
+    const calm = async () => { await until(() => server.busy() === 0, "the server to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const pick = async (port) => { if (page.text(at("selected")) !== port) await page.click(row(port)); };
+    const asks = () => server.argsOf("read_socket_owners").length;
+    const socketRemoved = (port) => { server.sockets.listeners = server.sockets.listeners.filter((listener) => listener.port !== port); };
+
+    // Первое чтение не удалось: это не «портов нет».
+    server.next.read_sockets = () => { throw { kind: "message", message: "<b>socket</b> closed" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("sockets: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>socket</b>") && page.count(`${at("failed")} b`) === 0 && page.count(at("empty")) === 0, page.text(at("failed")));
+    server.hold("read_socket_owners");
+    await page.click(at("retry"));
+    await until(() => page.count(at("table")) === 1, "the ports");
+    await pause(60);
+    check("sockets: the ports are shown before the programs are known", cell("80 TCP", "program") === "nginx.service" && cell("5432 TCP", "program") === "reading…", cell("5432 TCP", "program"));
+    server.release("read_socket_owners");
+    await calm();
+
+    // Кто ждёт и на каких адресах.
+    check("sockets: a port on two addresses is one row and nothing is lost", shown() === "22 TCP,80 TCP,5432 TCP,5353 UDP,7777 TCP,8080 TCP,9000 TCP", shown());
+    check("sockets: the summary counts the ports and mentions the firewall", page.text(at("headline")).includes("7 ports are open") && page.text(at("headline")).includes("6 wait not only") && page.text(at("firewall-note")).includes("firewall"), page.text(at("headline")));
+    check("sockets: both directions are counted in full", page.text(at("totals")).includes("1,202 to the server, 7 from it"), page.text(at("totals")));
+    check("sockets: the addresses are told in words", cell("22 TCP", "scope") === "All addresses" && cell("80 TCP", "scope") === "All IPv4 addresses" && cell("5432 TCP", "scope") === "Only the server itself", cell("80 TCP", "scope"));
+    check("sockets: what is not known about IPv4 is not denied", cell("7777 TCP", "scope") === "All IPv6 addresses, perhaps IPv4 too", cell("7777 TCP", "scope"));
+    const long = "fd12:3456:789a:bcde:f012:3456:789a:bcde";
+    check("sockets: a long address is whole", cell("9000 TCP", "scope") === long, cell("9000 TCP", "scope"));
+    check("sockets: a strange program name is plain text", cell("9000 TCP", "program") === '<b>my</b> "odd) app' && page.count(`${row("9000 TCP")} b`) === 0, cell("9000 TCP", "program"));
+    check("sockets: the port of the app and the port of a container are marked", page.count(`${row("22 TCP")} ${at("own")}`) === 1 && page.count(at("own")) === 1 && page.count(`${row("8080 TCP")} ${at("container")}`) === 1);
+    check("sockets: a program the server did not name is not left empty", cell("5353 UDP", "program") === "the server did not say" && cell("5353 UDP", "owner") === "110", cell("5353 UDP", "program"));
+
+    // Сведения о порте.
+    await pick("80 TCP");
+    check("sockets: the details name the program, its processes and the unit", fact("program").includes("nginx (3 processes)") && fact("unit") === "nginx.service", fact("program"));
+    check("sockets: the connections are complete and the closing ones are apart", fact("connections") === "1,200 active, 3 opening; from 300 addresses", fact("connections"));
+    check("sockets: the busiest address is first and the rest is counted", page.attr("[data-sockets-peer]", "data-sockets-peer") === "198.51.100.20" && page.text(at("rest")).startsWith("403 more"), page.text(at("rest")));
+    await pick("22 TCP");
+    check("sockets: the port of the app says so", page.text(at("own-note")).includes("connected through this port") && fact("addresses") === "0.0.0.0, ::" && fact("connections").includes("1 closing"), fact("connections"));
+    await pick("7777 TCP");
+    check("sockets: a socket of systemd is not called a service", fact("unit").includes("late.socket: systemd waits") && page.count(at("open-service")) === 0, fact("unit"));
+    await pick("5432 TCP");
+    check("sockets: a port of the server itself is told so", fact("scope").includes("cannot be reached from the network") && fact("connections") === "none", fact("scope"));
+
+    // Поиск и отбор сервер не спрашивают.
+    const reads = server.argsOf("read_sockets").length;
+    await page.fill(at("search"), "80");
+    check("sockets: the exact port comes first", shown() === "80 TCP,8080 TCP", shown());
+    await page.fill(at("search"), "zzz");
+    check("sockets: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+    await page.click(at("wide-only"));
+    check("sockets: the ports of the server itself can be left out", !shown().includes("5432") && shown().split(",").length === 6 && server.argsOf("read_sockets").length === reads, shown());
+    await page.click(at("wide-only"));
+
+    // Исходящие — отдельным списком.
+    await page.click('[data-sockets-tab="outgoing"]');
+    check("sockets: outgoing connections are apart, with what is not listed", page.texts("[data-sockets-peer] code").join() === "10.0.0.3:5432,[fd00::53]:53" && page.text(at("rest")).startsWith("2 more"), page.text(at("rest")));
+    await page.fill(at("search"), ":53");
+    check("sockets: the search of the other list is its own", page.texts("[data-sockets-peer] code").join() === "[fd00::53]:53", page.texts("[data-sockets-peer] code").join());
+    await page.click('[data-sockets-tab="ports"]');
+    check("sockets: and does not touch the ports", page.value(at("search")) === "" && shown().split(",").length === 7, shown());
+
+    // Root спрашивается о новом порте, а не каждый раз; закрывшийся порт назван.
+    const before = asks();
+    await page.wake();
+    await calm();
+    await page.wake();
+    await calm();
+    check("sockets: root is not asked again while the ports are the same", asks() === before && server.argsOf("read_sockets").length > reads, `${asks() - before}`);
+    server.sockets.listeners.push(server.listener("0.0.0.0", 8000));
+    server.socketOwners.programs.push({ socket: "tcp 0.0.0.0 8000", name: "python3", pids: [900], unit: null, container: null });
+    await page.wake();
+    await until(() => cell("8000 TCP", "program") === "python3", "the program of the new port");
+    check("sockets: a new port appears by itself with its program", asks() === before + 1, `${asks() - before}`);
+    await pick("8000 TCP");
+    socketRemoved(8000);
+    await page.wake();
+    await until(() => page.count(at("closed")) === 1, "the closed port");
+    check("sockets: a port that closed is called closed and shows no old connections", page.text(at("closed")).includes("Port 8000 TCP is no longer open") && page.count(at("selection")) === 0, page.text(at("closed")));
+    await page.click(at("clear"));
+
+    // Сбой обновления: показанное остаётся.
+    server.next.read_sockets = () => { throw { kind: "message", message: "timed out" }; };
+    await refresh();
+    check("sockets: a failed refresh keeps the ports and says when they were read", page.count(at("stale")) === 1 && shown().split(",").length === 7, page.text(at("stale")));
+
+    // Отказ sudo: порты на месте, причина названа, сам не повторяется.
+    server.socketOwners = { status: "unknown", reason: "passwordRejected", detail: "" };
+    await refresh();
+    check("sockets: without root the ports stay and the reason is told", page.text(at("gap")).includes("sudo did not accept") && cell("5432 TCP", "program") === "only root can see it" && cell("80 TCP", "program") === "nginx.service", page.text(at("gap")));
+    const refused = asks();
+    server.socketOwners = { status: "read", programs: [] };
+    server.next.read_socket_owners = () => { throw { kind: "message", message: "broken pipe" }; };
+    await page.click(at("gap-again"));
+    await calm();
+    check("sockets: a failed reading is not called a lack of rights", page.text(at("gap")).includes("broken pipe") && cell("5432 TCP", "program") === "not read", cell("5432 TCP", "program"));
+    server.sockets.listeners.push(server.listener("0.0.0.0", 8001));
+    await page.wake();
+    await calm();
+    check("sockets: a sudo that did not work is not repeated by itself", asks() === refused + 1 && shown().includes("8001"), `${asks() - refused}`);
+    server.sockets.listeners.at(-1).unit = { name: "web.service", user: true };
+    server.socketOwners = { status: "read", programs: [{ socket: "tcp 0.0.0.0 8001", name: "python3", pids: [901], unit: null, container: null }] };
+    await page.click(at("gap-again"));
+    await calm();
+    check("sockets: the user can ask again", page.count(at("gap")) === 0 && cell("8001 TCP", "program") === "python3", cell("8001 TCP", "program"));
+
+    await refresh();
+    await pick("8001 TCP");
+    check("sockets: a service of a user is not looked for among the services of the system", fact("unit").includes("web.service: a service of the user") && page.count(at("open-service")) === 0, fact("unit"));
+
+    // Переходы: контейнер по порту, служба по имени, файрвол.
+    await pick("8080 TCP");
+    check("sockets: the port of a container says where it leads", fact("container") === "Docker, port 80 inside the container", fact("container"));
+    await page.click(at("open-container"));
+    await until(() => page.count("[data-containers-row]") > 0, "the containers");
+    await calm();
+    check("sockets: the container of the port is found by the port", page.count("[data-containers-row]") === 1 && page.text("[data-containers-row]").includes("shop-web-1"), String(page.count("[data-containers-row]")));
+    await page.click('[data-section="sockets"]');
+    await calm();
+    await pick("80 TCP");
+    await page.click(at("open-service"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    await calm();
+    check("sockets: the service is opened by its name", page.value('[data-services="search"]') === "nginx.service", page.value('[data-services="search"]'));
+    await page.click('[data-section="sockets"]');
+    await calm();
+    await page.click(at("open-firewall"));
+    check("sockets: the firewall is one step away", page.count('[data-section="firewall"][aria-selected=true]') === 1);
+    await page.click('[data-section="sockets"]');
+    await calm();
+    check("sockets: the choice is kept on return", page.text(at("selected")) === "80 TCP", page.text(at("selected")));
+
+    // Две вкладки: опоздавший ответ одного сервера не показан под именем другого.
+    server.hold("read_sockets");
+    server.next.read_sockets = () => ({ ...structuredClone(server.sockets), listeners: [server.listener("0.0.0.0", 6666)] });
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second server");
+    server.release("read_sockets");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-sockets-server="s2"]') === 1 && page.count(at("table")) === 1, "the ports of the second server");
+    await calm();
+    check("sockets: the second server starts afresh and shows only its own ports", !shown().includes("6666") && page.count(at("selection")) === 0 && page.value(at("search")) === "", shown());
+    page.close();
+  }
+
+  /**
+   * Туннели: состояние словами, причина сбоя, форма и её отказы, согласие на
+   * открытый порт, переход из портов, вопрос при закрытии вкладки и падение
+   * туннеля, пока экран не виден.
+   */
+  async function tunnelsScenarios() {
+    const page = await openFrame("tunnels", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-tunnels="${name}"]`;
+    const field = (name) => `[data-tunnels-field="${name}"]`;
+    const nameOf = { t1: "Database", t2: "<b>Proxy</b>", t3: "Preview" };
+    const row = (id) => `[data-tunnels-row="${nameOf[id]}"]`;
+    const fact = (name) => page.text(`[data-tunnels-fact="${name}"]`).replace(/\s+/g, " ").trim();
+    const names = () => page.texts("[data-tunnels-row] [data-tunnels=name]").join();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const pick = async (id) => { if (page.text(at("selected")) !== nameOf[id]) await page.click(row(id)); };
+    const sent = (command) => server.argsOf(command).length;
+    const yes = () => page.click('[data-shell="confirm-yes"]');
+    const no = () => page.click('[data-shell="confirm-no"]');
+
+    // Список из базы не прочитан: это не «туннелей нет».
+    server.next.get_tunnels = () => { throw { kind: "message", message: "<b>database</b> is locked" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("tunnels: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>database</b>") && page.count(at("none")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("t1")) === 1, "the tunnels");
+    await calm();
+    check("tunnels: a name is plain text and every tunnel is stopped", page.text(row("t2")).includes("<b>Proxy</b>") && page.count(`${row("t2")} b`) === 0 && [..."123"].every((id) => page.text(row(`t${id}`)).includes("stopped")), page.text(row("t2")));
+    check("tunnels: the way of each tunnel is seen in the list", page.text(row("t1")).includes("localhost:5432 → 127.0.0.1:5432") && page.text(row("t2")).includes("wherever the program asks"), page.text(row("t1")));
+
+    // Запуск: ход виден, готовность не раньше ответа.
+    await pick("t1");
+    check("tunnels: the address for programs is given", fact("use").startsWith("localhost:5432"), fact("use"));
+    server.hold("start_tunnel");
+    await page.click(at("start"));
+    server.setTunnel("t1", { status: "starting" });
+    await pause(60);
+    check("tunnels: a tunnel that starts is not called running", page.text(row("t1")).includes("starting") && page.count(at("stop")) === 1, page.text(row("t1")));
+    server.release("start_tunnel");
+    await calm();
+    check("tunnels: a running tunnel says since when", fact("state").startsWith("running, since") && fact("connections") === "0", fact("state"));
+    server.setTunnel("t1", server.runningTunnel({ connections: 3, lastRefusal: { at: 1798200060000, target: "127.0.0.1:5432", reason: "unreachable", detail: "" } }));
+    await pause(60);
+    check("tunnels: a closed target is told while the tunnel runs", fact("connections") === "3" && fact("refusal").includes("could not connect to 127.0.0.1:5432"), fact("refusal"));
+    server.setTunnel("t1", { status: "reconnecting", failure: server.tunnelFailure("lost"), retryAt: 1798200090000 });
+    await pause(60);
+    check("tunnels: a lost connection is not called running and names the next attempt", fact("state").includes("reconnecting, next attempt at") && fact("state").includes("is lost"), fact("state"));
+    server.setTunnel("t1", server.runningTunnel());
+
+    // Причина сбоя остаётся на виду; обратный туннель говорит, где слушает.
+    server.tunnelOutcomes.Preview = { status: "failed", failure: server.tunnelFailure("remoteRefused", { target: "0.0.0.0:8080", detail: "" }) };
+    await pick("t3");
+    check("tunnels: a tunnel on the server has no address for programs here", page.count('[data-tunnels-fact="use"]') === 0 && page.count(at("open")) === 1);
+    await page.click(at("start"));
+    await calm();
+    check("tunnels: the refusal of the server is told where the tunnel is", fact("state").includes("not working") && fact("state").includes("refused to listen on 0.0.0.0:8080") && page.count(at("start")) === 1, fact("state"));
+    server.tunnelOutcomes.Preview = server.runningTunnel({ listens: ["127.0.0.1"], narrowed: true });
+    await page.click(at("start"));
+    await calm();
+    check("tunnels: a port narrower than asked is not called open", fact("place").includes("only the server itself") && fact("place").includes("GatewayPorts") && page.count(at("open")) === 0, fact("place"));
+    server.setTunnel("t3", server.runningTunnel());
+    await pause(60);
+    check("tunnels: what is not known about the addresses is told so", fact("place").includes("could not be found out"), fact("place"));
+
+    // Поиск.
+    await page.fill(at("search"), "1080");
+    check("tunnels: the search looks at the ports", page.count("[data-tunnels-row]") === 1 && page.count(row("t2")) === 1);
+    await page.fill(at("search"), "zzz");
+    check("tunnels: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+
+    // Форма: отказ у своего поля, введённое на месте, закрытие спрашивает.
+    await page.click(at("add"));
+    check("tunnels: the form accepts only on this computer by default", page.value(field("bindHost")) === "localhost");
+    await page.click(at("save"));
+    await calm();
+    check("tunnels: a refusal stands at its field", page.text('[data-tunnels-error="name"]') === "Fill in this field." && page.attr(field("name"), "aria-invalid") === "true", page.text('[data-tunnels-error="name"]'));
+    await page.fill(field("name"), "Admin panel");
+    check("tunnels: a corrected field is no longer called wrong", page.text('[data-tunnels-error="name"]') === "");
+    await page.fill(field("bindPort"), "80a");
+    await page.click(at("save"));
+    await calm();
+    check("tunnels: a text is not a port", page.text('[data-tunnels-error="bind"]').includes("1 to 65535") && page.value(field("bindPort")) === "80a", page.text('[data-tunnels-error="bind"]'));
+    await page.fill(field("bindPort"), "5432");
+    check("tunnels: a port another tunnel has is mentioned at once", page.text(at("neighbour")).includes("“Database”"), page.text(at("neighbour")));
+    await page.click('[data-section="overview"]');
+    check("tunnels: the section does not change behind an open form", page.count(at("form")) === 1);
+    await page.click(at("cancel"));
+    check("tunnels: what was typed is not dropped without asking", page.count('[data-shell="confirm-no"]') === 1);
+    await no();
+    check("tunnels: and it is still there", page.value(field("name")) === "Admin panel");
+
+    // Порт для других компьютеров — только с согласия.
+    const saves = sent("save_tunnel");
+    await page.fill(field("bindPort"), "9000");
+    await page.fill(field("bindHost"), "0.0.0.0");
+    await page.fill(field("targetHost"), "10.0.0.5");
+    await page.fill(field("targetPort"), "443");
+    await page.click(at("save-start"));
+    await no();
+    await calm();
+    check("tunnels: without consent an open port is not saved", sent("save_tunnel") === saves && page.count(at("form")) === 1 && page.value(field("targetHost")) === "10.0.0.5");
+    await page.click(at("save-start"));
+    await yes();
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("tunnels: a saved tunnel is chosen and started", page.text(at("selected")) === "Admin panel" && fact("state").startsWith("running") && page.text(at("open")).includes("Other computers"), fact("state"));
+
+    // Прокси другим компьютерам не открывается вовсе.
+    await page.click(at("add"));
+    await page.click('[data-tunnels-kind="socks"]');
+    check("tunnels: a proxy has no target", page.count(field("targetHost")) === 0);
+    await page.fill(field("name"), "Open proxy");
+    await page.fill(field("bindHost"), "0.0.0.0");
+    await page.fill(field("bindPort"), "1081");
+    await page.click(at("save"));
+    await calm();
+    check("tunnels: a proxy is never opened to others", page.text('[data-tunnels-error="bind"]').includes("no password") && page.count('[data-shell="confirm-yes"]') === 0, page.text('[data-tunnels-error="bind"]'));
+    await page.click(at("cancel"));
+    await yes();
+
+    // Правка работающего туннеля запускает его заново.
+    await pick("t1");
+    await page.click(at("edit"));
+    check("tunnels: a running tunnel can only be saved with a restart", page.count(at("save")) === 0 && page.text(at("save-start")).includes("restart"), page.text(at("save-start")));
+    await page.fill(field("targetPort"), "5433");
+    const starts = sent("start_tunnel");
+    await page.click(at("save-start"));
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("tunnels: the change is in force", sent("start_tunnel") === starts + 1 && fact("target") === "127.0.0.1:5433", fact("target"));
+
+    // Туннель упал, пока пользователь занят другим.
+    await page.click('[data-section="sockets"]');
+    await until(() => page.count("[data-sockets-row]") > 0, "the ports");
+    await calm();
+    server.setTunnel("t3", { status: "failed", failure: server.tunnelFailure("needsUser") });
+    await pause(60);
+    if (page.count('[data-shell="operation-list"]') === 0) await page.click('[data-shell="operations"]');
+    check("tunnels: a tunnel that fell behind the user's back is reported", page.texts("[data-result]").join(" ").includes("“Preview” stopped"), page.texts("[data-result]").join(" "));
+    await page.click('[data-shell="close-operations"]');
+
+    // Туннель к порту сервера — из «Портов», для TCP.
+    await page.click('[data-sockets-row="53 UDP"]');
+    check("tunnels: a UDP port has no way into a tunnel", page.count('[data-sockets="open-tunnel"]') === 0);
+    await page.click('[data-sockets-row="80 TCP"]');
+    await page.click('[data-sockets="open-tunnel"]');
+    await until(() => page.count(at("form")) === 1, "the form of the new tunnel");
+    check("tunnels: the port of the server is already the target", page.value(field("targetHost")) === "127.0.0.1" && page.value(field("targetPort")) === "80" && page.value(field("bindPort")) === "8080", page.value(field("bindPort")));
+    await page.click(at("cancel"));
+    check("tunnels: nothing is created without consent", page.count(at("form")) === 0 && server.tunnels.length === 4, String(server.tunnels.length));
+
+    // Удаление и остановка.
+    await pick("t1");
+    await page.click(at("remove"));
+    await no();
+    check("tunnels: a refusal to delete changes nothing", server.tunnels.length === 4);
+    await page.click(at("stop"));
+    await calm();
+    check("tunnels: a stopped tunnel can be started again", fact("state") === "stopped" && page.count(at("start")) === 1, fact("state"));
+    server.next.delete_tunnel = () => { throw { kind: "message", message: "disk is full" }; };
+    await page.click(at("remove"));
+    await yes();
+    await calm();
+    check("tunnels: a failed deletion is told and the tunnel stays", page.text(at("notice")).includes("disk is full") && page.count(row("t1")) === 1, page.text(at("notice")));
+    await page.click(at("dismiss-notice"));
+    await page.click(at("remove"));
+    await yes();
+    await calm();
+    check("tunnels: a deleted tunnel is gone", page.count(row("t1")) === 0 && page.count(at("selection")) === 0, names());
+
+    // Закрытие вкладки остановит туннель, и об этом спрашивают.
+    await page.click('[data-tab="s1"] .close');
+    check("tunnels: closing the tab names the tunnels it would stop", page.text("[data-shell=confirm]").includes("Admin panel"), page.text("[data-shell=confirm]"));
+    await no();
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("none")) === 1, "the second server");
+    check("tunnels: the second server has its own tunnels", page.count("[data-tunnels-row]") === 0 && page.text(at("none")).includes("SOCKS5"));
+    page.close();
+  }
+
+  /**
+   * Сохранённые команды: список, вывод по ходу, каждый исход, остановка, согласие
+   * перед запуском, форма, терминал и чей это вывод.
+   */
+  async function commandsScenarios() {
+    const page = await openFrame("commands", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-commands="${name}"]`;
+    const field = (name) => `[data-commands-field="${name}"]`;
+    const row = (name) => `[data-commands-row="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const pick = async (name) => { if (page.text(at("selected")) !== name) await page.click(row(name)); };
+    const runs = () => server.argsOf("run_saved_command");
+    const yes = () => page.click('[data-shell="confirm-yes"]');
+    const no = () => page.click('[data-shell="confirm-no"]');
+    const outcome = () => flat(at("outcome"));
+
+    // Список из базы не прочитан: это не «команд нет».
+    server.next.get_saved_commands = () => { throw { kind: "message", message: "<b>database</b> is locked" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("commands: a failed reading is shown as it came and is not an empty list", page.text(at("failed")).includes("<b>database</b>") && page.count(at("none")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("Clean up")) === 1, "the commands");
+    await calm();
+    check("commands: a name is plain text, a shared command is told from its own", page.count(`${row("<b>Disk</b>")} b`) === 0 && flat(row("Clean up")).includes("All servers") && flat(row("<b>Disk</b>")).includes("This server only"), flat(row("Clean up")));
+    check("commands: only the first line stands in the list, and it says so", flat(row("Clean up")).includes("docker system prune -f …"), flat(row("Clean up")));
+
+    // Вывод по ходу.
+    await pick("<b>Disk</b>");
+    check("commands: the whole text is seen before a run, and nothing runs by itself", page.text(at("full-text")) === "df -h" && runs().length === 0 && page.text(at("run")).includes("Run on Test"), page.text(at("run")));
+    server.hold("run_saved_command");
+    await page.click(at("run"));
+    await until(() => runs().length === 1, "the command to start");
+    server.print("one <i>\n\u001b[31mtw");
+    server.print("o\u001b[0m\n10%\r20%");
+    await pause(60);
+    check("commands: the output is seen while the command runs, as plain text", page.text(at("output")) === "one <i>\ntwo\n20%" && page.count(`${at("output")} i`) === 0, JSON.stringify(page.text(at("output"))));
+    check("commands: a running command says so and can only be stopped", outcome().startsWith("Running for") && page.count(at("run")) === 0 && page.count(at("stop")) === 1 && flat(row("<b>Disk</b>")).includes("running"), outcome());
+    server.next.run_saved_command = undefined;
+    server.commandRuns["<b>Disk</b>"] = { output: "one <i>\ntwo\n20%\nlast\n", outcome: { status: "finished", exitCode: 3, background: 2 } };
+    delete server.next.run_saved_command;
+    server.release("run_saved_command");
+    await calm();
+    check("commands: a code is an outcome with its output, not a failure of the app", outcome().includes("Ended with code 3.") && outcome().includes("2 processes are still running") && page.text(at("output")).endsWith("last\n") && page.count(at("notice")) === 0, outcome());
+
+    // Остальные исходы.
+    const ends = async (run) => { server.commandRuns["<b>Disk</b>"] = run; await page.click(at("run")); await calm(); };
+    await ends({ output: "", outcome: { status: "finished", exitCode: 0, background: 0 } });
+    check("commands: a silent success is told", outcome().startsWith("Done.") && page.count(at("no-output")) === 1 && page.count(at("output")) === 0, outcome());
+    await ends({ output: "x\n", outcome: { status: "finished", exitCode: 137, background: 0 } });
+    check("commands: a code of a signal is explained", outcome().includes("killed by the signal KILL"), outcome());
+    await ends({ output: "begun\n", outcome: { status: "unknown" } });
+    check("commands: a lost connection leaves the outcome unknown and the output in place", outcome().includes("outcome is unknown") && page.text(at("output")) === "begun\n" && runs().length === 4, outcome());
+    await ends({ output: "tail\n", dropped: 3 * 1024 * 1024, outcome: { status: "finished", exitCode: 0, background: 0 } });
+    check("commands: a cut output says how much is gone", flat(at("cut")).includes("3 MB"), flat(at("cut")));
+    server.next.run_saved_command = () => { throw { kind: "commandFailed", reason: "passwordRejected", field: null, detail: "" }; };
+    await page.click(at("run"));
+    await calm();
+    check("commands: a command that was not run is told from one that failed", outcome().includes("was not run") && flat(row("<b>Disk</b>")).includes("not run"), outcome());
+
+    // Остановка — после согласия, и названа не раньше ответа сервера.
+    await pick("Follow the log");
+    server.hold("run_saved_command");
+    await page.click(at("run"));
+    await until(() => runs().length === 7, "the endless command to start");
+    server.print("GET /\n");
+    await page.click(at("stop"));
+    await no();
+    check("commands: a refusal keeps the command running", server.argsOf("cancel_operation").length === 0 && page.count(at("stop")) === 1);
+
+    // Вторая команда того же сервера ждёт, и её можно убрать без вопроса.
+    await pick("<b>Disk</b>");
+    await page.click(at("run"));
+    check("commands: the next command waits and says for what", outcome().includes("Waiting for the earlier long work") && runs().length === 7, outcome());
+    await page.click(at("stop"));
+    check("commands: a waiting command leaves without a trace", page.count('[data-shell="confirm"]') === 0 && page.count(at("run")) === 1 && page.count(at("last-run")) === 0 && runs().length === 7);
+    await pick("Follow the log");
+    await page.click(at("stop"));
+    await yes();
+    check("commands: a command being stopped is not called stopped yet", page.text(at("stop")).includes("Stopping") && server.argsOf("cancel_operation").length === 1 && outcome().startsWith("Running"), page.text(at("stop")));
+    server.commandRuns["Follow the log"] = { output: "GET /\n", outcome: { status: "stopped", remains: true } };
+    server.release("run_saved_command");
+    await calm();
+    check("commands: what stayed after a stop is told", outcome().includes("some of its processes are still running") && page.text(at("output")) === "GET /\n", outcome());
+
+    // Вопрос перед запуском.
+    await pick("Clean up");
+    await page.click(at("run"));
+    check("commands: the question names the command, the server and root", ["Clean up", "Test", "as root", "docker system prune -f"].every((part) => page.text('[data-shell="confirm"]').includes(part)), page.text('[data-shell="confirm"]'));
+    await no();
+    await calm();
+    check("commands: without consent nothing is sent", runs().length === 7);
+    await page.click(at("terminal"));
+    check("commands: the terminal asks the same question", page.count('[data-shell="confirm"]') === 1 && page.text('[data-shell="confirm"]').includes("docker system prune -f"));
+    await no();
+    await calm();
+    check("commands: and opens nothing without consent", server.argsOf("start_terminal").length === 0 && page.count(at("run")) === 1);
+    await page.click(at("run"));
+    await yes();
+    await calm();
+    check("commands: after consent the shown text goes to the server as root", runs().at(-1).command === "docker system prune -f\necho done" && runs().at(-1).asRoot === true && runs().at(-1).serverId === "s1", JSON.stringify(runs().at(-1)));
+
+    // Форма.
+    await page.click(at("add"));
+    await page.click(at("save"));
+    await calm();
+    check("commands: a refusal stands at its field", page.text('[data-commands-error="name"]') === "Fill in this field.", page.text('[data-commands-error="name"]'));
+    await page.fill(field("name"), "Uptime");
+    await page.click(at("save"));
+    await calm();
+    check("commands: the next field is named in its turn, the first stays typed", page.text('[data-commands-error="command"]') === "Fill in this field." && page.text('[data-commands-error="name"]') === "" && page.value(field("name")) === "Uptime");
+    await page.fill(field("command"), "sudo uptime");
+    check("commands: sudo in the text gets a hint", page.count(at("sudo-hint")) === 1);
+    await page.click(field("asRoot"));
+    check("commands: and loses it when the command runs as root anyway", page.count(at("sudo-hint")) === 0);
+    await page.click(at("cancel"));
+    await no();
+    check("commands: what was typed is not dropped without asking", page.value(field("command")) === "sudo uptime");
+    await page.click(at("save"));
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("commands: a saved command is chosen and not run", page.text(at("selected")) === "Uptime" && flat(at("marks")).includes("as root") && runs().length === 8, flat(at("marks")));
+
+    // Правка: прежний вывод остаётся со своим текстом.
+    await pick("<b>Disk</b>");
+    await ends({ output: "old\n", outcome: { status: "finished", exitCode: 0, background: 0 } });
+    await page.click(at("edit"));
+    check("commands: a command of one server does not warn about others", page.count(at("shared")) === 0);
+    await page.fill(field("command"), "df -i");
+    await page.click(at("save"));
+    await until(() => page.count(at("form")) === 0, "the form to close");
+    await calm();
+    check("commands: the old output says which text made it", page.text(at("full-text")) === "df -i" && page.text(at("was")).includes("df -h") && page.text(at("output")) === "old\n", page.text(at("was")));
+    await pick("Clean up");
+    await page.click(at("edit"));
+    check("commands: the form of a shared command says so", page.count(at("shared")) === 1);
+    await page.click(at("cancel"));
+
+    // Поиск и удаление.
+    await page.fill(at("search"), "NGINX");
+    check("commands: the search looks into the text", page.count("[data-commands-row]") === 1 && page.count(row("Follow the log")) === 1);
+    await page.fill(at("search"), "zzz");
+    check("commands: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+    await pick("Clean up");
+    await page.click(at("remove"));
+    check("commands: deleting a shared command warns about every server", page.text('[data-shell="confirm"]').includes("every server"), page.text('[data-shell="confirm"]'));
+    await yes();
+    await calm();
+    check("commands: a deleted command is gone", page.count(row("Clean up")) === 0 && page.count(at("selection")) === 0);
+
+    // Выбранная строка видна и тогда, когда список длинный, а вывод его укоротил.
+    for (let i = 10; i < 30; i += 1) server.commands.push({ ...server.commands[0], id: `many-${i}`, name: `Many ${i}`, serverId: "s1", asRoot: false, ask: false });
+    await page.click(at("add"));
+    await page.fill(field("name"), "Zebra");
+    await page.fill(field("command"), "id");
+    await page.click(at("save"));
+    await until(() => page.count(at("form")) === 0 && page.text(at("selected")) === "Zebra", "the last command");
+    const inView = () => { const box = page.rect(".commands .scroll"); const line = page.rect(row("Zebra")); return line.top >= box.top && line.bottom <= box.bottom + 1; };
+    await pause(60);
+    check("commands: a new command is seen in a long list", inView());
+    await page.click(at("run"));
+    await calm();
+    check("commands: and stays seen when its output takes the place", inView() && page.count(at("last-run")) === 1);
+
+    // Команда закончилась, пока пользователь смотрел на другой сервер.
+    await pick("<b>Disk</b>");
+    server.hold("run_saved_command");
+    server.commandRuns["<b>Disk</b>"] = { output: "behind the back\n", outcome: { status: "finished", exitCode: 0, background: 0 } };
+    await page.click(at("run"));
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-commands-server="s2"]') === 1 && page.count(at("none")) === 1, "the second server");
+    server.print("half\n");
+    server.release("run_saved_command");
+    await calm();
+    check("commands: the output of one server is not shown under another", !page.text('[data-commands-server="s2"]').includes("behind") && page.count("[data-commands-row]") === 0);
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count(at("output")) === 1, "the first server");
+    check("commands: and waits under its own", page.text(at("output")) === "behind the back\n" && outcome().startsWith("Done."), page.text(at("output")));
+
+    // Терминал получает тот же текст. Вопрос sudo приходит один раз, и потерять
+    // его нельзя, даже если он пришёл раньше ответа о том, что терминал открыт.
+    server.next.start_terminal = async ({ request }) => {
+      server.emit("terminal-output", { sessionId: request.sessionId, data: "[sudo] password for ops: ", size: 24 });
+      return { sessionId: request.sessionId };
+    };
+    await page.click(at("terminal"));
+    await until(() => server.argsOf("start_terminal").length > 0, "the terminal");
+    await pause(400);
+    check("commands: the first output of the terminal is not lost", page.text(".xterm-rows").includes("password for ops"), JSON.stringify(page.text(".xterm-rows").trim().slice(0, 80)));
+    check("commands: the commands stay on the screen beside the terminal", page.count("[data-commands-server]") === 1);
+    server.emit("terminal-closed", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, end: { kind: "exited", status: 2 } });
+    await pause(100);
+    check("commands: a finished command tells its code and is not run again by one button", page.text('[data-terminal="end"]').includes("code 2") && page.count('[data-terminal="again"]') === 0, page.text('[data-terminal="end"]'));
+    check("commands: the terminal gets the same text", server.argsOf("start_terminal").at(-1).request.command === "df -i", JSON.stringify(server.argsOf("start_terminal").at(-1)));
+    page.close();
+  }
+
+  /** Процессы: список, нагрузка, поиск, сведения, завершение, отказы и смена сервера. */
+  async function processesScenarios() {
+    const page = await openFrame("processes", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-processes="${name}"]`;
+    const row = (name) => `[data-processes-row="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const names = () => page.texts(`${at("name")} .text`).join();
+    const cell = (name, column) => flat(`${row(name)} ${at(column)}`);
+    const fact = (name) => flat(`[data-processes-fact="${name}"]`);
+    const signals = () => server.argsOf("signal_process");
+    const question = () => page.text('[data-shell="confirm"]').replace(/\s+/g, " ");
+    const yes = () => page.click('[data-shell="confirm-yes"]');
+    const no = () => page.click('[data-shell="confirm-no"]');
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+
+    // Не прочитано — не «процессов нет».
+    server.next.list_processes = () => { throw { kind: "message", message: "<b>proc</b> is not readable" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("processes: a failed reading is not an empty list", page.text(at("failed")).includes("<b>proc</b>") && page.count(at("empty")) === 0, page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("sshd")) === 1, "the processes");
+    await calm();
+    check("processes: the first reading already knows the load, the largest is first", names().startsWith("nginx,nginx") && cell("nginx", "cpu") === "90%" && server.argsOf("list_processes").at(-1).twice === true, `${names()} ${cell("nginx", "cpu")}`);
+    check("processes: a name and a command are plain text", page.count(`${row("<b>odd</b> app")} b`) === 0 && flat(row("<b>odd</b> app")).includes("<i>odd</i> --flag"), flat(row("<b>odd</b> app")));
+    check("processes: what the server did not tell is not a zero", cell("defunct", "memory") === "no data" && cell("<b>odd</b> app", "user") === "1234", `${cell("defunct", "memory")} ${cell("<b>odd</b> app", "user")}`);
+    check("processes: the scale and the cores are explained", flat(at("scale")).includes("100% is one core") && flat(at("scale")).includes("400%") && flat(at("headline")) === "6 processes", `${flat(at("headline"))} ${flat(at("scale"))}`);
+    check("processes: kernel threads are hidden and counted", page.count(row("kthreadd")) === 0 && flat(at("kernel")) === "Kernel threads (1)", flat(at("kernel")));
+    await page.click(at("kernel"));
+    check("processes: and can be shown", page.count(row("kthreadd")) === 1);
+    await page.click(at("kernel"));
+
+    // Следующее чтение сравнивается с этим.
+    for (const one of server.processes.processes) { one.earlierCpuTicks = null; if (one.pid === 81) one.cpuTicks += 500; }
+    server.processes.uptimeSeconds += 5;
+    // Чтение, которому меньше секунды, для сравнения не годится.
+    await pause(1100);
+    await refresh();
+    check("processes: the next load is counted since the reading before", cell("nginx", "cpu") === "100%" && server.argsOf("list_processes").at(-1).twice === false, cell("nginx", "cpu"));
+
+    // Порядок и поиск.
+    await page.click('[data-processes-sorting="memory"]');
+    check("processes: the order follows the choice", names().startsWith("<b>odd</b> app,nginx") && names().endsWith("defunct"), names());
+    await page.fill(at("search"), "www-data");
+    check("processes: the search looks for the user too", names() === "nginx", names());
+    await page.fill(at("search"), "zzz");
+    check("processes: an empty search names what was asked", page.text(at("empty")).includes("“zzz”"), page.text(at("empty")));
+    await page.fill(at("search"), "");
+
+    // Сведения.
+    await page.click(`${row("nginx")}`);
+    await calm();
+    check("processes: the details name the unit, the folder and the children", fact("unit") === "nginx.service" && fact("program") === "/usr/sbin/nginx" && fact("children") === "1" && page.text(at("command")).includes("daemon on"), `${fact("unit")} ${fact("program")} ${fact("children")}`);
+    server.processes.processes.reverse();
+    await page.click('[data-processes-sorting="name"]');
+    await refresh();
+    check("processes: the choice stays with the process when the list moves", page.text(at("selected")) === "nginx (80)", page.text(at("selected")));
+
+    // Завершение.
+    await page.click(at("end"));
+    check("processes: the question names the process, the user and the unit", ["nginx (80)", "user root", "nginx.service", "TERM"].every((part) => question().includes(part)), question());
+    await no();
+    await calm();
+    check("processes: without consent nothing is sent", signals().length === 0);
+    server.next.signal_process = () => "running";
+    await page.click(at("end"));
+    await yes();
+    await calm();
+    check("processes: a deaf process is told to be running, and forcing is offered", page.text(at("notice")).includes("still running") && page.count(at("kill")) === 1 && signals().at(-1).force === false && signals().at(-1).startedTicks === 1080, page.text(at("notice")));
+    await page.click(at("kill"));
+    check("processes: forcing asks on its own", question().includes("KILL"), question());
+    await yes();
+    await calm();
+    check("processes: the ended process stays on the page as ended", page.text(at("notice")).includes("has ended") && page.count(at("ended")) === 1 && page.count(at("end")) === 0 && signals().at(-1).force === true, page.text(at("notice")));
+
+    // Номер занял другой процесс, пока был открыт вопрос.
+    await page.click(row("<b>odd</b> app"));
+    await calm();
+    await page.click(at("end"));
+    server.processes.processes = server.processes.processes.map((one) => (one.pid === 90 ? { ...one, name: "newcomer", startedTicks: 99999 } : one));
+    await yes();
+    await calm();
+    check("processes: a signal does not go to the one who took the number", page.text(at("notice")).includes("no such process") && page.count(row("newcomer")) === 1, page.text(at("notice")));
+
+    // Кому сигнал не положен.
+    await page.click(row("systemd"));
+    await calm();
+    check("processes: the first process cannot be ended", page.text(at("untouchable")).includes("first process") && page.count(at("end")) === 0, page.text(at("untouchable")));
+    await page.click(row("defunct"));
+    await calm();
+    check("processes: a zombie is explained, not killed", page.text(at("untouchable")).includes("already ended") && page.count(at("kill")) === 0, page.text(at("untouchable")));
+    await page.click(row("sshd"));
+    await calm();
+    await page.click(at("end"));
+    check("processes: the way of the connection is asked about as dangerous", question().includes("lose access") && page.attr('[data-shell="confirm-no"]', "class").includes("primary"), `${question()} ${page.attr('[data-shell="confirm-no"]', "class")}`);
+    server.next.signal_process = () => { throw { kind: "message", message: "socket closed" }; };
+    await yes();
+    await calm();
+    check("processes: a lost connection leaves the outcome unknown", signals().at(-1).accessLossAccepted === true && page.text(at("notice")).includes("not known whether"), page.text(at("notice")));
+    server.next.signal_process = () => { throw { kind: "processFailed", reason: "passwordRejected", detail: "" }; };
+    await page.click(row("newcomer"));
+    await calm();
+    await page.click(at("end"));
+    await yes();
+    await calm();
+    check("processes: a refused password is named", page.text(at("notice")).includes("did not accept the saved password"), page.text(at("notice")));
+
+    // Чужих процессов не видно.
+    server.processes.ownOnly = true;
+    await refresh();
+    check("processes: hidden foreign processes are told", page.text(at("truncated")).includes("only their own"), page.text(at("truncated")));
+
+    // Другой сервер: ни чужих строк, ни чужого выбора.
+    server.hold("list_processes");
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    server.release("list_processes");
+    server.processes.processes = [server.process(5, "busybox")];
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-processes-server="s2"]') === 1 && page.count(row("busybox")) === 1, "the second server");
+    check("processes: another server shows only its own", names() === "busybox" && page.count(at("selection")) === 0, names());
+
+    // Служба процесса открывается в своём разделе.
+    await page.click('[data-tab="s1"]');
+    server.processes.processes = [server.process(80, "nginx")];
+    await until(() => page.count(at("refresh")) === 1, "the first server");
+    await refresh();
+    await page.click(row("nginx"));
+    await calm();
+    await page.click(at("open-service"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    check("processes: the unit opens among the services", page.value('[data-services="search"]') === "nginx.service", page.value('[data-services="search"]'));
+    page.close();
+  }
+
+  /** «Место на диске»: диски, измерение, дерево, неполнота, удерживаемые файлы, контейнеры. */
+  async function diskScenarios() {
+    const page = await openFrame("disk", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-disk="${name}"]`;
+    const row = (name) => `[data-disk-row="${name}"]`;
+    const entry = (name) => `[data-disk-entry-row="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const mounts = () => page.texts('[data-disk="name"] .text').join();
+    const entries = () => page.texts('[data-disk-entry="name"] .text').join();
+    const cell = (name, column) => flat(`${entry(name)} [data-disk-entry="${column}"]`);
+    const measures = () => server.argsOf("measure_folder");
+    const gaps = () => page.texts(at("gap")).join(" ").replace(/\s+/g, " ");
+
+    // Не прочитано — не «дисков нет».
+    server.next.list_file_systems = () => { throw { kind: "message", message: "<b>df</b> is broken" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("disk: a failed reading is told as text", page.text(at("failed")).includes("<b>df</b>"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(row("/")) === 1, "the disks");
+    await calm();
+    check("disk: every disk is one row, those in memory are hidden and counted", mounts() === "/,/data,/mnt/dead,/mnt/closed" && flat(at("memory")) === "In memory (1)", `${mounts()} ${flat(at("memory"))}`);
+    check("disk: nothing is measured by itself", measures().length === 0 && page.count(at("invite")) === 1);
+    check("disk: a silent folder and an unknown size are told in words", flat(`${row("/mnt/dead")} ${at("used")}`) === "Does not respond" && flat(`${row("/mnt/closed")} ${at("used")}`) === "no data" && flat(`${row("/data")} ${at("inodes")}`) === "no data", `${flat(row("/mnt/dead"))} ${flat(row("/mnt/closed"))}`);
+    check("disk: the space kept for root is named", flat(at("reserved")).includes("2 GB is kept for root"), flat(at("reserved")));
+    await page.click(at("memory"));
+    check("disk: file systems in memory can be shown", page.count(row("/run")) === 1);
+    await page.click(row("/run"));
+    check("disk: and are not measured", page.count(at("measure")) === 0 && flat(at("details")).includes("take no disk space"), flat(at("details")));
+    await page.click(at("memory"));
+    await page.click(row("/mnt/dead"));
+    check("disk: a silent folder is explained and not measured", page.count(at("measure")) === 0 && flat(at("warning")).includes("did not answer in time"), flat(at("warning")));
+    await page.click(row("/data"));
+    check("disk: a full disk is marked in words", flat(at("warning")).includes("More than 90%"), flat(at("warning")));
+
+    // Измерение идёт, а раздел работает; отмена ничего не портит.
+    await page.click(row("/"));
+    server.hold("measure_folder");
+    await page.click(at("measure"));
+    check("disk: the measuring is told with its folder", flat(at("measuring")).includes("Measuring /.") && page.count(at("cancel")) === 1, flat(at("measuring")));
+    await page.click(at("refresh"));
+    await pause(120);
+    check("disk: the disks are read while a folder is measured", server.argsOf("list_file_systems").length >= 3);
+    await page.click(at("cancel"));
+    server.next.measure_folder = () => { throw { kind: "cancelled", message: "cancelled" }; };
+    server.release("measure_folder");
+    await calm();
+    check("disk: a cancelled measuring leaves no error", page.count(at("measure-failed")) === 0 && page.count(at("result")) === 0 && server.argsOf("cancel_operation").length === 1 && page.count(at("measure")) === 1);
+
+    server.next.measure_folder = () => { throw { kind: "message", message: "the <i>link</i> is lost" }; };
+    await page.click(at("measure"));
+    await calm();
+    check("disk: a failure names the folder", page.text(at("measure-failed")).includes("/ was not measured") && page.text(at("measure-failed")).includes("<i>link</i>"), page.text(at("measure-failed")));
+
+    // Результат.
+    await page.click(at("measure"));
+    await until(() => page.count(at("result")) === 1, "the result");
+    await calm();
+    check("disk: the server is told how much to expect", measures().at(-1).folder === "/" && measures().at(-1).expectedBytes === 30 * 1024 ** 3, JSON.stringify(measures().at(-1)));
+    check("disk: a folder goes from large to small with the rest at the end", entries() === "var,home,swap.img,A name with a line break, starts with “odd”,Small and not shown", entries());
+    check("disk: a sparse file shows what it takes and its length", cell("swap.img", "size") === "2 GB" && flat(entry("swap.img")).includes("length 8 GB"), flat(entry("swap.img")));
+    check("disk: a name with a line break cannot be opened", page.count(`${entry("A name with a line break, starts with “odd”")} [data-disk-entry="open"] button`) === 0 && page.count(`${entry("Small and not shown")} [data-disk-entry="open"] button`) === 0);
+    check("disk: used, found and held are added up and the rest is explained", ["Used 30 GB", "found 22 GB", "held by deleted files 3 GB"].every((part) => flat(at("account")).includes(part)) && flat(at("unexplained")).startsWith("5 GB is not explained") && flat(at("account")).includes("folders that could not be read"), flat(at("account")));
+    check("disk: the unread folders are counted", gaps().includes("2 folders could not be read"), gaps());
+    check("disk: the rights are named", flat(at("rights")).includes("sudo rejected the stored password"), flat(at("rights")));
+
+    // Дерево.
+    await page.click(`${entry("var")} button`);
+    await page.click(`${entry("lib")} button`);
+    check("disk: a click opens a folder, spaces and markup stay as they are", entries() === "two spaces <b>x.bin,Small and not shown" && page.text('[data-disk-entry="name"] .text').startsWith("two  spaces") && page.count(`${at("path")} [aria-current]`) === 1 && page.text(`${at("path")} [aria-current]`) === "lib", `${entries()} ${flat(at("path"))}`);
+    await page.click(at("measure-folder"));
+    await calm();
+    check("disk: a folder is measured again on its own", measures().at(-1).folder === "/var/lib" && measures().at(-1).expectedBytes === 12 * 1024 ** 3 && page.count(at("refreshed")) === 1 && entries() === "left.bin", `${JSON.stringify(measures().at(-1))} ${entries()}`);
+    await page.click('[data-disk-part="/"]');
+    check("disk: and the folders above it follow", cell("var", "size") === "5 GB", cell("var", "size"));
+    server.next.measure_folder = () => ({ status: "noFolder" });
+    await page.click(`${entry("var")} button`);
+    await page.click(`${entry("lib")} button`);
+    await page.click(at("measure-folder"));
+    await calm();
+    check("disk: a folder that is gone leaves the tree", page.text(at("notice")).includes("/var/lib does not exist") && page.text(`${at("path")} [aria-current]`) === "var" && page.count(entry("lib")) === 0, `${page.text(at("notice"))} ${entries()}`);
+    await page.click(at("dismiss-notice"));
+
+    // Файлы и удерживаемые.
+    await page.click(at("measure"));
+    await calm();
+    await page.click('[data-disk-tab="files"]');
+    check("disk: the largest files of every depth are listed", page.texts('[data-disk-file="name"] .text').join() === "/var/lib/two spaces <b>x.bin,/swap.img", page.texts('[data-disk-file="name"] .text').join());
+    await page.click('[data-disk-tab="held"]');
+    check("disk: a deleted file is shown with what holds it", flat('[data-disk-tab="held"]') === "Deleted but open (1)" && flat('[data-disk-held="process"]') === "nginx (80)81and 21 more" && page.text(at("result")).includes("comes back when the process closes the file"), flat('[data-disk-held="process"]'));
+
+    // Прерванный обход.
+    server.next.measure_folder = () => server.measured("/", { entries: [server.diskEntry("/var/lib/app", 6, "folder"), server.diskEntry("/usr", 3, "folder")], cut: true, capped: true, gap: null, held: [] });
+    await page.click(at("measure"));
+    await calm();
+    await page.click('[data-disk-tab="held"]');
+    check("disk: no deleted files is said in words", page.count(at("no-held")) === 1);
+    await page.click('[data-disk-tab="folders"]');
+    await page.click('[data-disk-part="/"]');
+    check("disk: a walk that was cut says so and gives no size to what it did not finish", gaps().includes("incomplete") && gaps().includes("largest entries") && cell("var", "size") === "not measured in full" && page.count(at("account")) === 0 && page.count(entry("Small and not shown")) === 0, `${gaps()} ${cell("var", "size")}`);
+
+    // Другое место того же диска.
+    await page.click(row("/data"));
+    check("disk: another disk has its own result", page.count(at("result")) === 0 && page.count(at("invite")) === 1);
+    await page.click('[data-disk-place="/srv/data"]');
+    server.next.measure_folder = () => server.measured("/srv/data", { entries: [], whole: false, gap: null, held: [], unread: 0 });
+    await page.click(at("measure"));
+    await calm();
+    check("disk: any place of a disk can be measured", measures().at(-1).folder === "/srv/data" && page.count(at("empty")) === 1, JSON.stringify(measures().at(-1)));
+
+    // Контейнеры.
+    check("disk: the space of containers is read only when asked", server.argsOf("get_container_disk_usage").length === 0);
+    server.next.get_container_disk_usage = () => { throw { kind: "containerFailed", reason: "unavailable", target: "", detail: "docker: not running", container: null }; };
+    await page.click(at("containers-read"));
+    await calm();
+    check("disk: a refusal of Docker is named and the rest works", page.text(at("containers-failed")).includes("docker: not running") && page.count(row("/")) === 1, page.text(at("containers-failed")));
+    await page.click(at("containers-read"));
+    await calm();
+    check("disk: the sizes are the words of the program", flat('[data-disk-usage-row="Images"] [data-disk-usage="size"]') === "1.2GB" && flat('[data-disk-usage-row="Build cache"] [data-disk-usage="count"]') === "no data" && page.text(at("containers-note")).includes("only images without a name"), flat('[data-disk-usage-row="Images"]'));
+    await page.click('[data-disk-usage-row="Images"] button');
+    await until(() => page.count('[data-section="images"][aria-selected=true]') === 1, "the images");
+    check("disk: the images open in their section", true);
+
+    // Переходы в «Процессы» и «Файлы».
+    /** Возвращается в раздел дисков. */
+    const back = async () => { await page.click('[data-section="disk"]'); await until(() => page.count(row("/")) === 1, "the disks again"); await calm(); };
+    await back();
+    await page.click(row("/"));
+    await page.click(at("measure"));
+    await calm();
+    await page.click('[data-disk-tab="held"]');
+    await page.click('[data-disk-process="80"]');
+    await until(() => page.count('[data-processes="search"]') === 1, "the processes");
+    check("disk: the process opens among the processes", page.value('[data-processes="search"]') === "80", page.value('[data-processes="search"]'));
+    await back();
+    check("disk: the result waits while the user is away", page.count(at("result")) === 1);
+    await page.click('[data-disk-tab="files"]');
+    await page.click('[data-disk-file-row="/swap.img"] [data-disk-file="open"] button');
+    await until(() => page.count('[data-files="path"]') === 1, "the files");
+    await calm();
+    check("disk: a file opens in Files, in its folder", server.argsOf("list_remote_folder").at(-1).request.path === "/", JSON.stringify(server.argsOf("list_remote_folder").at(-1).request));
+    await back();
+
+    // Измерение одного сервера не показано у другого.
+    server.hold("measure_folder");
+    await page.click(at("measure"));
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-disk-server="s2"]') === 1 && page.count(row("/")) === 1, "the second server");
+    server.release("measure_folder");
+    await calm();
+    check("disk: another server has no result of the first", page.count(at("result")) === 0 && page.count(at("measuring")) === 0);
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count('[data-disk-server="s1"]') === 1, "the first server");
+    check("disk: which waits on its own tab", page.count(at("result")) === 1 && page.count(at("measuring")) === 0);
+    page.close();
+  }
+
+  /** Обслуживание: срок, чужой план, риск для доступа, ожидание сервера и очистки. */
+  async function maintenanceScenarios() {
+    const page = await openFrame("maintenance", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-maintenance="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const disabled = (name) => page.attr(at(name), "disabled") !== null;
+    const notes = () => page.texts("[data-maintenance-note]").join(" ");
+    const cleanup = (kind, part) => `[data-maintenance-cleanup="${kind}"] ${at(part)}`;
+    const changes = () => server.argsOf("change_power");
+    /** Открывает вопрос и ждёт проверки доступа. */
+    const ask = async (kind) => { await page.click(at(`ask-${kind}`)); await calm(); };
+
+    server.next.get_power_state = () => { throw { kind: "message", message: "<b>no</b> answer" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("maintenance: a failed reading is told as text", page.text(at("failed")).includes("<b>no</b>"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("power")) === 1, "the state");
+    await calm();
+    check("maintenance: nothing planned is said, sizes and access are not read by themselves", flat(at("no-plan")) === "Nothing is planned." && server.argsOf("get_cleanup_sizes").length === 0 && server.argsOf("check_access_after_reboot").length === 0 && page.count(at("sizes-invite")) === 1);
+    check("maintenance: without a sign the need of a reboot is not denied", flat(at("reboot-need")).includes("does not say so for certain") && flat(at("reboot-need")).includes("6.1.0-9-amd64"), flat(at("reboot-need")));
+    server.power.reboot = { state: "needed", running: "6.1.0-9-amd64", reason: { kind: "newerKernel", installed: "6.1.0-59-amd64" } };
+    await refresh();
+    check("maintenance: a newer kernel is named", flat(at("reboot-need")).includes("6.1.0-59-amd64 is installed"), flat(at("reboot-need")));
+
+    // Вопрос: что известно до согласия.
+    server.power.people = [{ name: "ann", terminal: "pts/0", from: "" }, { name: "ann", terminal: "pts/1", from: "" }, { name: "root", terminal: "tty1", from: "" }];
+    server.power.holders = [{ who: "<b>backup</b>", why: "nightly copy" }];
+    server.power.interrupted = true;
+    await refresh();
+    server.hold("check_access_after_reboot");
+    await page.click(at("ask-reboot"));
+    check("maintenance: consent waits for the check of the access", page.count(at("forecast-reading")) === 1 && disabled("accept"));
+    server.release("check_access_after_reboot");
+    await calm();
+    check("maintenance: the question names the server and what is known", flat(`${at("dialog")} h2`) === "Reboot Test?" && flat(at("forecast-safe")).includes("ssh.service starts with the server"), flat(at("dialog")));
+    check("maintenance: people and programs are named once, as text", notes().includes("now: ann, root.") && notes().includes("<b>backup</b> (nightly copy)") && notes().includes("cut short") && page.count(`${at("dialog")} b`) === 0, notes());
+    check("maintenance: the shortest delay is ten minutes and it is chosen first", page.count(`${at("delay-10")}:checked`) === 1 && flat(at("delay")).includes("Less than ten minutes cannot be planned") && flat(at("accept")) === "Plan the reboot", flat(at("accept")));
+    check("maintenance: the section cannot be left while the question is open", (await page.click('[data-section="disk"]'), page.count(at("dialog"))) === 1);
+    await page.click(at("delay-custom"));
+    await page.fill(at("delay-minutes"), "5");
+    check("maintenance: a shorter one cannot be sent", disabled("accept") && page.attr(at("delay-minutes"), "aria-invalid") === "true");
+    await page.click(at("decline"));
+    check("maintenance: a refusal sends nothing", page.count(at("dialog")) === 0 && changes().length === 0);
+
+    // Срок, отмена и чужой план.
+    Object.assign(server.power, { people: [], holders: [], interrupted: false });
+    await refresh();
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: a delay is sent in minutes", JSON.stringify(changes().at(-1).request) === JSON.stringify({ kind: "reboot", minutes: 10, accessLossAccepted: false }), JSON.stringify(changes().at(-1)));
+    check("maintenance: the plan is shown with the time left, and nothing else is offered", flat(at("plan")).includes("A reboot is planned") && /(9|10) minutes left/.test(flat(at("plan-time"))) && flat(at("plan-message")).includes("Scheduled by servmgrbox") && page.count(at("ask-reboot")) === 0 && page.count(at("ask-power-off")) === 0, flat(at("plan")));
+    server.power.plan.plan.atMicros += 5;
+    await page.click(at("cancel-plan"));
+    await calm();
+    check("maintenance: a plan that changed is not cancelled", flat(at("notice")).includes("no longer the one that was shown") && page.attr(at("notice"), "role") === "alert" && page.count(at("plan")) === 1, flat(at("notice")));
+    await page.click(at("cancel-plan"));
+    await calm();
+    check("maintenance: the shown one is", flat(at("notice")).includes("is cancelled") && page.count(at("plan")) === 0, flat(at("notice")));
+    server.power.plan = { state: "planned", plan: { kind: null, word: "kexec", atMicros: (server.power.serverTime + 200) * 1e6, message: "<i>by hand</i>" } };
+    server.power.loginClosed = true;
+    await refresh();
+    check("maintenance: a plan of someone else is shown in its words", flat(at("plan")).includes("Planned: kexec") && flat(at("plan-message")).includes("<i>by hand</i>") && page.count(`${at("plan")} i`) === 0 && flat(at("login-closed")).includes("no longer lets ordinary users in"), flat(at("plan")));
+    server.power.plan = { state: "nothing" };
+    server.power.loginClosed = false;
+    await refresh();
+    await ask("power-off");
+    server.next.change_power = () => { throw { kind: "powerFailed", reason: "held", detail: "Access denied" }; };
+    await page.enter(at("accept"));
+    await calm();
+    check("maintenance: Enter does not agree to a shutdown", page.count(at("dialog")) === 1 && changes().length === 1, JSON.stringify(changes()));
+    check("maintenance: a shutdown is told apart and its main button is the refusal", flat(at("dialog")).includes("The app cannot turn it on again") && page.attr(at("decline"), "class").includes("primary") && !page.attr(at("accept"), "class").includes("primary"));
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: a refusal of the server is named with its words", flat(at("notice")).includes("a program asks not to shut it down") && flat(at("notice")).includes("Access denied"), flat(at("notice")));
+
+    // Риск для доступа.
+    server.forecast = { config: { state: "invalid", detail: "/etc/ssh/sshd_config: line 7: <b>Bad</b> option" }, accessUnit: "ssh.service", autostart: "no" };
+    await ask("reboot");
+    check("maintenance: a risk is named with the words of sshd", flat(at("risk")).includes("mistake in the SSH settings") && flat(at("risk")).includes("ssh.service does not start") && flat(at("risk")).includes("line 7: <b>Bad</b>") && page.count(`${at("risk")} b`) === 0, flat(at("risk")));
+    check("maintenance: and needs a consent of its own", disabled("accept") && page.attr(at("decline"), "class").includes("primary"));
+    await page.click(at("consent"));
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: which goes to the server", changes().at(-1).request.accessLossAccepted === true, JSON.stringify(changes().at(-1)));
+    await page.click(at("cancel-plan"));
+    await calm();
+    server.next.check_access_after_reboot = () => { throw { kind: "powerFailed", reason: "needsRoot", detail: "sudo: no" }; };
+    await ask("reboot");
+    check("maintenance: without root nothing can be sent", flat(at("forecast-failed")).includes("needs root rights") && disabled("accept"), flat(at("forecast-failed")));
+    server.forecast = { config: { state: "unknown" }, accessUnit: null, autostart: "unknown" };
+    await page.click(at("forecast-again"));
+    await calm();
+    check("maintenance: what is not known is said and does not forbid", page.count(at("forecast-unknown")) === 2 && page.count(at("risk")) === 0 && !disabled("accept"));
+    await page.click(at("decline"));
+
+    // После отказа ответить на вопрос проверку предлагают повторить; перезагрузка снаружи закрывает вопрос.
+    server.forecast = { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" };
+    server.next.check_access_after_reboot = () => { throw { kind: "hostKeyUnknown", host: "localhost", port: 2221, keyType: "Ed25519", fingerprint: "SHA256:POWER" }; };
+    await page.click(at("ask-reboot"));
+    await page.click(refuse);
+    await calm();
+    check("maintenance: a cancelled check is offered again and nothing can be sent", page.count(at("forecast-cancelled")) === 1 && page.count(at("forecast-reading")) === 0 && disabled("accept"), flat(at("dialog")));
+    await page.click(at("forecast-again"));
+    await calm();
+    check("maintenance: and gives an answer then", page.count(at("forecast-safe")) === 1 && !disabled("accept"));
+    server.power.boot = { bootId: "outside", initStarted: "5" };
+    await page.wake();
+    await calm();
+    check("maintenance: a question about the previous boot is closed", page.count(at("dialog")) === 0 && flat(at("notice")).includes("has booted again"), flat(at("notice")));
+    await refresh();
+    check("maintenance: and does not come back by itself", page.count(at("dialog")) === 0);
+    server.power.boot = { bootId: "one", initStarted: "5" };
+    await refresh();
+
+    // Без logind — только сразу; занятый менеджер — никак.
+    server.forecast = { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" };
+    Object.assign(server.power, { keepsTime: false, plan: { state: "unknown" }, work: { status: "busy", program: "apt-get" } });
+    await refresh();
+    check("maintenance: a server that keeps no time says so", flat(at("no-timer")).includes("only be rebooted or shut down at once"), flat(at("no-timer")));
+    await ask("reboot");
+    check("maintenance: working packages forbid a reboot", disabled("accept") && notes().includes("half installed") && page.count(at("delay")) === 0 && flat(at("accept")) === "Reboot", notes());
+    await page.click(at("decline"));
+    server.power.work = { status: "idle" };
+    await refresh();
+
+    // Очистки.
+    await page.click(at("read-sizes"));
+    await calm();
+    check("maintenance: every cleanup has its size", flat(cleanup("journal", "taken")) === "900 MB taken" && flat(cleanup("packages", "taken")) === "50 MB taken" && flat(cleanup("containers", "taken")) === "2 images without a name, build cache 49.15kB", page.texts(at("taken")).join());
+    await page.click(cleanup("journal", "clean"));
+    check("maintenance: the question tells what stays", flat('[data-shell="confirm"]').includes("larger than 200 MB") && flat('[data-shell="confirm"]').includes("newest records always stays") && flat('[data-shell="confirm"]').includes("deleted for good"), flat('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-no"]');
+    check("maintenance: a refusal cleans nothing", server.argsOf("run_cleanup").length === 0);
+    await page.click(cleanup("journal", "clean"));
+    server.hold("run_cleanup");
+    await page.click('[data-shell="confirm-yes"]');
+    check("maintenance: one cleanup at a time", flat(cleanup("journal", "cleaning")) === "Cleaning up…" && page.attr(cleanup("packages", "clean"), "disabled") !== null);
+    // Приложение ещё работает на сервере: сразу перезагрузить нельзя.
+    await ask("reboot");
+    check("maintenance: a reboot at once waits for the work of the app", disabled("accept") && notes().includes("still doing other work"), notes());
+    await page.click(at("decline"));
+    server.release("run_cleanup");
+    await calm();
+    check("maintenance: the freed space is measured", flat(cleanup("journal", "clean-outcome")) === "700 MB freed. 200 MB left." && flat(cleanup("journal", "taken")) === "200 MB taken" && server.argsOf("run_cleanup").at(-1).job.keepMegabytes === 200, flat(cleanup("journal", "clean-outcome")));
+    server.next.run_cleanup = () => ({ outcome: "measured", beforeBytes: 4096, afterBytes: 4096 });
+    await page.click(cleanup("packages", "clean"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: a cleanup without a gain is not a success", flat(cleanup("packages", "clean-outcome")).startsWith("No space was freed"), flat(cleanup("packages", "clean-outcome")));
+    server.next.run_cleanup = () => { throw { kind: "cleanupFailed", reason: "busy", detail: "unattended-upgr" }; };
+    await page.click(cleanup("packages", "clean"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: a refusal is named", flat(cleanup("packages", "clean-failed")).includes("nothing was deleted") && flat(cleanup("packages", "clean-failed")).includes("unattended-upgr"), flat(cleanup("packages", "clean-failed")));
+    await page.click(cleanup("containers", "clean"));
+    check("maintenance: what of the images stays is told", flat('[data-shell="confirm"]').includes("Named images, containers, volumes and networks stay") && flat('[data-shell="confirm"]').includes("next build will take longer"), flat('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: the words of Docker are kept and the sizes read again", flat(cleanup("containers", "clean-outcome")).includes("The images freed 12.5MB") && flat(cleanup("containers", "taken")).startsWith("0 images") && server.argsOf("get_cleanup_sizes").length === 2, flat(cleanup("containers", "clean-outcome")));
+    server.next.run_cleanup = () => ({ outcome: "unknown", detail: "broken pipe" });
+    await page.click(cleanup("containers", "clean"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("maintenance: a lost answer is unknown and nothing is sent again", flat(cleanup("containers", "clean-outcome")).includes("is unknown") && server.argsOf("run_cleanup").length === 5, flat(cleanup("containers", "clean-outcome")));
+    server.cleanup = { gap: { reason: "needsRoot", detail: "sudo: no" }, journalBytes: null, manager: "", packagesBytes: null, containers: null, containersClosed: false, containersDetail: "docker: <b>down</b>" };
+    await page.click(at("read-sizes"));
+    await calm();
+    check("maintenance: what was not read is not empty", flat(at("sizes-gap")).includes("needs root rights") && page.text(at("containers-silent")).includes("<b>down</b>") && page.count(at("no-cleanups")) === 0 && page.count(at("clean")) === 0, flat(at("cleanup")));
+    Object.assign(server.cleanup, { containersClosed: true, containersDetail: "" });
+    await page.click(at("read-sizes"));
+    await calm();
+    check("maintenance: a Docker closed for the user is told so", flat(at("containers-closed")).includes("answers only root") && page.count(at("containers-silent")) === 0, flat(at("cleanup")));
+
+    // Перезагрузка сразу: ожидание у своего сервера и новая загрузка.
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: the app waits for the server that left", page.attr(at("away"), "data-maintenance-phase") === "waiting" && page.count(at("power")) === 0, flat(at("away")));
+    const reads = server.argsOf("get_power_state").length;
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-maintenance-server="s2"]') === 1 && page.count(at("power")) === 1, "the second server");
+    check("maintenance: another server is not waited for", page.count(at("away")) === 0);
+    await until(() => server.argsOf("probe_boot").length >= 1, "the first question to the server", 9000);
+    await page.click('[data-tab="s1"]');
+    await until(() => page.count('[data-maintenance-server="s1"]') === 1, "the first server");
+    check("maintenance: the same boot is not a return", page.attr(at("away"), "data-maintenance-phase") === "waiting" && server.argsOf("probe_boot").every(({ serverId }) => serverId === "s1") && server.argsOf("get_power_state").filter(({ serverId }) => serverId === "s1").length <= reads);
+    server.power.boot = { bootId: "one", initStarted: "77" };
+    await until(() => page.count(at("power")) === 1, "the server to come back", 9000);
+    check("maintenance: a new boot is", flat(at("notice")).includes("has booted again") && page.count(at("away")) === 0, flat(at("notice")));
+
+    // Не ждать; выключение; связь по просьбе.
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    await page.click(at("away-stop"));
+    server.next.probe_boot = () => { throw server.connectionFailure("timeout", "s1", "timed out"); };
+    await page.click(at("away-check"));
+    await calm();
+    check("maintenance: a silent server is told as silent", page.attr(at("away"), "data-maintenance-phase") === "stopped" && flat(at("away-silent")).includes("does not answer"), flat(at("away-silent")));
+    await page.click(at("away-check"));
+    await calm();
+    check("maintenance: the old boot answers and is called so", flat(at("notice")).includes("has not booted again") && page.count(at("away")) === 1, flat(at("notice")));
+    await page.click(at("away-back"));
+    await calm();
+    check("maintenance: and the section can be opened again", page.count(at("power")) === 1 && page.count(at("away")) === 0, flat(at("body")));
+    await ask("reboot");
+    await page.click(at("accept"));
+    await calm();
+    await page.click(at("away-stop"));
+    check("maintenance: before an answer there is nothing to go back to", page.count(at("away-back")) === 0);
+    server.power.boot = { bootId: "two", initStarted: "5" };
+    await page.click(at("away-check"));
+    await calm();
+    check("maintenance: a check finds the new one", page.count(at("power")) === 1, flat(at("body")));
+    await ask("power-off");
+    await page.click(at("accept"));
+    await calm();
+    check("maintenance: a server that is turned off is not waited for", page.attr(at("away"), "data-maintenance-phase") === "off" && page.count(at("away-wait")) === 0 && flat(at("away-text")).includes("When it is turned on again"), flat(at("away")));
+    server.power.boot = { bootId: "three", initStarted: "5" };
+    await page.click(at("away-check"));
+    await calm();
+    await page.click(at("to-services"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    check("maintenance: services are restarted in their own section", true);
+    page.close();
+  }
+
+  /** «Обновления безопасности»: чему верить, что ставить, что перезапустить и ставится ли само. */
+  async function securityScenarios() {
+    const page = await openFrame("security", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-security="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const verdict = () => page.attr("[data-security-verdict]", "data-security-verdict");
+    const said = () => flat("[data-security-verdict]");
+    const warnings = () => page.attrs("[data-security-warning]", "data-security-warning").join();
+    const problems = () => page.attrs("[data-security-problem]", "data-security-problem").join();
+    const auto = () => page.attr("[data-security-auto]", "data-security-auto");
+    const plans = () => server.argsOf("plan_package_change");
+    const { updates } = server.security;
+    const day = 86400;
+
+    server.next.get_security_state = () => { throw { kind: "message", message: "<b>no</b> answer" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("security: a failed reading is told as text", page.text(at("failed")).includes("<b>no</b>"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("fixes")) === 1, "the state");
+    await calm();
+
+    // Исправления, которые ждут.
+    check("security: waiting fixes are named with both versions", verdict() === "waiting" && said() === "2 security fixes are waiting to be installed" && page.attrs("[data-security-fix]", "data-security-fix").join() === "libssl3,mysql-server" && flat('[data-security-fix="libssl3"]').includes("3.0.14 → 3.0.15"), flat(at("fixes")));
+    check("security: a held one is told apart, other updates are counted", flat('[data-security-fix="mysql-server"]').includes("held by the administrator") && !flat('[data-security-fix="libssl3"]').includes("held") && flat(at("others")) === "Besides them: 5 updates. They are not about security.", flat(at("others")));
+    check("security: a live source and fresh lists are not warned about", warnings() === "" && page.count(at("lists")) === 1, warnings());
+
+    // «Их нет» — только с основанием.
+    updates.fixes = [];
+    updates.others = 0;
+    await refresh();
+    check("security: no fixes is said calmly", verdict() === "none" && said() === "All fixes the server knows about are installed" && page.attr("[data-security-verdict]", "class").includes("calm") && page.count(at("install")) === 0 && page.count(at("others")) === 0, said());
+    updates.listsUpdatedAt = server.security.now - 40 * day;
+    updates.sourceChangedAt = server.security.now - 41 * day;
+    await refresh();
+    check("security: old lists are warned about, but the source is not blamed", warnings() === "lists" && !page.attr("[data-security-verdict]", "class").includes("calm"), warnings());
+    updates.listsUpdatedAt = server.security.now;
+    await refresh();
+    check("security: a source that stopped changing is", warnings() === "source" && flat('[data-security-warning="source"]').includes("have probably stopped"), flat('[data-security-warning="source"]'));
+    updates.sourceChangedAt = server.security.now - day;
+    for (const [answer, words] of [["noLists", "has never loaded the repository lists"], ["noSource", "no source of security fixes"], ["unread", "did not answer about updates"]]) {
+      updates.answer = answer;
+      updates.detail = answer === "unread" ? "E: <i>Malformed</i> entry" : "";
+      updates.listsUpdatedAt = answer === "noLists" ? null : server.security.now;
+      await refresh();
+      check(`security: '${answer}' is not called zero`, verdict() === answer && said().includes(words) && !said().includes("are installed"), said());
+    }
+    Object.assign(updates, { answer: "noSource", others: 12 });
+    await refresh();
+    check("security: without a source other updates are not called harmless", flat(at("others")) === "12 updates", flat(at("others")));
+    updates.others = 5;
+    check("security: the words of the manager are shown as text", flat(at("detail")).includes("<i>Malformed</i>") && page.count(`${at("detail")} i`) === 0, flat(at("detail")));
+    updates.detail = "";
+    updates.answer = "known";
+    await refresh();
+
+    // Программы со старыми файлами.
+    const programs = () => page.attrs("[data-security-program]", "data-security-program").join();
+    check("security: programs with old files start with the services", programs() === "nginx,crond,<b>bash</b>,systemd" && page.count("[data-security-program] b") === 0, programs());
+    check("security: only a service of the system has a way to it", page.count(at("to-service")) === 1 && flat('[data-security-program="systemd"]').includes("only a reboot") && flat('[data-security-program="crond"]').includes("restart it yourself"), flat(at("outdated")));
+    check("security: a service is named with its program and files", flat('[data-security-program="nginx"]').includes("nginx.service") && flat('[data-security-program="nginx"]').includes("nginx, 3 processes") && flat('[data-security-program="nginx"]').includes("/usr/lib/a.so, /usr/lib/b.so, /usr/lib/c.so and 1 more"), flat('[data-security-program="nginx"]'));
+    server.outdated = { complete: false, gap: { reason: "passwordMissing", detail: "" }, programs: [] };
+    await refresh();
+    check("security: what root did not read is not called clean", flat(at("gap")).includes("no saved sudo password") && page.count(at("none-seen")) === 1 && page.count(at("no-outdated")) === 0, flat(at("outdated")));
+    server.outdated = { complete: false, gap: null, programs: [] };
+    await page.click(at("outdated-again"));
+    await calm();
+    check("security: neither is a part that the server did not let be read", flat(at("gap")).includes("Not all processes"), flat(at("gap")));
+    server.outdated = { complete: true, gap: null, programs: [] };
+    await page.click(at("outdated-again"));
+    await calm();
+    check("security: a whole answer without programs is", page.count(at("no-outdated")) === 1 && page.count(at("gap")) === 0, flat(at("outdated")));
+    server.next.get_outdated_programs = () => { throw { kind: "message", message: "timed out" }; };
+    await page.click(at("outdated-again"));
+    await calm();
+    check("security: a failed check says so and keeps the rest of the screen", page.count(at("outdated-failed")) === 1 && page.count(at("fixes")) === 1, flat(at("outdated")));
+
+    // Автоматические обновления.
+    check("security: what is in the way of automatic updates is named", auto() === "blocked" && problems() === "switchedOff,timerOff" && flat('[data-security-problem="timerOff"]').includes("apt-daily-upgrade.timer") && page.count(at("auto-off")) === 0, problems());
+    await page.click(at("auto-on"));
+    check("security: turning on asks first and tells about reboots", page.text('[data-shell="confirm"]').includes("does not reboot by itself") && server.argsOf("set_auto_updates").length === 0, page.text('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-no"]');
+    check("security: a refusal sends nothing", server.argsOf("set_auto_updates").length === 0);
+    await page.click(at("auto-on"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: settings without a schedule are not a success", page.attr(at("notice"), "role") === "alert" && flat(at("notice")).includes("will not be installed yet") && flat(at("notice")).includes("apt-daily-upgrade.timer") && problems() === "timerOff", flat(at("notice")));
+    server.security.autoUpdates.problems = [];
+    server.security.autoUpdates.reboots = true;
+    server.security.autoUpdates.rebootTime = "02:00";
+    await refresh();
+    check("security: working updates are told with the last run and the reboot", auto() === "works" && flat(at("auto-reboot")).includes("by itself at 02:00") && flat(at("last-run")).includes("last finished without errors") && page.count(at("auto-on")) === 0, flat(at("auto")));
+    Object.assign(server.security.autoUpdates, { skippedSources: ["noble-apps-security"], skippedPackages: ["linux-", "<b>"] });
+    await refresh();
+    const limits = () => page.texts(at("auto-limit")).join(" | ");
+    check("security: what the program leaves out is told", auto() === "works" && limits().includes("noble-apps-security") && limits().includes("linux-, <b>") && page.count(`${at("auto-limit")} b`) === 0, limits());
+    Object.assign(server.security.autoUpdates, { problems: [{ kind: "sourcesExcluded" }], skippedPackages: [] });
+    await refresh();
+    check("security: a program without an allowed source does not work", auto() === "blocked" && problems() === "sourcesExcluded" && page.count(at("auto-limit")) === 0 && page.count(at("auto-on")) === 0, flat(at("auto")));
+    Object.assign(server.security.autoUpdates, { problems: [], skippedSources: [] });
+    server.autoOverride = "/etc/apt/apt.conf.d/99local";
+    await page.click(at("auto-off"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: the file that cancels the setting is named", flat(at("notice")).includes("99local cancels it") && auto() === "works", flat(at("notice")));
+    server.autoOverride = null;
+    server.next.set_auto_updates = () => { throw { kind: "securityFailed", reason: "needsRoot", detail: "ann is not in the <b>sudoers</b> file" }; };
+    await page.click(at("auto-off"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: a refusal is named with the words of the server", flat(at("notice")).includes("Only root can change") && flat(at("notice")).includes("<b>sudoers</b>"), flat(at("notice")));
+    await page.click(at("auto-off"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: turning off is told by what was read", flat(at("notice")).includes("Automatic updates are off") && auto() === "blocked", flat(at("notice")));
+
+    // Выпуск, перезагрузка, другие менеджеры.
+    check("security: without a date from the server none is named", page.attr("[data-security-support]", "data-security-support") === "unknown");
+    server.security.support = { release: "Debian GNU/Linux 12 (bookworm)", ends: "2026-07-11", extendedEnds: "2028-06-30" };
+    server.security.reboot = { state: "needed", running: "6.1.0-9-amd64", reason: { kind: "flag", packages: ["libc6"] } };
+    await refresh();
+    check("security: extended support is told from regular", flat("[data-security-support]") === "Regular support ended on July 11, 2026, extended support lasts until June 30, 2028." && page.attr("[data-security-support]", "data-security-support") === "extended", flat("[data-security-support]"));
+    server.security.support = { release: "Ubuntu 25.10", ends: "2026-07-09", extendedEnds: null };
+    await refresh();
+    check("security: an unsupported release is told so", flat("[data-security-support]").includes("only with paid support"), flat("[data-security-support]"));
+    check("security: a needed reboot is told", flat(at("reboot")).includes("libc6") && page.count(at("to-maintenance")) === 1, flat(at("reboot")));
+    const known = structuredClone(server.security);
+    Object.assign(server.security, { manager: "apk", managerName: "apk", autoUpdates: null, updates: { ...updates, answer: "untold", others: 5, sourceChangedAt: null } });
+    await refresh();
+    check("security: Alpine tells the count and that nothing more is known", verdict() === "untold" && flat(at("others")) === "5 updates" && page.count(at("auto")) === 0 && page.count(at("install")) === 0, flat(at("fixes")));
+    Object.assign(server.security, { manager: null, managerName: "dnf", updates: null });
+    await refresh();
+    check("security: another manager is named, and the programs are still shown", verdict() === "unsupported" && said().includes("dnf") && page.count(at("outdated")) === 1, said());
+    Object.assign(server.security, known);
+
+    // Установка идёт через «Пакеты»: план, согласие, исход.
+    server.security.updates.fixes = [{ name: "libssl3", from: "3.0.14", to: "3.0.15", held: false }, { name: "mysql-server", from: "8.0", to: "8.4", held: true }];
+    server.outdated = { complete: true, gap: null, programs: [{ owner: { kind: "service", unit: { name: "nginx.service", user: false } }, name: "nginx", processes: 1, files: ["/usr/lib/a.so"] }] };
+    await refresh();
+    await page.click(at("install"));
+    await until(() => page.count('[data-packages="plan"]') === 1, "the plan of the fixes");
+    await calm();
+    check("security: installing the fixes asks in the packages section with a plan", JSON.stringify(plans().at(-1).change) === JSON.stringify({ kind: "upgradeSecurity" }) && plans().length === 1 && page.text('[data-packages="plan"] h2') === "Install the security fixes?" && server.argsOf("run_package_change").length === 0, JSON.stringify(plans()));
+    check("security: the plan has only the fixes and names the held one", page.attrs("[data-packages-planned]", "data-packages-planned").join() === "libssl3" && page.text('[data-packages="staying"]').includes("mysql-server (held)"), page.text('[data-packages="plan"]'));
+    await page.click('[data-packages="accept"]');
+    await calm();
+    check("security: the outcome is told there", page.text('[data-packages="notice"]').includes("The fixes are installed: 1 package is updated."), page.text('[data-packages="notice"]'));
+    await page.click('[data-section="security"]');
+    await calm();
+    const reads = server.argsOf("get_outdated_programs").length;
+    await page.click('[data-section="packages"]');
+    await calm();
+    check("security: the question does not come back with the section", page.count('[data-packages="plan"]') === 0 && plans().length === 1);
+    await page.click('[data-section="security"]');
+    await calm();
+    check("security: coming back reads the programs again", server.argsOf("get_outdated_programs").length === reads + 1);
+    server.security.autoUpdates = { installed: false, switchedOn: false, problems: [{ kind: "programMissing" }], lastRunAt: null, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] };
+    await refresh();
+    check("security: without the program there is nothing to turn on", page.count(at("auto-on")) === 0 && page.count(at("auto-reboot")) === 0 && flat(at("last-run")).includes("no record"), flat(at("auto")));
+    await page.click(at("auto-install"));
+    await until(() => page.count('[data-packages="plan"]') === 1, "the plan of the program");
+    check("security: the missing program is installed by a plan too", plans().at(-1).change.kind === "install" && plans().at(-1).change.name === "unattended-upgrades", JSON.stringify(plans().at(-1)));
+    await page.click('[data-packages="decline"]');
+    await page.click('[data-section="security"]');
+    await calm();
+    await page.click(at("to-service"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    await calm();
+    check("security: a service opens in its own section with a search", page.value('[data-services="search"]') === "nginx.service", page.value('[data-services="search"]'));
+
+    // Другой сервер: опоздавший ответ первого не показан.
+    await page.click('[data-section="security"]');
+    await calm();
+    server.hold("get_security_state");
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second tab");
+    server.release("get_security_state");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-security-server="s2"]') === 1, "the second server");
+    await calm();
+    check("security: every server has its own screen", page.count(at("notice")) === 0 && server.argsOf("get_security_state").at(-1).serverId === "s2");
+    page.close();
+  }
+
+  /** Нижняя панель: вкладки, вид, высота, вопросы при закрытии, терминал и журналы. */
+  async function dockScenarios() {
+    const page = await openFrame("dock", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const shell = (name) => `[data-shell="${name}"]`;
+    const pane = (kind, name) => `[data-${kind}="pane"]:not([style*="none"]) [data-${kind}="${name}"]`;
+    const titles = () => page.texts("[data-dock-tab]").map((title) => title.replace(/^(Test|Other)\s*/u, "$1 ")).join(" | ");
+    // Второй терминал в наборе закрывается, поэтому сеанс — первый, а не последний.
+    const session = () => server.argsOf("start_terminal")[0].request.sessionId;
+    const print = async (data) => { server.emit("terminal-output", { sessionId: session(), data, size: data.length }); await pause(80); };
+    const log = async (text, dropped = 0) => { server.emit("log-stream-output", { sessionId: server.logs.session, text, dropped }); await pause(80); };
+    const lines = () => page.texts(pane("logs", "line"));
+    const keydown = async (key, init = {}) => { page.window.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init })); await pause(); };
+    const paste = async (text) => {
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      event.clipboardData = { getData: () => text };
+      page.find(`${pane("terminal", "screen")} textarea`).dispatchEvent(event);
+      await pause();
+    };
+    const typed = () => server.argsOf("terminal_input").map(({ data }) => data).join("");
+    await page.click(shell("connect"));
+    await calm();
+
+    // Терминал: раздел остаётся на месте, вывод подтверждён, скрытый терминал ничего не теряет.
+    await page.click('[data-section="terminal"]');
+    await until(() => page.count(".xterm-rows") === 1 && server.argsOf("start_terminal").length === 1, "the terminal");
+    await calm();
+    check("dock: the terminal opens under the section", page.count('[data-section="overview"][aria-selected=true]') === 1 && titles() === "Test Terminal" && page.text('[data-section="terminal"] [data-shell="opened"]') === "1", titles());
+    await print("first line\r\n");
+    check("dock: shown output is confirmed", server.argsOf("terminal_seen").at(-1)?.size === 12, JSON.stringify(server.argsOf("terminal_seen")));
+    await page.click(shell("dock-collapse"));
+    check("dock: a collapsed panel leaves its count in the bottom line", page.find(shell("dock")).offsetHeight === 0 && page.text(shell("dock-toggle")).includes("1"));
+    await print("printed while hidden\r\n");
+    check("dock: hidden output is confirmed too, or the program would stop", server.argsOf("terminal_seen").length === 2);
+    await keydown("`", { code: "Backquote", ctrlKey: true });
+    await pause(150);
+    check("dock: Ctrl+` brings the panel back with everything printed", page.text(".xterm-rows").includes("first line") && page.text(".xterm-rows").includes("printed while hidden"), page.text(".xterm-rows").trim());
+
+    // Вставка: несколько строк сначала показаны.
+    await paste("ls -la");
+    check("dock: one pasted line goes at once", typed() === "ls -la", typed());
+    await paste("rm -r build\necho done\n");
+    check("dock: several lines are shown before they run", page.text(shell("confirm")).includes("rm -r build") && typed() === "ls -la", page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    check("dock: refused lines are not sent", typed() === "ls -la");
+    await print("\u001b[?2004h");
+    await paste("a\nb");
+    check("dock: a program that knows a paste gets it as it is", typed().includes("\u001b[200~a") && page.count(shell("confirm")) === 0, JSON.stringify(typed()));
+
+    // Высота: стрелки, мышь, пределы, развернуть.
+    const height = () => page.rect(shell("dock")).height;
+    const before = height();
+    await page.key(shell("dock-edge"), "ArrowUp");
+    check("dock: the arrow makes the panel taller and the height is saved", Math.round(height() - before) === 24 && server.settings.dockHeight === Math.round(height()), `${before} → ${height()}, saved ${server.settings.dockHeight}`);
+    const edge = page.find(shell("dock-edge"));
+    edge.setPointerCapture = () => undefined;
+    const pointer = (type, y) => edge.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientY: y }));
+    pointer("pointerdown", 400); pointer("pointermove", 460); await pause(); pointer("pointerup", 460); await pause();
+    check("dock: the mouse moves the edge", Math.round(before + 24 - height()) === 60, `${height()}`);
+    pointer("pointerdown", 400); pointer("pointermove", -4000); await pause(); pointer("pointerup", -4000); await pause();
+    check("dock: the section always keeps its place", page.rect(".screen").height >= 119, String(page.rect(".screen").height));
+    await page.click(shell("dock-maximize"));
+    check("dock: maximized, it takes the place of the section", page.find(".screen").offsetHeight === 0 && height() > 500, String(height()));
+    await page.click('[data-section="overview"]');
+    check("dock: going to a section uncovers it", page.find(".screen").offsetHeight > 0 && page.count("[data-dock-tab]") === 1);
+
+    // Закрытие: простаивающая оболочка закрывается сразу, о программе спрашивают один раз.
+    await page.click(shell("dock-new"));
+    await until(() => server.argsOf("start_terminal").length === 2, "the second terminal");
+    await calm();
+    check("dock: another terminal of the same server is told apart", titles() === "Test Terminal | Test Terminal 2", titles());
+    await page.click("[data-dock-tab]:last-child .close");
+    await calm();
+    check("dock: an idle shell closes without a question", titles() === "Test Terminal" && server.argsOf("close_terminal").length === 1, titles());
+    server.terminalJob = { state: "running", name: "vim" };
+    await page.click("[data-dock-tab] .close");
+    await calm();
+    check("dock: a running program is named before it is interrupted", page.text(shell("confirm")).includes("vim"), page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    check("dock: the refusal keeps it running", titles() === "Test Terminal" && server.argsOf("close_terminal").length === 1);
+    await page.click(tab("s2"));
+    check("dock: another server does not change the panel, and the foreign name stands out", titles() === "Test Terminal" && page.count("[data-dock-tab] .server.foreign") === 1 && page.count(`${pane("terminal", "screen")}`) === 1);
+    server.terminalJob = { state: "unknown" };
+    await page.click(tab("s1"));
+    await page.click(`${tab("s1")} .close`);
+    await calm();
+    check("dock: closing the tab of the server asks too when nothing is known", page.count(shell("confirm")) === 1 && page.text(shell("confirm")).includes("unknown"), page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    server.terminalJob = { state: "idle" };
+
+    // Конец терминала: причина словами, прежний текст, новая оболочка в той же вкладке.
+    await print("\u001b[?1003h\u001b[?1006hlast words\r\n");
+    server.emit("terminal-closed", { sessionId: session(), end: { kind: "lost", detail: "" } });
+    await pause(100);
+    check("dock: a lost connection is told and the text stays", page.text(pane("terminal", "end")).includes("connection to the server is lost") && page.text(".xterm-rows").includes("first line"), page.text(pane("terminal", "end")));
+    await page.click(pane("terminal", "again"));
+    await until(() => server.argsOf("start_terminal").length === 3, "the new shell");
+    await calm();
+    check("dock: a new shell opens in the same tab under the old text", page.count(pane("terminal", "end")) === 0 && page.text(".xterm-rows").includes("first line") && titles() === "Test Terminal");
+    const sizes = server.argsOf("terminal_resize").map(({ request }) => request).filter(({ sessionId }) => sessionId === server.argsOf("start_terminal").at(-1).request.sessionId);
+    check("dock: the new shell learns the size the screen took after the notice was gone", sizes.at(-1)?.rows > server.argsOf("start_terminal").at(-1).request.rows, `${JSON.stringify(sizes)} after ${server.argsOf("start_terminal").at(-1).request.rows} rows`);
+    server.emit("terminal-output", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, data: "$ fresh", size: 7 });
+    await pause(100);
+    const rows = [...page.find(".xterm-rows").children].map((row) => row.textContent.trimEnd()).filter(Boolean);
+    check("dock: the new shell writes under the old text, not over it", rows.at(-1) === "$ fresh" && rows.at(-2) === "last words", rows.join(" | "));
+    check("dock: and does not get the clicks of the program that is gone", !page.find(".xterm").classList.contains("enable-mouse-events"));
+
+    // Журнал: строки, разметка, поиск, уровень, пауза, пропуски, обрыв.
+    await page.click('[data-section="logs"]');
+    await until(() => lines().length === 2, "the lines");
+    check("dock: the system log says what it is", page.text(pane("logs", "origin")) === "systemd journal" && page.count(pane("logs", "level")) === 1 && page.count(pane("logs", "partial")) === 0, page.text(pane("logs", "origin")));
+    await log("<img src=x onerror=alert(1)>\n\u001b[31mred\u001b[0m\n");
+    check("dock: lines are shown as text", lines()[2] === "<img src=x onerror=alert(1)>" && lines()[3] === "red" && page.count(".log-text img") === 0, lines().join("|"));
+    await page.fill(pane("logs", "search"), "ERROR");
+    await pause();
+    check("dock: the search counts what is found among the received lines", page.text(pane("logs", "found")).startsWith("2") && lines().length === 2, `${page.text(pane("logs", "found"))}: ${lines().join("|")}`);
+    await page.fill(pane("logs", "search"), "");
+    await page.click(pane("logs", "pause"));
+    await log("while paused 1\nwhile paused 2\n");
+    check("dock: a pause stops the showing, not the reading", lines().length === 4 && page.text(pane("logs", "pause")).includes("2 lines waiting"), page.text(pane("logs", "pause")));
+    await page.click(pane("logs", "pause"));
+    check("dock: and shows everything afterwards", lines().length === 6 && lines().at(-1) === "while paused 2", lines().join("|"));
+    await log("after the gap\n", 40);
+    check("dock: skipped lines are named", page.text('[data-logs-mark="dropped"]').startsWith("40 lines skipped"), page.text('[data-logs-mark="dropped"]'));
+    await log(Array.from({ length: 500 }, (_, index) => `row ${index}`).join("\n") + "\n");
+    await pause(100);
+    const box = page.find(pane("logs", "text"));
+    /** Последняя строка, которую видно целиком: за краем нарисован ещё запас. */
+    const lastSeen = () => {
+      const bottom = box.getBoundingClientRect().top + box.clientHeight + 1;
+      return [...box.querySelectorAll('[data-logs="line"]')].filter((line) => line.getBoundingClientRect().bottom <= bottom).at(-1)?.textContent;
+    };
+    check("dock: the end of a long log is followed, and only what is seen is drawn", lastSeen() === "row 499" && lines().length < 120, `${lastSeen()}, ${lines().length} rows`);
+    await log("row 500\nrow 501\n");
+    await pause(100);
+    check("dock: every next portion is followed too", lastSeen() === "row 501", lastSeen());
+    box.scrollTop = 19 * 100;
+    box.dispatchEvent(new Event("scroll"));
+    await pause(100);
+    const place = lines()[0];
+    await log("newer\n");
+    check("dock: new lines do not move what is being read", lines()[0] === place && box.scrollTop === 1900 && page.count(pane("logs", "to-end")) === 1, `${place} → ${lines()[0]}, ${box.scrollTop}`);
+    await page.click(pane("logs", "to-end"));
+    await pause(100);
+    check("dock: the button goes to the last lines", lastSeen() === "newer", lastSeen());
+    server.emit("log-stream-closed", { sessionId: server.logs.session, end: { kind: "lost", detail: "" } });
+    await pause(100);
+    const followed = server.argsOf("start_log_stream").length;
+    check("dock: a lost log does not start again on its own", page.text(pane("logs", "end")).includes("lost") && followed === 1, page.text(pane("logs", "end")));
+    await page.click(pane("logs", "resume"));
+    await calm();
+    await pause(100);
+    check("dock: after it is continued the place is marked", page.count('[data-logs-mark="resumed"]') === 1 && server.argsOf("start_log_stream").length === 2);
+    page.find(pane("logs", "level")).value = "error";
+    page.find(pane("logs", "level")).selectedIndex = 2;
+    page.find(pane("logs", "level")).dispatchEvent(new Event("change", { bubbles: true }));
+    await calm();
+    check("dock: the level is asked from the server", server.argsOf("start_log_stream").at(-1).request.log.level === "error" && lines().length === 2, JSON.stringify(server.argsOf("start_log_stream").at(-1).request.log));
+
+    // Выбор журнала: службы, файлы, путь, причины.
+    await page.click(pane("logs", "choose"));
+    await keydown("`", { code: "Backquote", ctrlKey: true });
+    check("dock: the panel does not collapse with its own window open", page.find('[data-logs="dialog"]').offsetHeight > 0);
+    await page.click('[data-logs-kind="service"]');
+    await until(() => page.count("[data-logs-choice]") === 2, "the services");
+    await page.fill('[data-logs="typed"]', "nginx");
+    await page.enter('[data-logs="typed"]');
+    await calm();
+    check("dock: a service is chosen in the same tab", JSON.stringify(server.argsOf("start_log_stream").at(-1).request.log) === '{"source":{"kind":"service","name":"nginx.service"},"lines":300,"since":null,"level":null}' && titles().includes("nginx.service"), JSON.stringify(server.argsOf("start_log_stream").at(-1).request.log));
+    await page.click(pane("logs", "choose"));
+    await page.click('[data-logs-kind="file"]');
+    await until(() => page.count("[data-logs-choice]") === 2, "the files");
+    check("dock: a file tells its size, and which one only root can read", page.texts("[data-logs-choice]")[0].includes("20 KB") && page.texts("[data-logs-choice]")[1].includes("only root") && page.count('[data-logs="incomplete"]') === 1, page.texts("[data-logs-choice]").join("|"));
+    server.next.start_log_stream = () => { throw { kind: "logFailed", reason: "notFound", detail: "" }; };
+    await page.fill('[data-logs="typed"]', "/srv/no.log");
+    await page.enter('[data-logs="typed"]');
+    await calm();
+    check("dock: a file that is not there is not an empty log", page.text(pane("logs", "end")).includes("no such log") && page.count(pane("logs", "empty")) === 0 && page.count(pane("logs", "level")) === 0, page.text(pane("logs", "end")));
+    // Неполный журнал не выдаёт себя за пустой.
+    server.logs.partial = true;
+    server.logs.text = "";
+    await page.click(pane("logs", "choose"));
+    await page.click('[data-logs-kind="system"]');
+    await page.enter('[data-logs="submit"]');
+    await calm();
+    check("dock: a partial log says that the rest is not visible", page.count(pane("logs", "partial")) === 1 && page.text(pane("logs", "empty")).includes("not visible"), page.text(pane("logs", "empty")));
+
+    // Отключение закрывает всё, что панель держала для этого сервера.
+    await page.click('[data-section="overview"]');
+    await page.click(".server-button");
+    await page.click('[data-menu-item="disconnect"]');
+    await calm();
+    check("dock: a disconnected server leaves nothing in the panel", page.count("[data-dock-tab]") === 0 && page.find(shell("dock")).offsetHeight === 0 && page.count(shell("dock-toggle")) === 0);
+    // Просьба открыть журнал подключает сервер.
+    await page.click('[data-section="logs"]');
+    await until(() => page.count("[data-dock-tab]") === 1, "the log of a disconnected server");
+    check("dock: asking for a log connects the server", page.count(`${tab("s1")} .status-dot.connected`) === 1);
+
+    // Источник, которого на сервере нет, виден вместе с причиной.
+    Object.assign(server.capabilities, { docker: false, podman: false });
+    await page.click(tab("s2"));
+    await page.click('[data-section="logs"]');
+    await until(() => page.count("[data-dock-tab]") === 2, "the log of the second server");
+    await calm();
+    await page.click(pane("logs", "choose"));
+    check("dock: a source the server does not have cannot be chosen, and the reason is told", page.find('[data-logs-kind="container"]').disabled && page.text('[data-logs="dialog"]').includes("Docker"), page.text('[data-logs="dialog"]'));
+    await page.click('[data-logs="cancel"]');
+
+    // Длинное имя журнала не вытесняет имя сервера.
+    server.containers = [{ name: "very-long-container-name-of-the-payment-gateway-worker-17", image: "nginx:1" }];
+    Object.assign(server.capabilities, { docker: true });
+    await page.click(tab("s1"));
+    await page.click('[data-section="logs"]');
+    await page.click(pane("logs", "choose"));
+    await page.click('[data-logs-kind="container"]');
+    await page.click("[data-logs-choice]");
+    await calm();
+    const named = page.find("[data-dock-tab][aria-selected=true] .server");
+    check("dock: a long name of a log leaves the name of the server on the tab", named.textContent === "Test" && named.clientWidth >= named.scrollWidth && named.clientWidth > 20 && page.rect("[data-dock-tab][aria-selected=true]").width <= 261, `${named.clientWidth} of ${named.scrollWidth}`);
+
+    // Новый терминал открывается на сервере выбранной вкладки панели, и кнопка его называет.
+    await page.click(tab("s2"));
+    check("dock: the new terminal button names the server of the chosen tab, not of the section above", page.attr(shell("dock-new"), "aria-label") === "New terminal: Test", page.attr(shell("dock-new"), "aria-label"));
+    await page.click("[data-dock-tab]:nth-child(2)");
+
+    // Закрытие приложения: один вопрос на программы всех серверов, и зависший ответ его не отменяет.
+    const destroyed = () => server.calls.filter((call) => call.command === "plugin:window|destroy").length;
+    const sessionOf = (serverId) => server.argsOf("start_terminal").filter(({ request }) => request.serverId === serverId).at(-1).request.sessionId;
+    await page.click(shell("dock-new"));
+    await until(() => server.argsOf("start_terminal").at(-1).request.serverId === "s2", "the terminal of the second server");
+    await calm();
+    await page.click(tab("s1"));
+    await page.click('[data-section="terminal"]');
+    await until(() => server.argsOf("start_terminal").at(-1).request.serverId === "s1", "the terminal of the first server");
+    await calm();
+    server.terminalJobs = { [sessionOf("s1")]: { state: "running", name: "vim" }, [sessionOf("s2")]: { state: "running", name: "top" } };
+    server.emit("tauri://close-requested", null);
+    await until(() => page.count(shell("confirm")) === 1, "the question before closing the app");
+    const programs = page.text(shell("confirm"));
+    check("dock: closing the app asks once and names the programs with their servers", programs.includes("vim (Test)") && programs.includes("top (Other)") && destroyed() === 0, programs);
+    await page.click(shell("confirm-no"));
+    check("dock: the refusal keeps the app and the terminals", destroyed() === 0 && page.count("[data-dock-tab]") === 4 && page.count(shell("confirm")) === 0);
+    server.terminalJobs = {};
+    server.emit("tauri://close-requested", null);
+    await until(() => destroyed() === 1, "the app to close");
+    check("dock: idle shells do not hold the app", page.count(shell("confirm")) === 0);
+
+    // Наименьшее окно и много вкладок: всё достижимо и не вылезает за край.
+    for (let more = 0; more < 6; more += 1) { await page.click(shell("dock-new")); await calm(); }
+    page.window.frameElement.style.width = "640px";
+    page.window.frameElement.style.height = "480px";
+    await pause(400);
+    const inside = (selector) => { const { left, right, top, bottom } = page.rect(selector); return left >= 0 && right <= 640 && top >= 0 && bottom <= 480; };
+    const wide = page.window.document.documentElement.scrollWidth;
+    check("dock: in the smallest window ten tabs and the buttons of the panel are within reach", page.count("[data-dock-tab]") === 10 && wide <= 640 && [shell("dock"), "[data-dock-tab][aria-selected=true]", shell("dock-new"), shell("dock-maximize"), shell("dock-collapse")].every(inside), `${page.count("[data-dock-tab]")} tabs, ${wide} px`);
+    check("dock: the section over the panel keeps its place there and scrolls", page.rect(".screen").height >= 100 && page.rect(shell("dock")).height >= 100, `${page.rect(".screen").height} over ${page.rect(shell("dock")).height}`);
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios];
+  /** Форма сервера, хранилище паролей и вопросы операций. */
+  async function serversScenarios() {
+    const page = await openFrame("servers", '[data-server-open="s1"]');
+    const { fake: server } = page;
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const form = (name) => `[data-server-form="${name}"]`;
+    const field = (name) => `[data-server-field="${name}"]`;
+    const vault = (name) => `[data-vault="${name}"]`;
+    const secret = (name, part) => `[data-server-secret="${name}"] ${part}`;
+    const saves = () => server.argsOf("save_server").map(({ draft }) => draft);
+    const wrong = () => [...page.find(form("dialog")).querySelectorAll("[aria-invalid=true]")].map((element) => element.dataset.serverField).join();
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const escape = async () => { page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await pause(); };
+    /** Щелчок по затемнению: его получает сам <dialog>. */
+    const outside = async (selector) => { page.find(selector).closest("dialog").dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); await pause(); };
+    /** Выбирает значение списка так, как это сделал бы пользователь. */
+    const select = async (selector, value) => { const element = page.find(selector); element.value = value; element.dispatchEvent(new Event("change", { bubbles: true })); await pause(); };
+    const act = async (id, action) => { if (!page.count("[data-server]")) await page.click('[data-shell="server-list"]'); await page.click(`[data-server="${id}"] [data-server-action="${action}"]`); await calm(); };
+    const open = () => page.count(form("dialog")) === 1;
+
+    // Новый сервер: пустые поля названы у полей, и ничего не отправлено.
+    await page.click('[data-shell="add-server"]');
+    await calm();
+    // Форма выше окна кадра: поля прокручиваются, а кнопки стоят под ними.
+    const [fields, footer] = [".content", "footer"].map((part) => page.rect(`${form("dialog")} ${part}`));
+    check("server form: the fields scroll and never lie under the buttons", page.find(`${form("dialog")} .content`).scrollHeight > fields.height && fields.bottom <= footer.top + 1 && footer.bottom <= 700, `${fields.bottom} / ${footer.top}..${footer.bottom}`);
+    await page.fill(field("port"), "");
+    await page.click(form("save"));
+    check("server form: every wrong field is named and nothing is sent", wrong() === "name,host,port" && saves().length === 0 && page.window.document.activeElement.dataset.serverField === "name", wrong());
+    await page.fill(field("host"), "web");
+    check("server form: a corrected field is no longer called wrong", wrong() === "name,port", wrong());
+
+    // Набранное не теряется: щелчок мимо, Escape, отказ бэкенда.
+    await outside(form("dialog"));
+    check("server form: a click outside keeps a changed form", open() && page.value(field("host")) === "web");
+    await escape();
+    check("server form: Escape asks about the changes", page.count('[data-shell="confirm"]') === 1);
+    await escape();
+    check("server form: Escape in the question leaves the form", page.count('[data-shell="confirm"]') === 0 && open() && page.value(field("host")) === "web");
+    await page.fill(field("name"), "Web");
+    await page.fill(field("port"), "2200");
+    server.next.save_server = () => { throw { kind: "serverFailed", reason: "notWritten", field: null, detail: "disk I/O error" }; };
+    await page.click(form("save"));
+    await calm();
+    check("server form: a refused save is explained in the form", open() && flat(form("problem")).includes("Не удалось записать базу") && flat(form("problem")).includes("disk I/O error") && page.value(field("name")) === "Web", flat(form("problem")));
+    server.next.get_server_change_effect = () => { throw { kind: "serverFailed", reason: "badHost", field: "host", detail: "" }; };
+    await page.click(form("save"));
+    await calm();
+    check("server form: a field refused by the backend is marked and has the cursor", wrong() === "host" && page.count(form("problem")) === 0 && page.window.document.activeElement.dataset.serverField === "host", wrong());
+
+    // Первый секрет: мастер-пароль придумывают поверх формы, отказ форму не трогает.
+    server.vault = { configured: false, setUp: false, password: null };
+    await page.fill(secret("password", "input"), "login");
+    await page.click(form("save"));
+    await until(() => page.count('[data-question="unlock"]') === 1, "the question about a new master password");
+    check("vault: the question lies over the form", open() && page.count("dialog[open]") === 2 && page.count('[data-question="repeat"]') === 1 && flat('[data-question="unlock"]').includes("Придумайте мастер-пароль"));
+    await outside('[data-question="unlock"]');
+    check("vault: a click outside does not answer the question", page.count('[data-question="unlock"]') === 1);
+    await page.fill('[data-question="password"]', "short");
+    await page.enter('[data-question="password"]');
+    const short = flat('[data-question="problem"]');
+    await page.fill('[data-question="password"]', "long enough");
+    await page.fill('[data-question="repeat"]', "long enougj");
+    await page.enter('[data-question="password"]');
+    check("vault: a short and a misspelled master password are named", short.includes("не короче восьми") && flat('[data-question="problem"]').includes("не совпадают") && server.argsOf("unlock_credentials").length === 0, `${short} | ${flat('[data-question="problem"]')}`);
+    await escape();
+    await calm();
+    check("vault: a refusal returns to the form with everything typed", open() && page.count('[data-question="unlock"]') === 0 && page.value(field("host")) === "web" && page.count(form("problem")) === 0 && server.servers.length === 3);
+    await page.click(form("save"));
+    await until(() => page.count('[data-question="unlock"]') === 1, "the question again");
+    await page.fill('[data-question="password"]', "long enough");
+    await page.fill('[data-question="repeat"]', "long enough");
+    await page.enter('[data-question="password"]');
+    await calm();
+    const created = saves();
+    check("server form: a repeated save sends the same server and closes the form", !open() && new Set(created.map(({ id }) => id)).size === 1 && server.servers.length === 4 && created.at(-1).port === 2200 && created.at(-1).secrets.password.value === "login", `${created.length} saves, ${server.servers.length} servers`);
+    check("server form: a new server gets a tab and is not connected", page.text(".tab.active .name") === "Web" && server.argsOf("connect_server").length === 0);
+
+    // Правка: секреты названы, но не показаны; меняется только выбранное.
+    await act("s1", "edit");
+    check("server form: Escape closes an unchanged form at once", open());
+    await escape();
+    check("server form: and asks nothing", !open() && page.count('[data-shell="confirm"]') === 0);
+    await act("s1", "edit");
+    check("server form: a saved secret is named and not shown", flat(secret("password", form("secret-state"))) === "Сохранён." && page.count(secret("password", "input")) === 0 && page.count(secret("sudoPassword", "input")) === 0);
+    await page.click(secret("sudoPassword", '[data-secret="clear"]'));
+    check("server form: a deletion is announced before saving", flat(secret("sudoPassword", form("secret-state"))).includes("Будет удалён"));
+    await page.click(secret("password", '[data-secret="set"]'));
+    await page.fill(secret("password", "input"), "typed");
+    await page.click(secret("password", '[data-secret="keep"]'));
+    await page.click(form("save"));
+    await calm();
+    const kinds = Object.entries(saves().at(-1).secrets).map(([name, { kind }]) => `${name}:${kind}`).join();
+    check("server form: only the chosen secret changes", kinds === "password:keep,keyPassphrase:keep,sudoPassword:clear" && server.secrets.s1.password && !server.secrets.s1.sudoPassword, kinds);
+    server.locked = true;
+    await act("s1", "edit");
+    check("server form: with a locked vault it is not known what is saved", flat(secret("password", form("secret-state"))).includes("неизвестно"));
+    await page.fill(field("name"), "Test 2");
+    await page.click(form("save"));
+    await calm();
+    check("server form: a new name needs no master password", !open() && page.count('[data-question="unlock"]') === 0 && server.servers[0].name === "Test 2");
+
+    // Ключ: список, вид файла, просьба о фразе, системное окно.
+    await act("s2", "edit");
+    await page.click('[data-server-auth="privateKey"]');
+    await page.click(form("save"));
+    check("server form: a login with a key needs a file", wrong() === "keyPath", wrong());
+    await select(form("keys"), "/home/u/.ssh/id_ed25519");
+    await until(() => page.count(form("key-state")) === 1, "the answer about the key");
+    check("server form: an encrypted key is named", flat(form("key-state")).includes("защищённый фразой") && flat(form("key-state")).includes("ssh-ed25519") && page.value(field("keyPath")) === "/home/u/.ssh/id_ed25519" && wrong() === "", flat(form("key-state")));
+    server.picked = "/home/u/.ssh/id_ed25519.pub";
+    await page.click(form("pick-key"));
+    await until(() => flat(form("key-state")).includes("открытый ключ"), "the answer about the picked file");
+    check("server form: a public key is explained and can still be saved", !page.find(form("save")).disabled && page.value(field("keyPath")).endsWith(".pub"));
+    server.picked = null;
+
+    // Импорт: значения файла, неполная запись, неизвестный промежуточный сервер.
+    await select(form("import"), "inside");
+    check("server form: an incomplete entry and an unknown jump host are named", page.count(form("import-partial")) === 1 && flat(form("import-jump")).includes("bastion") && page.value(field("host")) === "inside", flat(form("import-jump")));
+    await select(form("import"), "web");
+    check("server form: an entry fills the connection and keeps the name", page.value(field("host")) === "10.0.0.9" && page.value(field("port")) === "2200" && page.value(field("username")) === "anna" && page.value(field("name")) === "Other" && page.count(form("import-jump")) === 0);
+    const [auth, user] = [() => page.find('[data-server-auth="privateKey"]').checked, page.value(field("username"))];
+    await select(form("import"), "inside");
+    check("server form: another entry does not inherit the user of the previous one", user === "anna" && page.value(field("username")) === "root" && page.value(field("port")) === "22" && page.value(field("host")) === "inside", `${user} -> ${page.value(field("username"))}`);
+    check("server form: a server that goes through this one is not offered as its jump host", ![...page.find(field("jump")).options].some((option) => option.value === "s3" || option.value === "s2"));
+    await page.click(form("cancel"));
+    await page.click('[data-shell="confirm-yes"]');
+
+    // Копия: до сохранения её нет, секреты берутся у исходного сервера.
+    server.locked = false;
+    const before = server.servers.length;
+    await act("s1", "duplicate");
+    check("server form: a copy is a new server with the secrets of the original", page.value(field("name")) === "Test 2 (копия)" && flat(secret("password", form("secret-state"))).includes("у исходного сервера"), flat(form("dialog")).slice(0, 80));
+    await escape();
+    check("server form: a copy that was not saved leaves nothing", !open() && server.servers.length === before && page.count("[data-server]") === before);
+    await act("s1", "duplicate");
+    await select(form("import"), "nested");
+    check("server form: a known jump host is chosen", page.value(field("jump")) === "s2");
+    await page.click(form("save"));
+    await calm();
+    const copy = saves().at(-1);
+    check("server form: a saved copy names whose secrets to take", copy.secretsFrom === "s1" && copy.id !== "s1" && copy.jumpHostId === "s2" && server.secrets[copy.id].password);
+
+    // Соединения: программа в терминале зависимого сервера названа, отказ ничего не закрывает.
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server-open="s3"]');
+    await calm();
+    await page.click('[data-section="terminal"]');
+    await until(() => server.argsOf("start_terminal").length === 1, "the terminal");
+    await calm();
+    server.terminalJob = { state: "running", name: "vim" };
+    const connected = () => page.count(`${tab("s3")} .status-dot.connected`) === 1;
+    await act("s2", "edit");
+    await page.fill(field("notes"), "only words");
+    await page.click(form("save"));
+    await calm();
+    check("server form: notes close no connections and ask nothing", !open() && page.count('[data-shell="confirm"]') === 0 && connected());
+    await act("s2", "edit");
+    await page.fill(field("host"), "elsewhere");
+    await page.click(form("save"));
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the connections");
+    check("server form: the question names the program and its server", flat('[data-shell="confirm"]').includes("vim (Inner)") && flat('[data-shell="confirm"]').includes("Other"), flat('[data-shell="confirm"]'));
+    const savedBefore = saves().length;
+    await page.click('[data-shell="confirm-no"]');
+    await calm();
+    check("server form: a refusal keeps the form and the connections", open() && page.value(field("host")) === "elsewhere" && saves().length === savedBefore && connected());
+    await page.click(form("save"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("server form: after consent the connections are closed", !open() && !connected() && server.servers.find(({ id }) => id === "s2").host === "elsewhere");
+
+    // Удаление: один вопрос, запертое хранилище не мешает.
+    server.locked = true;
+    await act("s2", "delete");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question before the deletion");
+    const question = flat('[data-shell="confirm"]');
+    check("servers: the question names who loses the way and what stays in the locked vault", question.includes("Inner") && question.includes("Test 2 (копия)") && question.includes("напрямую") && question.includes("заперто"), question);
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("servers: a server is deleted without the master password", !page.count('[data-server="s2"]') && page.count('[data-question="unlock"]') === 0 && page.count("[data-server]") === server.servers.length);
+
+    // Хранилище: запирание, смена с ошибкой, сброс без пароля.
+    server.locked = false;
+    server.vault.password = "long enough";
+    const openVault = async () => { await page.click('[data-shell="settings"]'); await page.click('[data-shell="vault"]'); await calm(); };
+    await openVault();
+    check("vault: the state is told", flat(vault("state")).includes("Хранилище открыто") && page.count("dialog[open]") === 1, flat(vault("state")));
+    await page.click(vault("lock"));
+    await calm();
+    check("vault: locking says that connections go on", server.locked && flat(vault("done")).includes("соединения работают") && page.count(vault("lock")) === 0 && server.argsOf("disconnect_server").length === 0);
+    await page.click(vault("change"));
+    await page.fill(vault("current"), "mistyped one");
+    await page.fill(vault("next"), "another phrase");
+    await page.fill(vault("repeat"), "another phrase");
+    await page.enter(vault("current"));
+    await calm();
+    check("vault: a wrong current password is named and nothing typed is lost", flat(vault("problem")).includes("не подошёл") && page.value(vault("next")) === "another phrase" && server.argsOf("disconnect_server").length === 0, flat(vault("problem")));
+    await outside(vault("dialog"));
+    check("vault: a click outside keeps the form", page.count(vault("change-form")) === 1);
+    await page.fill(vault("current"), "long enough");
+    await page.enter(vault("current"));
+    await calm();
+    check("vault: the password is changed", server.vault.password === "another phrase" && flat(vault("done")).includes("сменён") && page.count(vault("change-form")) === 0);
+    await page.click(vault("reset"));
+    const armed = () => !page.find(vault("submit")).disabled;
+    const idleBefore = armed();
+    await page.fill(vault("word"), "УДАЛИТЬ ");
+    check("vault: a reset waits for the typed word and asks no password", !idleBefore && armed() && page.count(`${vault("reset-form")} input`) === 1);
+    await page.click(vault("submit"));
+    await calm();
+    check("vault: after a reset the servers stay", flat(vault("state")).includes("паролей нет") && page.count(vault("reset")) === 0 && page.count("[data-server]") === server.servers.length);
+    await page.click(vault("close"));
+
+    // Вход после запирания: вопрос о пароле, неверный оставляет вопрос на экране.
+    server.vault = { configured: true, setUp: false, password: "another phrase" };
+    server.locked = true;
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-question="unlock"]') === 1, "the master password question");
+    await page.fill('[data-question="password"]', "mistyped one");
+    await page.enter('[data-question="password"]');
+    await calm();
+    check("vault: a wrong password keeps the question open", page.count('[data-question="unlock"]') === 1 && flat('[data-question="problem"]').includes("не подошёл"), flat('[data-question="problem"]'));
+    await page.fill('[data-question="password"]', "another phrase");
+    await page.enter('[data-question="password"]');
+    await until(() => page.count(`${tab("s1")} .status-dot.connected`) === 1, "the connection after the password");
+    check("vault: the right password connects the server", page.count("dialog[open]") === 0);
+
+    // Операция спросила пароль поверх окна хранилища: оно показывает новое состояние.
+    server.hold("connect_server");
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server-open="s3"]');
+    await openVault();
+    await page.click(vault("lock"));
+    await calm();
+    server.release("connect_server");
+    await until(() => page.count('[data-question="unlock"]') === 1, "the question over the vault");
+    await page.fill('[data-question="password"]', "another phrase");
+    await page.enter('[data-question="password"]');
+    await calm();
+    check("vault: a question answered over the window is seen in it", flat(vault("state")).includes("Хранилище открыто") && page.count(vault("lock")) === 1 && page.count(vault("done")) === 0, flat(vault("state")));
+    await page.click(vault("close"));
+    await page.click(tab("s1"));
+    await calm();
+
+    // Ключ сменился: главная кнопка и фокус — отказ.
+    server.next.get_overview = () => { throw { kind: "hostKeyMismatch", host: "localhost", port: 2221, keyType: "Ed25519", oldFingerprints: ["SHA256:OLD"], newFingerprint: "SHA256:NEW" }; };
+    await page.click('[data-overview="refresh"]');
+    await until(() => page.count('[data-question="host-key"]') === 1, "the question about the changed key");
+    check("host keys: refusing a changed key is the main button and has the focus", page.find(refuse).classList.contains("primary") && !page.find(agree).classList.contains("primary") && page.window.document.activeElement === page.find(refuse));
+    check("host keys: the question names the server, both fingerprints and both reasons", ["Test 2", "localhost:2221", "SHA256:OLD", "SHA256:NEW", "переустановки", "перехватить"].every((part) => flat('[data-question="host-key"]').includes(part)), flat('[data-question="host-key"]'));
+    await outside('[data-question="host-key"]');
+    check("host keys: a click outside is not an answer", page.count('[data-question="host-key"]') === 1);
+    await page.click(refuse);
+    await until(() => page.count('[data-shell="connect"]') === 1, "the connect card after the refusal");
+    check("host keys: after a refusal the old key stays", server.argsOf("replace_host_key").length === 0);
+
+    // Список не прочитан: причина и повтор вместо «серверов нет».
+    page.close();
+    const broken = await openFrame("listFails", '[data-shell="list-failed"]');
+    check("servers: a list that could not be read says why", broken.text('[data-shell="list-failed"]').includes("database is locked") && broken.count('[data-shell="add-server"]') === 0, broken.text('[data-shell="list-failed"]'));
+    await broken.click('[data-shell="list-failed"] button');
+    await until(() => broken.count("[data-server]") === 2, "the list after the second attempt");
+    check("servers: the second attempt shows the list", broken.count('[data-shell="list-failed"]') === 0);
+    broken.close();
+  }
+
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
@@ -3462,6 +5500,8 @@
     try {
       const only = framed.find((scenarios) => scenarios.name === `${location.hash.slice(1)}Scenarios`);
       if (only) return await only();
+      // Наборы общей страницы зависят друг от друга, поэтому отдельно от кадров идут только все вместе.
+      const wanted = location.hash === "#shared" ? [] : framed;
       await openServer("s1");
       await editorScenarios();
       await keyScenarios();
@@ -3473,7 +5513,7 @@
       await operationScenarios();
       await backgroundScenarios();
       await connectionScenarios();
-      for (const scenarios of framed) await scenarios();
+      for (const scenarios of wanted) await scenarios();
     } catch (error) {
       results.push(`ERROR ${error instanceof Error ? error.message : String(error)}`);
     } finally {

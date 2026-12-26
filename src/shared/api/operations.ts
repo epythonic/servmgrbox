@@ -10,20 +10,26 @@ import { listen } from "@tauri-apps/api/event";
 import { shallowRef } from "vue";
 import { i18n } from "../i18n";
 import { describeAccountFailure } from "../lib/account-failure";
-import { errorText } from "../lib/error-text";
+import { describePackageFailure } from "../lib/package-failure";
+import { describeCleanupFailure } from "../lib/cleanup-failure";
+import { describeSecurityFailure } from "../lib/security-failure";
+import { describeCommandFailure } from "../lib/command-failure";
 import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
 import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
 import { describeFirewallFailure } from "../lib/firewall-failure";
 import { describeKeyFailure } from "../lib/key-failure";
+import { describeLogFailure } from "../lib/log-failure";
+import { describePowerFailure } from "../lib/power-failure";
+import { describeProcessFailure } from "../lib/process-failure";
 import { describeServiceFailure } from "../lib/service-failure";
-import { whileAsking } from "../lib/open-questions";
+import { describeTerminalFailure } from "../lib/terminal-failure";
 import { createOperationQueue, serverOf, type CommandArguments, type Operation, type OperationsView, type RunOptions } from "../lib/operation-queue";
 import { createQuestionGate, type Prompts } from "../lib/question-gate";
 import type { TransferProgress } from "./models";
 
-/** Тот, кто показывает окна с вопросами. Пока это старый код; позже — окна на Vue. */
+/** Тот, кто показывает окна с вопросами: каркас. */
 let prompts: Prompts | null = null;
 
 /** Назначает того, кто задаёт вопросы пользователю. Вызывается один раз при запуске. */
@@ -38,16 +44,16 @@ function asking(): Prompts {
 }
 
 const gate = createQuestionGate({
-  unlock: (error) => whileAsking(() => asking().unlock(error)),
-  trustHostKey: (question, serverId) => whileAsking(() => asking().trustHostKey(question, serverId)),
-  replaceHostKey: (question, serverId) => whileAsking(() => asking().replaceHostKey(question, serverId)),
+  unlock: (error) => asking().unlock(error),
+  trustHostKey: (question, serverId) => asking().trustHostKey(question, serverId),
+  replaceHostKey: (question, serverId) => asking().replaceHostKey(question, serverId),
   acceptHostKey: (serverId, { host, port, fingerprint }) => invoke("accept_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: fingerprint }),
   replaceKnownHostKey: (serverId, { host, port, newFingerprint }) => invoke("replace_host_key", { serverId, expectedHost: host, expectedPort: port, expectedFingerprint: newFingerprint }),
 });
 
 /**
  * Текст ошибки для списка операций. У отказа с кодом (файл, служба, контейнер,
- * проект Compose, crontab, SSH-ключи, файрвол) сообщения нет, и слова подставляются
+ * проект Compose, crontab, SSH-ключи, файрвол, процесс) сообщения нет, и слова подставляются
  * здесь. Новый вид отказа без строки здесь показался бы как `[object Object]`.
  */
 function describeError(error: unknown): string {
@@ -69,14 +75,45 @@ function describeError(error: unknown): string {
   const firewall = describeFirewallFailure(error);
   if (firewall.coded) return joined(t(firewall.key, firewall.params), firewall.detail);
   const account = describeAccountFailure(error);
-  return account.coded ? joined(t(account.key, account.params), account.detail) : errorText(error);
+  if (account.coded) return joined(t(account.key, account.params), account.detail);
+  const packages = describePackageFailure(error);
+  if (packages.coded) return joined(t(packages.key, packages.params), packages.detail);
+  const process = describeProcessFailure(error);
+  if (process.coded) return joined(t(process.key, { process: t("processes.failure.it") }), process.detail);
+  const power = describePowerFailure(error);
+  if (power.coded) return joined(t(power.key), power.detail);
+  const cleanup = describeCleanupFailure(error);
+  if (cleanup.coded) return joined(t(cleanup.key), cleanup.detail);
+  const security = describeSecurityFailure(error);
+  if (security.coded) return joined(t(security.key), security.detail);
+  const terminal = describeTerminalFailure(error);
+  if (terminal.coded) return joined(t(terminal.key), terminal.detail);
+  const log = describeLogFailure(error);
+  if (log.coded) return joined(t(log.key), log.detail);
+  const command = describeCommandFailure(error);
+  return command.coded ? joined(t(command.key), command.detail) : command.detail;
+}
+
+/** Сбой внутри приложения (`AppError::Crashed`) словами языка интерфейса; остальные ошибки как есть. */
+function inWords(error: unknown): unknown {
+  const crashed = typeof error === "object" && error !== null && "kind" in error && error.kind === "crashed";
+  return crashed ? { kind: "crashed", message: i18n.global.t("operations.crashed") } : error;
+}
+
+/** Вызывает команду бэкенда. */
+async function call<T>(command: string, args?: CommandArguments): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error) {
+    throw inWords(error);
+  }
 }
 
 /** Операции и их итоги; каркас только читает. Объект каждый раз новый. */
 export const operations = shallowRef<OperationsView>({ active: [], results: [] });
 
 const queue = createOperationQueue({
-  execute: <T>(command: string, args: CommandArguments, serverId: string | undefined, wanted: () => boolean) => gate.attempt(() => invoke<T>(command, args), serverId, wanted),
+  execute: <T>(command: string, args: CommandArguments, serverId: string | undefined, wanted: () => boolean) => gate.attempt(() => call<T>(command, args), serverId, wanted),
   // Отмена — просьба: чем операция закончилась, скажет её собственный ответ.
   requestCancel: (operationId) => { void invoke("cancel_operation", { operationId }).catch(() => undefined); },
   describe: describeError,
@@ -90,7 +127,7 @@ const queue = createOperationQueue({
  * ждёт прежних действий того же сервера. Чем заканчивается обещание, описано у
  * `OperationQueue.run`.
  */
-export function runOperation<T>(command: string, args?: CommandArguments, options?: RunOptions): Promise<T> {
+export function runOperation<T>(command: string, args?: CommandArguments, options?: RunOptions<T>): Promise<T> {
   return queue.run<T>(command, args, options);
 }
 
@@ -99,7 +136,7 @@ export function runOperation<T>(command: string, args?: CommandArguments, option
  * сохранение профиля), но тоже может потребовать мастер-пароль.
  */
 export function runLocal<T>(command: string, args?: CommandArguments): Promise<T> {
-  return gate.attempt(() => invoke<T>(command, args), serverOf(args));
+  return gate.attempt(() => call<T>(command, args), serverOf(args));
 }
 
 /** Отменяет операцию: ожидающая не начнётся, идущую бэкенд остановит, если ещё может. */

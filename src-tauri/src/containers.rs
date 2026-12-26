@@ -227,12 +227,6 @@ mod live_tests {
             (Some(67_108_864), Some("0.5"))
         );
         assert_eq!(details.mounts[0].source, "data");
-        let request = serde_json::from_value(serde_json::json!({
-            "source": "container", "container": "web", "lines": 10,
-        }))
-        .unwrap();
-        let logs = crate::logs::logs(&live.store, &id, &request, None).unwrap();
-        assert!(logs.contains("err"), "{logs}");
         let whole =
             profile::inspect_resource(&live.store, &id, ResourceKind::Container, "web", None)
                 .unwrap();

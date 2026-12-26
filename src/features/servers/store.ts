@@ -1,0 +1,74 @@
+/**
+ * Сохранённые серверы и открытая форма сервера. Список читает бэкенд один раз
+ * при запуске; дальше его меняют только сохранение и удаление, поэтому их итог
+ * вносится сюда без нового чтения.
+ */
+import { defineStore } from "pinia";
+import { ref, shallowRef } from "vue";
+import type { ServerProfile } from "@/shared/api/models";
+import { listServers } from "@/shared/api/servers";
+
+/** С чем открыта форма: новый сервер, правка или копия. */
+export type ServerFormRequest = { kind: "new" } | { kind: "edit" | "copy"; server: ServerProfile };
+
+export const useServers = defineStore("servers", () => {
+  const list = shallowRef<readonly ServerProfile[]>([]);
+  /** Список прочитан; до этого пустой список не значит, что серверов нет. */
+  const ready = ref(false);
+  /** Почему список не прочитан. */
+  const failure = shallowRef<unknown>(null);
+  /** Открытая форма; `null`, если её нет. */
+  const form = shallowRef<ServerFormRequest | null>(null);
+
+  /** Читает список. Сбой остаётся в `failure`, а прочитанное раньше — на месте. */
+  async function load(): Promise<void> {
+    failure.value = null;
+    try {
+      list.value = await listServers();
+      ready.value = true;
+    } catch (error) {
+      failure.value = error;
+    }
+  }
+
+  /** Сервер по идентификатору; `null`, если его нет. */
+  function find(serverId: string | null | undefined): ServerProfile | null {
+    return list.value.find((server) => server.id === serverId) ?? null;
+  }
+
+  /** Имя сервера для сообщений; если его уже удалили — идентификатор. */
+  function nameOf(serverId: string): string {
+    return find(serverId)?.name ?? serverId;
+  }
+
+  /** Вносит сохранённый сервер: избранные впереди, дальше по имени, как в базе. */
+  function put(server: ServerProfile): void {
+    list.value = [...list.value.filter(({ id }) => id !== server.id), server]
+      .sort((left, right) => Number(right.favorite) - Number(left.favorite) || left.name.localeCompare(right.name));
+  }
+
+  /** Убирает удалённый сервер. Те, кто ходил через него, подключаются теперь напрямую. */
+  function drop(serverId: string): void {
+    list.value = list.value
+      .filter(({ id }) => id !== serverId)
+      .map((server) => (server.jumpHostId === serverId ? { ...server, jumpHostId: undefined } : server));
+  }
+
+  /** Открывает форму нового сервера. */
+  function add(): void {
+    form.value = { kind: "new" };
+  }
+
+  /** Открывает форму с этим сервером или с его копией. Удалённый сервер не открыть. */
+  function openForm(kind: "edit" | "copy", serverId: string): void {
+    const server = find(serverId);
+    if (server) form.value = { kind, server };
+  }
+
+  /** Закрывает форму. */
+  function closeForm(): void {
+    form.value = null;
+  }
+
+  return { list, ready, failure, form, load, find, nameOf, put, drop, add, openForm, closeForm };
+});

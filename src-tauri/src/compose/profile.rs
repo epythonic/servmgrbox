@@ -15,6 +15,9 @@ use std::collections::{BTreeSet, HashMap};
 const IMAGES_SCRIPT: &str = include_str!("../scripts/compose_images.sh");
 /// Предел его вывода: по строке на образ.
 const IMAGES_LIMIT_BYTES: usize = 1024 * 1024;
+/// Предел значений в конфигурации на YAML: у проекта из сотни служб их несколько
+/// тысяч.
+const YAML_LIMIT_EVENTS: usize = 250_000;
 
 /// Сведения о проекте: службы из файлов и что изменит применение. Ничего не
 /// меняет. Проект, файлы которого программа не приняла, — отказ с её
@@ -186,11 +189,22 @@ fn names(value: &Value) -> Vec<String> {
     names
 }
 
+/// Читает YAML с сервера; `None`, если это не он или он раздут ссылками: несколько
+/// строк с якорями разворачиваются в миллионы значений.
+fn read_yaml(text: &str) -> Option<Value> {
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! { max_events: YAML_LIMIT_EVENTS },
+        // `012` в образе или переменной — текст, а не число двенадцать.
+        leading_zero_numbers_as_strings: true,
+    };
+    serde_saphyr::from_str_with_options(text, options).ok()
+}
+
 /// Разбирает итоговую конфигурацию, JSON или YAML. `None` — это не она.
 pub(super) fn parse_config(text: &str) -> Option<(Option<String>, Vec<ComposeDefinition>)> {
     let value = serde_json::from_str::<Value>(text)
         .ok()
-        .or_else(|| serde_yaml::from_str::<Value>(text).ok())?;
+        .or_else(|| read_yaml(text))?;
     let services = value.get("services")?.as_object()?;
     let count = |value: &Value| value.as_u64().and_then(|count| u32::try_from(count).ok());
     let mut found = services
@@ -237,6 +251,27 @@ mod tests {
         for text in ["", "help text", "services: []", "{}"] {
             assert_eq!(parse_config(text), None, "{text}");
         }
+    }
+
+    /// Общие настройки, вынесенные в якорь, достаются службе, а раздутый и
+    /// бесконечно вложенный текст отклоняется быстро.
+    #[test]
+    fn anchors_are_merged_and_bombs_are_refused() {
+        let yaml = "x-common: &common\n  image: nginx:012\nservices:\n  web:\n    <<: *common\n    scale: 2\n";
+        let (_, services) = parse_config(yaml).unwrap();
+        assert_eq!(services[0].image.as_deref(), Some("nginx:012"));
+        assert_eq!(services[0].replicas, Some(2));
+
+        let mut bomb = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n".to_string();
+        for level in 1..9 {
+            let links = vec![format!("*a{}", level - 1); 10].join(", ");
+            bomb.push_str(&format!("a{level}: &a{level} [{links}]\n"));
+        }
+        let begun = std::time::Instant::now();
+        for text in [bomb, "[".repeat(1_000_000)] {
+            assert_eq!(parse_config(&text), None);
+        }
+        assert!(begun.elapsed().as_secs() < 10, "{:?}", begun.elapsed());
     }
 
     /// Служба из файла с этим числом копий.

@@ -130,15 +130,19 @@ export const useServices = defineStore("services", () => {
     setNotice(serverId, { text: [i18n.global.t("services.outcome.gone", { name })], failed: false });
   }
 
-  /** Читает сведения о выбранной службе. Прежние остаются на месте, пока нет новых. */
-  async function readProfile(serverId: string): Promise<void> {
+  /**
+   * Читает сведения о выбранной службе. Прежние остаются на месте, пока нет новых.
+   * `scheduled` — чтение по расписанию: ради него журнал от root не читают, потому
+   * что каждое такое чтение остаётся записью sudo в журнале сервера.
+   */
+  async function readProfile(serverId: string, scheduled = false): Promise<void> {
     const current = sessionCheck(serverId);
     const { selected } = stateOf(serverId);
     if (!current || selected === null) return;
     /** Та же ли служба выбрана: ответ о прежней к ней не относится. */
     const wanted = (): boolean => current() && stateOf(serverId).selected === selected;
     try {
-      const profile = await runOperation<ServiceProfile>("read_service", { serverId, service: selected }, { slot: profileSlotOf(serverId), background: true, subject: selected });
+      const profile = await runOperation<ServiceProfile>("read_service", { serverId, service: selected, wholeJournal: !scheduled }, { slot: profileSlotOf(serverId), background: true, subject: selected });
       if (wanted()) adopt(serverId, profile);
     } catch (error) {
       if (!current() || endSessionAfter(serverId, error)) return;
@@ -155,9 +159,13 @@ export const useServices = defineStore("services", () => {
   function adopt(serverId: string, profile: ServiceProfile): void {
     const state = stateOf(serverId);
     const { unit } = profile;
+    // Записи, прочитанные от root, чтение по расписанию не заменяет неполными.
+    const known = state.profile;
+    const keepsJournal = profile.journalPartial && known?.unit.name === unit.name && !known.journalPartial;
+    const shown = keepsJournal ? { ...profile, journal: known.journal, journalPartial: false } : profile;
     patch(serverId, {
-      units: state.units?.map((known) => (known.name === unit.name ? unit : known)) ?? null,
-      ...(state.selected === unit.name ? { profile, profileError: null } : {}),
+      units: state.units?.map((listed) => (listed.name === unit.name ? unit : listed)) ?? null,
+      ...(state.selected === unit.name ? { profile: shown, profileError: null } : {}),
     });
   }
 
@@ -229,7 +237,7 @@ export const useServices = defineStore("services", () => {
   /** Чтение по расписанию: список и, если панель открыта, сведения. */
   async function poll(serverId: string, background: boolean): Promise<void> {
     await read(serverId, background);
-    if (watched.has(serverId) && (stateOf(serverId).detailsOpen || stateOf(serverId).profile === null)) await readProfile(serverId);
+    if (watched.has(serverId) && (stateOf(serverId).detailsOpen || stateOf(serverId).profile === null)) await readProfile(serverId, background && stateOf(serverId).profile !== null);
   }
 
   /** Перечитывает список после действия, если на экран смотрят; иначе его прочитает следующий показ. */

@@ -1,19 +1,22 @@
 <!--
   Нижняя строка: главная операция, сколько их идёт и сколько ждёт, отметка об
-  итогах, которых пользователь ещё не видел, и кнопка списка всех операций.
+  итогах, которых пользователь ещё не видел, кнопка списка всех операций и кнопка
+  нижней панели со счётчиком её вкладок.
 -->
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { legacy } from "@/legacy/bridge";
 import { operations } from "@/shared/api/operations";
 import { formatElapsed } from "@/shared/lib/format-duration";
 import OperationList from "./OperationList.vue";
+import { useDock } from "./dock";
 import { useClock, useOperationSummary, useOperationTexts } from "./operations";
+import { questionOpen } from "@/shared/lib/questions";
 
 const { t } = useI18n();
 const { titleOf, serverName, cancel } = useOperationTexts();
 const { main, running, queued, attention } = useOperationSummary();
+const dock = useDock();
 const now = useClock(() => main.value !== null);
 const toggle = useTemplateRef("toggle");
 
@@ -37,7 +40,7 @@ async function closeList(): Promise<void> {
 }
 
 // Окно с вопросом важнее списка: список не должен его заслонять. Открыть его снова можно.
-watch(() => legacy.value.dialogOpen, (blocked) => { if (blocked) listOpen.value = false; });
+watch(questionOpen, (blocked) => { if (blocked) listOpen.value = false; });
 // Показывать пустой список незачем.
 watch(() => operations.value.active.length + operations.value.results.length, (count) => { if (!count) listOpen.value = false; });
 </script>
@@ -66,6 +69,7 @@ watch(() => operations.value.active.length + operations.value.results.length, (c
     >
       {{ attention > 0 ? t("operations.attention", { count: attention }) : t("operations.open") }}
     </button>
+    <button v-if="dock.tabs.length" type="button" class="action" data-shell="dock-toggle" :aria-expanded="dock.visible" :title="dock.visible ? t('dock.hide') : t('dock.show')" @click="dock.toggle">{{ t("dock.summary", { count: dock.tabs.length }) }}</button>
     <OperationList v-if="listOpen" @close="closeList" />
   </footer>
 </template>

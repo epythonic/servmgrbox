@@ -19,6 +19,11 @@ export async function pickFiles(): Promise<string[] | null> {
   return pathsOf(await open({ multiple: true, directory: false }));
 }
 
+/** Окно выбора одного файла. `null` — пользователь ничего не выбрал. */
+export async function pickFile(): Promise<string | null> {
+  return pathsOf(await open({ multiple: false, directory: false }))?.[0] ?? null;
+}
+
 /** Окно выбора одной локальной папки. `null` — пользователь ничего не выбрал. */
 export async function pickFolder(): Promise<string | null> {
   return pathsOf(await open({ multiple: false, directory: true }))?.[0] ?? null;

@@ -1,281 +1,157 @@
-use crate::models::{TerminalEvent, TerminalRequest, TerminalResize, TerminalStarted};
-use crate::ssh::{begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS};
-use crate::storage::Store;
-use ssh2::{ErrorCode, ExtendedData};
-use std::collections::{HashMap, VecDeque};
-use std::io::{ErrorKind, Read, Write};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    mpsc, Arc, Mutex,
+//! Терминалы: у каждого своё соединение и свой поток, пока он открыт.
+//!
+//! Модуль не знает о Tauri: вывод и конец терминала уходят в переданную
+//! функцию. Чтение и ввод ведёт `terminal/session.rs`, а что в терминале
+//! работает, узнаёт `terminal/job.rs`.
+
+mod job;
+#[cfg(test)]
+mod live_tests;
+mod session;
+
+use crate::crash::{survive, CRASHED};
+use crate::models::{SessionEnd, TerminalJob, TerminalRequest, TerminalResize, TerminalStarted};
+use crate::ssh::{
+    begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS, OPERATION_CANCELLED,
 };
+use crate::storage::Store;
+use crate::terminal_failure::{TerminalFailure, TerminalReason};
+pub(crate) use session::TerminalSignal;
+use session::{Order, Wire};
+use ssh2::{Channel, ExtendedData};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use std::time::Duration;
 use uuid::Uuid;
 
-#[derive(Debug)]
-pub enum TerminalCommand {
-    Input(Vec<u8>),
-    Resize(u32, u32),
-    Close,
-}
-
+/// Сколько ввода может ждать программу, которая его не читает.
 const MAX_PENDING_INPUT_BYTES: usize = 1024 * 1024;
-const MAX_KEEPALIVE_FAILURES: u8 = 3;
-const KEEPALIVE_RETRY_DELAY: Duration = Duration::from_secs(1);
-const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(12);
+/// Сколько ждать ответа о том, что работает в терминале. Поток терминала мог
+/// застрять на мёртвой связи, поэтому срок держит и тот, кто спрашивает.
+const JOB_PATIENCE: Duration = Duration::from_secs(2);
 
+/// Открытый терминал.
 #[derive(Clone)]
 pub struct TerminalSession {
     server_id: String,
-    sender: mpsc::Sender<TerminalCommand>,
-    pending_input_bytes: Arc<AtomicUsize>,
+    sender: mpsc::Sender<Order>,
+    /// Принятый, но ещё не отправленный ввод, байт.
+    pending_input: Arc<AtomicUsize>,
+    /// Отправленный интерфейсу, но ещё не показанный вывод, байт.
+    unseen: Arc<AtomicUsize>,
+    /// Вместо оболочки работает команда: пока терминал открыт, она не закончилась.
+    runs_command: bool,
 }
 
+/// Открытые терминалы по идентификатору, который выбрал интерфейс.
 pub type TerminalSessions = Arc<Mutex<HashMap<String, TerminalSession>>>;
 
+/// Терминал с этим идентификатором. Отказ — он уже закончился.
+fn find(sessions: &TerminalSessions, session_id: &str) -> Result<TerminalSession, String> {
+    sessions
+        .lock()
+        .map_err(|_| "Terminal session lock was poisoned".to_string())?
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| TerminalFailure::new(TerminalReason::Gone, "").into_error())
+}
+
+/// Просит у сервера терминал и запускает в нём оболочку или команду.
+fn open_channel(client: &mut SshClient, request: &TerminalRequest) -> Result<Channel, String> {
+    let refused = |error: String| TerminalFailure::new(TerminalReason::Refused, &error);
+    let failed = |error: ssh2::Error| {
+        TerminalFailure::new(TerminalReason::NotStarted, error.message()).into_error()
+    };
+    let mut channel = client
+        .open_channel()
+        .map_err(|error| refused(error).into_error())?;
+    SshClient::request_pty(&mut channel, request.cols.max(20), request.rows.max(5))
+        .map_err(|error| refused(error).into_error())?;
+    match command_of(request) {
+        Some(command) => channel.exec(command).map_err(failed)?,
+        None => channel.shell().map_err(failed)?,
+    }
+    channel
+        .handle_extended_data(ExtendedData::Merge)
+        .map_err(failed)?;
+    Ok(channel)
+}
+
+/// Команда вместо оболочки, если она названа.
+fn command_of(request: &TerminalRequest) -> Option<&str> {
+    request
+        .command
+        .as_deref()
+        .filter(|command| !command.trim().is_empty())
+}
+
+/// Открывает терминал. `emit` вызывается из потока терминала с каждой порцией
+/// вывода и один раз с его концом.
 pub fn start(
-    app: AppHandle,
-    store: Store,
-    sessions: TerminalSessions,
-    request: TerminalRequest,
+    store: &Store,
+    sessions: &TerminalSessions,
+    request: &TerminalRequest,
     operation_id: Option<&str>,
+    emit: impl Fn(TerminalSignal) + Send + 'static,
+) -> Result<TerminalStarted, String> {
+    let operation = begin_operation(operation_id);
+    let cancellation = operation.as_ref().map(|operation| operation.cancellation());
+    let started = open(store, sessions, request, cancellation.as_ref(), emit);
+    finish_operation(operation);
+    started
+}
+
+/// То же без учёта операции: её нужно закончить при любом исходе.
+fn open(
+    store: &Store,
+    sessions: &TerminalSessions,
+    request: &TerminalRequest,
+    cancellation: Option<&Arc<AtomicBool>>,
+    emit: impl Fn(TerminalSignal) + Send + 'static,
 ) -> Result<TerminalStarted, String> {
     let session_id = Uuid::parse_str(&request.session_id)
         .map_err(|_| "Invalid terminal session identifier".to_string())?
         .to_string();
-    let (sender, receiver) = mpsc::channel();
-    let pending_input_bytes = Arc::new(AtomicUsize::new(0));
     let profile = store.get_server(&request.server_id)?;
-    let operation = begin_operation(operation_id);
-    let cancellation = operation.as_ref().map(|operation| operation.cancellation());
-    let mut client =
-        match SshClient::connect_with_cancellation(&profile, cancellation.as_ref(), &store) {
-            Ok(client) => client,
-            Err(error) => {
-                finish_operation(operation);
-                return Err(error);
-            }
-        };
-    let mut channel = match client.open_channel() {
-        Ok(channel) => channel,
-        Err(error) => {
-            finish_operation(operation);
-            return Err(error);
-        }
-    };
-    if let Some(cancellation) = cancellation.as_ref() {
-        if cancellation.load(std::sync::atomic::Ordering::SeqCst) {
-            finish_operation(operation);
-            return Err(crate::ssh::OPERATION_CANCELLED.to_string());
-        }
-    }
-    if let Err(error) =
-        SshClient::request_pty(&mut channel, request.cols.max(20), request.rows.max(5))
-    {
-        finish_operation(operation);
-        return Err(error);
-    }
-    let command = request.command.filter(|value| !value.trim().is_empty());
-    let channel_start = if let Some(command) = command.as_deref() {
-        channel
-            .exec(command)
-            .map_err(|error| format!("Could not start the remote command: {error}"))
-    } else {
-        channel
-            .shell()
-            .map_err(|error| format!("Could not start the remote shell: {error}"))
-    };
-    if let Err(error) = channel_start {
-        finish_operation(operation);
-        return Err(error);
-    }
-    if let Err(error) = channel
-        .handle_extended_data(ExtendedData::Merge)
-        .map_err(|error| format!("Could not prepare terminal output: {error}"))
-    {
-        finish_operation(operation);
-        return Err(error);
-    }
+    let mut client = SshClient::connect_with_cancellation(&profile, cancellation, store)?;
+    let channel = open_channel(&mut client, request)?;
     client
         .session_mut()
         .set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
-    if let Err(error) = client.set_nonblocking() {
-        finish_operation(operation);
-        return Err(error);
+    client.set_nonblocking()?;
+    if cancellation.is_some_and(|token| token.load(Ordering::SeqCst)) {
+        return Err(OPERATION_CANCELLED.to_string());
     }
-    if let Err(error) = sessions
+    let (sender, receiver) = mpsc::channel();
+    let session = TerminalSession {
+        server_id: request.server_id.clone(),
+        sender,
+        pending_input: Arc::default(),
+        unseen: Arc::default(),
+        runs_command: command_of(request).is_some(),
+    };
+    sessions
         .lock()
-        .map_err(|_| "Terminal session lock was poisoned".to_string())
-        .map(|mut sessions| {
-            sessions.insert(
-                session_id.clone(),
-                TerminalSession {
-                    server_id: request.server_id.clone(),
-                    sender,
-                    pending_input_bytes: pending_input_bytes.clone(),
-                },
-            )
-        })
-    {
-        finish_operation(operation);
-        return Err(error);
-    }
-    if cancellation
-        .as_ref()
-        .is_some_and(|value| value.load(std::sync::atomic::Ordering::SeqCst))
-    {
-        if let Ok(mut sessions) = sessions.lock() {
-            sessions.remove(&session_id);
-        }
-        let _ = channel.close();
-        finish_operation(operation);
-        return Err(crate::ssh::OPERATION_CANCELLED.to_string());
-    }
-    finish_operation(operation);
-
-    let thread_session_id = session_id.clone();
-    let thread_sessions = sessions.clone();
+        .map_err(|_| "Terminal session lock was poisoned".to_string())?
+        .insert(session_id.clone(), session.clone());
+    let wire = Wire::new(
+        client,
+        channel,
+        receiver,
+        session.pending_input,
+        session.unseen,
+    );
+    let (id, sessions) = (session_id.clone(), sessions.clone());
     thread::spawn(move || {
-        let mut buffer = [0u8; 16 * 1024];
-        let mut pending_input = VecDeque::<(Vec<u8>, usize)>::new();
-        let mut pending_resize = None;
-        let mut retrying_input_write = false;
-        let mut stdout_utf8 = Vec::new();
-        let mut next_keepalive =
-            Instant::now() + Duration::from_secs(KEEPALIVE_INTERVAL_SECONDS.into());
-        let mut keepalive_failures = 0u8;
-        let mut closed = false;
-        let mut close_message = None;
-        while !closed {
-            while let Ok(command) = receiver.try_recv() {
-                match command {
-                    TerminalCommand::Input(data) => {
-                        if !data.is_empty() {
-                            pending_input.push_back((data, 0));
-                        }
-                    }
-                    TerminalCommand::Resize(cols, rows) => {
-                        pending_resize = Some((cols.max(20), rows.max(5)));
-                    }
-                    TerminalCommand::Close => {
-                        closed = true;
-                        break;
-                    }
-                }
-            }
-            if closed {
-                break;
-            }
-            if !retrying_input_write {
-                if let Some((cols, rows)) = pending_resize {
-                    match channel.request_pty_size(cols, rows, None, None) {
-                        Ok(()) => pending_resize = None,
-                        Err(error) if retryable_ssh_error(&error) => {
-                            thread::sleep(TERMINAL_POLL_INTERVAL);
-                            continue;
-                        }
-                        Err(error) => {
-                            close_message =
-                                Some(format!("Terminal connection lost while resizing: {error}"));
-                            closed = true;
-                        }
-                    }
-                }
-            }
-            if closed {
-                break;
-            }
-            if let Some((data, offset)) = pending_input.front_mut() {
-                match channel.write(&data[*offset..]) {
-                    Ok(size) if size > 0 => {
-                        retrying_input_write = false;
-                        *offset += size;
-                        pending_input_bytes.fetch_sub(size, Ordering::Relaxed);
-                        if *offset == data.len() {
-                            pending_input.pop_front();
-                        }
-                    }
-                    Ok(_) => {
-                        retrying_input_write = true;
-                        thread::sleep(TERMINAL_POLL_INTERVAL);
-                        continue;
-                    }
-                    Err(error) if retryable_io_error(&error) => {
-                        retrying_input_write = true;
-                        thread::sleep(TERMINAL_POLL_INTERVAL);
-                        continue;
-                    }
-                    Err(error) => {
-                        close_message = Some(format!(
-                            "Terminal connection lost while sending input: {error}"
-                        ));
-                        closed = true;
-                    }
-                }
-            }
-            if closed {
-                break;
-            }
-            match channel.read(&mut buffer) {
-                Ok(size) if size > 0 => {
-                    emit_utf8_data(&app, &thread_session_id, &mut stdout_utf8, &buffer[..size])
-                }
-                Err(error) if retryable_io_error(&error) => {}
-                Err(error) => {
-                    close_message = Some(format!(
-                        "Terminal connection lost while reading output: {error}"
-                    ));
-                    closed = true;
-                }
-                _ => {}
-            }
-            if Instant::now() >= next_keepalive {
-                match client.session_mut().keepalive_send() {
-                    Ok(seconds) => {
-                        keepalive_failures = 0;
-                        next_keepalive =
-                            Instant::now() + Duration::from_secs(u64::from(seconds.max(1)));
-                    }
-                    Err(error) if error.code() == ErrorCode::Session(-37) => {
-                        next_keepalive = Instant::now() + Duration::from_millis(250);
-                    }
-                    Err(error) => {
-                        keepalive_failures += 1;
-                        if keepalive_failures >= MAX_KEEPALIVE_FAILURES {
-                            close_message = Some(format!("SSH connection lost: {error}"));
-                            closed = true;
-                        } else {
-                            next_keepalive = Instant::now() + KEEPALIVE_RETRY_DELAY;
-                        }
-                    }
-                }
-            }
-            if channel.eof() {
-                closed = true;
-            }
-            if !closed {
-                thread::sleep(TERMINAL_POLL_INTERVAL);
-            }
+        let end = survive(|| wire.run(&emit)).unwrap_or_else(|| SessionEnd::Lost {
+            detail: CRASHED.to_string(),
+        });
+        if let Ok(mut sessions) = sessions.lock() {
+            sessions.remove(&id);
         }
-        flush_utf8_data(&app, &thread_session_id, &mut stdout_utf8);
-        let exit_status = command.as_ref().and_then(|_| channel.exit_status().ok());
-        let _ = channel.close();
-        let _ = channel.wait_close();
-        let _ = thread_sessions
-            .lock()
-            .map(|mut sessions| sessions.remove(&thread_session_id));
-        let _ = app.emit(
-            "terminal-closed",
-            TerminalEvent {
-                session_id: thread_session_id,
-                data: close_message.unwrap_or_else(|| match exit_status {
-                    Some(0) => "Remote command finished".to_string(),
-                    Some(status) => format!("Remote command exited with status {status}"),
-                    None => "Remote shell exited".to_string(),
-                }),
-            },
-        );
+        emit(TerminalSignal::Ended(end));
     });
     Ok(TerminalStarted {
         session_id,
@@ -283,166 +159,138 @@ pub fn start(
     })
 }
 
+/// Отправляет ввод программе.
 pub fn input(sessions: &TerminalSessions, session_id: &str, data: String) -> Result<(), String> {
-    let session = sessions
-        .lock()
-        .map_err(|_| "Terminal session lock was poisoned".to_string())?
-        .get(session_id)
-        .cloned()
-        .ok_or_else(|| "That terminal session is no longer connected".to_string())?;
+    let session = find(sessions, session_id)?;
     let data = data.into_bytes();
     let length = data.len();
-    reserve_input_bytes(&session.pending_input_bytes, length)?;
-    session
+    reserve_input(&session.pending_input, length)
+        .map_err(|()| TerminalFailure::new(TerminalReason::InputFull, "").into_error())?;
+    session.sender.send(Order::Input(data)).map_err(|_| {
+        session.pending_input.fetch_sub(length, Ordering::Relaxed);
+        TerminalFailure::new(TerminalReason::Gone, "").into_error()
+    })
+}
+
+/// Сообщает программе новый размер экрана.
+pub fn resize(sessions: &TerminalSessions, request: &TerminalResize) -> Result<(), String> {
+    find(sessions, &request.session_id)?
         .sender
-        .send(TerminalCommand::Input(data))
-        .map_err(|_| {
-            session
-                .pending_input_bytes
-                .fetch_sub(length, Ordering::Relaxed);
-            "That terminal session is no longer connected".to_string()
-        })
+        .send(Order::Resize(request.cols, request.rows))
+        .map_err(|_| TerminalFailure::new(TerminalReason::Gone, "").into_error())
 }
 
-pub fn resize(sessions: &TerminalSessions, request: TerminalResize) -> Result<(), String> {
-    let sender = sessions
-        .lock()
-        .map_err(|_| "Terminal session lock was poisoned".to_string())?
-        .get(&request.session_id)
-        .map(|session| session.sender.clone())
-        .ok_or_else(|| "That terminal session is no longer connected".to_string())?;
-    sender
-        .send(TerminalCommand::Resize(request.cols, request.rows))
-        .map_err(|_| "That terminal session is no longer connected".to_string())
-}
-
-pub fn close(sessions: &TerminalSessions, session_id: &str) -> Result<(), String> {
-    if let Some(sender) = sessions
-        .lock()
-        .map_err(|_| "Terminal session lock was poisoned".to_string())?
-        .get(session_id)
-        .map(|session| session.sender.clone())
-    {
-        let _ = sender.send(TerminalCommand::Close);
+/// Интерфейс показал столько байт вывода: можно читать дальше. О закрытом
+/// терминале сообщать уже некому, и это не ошибка.
+pub fn seen(sessions: &TerminalSessions, session_id: &str, size: usize) {
+    if let Ok(session) = find(sessions, session_id) {
+        // Больше отправленного показать нельзя.
+        let _ = change(&session.unseen, |unseen| Some(unseen.saturating_sub(size)));
     }
-    Ok(())
 }
 
+/// Что работает в терминале. Законченный терминал свободен; без ответа за две
+/// секунды — неизвестно.
+pub fn job(sessions: &TerminalSessions, session_id: &str) -> TerminalJob {
+    let Ok(session) = find(sessions, session_id) else {
+        return TerminalJob::Idle;
+    };
+    if session.runs_command {
+        return TerminalJob::Running { name: None };
+    }
+    let (answer, answered) = mpsc::channel();
+    if session.sender.send(Order::Job(answer)).is_err() {
+        return TerminalJob::Idle;
+    }
+    answered
+        .recv_timeout(JOB_PATIENCE)
+        .unwrap_or(TerminalJob::Unknown)
+}
+
+/// Просит закрыть терминалы, подходящие под условие.
+fn close_where(sessions: &TerminalSessions, wanted: impl Fn(&str, &TerminalSession) -> bool) {
+    let Ok(sessions) = sessions.lock() else {
+        return;
+    };
+    for (_, session) in sessions.iter().filter(|(id, session)| wanted(id, session)) {
+        let _ = session.sender.send(Order::Close);
+    }
+}
+
+/// Закрывает терминал. Уже закрытый не считается ошибкой.
+pub fn close(sessions: &TerminalSessions, session_id: &str) {
+    close_where(sessions, |id, _| id == session_id);
+}
+
+/// Закрывает терминалы одного сервера.
 pub fn close_server(sessions: &TerminalSessions, server_id: &str) {
-    let senders = sessions
-        .lock()
-        .map(|mut sessions| {
-            let session_ids = sessions
-                .iter()
-                .filter(|(_, session)| session.server_id == server_id)
-                .map(|(session_id, _)| session_id.clone())
-                .collect::<Vec<_>>();
-            session_ids
-                .into_iter()
-                .filter_map(|session_id| sessions.remove(&session_id))
-                .map(|session| session.sender)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    for sender in senders {
-        let _ = sender.send(TerminalCommand::Close);
-    }
+    close_where(sessions, |_, session| session.server_id == server_id);
 }
 
-pub fn close_all(sessions: &TerminalSessions) {
-    let senders = sessions
-        .lock()
-        .map(|mut sessions| {
-            sessions
-                .drain()
-                .map(|(_, session)| session.sender)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    for sender in senders {
-        let _ = sender.send(TerminalCommand::Close);
-    }
+/// Занимает место в очереди ввода; ошибка — места нет.
+fn reserve_input(pending: &AtomicUsize, length: usize) -> Result<(), ()> {
+    change(pending, |current| {
+        current
+            .checked_add(length)
+            .filter(|next| *next <= MAX_PENDING_INPUT_BYTES)
+    })
 }
 
-fn retryable_io_error(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut
-    )
-}
-
-fn retryable_ssh_error(error: &ssh2::Error) -> bool {
-    matches!(
-        error.code(),
-        ErrorCode::Session(-37) | ErrorCode::Session(-9)
-    )
-}
-
-fn reserve_input_bytes(pending: &AtomicUsize, length: usize) -> Result<(), String> {
-    let mut current = pending.load(Ordering::Relaxed);
+/// Меняет счётчик, который одновременно меняют другие потоки; ошибка — новое
+/// значение недопустимо, и счётчик прежний. Готовый метод стандартной библиотеки
+/// переименован, а нового имени нет в самой старой поддерживаемой версии Rust.
+fn change(counter: &AtomicUsize, next: impl Fn(usize) -> Option<usize>) -> Result<(), ()> {
+    let mut current = counter.load(Ordering::Relaxed);
     loop {
-        let Some(next) = current.checked_add(length) else {
-            return Err(
-                "Terminal input queue is full; wait for the remote host to catch up".to_string(),
-            );
-        };
-        if next > MAX_PENDING_INPUT_BYTES {
-            return Err(
-                "Terminal input queue is full; wait for the remote host to catch up".to_string(),
-            );
-        }
-        match pending.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+        let wanted = next(current).ok_or(())?;
+        match counter.compare_exchange_weak(current, wanted, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return Ok(()),
-            Err(value) => current = value,
+            Err(changed) => current = changed,
         }
     }
 }
 
-fn emit_utf8_data(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>, data: &[u8]) {
-    pending.extend_from_slice(data);
-    let mut output = String::new();
-    let mut consumed = 0;
-    loop {
-        match std::str::from_utf8(&pending[consumed..]) {
-            Ok(valid) => {
-                output.push_str(valid);
-                consumed = pending.len();
-                break;
-            }
-            Err(error) => {
-                let valid_end = consumed + error.valid_up_to();
-                output.push_str(
-                    std::str::from_utf8(&pending[consumed..valid_end]).unwrap_or_default(),
-                );
-                let Some(invalid_length) = error.error_len() else {
-                    consumed = valid_end;
-                    break;
-                };
-                output.push('\u{FFFD}');
-                consumed = valid_end + invalid_length;
-            }
-        }
-    }
-    pending.drain(..consumed);
-    if !output.is_empty() {
-        emit_data(app, session_id, output);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn flush_utf8_data(app: &AppHandle, session_id: &str, pending: &mut Vec<u8>) {
-    if !pending.is_empty() {
-        let output = String::from_utf8_lossy(pending).into_owned();
-        pending.clear();
-        emit_data(app, session_id, output);
+    /// Изменения счётчика из разных потоков не теряются.
+    #[test]
+    fn a_shared_counter_loses_no_change() {
+        let counter = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..10_000 {
+                        assert_eq!(change(&counter, |value| Some(value + 1)), Ok(()));
+                    }
+                });
+            }
+        });
+        assert_eq!(counter.load(Ordering::Relaxed), 40_000);
     }
-}
 
-fn emit_data(app: &AppHandle, session_id: &str, data: String) {
-    let _ = app.emit(
-        "terminal-output",
-        TerminalEvent {
-            session_id: session_id.to_string(),
-            data,
-        },
-    );
+    /// Очередь ввода ограничена и после отказа не меняется.
+    #[test]
+    fn the_input_queue_is_bounded() {
+        let pending = AtomicUsize::new(0);
+        assert_eq!(reserve_input(&pending, MAX_PENDING_INPUT_BYTES), Ok(()));
+        assert_eq!(reserve_input(&pending, 1), Err(()));
+        assert_eq!(pending.load(Ordering::Relaxed), MAX_PENDING_INPUT_BYTES);
+        assert_eq!(reserve_input(&pending, usize::MAX), Err(()));
+    }
+
+    /// Закрытый терминал свободен, а ввод в него — отказ с причиной.
+    #[test]
+    fn a_terminal_that_is_gone_is_told() {
+        let sessions = TerminalSessions::default();
+        assert_eq!(job(&sessions, "x"), TerminalJob::Idle);
+        let error = input(&sessions, "x", "ls".to_string()).unwrap_err();
+        assert_eq!(
+            TerminalFailure::parse(&error).unwrap().reason,
+            TerminalReason::Gone
+        );
+        seen(&sessions, "x", 5);
+        close(&sessions, "x");
+    }
 }

@@ -6,7 +6,7 @@
 use super::testing::{list as names, reason_of};
 use super::*;
 use crate::models::{
-    AccountGap, AccountProtection, LoginState, NewAccountPart, ServerProfile, ShellState,
+    AccountProtection, LoginState, NewAccountPart, RightsGap, ServerProfile, ShellState,
 };
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{firewalld_server, fw_server, Live};
@@ -275,6 +275,18 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
         let user = list.users.iter().find(|user| user.name == "boss").unwrap();
         assert_eq!(user.protection, Some(AccountProtection::Active));
         assert_eq!(user.shell_state, ShellState::Login);
+
+        // Хранилище заперли: новым соединением не проверить, и изменение не
+        // начинается, а просит мастер-пароль.
+        store.credentials().lock();
+        let locked = set_groups(store, &boss, "boss", &names(&["doors"]), &both, true, None);
+        assert!(
+            locked
+                .as_ref()
+                .is_err_and(|error| error.starts_with("MASTER_PASSWORD_REQUIRED:")),
+            "{locked:?}"
+        );
+        assert_eq!(stand.groups("boss"), ["doors"]);
     });
 }
 
@@ -296,7 +308,7 @@ fn live_a_user_without_root_sees_the_list_only() {
             matches!(
                 unknown,
                 AccountLogins::Unknown {
-                    reason: AccountGap::NeedsRoot,
+                    reason: RightsGap::NeedsRoot,
                     ..
                 }
             ),

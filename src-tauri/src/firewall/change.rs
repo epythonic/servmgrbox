@@ -365,6 +365,7 @@ fn run_guarded(
         ),
     };
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    host.ensure_can_enter()?;
     host.begin_commit();
     let output = match host.script(&arguments) {
         Ok(output) => output,
@@ -814,6 +815,29 @@ mod tests {
 
     /// Запрет при включённом UFW ставится первым, под откатом, и остаётся
     /// после подтверждения новым соединением.
+    /// Хранилище заперли при открытом соединении: запрет проверить нечем, и он
+    /// не начинается. Разрешение доступа не сужает и проходит.
+    #[test]
+    fn a_locked_vault_stops_a_deny_before_it_starts() {
+        let mut host = server("ufw", &[ufw_state(true, &["ufw allow 2222/tcp"])]);
+        host.locked = true;
+        let deny = rule(RuleEffect::Deny, 8080, RuleProtocol::Tcp, None);
+        let error = add(&mut host, &deny, true).unwrap_err();
+        assert!(error.starts_with("MASTER_PASSWORD_REQUIRED:"), "{error}");
+        assert!(host.calls_of("script").is_empty() && host.calls_of("run").is_empty());
+        assert!(!host.committed);
+
+        let mut host = server(
+            "ufw",
+            &[
+                ufw_state(true, &["ufw allow 2222/tcp"]),
+                ufw_state(true, &["ufw allow 2222/tcp", "ufw allow 8080/tcp"]),
+            ],
+        );
+        host.locked = true;
+        assert!(add(&mut host, &allow(8080), false).is_ok());
+    }
+
     #[test]
     fn a_deny_goes_first_and_is_confirmed_by_a_new_connection() {
         let wanted = rule(

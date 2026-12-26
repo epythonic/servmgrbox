@@ -1,11 +1,11 @@
 [package]
 name = "servmgrbox"
-version = "1.0.7"
+version = "2.0.0"
 description = "Agentless desktop control panel for Linux servers over SSH. Based on Serverbox."
 authors = ["epythonic", "Serverbox contributors"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.88.0"
+rust-version = "1.89.0"
 
 [lib]
 name = "servmgrbox_lib"
@@ -20,7 +20,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
 base64 = "0.22"
 sha2 = "0.10"
 sha1 = "0.11"
@@ -37,9 +37,11 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 walkdir = "2"
 
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"

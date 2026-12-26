@@ -9,7 +9,7 @@ const tauri = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => undefined) }));
 
-const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, networkTool: "ss", journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
+const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
 
 /** Запись папки `/srv` с этим именем. */
 function entry(name: string, kind: FolderEntry["kind"] = "file"): FolderEntry {
@@ -51,7 +51,7 @@ describe("file actions", () => {
     tauri.invoke.mockImplementation((command, args) => {
       const serverId = typeof args?.serverId === "string" ? args.serverId : "";
       if (command === "connect_server") return Promise.resolve({ serverId, connectedAt: "now", capabilities });
-      if (command === "list_remote_folder") return Promise.resolve({ items: [], hasMore: false, total: 0, hiddenCount: 0, truncated: false });
+      if (command === "list_remote_folder") return Promise.resolve({ items: [], hasMore: false, total: 0, hiddenCount: 0, truncated: false, unnamed: 0 });
       try {
         return Promise.resolve(reply(command, args));
       } catch (error) {

@@ -22,34 +22,121 @@ export interface ServerProfile {
   lastConnectedAt?: string;
 }
 
+/** Что сделать с сохранённым секретом. Прежнего значения интерфейс не знает. */
+export type SecretChange = { kind: "keep" } | { kind: "set"; value: string } | { kind: "clear" };
+
+/** Выбор по каждому секрету сервера. */
+export interface SecretChanges {
+  password: SecretChange;
+  keyPassphrase: SecretChange;
+  sudoPassword: SecretChange;
+}
+
+/** Какие секреты сервера сохранены. */
+export type SavedSecrets = Record<keyof SecretChanges, boolean>;
+
+/** Сервер из формы. */
+export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "favorite"> {
+  /** Идентификатор нового сервера выбирает интерфейс: повтор не создаёт второго. */
+  isNew: boolean;
+  secrets: SecretChanges;
+  /** Сервер, с которого снимают копию: оставленные секреты берутся у него. */
+  secretsFrom?: string;
+}
+
+/** Сохранённый сервер и серверы, соединения которых закрыты. */
 export interface ServerSaveResult {
   server: ServerProfile;
   invalidatedServerIds: string[];
 }
 
+/** Итог удаления сервера. */
+export interface ServerDeleteResult {
+  invalidatedServerIds: string[];
+  /** `false` — секреты ещё в зашифрованном файле: их сотрёт следующее отпирание. */
+  secretsErased: boolean;
+}
+
+/** Почему сервер не сохранён или не удалён. */
+export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "jumpCycle" | "jumpGone" | "gone" | "notWritten";
+
+/** Поле формы сервера, к которому относится отказ. */
+export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "jumpHost" | "notes";
+
+/** Ошибка бэкенда «сервер не сохранён» (`AppError::ServerFailed`). */
+export interface ServerFailure {
+  kind: "serverFailed";
+  reason: ServerReason;
+  field: ServerField | null;
+  /** Слова базы без изменений; пусто, если их нет. */
+  detail: string;
+}
+
+/** Почему хранилище паролей не открыто или не изменено. */
+export type CredentialReason = "tooShort" | "notConfigured" | "unsupported" | "notRead" | "notWritten" | "notDeleted";
+
+/** Ошибка бэкенда о хранилище паролей (`AppError::CredentialFailed`). */
+export interface CredentialFailure {
+  kind: "credentialFailed";
+  reason: CredentialReason;
+  /** Слова системы без изменений; пусто, если их нет. */
+  detail: string;
+}
+
+/** Закрытый ключ из `~/.ssh`, с которым можно подключиться. */
 export interface SshKey {
   path: string;
   name: string;
-  kind: string;
-  sizeBytes: number;
+  /** Тип ключа так, как его называет OpenSSH; `null`, если файл его не говорит. */
+  algorithm: string | null;
+  /** Ключ открывается фразой. */
+  encrypted: boolean;
 }
 
+/**
+ * Что за файл указан закрытым ключом: `putty` приложение не читает, `hardware` —
+ * ключ в аппаратном брелоке, `forbidden` — файл есть, но прочитать его не дают.
+ */
+export type KeyFileState = "ready" | "encrypted" | "publicKey" | "putty" | "hardware" | "notAKey" | "missing" | "forbidden";
+
+/** Ответ о файле ключа. Содержимого в нём нет. */
+export interface KeyFileCheck {
+  state: KeyFileState;
+  algorithm: string | null;
+}
+
+/** Промежуточный сервер из `ProxyJump`. */
+export interface SshConfigJump {
+  /** Как он записан в файле. */
+  name: string;
+  host: string;
+  username: string | null;
+  port: number;
+  /** Промежуточных серверов несколько, этот из них последний. */
+  several: boolean;
+}
+
+/** Имя из `~/.ssh/config` с настройками, с которыми к нему подключился бы `ssh`. */
 export interface SshConfigEntry {
   alias: string;
-  host?: string;
-  username?: string;
-  port?: number;
-  keyPath?: string;
+  host: string;
+  username: string | null;
+  port: number;
+  keyPath: string | null;
+  jump: SshConfigJump | null;
+  /** В файле есть то, что приложение не вычисляет: настройки могут отличаться. */
+  partial: boolean;
 }
 
-export interface AppStateSnapshot {
-  version: number;
-  servers: ServerProfile[];
-  sshKeys: SshKey[];
-  sshConfigEntries: SshConfigEntry[];
+/** Что для формы сервера нашлось в `~/.ssh`. */
+export interface SshSources {
+  keys: SshKey[];
+  entries: SshConfigEntry[];
 }
 
+/** Состояние хранилища паролей. */
 export interface CredentialStatus {
+  /** Файл хранилища есть; до первого секрета его не бывает. */
   configured: boolean;
   unlocked: boolean;
 }
@@ -66,7 +153,6 @@ export interface ServerCapabilities {
   docker: boolean;
   podman: boolean;
   sudo: boolean;
-  networkTool: string | null;
   journalctl: boolean;
   logread: boolean;
   cron: boolean;
@@ -76,7 +162,7 @@ export interface ServerCapabilities {
 }
 
 /** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
-export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "authentication" | "privateKey";
+export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "penalized" | "authentication" | "privateKey" | "noSecret";
 
 /** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
 export interface ConnectionFailure {
@@ -114,13 +200,45 @@ export interface SwapStats {
   percent: number;
 }
 
-export interface DiskUsage {
-  mount: string;
-  filesystem: string;
-  usedBytes: number;
-  availableBytes: number;
+/** Где лежат данные файловой системы; `network` — на другом сервере, `memory` — в оперативной памяти. */
+export type FileSystemKind = "disk" | "network" | "memory";
+
+/** Место на файловой системе. */
+export interface SpaceUsage {
   totalBytes: number;
+  usedBytes: number;
+  /** Доступно обычному пользователю. */
+  availableBytes: number;
+  /** Оставлено для root и служебных данных. */
+  reservedBytes: number;
+  /** Доля занятого, как в `df`: без оставленного для root. */
   percent: number;
+}
+
+/** Сколько файлов файловая система ещё может создать. */
+export interface InodeUsage {
+  total: number;
+  used: number;
+  percent: number;
+}
+
+/** Файловая система сервера: одна запись, сколько бы раз она ни была подключена. */
+export interface FileSystem {
+  /** Главное место подключения. */
+  mount: string;
+  /** Остальные папки, где она подключена. */
+  otherMounts: string[];
+  /** Устройство или папка на другом сервере. */
+  source: string;
+  /** Вид, как его называет ядро: `ext4`, `btrfs`, `nfs4`. */
+  fileSystem: string;
+  kind: FileSystemKind;
+  /** `null` — сервер размера не сообщил. */
+  space: SpaceUsage | null;
+  /** `null` — файловая система inode не считает. */
+  inodes: InodeUsage | null;
+  /** Не ответила в срок. */
+  silent: boolean;
 }
 
 /**
@@ -167,67 +285,178 @@ export interface ServerOverview {
   memory: MemoryStats | null;
   /** `null` — сведений нет; нулевой объём — подкачка не настроена. */
   swap: SwapStats | null;
-  disks: DiskUsage[];
+  disks: FileSystem[];
   uptimeSeconds: number | null;
   /** Средняя нагрузка за 1, 5 и 15 минут. */
   loadAverages: [number, number, number] | null;
   interfaces: OverviewInterface[];
 }
 
-export interface DiskMount {
-  mount: string;
-  filesystem: string;
-  usedBytes: number;
-  availableBytes: number;
-  totalBytes: number;
-  percent: number;
-  inodeUsed?: number;
-  inodeTotal?: number;
-  inodePercent?: number;
-}
+/** Что занимает место; `other` — ни файл, ни папка, или сервер вида не сообщил. */
+export type DiskEntryKind = "folder" | "file" | "other";
 
-export interface LargestFile {
+/** Папка или файл и занятое ими место. */
+export interface DiskEntry {
   path: string;
-  sizeBytes: number;
-  modifiedAt?: number;
+  /** Занятое место; у папки — вместе с содержимым. */
+  bytes: number;
+  kind: DiskEntryKind;
+  /** Секунды эпохи Unix; `null`, если запись исчезла после обхода. */
+  modifiedAt: number | null;
+  /** Длина файла: у разреженного она больше занятого места. */
+  lengthBytes: number | null;
 }
 
-export interface LargestDirectory {
+/** Запись, в имени которой есть перевод строки. */
+export interface UnnamedEntry {
+  /** Папка, где она лежит. */
+  folder: string;
+  /** Путь до перевода строки; он не настоящий. */
+  beginning: string;
+  bytes: number;
+}
+
+/** Процесс, который держит удалённый файл. */
+export interface HeldProcess {
+  pid: number;
+  name: string | null;
+}
+
+/** Удалённый файл, место которого ещё занято. */
+export interface HeldFile {
+  /** Путь до удаления. */
   path: string;
-  sizeBytes: number;
-  depth: number;
+  bytes: number;
+  /** Где подключён его диск, главное место первым; пусто, если соединению его не видно. */
+  mounts: string[];
+  /** Не больше двадцати. */
+  processes: HeldProcess[];
+  /** Сколько процессов держат его всего. */
+  holders: number;
 }
 
-export interface DockerDiskUsage {
-  imagesBytes: number;
-  containersBytes: number;
-  volumesBytes: number;
-  buildCacheBytes: number;
-  otherBytes: number;
-  totalBytes: number;
-  reclaimableBytes: number;
+/** Почему измерение шло с правами пользователя, а не root. */
+export interface MeasureGap {
+  reason: "needsRoot" | "passwordMissing" | "passwordRejected";
+  detail: string;
 }
 
-export interface DiskExplorerSnapshot {
-  mounts: DiskMount[];
-  largestFiles: LargestFile[];
-  largestDirs: LargestDirectory[];
-  dockerUsage?: DockerDiskUsage;
+/** Чем занята папка: самое большое в ней и чего измерить не удалось. */
+export interface DiskMeasurement {
+  folder: string;
+  /** Папки и файлы от больших к меньшим; мелких здесь нет. */
+  entries: DiskEntry[];
+  unnamed: UnnamedEntry[];
+  /** Сколько файлов и папок обойдено. */
+  walked: number;
+  /** Сколько папок не прочитано. */
+  unread: number;
+  /** Обход прерван по сроку: чего в нём нет, то не измерено. */
+  cut: boolean;
+  /** Записей было больше, чем показано. */
+  capped: boolean;
+  /** Измерена вся файловая система, и найденное можно сверить с занятым. */
+  whole: boolean;
+  /** Вид файловой системы, если папка — место подключения. */
+  fileSystem: string | null;
+  /** Занято на файловой системе после обхода. */
+  usedBytes: number | null;
+  /** Удалённые файлы, которые держат процессы, со всех дисков сервера. */
+  held: HeldFile[];
+  /** `null` — обход шёл от root. */
+  gap: MeasureGap | null;
 }
 
+/** Ответ на измерение; `noFolder` — папки нет, или войти в неё нельзя. */
+export type MeasureOutcome = { status: "measured"; measurement: DiskMeasurement } | { status: "noFolder" };
+
+/** Образы, контейнеры, тома или кэш сборки словами программы контейнеров. */
+export interface ContainerUsageKind {
+  /** Название вида, как его пишет программа: `Images`, `Local Volumes`. */
+  name: string;
+  count: number | null;
+  /** Сколько из них используется. */
+  active: number | null;
+  /** Округлённый размер, например `1.2GB`. */
+  size: string;
+  reclaimable: string;
+}
+
+/** Место, занятое контейнерами. */
+export interface ContainerDiskUsage {
+  /** `docker` или `podman`. */
+  program: string;
+  kinds: ContainerUsageKind[];
+}
+
+/**
+ * Состояние процесса; `waiting` — ждёт диска или сети и до конца ожидания не
+ * замечает даже KILL, `headless` — завершился только главный поток.
+ */
+export type ProcessState = "running" | "sleeping" | "waiting" | "stopped" | "zombie" | "headless" | "idle" | "other";
+
+/** Процесс сервера. Узнаётся по паре «номер, время запуска». */
 export interface ProcessInfo {
   pid: number;
-  user: string;
-  cpuPercent: number;
-  memoryPercent: number;
-  rssBytes: number;
-  runtimeSeconds: number;
-  command: string;
+  /** Время запуска в тиках от включения сервера. */
+  startedTicks: number;
+  parent: number;
+  name: string;
+  /** Начало командной строки; `null`, если её нет или ей нельзя верить. */
+  command: string | null;
+  userId: number;
+  /** Имя пользователя; `null`, если сервер его не знает. */
+  user: string | null;
+  state: ProcessState;
+  /** Поток ядра. */
+  kernel: boolean;
+  threads: number;
+  /** Сколько тиков процессора процесс занял с запуска. */
+  cpuTicks: number;
+  /** То же полсекунды назад, если счётчики читались дважды. */
+  earlierCpuTicks: number | null;
+  /** Занятая память вместе с общей; у потоков ядра её нет. */
+  memoryBytes: number | null;
+  /** Через процесс идёт это подключение. */
+  guardsAccess: boolean;
 }
 
-export interface Page<T> {
-  items: T[];
-  hasMore: boolean;
+/** Процессы сервера и то, без чего их счётчики ничего не значат. */
+export interface ProcessList {
+  processes: ProcessInfo[];
+  /** Время работы сервера в секундах, когда прочитаны счётчики. */
+  uptimeSeconds: number;
+  /** То же для `earlierCpuTicks`. */
+  earlierUptimeSeconds: number | null;
+  ticksPerSecond: number;
+  cores: number | null;
+  memoryTotalBytes: number | null;
+  /** Сервер показывает пользователю только его собственные процессы. */
+  ownOnly: boolean;
+}
+
+/** Сведения о процессе, которых нет в списке; `null` — нет или не видно. */
+export interface ProcessDetails {
+  /** Полная командная строка. */
+  command: string | null;
+  folder: string | null;
+  program: string | null;
+  unit: SystemdUnit | null;
+  container: { engine: "docker" | "podman"; id: string } | null;
+}
+
+/** Чем закончилось завершение: `running` — через три секунды процесс ещё работает. */
+export type SignalOutcome = "ended" | "running" | "zombie";
+
+/** Почему сигнал не отправлен. */
+export type ProcessReason = "gone" | "zombie" | "init" | "kernel" | "cutsAccess" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в действии с процессом. */
+export interface ProcessFailure {
+  kind: "processFailed";
+  reason: ProcessReason;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
 }
 
 /** Загружен ли юнит службы и почему нет. */
@@ -281,13 +510,15 @@ export interface ServiceProfile {
   canReload: boolean;
   /** Последние строки журнала; `null`, если на сервере нет `journalctl`. */
   journal: string[] | null;
+  /** В `journal` только записи пользователя соединения: остальные ему не видны. */
+  journalPartial: boolean;
 }
 
 /** Действие со службой. */
 export type ServiceAction = "start" | "stop" | "restart" | "reload" | "enable" | "disable";
 
 /** Почему действие со службой не выполнено или сведения не прочитаны. */
-export type ServiceReason = "notFound" | "masked" | "failed" | "accessUnit" | "invalidName" | "noSystemd";
+export type ServiceReason = "notFound" | "masked" | "failed" | "accessUnit" | "configInvalid" | "invalidName" | "noSystemd";
 
 /** Отказ в действии со службой: ошибка бэкенда с `kind: "serviceFailed"`. */
 export interface ServiceFailure {
@@ -354,6 +585,8 @@ export interface FolderPage {
   hiddenCount: number;
   /** Папка больше предела чтения: показана не вся. */
   truncated: boolean;
+  /** Сколько записей пропущено: их имена не в UTF-8 или система этого компьютера их не принимает. */
+  unnamed: number;
 }
 
 /** Почему действие с файлом не выполнено; причину назначает приложение. */
@@ -369,6 +602,7 @@ export type FileReason =
   | "tooLarge"
   | "binary"
   | "notUtf8"
+  | "unsupportedName"
   | "mixedLineEndings"
   | "cancelled"
   | "other";
@@ -684,41 +918,237 @@ export interface ComposeFailure {
   project: ComposeProject | null;
 }
 
-export interface PortInfo {
-  protocol: string;
-  state: string;
-  localAddress: string;
-  remoteAddress: string;
-  process: string;
-  pid?: number;
+/** Протокол открытого порта или соединения. */
+export type SocketProtocol = "tcp" | "udp";
+
+/** На каких адресах ждёт порт: только сам сервер, один адрес или все. Пускает ли файрвол, отсюда не видно. */
+export type ListenScope = "loopback" | "address" | "all";
+
+/** Состояние соединения TCP. */
+export type SocketState = "established" | "synSent" | "synReceived" | "finWait1" | "finWait2" | "timeWait" | "closeWait" | "lastAck" | "closing" | "closed";
+
+/** Соединения с одним удалённым адресом, сложенные вместе. */
+export interface SocketPeer {
+  protocol: SocketProtocol;
+  address: string;
+  /** Удалённый порт; у клиентов открытого порта он случайный и не назван. */
+  port: number | null;
+  count: number;
+  states: { state: SocketState; count: number }[];
 }
+
+/** Полный счёт соединений, даже если адреса перечислены не все. */
+export interface SocketCount {
+  active: number;
+  opening: number;
+  closing: number;
+  /** Число разных удалённых адресов. */
+  addresses: number;
+}
+
+/** Контейнер, которому принадлежит порт. */
+export interface SocketContainer {
+  engine: "docker" | "podman";
+  /** Начало идентификатора; известно, если контейнер живёт в сети сервера. */
+  id: string | null;
+  /**
+   * Адрес и порт контейнера; известны, если порт опубликовал Docker. По адресу
+   * различаются контейнеры на одном порту разных адресов сервера.
+   */
+  address: string | null;
+  port: number | null;
+}
+
+/** Служба или сокет systemd, которым принадлежит порт. */
+export interface SystemdUnit {
+  name: string;
+  /** Служба пользователя, а не системы: в «Службах» её нет. */
+  user: boolean;
+}
+
+/** Открытый порт на одном адресе. */
+export interface Listener {
+  protocol: SocketProtocol;
+  address: string;
+  port: number;
+  scope: ListenScope;
+  /** Принимает ли порт на `::` и IPv4; `null` — узнать не удалось. */
+  alsoIpv4: boolean | null;
+  /** Номер сокета в ядре: пока порт открыт, он не меняется. */
+  socket: string;
+  owner: { id: number; name: string | null };
+  unit: SystemdUnit | null;
+  container: SocketContainer | null;
+  total: SocketCount;
+  /** Самые частые адреса; все посчитаны в `total`. */
+  peers: SocketPeer[];
+}
+
+/** Программа, которая держит открытый порт. */
+export interface SocketProgram {
+  socket: string;
+  name: string;
+  /** Процессы программы: один и тот же может держать несколько сокетов порта. */
+  pids: number[];
+  unit: SystemdUnit | null;
+  container: SocketContainer | null;
+}
+
+/** Открытые порты и соединения сервера. */
+export interface SocketList {
+  listeners: Listener[];
+  /** Куда подключается сам сервер; самые частые первыми. */
+  outgoing: SocketPeer[];
+  outgoingTotal: SocketCount;
+  /** Программы, которые видит пользователь соединения. */
+  programs: SocketProgram[];
+  /** Читал root: других программ уже не узнать. */
+  allPrograms: boolean;
+  /** Порт, через который подключено приложение. */
+  sshPort: number | null;
+}
+
+/** Программы открытых портов, прочитанные от root. */
+export type SocketOwners =
+  | { status: "read"; programs: SocketProgram[] }
+  | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected"; detail: string };
 
 export interface TerminalStarted {
   sessionId: string;
   serverId: string;
 }
 
-export interface TerminalEvent {
+/** Вывод терминала. `size` возвращается бэкенду, когда вывод показан. */
+export interface TerminalOutput {
   sessionId: string;
   data: string;
+  size: number;
 }
 
+/** Чем закончился терминал или слежение за журналом; без `status` программу убил сигнал или код не пришёл. */
+export type SessionEnd =
+  | { kind: "exited"; status: number | null }
+  | { kind: "lost"; detail: string }
+  | { kind: "closed" };
+
+/** Событие о конце терминала. */
+export interface TerminalClosed {
+  sessionId: string;
+  end: SessionEnd;
+}
+
+/** Что сейчас работает в терминале; `unknown` — узнать не удалось. */
+export type TerminalJob =
+  | { state: "idle" }
+  | { state: "running"; name: string | null }
+  | { state: "unknown" };
+
+/** Почему терминал не открыт или не принял ввод. */
+export type TerminalReason = "refused" | "notStarted" | "gone" | "inputFull";
+
+/** Отказ терминала. */
+export interface TerminalFailure {
+  kind: "terminalFailed";
+  reason: TerminalReason;
+  /** Слова сервера как есть. */
+  detail: string;
+}
+
+/** Откуда журнал. */
+export type LogSource =
+  | { kind: "system" }
+  | { kind: "service"; name: string }
+  | { kind: "container"; name: string }
+  /** Запущенный проект Compose; `service` оставляет одну его службу. */
+  | { kind: "compose"; project: string; service: string | null }
+  /** Файл сервера, а с `container` — файл внутри контейнера. */
+  | { kind: "file"; path: string; container: string | null };
+
+/** С какого времени показывать записи: за час или с начала дня по часам сервера. */
+export type LogPeriod = "hour" | "today";
+
+/** Наименьшая важность записи; её понимает только журнал systemd. */
+export type LogLevel = "error" | "warning";
+
+/** Какой журнал показать. Время и уровень действуют, только если источник их понимает. */
+export interface LogRequest {
+  source: LogSource;
+  /** Сколько последних строк показать до новых. */
+  lines: number;
+  since: LogPeriod | null;
+  level: LogLevel | null;
+}
+
+/** Что показано на самом деле: журнал systemd, память `syslogd`, файл или вывод Docker, Podman и Compose. */
+export type LogOrigin =
+  | { kind: "journal" }
+  | { kind: "buffer" }
+  | { kind: "file"; path: string }
+  | { kind: "program" };
+
+/** Слежение началось. */
 export interface LogStreamStarted {
   sessionId: string;
-  serverId: string;
+  origin: LogOrigin;
+  /** Показаны только записи пользователя соединения: остальные ему не видны. */
+  partial: boolean;
 }
 
-export interface TerminalTab {
-  id: string;
-  serverId: string;
-  sessionId?: string;
-  title: string;
-  command?: string;
-  buffer: string;
-  connecting: boolean;
-  cols?: number;
-  rows?: number;
-  closed?: boolean;
+/** Новые строки журнала. Следующие придут, когда интерфейс сообщит, что показал эти. */
+export interface LogOutput {
+  sessionId: string;
+  text: string;
+  /** Сколько строк перед этими отброшено: их было больше предела. */
+  dropped: number;
+}
+
+/** Событие о конце слежения. */
+export interface LogStreamClosed {
+  sessionId: string;
+  end: SessionEnd;
+}
+
+/** Файл журнала из `/var/log`. */
+export interface LogFile {
+  path: string;
+  /** Байт. */
+  size: number;
+  /** Время изменения, секунды с начала эпохи. */
+  modified: number;
+  /** Может ли читать его тот, от чьего имени прочитан список. */
+  readable: boolean;
+}
+
+/** Файлы журналов, свежие первыми. */
+export interface LogFiles {
+  files: LogFile[];
+  /** Есть папки, в которые войти нельзя: файлы в них не названы. */
+  closedFolders: boolean;
+  truncated: boolean;
+}
+
+/** Почему журнал не открыт. */
+export type LogReason =
+  | "noSystemLog"
+  | "noRuntime"
+  | "noCompose"
+  | "notFound"
+  | "notRunning"
+  | "noShell"
+  | "notAFile"
+  | "badPath"
+  | "badName"
+  | "needsRoot"
+  | "passwordMissing"
+  | "passwordRejected"
+  | "notStarted";
+
+/** Отказ открыть журнал. */
+export interface LogFailure {
+  kind: "logFailed";
+  reason: LogReason;
+  /** Слова сервера как есть. */
+  detail: string;
 }
 
 /** Программа cron сервера; `other` — не узнана. */
@@ -823,19 +1253,314 @@ export interface CronFailure {
   hint: { kind: "sundayIsZero" } | { kind: "stepNeedsRange"; suggestion: string } | null;
 }
 
-export interface PackageInfo {
+/** Менеджер пакетов, с которым умеет работать приложение. */
+export type PackageManager = "apt" | "apk";
+
+/** Установленный пакет. */
+export interface Package {
+  /** Имя, которое понимает менеджер: у пакета чужой архитектуры — вместе с ней. */
   name: string;
   version: string;
   architecture: string;
   description: string;
-  installed: boolean;
-  upgradeVersion?: string;
+  /** Администратор удержал пакет на этой версии. */
+  held: boolean;
+  /** `security`: `null` — менеджер не говорит, закрывает ли обновление уязвимость. */
+  upgrade: { version: string; security: boolean | null } | null;
 }
 
-export interface PackagePage {
+/** Работает ли с пакетами какая-нибудь программа. `unknown`: сервер этого не показывает. */
+export type PackageWork = { status: "idle" } | { status: "busy"; program: string | null } | { status: "unknown" };
+
+/** Состояние пакетов сервера. */
+export interface PackageState {
+  manager: PackageManager;
+  packages: Package[];
+  /** Прочитаны ли обновления. Если нет, то `upgrade: null` ничего не значит. */
+  upgradesKnown: boolean;
+  /** Что менеджер сказал о репозиториях; пусто, если всё в порядке. */
+  detail: string;
+  /** Когда сервер обновлял списки репозиториев, секунды Unix; `null` — ни разу. */
+  listsUpdatedAt: number | null;
+  work: PackageWork;
+  /** Ненастроенные пакеты. */
+  unfinished: string[];
+  /** Работа менеджера оборвана: без её окончания он ничего не изменит. */
+  interrupted: boolean;
+  reboot: RebootNeed;
+}
+
+/**
+ * Нужна ли серверу перезагрузка. `notNeeded` говорит только сам сервер, а без
+ * признаков ответ — `unknown`. `running` — версия работающего ядра.
+ */
+export type RebootNeed =
+  | { state: "needed"; running: string; reason: RebootReason }
+  | { state: "notNeeded"; running: string }
+  | { state: "unknown"; running: string };
+
+/** Почему нужна перезагрузка: отметка сервера, ядро новее работающего, прежнее ядро удалено, ответ `needs-restarting`. */
+export type RebootReason =
+  | { kind: "flag"; packages: string[] }
+  | { kind: "newerKernel"; installed: string }
+  | { kind: "kernelRemoved" }
+  | { kind: "tool" };
+
+/** Запустится ли сервер SSH со своими настройками; `detail` — слова sshd. */
+export type SshConfigVerdict = { state: "valid" } | { state: "invalid"; detail: string } | { state: "unknown" };
+
+/** Что сделать с питанием сервера. */
+export type PowerKind = "reboot" | "powerOff";
+
+/** Назначенное на сервере, кем бы оно ни было назначено. */
+export interface PowerPlan {
+  /** `null` — вид, незнакомый приложению; его имя в `word`. */
+  kind: PowerKind | null;
+  word: string;
+  /** Срок в микросекундах Unix по часам сервера. */
+  atMicros: number;
+  /** Сообщение тому, кто работает на сервере; пусто, если его нет. */
+  message: string;
+}
+
+/** Что известно о назначенном; `unknown` — узнать не у кого. */
+export type PlanReading = { state: "planned"; plan: PowerPlan } | { state: "nothing" } | { state: "unknown" };
+
+/** Признак загрузки: у новой загрузки он другой. */
+export interface BootSign { bootId: string; initStarted: string }
+
+/** Запустится ли служба доступа сама. */
+export type AccessAutostart = "yes" | "no" | "unknown";
+
+/** Всё, что нужно знать до перезагрузки или выключения. */
+export interface PowerState {
+  /** Часы сервера, секунды Unix. */
+  serverTime: number;
+  boot: BootSign;
+  /** Может ли сервер держать срок. */
+  keepsTime: boolean;
+  plan: PlanReading;
+  /** Обычным пользователям вход уже закрыт. */
+  loginClosed: boolean;
+  /** Кто работает за терминалом; `null` — сервер не умеет этого сказать. */
+  people: { name: string; terminal: string; from: string }[] | null;
+  /** Программы, которые просят не выключать сервер. */
+  holders: { who: string; why: string }[];
+  work: PackageWork;
+  /** Установка пакетов оборвана. */
+  interrupted: boolean;
+  /** Служба, через которую пришло соединение. */
+  accessUnit: string | null;
+  autostart: AccessAutostart;
+  reboot: RebootNeed;
+}
+
+/** Вернётся ли доступ к серверу после перезагрузки. */
+export interface AccessForecast { config: SshConfigVerdict; accessUnit: string | null; autostart: AccessAutostart }
+
+/** Просьба перезагрузить или выключить; `minutes: null` — сразу. */
+export interface PowerRequest { kind: PowerKind; minutes: number | null; accessLossAccepted: boolean }
+
+/** Чем закончилась просьба. `started` — сервер начал, связь с ним прервётся. */
+export type PowerOutcome =
+  | { outcome: "planned"; state: PowerState }
+  | { outcome: "started" }
+  | { outcome: "unknown"; detail: string };
+
+/** Почему перезагрузка или выключение не назначены, не отменены или не начаты. */
+export type PowerReason = "busy" | "occupied" | "changed" | "noTimer" | "held" | "accessAtRisk" | "badDelay" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в действии с питанием сервера. */
+export interface PowerFailure {
+  kind: "powerFailed";
+  reason: PowerReason;
+  /** Слова сервера как есть; у `busy` — имя программы. */
+  detail: string;
+}
+
+/** Готовая очистка. */
+export type CleanupJob = { kind: "journal"; keepMegabytes: number } | { kind: "packages" } | { kind: "containers" };
+
+/** Сколько места могут освободить очистки. */
+export interface CleanupSizes {
+  /** Почему не прочитано то, что закрыто для пользователя соединения. */
+  gap: MeasureGap | null;
+  /** `null` — журнала systemd здесь нет или он не прочитан. */
+  journalBytes: number | null;
+  /** Менеджер пакетов; пусто, если его нет или он не прочитан. */
   manager: string;
-  packages: Page<PackageInfo>;
-  pendingUpgrades: number;
+  /** `null` — менеджер не хранит скачанное, не поддержан или не прочитан. */
+  packagesBytes: number | null;
+  /** `null` — Docker и Podman нет, или они не ответили (`containersDetail`). */
+  containers: { program: string; images: number | null; buildCache: string | null } | null;
+  /** Docker или Podman отвечает только root, а он недоступен. */
+  containersClosed: boolean;
+  containersDetail: string;
+}
+
+/** Чем закончилась очистка; у контейнеров размеры — слова программы. */
+export type CleanupOutcome =
+  | { outcome: "measured"; beforeBytes: number; afterBytes: number }
+  | { outcome: "containers"; imagesRemoved: number | null; imagesFreed: string | null; cacheFreed: string | null; problem: string }
+  | { outcome: "unknown"; detail: string };
+
+/** Почему очистки не было. */
+export type CleanupReason = "busy" | "absent" | "unavailable" | "badKeep" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в очистке. */
+export interface CleanupFailure {
+  kind: "cleanupFailed";
+  reason: CleanupReason;
+  /** Слова сервера как есть; у `busy` — имя программы. */
+  detail: string;
+}
+
+/** Итог поиска в репозиториях; `more` — найдено больше, чем показано. */
+export interface PackageSearch { packages: { name: string; description: string }[]; more: boolean }
+
+/** Сведения о пакете. */
+export interface PackageDetails {
+  version: string;
+  description: string;
+  homepage: string | null;
+  installedBytes: number | null;
+  depends: string[];
+}
+
+/**
+ * Что сделать с пакетами. `upgradeSecurity` — обновить только пакеты с исправлениями
+ * безопасности, `finish` — довести до конца оборванную установку.
+ */
+export type PackageChange = { kind: "install" | "remove" | "upgrade"; name: string } | { kind: "upgradeAll" } | { kind: "upgradeSecurity" } | { kind: "finish" };
+
+/** Пакет в плане: `from` нет у нового, `to` — у удаляемого. */
+export interface PlannedPackage { name: string; from: string | null; to: string | null; security: boolean | null }
+
+/** План изменения: что с пакетами сделает менеджер сервера. */
+export interface PackagePlan {
+  installs: PlannedPackage[];
+  upgrades: PlannedPackage[];
+  removals: PlannedPackage[];
+  /** Что обновление всех пакетов или одних исправлений оставит на прежней версии. */
+  staying: { name: string; held: boolean }[];
+  /** Менеджер сначала обновит себя, и состав обновлений может измениться. */
+  approximate: boolean;
+  /** Не удалось узнать, чей SSH-сервер или оболочка: удаление может отрезать доступ. */
+  accessUnknown: boolean;
+  downloadBytes: number | null;
+  /** Строки менеджера: с ними сервер сверяет план перед изменением. */
+  lines: string[];
+}
+
+/** Чем закончилось изменение. `newSettings: null` — ответ сервера потерян. */
+export type PackageOutcome =
+  | { status: "done"; newSettings: string[] | null }
+  | { status: "partly"; remaining: string[]; detail: string; newSettings: string[] | null }
+  /** Приложение перестало ждать, а менеджер на сервере ещё работает. */
+  | { status: "continues" }
+  | { status: "unknown"; detail: string };
+
+/** Итог обновления списков репозиториев. */
+export interface ListsRefresh { complete: boolean; detail: string }
+
+/** Почему пакеты не прочитаны или не изменены. Причину назначает бэкенд. */
+export type PackageReason =
+  | "needsRoot" | "passwordMissing" | "passwordRejected" | "unsupported" | "busy" | "interrupted" | "changed" | "badName"
+  | "notFound" | "held" | "needed" | "protected" | "wouldRemove" | "noSpace" | "listsUnavailable" | "rejected";
+
+/** Отказ в чтении или изменении пакетов. */
+export interface PackageFailure {
+  kind: "packageFailed";
+  reason: PackageReason;
+  /** Пакеты или программа, на которые указывает причина. */
+  names: string[];
+  /** Ответ сервера как есть; пусто, если его нет. */
+  detail: string;
+}
+
+/**
+ * Куда ведёт туннель: `local` — порт этого компьютера к цели, видной с сервера;
+ * `remote` — порт сервера к цели, видной с этого компьютера; `socks` — прокси,
+ * где цель называет программа.
+ */
+export type TunnelKind = "local" | "remote" | "socks";
+
+/** Сохранённый туннель. */
+export interface TunnelConfig {
+  id: string;
+  serverId: string;
+  name: string;
+  kind: TunnelKind;
+  /** Где принимаются соединения: на этом компьютере, у обратного — на сервере. */
+  bindHost: string;
+  bindPort: number;
+  /** Цель; у прокси пуста. */
+  targetHost: string;
+  targetPort: number;
+}
+
+/** Поля формы туннеля; у нового нет `id`. */
+export type TunnelInput = Omit<TunnelConfig, "id"> & { id: string | null };
+
+/** Почему туннелем нельзя пользоваться. */
+export type TunnelReason =
+  | "empty" | "badPort" | "badHost" | "notLoopback" | "portBusy" | "portForbidden" | "addressUnknown" | "notListening"
+  | "remoteRefused" | "widerThanAsked" | "connection" | "lost" | "needsUser" | "stillStopping" | "other";
+
+/** Поле формы, к которому относится отказ. */
+export type TunnelField = "name" | "bindHost" | "bindPort" | "targetHost" | "targetPort";
+
+/** Отказ туннеля. */
+export interface TunnelFailure {
+  reason: TunnelReason;
+  /** Поле, которое надо исправить; `null`, если дело не в форме. */
+  field: TunnelField | null;
+  /** Адрес, на который указывает причина; пусто, если его нет. */
+  target: string;
+  /** Сообщение системы или сервера как есть; пусто, если его нет. */
+  detail: string;
+  /** На каком шаге прервалось подключение к серверу. */
+  connection: Omit<ConnectionFailure, "kind"> | null;
+}
+
+/** Последнее несостоявшееся соединение туннеля. */
+export interface TunnelRefusal {
+  /** Когда, в миллисекундах от 1970 года. */
+  at: number;
+  target: string;
+  /**
+   * `forbidden` — пересылку запрещает sshd; `unreachable` — сервер не смог
+   * подключиться к цели; `silent` — ответа о цели нет; `local` — не отвечает
+   * цель на этом компьютере.
+   */
+  reason: "forbidden" | "unreachable" | "silent" | "local";
+  detail: string;
+}
+
+/** Можно ли пользоваться туннелем. */
+export type TunnelState =
+  | { status: "stopped" }
+  | { status: "starting" }
+  | {
+    status: "running";
+    since: number;
+    connections: number;
+    /** Адреса, на которых туннель слушает на самом деле; `null` — узнать не удалось. */
+    listens: string[] | null;
+    /** Сервер слушает только у себя, хотя просили шире. */
+    narrowed: boolean;
+    lastRefusal: TunnelRefusal | null;
+  }
+  /** Связь потеряна, попытки продолжаются. */
+  | { status: "reconnecting"; failure: TunnelFailure; retryAt: number }
+  | { status: "failed"; failure: TunnelFailure };
+
+/** Состояние туннеля с номером изменения: больший номер новее. */
+export interface TunnelReport {
+  id: string;
+  serverId: string;
+  revision: number;
+  state: TunnelState;
 }
 
 /** Пускает ли оболочка: `missing` — такой программы на сервере нет. */
@@ -1240,11 +1965,172 @@ export type FirewallActionResult =
   | { status: "rolledBack"; reason: string }
   /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
   | { status: "unverified"; reason: string; rollbackSeconds: number };
-export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
-export interface SavedCommand { id: string; serverId?: string; name: string; command: string; }
-export interface TunnelConfig { id: string; serverId: string; name: string; kind: "local" | "remote" | "socks"; bindHost: string; bindPort: number; targetHost: string; targetPort: number; }
-export interface TunnelStatus { id: string; running: boolean; error?: string; }
-export interface CommandResult { serverId: string; serverName: string; stdout: string; stderr: string; exitCode: number; error?: string; }
+
+/**
+ * Можно ли верить списку исправлений. `untold` — менеджер не говорит, что закрывает
+ * уязвимости (`apk`); `noLists` — сервер ни разу не загружал списки; `noSource` —
+ * источника исправлений нет в настройках APT; `unread` — ответ не прочитан.
+ */
+export type SecurityAnswer = "known" | "untold" | "noLists" | "noSource" | "unread";
+
+/** Исправление, которое ждёт установки. Удержанное само не поставится. */
+export interface WaitingFix { name: string; from: string; to: string; held: boolean }
+
+/** Исправления безопасности и основания для ответа о них. Время — секунды Unix. */
+export interface SecurityUpdates {
+  answer: SecurityAnswer;
+  fixes: WaitingFix[];
+  /** Сколько ещё обновлений; у `apk` — все. */
+  others: number;
+  /** `null` — списков на сервере нет. */
+  listsUpdatedAt: number | null;
+  /** Когда источник исправлений менялся последний раз; `null` — неизвестно. */
+  sourceChangedAt: number | null;
+  /** Слова менеджера: предупреждения или причина сбоя. */
+  detail: string;
+}
+
+/** До какого дня (`ГГГГ-ММ-ДД`) выпуск поддерживают; `null` — сервер этого не знает. */
+export interface ReleaseSupport {
+  /** Название системы словами сервера; бывает пустым. */
+  release: string;
+  ends: string | null;
+  /** Конец продлённой поддержки, которая входит в сам дистрибутив. */
+  extendedEnds: string | null;
+}
+
+/**
+ * Что мешает обновлениям ставиться самим: нет программы, выключена установка, всё
+ * расписание APT или загрузка списков, не идёт таймер, не работает cron, нет задания,
+ * нет источника исправлений или ни один из них программе не разрешён.
+ */
+export type AutoProblem =
+  | { kind: "programMissing" | "switchedOff" | "periodicOff" | "listsOff" | "cronStopped" | "scheduleMissing" | "noSource" | "sourcesExcluded" }
+  | { kind: "timerOff"; name: string };
+
+/** Автоматические обновления APT. */
+export interface AutoUpdates {
+  installed: boolean;
+  /** Действующие настройки их включают. */
+  switchedOn: boolean;
+  /** Пусто — обновления ставятся сами. */
+  problems: AutoProblem[];
+  /** Когда расписание последний раз закончило без ошибок, секунды Unix. */
+  lastRunAt: number | null;
+  /** Перезагрузит ли сервер себя сам и во сколько; без времени — сразу. */
+  reboots: boolean;
+  rebootTime: string | null;
+  /** Источники исправлений, которые программе не разрешены. */
+  skippedSources: string[];
+  /** Пакеты, которые она не обновляет, и пакеты, кроме которых ничего не обновляет: выражения из настроек. */
+  skippedPackages: string[];
+  onlyPackages: string[];
+}
+
+/** Исход включения или выключения; `overriddenBy` — файл, из-за которого записанное не подействовало. */
+export type AutoUpdatesOutcome =
+  | { status: "read"; autoUpdates: AutoUpdates; overriddenBy: string | null }
+  | { status: "unknown"; detail: string };
+
+/** Состояние защиты сервера. */
+export interface SecurityState {
+  /** `null` — менеджер не поддерживается или его нет. */
+  manager: PackageManager | null;
+  /** Имя менеджера словами сервера; пусто, если его нет. */
+  managerName: string;
+  /** `null` вместе с `manager`. */
+  updates: SecurityUpdates | null;
+  support: ReleaseSupport;
+  /** Есть только у APT. */
+  autoUpdates: AutoUpdates | null;
+  reboot: RebootNeed;
+  /** Часы сервера, секунды Unix. */
+  now: number | null;
+}
+
+/**
+ * Кто запустил программу: служба, сама система (поможет перезагрузка), сеанс
+ * пользователя (поможет новый вход) или неизвестно кто.
+ */
+export type OutdatedOwner = { kind: "service"; unit: SystemdUnit } | { kind: "system" | "session" | "other" };
+
+/** Программа, которая работает с файлами, заменёнными при обновлении. */
+export interface OutdatedProgram { owner: OutdatedOwner; name: string; processes: number; files: string[] }
+
+/** Все такие программы. */
+export interface OutdatedPrograms {
+  /** Прочитаны ли все процессы: если нет, пустой список ничего не значит. */
+  complete: boolean;
+  /** Почему чужие процессы не прочитаны от root. */
+  gap: MeasureGap | null;
+  programs: OutdatedProgram[];
+}
+
+/** Почему настройка автоматических обновлений не изменена. */
+export type SecurityReason = "unsupported" | "programMissing" | "changed" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в изменении этой настройки. */
+export interface SecurityFailure {
+  kind: "securityFailed";
+  reason: SecurityReason;
+  /** Слова сервера как есть. */
+  detail: string;
+}
+
+/** Сохранённая команда. */
+export interface SavedCommand {
+  id: string;
+  /** Сервер, у которого она есть; `null` — у всех. */
+  serverId: string | null;
+  name: string;
+  command: string;
+  /** Выполнять от root. */
+  asRoot: boolean;
+  /** Спрашивать согласия перед запуском. */
+  ask: boolean;
+}
+
+/** Поля формы команды; у новой нет `id`. */
+export type SavedCommandInput = Omit<SavedCommand, "id"> & { id: string | null };
+
+/** Чем закончилась команда. */
+export type CommandOutcome =
+  /** Сама; `background` — сколько процессов она оставила работать. */
+  | { status: "finished"; exitCode: number; background: number }
+  /** Остановлена пользователем; `remains` — не вся. */
+  | { status: "stopped"; remains: boolean }
+  /** Связь потеряна: могла и закончиться, и работать дальше. */
+  | { status: "unknown" };
+
+/** Законченный запуск: исход, конец вывода и сколько байт перед ним отброшено. */
+export interface CommandRun {
+  outcome: CommandOutcome;
+  output: string;
+  dropped: number;
+}
+
+/** Порция вывода идущей команды; `skipped` — сколько байт перед ней пропущено. */
+export interface CommandOutput {
+  operationId: string;
+  text: string;
+  skipped: number;
+}
+
+/** Почему команда не сохранена или не запускалась. */
+export type CommandReason = "empty" | "tooLong" | "badText" | "needsRoot" | "passwordMissing" | "passwordRejected" | "noSetsid" | "notStarted";
+
+/** Поле формы команды. */
+export type CommandField = "name" | "command";
+
+/** Отказ сохранить или запустить команду. */
+export interface CommandFailure {
+  kind: "commandFailed";
+  reason: CommandReason;
+  /** Поле, которое надо исправить; `null`, если дело не в форме. */
+  field: CommandField | null;
+  /** Сообщение сервера как есть; пусто, если его нет. */
+  detail: string;
+}
 
 /** Вид переводов строки в файле; редактор всегда работает с LF. */
 export type LineEnding = "lf" | "crlf";
@@ -1301,6 +2187,8 @@ export interface AppSettings {
   sidebarCollapsed: boolean | null;
   /** Раскрытые группы в дереве разделов. */
   expandedGroups: string[] | null;
+  /** Высота нижней панели, точек. */
+  dockHeight: number | null;
 }
 
 /** Почему приложение не смогло открыть свои данные при запуске. */
