@@ -123,10 +123,10 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 part by part | The app keeps working during the whole move | All the sections, the terminal and the logs are already in Vue 3 and in two languages. The server form, the password vault and the questions about a key or a password are still the old ones: built from strings and in English only |
-| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
+| The whole interface is Vue 3 components, and every text lives in a dictionary | A change on one screen does not break another, and Russian and English stay equally complete | A new text has to be written in both languages at once |
+| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
-| Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
+| Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered: only deleting all saved passwords is left, and it does not need that password |
 
 ## Tech stack
 
@@ -193,13 +193,12 @@ servmgrbox/
 ├── src/                      # interface
 │   ├── main.ts               # entry point
 │   ├── app/                  # shell: header, server tabs, section tree, bottom panel, palette, operation bar
-│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list, settings
+│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list and form, password vault, settings
 │   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
-│   ├── styles/               # themes and base styles
-│   └── legacy/               # the old windows (server form, passwords, questions) and the bridge to them; they move to Vue
+│   └── styles/               # themes and base styles
 ├── src-tauri/
 │   ├── src/
-│   │   ├── lib.rs            # Tauri commands, errors, window, ~/.ssh/config import
+│   │   ├── lib.rs            # Tauri commands, errors, window
 │   │   ├── ssh.rs            # connections, checking the host key, running commands
 │   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
 │   │   ├── sudo.rs           # running commands as root, checking the sudo password
@@ -256,6 +255,11 @@ servmgrbox/
 │   │   ├── terminal_failure.rs # why a terminal did not open
 │   │   ├── log_stream.rs     # following a log
 │   │   ├── tunnels.rs        # tunnels and SOCKS5: shared SSH sessions, state, reconnecting
+│   │   ├── servers.rs        # saved servers: saving, copying, deleting, which connections a change closes
+│   │   ├── server_failure.rs # the reason a server was not saved
+│   │   ├── ssh_config.rs     # ~/.ssh/config by the rules of OpenSSH
+│   │   ├── private_keys.rs   # what the chosen key file is and whether it needs a passphrase
+│   │   ├── credential_failure.rs # the reason the password vault was not opened or changed
 │   │   ├── credentials.rs    # encrypted secrets
 │   │   ├── migrations.rs     # database schema upgrades, step by step
 │   │   ├── workspace.rs      # open tabs and appearance settings
@@ -279,7 +283,7 @@ servmgrbox/
 - [x] SOCKS5 on macOS
 - [ ] Automated tests and CI
 - [x] Split `providers.rs` into modules
-- [ ] Move the rest of the interface to Vue 3: the server form, the password vault and the questions
+- [x] Move the interface to Vue 3
 - [ ] Its own installer builds
 
 Details and the order of work are in the [audit report](docs/AUDIT.md).

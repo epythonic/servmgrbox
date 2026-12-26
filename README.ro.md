@@ -123,10 +123,10 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 pe părți | Aplicația funcționează pe toată durata mutării | Toate secțiunile, terminalul și jurnalele sunt deja în Vue 3 și în două limbi. Formularul serverului, seiful de parole și întrebările despre cheie și parolă sunt încă cele vechi: construite din șiruri și doar în engleză |
-| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
+| Toată interfața este din componente Vue 3, iar fiecare text se află într-un dicționar | O modificare pe un ecran nu strică altul, iar rusa și engleza rămân la fel de complete | Un text nou trebuie scris deodată în ambele limbi |
+| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent. `~/.ssh/config` este citit după regulile OpenSSH, dar condițiile `Match` nu sunt evaluate, iar formularul spune acest lucru |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
-| Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
+| Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată: rămâne doar ștergerea tuturor parolelor salvate, pentru care nu este nevoie de ea |
 
 ## Tehnologii
 
@@ -193,13 +193,12 @@ servmgrbox/
 ├── src/                      # interfața
 │   ├── main.ts               # punctul de intrare
 │   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, panoul de jos, paleta, bara operațiilor
-│   ├── features/             # secțiuni: sumarul, fișierele, serviciile, containerele, terminalul, jurnalele, lista serverelor, setări
+│   ├── features/             # secțiuni: sumarul, fișierele, serviciile, containerele, terminalul, jurnalele, lista și formularul serverelor, seiful de parole, setări
 │   ├── shared/               # comenzile backendului și tipurile răspunsurilor, sesiunile serverelor, coada operațiilor, componente comune, funcții, dicționare ru și en
-│   ├── styles/               # teme și stiluri de bază
-│   └── legacy/               # ferestrele vechi (formularul serverului, parole, întrebări) și puntea către ele; trec la Vue
+│   └── styles/               # teme și stiluri de bază
 ├── src-tauri/
 │   ├── src/
-│   │   ├── lib.rs            # comenzi Tauri, erori, fereastră, import din ~/.ssh/config
+│   │   ├── lib.rs            # comenzi Tauri, erori, fereastră
 │   │   ├── ssh.rs            # conexiuni, verificarea cheii serverului, executarea comenzilor
 │   │   ├── known_hosts.rs    # fișierul cu cheile serverelor, comun cu OpenSSH
 │   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
@@ -256,6 +255,11 @@ servmgrbox/
 │   │   ├── terminal_failure.rs # de ce nu s-a deschis un terminal
 │   │   ├── log_stream.rs     # urmărirea unui jurnal
 │   │   ├── tunnels.rs        # tuneluri și SOCKS5: sesiuni SSH comune, stare, reconectare
+│   │   ├── servers.rs        # serverele salvate: salvare, copiere, ștergere, ce conexiuni închide o modificare
+│   │   ├── server_failure.rs # motivul pentru care un server nu a fost salvat
+│   │   ├── ssh_config.rs     # ~/.ssh/config după regulile OpenSSH
+│   │   ├── private_keys.rs   # ce este fișierul ales drept cheie și dacă are nevoie de frază
+│   │   ├── credential_failure.rs # motivul pentru care seiful de parole nu a fost deschis sau modificat
 │   │   ├── credentials.rs    # secrete criptate
 │   │   ├── migrations.rs     # actualizarea schemei bazei de date, pas cu pas
 │   │   ├── workspace.rs      # filele deschise și setările de aspect
@@ -279,7 +283,7 @@ servmgrbox/
 - [x] SOCKS5 pe macOS
 - [ ] Teste automate și CI
 - [x] Împărțirea `providers.rs` în module
-- [ ] Mutarea interfeței pe Vue 3, ecran cu ecran
+- [x] Mutarea interfeței pe Vue 3
 - [ ] Programe de instalare proprii
 
 Detaliile și ordinea lucrărilor sunt în [raportul de audit](docs/AUDIT.md).

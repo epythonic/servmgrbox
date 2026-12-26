@@ -10,7 +10,6 @@ Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it li
 - Everything in code is in English: names of modules, types, functions, variables and files, localization keys, error and log texts meant for developers.
 - Commit messages are in English, in the imperative mood, as in the history (`Add ...`, `Remove ...`).
 - Interface texts are never written directly in code: only through localization keys, in Russian and English at once.
-  Exception: `src/legacy/main.ts` keeps its texts in code, in English, until its windows move to Vue. Do not localize the old interface.
 - OpenSpec artifacts are in Russian; structural headings and the SHALL/MUST keywords stay in English.
 - The README exists in three languages (`README.md`, `README.ru.md`, `README.ro.md`): a change to one means a change to all.
 
@@ -32,7 +31,7 @@ What to write:
 
 Translate old English comments into Russian in the files you change. Do not touch files in a separate commit just to translate them.
 
-## Modern code, no legacy
+## Modern code
 
 - Use the latest stable versions of the language and of dependencies. Before adding a dependency, check its current version instead of relying on memory.
 - Rust: the target is edition 2024 (`Cargo.toml` currently says 2021; the migration is a separate task). Write new code so that it builds in both: `let ... else`, `if let` chains, `async fn` in traits, `std::sync::LazyLock` instead of `lazy_static` and `once_cell`.
@@ -40,7 +39,7 @@ Translate old English comments into Russian in the files you change. Do not touc
 - Vue: Vue 3 only, Composition API and `<script setup lang="ts">`. Options API, mixins and a global event bus are forbidden.
 - CSS: variables, nesting, `@layer`, container queries. No preprocessors and no `!important`.
 - Do not leave commented-out code, compatibility layers, deprecated wrappers, or a `TODO` without a reference to an audit item or an OpenSpec change. When you replace something, delete the old version.
-- Do not copy the techniques from `src/legacy/`: building markup from strings, `innerHTML`, global state variables. That is legacy on its way out.
+- Never build markup from strings or with `innerHTML`, and keep no global state variables: the old interface was made that way, and its screens broke each other.
 - Replacing a major dependency or changing the approach (for example, `ssh2` to `russh`) is discussed with the user first.
 
 ## Structure
@@ -53,7 +52,7 @@ Current state:
 
 | File | Contents |
 | --- | --- |
-| `lib.rs` | Tauri commands, `AppError`, the window, `~/.ssh/config` import |
+| `lib.rs` | Tauri commands, `AppError`, the window |
 | `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`), command execution, `quote_shell` |
 | `known_hosts.rs` | the `known_hosts` file shared with OpenSSH: parsing, verdict, editing |
 | `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
@@ -96,7 +95,11 @@ Current state:
 | `saved_commands.rs` | saved commands: the check of the fields, a run through `scripts/command_run.sh`, the live output, the stop, the outcome |
 | `cron_schedule.rs` | cron schedules: validation, a description for display and the next runs |
 | `terminal.rs` (with `terminal/`: the thread of a session, what is running in it), `log_stream.rs` (following a log; what to run is decided by `logs.rs`), `tunnels.rs` (with `tunnels/`: the check of the fields, accepting on this computer and on the server, the shared SSH sessions, passing the data, the SOCKS5 handshake) | long-lived sessions |
-| `credentials.rs`, `storage.rs`, `migrations.rs`, `models.rs` | secrets, SQLite, schema upgrades, models |
+| `servers.rs`, `server_failure.rs` | saved servers: saving a server with its secrets as a whole, a copy, deleting, which connections a change closes; the reason one was not saved (`ServerFailure`) |
+| `ssh_config.rs`, `private_keys.rs` | what the server form reads from `~/.ssh`: the entries of the config by the rules of OpenSSH, and what a key file is |
+| `host_name.rs`, `wildcard.rs` | whether a text looks like an address, shared by the servers and the tunnels; the OpenSSH patterns, shared by `known_hosts.rs`, `ssh_config.rs` and `security/` |
+| `credentials.rs`, `credential_failure.rs` | the password vault and the reason it was not opened or changed (`CredentialFailure`) |
+| `storage.rs`, `migrations.rs`, `models.rs` | SQLite, schema upgrades, models |
 | `workspace.rs` | open tabs and appearance settings |
 
 Rules:
@@ -111,7 +114,7 @@ Rules:
 
 ### Interface, `src/`
 
-The interface is being moved to Vue 3. All sections have moved; the server form, the password vault and the questions about a key or a password are left. New code is written only in the new structure:
+The whole interface is Vue 3:
 
 ```text
 src/
@@ -124,23 +127,23 @@ src/
 │   ├── ui/         # shared components that know nothing about sections
 │   ├── lib/        # the queue of operations, the question gate, formatting and other pure functions
 │   └── i18n/       # ru and en dictionaries
-├── styles/         # theme variables and base styles
-└── legacy/         # the old windows (server form, passwords, questions) and the bridge to them
+└── styles/         # theme variables and base styles
 ```
 
 - `invoke` and `listen` are called only from `shared/api/`. Components do not import them.
 - A command sent to a server runs as an operation: through `runOperation` from `shared/api/operations.ts`, never through a bare `invoke`. A new command gets its kind in the `operationKinds` table of `shared/lib/operation-queue.ts`: `read` (may be cancelled by a newer read of the same place), `action` (queued per server, never cancelled automatically) or `long` (queued, runs over the second connection). A command missing from the table is treated as an action. A new command also gets its name in the `operations.names` dictionaries. What goes over the own connection of an open terminal or log (input, size, confirmations, the question what is running, closing) is not an operation and uses `invoke`.
 - A server's connection and what the server has (`ServerCapabilities`) come from `shared/api/sessions.ts`: `openSession` before the first read, `capabilitiesOf` and `isConnected` for display. A screen does not call `connect_server` itself and does not keep its own copy of either. The reason a connection failed stays in the session and is shown by the connect card (`shared/lib/connection-failure.ts`).
 - A screen is a folder in `features/` and one line in `src/app/screens.ts`; the table names every section except the terminal and the logs (`ScreenId` and `ToolId` in `shared/sections.ts`). The shell gives the screen its `server` and opens the session before showing it; the screen asks for another section with the `open` event, naming what to open inside it when needed (`SectionTarget` in `shared/sections.ts`: the terminal or the log of a container, the log of a Compose project, a folder, a search among the containers, the services or the processes, the form of a new tunnel to a port, a change of packages to ask about; for a screen of the shell `src/app/workspace.ts` prepares its store before showing it), and never navigates itself. It reads through `runOperation` in a slot of its own server (`overview:<serverId>`), refreshes with `usePolling` from `shared/lib/polling.ts` (reads it starts itself are `background: true`, so the operation bar stays quiet), and keeps its state per server in a Pinia store that forgets a server when its session closes. A screen that refreshes itself passes every failed read to `endSessionAfter` from `shared/api/sessions.ts` (a refused question or a rejected login must not repeat every period) and drops its running read when it leaves the page. What the server did not report is shown as "no data", never as zero or a placeholder; numbers, sizes and durations go through `useFormatters` from `shared/i18n/format.ts`.
-- A screen with a dialog, an editor or unsaved text holds the navigation with `holdNavigation` from `shared/lib/navigation-lock.ts` for as long as it is open: the shell then does not switch the section or the tab, and asks before the window closes over unsaved work. A question that can come in a batch (one per file of an upload) is asked with `confirmInTurn` from `shared/ui/confirm.ts`, which also checks that the question is still wanted when its turn comes. A question whose consent can cost the access to the server is marked `danger`: the refusal is then its main button. A dialog of a screen is a `ModalDialog`: it gives way to a question of an operation and comes back after the answer (`shared/lib/open-questions.ts`).
+- A screen with a dialog, an editor or unsaved text holds the navigation with `holdNavigation` from `shared/lib/navigation-lock.ts` for as long as it is open: the shell then does not switch the section or the tab, and asks before the window closes over unsaved work. A question that can come in a batch (one per file of an upload) is asked with `confirmInTurn` from `shared/ui/confirm.ts`, which also checks that the question is still wanted when its turn comes. A question whose consent can cost the access to the server is marked `danger`: the refusal is then its main button. A dialog of a screen is a `ModalDialog`; a question of an operation lies over it and leaves its content alone.
 - The terminal and the logs are tabs of the dock under the section (`src/app/dock.ts`), shared by all servers; a server tab never stands on them. The dock knows the tabs, which one is chosen and its height; what is inside belongs to `features/terminal/` and `features/logs/`, found by the id of the tab. The name of the server stands on every tab and stands out when another server is shown above. A hidden tab stays alive and goes on reading. Everything that closes terminals (a tab, a disconnect, the app) asks first through `losses` of the dock, one question for all of it, with the programs and their servers.
 - WebKit takes back a scroll position that was set together with the growth of the content, one frame later. A list that follows its end repeats the scroll in the next frames (`settle` in `features/logs/LogText.vue`). Chromium does not do this, so the scenarios will not show it.
-- The system windows that pick local files and folders, and files dropped into the window, are reached only through `shared/api/local-files.ts`. A refusal of an action on a file comes as `FileFailure` and is put into words by `shared/lib/file-failure.ts`; a refusal of an action on a service comes as `ServiceFailure` (`services.rs`, `shared/lib/service-failure.ts`), and on a container, image, volume or network as `ContainerFailure` (`container_failure.rs`, `shared/lib/container-failure.ts`), and on a Compose project as `ComposeFailure` (`compose_failure.rs`, `shared/lib/compose-failure.ts`), and on a crontab as `CronFailure` (`cron_failure.rs`, `shared/lib/cron-failure.ts`), and on the SSH keys as `KeyFailure` (`key_failure.rs`, `shared/lib/key-failure.ts`), and on the firewall as `FirewallFailure` (`firewall_failure.rs`, `shared/lib/firewall-failure.ts`), and on users and groups as `AccountFailure` (`account_failure.rs`, `shared/lib/account-failure.ts`), and on packages as `PackageFailure` (`package_failure.rs`, `shared/lib/package-failure.ts`), and on a tunnel as `TunnelFailure` (`tunnel_failure.rs`, `shared/lib/tunnel-failure.ts`), and on a saved command as `CommandFailure` (`command_failure.rs`, `shared/lib/command-failure.ts`), and on a process as `ProcessFailure` (`process_failure.rs`, `shared/lib/process-failure.ts`), and on a reboot or a shutdown as `PowerFailure` (`power_failure.rs`, `shared/lib/power-failure.ts`), and on a cleanup as `CleanupFailure` (`cleanup_failure.rs`, `shared/lib/cleanup-failure.ts`), and on the automatic updates as `SecurityFailure` (`security_failure.rs`, `shared/lib/security-failure.ts`), and of a terminal as `TerminalFailure` (`terminal_failure.rs`, `shared/lib/terminal-failure.ts`), and of a log as `LogFailure` (`log_failure.rs`, `shared/lib/log-failure.ts`). An action whose answer without an error is not yet a success (a command with an exit code) names its result for the list of operations with `judge` in `RunOptions`.
+- The system windows that pick local files and folders, and files dropped into the window, are reached only through `shared/api/local-files.ts`. A refusal of an action on a file comes as `FileFailure` and is put into words by `shared/lib/file-failure.ts`; a refusal of an action on a service comes as `ServiceFailure` (`services.rs`, `shared/lib/service-failure.ts`), and on a container, image, volume or network as `ContainerFailure` (`container_failure.rs`, `shared/lib/container-failure.ts`), and on a Compose project as `ComposeFailure` (`compose_failure.rs`, `shared/lib/compose-failure.ts`), and on a crontab as `CronFailure` (`cron_failure.rs`, `shared/lib/cron-failure.ts`), and on the SSH keys as `KeyFailure` (`key_failure.rs`, `shared/lib/key-failure.ts`), and on the firewall as `FirewallFailure` (`firewall_failure.rs`, `shared/lib/firewall-failure.ts`), and on users and groups as `AccountFailure` (`account_failure.rs`, `shared/lib/account-failure.ts`), and on packages as `PackageFailure` (`package_failure.rs`, `shared/lib/package-failure.ts`), and on a tunnel as `TunnelFailure` (`tunnel_failure.rs`, `shared/lib/tunnel-failure.ts`), and on a saved command as `CommandFailure` (`command_failure.rs`, `shared/lib/command-failure.ts`), and on a process as `ProcessFailure` (`process_failure.rs`, `shared/lib/process-failure.ts`), and on a reboot or a shutdown as `PowerFailure` (`power_failure.rs`, `shared/lib/power-failure.ts`), and on a cleanup as `CleanupFailure` (`cleanup_failure.rs`, `shared/lib/cleanup-failure.ts`), and on the automatic updates as `SecurityFailure` (`security_failure.rs`, `shared/lib/security-failure.ts`), and of a terminal as `TerminalFailure` (`terminal_failure.rs`, `shared/lib/terminal-failure.ts`), and of a log as `LogFailure` (`log_failure.rs`, `shared/lib/log-failure.ts`), and on a saved server as `ServerFailure` (`server_failure.rs`, `shared/lib/server-failure.ts`), and of the password vault as `CredentialFailure` (`credential_failure.rs`, `shared/lib/credential-failure.ts`). An action whose answer without an error is not yet a success (a command with an exit code) names its result for the list of operations with `judge` in `RunOptions`.
 - A section does not import from another section; shared code moves up into `shared/`.
 - One component is one file and one job. Past 300 lines, split it.
 - State belongs to a server and a section, not to a module as a whole: data from one server must never be shown under the name of another (audit item 2.5).
-- `src/legacy/` is old code. Only minimal bug fixes are allowed there; nothing new is added to it.
-- The shell and the old windows talk only through `src/legacy/bridge.ts`. A window moved to Vue leaves `src/legacy/` together with its styles; the bridge goes with the last one.
+- The list of the saved servers, and which form is open, belong to `features/servers/store.ts`; the shell and the dock ask it for names. A saved or deleted server goes through `serverSaved` and `serverDeleted` of `src/app/workspace.ts`: they close the sessions the backend named.
+- The questions of operations (the master password, a host key) are shown by `src/app/QuestionDialogs.vue`, one at a time, over any other window. Windows lie on each other as `<dialog>`, and only the top one gets Escape. `ModalDialog` catches Escape on `keydown`: WebKit does not let the second `cancel` in a row be prevented. A window with typed text or a question is `sticky`: a click outside does not close it.
+- A `<fieldset>` cannot shrink or scroll in a flex column: put the scrolling on a wrapper.
 - A database schema change is a new step at the end of `STEPS` in `migrations.rs`. Never edit a step that has shipped.
 - `npm run lint` guards the borders above (`eslint-rules/layers.js`). Do not silence it; move the code instead.
 - Backend response types in TypeScript must match the models in `models.rs`. Change one, change the other in the same commit.
@@ -179,6 +182,11 @@ The app runs commands on other people's servers, often as root. A mistake here c
 - Do not ignore the exit code and stderr. Report success only after checking the result.
 - Server scripts are written in POSIX `sh` and must work on BusyBox (Alpine) and GNU coreutils (Debian).
 - `~/.ssh/known_hosts` belongs to the user and to OpenSSH: only `known_hosts.rs` reads or edits it, and tests use a temporary file (`Store::with_known_hosts`).
+- A server and its secrets are saved as a whole (`servers.rs`): the profile is written in a transaction that ends only after the vault, and a failure of either leaves both as they were. The interface chooses the id of a new server, so a repeated save makes no second one. A secret in a draft is `keep`, `set` or `clear`, never an empty string with a meaning. Lock order: the database, then the vault.
+- Which connections a saved change closes is decided in `servers.rs` (`affected`), and the interface asks about the losses before saving (`src/app/leaving.ts`). A name, notes, tags and the sudo password close nothing.
+- The vault does not touch open connections: locking, a new master password and a reset only change the file and the memory. Deleting a server and a reset never ask for the master password; the secrets of a server deleted while the vault was locked are erased by the next unlock. The format of the vault file does not change: a test reads a file of the previous version.
+- `~/.ssh/config` is read by the rules of OpenSSH without running anything: no `ssh -G`, and no `Match` conditions, because `Match exec` runs commands. What was not evaluated marks the entry as `partial`. A test compares the reader with the installed `ssh`.
+- The content of a private key never leaves `private_keys.rs`; its answer advises and never forbids saving.
 - The sudo password is passed only through stdin. Keep secrets in `Zeroizing`; do not write them to logs, errors or events.
 - Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that. A failed connection carries its step as a code (`ConnectionFailure` in `ssh.rs`); where an error is kept as text, take it through `ssh::error_text`.
 - Backend errors are returned as `AppError`, not as a string. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.
@@ -213,7 +221,7 @@ npm run tauri dev                                   # run the app
 ## Workflow
 
 - Notable changes go through OpenSpec (`openspec/changes/`): the proposal and tasks first, then the code.
-- The order of work is in section 6 of `docs/AUDIT.md`: urgent backend fixes → the Vue shell → the operations model (item 1.4) → screens one at a time → the server form, the password vault and the questions.
+- The order of work is in section 6 of `docs/AUDIT.md`: urgent backend fixes → the Vue shell → the operations model (item 1.4) → screens one at a time → the server form, the password vault and the questions. All of it is done; what is left is listed there.
 - When you fix an audit item, mark it in `docs/AUDIT.md`. When you change the structure, the stack or the commands, update that section in all three READMEs.
 - The app version is set in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`; change it in all three at once.
 - Commit and push only when the user asks.
