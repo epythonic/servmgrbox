@@ -51,4 +51,11 @@ describe("formatters", () => {
     expect(format.bytes(2048)).not.toBe(before);
     expect(format.time(new Date(2026, 11, 24, 9, 5, 7).getTime())).toMatch(/09:05:07/);
   });
+
+  it("write a day the same in any time zone", () => {
+    setLanguage("ru");
+    expect(format.day("2028-06-30")).toBe("30 июня 2028 г.");
+    setLanguage("en");
+    expect(format.day("2028-06-30")).toBe("June 30, 2028");
+  });
 });

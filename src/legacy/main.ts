@@ -28,7 +28,6 @@ import type {
   LogStreamStarted,
   TerminalStarted,
   TerminalTab,
-  SecuritySnapshot,
 } from "../shared/api/models";
 import "./styles.css";
 
@@ -81,7 +80,6 @@ let credentialSettingsNotice = "";
 let logContainers: string[] | null = null;
 let logsViewer: LogViewerState = createLogViewer({ source: "system", label: "System logs" }, 100);
 let discoveredLogFiles: string[] = [];
-let securitySnapshot: SecuritySnapshot | null = null;
 let refreshTimer: number | undefined;
 let terminalTabs: TerminalTab[] = [];
 let activeTerminalTabId: string | null = null;
@@ -304,7 +302,6 @@ function renderConnectedContent(): string {
   const titles: Record<View, [string, string]> = {
     terminal: ["Terminal", "A real interactive shell, one keystroke away."],
     logs: ["System logs", "The recent story behind what is happening."],
-    security: ["Security updates", "Pending updates and the security posture of the server."],
   };
   const [title, subtitle] = titles[activeView];
   return `<div class="page-head"><div><div class="eyebrow">${escapeHtml(server.name)} <span class="eyebrow-separator">/</span> ${title}</div><h1>${title}</h1><p>${subtitle}</p></div><div class="page-actions"><button class="button button-quiet" data-action="refresh">${icon("refresh")} Refresh</button></div></div>${renderView()}`;
@@ -319,7 +316,6 @@ function renderViewBody(): string {
   switch (activeView) {
     case "terminal": return renderTerminal();
     case "logs": return renderLogs();
-    case "security": return renderSecurity();
   }
 }
 
@@ -397,10 +393,6 @@ function filteredLogs(viewer: LogViewerState): string {
 
 function countLogLines(value: string): number {
   return value ? value.replace(/\n$/, "").split("\n").length : 0;
-}
-
-function renderSecurity(): string {
-  return `<section class="administration-workspace"><div class="security-grid">${securitySnapshot ? `<div class="stat-card"><div class="stat-card-head"><span>Available updates</span></div><div class="stat-value">${securitySnapshot.packageUpdatesAvailable ? securitySnapshot.updates : "—"}</div><div class="stat-meta">${securitySnapshot.packageUpdatesAvailable ? `${securitySnapshot.securityUpdates} security updates` : "Unsupported package manager"}</div></div><div class="stat-card"><div class="stat-card-head"><span>Reboot required</span></div><div class="stat-value tier3-word">${securitySnapshot.rebootRequired ? "Yes" : "Not reported"}</div><div class="stat-meta">Kernel ${escapeHtml(securitySnapshot.kernelVersion)}</div></div><section class="panel tier3-wide"><div class="panel-head compact"><div><div class="panel-kicker">Software status</div><h2>Update posture</h2></div></div><div class="machine-details update-posture-details"><div><span>Last package index update</span><strong>${escapeHtml(securitySnapshot.packageUpdatesAvailable ? (securitySnapshot.lastPackageUpdate ?? "Unknown") : "Unavailable")}</strong></div><div><span>Container runtime</span><strong>${escapeHtml(securitySnapshot.containerVersion ?? "Not detected")}${securitySnapshot.containerUpdateAvailable ? " · update available" : ""}</strong></div></div></section>` : renderViewLoading()}</div></section>`;
 }
 
 function renderUnsupported(title: string, copy: string): string {
@@ -1008,7 +1000,6 @@ async function refreshSnapshot(loadView = true): Promise<void> {
 function clearServerData(): void {
   logContainers = null;
   discoveredLogFiles = [];
-  securitySnapshot = null;
   errorMessage = "";
   logsViewer = createLogViewer({ source: "system", label: "System logs" }, 100);
   viewTransition = null;
@@ -1138,7 +1129,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
         await loadLogViewer(logsViewer, false);
         break;
       }
-      case "security": await loadSecurity(serverId, version); break;
     }
   } catch (error) {
     // Причину сбоя подключения здесь не повторяют: она лежит в сеансе, и её
@@ -1159,13 +1149,6 @@ async function loadActiveView(showTransition = false, forceRefresh = false): Pro
       render();
     }
   }
-}
-
-async function loadSecurity(expectedServerId: string, expectedVersion: number): Promise<void> {
-  try {
-    securitySnapshot = await invokeCommand<SecuritySnapshot>("get_security_snapshot", { serverId: expectedServerId });
-    if (viewRequestIsCurrent(expectedServerId, "security", expectedVersion)) render();
-  } catch (error) { if (viewRequestIsCurrent(expectedServerId, "security", expectedVersion)) setError(error); }
 }
 
 /** Читает имена контейнеров для выбора журнала. Имя, которое уже выбрано, остаётся, если такой контейнер есть. */

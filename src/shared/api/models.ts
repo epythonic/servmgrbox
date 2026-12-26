@@ -1227,8 +1227,11 @@ export interface PackageDetails {
   depends: string[];
 }
 
-/** Что сделать с пакетами. `finish` — довести до конца оборванную установку. */
-export type PackageChange = { kind: "install" | "remove" | "upgrade"; name: string } | { kind: "upgradeAll" } | { kind: "finish" };
+/**
+ * Что сделать с пакетами. `upgradeSecurity` — обновить только пакеты с исправлениями
+ * безопасности, `finish` — довести до конца оборванную установку.
+ */
+export type PackageChange = { kind: "install" | "remove" | "upgrade"; name: string } | { kind: "upgradeAll" } | { kind: "upgradeSecurity" } | { kind: "finish" };
 
 /** Пакет в плане: `from` нет у нового, `to` — у удаляемого. */
 export interface PlannedPackage { name: string; from: string | null; to: string | null; security: boolean | null }
@@ -1238,7 +1241,7 @@ export interface PackagePlan {
   installs: PlannedPackage[];
   upgrades: PlannedPackage[];
   removals: PlannedPackage[];
-  /** Что «Обновить всё» оставит на прежней версии. */
+  /** Что обновление всех пакетов или одних исправлений оставит на прежней версии. */
   staying: { name: string; held: boolean }[];
   /** Менеджер сначала обновит себя, и состав обновлений может измениться. */
   approximate: boolean;
@@ -1762,7 +1765,111 @@ export type FirewallActionResult =
   | { status: "rolledBack"; reason: string }
   /** Доступ подтвердить не удалось; сервер выключит файрвол сам. */
   | { status: "unverified"; reason: string; rollbackSeconds: number };
-export interface SecuritySnapshot { updates: number; securityUpdates: number; rebootRequired: boolean; lastPackageUpdate?: string; kernelVersion: string; containerVersion?: string; containerUpdateAvailable: boolean; packageUpdatesAvailable: boolean; }
+
+/**
+ * Можно ли верить списку исправлений. `untold` — менеджер не говорит, что закрывает
+ * уязвимости (`apk`); `noLists` — сервер ни разу не загружал списки; `noSource` —
+ * источника исправлений нет в настройках APT; `unread` — ответ не прочитан.
+ */
+export type SecurityAnswer = "known" | "untold" | "noLists" | "noSource" | "unread";
+
+/** Исправление, которое ждёт установки. Удержанное само не поставится. */
+export interface WaitingFix { name: string; from: string; to: string; held: boolean }
+
+/** Исправления безопасности и основания для ответа о них. Время — секунды Unix. */
+export interface SecurityUpdates {
+  answer: SecurityAnswer;
+  fixes: WaitingFix[];
+  /** Сколько ещё обновлений; у `apk` — все. */
+  others: number;
+  /** `null` — списков на сервере нет. */
+  listsUpdatedAt: number | null;
+  /** Когда источник исправлений менялся последний раз; `null` — неизвестно. */
+  sourceChangedAt: number | null;
+  /** Слова менеджера: предупреждения или причина сбоя. */
+  detail: string;
+}
+
+/** До какого дня (`ГГГГ-ММ-ДД`) выпуск поддерживают; `null` — сервер этого не знает. */
+export interface ReleaseSupport {
+  /** Название системы словами сервера; бывает пустым. */
+  release: string;
+  ends: string | null;
+  /** Конец продлённой поддержки, которая входит в сам дистрибутив. */
+  extendedEnds: string | null;
+}
+
+/**
+ * Что мешает обновлениям ставиться самим: нет программы, выключена установка, всё
+ * расписание APT или загрузка списков, не идёт таймер, не работает cron, нет задания.
+ */
+export type AutoProblem =
+  | { kind: "programMissing" | "switchedOff" | "periodicOff" | "listsOff" | "cronStopped" | "scheduleMissing" }
+  | { kind: "timerOff"; name: string };
+
+/** Автоматические обновления APT. */
+export interface AutoUpdates {
+  installed: boolean;
+  /** Действующие настройки их включают. */
+  switchedOn: boolean;
+  /** Пусто — обновления ставятся сами. */
+  problems: AutoProblem[];
+  /** Когда расписание последний раз закончило без ошибок, секунды Unix. */
+  lastRunAt: number | null;
+  /** Перезагрузит ли сервер себя сам и во сколько; без времени — сразу. */
+  reboots: boolean;
+  rebootTime: string | null;
+}
+
+/** Исход включения или выключения; `overriddenBy` — файл, из-за которого записанное не подействовало. */
+export type AutoUpdatesOutcome =
+  | { status: "read"; autoUpdates: AutoUpdates; overriddenBy: string | null }
+  | { status: "unknown"; detail: string };
+
+/** Состояние защиты сервера. */
+export interface SecurityState {
+  /** `null` — менеджер не поддерживается или его нет. */
+  manager: PackageManager | null;
+  /** Имя менеджера словами сервера; пусто, если его нет. */
+  managerName: string;
+  /** `null` вместе с `manager`. */
+  updates: SecurityUpdates | null;
+  support: ReleaseSupport;
+  /** Есть только у APT. */
+  autoUpdates: AutoUpdates | null;
+  reboot: RebootNeed;
+  /** Часы сервера, секунды Unix. */
+  now: number | null;
+}
+
+/**
+ * Кто запустил программу: служба, сама система (поможет перезагрузка), сеанс
+ * пользователя (поможет новый вход) или неизвестно кто.
+ */
+export type OutdatedOwner = { kind: "service"; unit: SystemdUnit } | { kind: "system" | "session" | "other" };
+
+/** Программа, которая работает с файлами, заменёнными при обновлении. */
+export interface OutdatedProgram { owner: OutdatedOwner; name: string; processes: number; files: string[] }
+
+/** Все такие программы. */
+export interface OutdatedPrograms {
+  /** Прочитаны ли все процессы: если нет, пустой список ничего не значит. */
+  complete: boolean;
+  /** Почему чужие процессы не прочитаны от root. */
+  gap: MeasureGap | null;
+  programs: OutdatedProgram[];
+}
+
+/** Почему настройка автоматических обновлений не изменена. */
+export type SecurityReason = "unsupported" | "programMissing" | "changed" | "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Отказ в изменении этой настройки. */
+export interface SecurityFailure {
+  kind: "securityFailed";
+  reason: SecurityReason;
+  /** Слова сервера как есть. */
+  detail: string;
+}
 
 /** Сохранённая команда. */
 export interface SavedCommand {

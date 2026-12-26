@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectLegacy, legacy, publish, reportConnectionClosed, reportServerSaved, type LegacyCommands, type LegacyState } from "@/legacy/bridge";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
+import { usePackages } from "@/features/packages/store";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
@@ -192,6 +193,8 @@ describe("workspace", () => {
     expect(useServices().stateOf("a")).toMatchObject({ filter: "all", query: "nginx.service" });
     workspace.openSection("tunnels", { kind: "tunnel", host: "127.0.0.1", port: 5432 });
     expect(useTunnels().takeProposal("a")).toEqual({ host: "127.0.0.1", port: 5432 });
+    workspace.openSection("packages", { kind: "packageChange", change: { kind: "upgradeSecurity" } });
+    expect(usePackages().takeProposed("a")).toEqual({ kind: "upgradeSecurity" });
     workspace.openSection("processes", { kind: "processes", query: "4120" });
     expect(useProcesses().stateOf("a").query).toBe("4120");
     const release = holdNavigation();

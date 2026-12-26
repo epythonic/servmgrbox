@@ -4,7 +4,7 @@
  * Имена разделов сохраняются в базе вместе с вкладками, поэтому
  * переименовывать их нельзя: старая вкладка откроется на «Обзоре».
  */
-import type { ServerCapabilities } from "./api/models";
+import type { PackageChange, ServerCapabilities } from "./api/models";
 import type { IconName } from "./ui/icon-paths";
 
 /** Чего может не быть на сервере, чтобы раздел работал. */
@@ -69,7 +69,9 @@ export type SectionTarget =
   /** Форма нового локального туннеля, в которой уже названа цель. */
   | { kind: "tunnel"; host: string; port: number }
   /** Папка сервера в разделе «Файлы»; `entry` — имя записи, которую в ней должно быть видно, даже скрытую. */
-  | { kind: "folder"; path: string; entry?: string };
+  | { kind: "folder"; path: string; entry?: string }
+  /** Вопрос об изменении пакетов: «Пакеты» сразу просят у сервера план. */
+  | { kind: "packageChange"; change: PackageChange };
 
 /** Имя группы разделов. */
 export type GroupId = "system" | "storage" | "container-platform" | "network" | "access";

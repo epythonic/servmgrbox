@@ -58,7 +58,11 @@ usePolling(async () => {
   await store.read(server.id, true);
   await followAwaited(server.id);
 }, busyPeriodMs);
-onMounted(() => { store.enter(server.id); });
+onMounted(() => {
+  store.enter(server.id);
+  const proposed = store.takeProposed(server.id);
+  if (proposed) ask(proposed);
+});
 
 let typing: number | undefined;
 watch(() => state.value.queries.repositories, () => {

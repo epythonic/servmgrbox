@@ -2720,19 +2720,6 @@ pub enum KeyRemoveResult {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SecuritySnapshot {
-    pub updates: usize,
-    pub security_updates: usize,
-    pub reboot_required: bool,
-    pub last_package_update: Option<String>,
-    pub kernel_version: String,
-    pub container_version: Option<String>,
-    pub container_update_available: bool,
-    pub package_updates_available: bool,
-}
-
 /// Можно ли верить списку исправлений безопасности.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -130,7 +130,7 @@ function settingsLines(plan: PackagePlan, files: readonly string[] | null): stri
 /** Что сделано, если план выполнен. */
 function doneText(change: PackageChange, plan: PackagePlan, manager: PackageManager | null): string {
   const { t } = i18n.global;
-  if (change.kind === "upgradeAll") return t("packages.outcome.upgradeAll", { count: plan.upgrades.length }, plan.upgrades.length);
+  if (change.kind === "upgradeAll" || change.kind === "upgradeSecurity") return t(`packages.outcome.${change.kind}`, { count: plan.upgrades.length }, plan.upgrades.length);
   // apk ставит пакет заново и снимает с него пометку, но упавший установочный
   // сценарий не повторяет: сказать «доведена до конца» было бы неправдой.
   const again = plan.upgrades.filter(isReinstalled).map(({ name }) => name);

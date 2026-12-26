@@ -108,7 +108,9 @@ export const operationKinds = {
   read_key_settings: "read",
   add_authorized_key: "action",
   remove_authorized_key: "action",
-  get_security_snapshot: "read",
+  get_security_state: "read",
+  get_outdated_programs: "read",
+  set_auto_updates: "action",
   get_power_state: "read",
   check_access_after_reboot: "read",
   change_power: "action",
@@ -162,6 +164,7 @@ const commitTracked: ReadonlySet<string> = new Set<RemoteCommand>([
   "cancel_power",
   "get_cleanup_sizes",
   "run_cleanup",
+  "set_auto_updates",
 ]);
 
 /** Аргументы команды в том виде, в каком их получает бэкенд. */

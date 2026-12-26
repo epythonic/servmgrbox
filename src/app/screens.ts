@@ -23,6 +23,7 @@ import OverviewScreen from "@/features/overview/OverviewScreen.vue";
 import PackagesScreen from "@/features/packages/PackagesScreen.vue";
 import ProcessesScreen from "@/features/processes/ProcessesScreen.vue";
 import ServicesScreen from "@/features/services/ServicesScreen.vue";
+import SecurityScreen from "@/features/security/SecurityScreen.vue";
 import SocketsScreen from "@/features/sockets/SocketsScreen.vue";
 import KeysScreen from "@/features/ssh-keys/KeysScreen.vue";
 import TunnelsScreen from "@/features/tunnels/TunnelsScreen.vue";
@@ -45,6 +46,7 @@ const screens: Partial<Record<SectionId, Component>> = {
   compose: ComposeScreen,
   users: UsersScreen,
   "ssh-keys": KeysScreen,
+  security: SecurityScreen,
   firewall: FirewallScreen,
   sockets: SocketsScreen,
   tunnels: TunnelsScreen,

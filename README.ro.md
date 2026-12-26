@@ -123,7 +123,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | --- | --- | --- |
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
-| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise, tunelurile, comenzile salvate, procesele, spațiul pe disc și mentenanța sunt deja în Vue 3 și în două limbi, dar celelalte ecrane ale secțiunilor sunt încă cele vechi: construite din șiruri și doar în engleză |
+| Interfața trece la Vue 3 ecran cu ecran | Aplicația funcționează pe toată durata mutării | Carcasa, sumarul, fișierele, serviciile, containerele, împreună cu imaginile, volumele și rețelele, Compose, cron, cheile SSH, firewallul, utilizatorii, pachetele, porturile deschise, tunelurile, comenzile salvate, procesele, spațiul pe disc, mentenanța și actualizările de securitate sunt deja în Vue 3 și în două limbi. Doar terminalul și jurnalele sunt încă cele vechi: construite din șiruri și doar în engleză |
 | Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent, iar `~/.ssh/config` este citit doar parțial |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată |
@@ -226,6 +226,7 @@ servmgrbox/
 │   │   ├── services.rs       # servicii systemd
 │   │   ├── packages.rs       # pachete APT și apk: lista, planul, modificarea după plan și rezultatul ei
 │   │   ├── package_failure.rs # motivul pentru care o acțiune asupra pachetelor a fost refuzată
+│   │   ├── package_upgrades.rs # ce se poate actualiza și ce actualizări închid vulnerabilități; comun cu actualizările de securitate
 │   │   ├── tunnel_failure.rs # motivul pentru care un tunel nu poate fi folosit
 │   │   ├── saved_commands.rs # comenzi salvate: rularea, ieșirea pe parcurs, oprirea, rezultatul
 │   │   ├── command_failure.rs # motivul pentru care o comandă nu a fost salvată sau rulată
@@ -244,7 +245,8 @@ servmgrbox/
 │   │   ├── cleanup.rs        # curățări gata făcute: jurnalul, fișierele pachetelor, resturile de imagini
 │   │   ├── reboot_need.rs    # dacă este nevoie de repornire și de ce; comun cu pachetele
 │   │   ├── ssh_config_check.rs # dacă sshd pornește cu setările sale; comun cu serviciile
-│   │   ├── tier3.rs          # actualizări de securitate
+│   │   ├── security.rs       # actualizări de securitate: ce așteaptă instalarea, actualizări automate, programe cu fișiere vechi
+│   │   ├── security_failure.rs # motivul pentru care actualizările automate nu au fost modificate
 │   │   ├── disk.rs           # spațiul pe disc: măsurarea unui dosar, fișiere șterse încă deschise, containere
 │   │   ├── file_systems.rs   # sistemele de fișiere, fiecare o singură dată; comune cu sumarul
 │   │   ├── terminal.rs       # terminale

@@ -462,8 +462,8 @@
     const asked = () => $('[data-action="trust-host-key"]');
     /** Открывает раздел, чтение которого завершится этой ошибкой. */
     const open = async (error) => {
-      fake.next.get_security_snapshot = () => { throw error; };
-      await openSection("security");
+      fake.next.get_logs = () => { throw error; };
+      await openSection("logs");
     };
     await switchTo("s1");
     await open({ kind: "message", message: "The host key of web is marked as revoked in ~/.ssh/known_hosts" });
@@ -483,11 +483,11 @@
     const question = (host, fingerprint) => ({ kind: "hostKeyUnknown", host, port: 22, keyType: "Ed25519", fingerprint });
     await open(question("gate", "SHA256:GATE"));
     await until(asked, "the bastion question");
-    fake.next.get_security_snapshot = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_logs = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => text(".host-key-comparison").includes("SHA256:WEB"), "the target question");
     await click('[data-action="trust-host-key"]');
-    await until(() => $(".security-grid") && idle(), "the updates");
+    await until(() => $(".log-panel") && idle(), "the logs");
     const accepted = fake.argsOf("accept_host_key").map((args) => `${args.expectedHost}:${args.expectedPort} ${args.expectedFingerprint}`).join();
     check("host keys: the bastion and the target are asked about in turn", accepted === "gate:22 SHA256:GATE,web:22 SHA256:WEB", accepted);
 
@@ -495,7 +495,7 @@
     await openSection("files");
     await open(question("web", "SHA256:WEB"));
     await until(asked, "the question");
-    fake.next.get_security_snapshot = () => { throw question("web", "SHA256:WEB"); };
+    fake.next.get_logs = () => { throw question("web", "SHA256:WEB"); };
     await click('[data-action="trust-host-key"]');
     await until(() => notice().includes("still not trusted"), "the explanation");
     check("host keys: the same question is not repeated", !asked());
@@ -635,6 +635,7 @@
       /** Тексты всех найденных элементов без пробелов по краям. */
       texts: (selector) => [...page.querySelectorAll(selector)].map((element) => element.textContent.replace(/\s+/g, " ").trim()),
       attr: (selector, name) => page.querySelector(selector)?.getAttribute(name) ?? null,
+      attrs: (selector, name) => [...page.querySelectorAll(selector)].map((element) => element.getAttribute(name)),
       click: async (selector) => { (await until(() => page.querySelector(selector), selector)).click(); await pause(); },
       /** Двойной щелчок, как его присылает браузер: два щелчка и `dblclick`. */
       dblclick: async (selector) => {
@@ -744,12 +745,12 @@
     await click(".notice button");
 
     // Вопрос старого экрана важнее палитры: она закрывается, а не заслоняет его.
-    fake.hold("get_security_snapshot");
-    fake.next.get_security_snapshot = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
-    await openSection("security");
+    fake.hold("get_logs");
+    fake.next.get_logs = () => { throw { kind: "hostKeyUnknown", host: "web", port: 22, keyType: "Ed25519", fingerprint: "SHA256:LATE" }; };
+    await openSection("logs");
     await press(window, { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
     const paletteWasOpen = Boolean($("dialog[open]"));
-    fake.release("get_security_snapshot");
+    fake.release("get_logs");
     await until(() => $('[data-action="trust-host-key"]'), "the question that arrives later");
     check("shell: a question that arrives later closes the palette", paletteWasOpen && !$("dialog[open]"));
     await click('[data-action="reject-host-key"]');
@@ -1103,8 +1104,8 @@
     await pickFile("tmp.txt");
     await click('[data-files-action="delete"]');
     await confirmYes();
-    fake.next.get_security_snapshot = () => { throw hostKey("SHA256:BACKGROUND"); };
-    await openSection("security");
+    fake.next.get_logs = () => { throw hostKey("SHA256:BACKGROUND"); };
+    await openSection("logs");
     await until(asked, "the host key question of another operation");
     fake.release("delete_remote_paths");
     await pause(250);
@@ -4730,8 +4731,184 @@
     page.close();
   }
 
+  /** «Обновления безопасности»: чему верить, что ставить, что перезапустить и ставится ли само. */
+  async function securityScenarios() {
+    const page = await openFrame("security", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const at = (name) => `[data-security="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(60); };
+    const refresh = async () => { await page.click(at("refresh")); await calm(); };
+    const verdict = () => page.attr("[data-security-verdict]", "data-security-verdict");
+    const said = () => flat("[data-security-verdict]");
+    const warnings = () => page.attrs("[data-security-warning]", "data-security-warning").join();
+    const problems = () => page.attrs("[data-security-problem]", "data-security-problem").join();
+    const auto = () => page.attr("[data-security-auto]", "data-security-auto");
+    const plans = () => server.argsOf("plan_package_change");
+    const { updates } = server.security;
+    const day = 86400;
+
+    server.next.get_security_state = () => { throw { kind: "message", message: "<b>no</b> answer" }; };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count(at("failed")) === 1, "the failed first reading");
+    check("security: a failed reading is told as text", page.text(at("failed")).includes("<b>no</b>"), page.text(at("failed")));
+    await page.click(at("retry"));
+    await until(() => page.count(at("fixes")) === 1, "the state");
+    await calm();
+
+    // Исправления, которые ждут.
+    check("security: waiting fixes are named with both versions", verdict() === "waiting" && said() === "2 security fixes are waiting to be installed" && page.attrs("[data-security-fix]", "data-security-fix").join() === "libssl3,mysql-server" && flat('[data-security-fix="libssl3"]').includes("3.0.14 → 3.0.15"), flat(at("fixes")));
+    check("security: a held one is told apart, other updates are counted", flat('[data-security-fix="mysql-server"]').includes("held by the administrator") && !flat('[data-security-fix="libssl3"]').includes("held") && flat(at("others")) === "Besides them: 5 updates. They are not about security.", flat(at("others")));
+    check("security: a live source and fresh lists are not warned about", warnings() === "" && page.count(at("lists")) === 1, warnings());
+
+    // «Их нет» — только с основанием.
+    updates.fixes = [];
+    updates.others = 0;
+    await refresh();
+    check("security: no fixes is said calmly", verdict() === "none" && said() === "All fixes the server knows about are installed" && page.attr("[data-security-verdict]", "class").includes("calm") && page.count(at("install")) === 0 && page.count(at("others")) === 0, said());
+    updates.listsUpdatedAt = server.security.now - 40 * day;
+    updates.sourceChangedAt = server.security.now - 41 * day;
+    await refresh();
+    check("security: old lists are warned about, but the source is not blamed", warnings() === "lists" && !page.attr("[data-security-verdict]", "class").includes("calm"), warnings());
+    updates.listsUpdatedAt = server.security.now;
+    await refresh();
+    check("security: a source that stopped changing is", warnings() === "source" && flat('[data-security-warning="source"]').includes("have probably stopped"), flat('[data-security-warning="source"]'));
+    updates.sourceChangedAt = server.security.now - day;
+    for (const [answer, words] of [["noLists", "has never loaded the repository lists"], ["noSource", "no source of security fixes"], ["unread", "did not answer about updates"]]) {
+      updates.answer = answer;
+      updates.detail = answer === "unread" ? "E: <i>Malformed</i> entry" : "";
+      updates.listsUpdatedAt = answer === "noLists" ? null : server.security.now;
+      await refresh();
+      check(`security: '${answer}' is not called zero`, verdict() === answer && said().includes(words) && !said().includes("are installed"), said());
+    }
+    check("security: the words of the manager are shown as text", flat(at("detail")).includes("<i>Malformed</i>") && page.count(`${at("detail")} i`) === 0, flat(at("detail")));
+    updates.detail = "";
+    updates.answer = "known";
+    await refresh();
+
+    // Программы со старыми файлами.
+    const programs = () => page.attrs("[data-security-program]", "data-security-program").join();
+    check("security: programs with old files start with the services", programs() === "nginx,crond,<b>bash</b>,systemd" && page.count("[data-security-program] b") === 0, programs());
+    check("security: only a service of the system has a way to it", page.count(at("to-service")) === 1 && flat('[data-security-program="systemd"]').includes("only a reboot") && flat('[data-security-program="crond"]').includes("restart it yourself"), flat(at("outdated")));
+    check("security: a service is named with its program and files", flat('[data-security-program="nginx"]').includes("nginx.service") && flat('[data-security-program="nginx"]').includes("nginx, 3 processes") && flat('[data-security-program="nginx"]').includes("/usr/lib/a.so, /usr/lib/b.so, /usr/lib/c.so and 1 more"), flat('[data-security-program="nginx"]'));
+    server.outdated = { complete: false, gap: { reason: "passwordMissing", detail: "" }, programs: [] };
+    await refresh();
+    check("security: what root did not read is not called clean", flat(at("gap")).includes("no saved sudo password") && page.count(at("none-seen")) === 1 && page.count(at("no-outdated")) === 0, flat(at("outdated")));
+    server.outdated = { complete: false, gap: null, programs: [] };
+    await page.click(at("outdated-again"));
+    await calm();
+    check("security: neither is a part that the server did not let be read", flat(at("gap")).includes("Not all processes"), flat(at("gap")));
+    server.outdated = { complete: true, gap: null, programs: [] };
+    await page.click(at("outdated-again"));
+    await calm();
+    check("security: a whole answer without programs is", page.count(at("no-outdated")) === 1 && page.count(at("gap")) === 0, flat(at("outdated")));
+    server.next.get_outdated_programs = () => { throw { kind: "message", message: "timed out" }; };
+    await page.click(at("outdated-again"));
+    await calm();
+    check("security: a failed check says so and keeps the rest of the screen", page.count(at("outdated-failed")) === 1 && page.count(at("fixes")) === 1, flat(at("outdated")));
+
+    // Автоматические обновления.
+    check("security: what is in the way of automatic updates is named", auto() === "blocked" && problems() === "switchedOff,timerOff" && flat('[data-security-problem="timerOff"]').includes("apt-daily-upgrade.timer") && page.count(at("auto-off")) === 0, problems());
+    await page.click(at("auto-on"));
+    check("security: turning on asks first and tells about reboots", page.text('[data-shell="confirm"]').includes("does not reboot by itself") && server.argsOf("set_auto_updates").length === 0, page.text('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-no"]');
+    check("security: a refusal sends nothing", server.argsOf("set_auto_updates").length === 0);
+    await page.click(at("auto-on"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: settings without a schedule are not a success", page.attr(at("notice"), "role") === "alert" && flat(at("notice")).includes("will not be installed yet") && flat(at("notice")).includes("apt-daily-upgrade.timer") && problems() === "timerOff", flat(at("notice")));
+    server.security.autoUpdates.problems = [];
+    server.security.autoUpdates.reboots = true;
+    server.security.autoUpdates.rebootTime = "02:00";
+    await refresh();
+    check("security: working updates are told with the last run and the reboot", auto() === "works" && flat(at("auto-reboot")).includes("by itself at 02:00") && flat(at("last-run")).includes("last finished without errors") && page.count(at("auto-on")) === 0, flat(at("auto")));
+    server.autoOverride = "/etc/apt/apt.conf.d/99local";
+    await page.click(at("auto-off"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: the file that cancels the setting is named", flat(at("notice")).includes("99local cancels it") && auto() === "works", flat(at("notice")));
+    server.autoOverride = null;
+    server.next.set_auto_updates = () => { throw { kind: "securityFailed", reason: "needsRoot", detail: "ann is not in the <b>sudoers</b> file" }; };
+    await page.click(at("auto-off"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: a refusal is named with the words of the server", flat(at("notice")).includes("Only root can change") && flat(at("notice")).includes("<b>sudoers</b>"), flat(at("notice")));
+    await page.click(at("auto-off"));
+    await page.click('[data-shell="confirm-yes"]');
+    await calm();
+    check("security: turning off is told by what was read", flat(at("notice")).includes("Automatic updates are off") && auto() === "blocked", flat(at("notice")));
+
+    // Выпуск, перезагрузка, другие менеджеры.
+    check("security: without a date from the server none is named", page.attr("[data-security-support]", "data-security-support") === "unknown");
+    server.security.support = { release: "Debian GNU/Linux 12 (bookworm)", ends: "2026-07-11", extendedEnds: "2028-06-30" };
+    server.security.reboot = { state: "needed", running: "6.1.0-9-amd64", reason: { kind: "flag", packages: ["libc6"] } };
+    await refresh();
+    check("security: extended support is told from regular", flat("[data-security-support]") === "Regular support ended on July 11, 2026, extended support lasts until June 30, 2028." && page.attr("[data-security-support]", "data-security-support") === "extended", flat("[data-security-support]"));
+    server.security.support = { release: "Ubuntu 25.10", ends: "2026-07-09", extendedEnds: null };
+    await refresh();
+    check("security: an unsupported release is told so", flat("[data-security-support]").includes("there will be no more fixes"), flat("[data-security-support]"));
+    check("security: a needed reboot is told", flat(at("reboot")).includes("libc6") && page.count(at("to-maintenance")) === 1, flat(at("reboot")));
+    const known = structuredClone(server.security);
+    Object.assign(server.security, { manager: "apk", managerName: "apk", autoUpdates: null, updates: { ...updates, answer: "untold", others: 5, sourceChangedAt: null } });
+    await refresh();
+    check("security: Alpine tells the count and that nothing more is known", verdict() === "untold" && flat(at("others")) === "5 updates" && page.count(at("auto")) === 0 && page.count(at("install")) === 0, flat(at("fixes")));
+    Object.assign(server.security, { manager: null, managerName: "dnf", updates: null });
+    await refresh();
+    check("security: another manager is named, and the programs are still shown", verdict() === "unsupported" && said().includes("dnf") && page.count(at("outdated")) === 1, said());
+    Object.assign(server.security, known);
+
+    // Установка идёт через «Пакеты»: план, согласие, исход.
+    server.security.updates.fixes = [{ name: "libssl3", from: "3.0.14", to: "3.0.15", held: false }, { name: "mysql-server", from: "8.0", to: "8.4", held: true }];
+    server.outdated = { complete: true, gap: null, programs: [{ owner: { kind: "service", unit: { name: "nginx.service", user: false } }, name: "nginx", processes: 1, files: ["/usr/lib/a.so"] }] };
+    await refresh();
+    await page.click(at("install"));
+    await until(() => page.count('[data-packages="plan"]') === 1, "the plan of the fixes");
+    await calm();
+    check("security: installing the fixes asks in the packages section with a plan", JSON.stringify(plans().at(-1).change) === JSON.stringify({ kind: "upgradeSecurity" }) && plans().length === 1 && page.text('[data-packages="plan"] h2') === "Install the security fixes?" && server.argsOf("run_package_change").length === 0, JSON.stringify(plans()));
+    check("security: the plan has only the fixes and names the held one", page.attrs("[data-packages-planned]", "data-packages-planned").join() === "libssl3" && page.text('[data-packages="staying"]').includes("mysql-server (held)"), page.text('[data-packages="plan"]'));
+    await page.click('[data-packages="accept"]');
+    await calm();
+    check("security: the outcome is told there", page.text('[data-packages="notice"]').includes("The fixes are installed: 1 package is updated."), page.text('[data-packages="notice"]'));
+    await page.click('[data-section="security"]');
+    await calm();
+    const reads = server.argsOf("get_outdated_programs").length;
+    await page.click('[data-section="packages"]');
+    await calm();
+    check("security: the question does not come back with the section", page.count('[data-packages="plan"]') === 0 && plans().length === 1);
+    await page.click('[data-section="security"]');
+    await calm();
+    check("security: coming back reads the programs again", server.argsOf("get_outdated_programs").length === reads + 1);
+    server.security.autoUpdates = { installed: false, switchedOn: false, problems: [{ kind: "programMissing" }], lastRunAt: null, reboots: false, rebootTime: null };
+    await refresh();
+    check("security: without the program there is nothing to turn on", page.count(at("auto-on")) === 0 && page.count(at("auto-reboot")) === 0 && flat(at("last-run")).includes("no record"), flat(at("auto")));
+    await page.click(at("auto-install"));
+    await until(() => page.count('[data-packages="plan"]') === 1, "the plan of the program");
+    check("security: the missing program is installed by a plan too", plans().at(-1).change.kind === "install" && plans().at(-1).change.name === "unattended-upgrades", JSON.stringify(plans().at(-1)));
+    await page.click('[data-packages="decline"]');
+    await page.click('[data-section="security"]');
+    await calm();
+    await page.click(at("to-service"));
+    await until(() => page.count('[data-section="services"][aria-selected=true]') === 1, "the services");
+    await calm();
+    check("security: a service opens in its own section with a search", page.value('[data-services="search"]') === "nginx.service", page.value('[data-services="search"]'));
+
+    // Другой сервер: опоздавший ответ первого не показан.
+    await page.click('[data-section="security"]');
+    await calm();
+    server.hold("get_security_state");
+    await page.click(at("refresh"));
+    await page.click('[data-tab="s2"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the second tab");
+    server.release("get_security_state");
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-security-server="s2"]') === 1, "the second server");
+    await calm();
+    check("security: every server has its own screen", page.count(at("notice")) === 0 && server.argsOf("get_security_state").at(-1).serverId === "s2");
+    page.close();
+  }
+
   /** Наборы в своём кадре: они не зависят ни друг от друга, ни от общей страницы. */
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios];
+  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

@@ -15,7 +15,7 @@ describe("sections", () => {
 
   it("survive the way to the old screen and back", () => {
     const old = ids.filter(isLegacySection);
-    expect(old).toHaveLength(3);
+    expect(old).toHaveLength(2);
     for (const id of old) expect(sectionOf(viewOf(id)), id).toBe(id);
   });
 });

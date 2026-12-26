@@ -81,6 +81,26 @@
       people: [], holders: [], work: { status: "idle" }, interrupted: false, accessUnit: "ssh.service", autostart: "yes", reboot: { state: "unknown", running: "6.1.0-9-amd64" },
     },
     forecast: { config: { state: "valid" }, accessUnit: "ssh.service", autostart: "yes" },
+    /** Защита «сервера»: исправления, автоматические обновления и срок поддержки. */
+    security: {
+      manager: "apt", managerName: "apt",
+      updates: { answer: "known", fixes: [{ name: "libssl3", from: "3.0.14", to: "3.0.15", held: false }, { name: "mysql-server", from: "8.0", to: "8.4", held: true }], others: 5, listsUpdatedAt: 1798196000, sourceChangedAt: 1798120000, detail: "" },
+      support: { release: "Debian GNU/Linux 13 (trixie)", ends: null, extendedEnds: null },
+      autoUpdates: { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }, { kind: "timerOff", name: "apt-daily-upgrade.timer" }], lastRunAt: 1798000000, reboots: false, rebootTime: null },
+      reboot: { state: "unknown", running: "6.1.0-9-amd64" }, now: 1798200000,
+    },
+    /** Файл, который отменяет записанную настройку автоматических обновлений. */
+    autoOverride: null,
+    /** Программы со старыми файлами. */
+    outdated: {
+      complete: true, gap: null,
+      programs: [
+        { owner: { kind: "system" }, name: "systemd", processes: 1, files: ["/usr/lib/libc.so.6"] },
+        { owner: { kind: "session" }, name: "<b>bash</b>", processes: 1, files: ["/usr/lib/libc.so.6"] },
+        { owner: { kind: "other" }, name: "crond", processes: 1, files: ["/usr/lib/libc.so.6"] },
+        { owner: { kind: "service", unit: { name: "nginx.service", user: false } }, name: "nginx", processes: 3, files: ["/usr/lib/a.so", "/usr/lib/b.so", "/usr/lib/c.so", "/usr/lib/d.so"] },
+      ],
+    },
     /** Размеры для очистки. */
     cleanup: { gap: null, journalBytes: 900 * 1024 ** 2, manager: "apt", packagesBytes: 50 * 1024 ** 2, containers: { program: "docker", images: 2, buildCache: "49.15kB" }, containersClosed: false, containersDetail: "" },
     processes: { processes: [], uptimeSeconds: 1000, earlierUptimeSeconds: null, ticksPerSecond: 100, cores: 4, memoryTotalBytes: 8 * 1024 ** 3, ownOnly: false },
@@ -252,6 +272,16 @@
     /** Процессы: служба, глухой, sshd подключения, поток ядра, зомби и с именем, похожим на разметку. */
     maintenance: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "maintenance" }, { serverId: "s2", section: "maintenance" }], activeServerId: "s1" };
+    },
+    /** Защита сервера; пакеты те же, что у него ждут исправлений. */
+    security: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "security" }, { serverId: "s2", section: "security" }], activeServerId: "s1" };
+      const upgrade = (version, security) => ({ upgrade: { version, security } });
+      fake.packages.packages = [
+        fake.package("curl", "Command line tool for URLs", upgrade("8.1", false)),
+        fake.package("libssl3", "TLS library", upgrade("3.0.15", true)),
+        fake.package("mysql-server", "Database", { ...upgrade("8.4", true), held: true }),
+      ];
     },
     disk: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "disk" }, { serverId: "s2", section: "disk" }], activeServerId: "s1" };
@@ -538,9 +568,10 @@
       plan.downloadBytes = 2048;
     }
     if (change.kind === "remove") plan.removals = packages.filter(({ name }) => name === change.name || fake.needs[change.name]?.includes(name)).map((item) => planned(item, "remove"));
-    if (change.kind === "upgrade" || change.kind === "upgradeAll") {
-      plan.upgrades = packages.filter((item) => item.upgrade && !item.held && (change.kind === "upgradeAll" || item.name === change.name)).map((item) => planned(item, "upgrade"));
-      if (change.kind === "upgradeAll") plan.staying = packages.filter((item) => item.upgrade && item.held).map(({ name, held }) => ({ name, held }));
+    const wanted = { upgrade: (item) => item.name === change.name, upgradeAll: () => true, upgradeSecurity: (item) => item.upgrade.security }[change.kind];
+    if (wanted) {
+      plan.upgrades = packages.filter((item) => item.upgrade && !item.held && wanted(item)).map((item) => planned(item, "upgrade"));
+      if (change.kind !== "upgrade") plan.staying = packages.filter((item) => item.upgrade && item.held && wanted(item)).map(({ name, held }) => ({ name, held }));
     }
     plan.lines = [...plan.installs, ...plan.upgrades, ...plan.removals].map(({ name, from, to }) => `${name} ${from} ${to}`);
     return plan;
@@ -891,7 +922,19 @@
       fake.cleanup[key] = job.kind === "journal" ? Math.min(beforeBytes, job.keepMegabytes * 1024 ** 2) : 0;
       return { outcome: "measured", beforeBytes, afterBytes: fake.cleanup[key] };
     },
-    get_security_snapshot: () => ({ updates: 3, securityUpdates: 1, rebootRequired: false, kernelVersion: "6.1.0", containerUpdateAvailable: false, packageUpdatesAvailable: true }),
+    get_logs: () => "Dec 26 12:00:00 web sshd[70]: Server listening\n",
+    get_security_state: () => structuredClone(fake.security),
+    get_outdated_programs: () => structuredClone(fake.outdated),
+    // Как настоящий бэкенд: записанное действует, только если его не отменяет другой файл.
+    set_auto_updates: ({ enabled }) => {
+      const auto = fake.security.autoUpdates;
+      if (!fake.autoOverride) {
+        auto.switchedOn = enabled;
+        auto.problems = auto.problems.filter(({ kind }) => kind !== "switchedOff");
+        if (!enabled) auto.problems.unshift({ kind: "switchedOff" });
+      }
+      return { status: "read", autoUpdates: structuredClone(auto), overriddenBy: fake.autoOverride };
+    },
     start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
     close_terminal: () => null,
     start_log_stream: ({ request }) => ({ sessionId: request.sessionId }),

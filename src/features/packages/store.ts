@@ -54,13 +54,15 @@ export interface PackagesScreenState {
   /** Изменение, которого приложение не дождалось: исход узнаётся чтением. */
   awaited: PlannedChange | null;
   notice: Notice | null;
+  /** Изменение, о котором просит другой раздел: экран спросит о нём при показе. */
+  proposed: PackageChange | null;
 }
 
 const empty: PackagesScreenState = {
   packages: null, readAt: null, error: null, reading: false,
   tab: "upgrades", queries: { upgrades: "", installed: "", repositories: "" }, found: null, foundFor: null, searching: false, searchError: null, shown: pageSize,
   selected: null, details: null, detailsError: null,
-  planning: false, question: null, acting: false, awaited: null, notice: null,
+  planning: false, question: null, acting: false, awaited: null, notice: null, proposed: null,
 };
 
 /** Ячейки чтений сервера: список, поиск и сведения не вытесняют друг друга. */
@@ -230,6 +232,18 @@ export const usePackages = defineStore("packages", () => {
     patchOpen(serverId, change);
   }
 
+  /** Запоминает изменение, о котором просит другой раздел. Вызывается до показа экрана. */
+  function propose(serverId: string, change: PackageChange): void {
+    patchOpen(serverId, { proposed: change });
+  }
+
+  /** Отдаёт такое изменение один раз; `null`, если никто ни о чём не просил. */
+  function takeProposed(serverId: string): PackageChange | null {
+    const { proposed } = stateOf(serverId);
+    if (proposed) patch(serverId, { proposed: null });
+    return proposed;
+  }
+
   /** Смотрят ли сейчас на экран сервера. */
   function isWatched(serverId: string): boolean {
     return watched.has(serverId);
@@ -280,5 +294,5 @@ export const usePackages = defineStore("packages", () => {
     { flush: "sync" },
   );
 
-  return { stateOf, read, refresh, setTab, search, findInRepositories, more, select, setNotice, tell, setProgress, isWatched, enter, leave };
+  return { stateOf, read, refresh, setTab, search, findInRepositories, more, select, setNotice, tell, setProgress, propose, takeProposed, isWatched, enter, leave };
 });

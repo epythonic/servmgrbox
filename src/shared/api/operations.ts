@@ -12,6 +12,7 @@ import { i18n } from "../i18n";
 import { describeAccountFailure } from "../lib/account-failure";
 import { describePackageFailure } from "../lib/package-failure";
 import { describeCleanupFailure } from "../lib/cleanup-failure";
+import { describeSecurityFailure } from "../lib/security-failure";
 import { describeCommandFailure } from "../lib/command-failure";
 import { describeComposeFailure } from "../lib/compose-failure";
 import { describeContainerFailure } from "../lib/container-failure";
@@ -82,6 +83,8 @@ function describeError(error: unknown): string {
   if (power.coded) return joined(t(power.key), power.detail);
   const cleanup = describeCleanupFailure(error);
   if (cleanup.coded) return joined(t(cleanup.key), cleanup.detail);
+  const security = describeSecurityFailure(error);
+  if (security.coded) return joined(t(security.key), security.detail);
   const command = describeCommandFailure(error);
   return command.coded ? joined(t(command.key), command.detail) : command.detail;
 }

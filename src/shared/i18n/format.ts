@@ -22,6 +22,8 @@ export interface Formatters {
   time: (timestamp: number) => string;
   /** Дата и время без секунд из `Date.now()`: когда изменён файл. */
   dateTime: (timestamp: number) => string;
+  /** День из строки `ГГГГ-ММ-ДД`: он один и тот же в любом часовом поясе. */
+  day: (value: string) => string;
 }
 
 /** Перевод по ключу словаря; третий аргумент выбирает форму числа. */
@@ -48,6 +50,7 @@ export function createFormatters(t: Translate, locale: () => string): Formatters
     },
     time: (timestamp) => new Intl.DateTimeFormat(locale(), { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(timestamp),
     dateTime: (timestamp) => new Intl.DateTimeFormat(locale(), { dateStyle: "medium", timeStyle: "short" }).format(timestamp),
+    day: (value) => new Intl.DateTimeFormat(locale(), { dateStyle: "long", timeZone: "UTC" }).format(Date.parse(value)),
   };
 }
 

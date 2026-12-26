@@ -123,7 +123,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | --- | --- | --- |
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
-| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall, the users, the packages, the open ports, the tunnels, the saved commands, the processes, the disk usage and the maintenance are already in Vue 3 and in two languages, while the other section views are still the old ones: built from strings and in English only |
+| The interface moves to Vue 3 one screen at a time | The app keeps working during the whole move | The shell, the overview, the files, the services, the containers with their images, volumes and networks, Compose, cron, the SSH keys, the firewall, the users, the packages, the open ports, the tunnels, the saved commands, the processes, the disk usage, the maintenance and the security updates are already in Vue 3 and in two languages. Only the terminal and the logs are still the old ones: built from strings and in English only |
 | Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support, and `~/.ssh/config` is read only in part |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered |
@@ -226,6 +226,7 @@ servmgrbox/
 │   │   ├── services.rs       # systemd services
 │   │   ├── packages.rs       # APT and apk packages: the list, the plan, a change by the plan, its outcome
 │   │   ├── package_failure.rs # the reason an action on packages was refused
+│   │   ├── package_upgrades.rs # what can be updated and which updates fix vulnerabilities; shared with the security updates
 │   │   ├── tunnel_failure.rs # the reason a tunnel cannot be used
 │   │   ├── saved_commands.rs # saved commands: a run, its live output, a stop, the outcome
 │   │   ├── command_failure.rs # the reason a command was not saved or not run
@@ -244,7 +245,8 @@ servmgrbox/
 │   │   ├── cleanup.rs        # ready cleanups: the journal, package files, leftovers of images
 │   │   ├── reboot_need.rs    # whether a reboot is needed and why; shared with the packages
 │   │   ├── ssh_config_check.rs # whether sshd will start with its settings; shared with the services
-│   │   ├── tier3.rs          # security updates
+│   │   ├── security.rs       # security updates: waiting fixes, automatic updates, programs with old files
+│   │   ├── security_failure.rs # the reason the automatic updates were not changed
 │   │   ├── disk.rs           # disk usage: measuring a folder, deleted files still held, containers
 │   │   ├── file_systems.rs   # file systems, each told once; shared with the overview
 │   │   ├── terminal.rs       # terminals

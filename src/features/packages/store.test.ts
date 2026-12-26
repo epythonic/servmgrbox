@@ -332,4 +332,15 @@ describe("repository lists", () => {
     expect(state().notice?.failed).toBe(true);
     expect(notice()).toContain("E: unreachable");
   });
+
+  it("hands the change asked for by another section over once", async () => {
+    const { store, state, closeSession } = await setup();
+    store.propose("b", { kind: "upgradeSecurity" });
+    expect(state().proposed).toBeNull();
+    expect(store.takeProposed("b")).toEqual({ kind: "upgradeSecurity" });
+    expect(store.takeProposed("b")).toBeNull();
+    store.propose("a", { kind: "upgradeSecurity" });
+    closeSession("a");
+    expect(store.takeProposed("a")).toBeNull();
+  });
 });

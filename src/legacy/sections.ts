@@ -8,7 +8,7 @@ import type { View } from "./types";
 /** Разделы, которые ещё показывает старый код; старый экран называется так же. */
 type LegacySection = Extract<SectionId, View>;
 
-const views = { terminal: true, security: true, logs: true } as const satisfies Record<LegacySection, true>;
+const views = { terminal: true, logs: true } as const satisfies Record<LegacySection, true>;
 
 /** Показывает ли раздел старый код. */
 export function isLegacySection(section: SectionId): section is LegacySection {

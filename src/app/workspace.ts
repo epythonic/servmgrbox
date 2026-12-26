@@ -10,6 +10,7 @@ import { defineStore } from "pinia";
 import { computed, nextTick, ref, watch } from "vue";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
+import { usePackages } from "@/features/packages/store";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
@@ -123,6 +124,7 @@ export const useWorkspace = defineStore("workspace", () => {
       useServices().search(serverId, inside.query);
     } else if (inside.kind === "processes") useProcesses().show(serverId, { query: inside.query });
     else if (inside.kind === "tunnel") useTunnels().propose(serverId, { host: inside.host, port: inside.port });
+    else if (inside.kind === "packageChange") usePackages().propose(serverId, inside.change);
   }
 
   /** Открывает вкладку сервера, если её ещё нет, и переходит на неё без подключения. */

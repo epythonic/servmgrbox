@@ -54,7 +54,6 @@ mod ssh_config_check;
 mod storage;
 mod sudo;
 mod terminal;
-mod tier3;
 mod tunnel_failure;
 mod tunnels;
 mod utf8_stream;
@@ -1115,19 +1114,6 @@ fn remove_authorized_key(
         &id,
         &accepted,
         settings.as_ref(),
-        operation_id.as_deref(),
-    )?)
-}
-
-#[tauri::command(async)]
-fn get_security_snapshot(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<SecuritySnapshot, AppError> {
-    Ok(tier3::security(
-        &state.store,
-        &server_id,
         operation_id.as_deref(),
     )?)
 }
@@ -2591,7 +2577,6 @@ pub fn run() {
             inspect_public_key,
             add_authorized_key,
             remove_authorized_key,
-            get_security_snapshot,
             get_security_state,
             get_outdated_programs,
             set_auto_updates,
