@@ -182,11 +182,7 @@ pub fn resize(sessions: &TerminalSessions, request: &TerminalResize) -> Result<(
 pub fn seen(sessions: &TerminalSessions, session_id: &str, size: usize) {
     if let Ok(session) = find(sessions, session_id) {
         // Больше отправленного показать нельзя.
-        let _ = session
-            .unseen
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |unseen| {
-                Some(unseen.saturating_sub(size))
-            });
+        let _ = change(&session.unseen, |unseen| Some(unseen.saturating_sub(size)));
     }
 }
 
@@ -235,19 +231,46 @@ pub fn close_all(sessions: &TerminalSessions) {
 
 /// Занимает место в очереди ввода; ошибка — места нет.
 fn reserve_input(pending: &AtomicUsize, length: usize) -> Result<(), ()> {
-    pending
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current
-                .checked_add(length)
-                .filter(|next| *next <= MAX_PENDING_INPUT_BYTES)
-        })
-        .map(|_| ())
-        .map_err(|_| ())
+    change(pending, |current| {
+        current
+            .checked_add(length)
+            .filter(|next| *next <= MAX_PENDING_INPUT_BYTES)
+    })
+}
+
+/// Меняет счётчик, который одновременно меняют другие потоки; ошибка — новое
+/// значение недопустимо, и счётчик прежний. Готовый метод стандартной библиотеки
+/// переименован, а нового имени нет в самой старой поддерживаемой версии Rust.
+fn change(counter: &AtomicUsize, next: impl Fn(usize) -> Option<usize>) -> Result<(), ()> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let wanted = next(current).ok_or(())?;
+        match counter.compare_exchange_weak(current, wanted, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(()),
+            Err(changed) => current = changed,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Изменения счётчика из разных потоков не теряются.
+    #[test]
+    fn a_shared_counter_loses_no_change() {
+        let counter = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..10_000 {
+                        assert_eq!(change(&counter, |value| Some(value + 1)), Ok(()));
+                    }
+                });
+            }
+        });
+        assert_eq!(counter.load(Ordering::Relaxed), 40_000);
+    }
 
     /// Очередь ввода ограничена и после отказа не меняется.
     #[test]
