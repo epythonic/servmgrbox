@@ -102,7 +102,7 @@ export const en: Messages = {
   },
   connect: {
     title: "Not connected",
-    text: "The app has not contacted {host} since it started. The {section} section will open.",
+    text: "The app is not connected to {host}. After connecting, the {section} section will open.",
     via: "The connection goes through {name}.",
     button: "Connect",
     connecting: "Connecting to “{name}”…",

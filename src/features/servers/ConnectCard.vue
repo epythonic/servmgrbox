@@ -30,7 +30,7 @@ const failed = computed(() => {
     <h1 id="connect-title">{{ server.name }}</h1>
     <p class="address">{{ server.username }}@{{ server.host }}<template v-if="server.port !== 22">:{{ server.port }}</template></p>
     <h2>{{ t("connect.title") }}</h2>
-    <!-- После сбоя слова «ещё не обращалось» были бы неправдой. -->
+    <!-- После сбоя об этом говорит его причина. -->
     <p v-if="!failed">{{ t("connect.text", { host: server.host, section: t(`sections.${section}`) }) }}</p>
     <p v-if="bastion">{{ t("connect.via", { name: bastion }) }}</p>
     <FailureReason v-if="failed" class="failure" :error="failed.failure" data-shell="connect-failure" />
