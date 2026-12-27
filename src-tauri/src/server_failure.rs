@@ -17,6 +17,12 @@ pub(crate) enum ServerReason {
     BadHost,
     /// Заметки длиннее предела.
     NotesTooLong,
+    /// Поле карточки длиннее предела.
+    TooLong,
+    /// Это не день календаря.
+    BadDate,
+    /// День ещё не наступил.
+    FutureDate,
     /// Путь через промежуточные серверы возвращается к этому же серверу.
     JumpCycle,
     /// Выбранного промежуточного сервера уже нет.
@@ -39,6 +45,11 @@ pub(crate) enum ServerField {
     AgentKey,
     JumpHost,
     Notes,
+    Responsible,
+    Hosting,
+    BackupPlace,
+    BackupCheckedOn,
+    Caution,
 }
 
 /// Отказ сохранить или удалить сервер.

@@ -179,7 +179,7 @@
     /** Событие Tauri, ближайшая подписка на которое завершится ошибкой. */
     failListen: null,
     /** Сохранённые серверы. */
-    servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
+    servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: now, updatedAt: now })),
     /** Возможности «сервера»: они приходят с подключением. */
     capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     /**

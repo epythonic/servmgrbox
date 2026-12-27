@@ -43,7 +43,7 @@ const groups = computed(() => groupServers(servers.list, query.value));
         <ul>
           <li v-for="server in group.servers" :key="server.id" :data-server="server.id">
             <!-- Кнопка называется именем и адресом, а сводка её только описывает. -->
-            <button type="button" class="open" :data-server-open="server.id" :aria-labelledby="`server-name-${server.id}`" :aria-describedby="`server-summary-${server.id}`" @click="emit('open', server.id)">
+            <button type="button" class="open" :data-server-open="server.id" :aria-labelledby="`server-name-${server.id}`" :aria-describedby="`server-caution-${server.id} server-summary-${server.id}`" @click="emit('open', server.id)">
               <span :id="`server-name-${server.id}`" class="identity">
                 <StatusDot :connected="isConnected(server.id)" />
                 <span class="name">
@@ -56,6 +56,10 @@ const groups = computed(() => groupServers(servers.list, query.value));
                   <span v-for="tag in server.tags" :key="tag" class="tag">{{ tag }}</span>
                   <span v-if="openIds.includes(server.id)" class="tag open-tag">{{ t("servers.open") }}</span>
                 </span>
+              </span>
+              <span v-if="server.card.caution" :id="`server-caution-${server.id}`" class="caution" :title="server.card.caution" data-server-list="caution">
+                <AppIcon name="warning" :size="14" />
+                <span>{{ server.card.caution }}</span>
               </span>
               <span :id="`server-summary-${server.id}`" class="summary"><slot name="summary" :server-id="server.id" /></span>
             </button>
@@ -178,6 +182,25 @@ const groups = computed(() => groupServers(servers.list, query.value));
     display: contents;
   }
 
+  .caution {
+    display: flex;
+    grid-column: 2 / -1;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+
+    & > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  .caution :deep(.app-icon) {
+    flex: none;
+    color: var(--warn);
+  }
+
   .summary {
     grid-column: 2 / -1;
     min-width: 0;
@@ -264,6 +287,7 @@ const groups = computed(() => groupServers(servers.list, query.value));
 
     .address,
     .tags,
+    .caution,
     .summary {
       grid-column: 2;
       justify-content: flex-start;

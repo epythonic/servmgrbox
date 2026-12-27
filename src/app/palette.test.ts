@@ -5,7 +5,7 @@ import { searchPalette, type PaletteEntry } from "./palette";
 
 /** Сервер с именем и адресом; остальное для поиска не важно. */
 function server(id: string, name: string, tags: string[] = []): ServerProfile {
-  return { id, name, host: `${id}.example.net`, username: "root", port: 22, authMethod: "password", tags, notes: "", favorite: false, createdAt: "", updatedAt: "" };
+  return { id, name, host: `${id}.example.net`, username: "root", port: 22, authMethod: "password", tags, notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "" };
 }
 
 const web = server("s1", "web-1", ["nginx"]);

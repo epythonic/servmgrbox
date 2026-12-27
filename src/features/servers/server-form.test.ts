@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerProfile, SshConfigEntry } from "@/shared/api/models";
 import { useAgentLogins } from "@/shared/lib/agent-logins";
-import { applyEntry, draftOf, fieldsOf, findJump, newFields, portNumber, possibleJumps, problemsOf, routeTo, undoEntry } from "./server-form";
+import { dayOf, applyEntry, draftOf, fieldsOf, findJump, newFields, portNumber, possibleJumps, problemsOf, routeTo, undoEntry } from "./server-form";
 import { useServers } from "./store";
 
 const backend = vi.hoisted(() => ({ listServers: vi.fn<() => Promise<ServerProfile[]>>() }));
@@ -11,7 +11,7 @@ vi.mock("@/shared/api/servers", () => backend);
 
 /** Сохранённый сервер. */
 function server(id: string, change: Partial<ServerProfile> = {}): ServerProfile {
-  return { id, name: id, host: `${id}.example`, username: "root", port: 22, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: "", updatedAt: "", ...change };
+  return { id, name: id, host: `${id}.example`, username: "root", port: 22, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "", ...change };
 }
 
 /** Запись `~/.ssh/config`. */
@@ -47,6 +47,21 @@ describe("fields of the server form", () => {
     expect(draftOf(identity, fields).secrets).toMatchObject({ password: { kind: "keep" }, keyPassphrase: { kind: "set", value: "phrase" } });
     fields.authMethod = "password";
     expect(draftOf(identity, fields).secrets).toMatchObject({ password: { kind: "set", value: "typed" }, keyPassphrase: { kind: "keep" } });
+  });
+
+  it("carry the card of a server and share it with nobody", () => {
+    const card = { responsible: "Anna", hosting: "", backupPlace: "S3", backupCheckedOn: "2026-12-01", caution: "call first" };
+    const source = server("web", { card });
+    const fields = fieldsOf(source);
+    expect(draftOf({ id: "web", isNew: false }, fields).card).toEqual(card);
+    fields.card.caution = "";
+    expect(source.card.caution).toBe("call first");
+    expect(Object.values(newFields().card).join("")).toBe("");
+  });
+
+  it("write today by the calendar of this computer", () => {
+    expect(dayOf(new Date(2026, 0, 5, 23, 59))).toBe("2026-01-05");
+    expect(dayOf(new Date(2026, 11, 27, 0, 1))).toBe("2026-12-27");
   });
 
   it("offer only the jumps that do not lead back", () => {

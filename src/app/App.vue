@@ -13,6 +13,7 @@ import ServerSummary from "@/features/problems/ServerSummary.vue";
 import { useProblems } from "@/features/problems/store";
 import { useSummaries } from "@/features/problems/summaries";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
+import ServerCaution from "@/features/servers/ServerCaution.vue";
 import ServerDialog from "@/features/servers/ServerDialog.vue";
 import ServerList from "@/features/servers/ServerList.vue";
 import { useServers } from "@/features/servers/store";
@@ -215,33 +216,38 @@ onBeforeUnmount(() => {
     <div class="workspace">
       <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="locked" />
       <main class="main">
-        <div v-show="!dock.visible || dock.mode !== 'maximized'" class="screen">
-          <StartupErrorScreen v-if="startupError" :error="startupError" />
-          <div v-else-if="crash" class="boot" role="alert">
-            <strong>{{ t("app.startFailed") }}</strong>
-            <span>{{ crash }}</span>
-            <AppButton @click="startAgain">{{ t("app.retry") }}</AppButton>
+        <!-- Вне раздела: развёрнутая панель его скрывает, а предостережение нужно и в терминале. -->
+        <ServerCaution v-if="ready && workspace.active && workspace.activeServer?.card.caution" :key="`${workspace.activeServer.id}:${workspace.activeServer.card.caution}`" :name="workspace.activeServer.name" :text="workspace.activeServer.card.caution" />
+        <!-- Панель считает своё место от этого блока: строка над ним не отнимает его у раздела. -->
+        <div class="stage">
+          <div v-show="!dock.visible || dock.mode !== 'maximized'" class="screen">
+            <StartupErrorScreen v-if="startupError" :error="startupError" />
+            <div v-else-if="crash" class="boot" role="alert">
+              <strong>{{ t("app.startFailed") }}</strong>
+              <span>{{ crash }}</span>
+              <AppButton @click="startAgain">{{ t("app.retry") }}</AppButton>
+            </div>
+            <template v-else-if="ready">
+              <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
+              <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
+              <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">
+                <span>{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</span>
+                <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
+              </p>
+              <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="(serverId, correction) => servers.openForm('edit', serverId, correction)" />
+              <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
+                <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
+              </ServerList>
+            </template>
+            <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
+              <strong>{{ t("servers.failure.list") }}</strong>
+              <span>{{ listFailure.title }}</span>
+              <AppButton @click="servers.load()">{{ t("app.retry") }}</AppButton>
+            </div>
+            <p v-else class="boot" role="status">{{ t("app.loading") }}</p>
           </div>
-          <template v-else-if="ready">
-            <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
-            <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
-            <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">
-              <span>{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</span>
-              <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
-            </p>
-            <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="(serverId, correction) => servers.openForm('edit', serverId, correction)" />
-            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
-              <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
-            </ServerList>
-          </template>
-          <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
-            <strong>{{ t("servers.failure.list") }}</strong>
-            <span>{{ listFailure.title }}</span>
-            <AppButton @click="servers.load()">{{ t("app.retry") }}</AppButton>
-          </div>
-          <p v-else class="boot" role="status">{{ t("app.loading") }}</p>
+          <DockPanel v-if="ready" />
         </div>
-        <DockPanel v-if="ready" />
       </main>
       <HelpPanel v-if="ready && help.open" :current="helpTopic" />
     </div>
@@ -272,7 +278,8 @@ onBeforeUnmount(() => {
     min-height: 0;
   }
 
-  .main {
+  .main,
+  .stage {
     display: flex;
     flex: 1;
     flex-direction: column;

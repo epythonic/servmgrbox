@@ -20,6 +20,7 @@ import ModalDialog from "@/shared/ui/ModalDialog.vue";
 import { draftOf, fieldsOf, newFields, problemsOf, type ServerFields, type ServerIdentity } from "./server-form";
 import ServerAboutFields from "./ServerAboutFields.vue";
 import ServerAddressFields from "./ServerAddressFields.vue";
+import ServerCardFields from "./ServerCardFields.vue";
 import ServerImport from "./ServerImport.vue";
 import ServerLoginFields from "./ServerLoginFields.vue";
 import type { ServerFormRequest } from "./store";
@@ -138,6 +139,7 @@ async function submit(connect: boolean): Promise<void> {
           <ServerImport v-if="sources.entries.length" v-model:fields="fields" :entries="sources.entries" :server-id="identity.id" />
           <ServerAddressFields v-model:fields="fields" :errors="errors" :server-id="identity.id" @touched="touched" />
           <ServerLoginFields v-model:fields="fields" :errors="errors" :saved="saved" :copied="request.kind === 'copy'" :keys="sources.keys" @touched="touched" />
+          <ServerCardFields v-model:fields="fields" :errors="errors" @touched="touched" />
           <ServerAboutFields v-model:fields="fields" :errors="errors" @touched="touched" />
         </fieldset>
       </div>

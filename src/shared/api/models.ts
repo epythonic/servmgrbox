@@ -4,6 +4,18 @@
  */
 export type AuthMethod = "password" | "privateKey" | "agent";
 
+/** Карточка сервера: то, что о нём знает только владелец. Пустая строка — не указано. */
+export interface ServerCard {
+  responsible: string;
+  /** Где сервер арендован и как оплачивается. */
+  hosting: string;
+  backupPlace: string;
+  /** День последней проверки копий, `ГГГГ-ММ-ДД`. */
+  backupCheckedOn: string;
+  /** О чём помнить, работая с сервером. */
+  caution: string;
+}
+
 export interface ServerProfile {
   id: string;
   name: string;
@@ -20,6 +32,7 @@ export interface ServerProfile {
   groupName?: string;
   tags: string[];
   notes: string;
+  card: ServerCard;
   favorite: boolean;
   createdAt: string;
   updatedAt: string;
@@ -40,7 +53,7 @@ export interface SecretChanges {
 export type SavedSecrets = Record<keyof SecretChanges, boolean>;
 
 /** Сервер из формы. */
-export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "agentKey" | "agentPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "favorite"> {
+export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "agentKey" | "agentPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "card" | "favorite"> {
   /** Идентификатор нового сервера выбирает интерфейс: повтор не создаёт второго. */
   isNew: boolean;
   secrets: SecretChanges;
@@ -62,10 +75,10 @@ export interface ServerDeleteResult {
 }
 
 /** Почему сервер не сохранён или не удалён. */
-export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "jumpCycle" | "jumpGone" | "gone" | "notWritten";
+export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "tooLong" | "badDate" | "futureDate" | "jumpCycle" | "jumpGone" | "gone" | "notWritten";
 
 /** Поле формы сервера, к которому относится отказ. */
-export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "agentKey" | "jumpHost" | "notes";
+export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "agentKey" | "jumpHost" | "notes" | keyof ServerCard;
 
 /** Ошибка бэкенда «сервер не сохранён» (`AppError::ServerFailed`). */
 export interface ServerFailure {

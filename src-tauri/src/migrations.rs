@@ -18,6 +18,7 @@ const STEPS: &[Step] = &[
     remember_hidden_problems,
     remember_summaries,
     add_agent_login,
+    add_server_card,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -215,6 +216,17 @@ fn add_agent_login(transaction: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Версия 7: карточка сервера. Пустая строка — не указано.
+fn add_server_card(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "ALTER TABLE servers ADD COLUMN responsible TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN hosting TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN backup_place TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN backup_checked_on TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN caution TEXT NOT NULL DEFAULT '';",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +364,26 @@ mod tests {
                 &connection,
                 "SELECT COUNT(*) FROM servers
                  WHERE auth_method = 'password' AND agent_key IS NULL AND agent_path IS NULL"
+            ),
+            1
+        );
+    }
+
+    /// У прежних серверов группа, метки и заметки на месте, а карточка пуста.
+    #[test]
+    fn old_servers_get_an_empty_card() {
+        let mut connection = first_release();
+        connection
+            .execute_batch("UPDATE servers SET group_name = 'acme', tags_json = '[\"web\"]';")
+            .unwrap();
+        run(&mut connection, &STEPS[..6]).unwrap();
+        upgrade(&mut connection).unwrap();
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM servers JOIN server_notes ON server_id = id
+                 WHERE group_name = 'acme' AND tags_json = '[\"web\"]' AND notes = 'заметка'
+                 AND responsible || hosting || backup_place || backup_checked_on || caution = ''"
             ),
             1
         );

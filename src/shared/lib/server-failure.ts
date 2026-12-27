@@ -6,8 +6,8 @@ import type { ServerFailure, ServerField, ServerReason } from "../api/models";
 import { i18n } from "../i18n";
 import { describeCredentialError, type FailureWords } from "./credential-failure";
 
-const reasons: ReadonlySet<string> = new Set<ServerReason>(["empty", "badPort", "badHost", "notesTooLong", "jumpCycle", "jumpGone", "gone", "notWritten"]);
-const fields: ReadonlySet<string> = new Set<ServerField>(["name", "host", "port", "username", "keyPath", "agentKey", "jumpHost", "notes"]);
+const reasons: ReadonlySet<string> = new Set<ServerReason>(["empty", "badPort", "badHost", "notesTooLong", "tooLong", "badDate", "futureDate", "jumpCycle", "jumpGone", "gone", "notWritten"]);
+const fields: ReadonlySet<string> = new Set<ServerField>(["name", "host", "port", "username", "keyPath", "agentKey", "jumpHost", "notes", "responsible", "hosting", "backupPlace", "backupCheckedOn", "caution"]);
 
 /** Отличает отказ по серверу с известной причиной от любой другой ошибки. */
 export function isServerFailure(error: unknown): error is ServerFailure {

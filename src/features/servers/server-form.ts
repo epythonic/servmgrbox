@@ -1,5 +1,5 @@
 /** Поля формы сервера: откуда берутся, чем плохи и что из них уходит на сохранение. */
-import type { AuthMethod, SecretChange, SecretChanges, ServerDraft, ServerField, ServerProfile, SshConfigEntry, SshConfigJump } from "@/shared/api/models";
+import type { AuthMethod, SecretChange, SecretChanges, ServerCard, ServerDraft, ServerField, ServerProfile, SshConfigEntry, SshConfigJump } from "@/shared/api/models";
 
 /** Секрет в форме. Введённое не теряется, когда передумали и вернулись к прежнему. */
 export interface SecretEntry {
@@ -25,6 +25,7 @@ export interface ServerFields {
   /** Через запятую. */
   tags: string;
   notes: string;
+  card: ServerCard;
   favorite: boolean;
   secrets: Record<keyof SecretChanges, SecretEntry>;
 }
@@ -48,7 +49,7 @@ export interface FieldProblem {
 export function newFields(): ServerFields {
   const kept = (): SecretEntry => ({ mode: "keep", value: "" });
   return {
-    name: "", groupName: "", host: "", port: "22", username: "root", authMethod: "password", keyPath: "", agentKey: "", agentPath: "", jumpHostId: "", tags: "", notes: "", favorite: false,
+    name: "", groupName: "", host: "", port: "22", username: "root", authMethod: "password", keyPath: "", agentKey: "", agentPath: "", jumpHostId: "", tags: "", notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false,
     secrets: { password: kept(), keyPassphrase: kept(), sudoPassword: kept() },
   };
 }
@@ -69,8 +70,14 @@ export function fieldsOf(server: ServerProfile): ServerFields {
     jumpHostId: server.jumpHostId ?? "",
     tags: server.tags.join(", "),
     notes: server.notes,
+    card: { ...server.card },
     favorite: server.favorite,
   };
+}
+
+/** День по календарю этого компьютера, `ГГГГ-ММ-ДД`. */
+export function dayOf(date: Date): string {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
 }
 
 /** Порт из текста; `null`, если это не число от 1 до 65535. */
@@ -117,6 +124,7 @@ export function draftOf(identity: ServerIdentity, fields: ServerFields): ServerD
     groupName: fields.groupName.trim() || undefined,
     tags: fields.tags.split(",").map((tag) => tag.trim()).filter(Boolean),
     notes: fields.notes,
+    card: { ...fields.card },
     favorite: fields.favorite,
     secrets: { password: fields.authMethod === "password" ? secretChange(password) : { kind: "keep" }, keyPassphrase: withKey ? secretChange(keyPassphrase) : { kind: "keep" }, sudoPassword: secretChange(sudoPassword) },
   };

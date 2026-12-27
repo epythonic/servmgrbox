@@ -54,7 +54,7 @@ function work(command: string, state: Operation["state"], subject?: string): Ope
 
 /** Сохранённый сервер; вкладкам важен только идентификатор. */
 function server(id: string): ServerProfile {
-  return { id, name: id, host: "", username: "", port: 22, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: "", updatedAt: "" };
+  return { id, name: id, host: "", username: "", port: 22, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "" };
 }
 
 /** Серверы, у которых попросили закрыть соединения. */

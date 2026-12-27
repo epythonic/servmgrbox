@@ -5,7 +5,7 @@ import { groupServers } from "./grouping";
 
 /** Сервер с именем и тем, что влияет на порядок. */
 function server(name: string, extra: Partial<ServerProfile> = {}): ServerProfile {
-  return { id: name, name, host: `${name}.example.net`, username: "root", port: 22, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: "", updatedAt: "", ...extra };
+  return { id: name, name, host: `${name}.example.net`, username: "root", port: 22, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "", ...extra };
 }
 
 /** Группы в виде `имя: серверы`. */
@@ -25,6 +25,8 @@ describe("server list", () => {
   });
 
   it("searches notes and tags in any layout", () => {
+    const card = { responsible: "Анна", hosting: "Hetzner", backupPlace: "", backupCheckedOn: "", caution: "" };
+    expect(groupServers([server("a", { card }), server("b")], "анна hetzner").flatMap(({ servers: found }) => found.map(({ id }) => id))).toEqual(["a"]);
     const servers = [server("a", { notes: "Резервная копия" }), server("b", { tags: ["nginx"] })];
     expect(names(servers, "htpthd")).toEqual(["-: a"]);
     expect(names(servers, "тпштч")).toEqual(["-: b"]);

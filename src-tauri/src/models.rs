@@ -16,6 +16,23 @@ pub enum AuthMethod {
     Agent,
 }
 
+/// Карточка сервера: то, что о нём знает только владелец. Пустая строка — не
+/// указано. Хранится без шифрования, паролям здесь не место.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerCard {
+    /// Кто отвечает за сервер.
+    pub responsible: String,
+    /// Где сервер арендован и как оплачивается.
+    pub hosting: String,
+    /// Где лежат резервные копии.
+    pub backup_place: String,
+    /// День последней проверки копий, `ГГГГ-ММ-ДД`.
+    pub backup_checked_on: String,
+    /// О чём помнить, работая с сервером: видно в любом его разделе.
+    pub caution: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerProfile {
@@ -34,6 +51,8 @@ pub struct ServerProfile {
     pub group_name: Option<String>,
     pub tags: Vec<String>,
     pub notes: String,
+    #[serde(default)]
+    pub card: ServerCard,
     pub favorite: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -129,6 +148,8 @@ pub struct ServerDraft {
     pub tags: Vec<String>,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub card: ServerCard,
     #[serde(default)]
     pub favorite: bool,
     #[serde(default)]

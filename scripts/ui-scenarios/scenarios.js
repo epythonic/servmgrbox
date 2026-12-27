@@ -1351,6 +1351,96 @@
     }
   }
 
+  /**
+   * Карточка сервера: сохраняется с любым числом пустых полей, ошибка стоит у
+   * своего поля, а предостережение видно в списке, в любом разделе и над
+   * развёрнутым терминалом.
+   */
+  async function cardScenarios() {
+    const page = await openFrame("restored", '[data-shell="connect"]');
+    const quiet = async () => { await until(() => page.fake.busy() === 0, "the frame to finish"); await pause(150); };
+    const field = (name) => `[data-server-field="${name}"]`;
+    const strip = '[data-shell="caution"]';
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const edit = async (id) => { if (!page.count("[data-server]")) await page.click('[data-shell="server-list"]'); await page.click(`[data-server="${id}"] [data-server-action="edit"]`); await quiet(); };
+    const save = async () => { await page.click('[data-server-form="save"]'); await quiet(); };
+    const last = () => page.fake.argsOf("save_server").at(-1)?.draft.card;
+
+    check("card: a server without a caution has no strip", page.count(strip) === 0);
+    await edit("s2");
+    check("card: the form says that the card is not encrypted", flat('[data-server-form="dialog"]').includes("без шифрования: паролей сюда не записывайте"));
+    await page.fill(field("responsible"), "Анна");
+    await save();
+    check("card: one field is enough, the rest stay empty", page.count("dialog[open]") === 0 && JSON.stringify(last()) === JSON.stringify({ responsible: "Анна", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }), JSON.stringify(last()));
+    await page.fill('[data-shell="server-search"]', "анна");
+    check("card: the server is found by who is responsible", page.count("[data-server]") === 1 && page.count('[data-server="s2"]') === 1);
+    await page.fill('[data-shell="server-search"]', "");
+
+    await edit("s2");
+    check("card: the saved card is in the form", page.value(field("responsible")) === "Анна");
+    check("card: a day that was never written looks empty", page.value(field("backupCheckedOn")) === "" && page.find(field("backupCheckedOn")).type === "text");
+    await page.click('[data-server-form="checked-today"]');
+    check("card: 'Today' writes the day of this computer", /^\d{4}-\d{2}-\d{2}$/u.test(page.value(field("backupCheckedOn"))) && new Date(`${page.value(field("backupCheckedOn"))}T00:00`).toDateString() === new Date().toDateString(), page.value(field("backupCheckedOn")));
+    await page.fill(field("backupCheckedOn"), "2099-01-01");
+    const saves = page.fake.argsOf("save_server").length;
+    page.fake.next.get_server_change_effect = () => { throw { kind: "serverFailed", reason: "futureDate", field: "backupCheckedOn", detail: "" }; };
+    await save();
+    const day = page.find(field("backupCheckedOn"));
+    check("card: a day that has not come is named at its field and nothing is saved", day.getAttribute("aria-invalid") === "true" && page.window.document.activeElement === day && flat('[data-server-form="dialog"]').includes("Этот день ещё не наступил") && page.fake.argsOf("save_server").length === saves);
+    await page.fill(field("backupCheckedOn"), "2026-12-01");
+    check("card: a corrected day is no longer called wrong", day.getAttribute("aria-invalid") === "false");
+    await page.fill(field("caution"), "<b>Базу</b> не перезапускать");
+    await save();
+    check("card: the day travels as year, month and day", last().backupCheckedOn === "2026-12-01", JSON.stringify(last()));
+    check("card: the caution is in the server list as text", flat('[data-server="s2"] [data-server-list="caution"]') === "<b>Базу</b> не перезапускать" && page.count('[data-server-list="caution"]') === 1);
+
+    await page.click('[data-server-open="s2"]');
+    await until(() => page.count(`${tab("s2")} .status-dot.connected`) === 1, "the server to connect");
+    await quiet();
+    check("card: the caution stands with the name of the server", flat(strip) === "Other: <b>Базу</b> не перезапускать" && page.count(`${strip} b`) === 0, flat(strip));
+    check("card: a caution that fits has nothing to open", page.count('[data-shell="caution-toggle"]') === 0);
+    await page.click('[data-section="overview"]');
+    await quiet();
+    check("card: the caution stays in another section", page.count(strip) === 1);
+    await page.click('[data-section="terminal"]');
+    await until(() => page.count(".xterm") === 1, "the terminal");
+    await quiet();
+    await page.click('[data-shell="dock-maximize"]');
+    const [above, dock] = [strip, '[data-shell="dock"]'].map(page.rect);
+    check("card: the caution stands over a terminal that took the whole place", above.height > 0 && above.bottom <= dock.top + 1 && dock.height > 300, `${above.top}..${above.bottom} / ${dock.top}`);
+    await page.click('[data-shell="dock-maximize"]');
+    await page.click(tab("s1"));
+    check("card: the caution of one server is not shown on another", page.count(strip) === 0);
+
+    // Длинный текст в самом маленьком окне: строка одна, раздел виден, текст открывается.
+    await edit("s2");
+    const long = `${"Базу перезапускать только после звонка владельцу. ".repeat(9)}\nКонец.`;
+    await page.fill(field("caution"), long);
+    await save();
+    await page.click('[data-server-open="s2"]');
+    await quiet();
+    const frame = page.window.frameElement;
+    const before = { width: frame.style.width, height: frame.style.height };
+    Object.assign(frame.style, { width: "640px", height: "480px" });
+    await pause(250);
+    const small = page.rect(strip);
+    check("card: a long caution takes one line", small.height <= 40 && page.count('[data-shell="caution-toggle"]') === 1 && page.window.document.documentElement.scrollWidth <= 640, `${small.height}`);
+    await page.click('[data-shell="caution-toggle"]');
+    await pause(100);
+    const whole = page.find(`${strip} p`);
+    check("card: the whole caution can be read, and the section stays in sight", page.rect(strip).height > small.height && page.rect(strip).height <= 120 && whole.scrollHeight >= whole.clientHeight && page.rect(".screen").height > 60 && whole.textContent.includes("Конец."), `${page.rect(strip).height} / ${page.rect(".screen").height}`);
+    await page.click('[data-shell="caution-toggle"]');
+    check("card: it closes back to one line", page.rect(strip).height <= 40);
+    Object.assign(frame.style, before);
+
+    // Копия берёт карточку с собой.
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server="s2"] [data-server-action="duplicate"]');
+    await quiet();
+    check("card: a copy takes the card", page.value(field("responsible")) === "Анна" && page.value(field("caution")).includes("Конец."));
+    page.close();
+  }
+
   /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
   async function connectionScenarios() {
     const failure = (message) => () => { throw { kind: "message", message }; };
@@ -6306,7 +6396,7 @@
     page.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

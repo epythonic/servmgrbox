@@ -25,7 +25,7 @@ function compareServers(left: ServerProfile, right: ServerProfile): number {
  */
 export function groupServers(servers: readonly ServerProfile[], query: string): ServerGroup[] {
   const groups = new Map<string, ServerGroup>();
-  const found = servers.filter((server) => matchesQuery([server.name, server.host, server.username, server.groupName ?? "", ...server.tags, server.notes].join(" "), query));
+  const found = servers.filter((server) => matchesQuery([server.name, server.host, server.username, server.groupName ?? "", ...server.tags, server.notes, ...Object.values(server.card)].join(" "), query));
   for (const server of found.sort(compareServers)) {
     const name = cleanGroupName(server.groupName);
     const key = name.toLocaleLowerCase();
