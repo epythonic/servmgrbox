@@ -163,7 +163,7 @@
     tunnelOutcomes: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
-    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
+    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, vaultLockMinutes: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
     /** Ошибка, с которой «запустилось» приложение. */
     startupError: null,
     /** Хранилище паролей заперто: команды к серверам отвечают просьбой о мастер-пароле. */
@@ -851,6 +851,9 @@
       fake.locked = false;
       return fake.vaultStatus();
     },
+    note_use: () => null,
+    refuse_quit: () => null,
+    note_quit_question: () => null,
     lock_credentials: () => { fake.locked = fake.vault.configured; fake.vault.setUp = false; return fake.vaultStatus(); },
     change_master_password: ({ currentPassword, newPassword }) => {
       if (fake.vault.password && currentPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };

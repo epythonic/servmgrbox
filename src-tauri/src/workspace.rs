@@ -6,9 +6,11 @@
 //! форму их имён.
 
 use crate::models::{AppSettings, WorkspaceState, WorkspaceTab};
+use crate::ssh;
 use crate::storage::Store;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
+use std::time::Duration;
 
 /// Больше вкладок не сохраняется: столько не откроет никто, а запрос с
 /// ошибкой не раздует базу.
@@ -19,6 +21,13 @@ const MAX_GROUPS: usize = 50;
 const SCALE_RANGE: std::ops::RangeInclusive<u32> = 50..=300;
 /// Высота нижней панели, при которой её ещё видно и которая бывает на экранах.
 const DOCK_RANGE: std::ops::RangeInclusive<u32> = 100..=5000;
+
+/// Сроки простоя, из которых выбирают, в минутах; 0 — не запирать хранилище.
+const VAULT_LOCK_MINUTES: [u32; 5] = [0, 5, 15, 30, 60];
+/// Срок простоя, пока его не выбрали.
+const DEFAULT_VAULT_LOCK_MINUTES: u32 = 30;
+/// Ключ срока простоя в таблице `app_settings`.
+const VAULT_LOCK: &str = "vaultLockMinutes";
 
 /// Ключ активной вкладки в таблице `app_settings`.
 const ACTIVE_SERVER: &str = "activeServerId";
@@ -85,7 +94,26 @@ pub fn load_settings(store: &Store) -> Result<AppSettings, String> {
         expanded_groups: setting(&connection, "expandedGroups")?,
         dock_height: setting(&connection, "dockHeight")?
             .filter(|height| DOCK_RANGE.contains(height)),
+        vault_lock_minutes: setting(&connection, VAULT_LOCK)?
+            .filter(|minutes| VAULT_LOCK_MINUTES.contains(minutes)),
     })
+}
+
+/// Срок простоя, после которого запирается хранилище паролей; `None` — никогда.
+fn idle_limit(settings: &AppSettings) -> Option<Duration> {
+    let minutes = settings
+        .vault_lock_minutes
+        .unwrap_or(DEFAULT_VAULT_LOCK_MINUTES);
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// Начинает запирать хранилище паролей по простою. Если настройки не читаются,
+/// действует обычный срок: сбой базы не должен отключать защиту.
+pub fn watch_vault(store: &Store) {
+    let settings = load_settings(store).unwrap_or_default();
+    store
+        .credentials()
+        .watch_idle(idle_limit(&settings), ssh::operation_running_since);
 }
 
 /// Заменяет настройки целиком; `None` стирает сохранённое значение.
@@ -101,6 +129,12 @@ pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), String
         .is_some_and(|height| !DOCK_RANGE.contains(&height))
     {
         return Err("Dock height is out of range".to_string());
+    }
+    if settings
+        .vault_lock_minutes
+        .is_some_and(|minutes| !VAULT_LOCK_MINUTES.contains(&minutes))
+    {
+        return Err("Unknown vault lock delay".to_string());
     }
     if let Some(groups) = &settings.expanded_groups {
         if groups.len() > MAX_GROUPS {
@@ -126,7 +160,14 @@ pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), String
         settings.expanded_groups.as_ref(),
     )?;
     put_setting(&transaction, "dockHeight", settings.dock_height.as_ref())?;
-    transaction.commit().map_err(write_error)
+    put_setting(
+        &transaction,
+        VAULT_LOCK,
+        settings.vault_lock_minutes.as_ref(),
+    )?;
+    transaction.commit().map_err(write_error)?;
+    store.credentials().set_idle_limit(idle_limit(settings));
+    Ok(())
 }
 
 /// Одно значение из `app_settings`. Значение, которого эта версия не
@@ -295,6 +336,7 @@ mod tests {
             sidebar_collapsed: Some(true),
             expanded_groups: Some(vec!["system".to_string()]),
             dock_height: Some(320),
+            vault_lock_minutes: Some(5),
         };
         save_settings(&temp.store, &settings).unwrap();
         assert_eq!(load_settings(&temp.reopen()).unwrap(), settings);
@@ -304,18 +346,27 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "UPDATE app_settings SET value = '\"sepia\"' WHERE key = 'theme';
-                 UPDATE app_settings SET value = '7000' WHERE key = 'scale';",
+                 UPDATE app_settings SET value = '7000' WHERE key = 'scale';
+                 UPDATE app_settings SET value = '7' WHERE key = 'vaultLockMinutes';",
             )
             .unwrap();
         let read = load_settings(&temp.store).unwrap();
         assert_eq!((read.theme, read.scale), (None, None));
         assert_eq!(read.language, Some(Language::Ru));
+        // Чужое число не отключает запирание: действует обычный срок.
+        assert_eq!(read.vault_lock_minutes, None);
+        assert_eq!(idle_limit(&read), Some(Duration::from_secs(1800)));
+        let never = AppSettings {
+            vault_lock_minutes: Some(0),
+            ..AppSettings::default()
+        };
+        assert_eq!(idle_limit(&never), None);
 
         save_settings(&temp.store, &AppSettings::default()).unwrap();
         assert_eq!(load_settings(&temp.store).unwrap(), AppSettings::default());
     }
 
-    /// Масштаб и высота панели вне диапазона не сохраняются.
+    /// Масштаб, высота панели и срок запирания вне диапазона не сохраняются.
     #[test]
     fn unusable_sizes_are_refused() {
         let temp = TempStore::new();
@@ -326,6 +377,10 @@ mod tests {
             },
             AppSettings {
                 dock_height: Some(3),
+                ..AppSettings::default()
+            },
+            AppSettings {
+                vault_lock_minutes: Some(100_000),
                 ..AppSettings::default()
             },
         ] {

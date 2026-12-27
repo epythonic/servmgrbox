@@ -32,11 +32,19 @@ export function closeWindow(): Promise<void> {
 
 /**
  * Спрашивает разрешения перед закрытием окна: кнопкой своей шапки, системной
- * кнопкой или клавишами. `mayClose` отвечает `false`, и окно остаётся.
+ * кнопкой, клавишами или просьбой системы завершиться. `mayClose` отвечает
+ * `false`, и окно остаётся, а начатый выход из системы отменяется. Пока ответа
+ * нет, новая просьба второго вопроса не задаёт.
  */
 export async function onCloseRequested(mayClose: () => Promise<boolean>): Promise<void> {
+  let asked: Promise<boolean> | null = null;
   await getCurrentWindow().onCloseRequested(async (event) => {
-    if (!(await mayClose())) event.preventDefault();
+    // Без этого слова бэкенд решил бы, что интерфейс завис, и завершил бы приложение без вопроса.
+    void invoke("note_quit_question").catch(() => undefined);
+    asked ??= mayClose().catch(() => false).finally(() => { asked = null; });
+    if (await asked) return;
+    event.preventDefault();
+    await invoke("refuse_quit").catch(() => undefined);
   });
 }
 

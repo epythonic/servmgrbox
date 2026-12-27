@@ -2230,6 +2230,8 @@ export interface AppSettings {
   expandedGroups: string[] | null;
   /** Высота нижней панели, точек. */
   dockHeight: number | null;
+  /** Через сколько минут простоя запереть хранилище паролей; 0 — никогда, `null` — не выбирали. */
+  vaultLockMinutes: number | null;
 }
 
 /** Почему приложение не смогло открыть свои данные при запуске. */

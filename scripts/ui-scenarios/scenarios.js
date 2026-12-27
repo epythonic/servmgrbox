@@ -1045,6 +1045,7 @@
 
     // Закрытие окна при идущем действии.
     const destroyed = () => fake.calls.filter((call) => call.command === "plugin:window|destroy").length;
+    const refusals = () => fake.argsOf("refuse_quit").length;
     await showCron();
     fake.hold("run_cron_action");
     await cronAct("/usr/bin/backup", "disable");
@@ -1052,13 +1053,19 @@
     fake.emit("tauri://close-requested", null);
     await until(() => $('[data-shell="confirm"]'), "the question before closing the window");
     check("operations: closing the window during an action warns that its outcome will stay unknown", text('[data-shell="confirm"]').includes("stay unknown") && destroyed() === 0, text('[data-shell="confirm"]'));
+    // Система просит завершиться, пока вопрос уже открыт: второго нет, а ответ один на обе просьбы.
+    fake.emit("tauri://close-requested", null);
+    await pause(150);
+    check("operations: a repeated request to close asks no second question", count('[data-shell="confirm"]') === 1 && refusals() === 0);
     await click('[data-shell="confirm-no"]');
-    check("operations: declining keeps the window", destroyed() === 0);
+    await pause(150);
+    check("operations: declining keeps the window and tells the system so", destroyed() === 0 && refusals() > 0 && !$('[data-shell="confirm"]'), String(refusals()));
+    const refused = refusals();
     fake.release("run_cron_action");
     await until(() => idle() && !$('[data-shell="cancel-operation"]'), "the action to finish");
     fake.emit("tauri://close-requested", null);
     await pause(150);
-    check("operations: without running work the window closes without a question", !$('[data-shell="confirm"]') && destroyed() === 1, String(destroyed()));
+    check("operations: without running work the window closes without a question", !$('[data-shell="confirm"]') && destroyed() === 1 && refusals() === refused, String(destroyed()));
     await clearOutcomes();
   }
 
@@ -5606,6 +5613,18 @@
     const openVault = async () => { await page.click('[data-shell="settings"]'); await page.click('[data-shell="vault"]'); await calm(); };
     await openVault();
     check("vault: the state is told", flat(vault("state")).includes("Хранилище открыто") && page.count("dialog[open]") === 1, flat(vault("state")));
+    // Запирание по простою: срок выбирают здесь, а соблюдает его бэкенд.
+    const autoLock = `select${vault("auto-lock")}`;
+    const chooseDelay = async (value) => { const field = page.find(autoLock); field.value = value; field.dispatchEvent(new Event("change", { bubbles: true })); await pause(150); };
+    check("vault: without a choice the usual delay is shown", page.value(autoLock) === "30" && server.settings.vaultLockMinutes === null && page.find(autoLock).options.length === 5, page.value(autoLock));
+    check("vault: the delay says what happens to tunnels", flat(vault("dialog")).includes("туннель, который потеряет связь после запирания"));
+    await chooseDelay("5");
+    check("vault: another delay is saved", server.settings.vaultLockMinutes === 5, String(server.settings.vaultLockMinutes));
+    await chooseDelay("0");
+    check("vault: the locking can be turned off", server.settings.vaultLockMinutes === 0 && page.find(autoLock).selectedOptions[0].textContent === "Никогда");
+    page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Shift", bubbles: true }));
+    await pause();
+    check("vault: the backend learns that the app is used", server.argsOf("note_use").length >= 1);
     await page.click(vault("lock"));
     await calm();
     check("vault: locking says that connections go on", server.locked && flat(vault("done")).includes("соединения работают") && page.count(vault("lock")) === 0 && server.argsOf("disconnect_server").length === 0);

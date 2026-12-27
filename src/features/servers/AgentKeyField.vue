@@ -11,7 +11,7 @@ import { listAgentKeys } from "@/shared/api/servers";
 import { errorText } from "@/shared/lib/error-text";
 import AppButton from "@/shared/ui/AppButton.vue";
 import TextField from "@/shared/ui/TextField.vue";
-import ChoiceField from "./ChoiceField.vue";
+import ChoiceField from "@/shared/ui/ChoiceField.vue";
 
 const { error = "" } = defineProps<{ error?: string }>();
 /** Открытый ключ строкой; пусто, если не выбран. */

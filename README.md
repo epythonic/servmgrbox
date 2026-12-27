@@ -72,7 +72,7 @@ Nothing to install on the servers: SSH is enough.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
-      Local and remote SSH tunnels and a SOCKS5 proxy: a tunnel is called running only when it works, says why a connection did not get through, and comes back by itself after the link is lost. Passwords stay on your computer, in an encrypted file behind a master password.
+      Local and remote SSH tunnels and a SOCKS5 proxy: a tunnel is called running only when it works, says why a connection did not get through, and comes back by itself after the link is lost. Passwords stay on your computer, in an encrypted file behind a master password, and the file locks itself when the app is not used.
     </td>
   </tr>
   <tr>
@@ -130,7 +130,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
 | The whole interface is Vue 3 components, and every text lives in a dictionary | A change on one screen does not break another, and Russian and English stay equally complete | A new text has to be written in both languages at once |
-| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | One function of libssh2 is called directly to sign in with ssh-agent, which takes the only `unsafe` module of the project. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
+| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | One function of libssh2 is called directly to sign in with ssh-agent, which takes one of the two `unsafe` modules of the project; the other asks the question before macOS ends the app. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered: only deleting all saved passwords is left, and it does not need that password |
 
@@ -240,6 +240,7 @@ servmgrbox/
 │   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
 │   │   ├── ssh_agent.rs      # talking to ssh-agent: its keys and signatures
 │   │   ├── agent_login.rs    # signing in with a signature of the agent
+│   │   ├── quit_request.rs   # the question before macOS ends the app
 │   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
 │   │   ├── sudo.rs           # running commands as root, checking the sudo password
 │   │   ├── container_runtime.rs  # Docker or Podman and the rights they need

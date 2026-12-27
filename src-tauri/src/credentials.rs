@@ -4,6 +4,10 @@
 //! Заперто оно или нет, на открытые соединения не влияет: секрет нужен только в
 //! момент входа. Файл всегда заменяется новым целиком, а содержимое в памяти
 //! меняется после того, как файл записан, поэтому сбой оставляет прежнее.
+//!
+//! Если приложением долго не пользуются, хранилище запирается само. Срок
+//! сверяется при каждом обращении, а не только по расписанию: после сна
+//! компьютера просроченный секрет не достанется никому.
 
 use crate::credential_failure::{CredentialFailure, CredentialReason};
 use crate::models::{CredentialStatus, SavedSecrets, SecretChange, SecretChanges};
@@ -20,6 +24,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -32,6 +38,8 @@ const NONCE_LENGTH: usize = 12;
 const KEY_LENGTH: usize = 32;
 /// Сколько знаков в мастер-пароле не меньше.
 const MIN_MASTER_PASSWORD_LENGTH: usize = 8;
+/// Как часто сверять срок простоя, если к хранилищу никто не обращается.
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Соль, из которой вместе с мастер-паролем получается ключ.
 type Salt = [u8; SALT_LENGTH];
@@ -93,11 +101,24 @@ struct Unlocked {
     document: CredentialDocument,
 }
 
+/// Когда запереть хранилище, которым не пользуются.
+struct IdleLock {
+    /// Срок простоя; `None` — не запирать.
+    limit: Option<Duration>,
+    /// Когда приложением пользовались. Часы настенные: время сна компьютера
+    /// входит в простой.
+    last_used: SystemTime,
+    /// Идёт ли работа, начатая не позже этого времени. Ей секрет может
+    /// понадобиться ещё раз, поэтому запирание её дожидается.
+    working_since: fn(SystemTime) -> bool,
+}
+
 /// Файл и то, что из него сейчас в памяти.
 struct CredentialState {
     path: PathBuf,
     /// `None`, пока хранилище заперто.
     unlocked: Option<Unlocked>,
+    idle: IdleLock,
 }
 
 /// Секреты сервера до изменения: ими отменяют запись, если сервер сохранить не
@@ -159,6 +180,28 @@ impl CredentialDocument {
 }
 
 impl CredentialState {
+    /// Когда хранилище пора запереть; `None` — никогда.
+    fn deadline(&self) -> Option<SystemTime> {
+        let idle = &self.idle;
+        idle.limit
+            .and_then(|limit| idle.last_used.checked_add(limit))
+    }
+
+    /// Запирает хранилище, если срок простоя вышел. Часы, переведённые назад,
+    /// начинают срок заново: иначе он стал бы длиннее на величину перевода.
+    fn expire(&mut self, now: SystemTime) {
+        if now < self.idle.last_used {
+            self.idle.last_used = now;
+        }
+        let deadline = self.deadline();
+        if self.unlocked.is_some()
+            && deadline
+                .is_some_and(|deadline| now >= deadline && !(self.idle.working_since)(deadline))
+        {
+            self.unlocked = None;
+        }
+    }
+
     /// Ошибка, с которой ворота вопросов попросят мастер-пароль или предложат
     /// придумать его.
     fn locked(&self) -> String {
@@ -203,14 +246,56 @@ impl CredentialStore {
             inner: Arc::new(Mutex::new(CredentialState {
                 path: path.to_path_buf(),
                 unlocked: None,
+                idle: IdleLock {
+                    limit: None,
+                    last_used: SystemTime::now(),
+                    working_since: |_| false,
+                },
             })),
         })
     }
 
-    /// Состояние под замком. Паника под ним ничего не портит: содержимое
-    /// меняется одним присваиванием.
+    /// Начинает следить за простоем; вызывается один раз при запуске.
+    /// `working_since` отвечает, идёт ли работа, начатая не позже этого времени.
+    pub(crate) fn watch_idle(
+        &self,
+        limit: Option<Duration>,
+        working_since: fn(SystemTime) -> bool,
+    ) {
+        {
+            let mut state = self.state();
+            state.idle.limit = limit;
+            state.idle.working_since = working_since;
+        }
+        let store = self.clone();
+        thread::spawn(move || loop {
+            thread::sleep(IDLE_CHECK_INTERVAL);
+            drop(store.state());
+        });
+    }
+
+    /// Меняет срок простоя; `None` — не запирать.
+    pub(crate) fn set_idle_limit(&self, limit: Option<Duration>) {
+        self.state().idle.limit = limit;
+    }
+
+    /// Приложением пользуются: срок начинается заново. Уже вышедший срок это не
+    /// отменяет, даже если запирание пока держит идущая работа: за компьютер мог
+    /// сесть кто-то другой.
+    pub(crate) fn note_use(&self) {
+        let mut state = self.state();
+        let now = SystemTime::now();
+        if state.deadline().is_none_or(|deadline| now < deadline) {
+            state.idle.last_used = now;
+        }
+    }
+
+    /// Состояние под замком, со сверенным сроком простоя. Паника под замком
+    /// ничего не портит: содержимое меняется одним присваиванием.
     fn state(&self) -> MutexGuard<'_, CredentialState> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.expire(SystemTime::now());
+        state
     }
 
     /// Есть ли файл и открыт ли он.
@@ -233,6 +318,7 @@ impl CredentialStore {
                 document: CredentialDocument::default(),
             }
         });
+        state.idle.last_used = SystemTime::now();
         Ok(state.status())
     }
 
@@ -383,6 +469,7 @@ impl CredentialStore {
             salt,
             document,
         });
+        state.idle.last_used = SystemTime::now();
         Ok(state.status())
     }
 
@@ -790,5 +877,75 @@ mod tests {
     #[test]
     fn a_secret_is_not_printed() {
         assert!(!format!("{:?}", set("login")).contains("login"));
+    }
+
+    /// Открытое хранилище со сроком в полчаса, которым пользовались в `used`.
+    fn idle_since(used: SystemTime, working_since: fn(SystemTime) -> bool) -> Vault {
+        let vault = Vault::old();
+        vault.store.unlock("correct horse").unwrap();
+        let mut state = vault.store.inner.lock().unwrap();
+        state.idle = IdleLock {
+            limit: Some(HALF_AN_HOUR),
+            last_used: used,
+            working_since,
+        };
+        drop(state);
+        vault
+    }
+
+    /// Обычный срок простоя.
+    const HALF_AN_HOUR: Duration = Duration::from_secs(1800);
+
+    /// Срок отсчитывается от последнего использования, а отключённый не выходит.
+    #[test]
+    fn an_unused_vault_locks_itself() {
+        let start = SystemTime::now();
+        let vault = idle_since(start, |_| false);
+        let mut state = vault.store.inner.lock().unwrap();
+        state.expire(start + HALF_AN_HOUR - Duration::from_secs(1));
+        assert!(state.unlocked.is_some());
+        state.idle.limit = None;
+        state.expire(start + HALF_AN_HOUR * 100);
+        assert!(state.unlocked.is_some());
+        state.idle.limit = Some(HALF_AN_HOUR);
+        state.expire(start + HALF_AN_HOUR);
+        assert!(state.unlocked.is_none());
+    }
+
+    /// После сна просроченный секрет не выдаётся, даже если первым пришло
+    /// нажатие клавиши; новый пароль начинает срок заново.
+    #[test]
+    fn an_outdated_secret_goes_to_nobody() {
+        let long_ago = SystemTime::now() - HALF_AN_HOUR * 2;
+        let vault = idle_since(long_ago, |_| false);
+        vault.store.note_use();
+        assert!(vault.store.get("one", SecretKind::Password).is_err());
+        vault.store.unlock("correct horse").unwrap();
+        assert!(vault.store.get("one", SecretKind::Password).is_ok());
+        assert!(vault.store.status().unlocked);
+    }
+
+    /// Идущая операция получает секреты до конца, а потом хранилище запирается,
+    /// даже если за это время к приложению подошли.
+    #[test]
+    fn running_work_holds_the_locking_back() {
+        let long_ago = SystemTime::now() - HALF_AN_HOUR * 2;
+        let vault = idle_since(long_ago, |moment| moment < SystemTime::now());
+        assert!(vault.store.get("one", SecretKind::Password).is_ok());
+        vault.store.note_use();
+        vault.store.inner.lock().unwrap().idle.working_since = |_| false;
+        assert!(!vault.store.status().unlocked);
+    }
+
+    /// Часы перевели назад: срок не становится длиннее.
+    #[test]
+    fn a_clock_set_back_starts_the_delay_again() {
+        let start = SystemTime::now();
+        let vault = idle_since(start + HALF_AN_HOUR * 48, |_| false);
+        let mut state = vault.store.inner.lock().unwrap();
+        state.expire(start);
+        assert!(state.unlocked.is_some());
+        state.expire(start + HALF_AN_HOUR);
+        assert!(state.unlocked.is_none());
     }
 }

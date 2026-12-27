@@ -15,10 +15,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock, TryLockError,
+    Arc, Mutex, OnceLock, PoisonError, TryLockError,
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
@@ -31,6 +31,8 @@ pub(crate) const DEFAULT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_LOG_OUTPUT_BYTES: usize = 1024 * 1024;
 pub(crate) const KEEPALIVE_INTERVAL_SECONDS: u32 = 15;
 const PENDING_CANCELLATION_TTL: Duration = Duration::from_secs(60);
+/// Насколько должны разойтись часы, чтобы считать, что компьютер спал.
+const SLEEP_NOTICED: Duration = Duration::from_secs(30);
 const MAX_PENDING_CANCELLATIONS: usize = 1_024;
 /// Чем выполняется скрипт, поданный через stdin. Переменную задаёт `env`:
 /// оболочка входа бывает и `csh`, а она запись `ИМЯ=значение команда` не понимает.
@@ -407,6 +409,9 @@ impl<C> ConnectionCache<C> {
 struct OperationState {
     cancelled: Arc<AtomicBool>,
     pending_since: Option<Instant>,
+    /// Когда операция началась, по настенным часам и по часам, которые во сне
+    /// компьютера стоят; `None`, пока пришла только её отмена.
+    started: Option<(SystemTime, Instant)>,
 }
 
 pub(crate) struct OperationHandle {
@@ -1853,6 +1858,7 @@ pub fn cancel_operation(operation_id: &str) -> Result<(), String> {
         .or_insert_with(|| OperationState {
             cancelled: Arc::new(AtomicBool::new(false)),
             pending_since: Some(Instant::now()),
+            started: None,
         });
     state.cancelled.store(true, Ordering::SeqCst);
     prune_pending_cancellations(&mut states);
@@ -1887,8 +1893,10 @@ pub(crate) fn begin_operation(operation_id: Option<&str>) -> Option<OperationHan
         let state = states.entry(id.clone()).or_insert_with(|| OperationState {
             cancelled: Arc::new(AtomicBool::new(false)),
             pending_since: None,
+            started: None,
         });
         state.pending_since = None;
+        state.started = Some((SystemTime::now(), Instant::now()));
         state.cancelled.clone()
     } else {
         Arc::new(AtomicBool::new(false))
@@ -1896,16 +1904,47 @@ pub(crate) fn begin_operation(operation_id: Option<&str>) -> Option<OperationHan
     Some(OperationHandle { id, cancelled })
 }
 
+/// Идёт ли операция, начатая не позже `moment`. Операция, пережившая сон
+/// компьютера, не считается: её соединение, скорее всего, потеряно, и ради неё
+/// нельзя держать хранилище паролей открытым.
+pub(crate) fn operation_running_since(moment: SystemTime) -> bool {
+    operations().lock().is_ok_and(|states| {
+        states
+            .values()
+            .filter_map(|state| state.started)
+            .any(|started| holds(started, moment, SystemTime::now(), Instant::now()))
+    })
+}
+
+/// Началась ли операция не позже `moment` и не спал ли компьютер с её начала.
+fn holds(
+    (wall, awake): (SystemTime, Instant),
+    moment: SystemTime,
+    now_wall: SystemTime,
+    now_awake: Instant,
+) -> bool {
+    let slept = now_wall
+        .duration_since(wall)
+        .unwrap_or_default()
+        .saturating_sub(now_awake.saturating_duration_since(awake));
+    wall <= moment && slept < SLEEP_NOTICED
+}
+
+/// Заканчивает операцию: снимает её с учёта.
 pub(crate) fn finish_operation(operation: Option<OperationHandle>) {
-    let Some(operation) = operation else {
-        return;
-    };
-    if let Ok(mut states) = operations().lock() {
+    drop(operation);
+}
+
+impl Drop for OperationHandle {
+    /// Операция снимается с учёта и тогда, когда её оборвала паника: иначе она
+    /// считалась бы идущей и не давала бы запереться хранилищу паролей.
+    fn drop(&mut self) {
+        let mut states = operations().lock().unwrap_or_else(PoisonError::into_inner);
         if states
-            .get(&operation.id)
-            .is_some_and(|state| Arc::ptr_eq(&state.cancelled, &operation.cancelled))
+            .get(&self.id)
+            .is_some_and(|state| Arc::ptr_eq(&state.cancelled, &self.cancelled))
         {
-            states.remove(&operation.id);
+            states.remove(&self.id);
         }
     }
 }
@@ -2416,6 +2455,44 @@ mod tests {
         );
         assert!(capabilities.podman);
         assert_eq!(capabilities.architecture.as_deref(), Some("aarch64"));
+    }
+
+    /// Хранилище паролей удерживает только работа, начатая до срока и не
+    /// пережившая сон компьютера: во сне настенные часы идут, а вторые стоят.
+    #[test]
+    fn work_that_slept_does_not_hold_the_vault() {
+        let (wall, awake) = (SystemTime::now(), Instant::now());
+        let minute = Duration::from_secs(60);
+        let later = |slept: Duration| (wall + minute * 10 + slept, awake + minute * 10);
+        let (now_wall, now_awake) = later(Duration::ZERO);
+        assert!(holds((wall, awake), wall, now_wall, now_awake));
+        assert!(!holds((wall, awake), wall - minute, now_wall, now_awake));
+        let (now_wall, now_awake) = later(minute * 90);
+        assert!(!holds((wall, awake), wall, now_wall, now_awake));
+        // Часы перевели назад: это не сон.
+        assert!(holds((wall, awake), wall, wall - minute, now_awake));
+    }
+
+    /// Операция видна, пока идёт; пришедшая заранее отмена операцией не считается.
+    #[test]
+    fn a_running_operation_is_seen_until_it_ends() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let before = SystemTime::now() - Duration::from_secs(5);
+        cancel_operation(&id).unwrap();
+        assert!(operations().lock().unwrap()[&id].started.is_none());
+        let operation = begin_operation(Some(&id));
+        assert!(operations().lock().unwrap()[&id]
+            .started
+            .is_some_and(|(wall, _)| wall > before));
+        assert!(operation_running_since(SystemTime::now()));
+        finish_operation(operation);
+        assert!(!operations().lock().unwrap().contains_key(&id));
+        let crashed = std::panic::catch_unwind(|| {
+            let _operation = begin_operation(Some(&id));
+            panic!("a crash inside an operation");
+        });
+        assert!(crashed.is_err());
+        assert!(!operations().lock().unwrap().contains_key(&id));
     }
 
     /// Отмена скрывает результат операции, пока та не начала замену на

@@ -6,10 +6,17 @@ export const vault: Blocks = [
   heading("The master password"),
   list(
     "The app asks you to think of one when you save the first password. It has at least eight characters.",
-    "After that it asks for it once after every start, when a saved password is needed, and remembers it until it is closed.",
+    "After that it asks for it when a saved password is needed, and remembers it while the vault is unlocked.",
     "You can change it, lock the vault or delete the passwords in the settings: {=settings.vaultOpen}.",
   ),
   warning("The master password cannot be recovered: the app does not keep it anywhere."),
+  heading("Locking when the app is not used"),
+  text("If the app is not used for 30 minutes, the vault locks itself. Keys, clicks and scrolling in the window of the app count; the time the computer sleeps is included. You can choose another time or “never” in the same place, in the field {=vault.autoLock.label}."),
+  list(
+    "Locking does not interrupt a running action: the vault locks after it. A saved command without an end holds the locking back until you stop it.",
+    "A tunnel that has lost its connection after the locking does not come back by itself if its login needs a saved password. For permanent tunnels use a login through an agent or “never”.",
+    "A section that reads the server through sudo with a password will need the master password. If you refuse, the section closes until you connect again, and the terminals stay.",
+  ),
   heading("If you have forgotten it"),
   text("Press {=vault.reset.open}. The master password is not needed for this. All saved passwords are deleted for good, and the servers stay in the list: you will have to enter the passwords again."),
   heading("What is not interrupted"),

@@ -55,6 +55,8 @@ mod problems;
 mod process_failure;
 mod process_group;
 mod processes;
+#[cfg(target_os = "macos")]
+mod quit_request;
 mod reboot_need;
 mod remote_write;
 mod saved_commands;
@@ -416,6 +418,13 @@ fn unlock_credentials(
 #[tauri::command]
 fn lock_credentials(state: State<'_, AppState>) -> CredentialStatus {
     state.store.credentials().lock()
+}
+
+/// Приложением пользуются: срок, после которого хранилище паролей запрётся
+/// само, начинается заново.
+#[tauri::command]
+fn note_use(state: State<'_, AppState>) {
+    state.store.credentials().note_use();
 }
 
 /// Меняет мастер-пароль; соединений не касается.
@@ -2379,6 +2388,49 @@ fn install_app_menu(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Сколько ждать, пока интерфейс отзовётся на просьбу системы завершиться.
+#[cfg(target_os = "macos")]
+const QUIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Показывает окно и просит его закрыться: вопрос задаст интерфейс. Если он не
+/// отзывается, приложение завершается без вопроса.
+#[cfg(target_os = "macos")]
+fn ask_before_quit(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        app.exit(0);
+        return;
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    let _ = window.close();
+    let (app, asked) = (app.clone(), quit_request::number());
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIT_PATIENCE);
+        let _ = app.run_on_main_thread(move || quit_request::give_up(asked));
+    });
+}
+
+/// Интерфейс узнал о просьбе закрыться и ответит на неё сам.
+#[tauri::command]
+fn note_quit_question() {
+    #[cfg(target_os = "macos")]
+    quit_request::heard();
+}
+
+/// Говорит системе, что пользователь отказался завершать приложение. Если она
+/// ни о чём не просила, команда ничего не делает. Согласие отдельной команды не
+/// требует: о нём говорит закрытое окно.
+#[tauri::command]
+fn refuse_quit(app: AppHandle) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    app.run_on_main_thread(|| quit_request::answer(false))
+        .map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    Ok(())
+}
+
 /// Подписывает пункт меню «Завершить» на языке интерфейса. Меню приложения
 /// есть только в macOS; в остальных системах команда ничего не делает.
 #[tauri::command]
@@ -2403,6 +2455,7 @@ pub fn run() {
             // случилось. Остальные команды он в этом случае не вызывает.
             let startup_error = match AppState::open(&data_dir) {
                 Ok(state) => {
+                    workspace::watch_vault(&state.store);
                     app.manage(state);
                     None
                 }
@@ -2414,16 +2467,31 @@ pub fn run() {
                 let _ = window.emit("tunnel-changed", report);
             });
             #[cfg(target_os = "macos")]
-            install_app_menu(app)?;
+            {
+                install_app_menu(app)?;
+                let handle = app.handle().clone();
+                let installed = quit_request::install(move || ask_before_quit(&handle));
+                if !installed {
+                    eprintln!("The system will not ask before it ends the app");
+                }
+            }
             if let Some(window) = app.get_webview_window("main") {
                 window_place::place(&window);
                 window.show()?;
             }
             Ok(())
         })
+        .on_window_event(|_window, _event| {
+            #[cfg(target_os = "macos")]
+            if matches!(_event, tauri::WindowEvent::Destroyed) {
+                quit_request::answer(true);
+            }
+        })
         .invoke_handler(command_guard::guarded(tauri::generate_handler![
             get_startup_error,
             set_quit_label,
+            refuse_quit,
+            note_quit_question,
             get_workspace,
             save_workspace,
             get_settings,
@@ -2431,6 +2499,7 @@ pub fn run() {
             get_credential_status,
             unlock_credentials,
             lock_credentials,
+            note_use,
             change_master_password,
             reset_credentials,
             list_servers,

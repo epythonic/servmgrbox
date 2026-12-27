@@ -2707,7 +2707,7 @@ export const en: Messages = {
       absent: "There are no saved passwords",
     },
     about: {
-      unlocked: "The app remembers the master password until it is closed. If you lock the vault, open connections keep working, and the next login will need the master password.",
+      unlocked: "The app remembers the master password while the vault is unlocked. If you lock it, open connections keep working, and the next login will need the master password.",
       locked: "The master password will be needed when the app needs a saved password.",
       absent: "The app will ask you to create a master password when you save the first password.",
     },
@@ -2722,6 +2722,12 @@ export const en: Messages = {
       next: "New master password",
       repeat: "Once more",
       lengthHint: "At least eight characters. It cannot be recovered.",
+    },
+    autoLock: {
+      label: "Lock when the app is not used",
+      after: "{count} minute | {count} minutes",
+      never: "Never",
+      about: "Keys, clicks and scrolling in this window count, and the time the computer sleeps is included. Open connections are not closed. But a tunnel that loses its connection after the vault is locked does not come back by itself if its login needs a saved password.",
     },
     change: {
       open: "Change the master password",

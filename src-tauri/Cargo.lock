@@ -3513,6 +3513,8 @@ dependencies = [
  "dirs 6.0.0",
  "hmac",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "rand",
  "ring",
  "rusqlite",

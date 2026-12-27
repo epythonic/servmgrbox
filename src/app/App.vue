@@ -26,6 +26,7 @@ import { useCommands } from "@/features/commands/store";
 import { useLogs } from "@/features/logs/store";
 import { useTerminals } from "@/features/terminal/store";
 import { useTunnels } from "@/features/tunnels/store";
+import { noteUse } from "@/shared/api/vault";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { errorText } from "@/shared/lib/error-text";
@@ -52,6 +53,7 @@ import SideBar from "./SideBar.vue";
 import StartupErrorScreen from "./StartupErrorScreen.vue";
 import { useSummaryWatch } from "./summary-watch";
 import { useWorkspace } from "./workspace";
+import { watchUse } from "./use-watch";
 
 const { t, locale } = useI18n();
 const settings = useSettings();
@@ -118,6 +120,10 @@ async function mayClose(): Promise<boolean> {
 // Меню приложения рисует система, а не интерфейс: свой пункт в нём подписывается на языке интерфейса.
 watch(locale, () => { void setQuitLabel(t("app.quit")).catch(() => undefined); }, { immediate: true });
 
+/** Отписка от событий, по которым видно, что приложением пользуются. */
+let unwatchUse: (() => void) | undefined;
+onBeforeUnmount(() => unwatchUse?.());
+
 /** Готовит приложение к работе. */
 async function start(): Promise<void> {
   try {
@@ -131,6 +137,7 @@ async function start(): Promise<void> {
     await useTerminals().watch();
     await useLogs().watch();
     await onCloseRequested(mayClose);
+    unwatchUse ??= watchUse(noteUse);
     await servers.load();
     await useProblems().load();
     await useSummaries().load();
@@ -242,7 +249,7 @@ onBeforeUnmount(() => {
     <OperationBar v-if="ready" />
     <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" @help="helpFromPalette" />
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
-    <VaultDialog v-if="overlay === 'vault'" @close="overlay = null" />
+    <VaultDialog v-if="overlay === 'vault'" v-model:lock-minutes="settings.vaultLockMinutes" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
     <ConfirmDialog />
     <NewsStack :name-of="serverName" @open="workspace.openOn" />

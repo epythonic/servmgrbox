@@ -1,4 +1,4 @@
-/** Настройки вида: язык, тема, масштаб, меню и высота нижней панели. Применяет их к окну и сохраняет. */
+/** Настройки: язык, тема, масштаб, меню, высота нижней панели и срок до запирания паролей. Применяет их к окну и сохраняет. */
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import { getSettings, saveSettings } from "@/shared/api/backend";
@@ -35,6 +35,8 @@ export const useSettings = defineStore("settings", () => {
   const expandedGroups = ref<string[]>(["system"]);
   /** Высота нижней панели; `null` — её не меняли. */
   const dockHeight = ref<number | null>(null);
+  /** Срок простоя до запирания паролей, минут; `null` — не выбирали. Соблюдает его бэкенд. */
+  const vaultLockMinutes = ref<number | null>(null);
 
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
   const systemIsDark = ref(systemDark.matches);
@@ -55,6 +57,7 @@ export const useSettings = defineStore("settings", () => {
     sidebarCollapsed: sidebarCollapsed.value,
     expandedGroups: [...expandedGroups.value],
     dockHeight: dockHeight.value,
+    vaultLockMinutes: vaultLockMinutes.value,
   }));
 
   /**
@@ -70,6 +73,7 @@ export const useSettings = defineStore("settings", () => {
     sidebarCollapsed.value = stored.sidebarCollapsed ?? sidebarCollapsed.value;
     expandedGroups.value = stored.expandedGroups ?? expandedGroups.value;
     dockHeight.value = stored.dockHeight;
+    vaultLockMinutes.value = stored.vaultLockMinutes;
     if (old) {
       await saveSettings(saved.value).then(() => {
         localStorage.removeItem(oldThemeKey);
@@ -97,5 +101,5 @@ export const useSettings = defineStore("settings", () => {
     expandedGroups.value = open ? [...expandedGroups.value, group] : expandedGroups.value.filter((id) => id !== group);
   }
 
-  return { language, theme, scale, sidebarCollapsed, expandedGroups, dockHeight, dark, load, stepScale, resetScale, toggleGroup };
+  return { language, theme, scale, sidebarCollapsed, expandedGroups, dockHeight, vaultLockMinutes, dark, load, stepScale, resetScale, toggleGroup };
 });

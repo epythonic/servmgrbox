@@ -677,6 +677,35 @@ fn live_a_rejected_login_ends_the_attempts() {
     assert!(matches!(tunnel.state(), TunnelState::Failed { .. }));
 }
 
+/// Хранилище заперлось по простою, и связь оборвалась: туннель без мастер-пароля
+/// не входит и говорит, что ждёт пользователя. Пока связь цела, запирание ему
+/// не мешает.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_vault_locked_by_idleness_ends_the_attempts() {
+    let _turn = firewall_server_turn();
+    let mut root = root_client();
+    let target = greeting(&mut root);
+    let wire = middleman(2224);
+    let tunnel = Running::start_via(wire.port, TunnelKind::Local, free_port(), target);
+    assert!(tunnel.is_running(), "{:?}", tunnel.state());
+    let vault = tunnel.live.store.credentials();
+    vault.set_idle_limit(Some(Duration::from_millis(1)));
+    thread::sleep(Duration::from_millis(20));
+    assert!(!vault.status().unlocked);
+    assert_eq!(tunnel.answer().unwrap(), "hello");
+    wire.set(CUT);
+    tunnel.wait_for(5, "loss", |state| {
+        matches!(state, TunnelState::Reconnecting { .. })
+    });
+    wire.set(PASSES);
+    tunnel.wait_for(20, "failure", |state| {
+        matches!(state, TunnelState::Failed { .. })
+    });
+    assert_eq!(tunnel.failure().reason, TunnelReason::NeedsUser);
+    sh(&mut root, "pkill -f '[n]c -lk' || true");
+}
+
 /// Перезапуск на том же порту удаётся каждый раз, `localhost` отвечает на обоих
 /// адресах.
 #[test]

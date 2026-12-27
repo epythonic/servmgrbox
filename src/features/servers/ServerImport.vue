@@ -3,7 +3,7 @@
 import { computed, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { SshConfigEntry } from "@/shared/api/models";
-import ChoiceField from "./ChoiceField.vue";
+import ChoiceField from "@/shared/ui/ChoiceField.vue";
 import { applyEntry, possibleJumps, undoEntry, type ImportNotes, type ImportTrace, type ServerFields } from "./server-form";
 import { useServers } from "./store";
 

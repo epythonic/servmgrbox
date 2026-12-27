@@ -11,11 +11,23 @@ import { describeCredentialError, type FailureWords } from "@/shared/lib/credent
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import { questionOpen } from "@/shared/lib/questions";
 import AppButton from "@/shared/ui/AppButton.vue";
+import ChoiceField from "@/shared/ui/ChoiceField.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
 import ChangePasswordForm from "./ChangePasswordForm.vue";
 import ResetVaultForm from "./ResetVaultForm.vue";
 
 const emit = defineEmits<{ close: [] }>();
+/** Срок простоя до запирания, минут; 0 — никогда, `null` — не выбирали. */
+const lockMinutes = defineModel<number | null>("lockMinutes", { required: true });
+/** Сроки, которые принимает бэкенд; без выбора он берёт `usualDelay`. */
+const delays = [5, 15, 30, 60, 0] as const;
+const usualDelay = 30;
+const delay = computed({
+  get: () => String(lockMinutes.value ?? usualDelay),
+  set: (value) => { lockMinutes.value = Number(value); },
+});
+/** Хранилище запирается и само: показанное состояние сверяется через это время. */
+const recheckMs = 10_000;
 const { t } = useI18n();
 const status = shallowRef<CredentialStatus | null>(null);
 const problem = shallowRef<FailureWords | null>(null);
@@ -33,11 +45,16 @@ const state = computed(() => {
 });
 
 let release: (() => void) | undefined;
+let recheck: number | undefined;
 onMounted(() => {
+  recheck = window.setInterval(() => { if (!busy.value) void refresh(); }, recheckMs);
   release = holdNavigation(() => busy.value);
   void perform(vaultStatus(), null);
 });
-onBeforeUnmount(() => release?.());
+onBeforeUnmount(() => {
+  release?.();
+  window.clearInterval(recheck);
+});
 
 /** Ждёт команду хранилища и показывает новое состояние или причину отказа. */
 async function perform(command: Promise<CredentialStatus>, outcome: typeof done.value): Promise<void> {
@@ -104,6 +121,10 @@ function close(): void {
         <AppButton v-if="status?.configured" :disabled="busy" data-vault="change" @click="show('change')">{{ t("vault.change.open") }}</AppButton>
         <AppButton v-if="status?.configured" class="danger" :disabled="busy" data-vault="reset" @click="show('reset')">{{ t("vault.reset.open") }}</AppButton>
       </div>
+      <ChoiceField v-if="!form && status?.configured" v-model="delay" :label="t('vault.autoLock.label')" data-vault="auto-lock">
+        <option v-for="minutes in delays" :key="minutes" :value="String(minutes)">{{ minutes ? t("vault.autoLock.after", { count: minutes }, minutes) : t("vault.autoLock.never") }}</option>
+        <template #note><p>{{ t("vault.autoLock.about") }}</p></template>
+      </ChoiceField>
     </div>
   </ModalDialog>
 </template>

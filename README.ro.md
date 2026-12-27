@@ -72,7 +72,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
-      Tuneluri SSH locale și la distanță și un proxy SOCKS5: un tunel este numit activ doar când funcționează, spune de ce o conexiune nu a trecut și revine singur după ce legătura se pierde. Parolele rămân pe calculatorul dumneavoastră, într-un fișier criptat, protejat de o parolă principală.
+      Tuneluri SSH locale și la distanță și un proxy SOCKS5: un tunel este numit activ doar când funcționează, spune de ce o conexiune nu a trecut și revine singur după ce legătura se pierde. Parolele rămân pe calculatorul dumneavoastră, într-un fișier criptat, protejat de o parolă principală, care se blochează singur când aplicația nu este folosită.
     </td>
   </tr>
   <tr>
@@ -130,7 +130,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
 | Toată interfața este din componente Vue 3, iar fiecare text se află într-un dicționar | O modificare pe un ecran nu strică altul, iar rusa și engleza rămân la fel de complete | Un text nou trebuie scris deodată în ambele limbi |
-| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Pentru autentificarea prin ssh-agent, o funcție din libssh2 este apelată direct, iar acesta este singurul modul al proiectului cu `unsafe`. `~/.ssh/config` este citit după regulile OpenSSH, dar condițiile `Match` nu sunt evaluate, iar formularul spune acest lucru |
+| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Pentru autentificarea prin ssh-agent, o funcție din libssh2 este apelată direct, iar acesta este unul dintre cele două module ale proiectului cu `unsafe`; celălalt pune întrebarea înainte ca macOS să închidă aplicația. `~/.ssh/config` este citit după regulile OpenSSH, dar condițiile `Match` nu sunt evaluate, iar formularul spune acest lucru |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată: rămâne doar ștergerea tuturor parolelor salvate, pentru care nu este nevoie de ea |
 
@@ -240,6 +240,7 @@ servmgrbox/
 │   │   ├── server_files.rs   # SFTP: singurul loc unde calea de pe server ajunge în bibliotecă
 │   │   ├── ssh_agent.rs      # dialogul cu ssh-agent: cheile și semnăturile lui
 │   │   ├── agent_login.rs    # autentificarea pe server cu semnătura agentului
+│   │   ├── quit_request.rs   # întrebarea înainte ca macOS să închidă aplicația
 │   │   ├── known_hosts.rs    # fișierul cu cheile serverelor, comun cu OpenSSH
 │   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
 │   │   ├── container_runtime.rs  # Docker sau Podman și drepturile necesare

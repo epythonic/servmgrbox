@@ -12,6 +12,11 @@ export function unlockVault(masterPassword: string): Promise<CredentialStatus> {
   return invoke("unlock_credentials", { masterPassword });
 }
 
+/** Говорит, что приложением пользуются: срок до запирания начинается заново. */
+export function noteUse(): Promise<void> {
+  return invoke("note_use");
+}
+
 /** Убирает ключ и секреты из памяти приложения. */
 export function lockVault(): Promise<CredentialStatus> {
   return invoke("lock_credentials");

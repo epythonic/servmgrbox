@@ -4,7 +4,7 @@ import { computed, useId } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ServerField, ServerProfile } from "@/shared/api/models";
 import TextField from "@/shared/ui/TextField.vue";
-import ChoiceField from "./ChoiceField.vue";
+import ChoiceField from "@/shared/ui/ChoiceField.vue";
 import FormSection from "./FormSection.vue";
 import { possibleJumps, routeTo, type ServerFields } from "./server-form";
 import { useServers } from "./store";

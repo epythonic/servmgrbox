@@ -3525,6 +3525,9 @@ pub struct AppSettings {
     pub expanded_groups: Option<Vec<String>>,
     /// Высота нижней панели, точек.
     pub dock_height: Option<u32>,
+    /// Через сколько минут простоя запереть хранилище паролей; 0 — никогда,
+    /// `None` — не выбирали, и действует обычный срок.
+    pub vault_lock_minutes: Option<u32>,
 }
 
 /// Почему приложение не смогло открыть свои данные при запуске.
