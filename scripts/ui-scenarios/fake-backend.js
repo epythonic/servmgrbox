@@ -194,6 +194,8 @@
     visiting: 0,
     widestVisits: 0,
     visitMs: 30,
+    /** Закрыть приложение велит система: выход из неё или выключение. */
+    quitBySystem: false,
     /** Серверы, к которым подключён пользователь. */
     openServers: new Set(),
     /** Возможности «сервера»: они приходят с подключением. */
@@ -902,7 +904,7 @@
     },
     note_use: () => null,
     refuse_quit: () => null,
-    note_quit_question: () => null,
+    note_quit_question: () => fake.quitBySystem,
     lock_credentials: () => { fake.locked = fake.vault.configured; fake.vault.setUp = false; return fake.vaultStatus(); },
     change_master_password: ({ currentPassword, newPassword }) => {
       if (fake.vault.password && currentPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };

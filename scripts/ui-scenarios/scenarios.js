@@ -1053,19 +1053,23 @@
     fake.emit("tauri://close-requested", null);
     await until(() => $('[data-shell="confirm"]'), "the question before closing the window");
     check("operations: closing the window during an action warns that its outcome will stay unknown", text('[data-shell="confirm"]').includes("stay unknown") && destroyed() === 0, text('[data-shell="confirm"]'));
-    // Система просит завершиться, пока вопрос уже открыт: второго нет, а ответ один на обе просьбы.
+    // Просят ещё раз, пока вопрос уже открыт: второго нет, а ответ один на обе просьбы.
     fake.emit("tauri://close-requested", null);
     await pause(150);
-    check("operations: a repeated request to close asks no second question", count('[data-shell="confirm"]') === 1 && refusals() === 0);
+    check("operations: a repeated request to close asks no second question", count('[data-shell="confirm"]') === 1 && destroyed() === 0);
+    const beforeRefusal = refusals();
     await click('[data-shell="confirm-no"]');
     await pause(150);
-    check("operations: declining keeps the window and tells the system so", destroyed() === 0 && refusals() > 0 && !$('[data-shell="confirm"]'), String(refusals()));
-    const refused = refusals();
+    check("operations: declining keeps the window and tells the system so", destroyed() === 0 && refusals() > beforeRefusal && !$('[data-shell="confirm"]'), String(refusals()));
     fake.release("run_cron_action");
     await until(() => idle() && !$('[data-shell="cancel-operation"]'), "the action to finish");
     fake.emit("tauri://close-requested", null);
+    await until(() => $('[data-shell="confirm"]'), "the question about the connections");
+    check("operations: without running work only the connections are asked about", text('[data-shell="confirm"]').includes("will close") && !text('[data-shell="confirm"]').includes("stay unknown"), text('[data-shell="confirm"]'));
+    const refused = refusals();
+    await click('[data-shell="confirm-yes"]');
     await pause(150);
-    check("operations: without running work the window closes without a question", !$('[data-shell="confirm"]') && destroyed() === 1 && refusals() === refused, String(destroyed()));
+    check("operations: the consent closes the window without a second question", !$('[data-shell="confirm"]') && destroyed() === 1 && refusals() === refused, String(destroyed()));
     await clearOutcomes();
   }
 
@@ -1098,7 +1102,9 @@
     await click('[data-menu-item="files"]');
     await until(() => uploads().length === before + 1, "the first picked file to start");
     await showOperations();
-    check("background: every picked file is queued at once", rows("running").length === 1 && rows("queued").length === 1, `${rows("running").length} running, ${rows("queued").length} waiting`);
+    // Рядом может идти фоновое чтение: в списке операций видно и его.
+    const picked = (state) => rows(state).filter((row) => row.textContent.includes(".bin")).length;
+    check("background: every picked file is queued at once", picked("running") === 1 && picked("queued") === 1, `${picked("running")} running, ${picked("queued")} waiting`);
     await switchTo("s2");
     await showFiles();
     fake.release("upload_path");
@@ -1680,6 +1686,99 @@
     await page.click('dialog[open] input[name="language"][value="en"]');
     check("sweep: the result is told in English too", flat(at("summary")) === "Fully updated: 47 of 50. Not updated: 3 servers." && row("s12").includes("the SSH agent refused"), `${flat(at("summary"))} | ${row("s12")}`);
     page.close();
+  }
+
+  /** Закрытие приложения: о чём спрашивают пользователя и чем не задерживают систему. */
+  async function quitScenarios() {
+    /** Просит закрыть приложение и отвечает, что из этого вышло. */
+    const quitter = (page) => {
+      const destroyed = () => page.fake.calls.filter((call) => call.command === "plugin:window|destroy").length;
+      return async (bySystem = false) => {
+        const before = destroyed();
+        page.fake.quitBySystem = bySystem;
+        page.fake.emit("tauri://close-requested", null);
+        await until(() => destroyed() > before || page.count('[data-shell="confirm"]') > 0, "the app to close or to ask");
+        return destroyed() > before ? "closed" : page.text('[data-shell="confirm"]').replace(/\s+/g, " ").trim();
+      };
+    };
+    const no = '[data-shell="confirm-no"]';
+
+    const page = await openFrame("sweep", '[data-sweep="start"]');
+    const quit = quitter(page);
+    check("quit: with nothing open the app closes at once", await quit() === "closed");
+    page.fake.next.connect_server = () => { throw { kind: "connectionFailed", step: "refused", serverId: "s1", server: "Test", host: "localhost", port: 2221, detail: "", target: null, message: "refused", login: null }; };
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count(".status-dot.connected") === 0 && page.fake.busy() === 0, "the connection to fail");
+    check("quit: a failed connection is nothing to ask about", await quit() === "closed");
+
+    await page.click('[data-shell="server-list"]');
+    page.fake.visitMs = 1500;
+    await page.click('[data-sweep="start"]');
+    await until(() => page.count('[data-sweep="running"]') === 1, "the sweep");
+    const sweeping = await quit();
+    check("quit: a running update of the inventory is named", sweeping.includes("Обновляется опись"), sweeping);
+    await page.click(no);
+    check("quit: it does not hold the system", await quit(true) === "closed");
+    await page.click('[data-sweep="stop"]');
+    await until(() => page.count('[data-sweep="summary"]') === 1, "the sweep to stop");
+
+    for (let number = 1; number <= 12; number += 1) {
+      await page.click('[data-shell="server-list"]');
+      await page.click(`[data-server-open="s${number}"]`);
+      await until(() => page.count(`${tab(`s${number}`)} .status-dot.connected`) === 1, `server ${number} to connect`);
+    }
+    const frame = page.window.frameElement;
+    const size = { width: frame.style.width, height: frame.style.height };
+    Object.assign(frame.style, { width: "640px", height: "480px" });
+    const connected = await quit();
+    const box = page.rect('[data-shell="confirm"]');
+    check("quit: five connected servers are named and the rest are counted", connected.includes("Test, Other, web-03, web-04, web-05 и ещё к 7"), connected);
+    check("quit: the question fits the smallest window", box.top >= 0 && box.bottom <= 480 && box.left >= 0 && box.right <= 640, `${box.top}..${box.bottom}`);
+    Object.assign(frame.style, size);
+    await page.click(no);
+    check("quit: a refusal keeps the connections", page.fake.argsOf("disconnect_server").length === 0 && page.count("[data-tab] .status-dot.connected") === 12);
+    check("quit: connections do not hold the system", await quit(true) === "closed");
+    // Вопрос забыли без ответа, а потом выключают компьютер.
+    const closed = () => page.fake.calls.filter((call) => call.command === "plugin:window|destroy").length;
+    const released = () => page.fake.argsOf("refuse_quit").length;
+    const held = released();
+    await quit();
+    const forgotten = closed();
+    check("quit: macOS does not wait for a question of the user, or it would not pass the next request on", released() === held + 1, String(released() - held));
+    page.fake.emit("tauri://close-requested", null);
+    page.fake.quitBySystem = false;
+    await pause(300);
+    check("quit: a second request of the user leaves the question alone", page.count('[data-shell="confirm"]') === 1 && closed() === forgotten);
+    page.fake.quitBySystem = true;
+    page.fake.emit("tauri://close-requested", null);
+    const answered = released();
+    await until(() => closed() > forgotten, "the forgotten question to give way");
+    check("quit: a forgotten question about connections gives way to the system", page.count('[data-shell="confirm"]') === 0 && released() === answered);
+    page.close();
+
+    // Туннель важнее подключения: через него может работать другая программа.
+    const second = await openFrame("tunnels", '[data-shell="connect"]');
+    const quitSecond = quitter(second);
+    await second.click('[data-shell="connect"]');
+    await second.click('[data-tunnels-row="Database"]');
+    await second.click('[data-tunnels="start"]');
+    await until(() => Object.values(second.fake.tunnelStates).some(({ state }) => state.status === "running"), "the tunnel to run");
+    await pause(100);
+    const tunnel = await quitSecond(true);
+    check("quit: a tunnel is named with its server even when the system ends the app", tunnel.includes("Database (Test)") && tunnel.includes("will stop"), tunnel);
+    second.fake.emit("tauri://close-requested", null);
+    await pause(300);
+    check("quit: a question about a tunnel does not give way", second.count('[data-shell="confirm"]') === 1 && !second.fake.calls.some((call) => call.command === "plugin:window|destroy"));
+    check("quit: the system waits for the answer about a tunnel", second.fake.argsOf("refuse_quit").length === 0);
+    await second.click(no);
+    await second.click('[data-tunnels="add"]');
+    await second.fill('[data-tunnels-field="name"]', "typed");
+    const both = await quitSecond();
+    check("quit: typed text, a tunnel and the connection make one question", both.includes("not saved") && both.includes("Database") && both.includes("Test") && both.includes("Close and lose the text") && second.count('[data-shell="confirm"]') === 1, both);
+    await second.click('[data-shell="confirm-yes"]');
+    await until(() => second.fake.calls.some((call) => call.command === "plugin:window|destroy"), "the app to close");
+    check("quit: the consent closes the app without a second question", second.count('[data-shell="confirm"]') === 0);
+    second.close();
   }
 
   /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
@@ -5888,8 +5987,14 @@
     check("dock: the refusal keeps the app and the terminals", destroyed() === 0 && page.count("[data-dock-tab]") === 2 && page.text(elsewhere).includes("2") && page.count(shell("confirm")) === 0);
     server.terminalJobs = {};
     server.emit("tauri://close-requested", null);
+    await until(() => page.count(shell("confirm")) === 1, "the question about the connections");
+    check("dock: idle shells are not named, only the connections", !/vim|top/.test(page.text(shell("confirm"))) && ["Test", "Other"].every((name) => page.text(shell("confirm")).includes(name)), page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    server.quitBySystem = true;
+    server.emit("tauri://close-requested", null);
     await until(() => destroyed() === 1, "the app to close");
-    check("dock: idle shells do not hold the app", page.count(shell("confirm")) === 0);
+    check("dock: idle shells do not hold the end of the session", page.count(shell("confirm")) === 0);
+    server.quitBySystem = false;
 
     // Наименьшее окно и много вкладок: всё достижимо и не вылезает за край.
     for (let more = 0; more < 8; more += 1) { await page.click(shell("dock-new")); await calm(); }
@@ -6637,7 +6742,7 @@
     page.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

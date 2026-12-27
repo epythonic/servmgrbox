@@ -27,7 +27,7 @@ import { useSettings } from "@/features/settings/store";
 import VaultDialog from "@/features/vault/VaultDialog.vue";
 import { getStartupError } from "@/shared/api/backend";
 import type { ServerSaveResult, StartupError } from "@/shared/api/models";
-import { operations, setPrompts, watchTransfers } from "@/shared/api/operations";
+import { setPrompts, watchTransfers } from "@/shared/api/operations";
 import { useCommands } from "@/features/commands/store";
 import { useLogs } from "@/features/logs/store";
 import { useTerminals } from "@/features/terminal/store";
@@ -36,18 +36,17 @@ import { noteUse } from "@/shared/api/vault";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { errorText } from "@/shared/lib/error-text";
-import { hasUnsavedWork, navigationHeld } from "@/shared/lib/navigation-lock";
+import { navigationHeld } from "@/shared/lib/navigation-lock";
 import { saveFailure } from "@/shared/lib/save-failure";
 import { describeServerError } from "@/shared/lib/server-failure";
 import AppButton from "@/shared/ui/AppButton.vue";
-import { confirmAction } from "@/shared/ui/confirm";
 import ConfirmDialog from "@/shared/ui/ConfirmDialog.vue";
 import AppHeader from "./AppHeader.vue";
 import CommandPalette from "./CommandPalette.vue";
 import { useDock } from "./dock";
 import DockPanel from "./DockPanel.vue";
 import { useInventoryWatch } from "./inventory-watch";
-import { mayChange } from "./leaving";
+import { mayChange, mayClose } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
 import { useProblemWatch } from "./problem-watch";
@@ -69,7 +68,7 @@ const dock = useDock();
 const agentLogins = useAgentLogins();
 const servers = useServers();
 const help = useHelp();
-const { titleOf, serverName } = useOperationTexts();
+const { serverName } = useOperationTexts();
 const { checkAll } = useProblemWatch();
 useSummaryWatch();
 useInventoryWatch();
@@ -103,35 +102,6 @@ const listFailure = computed(() => (servers.failure === null ? null : describeSe
 watch(questionOpen, (asked) => {
   if (asked && overlay.value !== "vault") overlay.value = null;
 });
-
-/**
- * Можно ли закрыть окно. Несохранённый текст в окне экрана закрытие потеряет,
- * поэтому о нём спрашивают первым. Действие, идущее на сервере, и программу в
- * терминале закрытие прервёт, и чем они кончились, уже никто не узнает, поэтому
- * сначала вопрос, один на всё. Чтения и то, что только ждёт очереди, закрытию не
- * мешают.
- */
-async function mayClose(): Promise<boolean> {
-  if (hasUnsavedWork()) {
-    const agreed = await confirmAction({
-      title: t("app.confirmUnsaved.title"),
-      text: [t("app.confirmUnsaved.text")],
-      confirmLabel: t("app.confirmUnsaved.quit"),
-      cancelLabel: t("app.confirmUnsaved.stay"),
-    });
-    if (!agreed) return false;
-  }
-  // Ответ терминалов идёт до двух секунд: действия смотрят после него, чтобы не пропустить новое.
-  const programs = await dock.losses(() => true);
-  const running = operations.value.active.filter((operation) => operation.state === "running" && operation.kind !== "read");
-  if (!running.length && !programs.length) return true;
-  return confirmAction({
-    title: t("operations.confirmQuit.title"),
-    text: [...(running.length ? [t("operations.confirmQuit.text", { names: running.map(titleOf).join(", ") })] : []), ...programs],
-    confirmLabel: t("operations.confirmQuit.quit"),
-    cancelLabel: t("operations.confirmQuit.stay"),
-  });
-}
 
 // Меню приложения рисует система, а не интерфейс: свой пункт в нём подписывается на языке интерфейса.
 watch(locale, () => { void setQuitLabel(t("app.quit")).catch(() => undefined); }, { immediate: true });

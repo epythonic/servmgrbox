@@ -17,7 +17,7 @@ export const terminal: SectionArticle = {
   changes: [text("The terminal itself changes nothing. The commands that you run in it do: the app does not check them and asks for no confirmation.")],
   root: [text("Not needed: the shell is started as the user of the connection. If a command calls sudo, the server asks for the password right in the terminal. More: {@root}.")],
   risks: [
-    text("Before closing, the app finds out what is running in the terminal. If a program is running or it could not find out, it asks for consent. The same happens on disconnecting and on closing the app, on macOS also from the Dock, on logging out and on shutting down: a refusal cancels them."),
+    text("Before closing, the app finds out what is running in the terminal. If a program is running or it could not find out, it asks for consent. The same happens on disconnecting and on closing the app, on macOS also from the Dock, on logging out and on shutting down: a refusal cancels them. What else the app asks about before it closes: {@operations}."),
     warning("Closing a terminal can cut a program off halfway. It also interrupts background jobs in `bash`, but not in `ash` and `dash`."),
     list(
       "If the program does not tell pasting from typing, the app first shows the pasted lines: each would run at once.",

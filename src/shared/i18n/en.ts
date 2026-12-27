@@ -3,12 +3,6 @@ import type { Messages } from "./ru";
 
 export const en: Messages = {
   app: {
-    confirmUnsaved: {
-      title: "Quit the app?",
-      text: "An open window holds text that is not saved. Quitting the app loses it.",
-      quit: "Quit and lose the text",
-      stay: "Keep it open",
-    },
     loading: "Opening the app…",
     startFailed: "The app could not start",
     retry: "Try again",
@@ -3226,8 +3220,14 @@ export const en: Messages = {
     },
     confirmQuit: {
       title: "Close the app?",
+      unsaved: "An open window holds text that is not saved. Closing the app loses it.",
       text: "Running: {names}. Closing will interrupt this work, and how it ended on the server will stay unknown.",
+      queued: "Waiting, and will not start: {names}.",
+      sweep: "The inventory of the servers is being updated. What was read is kept, the rest stays as it was.",
+      connected: "The connection to {names} will close. | The connections to these servers will close: {names}.",
+      connectedMore: "The connections to these servers will close: {names} and {count} more. | The connections to these servers will close: {names} and {count} more.",
       quit: "Close the app",
+      quitLosing: "Close and lose the text",
       stay: "Keep it open",
     },
     names: {
