@@ -624,7 +624,8 @@ Host *
         ]);
         let own = home
             .0
-            .join("My Agent/anna.sock")
+            .join("My Agent")
+            .join("anna.sock")
             .to_string_lossy()
             .into_owned();
         let agent = |path: Option<&str>, key: Option<&str>| {
