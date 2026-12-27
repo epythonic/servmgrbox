@@ -2,6 +2,8 @@
   Вкладка сервера, к которому после запуска ещё не подключались или не удалось
   подключиться. Подключение начинает только пользователь. Причина сбоя — своего
   сервера: названа по коду на языке интерфейса, сообщение сервера рядом как есть.
+  Отклонённый вход исправляют кнопками здесь же: форма открывается сразу на
+  нужном поле и для того сервера, который отказал.
 -->
 <script setup lang="ts">
 import { computed } from "vue";
@@ -9,12 +11,15 @@ import { useI18n } from "vue-i18n";
 import type { ServerProfile } from "@/shared/api/models";
 import { sessionOf } from "@/shared/api/sessions";
 import type { SectionId } from "@/shared/sections";
+import { connectionFailureOf } from "@/shared/lib/connection-failure";
+import { loginAdvice, type LoginCorrection } from "@/shared/lib/login-advice";
 import AppButton from "@/shared/ui/AppButton.vue";
 import FailureReason from "@/shared/ui/FailureReason.vue";
+import RejectedLogin from "./RejectedLogin.vue";
 import { useServers } from "./store";
 
 const { server, section } = defineProps<{ server: ServerProfile; section: SectionId }>();
-const emit = defineEmits<{ connect: []; edit: [] }>();
+const emit = defineEmits<{ connect: []; edit: [serverId: string, correction?: LoginCorrection] }>();
 const { t } = useI18n();
 const servers = useServers();
 const bastion = computed(() => servers.find(server.jumpHostId)?.name);
@@ -23,6 +28,10 @@ const failed = computed(() => {
   const session = sessionOf(server.id);
   return session?.state === "failed" ? session : null;
 });
+/** Чем входили, если вход отклонён. При промежуточном сервере это может быть его вход. */
+const attempt = computed(() => (failed.value ? connectionFailureOf(failed.value.failure)?.login ?? null : null));
+/** Чем это исправить. Удалённый с тех пор сервер исправлять негде. */
+const fixes = computed(() => (attempt.value && servers.find(attempt.value.serverId) ? loginAdvice(attempt.value).fixes : []));
 </script>
 
 <template>
@@ -34,10 +43,14 @@ const failed = computed(() => {
     <p v-if="!failed">{{ t("connect.text", { host: server.host, section: t(`sections.${section}`) }) }}</p>
     <p v-if="bastion">{{ t("connect.via", { name: bastion }) }}</p>
     <FailureReason v-if="failed" class="failure" :error="failed.failure" data-shell="connect-failure" />
+    <RejectedLogin v-if="attempt" :attempt="attempt" />
     <div class="actions">
       <AppButton variant="primary" icon="play" data-shell="connect" @click="emit('connect')">{{ t("connect.button") }}</AppButton>
-      <!-- После сбоя дело часто в настройках: пароль, адрес, ключ. -->
-      <AppButton v-if="failed" icon="edit" data-shell="edit-server" @click="emit('edit')">{{ t("sidebar.edit") }}</AppButton>
+      <!-- После сбоя дело часто в настройках: пароль, адрес, ключ. Предложенный способ входа их не заменяет. -->
+      <template v-if="attempt && fixes.length">
+        <AppButton v-for="fix in fixes" :key="fix.name" :data-login-fix="fix.name" @click="emit('edit', attempt.serverId, fix.correction)">{{ t(`connect.login.fix.${fix.name}`) }}</AppButton>
+      </template>
+      <AppButton v-if="failed && !fixes.some(({ name }) => name === 'username')" icon="edit" data-shell="edit-server" @click="emit('edit', attempt?.serverId ?? server.id)">{{ t("sidebar.edit") }}</AppButton>
     </div>
   </section>
 </template>

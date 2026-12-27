@@ -4,6 +4,18 @@
  */
 export type AuthMethod = "password" | "privateKey" | "agent";
 
+/** Карточка сервера: то, что о нём знает только владелец. Пустая строка — не указано. */
+export interface ServerCard {
+  responsible: string;
+  /** Где сервер арендован и как оплачивается. */
+  hosting: string;
+  backupPlace: string;
+  /** День последней проверки копий, `ГГГГ-ММ-ДД`. */
+  backupCheckedOn: string;
+  /** О чём помнить, работая с сервером. */
+  caution: string;
+}
+
 export interface ServerProfile {
   id: string;
   name: string;
@@ -20,6 +32,7 @@ export interface ServerProfile {
   groupName?: string;
   tags: string[];
   notes: string;
+  card: ServerCard;
   favorite: boolean;
   createdAt: string;
   updatedAt: string;
@@ -40,7 +53,7 @@ export interface SecretChanges {
 export type SavedSecrets = Record<keyof SecretChanges, boolean>;
 
 /** Сервер из формы. */
-export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "agentKey" | "agentPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "favorite"> {
+export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "agentKey" | "agentPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "card" | "favorite"> {
   /** Идентификатор нового сервера выбирает интерфейс: повтор не создаёт второго. */
   isNew: boolean;
   secrets: SecretChanges;
@@ -62,10 +75,10 @@ export interface ServerDeleteResult {
 }
 
 /** Почему сервер не сохранён или не удалён. */
-export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "jumpCycle" | "jumpGone" | "gone" | "notWritten";
+export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "tooLong" | "badDate" | "futureDate" | "jumpCycle" | "jumpGone" | "jumpRefused" | "gone" | "notWritten";
 
 /** Поле формы сервера, к которому относится отказ. */
-export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "agentKey" | "jumpHost" | "notes";
+export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "agentKey" | "jumpHost" | "notes" | keyof ServerCard;
 
 /** Ошибка бэкенда «сервер не сохранён» (`AppError::ServerFailed`). */
 export interface ServerFailure {
@@ -73,6 +86,51 @@ export interface ServerFailure {
   reason: ServerReason;
   field: ServerField | null;
   /** Слова базы без изменений; пусто, если их нет. */
+  detail: string;
+}
+
+/** Сервер из файла со списком. Всё написано не здесь: показывать только текстом. */
+export interface ListServer {
+  name: string;
+  host: string;
+  /** Как в файле, хоть бы такого порта и не было. */
+  port: number;
+  username: string;
+}
+
+/** Сервер из файла, который на этом компьютере уже есть. */
+export interface KnownListServer extends ListServer {
+  /** Как он называется здесь. */
+  nameHere: string;
+  /** В файле он описан иначе; загрузка его всё равно не меняет. */
+  differs: boolean;
+}
+
+/** Сервер из файла, который загрузить нельзя. */
+export interface RefusedListServer extends ListServer {
+  reason: ServerReason;
+  field: ServerField | null;
+}
+
+/** Что в файле со списком серверов и что с этим сделает загрузка. */
+export interface ServerListPreview {
+  /** Отпечаток файла: загрузка сверит, что он всё тот же. */
+  fingerprint: string;
+  /** День выгрузки, `ГГГГ-ММ-ДД`. */
+  exportedOn: string;
+  added: ListServer[];
+  known: KnownListServer[];
+  refused: RefusedListServer[];
+}
+
+/** Почему список серверов не выгружен в файл или не загружен из него. */
+export type ServerListReason = "tooShort" | "notList" | "tooNew" | "tooLarge" | "damaged" | "notOpened" | "changed" | "notRead" | "notWritten";
+
+/** Ошибка бэкенда о файле со списком серверов (`AppError::ServerListFailed`). */
+export interface ServerListFailure {
+  kind: "serverListFailed";
+  reason: ServerListReason;
+  /** Слова системы без изменений; пусто, если их нет. */
   detail: string;
 }
 
@@ -203,11 +261,30 @@ export interface ServerCapabilities {
 /** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
 export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "penalized" | "authentication" | "privateKey" | "noSecret" | "agentUnavailable" | "agentKeyMissing" | "agentRefused" | "agentSilent";
 
+/** Способ входа, который назвал сервер. `keyboardInteractive` — вопросы сервера, на них приложение отвечает паролем. */
+export type LoginKind = "password" | "keyboardInteractive" | "publicKey";
+
+/** Чем входили, когда сервер отклонил вход. Пароля и фразы ключа здесь нет. */
+export interface LoginAttempt {
+  /** Сервер, который отклонил вход: конечный или промежуточный. */
+  serverId: string;
+  username: string;
+  method: AuthMethod;
+  /** Путь к файлу ключа или отпечаток и имя ключа у агента; `null` у входа по паролю. */
+  key: string | null;
+  /** Что сервер принимает; `null` — он не сказал. */
+  offers: LoginKind[] | null;
+  /** Сервер задал вопрос, на который приложение не отвечает: вероятно, просит второй фактор. */
+  secondFactor: boolean;
+}
+
 /** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
 export interface ConnectionFailure {
   kind: "connectionFailed";
   step: ConnectionStep;
-  /** Имя сервера, на котором подключение прервалось: конечного или промежуточного. */
+  /** Сервер, на котором подключение прервалось: конечный или промежуточный. */
+  serverId: string;
+  /** Имя этого сервера. */
   server: string;
   host: string;
   port: number;
@@ -217,6 +294,8 @@ export interface ConnectionFailure {
   target: string | null;
   /** Причина одной английской строкой: для старых экранов и журналов. */
   message: string;
+  /** Чем входили; есть только у отклонённого входа. */
+  login: LoginAttempt | null;
 }
 
 /** Ответ на подключение: соединение открыто, и известно, что есть на сервере. */
@@ -2310,3 +2389,104 @@ export interface SavedSummary { serverId: string; summary: ServerSummary }
 
 /** Куда подключались, когда получили сводку: за другим адресом может быть другая машина. */
 export interface SummaryAddress { host: string; port: number; jumpHostId: string | null }
+
+/** Часть описи сервера: каждая читается отдельно и помнит своё время. */
+export type InventoryPart = "system" | "containers" | "services" | "ports" | "sites";
+
+/** Контейнер в описи. Переменных окружения и меток здесь нет. */
+export interface InventoryContainer {
+  name: string;
+  image: string;
+  state: ContainerState;
+  project: string | null;
+  /** Имена сайтов из правил Traefik в его метках. */
+  sites: string[];
+}
+
+/** Служба systemd в описи: работает, упала или запустится вместе с сервером. */
+export interface InventoryService {
+  name: string;
+  active: ActiveState;
+  autostart: Autostart | null;
+}
+
+/** Открытый порт в описи. Чьё он, известно не всегда. */
+export interface InventoryPort {
+  port: number;
+  protocol: SocketProtocol;
+  address: string;
+  program: string | null;
+  unit: string | null;
+  /** Порт держит контейнер. */
+  engine: "docker" | "podman" | null;
+  /** Когда узнали программу, если это было раньше самого порта. */
+  programReadAt: number | null;
+}
+
+/** Имя сайта и чьи настройки его называют. Ведёт ли имя на этот сервер, не проверяется. */
+export interface InventorySite {
+  name: string;
+  server: "nginx" | "apache";
+}
+
+/** Содержимое части описи. `items: null` — на сервере нет контейнеров или systemd совсем. */
+export type InventoryContent =
+  | { part: "system"; distro: string | null; architecture: string | null }
+  | { part: "containers"; items: InventoryContainer[] | null }
+  | { part: "services"; items: InventoryService[] | null }
+  | { part: "ports"; items: InventoryPort[] }
+  | { part: "sites"; items: InventorySite[]; servers: InventorySite["server"][]; unreadFiles: number };
+
+/** Почему часть описи не прочитана. */
+export type InventoryGap = "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Часть описи сервера: последнее известное и последняя неудача после него. */
+export interface InventoryRecord {
+  serverId: string;
+  part: InventoryPart;
+  /** Когда прочитана, `Date.now()`; `null` — ни разу. */
+  readAt: number | null;
+  /** Прочитана от root по просьбе пользователя. */
+  asRoot: boolean;
+  /** Уместилось и открылось всё. */
+  complete: boolean;
+  content: InventoryContent | null;
+  failure: { at: number; gap: InventoryGap; detail: string } | null;
+}
+
+/** Причина неудачного подключения внутри итога визита. */
+export type VisitFailure = Omit<ConnectionFailure, "kind">;
+
+/** Чем закончился визит обхода. Вопросов визит не задаёт: то, что решает пользователь, — тоже итог. */
+export type VisitOutcome =
+  | { outcome: "read"; records: InventoryRecord[] }
+  /** Ключ этого или промежуточного сервера незнаком или изменился. */
+  | { outcome: "hostKey"; serverId: string; changed: boolean }
+  | { outcome: "vaultLocked" }
+  /** Этот или промежуточный сервер отклонил вход раньше; новой попытки не было. */
+  | { outcome: "rejectedBefore"; serverId: string }
+  | { outcome: "failed"; failure: VisitFailure }
+  /** Соединение, открытое пользователем, пропало; заново обход не входил. */
+  | { outcome: "disconnected" }
+  | { outcome: "broken"; detail: string };
+
+/** Последний визит, который не удался. */
+export interface VisitRecord {
+  serverId: string;
+  /** `Date.now()`. */
+  at: number;
+  outcome: VisitOutcome;
+}
+
+/** Что известно о визите до обхода. */
+export interface VisitPlan {
+  serverId: string;
+  /** Сервер и его промежуточные, от него к этому компьютеру. */
+  way: string[];
+  /** Пользователь к нему подключён: входить не нужно. */
+  open: boolean;
+  /** Вход на него или на промежуточный подписывает агент. */
+  agent: boolean;
+  /** Кто из них отклонил вход в прошлый раз. */
+  rejectedBy: string | null;
+}

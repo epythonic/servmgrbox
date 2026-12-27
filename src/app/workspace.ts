@@ -10,6 +10,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
+import { useInventory } from "@/features/inventory/store";
 import { useSummaries } from "@/features/problems/summaries";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
@@ -102,7 +103,7 @@ export const useWorkspace = defineStore("workspace", () => {
     if (connected) void openSession(serverId).catch(() => undefined);
     if (tab) tab.section = target;
     activeId.value = tab ? tab.serverId : null;
-    dock.uncover();
+    dock.uncover(activeId.value);
     return true;
   }
 
@@ -137,7 +138,7 @@ export const useWorkspace = defineStore("workspace", () => {
   /** Переходит на вкладку, не подключаясь; `null` показывает список серверов. */
   function activate(serverId: string | null): void {
     if (serverId !== activeId.value) go(serverId);
-    else if (!locked()) dock.uncover();
+    else if (!locked()) dock.uncover(serverId);
   }
 
   /**
@@ -173,7 +174,7 @@ export const useWorkspace = defineStore("workspace", () => {
       await openSession(serverId);
     } catch {
       // Причину показывает карточка сервера: панель не должна её заслонять.
-      dock.uncover();
+      dock.uncover(serverId);
       return;
     }
     // Пока шло подключение, вкладку сервера могли закрыть, а от него — отключиться.
@@ -191,10 +192,19 @@ export const useWorkspace = defineStore("workspace", () => {
     try {
       await openSession(serverId);
     } catch {
-      dock.uncover();
+      dock.uncover(serverId);
       return;
     }
     if (opened.value.has(serverId)) dock.add(serverId, "terminal");
+  }
+
+  /**
+   * Переходит к терминалу или журналу другого сервера: сначала на вкладку
+   * сервера, потом на вкладку панели. Если переход запрещён, не меняется ничего.
+   */
+  function openDockTab(id: string): void {
+    const target = dock.tabs.find((tab) => tab.id === id);
+    if (target && tabs.value.some((tab) => tab.serverId === target.serverId) && go(target.serverId)) dock.select(id);
   }
 
   /** Убирает вкладку и показывает соседнюю, если убрана выбранная. */
@@ -241,8 +251,9 @@ export const useWorkspace = defineStore("workspace", () => {
   function serverSaved(result: ServerSaveResult, created: boolean, wanted: boolean): void {
     servers.put(result.server);
     result.invalidatedServerIds.forEach(connectionClosed);
-    // Вместе с адресом бэкенд стёр и сводки, а каких серверов это коснулось, знает он.
+    // Вместе с адресом бэкенд стёр сводки и описи, а каких серверов это коснулось, знает он.
     void useSummaries().load();
+    void useInventory().load();
     if (wanted) connect(result.server.id);
     else if (created) openTab(result.server.id);
   }
@@ -252,6 +263,7 @@ export const useWorkspace = defineStore("workspace", () => {
     result.invalidatedServerIds.forEach(connectionClosed);
     servers.drop(serverId);
     void useSummaries().load();
+    void useInventory().load();
   }
 
   /** Закрывает вкладку вместе с подключением, терминалами и журналами сервера. `false` — вкладка осталась. */
@@ -299,6 +311,9 @@ export const useWorkspace = defineStore("workspace", () => {
     }
   }
 
+  // Сразу, а не к следующему кадру: терминал прежнего сервера не должен остаться
+  // под новой вкладкой ни на миг.
+  watch(activeId, dock.show, { immediate: true, flush: "sync" });
   const save = createLatestSaver(saveWorkspace, reportSaveFailure);
   watch(() => servers.list, () => { if (restored.value) follow(); });
   // Открытый сервер — это сервер, сеанс которого открыт или открывается. Сбой
@@ -330,5 +345,5 @@ export const useWorkspace = defineStore("workspace", () => {
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, openDockTab, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
 });

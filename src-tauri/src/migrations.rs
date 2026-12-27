@@ -18,6 +18,10 @@ const STEPS: &[Step] = &[
     remember_hidden_problems,
     remember_summaries,
     add_agent_login,
+    add_server_card,
+    remember_inventory,
+    remember_visits,
+    remember_shared_ids,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -215,6 +219,55 @@ fn add_agent_login(transaction: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Версия 7: карточка сервера. Пустая строка — не указано.
+fn add_server_card(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "ALTER TABLE servers ADD COLUMN responsible TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN hosting TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN backup_place TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN backup_checked_on TEXT NOT NULL DEFAULT '';
+         ALTER TABLE servers ADD COLUMN caution TEXT NOT NULL DEFAULT '';",
+    )
+}
+
+/// Версия 8: опись серверов. Содержимое части — JSON: база по нему не ищет.
+/// `failed_at`, `gap` и `detail` говорят о последней неудаче после `read_at`.
+fn remember_inventory(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE server_inventory (
+            server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            part TEXT NOT NULL,
+            read_at INTEGER,
+            as_root INTEGER NOT NULL,
+            complete INTEGER NOT NULL,
+            content TEXT,
+            failed_at INTEGER,
+            gap TEXT,
+            detail TEXT NOT NULL,
+            PRIMARY KEY (server_id, part)
+         );",
+    )
+}
+
+/// Версия 9: последний неудачный визит обхода. `rejected` — сервер отклонил вход, и
+/// без пользователя на него больше не входят.
+fn remember_visits(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE server_visits (
+            server_id TEXT PRIMARY KEY NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            visited_at INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            rejected INTEGER NOT NULL
+         );",
+    )
+}
+
+/// Версия 10: номер, под которым загруженный сервер знают файлы со списком. Пусто у
+/// серверов, заведённых здесь: их файлы знают под собственным номером.
+fn remember_shared_ids(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch("ALTER TABLE servers ADD COLUMN shared_id TEXT;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +405,41 @@ mod tests {
                 &connection,
                 "SELECT COUNT(*) FROM servers
                  WHERE auth_method = 'password' AND agent_key IS NULL AND agent_path IS NULL"
+            ),
+            1
+        );
+    }
+
+    /// У прежних серверов группа, метки и заметки на месте, а карточка пуста.
+    #[test]
+    fn old_servers_get_an_empty_card() {
+        let mut connection = first_release();
+        connection
+            .execute_batch("UPDATE servers SET group_name = 'acme', tags_json = '[\"web\"]';")
+            .unwrap();
+        run(&mut connection, &STEPS[..6]).unwrap();
+        upgrade(&mut connection).unwrap();
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM servers JOIN server_notes ON server_id = id
+                 WHERE group_name = 'acme' AND tags_json = '[\"web\"]' AND notes = 'заметка'
+                 AND responsible || hosting || backup_place || backup_checked_on || caution = ''"
+            ),
+            1
+        );
+    }
+
+    /// Прежние серверы остаются на месте и файлам известны под собственным номером.
+    #[test]
+    fn old_servers_have_no_shared_id() {
+        let mut connection = first_release();
+        run(&mut connection, &STEPS[..9]).unwrap();
+        upgrade(&mut connection).unwrap();
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM servers WHERE name = 'alpha' AND shared_id IS NULL"
             ),
             1
         );

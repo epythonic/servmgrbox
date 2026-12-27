@@ -18,5 +18,8 @@ export const operations: Blocks = [
   heading("If the connection is lost"),
   text("The app does not repeat an action that changes something. If the answer is lost, the outcome is called unknown until the server can tell it."),
   heading("Outcomes"),
-  text("A failed or unknown outcome stays in the list with the name of the server until you close it. Before a tab is closed, a server is disconnected or the app quits, it asks if a server has unfinished work."),
+  text("A failed or unknown outcome stays in the list with the name of the server until you close it. Before a tab is closed or a server is disconnected, the app asks if the server has unfinished work."),
+  heading("When you close the app"),
+  text("If anything is open, the app asks once and names all of it: unsaved text, running actions, programs in terminals, tunnels, an update of the inventory and the connected servers. If nothing is open, it closes without a question."),
+  text("On macOS connections alone do not hold logging out, restarting or shutting down: the app closes by itself. It still asks about text, actions, programs and tunnels, and a refusal cancels the logout."),
 ];

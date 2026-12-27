@@ -32,6 +32,7 @@ mod file_transfer;
 mod firewall;
 mod firewall_failure;
 mod host_name;
+mod inventory;
 mod journal_access;
 mod kernel_address;
 mod key_failure;
@@ -61,14 +62,18 @@ mod reboot_need;
 mod remote_write;
 mod saved_commands;
 mod script_output;
+mod sealed_file;
 mod security;
 mod security_failure;
 mod server_failure;
 mod server_files;
+mod server_list_failure;
+mod server_list_file;
 mod server_path;
 mod server_summaries;
 mod servers;
 mod services;
+mod socket_items;
 mod sockets;
 mod ssh;
 mod ssh_agent;
@@ -80,6 +85,7 @@ mod terminal;
 mod terminal_failure;
 mod tunnel_failure;
 mod tunnels;
+mod unit_list;
 mod utf8_stream;
 mod wildcard;
 mod window_place;
@@ -89,7 +95,7 @@ use log_stream::{LogSessions, LogSignal};
 use models::*;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use terminal::{TerminalSessions, TerminalSignal};
@@ -191,6 +197,8 @@ pub(crate) enum AppError {
     ServerFailed(server_failure::ServerFailure),
     /// Хранилище паролей не открыто или не изменено; причину назначило приложение.
     CredentialFailed(credential_failure::CredentialFailure),
+    /// Список серверов не выгружен или не загружен; причину назначило приложение.
+    ServerListFailed(server_list_failure::ServerListFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -285,6 +293,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = credential_failure::CredentialFailure::parse(&value) {
             return AppError::CredentialFailed(failure);
+        }
+        if let Some(failure) = server_list_failure::ServerListFailure::parse(&value) {
+            return AppError::ServerListFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -526,6 +537,51 @@ fn delete_server(
     let deleted = servers::delete(&state.store, &server_id)?;
     close_server_activity(&state, &deleted.invalidated_server_ids)?;
     Ok(deleted)
+}
+
+/// Выгружает список серверов в зашифрованный файл; отвечает, сколько их в нём.
+#[tauri::command]
+fn export_server_list(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    password: String,
+) -> Result<usize, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(server_list_file::export(&state.store, &path, &password)?)
+}
+
+/// Отказывает, если это не файл со списком серверов: пароль тогда не спрашивают.
+#[tauri::command]
+fn check_server_list(path: PathBuf) -> Result<(), AppError> {
+    Ok(server_list_file::check_file(&path)?)
+}
+
+/// Показывает, что в файле со списком серверов. Ничего не меняет.
+#[tauri::command]
+fn preview_server_list(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    password: String,
+) -> Result<ServerListPreview, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(server_list_file::preview(&state.store, &path, &password)?)
+}
+
+/// Добавляет новые серверы из показанного файла; отвечает, сколько их.
+#[tauri::command]
+fn import_server_list(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    password: String,
+    fingerprint: String,
+) -> Result<usize, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(server_list_file::import(
+        &state.store,
+        &path,
+        &password,
+        &fingerprint,
+    )?)
 }
 
 /// Закрывает всё, что открыто на этих серверах.
@@ -1243,6 +1299,63 @@ fn save_server_summary(
     )?)
 }
 
+/// Опись всех серверов, какой её прочитали в последний раз. К серверам не
+/// обращается.
+#[tauri::command]
+fn get_inventory(state: State<'_, AppState>) -> Result<Vec<InventoryRecord>, AppError> {
+    Ok(inventory::records::list(&state.store)?)
+}
+
+/// Последние неудачные визиты обхода: они видны рядом с описью и после перезапуска.
+#[tauri::command]
+fn get_server_visits(state: State<'_, AppState>) -> Result<Vec<VisitRecord>, AppError> {
+    Ok(inventory::visits::list(&state.store)?)
+}
+
+/// Что известно об обходе заранее. С `secrets` просит отпереть хранилище, если оно
+/// кому-то из серверов нужно; сама ни к кому не подключается.
+#[tauri::command]
+fn plan_visits(state: State<'_, AppState>, secrets: bool) -> Result<Vec<VisitPlan>, AppError> {
+    Ok(inventory::visit::plan(&state.store, secrets)?)
+}
+
+/// Один визит обхода: подключиться, прочитать опись и отключиться. Вопросов не
+/// задаёт: то, что решает пользователь, возвращается итогом. `open` — в плане сервер
+/// был подключён, и входить на него заново нельзя.
+#[tauri::command]
+fn visit_server(
+    state: State<'_, AppState>,
+    server_id: String,
+    open: bool,
+    operation_id: Option<String>,
+) -> Result<VisitOutcome, AppError> {
+    Ok(inventory::visit::visit(
+        &state.store,
+        &server_id,
+        open,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Читает и запоминает часть описи подключённого сервера. `as_root` ставит только
+/// просьба пользователя. `None` — сервер тем временем сменил адрес или удалён.
+#[tauri::command]
+fn read_inventory_part(
+    state: State<'_, AppState>,
+    server_id: String,
+    part: InventoryPart,
+    as_root: bool,
+    operation_id: Option<String>,
+) -> Result<Option<InventoryRecord>, AppError> {
+    Ok(inventory::read_part(
+        &state.store,
+        &server_id,
+        part,
+        as_root,
+        operation_id.as_deref(),
+    )?)
+}
+
 /// Какие программы работают с файлами, которые уже заменены обновлением.
 #[tauri::command]
 fn get_outdated_programs(
@@ -1497,11 +1610,9 @@ fn connect_server(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ServerConnection, AppError> {
-    Ok(overview::connect(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    let connection = overview::connect(&state.store, &server_id, operation_id.as_deref())?;
+    inventory::visits::connected(&state.store, &server_id)?;
+    Ok(connection)
 }
 
 #[tauri::command]
@@ -2411,16 +2522,22 @@ fn ask_before_quit(app: &AppHandle) {
     });
 }
 
-/// Интерфейс узнал о просьбе закрыться и ответит на неё сам.
+/// Интерфейс узнал о просьбе закрыться и ответит на неё сам. `true` — закрыться
+/// велит система: выход из неё, перезагрузка или выключение. Различает это только
+/// macOS.
 #[tauri::command]
-fn note_quit_question() {
+fn note_quit_question() -> bool {
     #[cfg(target_os = "macos")]
-    quit_request::heard();
+    let by_system = quit_request::heard();
+    #[cfg(not(target_os = "macos"))]
+    let by_system = false;
+    by_system
 }
 
-/// Говорит системе, что пользователь отказался завершать приложение. Если она
-/// ни о чём не просила, команда ничего не делает. Согласие отдельной команды не
-/// требует: о нём говорит закрытое окно.
+/// Говорит системе, что приложение пока не завершается: пользователь отказался
+/// или ещё думает над вопросом, который задал себе сам. Если она ни о чём не
+/// просила, команда ничего не делает. Согласие отдельной команды не требует: о нём
+/// говорит закрытое окно.
 #[tauri::command]
 fn refuse_quit(app: AppHandle) -> Result<(), AppError> {
     #[cfg(target_os = "macos")]
@@ -2511,6 +2628,10 @@ pub fn run() {
             get_server_delete_effect,
             save_server,
             delete_server,
+            export_server_list,
+            check_server_list,
+            preview_server_list,
+            import_server_list,
             cancel_operation,
             disconnect_server,
             connect_server,
@@ -2571,6 +2692,11 @@ pub fn run() {
             set_hidden_problem,
             get_server_summaries,
             save_server_summary,
+            get_inventory,
+            read_inventory_part,
+            get_server_visits,
+            plan_visits,
+            visit_server,
             get_outdated_programs,
             set_auto_updates,
             get_power_state,

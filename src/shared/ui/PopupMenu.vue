@@ -12,13 +12,13 @@ const root = useTemplateRef("root");
 const button = useTemplateRef("button");
 const menuId = useId();
 /** Угол открытого меню; `null`, пока оно закрыто. */
-const corner = ref<{ left: number; top: number } | null>(null);
+const corner = ref<{ left: number; top: number; above: number } | null>(null);
 
-/** Открывает меню под кнопкой или закрывает открытое. */
+/** Открывает меню под кнопкой, у нижнего края окна — над ней, или закрывает открытое. */
 function toggle(): void {
   if (corner.value) { corner.value = null; return; }
   const anchor = button.value?.getBoundingClientRect();
-  if (anchor) corner.value = { left: anchor.left, top: anchor.bottom + 4 };
+  if (anchor) corner.value = { left: anchor.left, top: anchor.bottom + 4, above: anchor.top - 4 };
 }
 
 /** Закрывает меню; `refocus` возвращает фокус на кнопку. */
@@ -33,6 +33,6 @@ function hide(refocus: boolean): void {
     <button ref="button" type="button" :class="buttonClass" :aria-label="label" :title="label" aria-haspopup="menu" :aria-expanded="corner !== null" :aria-controls="corner ? menuId : undefined" @click="toggle">
       <slot name="button" />
     </button>
-    <MenuList v-if="corner" :id="menuId" :items="items" :label="label" :left="corner.left" :top="corner.top" :owner="root" @close="hide" @select="emit('select', $event)" />
+    <MenuList v-if="corner" :id="menuId" :items="items" :label="label" :left="corner.left" :top="corner.top" :above="corner.above" :owner="root" @close="hide" @select="emit('select', $event)" />
   </div>
 </template>

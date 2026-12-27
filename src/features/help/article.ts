@@ -10,7 +10,7 @@
 import { isSectionId, type SectionId } from "@/shared/sections";
 
 /** Статьи не о разделах, в порядке оглавления. */
-export const generalIds = ["start", "connection", "vault", "root", "problems", "operations", "shortcuts", "app-data"] as const;
+export const generalIds = ["start", "connection", "vault", "root", "inventory", "problems", "operations", "shortcuts", "app-data"] as const;
 
 /** Имя статьи не о разделе. */
 export type GeneralId = (typeof generalIds)[number];

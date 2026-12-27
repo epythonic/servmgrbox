@@ -54,7 +54,7 @@ function work(command: string, state: Operation["state"], subject?: string): Ope
 
 /** Сохранённый сервер; вкладкам важен только идентификатор. */
 function server(id: string): ServerProfile {
-  return { id, name: id, host: "", username: "", port: 22, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: "", updatedAt: "" };
+  return { id, name: id, host: "", username: "", port: 22, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "" };
 }
 
 /** Серверы, у которых попросили закрыть соединения. */
@@ -272,6 +272,57 @@ describe("workspace", () => {
     await expect(leaving).resolves.toBe(true);
     expect(dock.tabs).toMatchObject([{ serverId: "b", kind: "logs" }]);
     expect(terminals.closeTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows in the panel only the tabs of the chosen server", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    expect(dock.shown).toEqual([]);
+    workspace.openSection("terminal");
+    await settle();
+    workspace.activate("a");
+    expect([dock.shown.length, dock.elsewhere.length]).toEqual([0, 1]);
+    workspace.openSection("logs");
+    await settle();
+    expect(dock.shown).toMatchObject([{ serverId: "a", kind: "logs" }]);
+    workspace.activate(null);
+    expect([dock.visible, dock.elsewhere.length]).toEqual([false, 2]);
+    // Закрыта вкладка сервера: панель показывает вкладки соседнего.
+    workspace.activate("a");
+    await workspace.closeTab("a");
+    expect(workspace.activeId).toBe("b");
+    expect(dock.shown).toMatchObject([{ serverId: "b", kind: "terminal" }]);
+  });
+
+  it("leaves the shown server alone when a terminal of another one opens late", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    let connected: () => void = () => undefined;
+    queue.runOperation.mockImplementationOnce((_command, args) => new Promise((resolve) => { connected = () => { resolve({ serverId: args?.serverId, connectedAt: "now", capabilities: {} }); }; }));
+    workspace.openSection("terminal");
+    workspace.activate("a");
+    connected();
+    await settle();
+    expect([dock.visible, dock.elsewhere.length, dock.focusId]).toEqual([false, 1, null]);
+    workspace.activate("b");
+    expect([dock.visible, dock.active?.serverId, dock.focusId]).toEqual([true, "b", null]);
+  });
+
+  it("goes to a terminal of another server together with its tab, unless it may not leave", async () => {
+    const workspace = await start(threeTabs);
+    const dock = useDock();
+    workspace.openSection("terminal");
+    await settle();
+    await workspace.openTerminal("b");
+    const [first] = dock.tabs;
+    dock.toggle();
+    workspace.activate("a");
+    const release = holdNavigation();
+    workspace.openDockTab(first?.id ?? "");
+    expect([workspace.activeId, dock.visible]).toEqual(["a", false]);
+    release();
+    workspace.openDockTab(first?.id ?? "");
+    expect([workspace.activeId, dock.activeId, dock.visible, dock.focusId]).toEqual(["b", first?.id, true, first?.id]);
   });
 
   it("changes nothing while a window of a screen holds the navigation", async () => {

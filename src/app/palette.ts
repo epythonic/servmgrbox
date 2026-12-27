@@ -1,4 +1,5 @@
 /** Что находит палитра. Она только переводит на другой экран и ничего не меняет на сервере. */
+import type { InventoryHit } from "@/features/inventory/search";
 import type { ServerCapabilities, ServerProfile } from "@/shared/api/models";
 import { dictionaries } from "@/shared/i18n";
 import { sectionWords } from "@/shared/i18n/section-words";
@@ -14,7 +15,8 @@ type AppEntryId = keyof typeof appEntries;
 
 /** Куда ведёт строка палитры. */
 export type PaletteTarget =
-  | { kind: "server"; server: ServerProfile }
+  /** `hits` — что совпало, если сервер найден не по имени, адресу, группе или метке. */
+  | { kind: "server"; server: ServerProfile; hits: readonly InventoryHit[] }
   | { kind: "section"; id: SectionId; missing: Requirement | null }
   | { kind: "app"; id: AppEntryId };
 
@@ -33,20 +35,22 @@ export interface PaletteContext {
   /** Сервер выбранной вкладки; без него разделы не предлагаются. */
   current: ServerProfile | null;
   capabilities: ServerCapabilities | null;
+  /** Совпадения сервера с запросом; `null` — не подходит. */
+  find: (server: ServerProfile, query: string) => InventoryHit[] | null;
 }
 
 /** Сколько серверов предлагать, пока ничего не набрано. */
 const suggestedServers = 5;
 
-/** Все слова, по которым находится сервер. */
-function serverWords(server: ServerProfile): string {
-  return [server.name, server.host, server.username, server.groupName ?? "", ...server.tags].join(" ");
-}
-
 /** Собирает строки палитры для запроса. Пустые группы не возвращаются. */
-export function searchPalette(query: string, { servers, current, capabilities }: PaletteContext): PaletteGroup[] {
-  const others = servers.filter((server) => matchesQuery(serverWords(server), query) && (query.trim() || server.id !== current?.id));
-  const serverEntries = (query.trim() ? others : others.slice(0, suggestedServers)).map((server): PaletteEntry => ({ kind: "server", server, key: `server:${server.id}`, icon: "stack" }));
+export function searchPalette(query: string, { servers, current, capabilities, find }: PaletteContext): PaletteGroup[] {
+  const found = query.trim()
+    ? servers.flatMap((server) => {
+        const hits = find(server, query);
+        return hits ? [{ server, hits }] : [];
+      })
+    : servers.filter(({ id }) => id !== current?.id).slice(0, suggestedServers).map((server) => ({ server, hits: [] }));
+  const serverEntries = found.map(({ server, hits }): PaletteEntry => ({ kind: "server", server, hits, key: `server:${server.id}`, icon: "stack" }));
   const sectionEntries = current
     ? navigation
         .flatMap((item) => (item.kind === "group" ? [...item.children] : [item.id]))

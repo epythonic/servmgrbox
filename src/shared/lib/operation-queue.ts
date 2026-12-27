@@ -111,6 +111,8 @@ export const operationKinds = {
   remove_authorized_key: "action",
   get_security_state: "read",
   read_problem_signals: "read",
+  read_inventory_part: "read",
+  visit_server: "read",
   get_outdated_programs: "read",
   set_auto_updates: "action",
   get_power_state: "read",

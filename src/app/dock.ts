@@ -1,9 +1,11 @@
 /**
- * Нижняя панель: вкладки терминалов и журналов всех серверов, какая из них
- * выбрана и сколько места панель занимает. Что внутри вкладки, знают разделы
- * `terminal` и `logs`; по идентификатору вкладки они находят своё.
+ * Нижняя панель: вкладки терминалов и журналов, какая из них выбрана и сколько
+ * места панель занимает. Что внутри вкладки, знают разделы `terminal` и `logs`;
+ * по идентификатору вкладки они находят своё.
  *
- * Панель не связана с вкладкой сервера: переход на другой сервер её не меняет.
+ * Видны вкладки только одного сервера — того, чья вкладка выбрана сверху:
+ * команда, набранная не на том сервере, стоит дорого. Остальные продолжают
+ * работать. Чей сейчас показ, говорит `workspace.ts` через `show`.
  */
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
@@ -36,26 +38,67 @@ export const useDock = defineStore("dock", () => {
   const terminals = useTerminals();
   const logs = useLogs();
 
+  /** Вкладки всех серверов. */
   const tabs = ref<DockTab[]>([]);
-  /** Выбранные вкладки от давних к недавним. Последняя — та, что показана. */
+  /** Чьи вкладки показаны; `null` — открыт список серверов, и панели нет. */
+  const serverId = ref<string | null>(null);
+  /** Вкладки всех серверов в порядке выбора, недавние в конце. Сюда попадает каждая открытая. */
   const recent = ref<string[]>([]);
-  const mode = ref<DockMode>("normal");
+  /** Вид панели по серверам. Нет записи — панель под разделом. */
+  const modes = ref<ReadonlyMap<string, DockMode>>(new Map());
+  /** Терминал, который попросили показать: он заберёт ввод, когда станет виден. */
+  const focusId = ref<string | null>(null);
 
-  const activeId = computed(() => recent.value.at(-1) ?? null);
-  const active = computed(() => tabs.value.find((tab) => tab.id === activeId.value) ?? null);
+  /** Вкладки показанного сервера. */
+  const shown = computed(() => tabs.value.filter((tab) => tab.serverId === serverId.value));
+  /** Вкладки, которые работают на остальных серверах. */
+  const elsewhere = computed(() => tabs.value.filter((tab) => tab.serverId !== serverId.value));
+  const activeId = computed(() => recent.value.filter((id) => shown.value.some((tab) => tab.id === id)).at(-1) ?? null);
+  const active = computed(() => shown.value.find((tab) => tab.id === activeId.value) ?? null);
+  const mode = computed<DockMode>(() => modes.value.get(serverId.value ?? "") ?? "normal");
   /** Видно ли содержимое панели. */
-  const visible = computed(() => tabs.value.length > 0 && mode.value !== "collapsed");
+  const visible = computed(() => shown.value.length > 0 && mode.value !== "collapsed");
   /** Желаемая высота; сколько есть места на самом деле, решает раскладка. */
   const height = computed({
     get: () => settings.dockHeight ?? defaultDockHeight,
     set: (value) => { settings.dockHeight = Math.round(Math.max(minDockHeight, value)); },
   });
 
-  /** Показывает вкладку и раскрывает панель. */
+  /** Меняет вид панели сервера. */
+  function setMode(owner: string, value: DockMode): void {
+    modes.value = new Map(modes.value).set(owner, value);
+  }
+
+  /** Показывает вкладки другого сервера. Ввод при этом в терминал не переходит: о нём не просили. */
+  function show(next: string | null): void {
+    if (next !== serverId.value) focusId.value = null;
+    serverId.value = next;
+  }
+
+  /**
+   * Выбирает вкладку у её сервера и раскрывает его панель. Если показан другой
+   * сервер, на экране ничего не меняется.
+   */
   function select(id: string): void {
-    if (!tabs.value.some((tab) => tab.id === id)) return;
+    const chosen = tabs.value.find((tab) => tab.id === id);
+    if (!chosen) return;
     recent.value = [...recent.value.filter((item) => item !== id), id];
-    if (mode.value === "collapsed") mode.value = "normal";
+    if (modes.value.get(chosen.serverId) === "collapsed") setMode(chosen.serverId, "normal");
+    askFocus(chosen);
+  }
+
+  /**
+   * Просит отдать ввод этой вкладке; журналу он не нужен. Вкладка сервера, который
+   * не показан, ничего не меняет: просьба о видимом терминале остаётся в силе.
+   */
+  function askFocus(tab: DockTab | null): void {
+    if (tab && tab.serverId !== serverId.value) return;
+    focusId.value = tab?.kind === "terminal" ? tab.id : null;
+  }
+
+  /** Терминал забрал ввод: просьба выполнена. */
+  function focused(id: string): void {
+    if (focusId.value === id) focusId.value = null;
   }
 
   /** Вкладка этого сервера, на которую смотрели последней. */
@@ -75,7 +118,7 @@ export const useDock = defineStore("dock", () => {
     }) ?? null;
   }
 
-  /** Открывает новую вкладку. К серверу уже должны быть подключены. */
+  /** Открывает новую вкладку у этого сервера, даже если показан уже другой. К серверу уже должны быть подключены. */
   function add(serverId: string, kind: ToolId, target?: SectionTarget): void {
     const id = crypto.randomUUID();
     if (kind === "logs") logs.add(id, serverId, (target && sourceOf(target)) ?? { kind: "system" });
@@ -112,14 +155,11 @@ export const useDock = defineStore("dock", () => {
   function drop(wanted: (tab: DockTab) => boolean): void {
     const closing = tabs.value.filter(wanted);
     if (!closing.length) return;
-    // Соседняя вкладка нужна, только если закрыта выбранная и вернуться не к чему.
-    const place = tabs.value.findIndex((tab) => tab.id === activeId.value);
     for (const { id, kind } of closing) (kind === "logs" ? logs : terminals).close(id);
     tabs.value = tabs.value.filter((tab) => !closing.includes(tab));
     recent.value = recent.value.filter((id) => tabs.value.some((tab) => tab.id === id));
-    const neighbour = tabs.value[Math.min(place, tabs.value.length - 1)];
-    if (!recent.value.length && neighbour) recent.value = [neighbour.id];
-    if (!tabs.value.length) mode.value = "normal";
+    // Без вкладок панели нет, и следующая откроется под разделом.
+    modes.value = new Map([...modes.value].filter(([owner]) => tabs.value.some((tab) => tab.serverId === owner)));
   }
 
   /**
@@ -159,20 +199,23 @@ export const useDock = defineStore("dock", () => {
     drop((tab) => tab.serverId === serverId);
   }
 
-  /** Сворачивает панель или возвращает её. */
+  /** Сворачивает панель показанного сервера или возвращает её вместе с вводом. */
   function toggle(): void {
-    if (tabs.value.length) mode.value = mode.value === "collapsed" ? "normal" : "collapsed";
+    if (!active.value) return;
+    const raise = mode.value === "collapsed";
+    setMode(active.value.serverId, raise ? "normal" : "collapsed");
+    askFocus(raise ? active.value : null);
   }
 
   /** Разворачивает панель на всю рабочую область или возвращает прежнюю высоту. */
   function toggleMaximized(): void {
-    mode.value = mode.value === "maximized" ? "normal" : "maximized";
+    if (active.value) setMode(active.value.serverId, mode.value === "maximized" ? "normal" : "maximized");
   }
 
-  /** Возвращает раздел на экран, если панель занимала его место: пользователь перешёл туда сам. */
-  function uncover(): void {
-    if (mode.value === "maximized") mode.value = "normal";
+  /** Возвращает на экран раздел этого сервера, если панель занимала его место: пользователь перешёл туда сам. */
+  function uncover(owner: string | null): void {
+    if (owner !== null && modes.value.get(owner) === "maximized") setMode(owner, "normal");
   }
 
-  return { tabs, activeId, active, mode, visible, height, select, existing, add, serverName, titleOf, countOf, losses, close, closeServer, toggle, toggleMaximized, uncover };
+  return { tabs, shown, elsewhere, activeId, active, mode, visible, height, focusId, show, focused, select, existing, add, serverName, titleOf, countOf, losses, close, closeServer, toggle, toggleMaximized, uncover };
 });

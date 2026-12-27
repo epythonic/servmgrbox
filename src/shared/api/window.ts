@@ -32,20 +32,28 @@ export function closeWindow(): Promise<void> {
 
 /**
  * Спрашивает разрешения перед закрытием окна: кнопкой своей шапки, системной
- * кнопкой, клавишами или просьбой системы завершиться. `mayClose` отвечает
- * `false`, и окно остаётся, а начатый выход из системы отменяется. Пока ответа
- * нет, новая просьба второго вопроса не задаёт.
+ * кнопкой, клавишами или просьбой системы завершиться. `mayClose` узнаёт,
+ * завершает ли приложение сама система, и отвечает `false`, если окно остаётся:
+ * начатый выход из системы тогда отменяется. Её спрашивают на каждую просьбу, даже
+ * если на прошлую она ещё не ответила.
  */
-export async function onCloseRequested(mayClose: () => Promise<boolean>): Promise<void> {
-  let asked: Promise<boolean> | null = null;
+export async function onCloseRequested(mayClose: (bySystem: boolean) => Promise<boolean>): Promise<void> {
   await getCurrentWindow().onCloseRequested(async (event) => {
     // Без этого слова бэкенд решил бы, что интерфейс завис, и завершил бы приложение без вопроса.
-    void invoke("note_quit_question").catch(() => undefined);
-    asked ??= mayClose().catch(() => false).finally(() => { asked = null; });
-    if (await asked) return;
+    const bySystem = await invoke<boolean>("note_quit_question").catch(() => false);
+    if (await mayClose(bySystem).catch(() => false)) return;
     event.preventDefault();
-    await invoke("refuse_quit").catch(() => undefined);
+    await releaseSystem();
   });
+}
+
+/**
+ * Говорит системе, что приложение пока не завершается. Пока она ждёт ответа, новых
+ * просьб, даже о выключении, она не передаёт. Согласие ответа не требует: окно
+ * закроется само.
+ */
+export async function releaseSystem(): Promise<void> {
+  await invoke("refuse_quit").catch(() => undefined);
 }
 
 /**

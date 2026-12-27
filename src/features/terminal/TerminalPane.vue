@@ -20,15 +20,16 @@ import { confirmAction } from "@/shared/ui/confirm";
 import { pasteQuestion } from "./paste";
 import { useTerminals } from "./store";
 
-const { tabId, server, foreign, visible } = defineProps<{
+const { tabId, server, visible, wanted } = defineProps<{
   tabId: string;
   /** Сервер терминала; `null`, если его только что удалили. */
   server: ServerProfile | null;
-  /** Над панелью раздел другого сервера. */
-  foreign: boolean;
   /** Видна ли вкладка сейчас. */
   visible: boolean;
+  /** Пользователь выбрал этот терминал сам и собирается в нём набирать. */
+  wanted: boolean;
 }>();
+const emit = defineEmits<{ /** Ввод идёт в терминал: просьба выполнена. */ focused: [] }>();
 const { t } = useI18n();
 const store = useTerminals();
 const host = useTemplateRef("host");
@@ -51,6 +52,18 @@ screen.loadAddon(fitting);
 function fit(): void {
   if (visible && host.value?.offsetParent) fitting.fit();
 }
+
+/**
+ * Забирает ввод, если терминал выбрал пользователь. Одного появления на экране мало:
+ * терминал появляется и при переходе на вкладку сервера, а набирают в это время
+ * ещё не для него.
+ */
+function takeInput(): void {
+  if (!visible || !wanted || !screen.element) return;
+  screen.focus();
+  emit("focused");
+}
+
 /** Место меняется вместе с окном, масштабом, деревом и границей панели. */
 const observer = new ResizeObserver(fit);
 
@@ -85,7 +98,10 @@ async function paste(text: string): Promise<void> {
   if (!text) return;
   clipboardFailure.value = null;
   const question = pasteQuestion(text, screen.modes.bracketedPasteMode);
-  if (!question || await confirmAction(question)) screen.paste(text);
+  const agreed = !question || await confirmAction(question);
+  // Пока спрашивали, могли перейти на другой сервер: строки выполнились бы там, где их уже не видно.
+  if (!visible) return;
+  if (agreed) screen.paste(text);
   screen.focus();
 }
 
@@ -182,7 +198,7 @@ onMounted(async () => {
   screen.onResize(({ cols, rows }) => { store.resize(tabId, cols, rows); });
   detach = store.attach(tabId, (data, shown) => { screen.write(data, shown); });
   observer.observe(host.value);
-  if (visible) screen.focus();
+  takeInput();
   launch();
 });
 onBeforeUnmount(() => {
@@ -193,10 +209,18 @@ onBeforeUnmount(() => {
 });
 watch(() => visible, async (shown) => {
   menu.value = null;
-  if (!shown) return;
+  if (!shown) {
+    // Скрытый терминал не должен получать набранное, а снимет ли с него фокус сам
+    // движок и когда, зависит от движка.
+    screen.blur();
+    return;
+  }
   await nextTick();
   fit();
-  screen.focus();
+});
+watch(() => visible && wanted, async () => {
+  await nextTick();
+  takeInput();
 });
 
 /** Что сказать о терминале, который не работает; пусто, пока сказать нечего. */
@@ -217,7 +241,7 @@ const again = computed(() => (view.value?.state === "ended" || view.value?.state
 <template>
   <div class="terminal-pane" data-terminal="pane" :data-terminal-state="view?.state">
     <div class="head">
-      <span v-if="server" class="where" :title="`${server.username}@${server.host}`"><strong :class="{ foreign }">{{ server.name }}</strong> <span class="address">{{ server.username }}@{{ server.host }}</span></span>
+      <span v-if="server" class="where" :title="`${server.username}@${server.host}`"><strong>{{ server.name }}</strong> <span class="address">{{ server.username }}@{{ server.host }}</span></span>
       <span v-if="view?.state === 'opening' || view?.state === 'new'" class="muted" role="status">{{ t("terminal.opening") }}</span>
       <!-- Здесь, а не строкой ниже: от перемены размера xterm сбросил бы выделение, которое не удалось скопировать. -->
       <span v-if="clipboardFailure" class="failure" role="alert" :title="t(`terminal.clipboard.${clipboardFailure}`)" data-terminal="clipboard-failed">{{ t(`terminal.clipboard.${clipboardFailure}`) }}</span>
@@ -274,12 +298,6 @@ const again = computed(() => (view.value?.state === "ended" || view.value?.state
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .foreign {
-    padding: 0 6px;
-    border-radius: 4px;
-    background: var(--warn-soft);
   }
 
   .address,

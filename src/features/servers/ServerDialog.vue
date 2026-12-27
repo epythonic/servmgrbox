@@ -1,7 +1,8 @@
 <!--
   Форма сервера: новый, правка или копия. Набранное живёт, пока пользователь сам
   от него не откажется: отказ сохранить виден в самой форме, а вопросы ложатся
-  поверх неё.
+  поверх неё. Из карточки отклонённого входа форма открывается сразу на поле,
+  которое исправляют.
 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef } from "vue";
@@ -9,6 +10,7 @@ import { useI18n } from "vue-i18n";
 import type { SavedSecrets, ServerField, ServerSaveResult, SshSources } from "@/shared/api/models";
 import { readSshSources, savedSecrets, saveServer, serverChangeEffect } from "@/shared/api/servers";
 import type { FailureWords } from "@/shared/lib/credential-failure";
+import type { LoginCorrection } from "@/shared/lib/login-advice";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { describeServerError, isServerFailure } from "@/shared/lib/server-failure";
@@ -18,6 +20,7 @@ import ModalDialog from "@/shared/ui/ModalDialog.vue";
 import { draftOf, fieldsOf, newFields, problemsOf, type ServerFields, type ServerIdentity } from "./server-form";
 import ServerAboutFields from "./ServerAboutFields.vue";
 import ServerAddressFields from "./ServerAddressFields.vue";
+import ServerCardFields from "./ServerCardFields.vue";
 import ServerImport from "./ServerImport.vue";
 import ServerLoginFields from "./ServerLoginFields.vue";
 import type { ServerFormRequest } from "./store";
@@ -35,15 +38,20 @@ const identity: ServerIdentity = request.kind === "edit"
   ? { id: request.server.id, isNew: false }
   : { id: crypto.randomUUID(), isNew: true, secretsFrom: source?.id };
 
-/** Поля, с которыми форма открылась. */
+const correction = request.kind === "new" ? undefined : request.correction;
+
+/** Поля, с которыми форма открылась. Поле нового пароля, если просили его, сразу показано, но правкой ещё не считается. */
 function initialFields(): ServerFields {
   if (!source) return newFields();
   const fields = fieldsOf(source);
+  if (correction?.field === "password") fields.secrets.password.mode = "set";
   return request.kind === "copy" ? { ...fields, name: t("servers.form.copyName", { name: source.name }), favorite: false } : fields;
 }
 
 const initial = initialFields();
 const fields = ref(structuredClone(initial));
+// Другой способ входа — уже правка: форма спросит о ней, если её закрывают.
+if (correction?.method) fields.value.authMethod = correction.method;
 const form = useTemplateRef("form");
 /** Чем плохи поля: своя проверка до отправки и отказ бэкенда. */
 const errors = shallowRef<Partial<Record<ServerField, string>>>({});
@@ -58,6 +66,7 @@ let release: (() => void) | undefined;
 onMounted(() => {
   release = holdNavigation(() => dirty.value || saving.value);
   void readSources();
+  if (correction) fieldOf(correction.field)?.focus();
 });
 onBeforeUnmount(() => release?.());
 
@@ -66,6 +75,11 @@ async function readSources(): Promise<void> {
   const [secrets, found] = await Promise.allSettled([source ? savedSecrets(source.id) : saved.value, readSshSources()]);
   saved.value = secrets.status === "fulfilled" ? secrets.value : null;
   if (found.status === "fulfilled") sources.value = found.value;
+}
+
+/** Поле, которое исправляют; секреты помечены по-своему. */
+function fieldOf(field: LoginCorrection["field"]): HTMLElement | null | undefined {
+  return form.value?.querySelector<HTMLElement>(field === "password" ? "[data-server-secret=password] input" : `[data-server-field=${field}]`);
 }
 
 /** Поле изменили: прежняя причина к нему уже не относится. */
@@ -125,6 +139,7 @@ async function submit(connect: boolean): Promise<void> {
           <ServerImport v-if="sources.entries.length" v-model:fields="fields" :entries="sources.entries" :server-id="identity.id" />
           <ServerAddressFields v-model:fields="fields" :errors="errors" :server-id="identity.id" @touched="touched" />
           <ServerLoginFields v-model:fields="fields" :errors="errors" :saved="saved" :copied="request.kind === 'copy'" :keys="sources.keys" @touched="touched" />
+          <ServerCardFields v-model:fields="fields" :errors="errors" @touched="touched" />
           <ServerAboutFields v-model:fields="fields" :errors="errors" @touched="touched" />
         </fieldset>
       </div>

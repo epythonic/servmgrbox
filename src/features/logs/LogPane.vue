@@ -17,12 +17,10 @@ import LogToolbar from "./LogToolbar.vue";
 import SourceDialog from "./SourceDialog.vue";
 import { useLogs } from "./store";
 
-const { tabId, server, foreign, visible } = defineProps<{
+const { tabId, server, visible } = defineProps<{
   tabId: string;
   /** Сервер журнала; `null`, если его только что удалили. */
   server: ServerProfile | null;
-  /** Над панелью раздел другого сервера. */
-  foreign: boolean;
   /** Видна ли вкладка сейчас. */
   visible: boolean;
 }>();
@@ -76,7 +74,7 @@ function choose(source: LogSource): void {
     <template v-if="view">
       <LogToolbar :view="view" :found="searching ? rows.length : null" :copied="copied" @choose="choosing = true" @change="store.choose(tabId, $event)" @search="store.search(tabId, $event)" @pause="store.setPaused(tabId, $event)" @copy="copy" @clear="store.clear(tabId)" />
       <div class="facts">
-        <strong v-if="server" :class="{ foreign }">{{ server.name }}</strong>
+        <strong v-if="server">{{ server.name }}</strong>
         <span v-if="view.state === 'opening'" role="status">{{ t("logs.opening") }}</span>
         <span v-if="origin" data-logs="origin">{{ origin }}</span>
         <span v-if="view.rows.length" data-logs="received">{{ t("logs.received", { count: format.number(lineCount) }, lineCount) }}</span>
@@ -119,12 +117,6 @@ function choose(source: LogSource): void {
 
     strong {
       color: var(--text);
-    }
-
-    .foreign {
-      padding: 0 6px;
-      border-radius: 4px;
-      background: var(--warn-soft);
     }
   }
 

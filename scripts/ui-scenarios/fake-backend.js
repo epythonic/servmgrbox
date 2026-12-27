@@ -52,6 +52,8 @@
     entries: { "/etc": { kind: "directory" } },
     /** Причины, по которым папку нельзя прочитать: путь → код причины. */
     folderFailures: {},
+    /** Файлы со списком серверов: путь → `{ password, preview, reason }`; `reason` — чем плох сам файл. */
+    listFiles: {},
     /** Что вернёт окно «сохранить как»; `null` — пользователь закрыл окно. */
     saveTarget: null,
     /** Службы «сервера»; чего сценарий не задал, то взято у обычной работающей службы. */
@@ -179,7 +181,25 @@
     /** Событие Tauri, ближайшая подписка на которое завершится ошибкой. */
     failListen: null,
     /** Сохранённые серверы. */
-    servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: now, updatedAt: now })),
+    servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: now, updatedAt: now })),
+    /** Сохранённая опись серверов. */
+    inventory: [],
+    /** Что ответит чтение части: `inventoryAnswers[serverId][part]`, а от root — `inventoryAsRoot[part]`; иначе на сервере ничего нет. */
+    inventoryAnswers: {},
+    inventoryAsRoot: {},
+    emptyInventory: { system: { distro: "Debian GNU/Linux 12", architecture: "x86_64" }, containers: { items: null }, services: { items: [] }, ports: { items: [] }, sites: { items: [], servers: [], unreadFiles: 0 } },
+    /** Чем кончится визит обхода, по серверу; чего здесь нет, то прочитано. Прежний отказ — `rejectedVisits`. */
+    visitAnswers: {},
+    rejectedVisits: {},
+    /** Неудачные визиты в «базе», сколько визитов идёт сейчас, шло сразу и сколько длится один. */
+    visits: [],
+    visiting: 0,
+    widestVisits: 0,
+    visitMs: 30,
+    /** Закрыть приложение велит система: выход из неё или выключение. */
+    quitBySystem: false,
+    /** Серверы, к которым подключён пользователь. */
+    openServers: new Set(),
     /** Возможности «сервера»: они приходят с подключением. */
     capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     /**
@@ -437,16 +457,23 @@
       fake.summaries = fake.servers.filter((_, index) => index % 2).map(({ id }, index) => ({ serverId: id, summary: { readAt: Date.UTC(2026, 11, 20, 10, index), memoryPercent: index % 5 ? 20 + index : null, disk: { mount: index % 3 ? "/" : "/var/lib/docker/volumes/customers/postgresql", percent: 40 + index }, load: index / 4, cores: 1 + (index % 8), problems: index % 4, level: index % 4 ? "attention" : null } }));
       fake.signals = { s1: { system: { load: 9.5, disks: [fileSystem("/", "/dev/sda2", 97, 3)], services: { status: "known", names: ["nginx.service"] } } } };
     },
+    /** Пятьдесят серверов для обхода; вкладка открыта у первого. */
+    sweep: () => {
+      fake.settings.language = "ru";
+      fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }], activeServerId: null };
+      for (let number = 3; number <= 50; number += 1) fake.servers.push({ ...fake.servers[0], id: `s${number}`, name: `web-${String(number).padStart(2, "0")}`, port: 2300 + number });
+    },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
     /** Прежняя версия сохранила вкладку на терминале: теперь он открывается в нижней панели. */
     terminal: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "terminal" }], activeServerId: "s1" }; },
-    /** Две вкладки прошлого запуска, службы и контейнеры: для нижней панели. */
+    /** Две вкладки прошлого запуска, третий сервер без вкладки, службы и контейнеры: для нижней панели. */
     dock: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" };
       Object.assign(fake.capabilities, { systemd: true, journalctl: true, docker: true });
       fake.units = [{ name: "ssh.service", description: "OpenBSD Secure Shell server" }, { name: "nginx.service", description: "A web server" }];
       fake.containers = [{ name: "web", image: "nginx:1" }];
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Third", port: 2223 });
     },
     /** При первой загрузке окна не удалось подписаться на события бэкенда; повтор проходит. */
     noEvents: () => { if (performance.getEntriesByType("navigation")[0].type !== "reload") fake.failListen = "log-stream-output"; },
@@ -552,6 +579,33 @@
         "/run/vault.sock": { state: "listed", address: "/run/vault.sock", detail: "", keys: [] },
       };
     },
+    /** Опись двух серверов недельной давности и третьего, где она не читалась; подключённых нет. */
+    described: () => {
+      seeds.restored();
+      fake.servers[0].groupName = "acme";
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Quiet", host: "10.0.0.3" });
+      const at = Date.now() - 7 * 86400000;
+      const record = (serverId, part, content, change) => ({ serverId, part, readAt: at, asRoot: false, complete: true, content: { part, ...content }, failure: null, ...change });
+      const port = (number, program, change) => ({ port: number, protocol: "tcp", address: "0.0.0.0", program, unit: null, engine: null, programReadAt: null, ...change });
+      const container = (name, image, change) => ({ name, image, state: "running", project: null, sites: [], ...change });
+      const service = (name, active = "active") => ({ name, active, autostart: "enabled" });
+      fake.inventory = [
+        record("s1", "system", { distro: "Debian GNU/Linux 12", architecture: "x86_64" }),
+        record("s1", "sites", { items: [{ name: "shop.example.ru", server: "nginx" }, { name: "www.shop.example.ru", server: "nginx" }], servers: ["nginx"], unreadFiles: 0 }),
+        record("s1", "containers", { items: null }),
+        record("s1", "services", { items: [service("nginx.service"), service("postgresql.service"), service("old.service", "failed")] }),
+        record("s1", "ports", { items: [port(80, "nginx"), port(443, "nginx"), port(5432, "postgres", { address: "127.0.0.1" })] }),
+        record("s2", "system", { distro: "Alpine Linux v3.21", architecture: "aarch64" }),
+        record("s2", "sites", { items: [{ name: "open.example", server: "nginx" }], servers: ["nginx"], unreadFiles: 2 }, { complete: false }),
+        record("s2", "containers", { items: [container("<b>db</b>", "postgres:16", { project: "billing" }), container("web", "traefik/whoami", { sites: ["who.example"] })] }),
+        record("s2", "services", { items: null }),
+        record("s2", "ports", { items: [port(8080, null)] }),
+      ];
+    },
+    /** Как `restored`, но на второй сервер входят по ключу. */
+    keyLogin: () => { seeds.restored(); Object.assign(fake.servers[1], { authMethod: "privateKey", keyPath: "~/.ssh/work" }); },
+    /** Ни одного сервера. */
+    noServers: () => { seeds.restored(); fake.servers = []; fake.workspace = { tabs: [], activeServerId: null }; },
     /** Список серверов с первого раза не читается. */
     listFails: () => { fake.next.list_servers = () => { throw { kind: "message", message: "Could not read servers: database is locked" }; }; },
     bareContainers: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }], activeServerId: "s1" }; },
@@ -576,11 +630,11 @@
   fake.busy = () => fake.running;
   /**
    * Сбой подключения в том виде, в каком его отдаёт бэкенд: шаг назван кодом,
-   * сообщение сервера лежит рядом.
+   * сообщение сервера лежит рядом, а `login` говорит, чем входили.
    */
-  fake.connectionFailure = (step, serverId, detail, target = null) => {
+  fake.connectionFailure = (step, serverId, detail, target = null, login = null) => {
     const server = fake.servers.find((item) => item.id === serverId);
-    return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
+    return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}`, login: login && { serverId, username: server.username, method: server.authMethod, key: null, offers: null, secondFactor: false, ...login } };
   };
   /** Ключ агента в том виде, в каком его отдаёт бэкенд. */
   fake.agentKey = (name, change = {}) => ({ publicKey: `ssh-ed25519 AAAA${name.replace(/\W/g, "")} ${name}`, name, algorithm: "ssh-ed25519", fingerprint: `SHA256:${name.replace(/\W/g, "")}`, usage: "usable", ...change });
@@ -779,10 +833,11 @@
   /** Состояние хранилища паролей. */
   fake.vaultStatus = () => ({ configured: fake.vault.configured, unlocked: !fake.locked && (fake.vault.configured || fake.vault.setUp) });
   /** Сервер и все, кто подключается через него. */
-  /** Стирает сводки сервера и всех, кто подключается через него. */
+  /** Стирает сводки и опись сервера и всех, кто подключается через него. */
   fake.forgetSummaries = (serverId) => {
     const moved = fake.routedThrough(serverId);
     fake.summaries = fake.summaries.filter((item) => !moved.includes(item.serverId));
+    fake.inventory = fake.inventory.filter((item) => !moved.includes(item.serverId));
   };
   fake.routedThrough = (serverId) => {
     const affected = [serverId];
@@ -843,6 +898,27 @@
       if (!fake.locked) delete fake.secrets[serverId];
       return { invalidatedServerIds, secretsErased: !fake.locked };
     },
+    export_server_list: ({ path, password }) => {
+      fake.listFiles[path] = { password, preview: null };
+      return fake.servers.length;
+    },
+    check_server_list: ({ path }) => {
+      const reason = fake.listFiles[path]?.reason;
+      if (reason) throw { kind: "serverListFailed", reason, detail: "" };
+      return null;
+    },
+    preview_server_list: ({ path, password }) => {
+      const file = fake.listFiles[path];
+      if (password !== file.password) throw { kind: "serverListFailed", reason: "notOpened", detail: "" };
+      return structuredClone(file.preview);
+    },
+    // Как настоящий бэкенд: файл уже не тот — отказ, а загруженный сервер получает новый номер.
+    import_server_list: ({ path, fingerprint }) => {
+      const { preview } = fake.listFiles[path];
+      if (preview.fingerprint !== fingerprint) throw { kind: "serverListFailed", reason: "changed", detail: "" };
+      fake.servers.push(...preview.added.map((server, place) => ({ id: `loaded-${place}`, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "", ...server })));
+      return preview.added.length;
+    },
     get_credential_status: () => fake.vaultStatus(),
     unlock_credentials: ({ masterPassword }) => {
       if (fake.vault.configured && fake.vault.password && masterPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };
@@ -853,7 +929,7 @@
     },
     note_use: () => null,
     refuse_quit: () => null,
-    note_quit_question: () => null,
+    note_quit_question: () => fake.quitBySystem,
     lock_credentials: () => { fake.locked = fake.vault.configured; fake.vault.setUp = false; return fake.vaultStatus(); },
     change_master_password: ({ currentPassword, newPassword }) => {
       if (fake.vault.password && currentPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };
@@ -862,8 +938,12 @@
       return fake.vaultStatus();
     },
     reset_credentials: () => { fake.vault = { configured: false, setUp: false, password: null }; fake.secrets = {}; fake.locked = false; return fake.vaultStatus(); },
-    connect_server: ({ serverId }) => ({ serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) }),
-    disconnect_server: () => null,
+    connect_server: ({ serverId }) => {
+      fake.openServers.add(serverId);
+      fake.visits = fake.visits.filter((visit) => visit.serverId !== serverId);
+      return { serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) };
+    },
+    disconnect_server: ({ serverId }) => { fake.openServers.delete(serverId); return null; },
     cancel_operation: () => null,
     // Между двумя чтениями процессор занят на пятую часть времени.
     get_overview: ({ serverId }) => {
@@ -1100,6 +1180,45 @@
       return structuredClone({ part, memory, load: 0.5, cores: 4, uptimeSeconds: 90000, disks: [fileSystem("/", "/dev/sda2", 18, 22)], services: { status: "known", names: [] }, ...own });
     },
     get_server_summaries: () => structuredClone(fake.summaries),
+    get_inventory: () => structuredClone(fake.inventory),
+    // Как настоящий бэкенд: неудача оставляет прежние сведения с их временем.
+    read_inventory_part: ({ serverId, part, asRoot }) => {
+      const answer = (asRoot && fake.inventoryAsRoot[part]) || fake.inventoryAnswers[serverId]?.[part] || { content: { part, ...fake.emptyInventory[part] } };
+      const before = fake.inventory.find((item) => item.serverId === serverId && item.part === part) ?? { serverId, part, readAt: null, asRoot: false, complete: true, content: null };
+      const record = answer.gap
+        ? { ...before, failure: { at: Date.now(), gap: answer.gap, detail: answer.detail ?? "" } }
+        : { serverId, part, readAt: Date.now(), asRoot, complete: answer.complete ?? true, content: answer.content, failure: null };
+      fake.inventory = [...fake.inventory.filter((item) => item.serverId !== serverId || item.part !== part), record];
+      return structuredClone(record);
+    },
+    get_server_visits: () => structuredClone(fake.visits),
+    // Как настоящий бэкенд: хранилище нужно, только если к кому-то входят с сохранённым секретом.
+    plan_visits: ({ secrets }) => fake.servers.map((server) => {
+      const way = [server];
+      while (way.at(-1).jumpHostId) way.push(fake.servers.find(({ id }) => id === way.at(-1).jumpHostId));
+      const open = fake.openServers.has(server.id);
+      const rejectedBy = open ? null : way.find(({ id }) => fake.rejectedVisits[id])?.id ?? null;
+      if (secrets && fake.locked && !open && !rejectedBy && way.some(({ authMethod }) => authMethod !== "agent")) throw { kind: "masterPasswordRequired", message: "Unlock the credential vault" };
+      return { serverId: server.id, way: way.map(({ id }) => id), open, agent: !open && way.some(({ authMethod }) => authMethod === "agent"), rejectedBy };
+    }),
+    visit_server: async ({ serverId }) => {
+      fake.visiting += 1;
+      fake.widestVisits = Math.max(fake.widestVisits, fake.visiting);
+      await new Promise((resolve) => setTimeout(resolve, fake.visitMs));
+      fake.visiting -= 1;
+      const answer = fake.visitAnswers[serverId] ?? { outcome: "read" };
+      fake.visits = fake.visits.filter((visit) => visit.serverId !== serverId);
+      if (answer.outcome !== "read") {
+        fake.visits.push({ serverId, at: Date.now(), outcome: answer });
+        return structuredClone(answer);
+      }
+      const records = ["system", "sites", "containers", "services", "ports"].map((part) => {
+        const gap = answer.gaps?.[part];
+        return { serverId, part, readAt: gap ? null : Date.now(), asRoot: false, complete: true, content: gap ? null : { part, ...fake.emptyInventory[part] }, failure: gap ? { at: Date.now(), gap, detail: "" } : null };
+      });
+      fake.inventory = [...fake.inventory.filter((item) => item.serverId !== serverId), ...records];
+      return structuredClone({ outcome: "read", records });
+    },
     // Как настоящий бэкенд: сводка с прежнего адреса не записывается.
     save_server_summary: ({ serverId, address, summary }) => {
       const server = fake.servers.find(({ id }) => id === serverId);

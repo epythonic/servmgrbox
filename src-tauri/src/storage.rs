@@ -3,7 +3,7 @@
 use crate::credentials::{CredentialStore, SecretKind};
 use crate::migrations::{self, UpgradeError};
 use crate::models::{
-    AuthMethod, CredentialStatus, ServerProfile, StartupError, TunnelConfig, TunnelKind,
+    AuthMethod, CredentialStatus, ServerCard, ServerProfile, StartupError, TunnelConfig, TunnelKind,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -283,7 +283,8 @@ fn tunnel_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<TunnelConfig> {
 const SERVER_COLUMNS: &str = "id, name, host, username, port, auth_method, key_path, group_name,
     tags_json, favorite, created_at, updated_at, last_connected_at, jump_host_id,
     COALESCE((SELECT notes FROM server_notes WHERE server_id = servers.id), ''),
-    agent_key, agent_path";
+    agent_key, agent_path,
+    responsible, hosting, backup_place, backup_checked_on, caution";
 
 /// Все серверы: избранные впереди, дальше по имени.
 pub(crate) fn server_list(connection: &Connection) -> Result<Vec<ServerProfile>, String> {
@@ -334,6 +335,13 @@ fn row_to_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServerProfile> {
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         jump_host_id: row.get(13)?,
         notes: row.get(14)?,
+        card: ServerCard {
+            responsible: row.get(17)?,
+            hosting: row.get(18)?,
+            backup_place: row.get(19)?,
+            backup_checked_on: row.get(20)?,
+            caution: row.get(21)?,
+        },
         favorite: row.get::<_, i64>(9)? != 0,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,

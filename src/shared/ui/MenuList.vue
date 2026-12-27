@@ -18,14 +18,18 @@ export interface MenuItem<Id extends string> {
   /** Почему пункт недоступен. Он остаётся в меню вместе с этой причиной. */
   unavailable?: string;
   selected?: boolean;
+  /** Заголовок над пунктами, которые стоят подряд с тем же заголовком. */
+  group?: string;
 }
 
-const { items, label, left, top, owner = null } = defineProps<{
+const { items, label, left, top, above = null, owner = null } = defineProps<{
   items: readonly MenuItem<T>[];
   label: string;
   /** Левый верхний угол меню; у края окна оно сдвигается, чтобы поместиться. */
   left: number;
   top: number;
+  /** Где кончиться меню, если вниз от `top` оно не помещается, а сверху места больше: иначе оно закрыло бы свою кнопку. */
+  above?: number | null;
   /** Щелчок внутри владельца меню не закрывает: владелец решает сам. */
   owner?: HTMLElement | null;
 }>();
@@ -36,7 +40,7 @@ const emit = defineEmits<{
 }>();
 const menu = useTemplateRef("menu");
 /** Место меню на экране: список внутри дерева прокручивается и обрезал бы его. */
-const place = ref({ left: "0px", top: "0px" });
+const place = ref<{ left: string; top: string; maxHeight?: string }>({ left: "0px", top: "0px" });
 
 /** Пункты, на которые можно встать. */
 function focusable(): HTMLElement[] {
@@ -76,9 +80,14 @@ onMounted(() => {
   document.addEventListener("pointerdown", closeFromOutside, true);
   if (!menu.value) return;
   const { offsetWidth, offsetHeight } = menu.value;
+  const lowest = window.innerHeight - offsetHeight - 8;
+  const upwards = above !== null && top > lowest && above > window.innerHeight - top;
+  // Длинное меню кончается над кнопкой и прокручивается, а не накрывает её.
+  const room = upwards ? above - 8 : window.innerHeight - 16;
   place.value = {
     left: `${Math.max(8, Math.min(left, window.innerWidth - offsetWidth - 8))}px`,
-    top: `${Math.max(8, Math.min(top, window.innerHeight - offsetHeight - 8))}px`,
+    top: `${Math.max(8, upwards ? above - Math.min(offsetHeight, room) : Math.min(top, lowest))}px`,
+    maxHeight: `${room}px`,
   };
   focusable()[0]?.focus();
 });
@@ -87,14 +96,18 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", closeFromOut
 
 <template>
   <div ref="menu" class="menu" role="menu" :aria-label="label" :style="place" @keydown="onKeydown">
-    <button v-for="item in items" :key="item.id" type="button" role="menuitem" tabindex="-1" :class="['item', { selected: item.selected }]" :data-menu-item="item.id" :aria-disabled="Boolean(item.unavailable)" :aria-current="item.selected ? 'page' : undefined" @click="choose(item)">
-      <AppIcon v-if="item.icon" :name="item.icon" :size="16" />
-      <span class="text">
-        <span>{{ item.label }}</span>
-        <small v-if="item.unavailable">{{ item.unavailable }}</small>
-      </span>
-      <kbd v-if="item.keys">{{ item.keys }}</kbd>
-    </button>
+    <template v-for="(item, index) in items" :key="item.id">
+      <!-- Заголовок входит в имя каждого пункта: программе чтения с экрана он иначе не слышен. -->
+      <div v-if="item.group && item.group !== items[index - 1]?.group" class="group" aria-hidden="true">{{ item.group }}</div>
+      <button type="button" role="menuitem" tabindex="-1" :class="['item', { selected: item.selected }]" :data-menu-item="item.id" :aria-disabled="Boolean(item.unavailable)" :aria-current="item.selected ? 'page' : undefined" :aria-label="item.group ? [item.group, item.label, item.unavailable].filter(Boolean).join(' · ') : undefined" @click="choose(item)">
+        <AppIcon v-if="item.icon" :name="item.icon" :size="16" />
+        <span class="text">
+          <span>{{ item.label }}</span>
+          <small v-if="item.unavailable">{{ item.unavailable }}</small>
+        </span>
+        <kbd v-if="item.keys">{{ item.keys }}</kbd>
+      </button>
+    </template>
   </div>
 </template>
 
@@ -107,6 +120,8 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", closeFromOut
     flex-direction: column;
     min-width: 200px;
     max-width: 300px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 6px;
     border: 1px solid var(--line);
     border-radius: 8px;
@@ -114,8 +129,17 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", closeFromOut
     box-shadow: var(--shadow);
   }
 
+  .group {
+    padding: 8px 10px 4px;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
   .item {
     display: flex;
+    flex: none;
     align-items: center;
     gap: 10px;
     min-height: 34px;
@@ -142,6 +166,7 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", closeFromOut
     display: flex;
     flex-direction: column;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   kbd {

@@ -8,11 +8,17 @@ import { computed, onBeforeUnmount, nextTick, onMounted, ref, shallowRef, watch 
 import { useI18n } from "vue-i18n";
 import HelpPanel from "@/features/help/HelpPanel.vue";
 import { useHelp } from "@/features/help/store";
+import InventoryDialog from "@/features/inventory/InventoryDialog.vue";
+import InventoryHits from "@/features/inventory/InventoryHits.vue";
+import { useInventory } from "@/features/inventory/store";
+import { useSweep } from "@/features/inventory/sweep-store";
+import SweepPanel from "@/features/inventory/SweepPanel.vue";
 import NewsStack from "@/features/problems/NewsStack.vue";
 import ServerSummary from "@/features/problems/ServerSummary.vue";
 import { useProblems } from "@/features/problems/store";
 import { useSummaries } from "@/features/problems/summaries";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
+import ServerCaution from "@/features/servers/ServerCaution.vue";
 import ServerDialog from "@/features/servers/ServerDialog.vue";
 import ServerList from "@/features/servers/ServerList.vue";
 import { useServers } from "@/features/servers/store";
@@ -21,7 +27,7 @@ import { useSettings } from "@/features/settings/store";
 import VaultDialog from "@/features/vault/VaultDialog.vue";
 import { getStartupError } from "@/shared/api/backend";
 import type { ServerSaveResult, StartupError } from "@/shared/api/models";
-import { operations, setPrompts, watchTransfers } from "@/shared/api/operations";
+import { setPrompts, watchTransfers } from "@/shared/api/operations";
 import { useCommands } from "@/features/commands/store";
 import { useLogs } from "@/features/logs/store";
 import { useTerminals } from "@/features/terminal/store";
@@ -30,17 +36,17 @@ import { noteUse } from "@/shared/api/vault";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
 import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { errorText } from "@/shared/lib/error-text";
-import { hasUnsavedWork, navigationHeld } from "@/shared/lib/navigation-lock";
+import { navigationHeld } from "@/shared/lib/navigation-lock";
 import { saveFailure } from "@/shared/lib/save-failure";
 import { describeServerError } from "@/shared/lib/server-failure";
 import AppButton from "@/shared/ui/AppButton.vue";
-import { confirmAction } from "@/shared/ui/confirm";
 import ConfirmDialog from "@/shared/ui/ConfirmDialog.vue";
 import AppHeader from "./AppHeader.vue";
 import CommandPalette from "./CommandPalette.vue";
 import { useDock } from "./dock";
 import DockPanel from "./DockPanel.vue";
-import { mayChange } from "./leaving";
+import { useInventoryWatch } from "./inventory-watch";
+import { mayChange, mayClose } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
 import { useProblemWatch } from "./problem-watch";
@@ -62,15 +68,24 @@ const dock = useDock();
 const agentLogins = useAgentLogins();
 const servers = useServers();
 const help = useHelp();
-const { titleOf, serverName } = useOperationTexts();
+const { serverName } = useOperationTexts();
 const { checkAll } = useProblemWatch();
 useSummaryWatch();
+useInventoryWatch();
+const inventory = useInventory();
+const sweep = useSweep();
 
 const startupError = shallowRef<StartupError | null>(null);
 /** Сбой запуска, который бэкенд не предусмотрел. */
 const crash = ref("");
 /** Окно каркаса поверх экрана. Одновременно открыто не больше одного. */
 const overlay = ref<"palette" | "settings" | "vault" | null>(null);
+
+/** Сервер, опись которого открыта. */
+const described = ref<string | null>(null);
+const describedServer = computed(() => servers.find(described.value));
+/** У скольких серверов опись не полна: тогда «не нашлось» говорит не обо всех. */
+const unknown = computed(() => inventory.unknownAmong(servers.list));
 
 const ready = computed(() => workspace.restored && servers.ready);
 /** Экран раздела выбранной вкладки; `null` — ни одна вкладка не выбрана. */
@@ -87,35 +102,6 @@ const listFailure = computed(() => (servers.failure === null ? null : describeSe
 watch(questionOpen, (asked) => {
   if (asked && overlay.value !== "vault") overlay.value = null;
 });
-
-/**
- * Можно ли закрыть окно. Несохранённый текст в окне экрана закрытие потеряет,
- * поэтому о нём спрашивают первым. Действие, идущее на сервере, и программу в
- * терминале закрытие прервёт, и чем они кончились, уже никто не узнает, поэтому
- * сначала вопрос, один на всё. Чтения и то, что только ждёт очереди, закрытию не
- * мешают.
- */
-async function mayClose(): Promise<boolean> {
-  if (hasUnsavedWork()) {
-    const agreed = await confirmAction({
-      title: t("app.confirmUnsaved.title"),
-      text: [t("app.confirmUnsaved.text")],
-      confirmLabel: t("app.confirmUnsaved.quit"),
-      cancelLabel: t("app.confirmUnsaved.stay"),
-    });
-    if (!agreed) return false;
-  }
-  // Ответ терминалов идёт до двух секунд: действия смотрят после него, чтобы не пропустить новое.
-  const programs = await dock.losses(() => true);
-  const running = operations.value.active.filter((operation) => operation.state === "running" && operation.kind !== "read");
-  if (!running.length && !programs.length) return true;
-  return confirmAction({
-    title: t("operations.confirmQuit.title"),
-    text: [...(running.length ? [t("operations.confirmQuit.text", { names: running.map(titleOf).join(", ") })] : []), ...programs],
-    confirmLabel: t("operations.confirmQuit.quit"),
-    cancelLabel: t("operations.confirmQuit.stay"),
-  });
-}
 
 // Меню приложения рисует система, а не интерфейс: свой пункт в нём подписывается на языке интерфейса.
 watch(locale, () => { void setQuitLabel(t("app.quit")).catch(() => undefined); }, { immediate: true });
@@ -140,7 +126,7 @@ async function start(): Promise<void> {
     unwatchUse ??= watchUse(noteUse);
     await servers.load();
     await useProblems().load();
-    await useSummaries().load();
+    await Promise.all([useSummaries().load(), inventory.load()]);
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);
@@ -215,33 +201,44 @@ onBeforeUnmount(() => {
     <div class="workspace">
       <SideBar v-if="ready && workspace.active && workspace.activeServer" :key="workspace.active.serverId" :server="workspace.activeServer" :section="workspace.active.section" :inert="locked" />
       <main class="main">
-        <div v-show="!dock.visible || dock.mode !== 'maximized'" class="screen">
-          <StartupErrorScreen v-if="startupError" :error="startupError" />
-          <div v-else-if="crash" class="boot" role="alert">
-            <strong>{{ t("app.startFailed") }}</strong>
-            <span>{{ crash }}</span>
-            <AppButton @click="startAgain">{{ t("app.retry") }}</AppButton>
+        <!-- Вне раздела: развёрнутая панель его скрывает, а предостережение нужно и в терминале. -->
+        <ServerCaution v-if="ready && workspace.active && workspace.activeServer?.card.caution" :key="`${workspace.activeServer.id}:${workspace.activeServer.card.caution}`" :name="workspace.activeServer.name" :text="workspace.activeServer.card.caution" />
+        <!-- Панель считает своё место от этого блока: строка над ним не отнимает его у раздела. -->
+        <div class="stage">
+          <div v-show="!dock.visible || dock.mode !== 'maximized'" class="screen">
+            <StartupErrorScreen v-if="startupError" :error="startupError" />
+            <div v-else-if="crash" class="boot" role="alert">
+              <strong>{{ t("app.startFailed") }}</strong>
+              <span>{{ crash }}</span>
+              <AppButton @click="startAgain">{{ t("app.retry") }}</AppButton>
+            </div>
+            <template v-else-if="ready">
+              <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
+              <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
+              <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">
+                <span>{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</span>
+                <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
+              </p>
+              <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="(serverId, correction) => servers.openForm('edit', serverId, correction)" />
+              <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" :find="(server, query) => inventory.find(server, query) !== null" @open="workspace.connect" @remove="removeServer" @inventory="described = $event" @help="help.toggle('start')">
+                <template #actions><AppButton icon="refresh" :disabled="sweep.busy" data-sweep="start" @click="sweep.start()">{{ t("inventory.sweep.start") }}</AppButton></template>
+                <template #sweep><SweepPanel :name-of="serverName" @open="workspace.connect" /></template>
+                <template #summary="{ server, query }">
+                  <InventoryHits v-if="query.trim() && inventory.find(server, query)?.length" :hits="inventory.find(server, query) ?? []" />
+                  <ServerSummary :server-id="server.id" />
+                </template>
+                <template v-if="unknown" #unknown>{{ t("inventory.unknown", { count: unknown }, unknown) }}</template>
+              </ServerList>
+            </template>
+            <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
+              <strong>{{ t("servers.failure.list") }}</strong>
+              <span>{{ listFailure.title }}</span>
+              <AppButton @click="servers.load()">{{ t("app.retry") }}</AppButton>
+            </div>
+            <p v-else class="boot" role="status">{{ t("app.loading") }}</p>
           </div>
-          <template v-else-if="ready">
-            <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
-            <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
-            <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">
-              <span>{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</span>
-              <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
-            </p>
-            <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="servers.openForm('edit', workspace.active.serverId)" />
-            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
-              <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
-            </ServerList>
-          </template>
-          <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
-            <strong>{{ t("servers.failure.list") }}</strong>
-            <span>{{ listFailure.title }}</span>
-            <AppButton @click="servers.load()">{{ t("app.retry") }}</AppButton>
-          </div>
-          <p v-else class="boot" role="status">{{ t("app.loading") }}</p>
+          <DockPanel v-if="ready" />
         </div>
-        <DockPanel v-if="ready" />
       </main>
       <HelpPanel v-if="ready && help.open" :current="helpTopic" />
     </div>
@@ -251,6 +248,7 @@ onBeforeUnmount(() => {
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
     <VaultDialog v-if="overlay === 'vault'" v-model:lock-minutes="settings.vaultLockMinutes" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
+    <InventoryDialog v-if="describedServer && !servers.form" :server="describedServer" :name-of="serverName" @close="described = null" @edit="servers.openForm('edit', describedServer.id)" />
     <ConfirmDialog />
     <NewsStack :name-of="serverName" @open="workspace.openOn" />
     <QuestionDialogs />
@@ -272,7 +270,8 @@ onBeforeUnmount(() => {
     min-height: 0;
   }
 
-  .main {
+  .main,
+  .stage {
     display: flex;
     flex: 1;
     flex-direction: column;

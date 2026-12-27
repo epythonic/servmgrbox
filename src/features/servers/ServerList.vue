@@ -2,21 +2,27 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
+import type { ServerProfile } from "@/shared/api/models";
 import { isConnected } from "@/shared/api/sessions";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
 import { groupServers } from "./grouping";
+import ServerListFile from "./ServerListFile.vue";
 import { useServers } from "./store";
 
-defineProps<{ openIds: readonly string[] }>();
-/** Место под сводку сервера: что в ней, решает каркас. */
-defineSlots<{ summary: (props: { serverId: string }) => unknown }>();
-const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string]; help: [] }>();
+const { openIds, find } = defineProps<{
+  openIds: readonly string[];
+  /** Подходит ли сервер запросу. Где искать, решает каркас: опись — другой раздел. */
+  find: (server: ServerProfile, query: string) => boolean;
+}>();
+/** Места под кнопку и ход обхода, сводку сервера с тем, что совпало, и под слова о неполных сведениях: что в них, решает каркас. */
+defineSlots<{ actions: () => unknown; sweep: () => unknown; summary: (props: { server: ServerProfile; query: string }) => unknown; unknown: () => unknown }>();
+const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string]; inventory: [serverId: string]; help: [] }>();
 const { t } = useI18n();
 const query = ref("");
 const servers = useServers();
-const groups = computed(() => groupServers(servers.list, query.value));
+const groups = computed(() => groupServers(query.value.trim() ? servers.list.filter((server) => find(server, query.value)) : servers.list));
 </script>
 
 <template>
@@ -25,7 +31,10 @@ const groups = computed(() => groupServers(servers.list, query.value));
       <h1 id="server-list-title">{{ t("servers.title") }}</h1>
       <span v-if="servers.list.length" class="count">{{ t("servers.count", { count: servers.list.length }, servers.list.length) }}</span>
       <AppButton variant="quiet" icon="help" class="help" data-shell="list-help" @click="emit('help')">{{ t("help.title") }}</AppButton>
+      <slot v-if="servers.list.length" name="actions" />
       <AppButton variant="primary" icon="plus" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
+      <!-- Одно и то же место в пустом списке и в полном: окно загрузки остаётся открытым, когда список перестаёт быть пустым. -->
+      <ServerListFile :empty="!servers.list.length" />
     </header>
 
     <div v-if="!servers.list.length" class="empty">
@@ -37,13 +46,14 @@ const groups = computed(() => groupServers(servers.list, query.value));
         <AppIcon name="search" :size="16" />
         <input v-model="query" type="search" data-shell="server-search" autocomplete="off" spellcheck="false" :aria-label="t('servers.search')" :placeholder="t('servers.search')" />
       </label>
-      <p v-if="!groups.length" class="not-found" role="status">{{ t("servers.notFound", { query }) }}</p>
+      <slot name="sweep" />
+      <p v-if="!groups.length" class="not-found" role="status" data-server-list="not-found">{{ t("servers.notFound", { query }) }} <slot name="unknown" /></p>
       <section v-for="group in groups" :key="group.name" class="group">
         <h2>{{ group.name || t("servers.ungrouped") }}</h2>
         <ul>
           <li v-for="server in group.servers" :key="server.id" :data-server="server.id">
             <!-- Кнопка называется именем и адресом, а сводка её только описывает. -->
-            <button type="button" class="open" :data-server-open="server.id" :aria-labelledby="`server-name-${server.id}`" :aria-describedby="`server-summary-${server.id}`" @click="emit('open', server.id)">
+            <button type="button" class="open" :data-server-open="server.id" :aria-labelledby="`server-name-${server.id}`" :aria-describedby="`server-caution-${server.id} server-summary-${server.id}`" @click="emit('open', server.id)">
               <span :id="`server-name-${server.id}`" class="identity">
                 <StatusDot :connected="isConnected(server.id)" />
                 <span class="name">
@@ -57,8 +67,13 @@ const groups = computed(() => groupServers(servers.list, query.value));
                   <span v-if="openIds.includes(server.id)" class="tag open-tag">{{ t("servers.open") }}</span>
                 </span>
               </span>
-              <span :id="`server-summary-${server.id}`" class="summary"><slot name="summary" :server-id="server.id" /></span>
+              <span v-if="server.card.caution" :id="`server-caution-${server.id}`" class="caution" :title="server.card.caution" data-server-list="caution">
+                <AppIcon name="warning" :size="14" />
+                <span>{{ server.card.caution }}</span>
+              </span>
+              <span :id="`server-summary-${server.id}`" class="summary"><slot name="summary" :server="server" :query="query" /></span>
             </button>
+            <AppButton variant="quiet" icon="info" data-server-action="inventory" :label="t('servers.inventory', { name: server.name })" @click="emit('inventory', server.id)" />
             <AppButton variant="quiet" icon="edit" data-server-action="edit" :label="t('servers.edit', { name: server.name })" @click="servers.openForm('edit', server.id)" />
             <AppButton variant="quiet" icon="copy" data-server-action="duplicate" :label="t('servers.duplicate', { name: server.name })" @click="servers.openForm('copy', server.id)" />
             <AppButton variant="quiet" icon="trash" data-server-action="delete" :label="t('servers.delete', { name: server.name })" @click="emit('remove', server.id)" />
@@ -178,6 +193,25 @@ const groups = computed(() => groupServers(servers.list, query.value));
     display: contents;
   }
 
+  .caution {
+    display: flex;
+    grid-column: 2 / -1;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+
+    & > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  .caution :deep(.app-icon) {
+    flex: none;
+    color: var(--warn);
+  }
+
   .summary {
     grid-column: 2 / -1;
     min-width: 0;
@@ -264,6 +298,7 @@ const groups = computed(() => groupServers(servers.list, query.value));
 
     .address,
     .tags,
+    .caution,
     .summary {
       grid-column: 2;
       justify-content: flex-start;

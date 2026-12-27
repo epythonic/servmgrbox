@@ -14,7 +14,7 @@ const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: 
 
 /** Сохранённый сервер. */
 function profile(id: string, change: Partial<ServerProfile> = {}): ServerProfile {
-  return { id, name: id, host: `${id}.example`, username: "root", port: 22, authMethod: "password", tags: [], notes: "", favorite: false, createdAt: "", updatedAt: "", ...change };
+  return { id, name: id, host: `${id}.example`, username: "root", port: 22, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "", ...change };
 }
 
 /** Ответ сервера: занятость `/var` и упавшие службы. */

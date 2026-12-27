@@ -1,6 +1,6 @@
 /** Команды сохранённых серверов и их источников в `~/.ssh`. К самим серверам они не обращаются. */
 import { invoke } from "@tauri-apps/api/core";
-import type { AgentKeys, KeyFileCheck, SavedSecrets, ServerDeleteResult, ServerDraft, ServerProfile, ServerSaveResult, SshSources } from "./models";
+import type { AgentKeys, KeyFileCheck, SavedSecrets, ServerDeleteResult, ServerDraft, ServerListPreview, ServerProfile, ServerSaveResult, SshSources } from "./models";
 import { runLocal } from "./operations";
 
 /** Сохранённые серверы. */
@@ -34,6 +34,26 @@ export function serverDeleteEffect(serverId: string): Promise<string[]> {
 /** Какие секреты сервера сохранены; `null` — хранилище заперто, и это неизвестно. */
 export function savedSecrets(serverId: string): Promise<SavedSecrets | null> {
   return invoke("get_saved_secrets", { serverId });
+}
+
+/** Выгружает все серверы в зашифрованный файл и отвечает, сколько их в нём. Секретов в файле нет. */
+export function exportServerList(path: string, password: string): Promise<number> {
+  return invoke("export_server_list", { path, password });
+}
+
+/** Отклоняется, если это не файл со списком серверов: пароль тогда спрашивать незачем. */
+export function checkServerList(path: string): Promise<void> {
+  return invoke("check_server_list", { path });
+}
+
+/** Показывает, что в файле. Список не меняется. */
+export function previewServerList(path: string, password: string): Promise<ServerListPreview> {
+  return invoke("preview_server_list", { path, password });
+}
+
+/** Добавляет новые серверы показанного файла, все или ни одного; отвечает, сколько их. */
+export function importServerList(path: string, password: string, fingerprint: string): Promise<number> {
+  return invoke("import_server_list", { path, password, fingerprint });
 }
 
 /** Ключи и записи `~/.ssh/config`. */

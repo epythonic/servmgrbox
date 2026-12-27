@@ -8,9 +8,11 @@
 #![allow(unsafe_code)]
 
 use objc2::ffi::class_addMethod;
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
-use objc2::{sel, MainThreadMarker};
+use objc2::{msg_send, sel, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
+use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager};
 use std::ffi::CStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,13 +29,16 @@ const SIGNATURE: &CStr = c"Q@:@";
 static ASK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// Система ждёт ответа.
 static WAITING: AtomicBool = AtomicBool::new(false);
+/// Завершиться велит сама система: выход, перезагрузка или выключение.
+static BY_SYSTEM: AtomicBool = AtomicBool::new(false);
 /// Номер последней просьбы системы.
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 /// Номер последней просьбы, о которой узнал интерфейс.
 static HEARD: AtomicU64 = AtomicU64::new(0);
 
-/// Отвечает системе «позже» и просит окно закрыться. На повторную просьбу окно
-/// второй раз не спрашивает. Паника не должна выйти в код Objective-C.
+/// Отвечает системе «позже» и просит окно закрыться. Пока ответа нет, AppKit
+/// других просьб не передаёт, даже о выключении, поэтому на просьбу пользователя
+/// окно отвечает, как только показало вопрос. Паника не должна выйти в код Objective-C.
 extern "C-unwind" fn should_terminate(
     _delegate: &AnyObject,
     _name: Sel,
@@ -42,6 +47,7 @@ extern "C-unwind" fn should_terminate(
     let asked = catch_unwind(AssertUnwindSafe(|| {
         let Some(ask) = ASK.get() else { return false };
         if !WAITING.swap(true, Ordering::SeqCst) {
+            BY_SYSTEM.store(reason().is_some_and(is_system), Ordering::SeqCst);
             NUMBER.fetch_add(1, Ordering::SeqCst);
             ask();
         }
@@ -53,6 +59,34 @@ extern "C-unwind" fn should_terminate(
         WAITING.store(false, Ordering::SeqCst);
         NSApplicationTerminateReply::TerminateNow
     }
+}
+
+/// Причина завершения из события, которое сейчас разбирает приложение
+/// (`kAEQuitReason`). `None`, если события нет или причина не названа: так бывает,
+/// когда «Завершить» выбрал сам пользователь.
+fn reason() -> Option<u32> {
+    const QUIT_REASON: u32 = u32::from_be_bytes(*b"why?");
+    let event = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent()?;
+    // SAFETY: метод принимает код из четырёх байт и возвращает описание или nil;
+    // готовая обёртка потребовала бы ещё одной библиотеки ради этого кода.
+    let reason: Option<Retained<NSAppleEventDescriptor>> =
+        unsafe { msg_send![&*event, attributeDescriptorForKeyword: QUIT_REASON] };
+    let reason = reason?;
+    let code = reason.enumCodeValue();
+    Some(if code == 0 {
+        reason.typeCodeValue()
+    } else {
+        code
+    })
+}
+
+/// Коды выхода из системы, перезагрузки и выключения из `AERegistry.h`.
+/// Незнакомый код считается просьбой пользователя: лишний вопрос дешевле обрыва.
+fn is_system(code: u32) -> bool {
+    matches!(
+        &code.to_be_bytes(),
+        b"logo" | b"rlgo" | b"rrst" | b"rsdn" | b"rest" | b"shut"
+    )
 }
 
 /// Добавляет классу метод завершения. `false`, если он у класса уже есть: новая
@@ -97,8 +131,10 @@ pub(crate) fn number() -> u64 {
 }
 
 /// Интерфейс узнал о просьбе и ответит на неё сам, сколько бы ни думал человек.
-pub(crate) fn heard() {
+/// `true`, если завершиться велит система, а не пользователь.
+pub(crate) fn heard() -> bool {
     HEARD.store(number(), Ordering::SeqCst);
+    WAITING.load(Ordering::SeqCst) && BY_SYSTEM.load(Ordering::SeqCst)
 }
 
 /// Не узнал ли интерфейс о просьбе `asked`, на которую система всё ещё ждёт ответа.
@@ -130,7 +166,7 @@ pub(crate) fn answer(agreed: bool) {
 mod tests {
     use super::*;
     use objc2::runtime::ClassBuilder;
-    use objc2::{msg_send, ClassType};
+    use objc2::ClassType;
     use objc2_app_kit::NSResponder;
 
     /// Метод появляется у класса, у которого его нет, и отвечает «сейчас», пока
@@ -167,6 +203,19 @@ mod tests {
         assert!(!is_unheard(first), "the request is over");
         assert!(is_unheard(second));
         WAITING.store(false, Ordering::SeqCst);
+    }
+
+    /// Система — это выход, перезагрузка и выключение; «завершить все» и незнакомое
+    /// выбирает пользователь.
+    #[test]
+    fn only_the_end_of_the_session_is_the_system() {
+        for word in [b"logo", b"rlgo", b"rrst", b"rsdn", b"rest", b"shut"] {
+            assert!(is_system(u32::from_be_bytes(*word)), "{word:?}");
+        }
+        for word in [b"quia", b"quit", b"\0\0\0\0"] {
+            assert!(!is_system(u32::from_be_bytes(*word)), "{word:?}");
+        }
+        assert_eq!(reason(), None, "no event is being handled");
     }
 
     /// `unsafe` разрешают себе только два модуля.

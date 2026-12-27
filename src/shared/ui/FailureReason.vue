@@ -7,6 +7,7 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import { describeFailure } from "../lib/connection-failure";
+import { attemptLines } from "../lib/login-advice";
 
 const { error, title = undefined } = defineProps<{
   /** Ошибка бэкенда или интерфейса как есть. */
@@ -22,6 +23,9 @@ const failure = computed(() => describeFailure(error));
   <div class="failure-reason" role="alert">
     <strong>{{ failure.coded ? t(failure.key, failure.params) : (title ?? t("connect.failure.other")) }}</strong>
     <span v-if="failure.coded && failure.target">{{ t("connect.failure.via", { target: failure.target, server: failure.params.server }) }}</span>
+    <template v-if="failure.coded && failure.login">
+      <span v-for="line in attemptLines(failure.login)" :key="line" data-shell="failure-login">{{ line }}</span>
+    </template>
     <template v-if="failure.detail">
       <span class="caption">{{ t("connect.failure.detail") }}</span>
       <code class="detail" data-shell="failure-detail">{{ failure.detail }}</code>

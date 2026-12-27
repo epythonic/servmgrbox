@@ -7,6 +7,7 @@ import type { TunnelFailure, TunnelReason } from "../api/models";
 import { i18n } from "../i18n";
 import { describeFailure } from "./connection-failure";
 import { errorText } from "./error-text";
+import { attemptLines } from "./login-advice";
 
 const reasons: ReadonlySet<string> = new Set<TunnelReason>([
   "empty", "badPort", "badHost", "notLoopback", "portBusy", "portForbidden", "addressUnknown", "notListening",
@@ -35,7 +36,8 @@ export function tunnelFailureText({ reason, target, detail, connection }: Tunnel
   const failure = describeFailure({ kind: "connectionFailed", ...connection });
   if (!failure.coded) return { title: t("tunnels.failure.connection"), detail: failure.detail };
   const via = failure.target ? ` ${t("connect.failure.via", { target: failure.target, server: failure.params.server })}` : "";
-  return { title: `${t(failure.key, failure.params)}${via}`, detail: failure.detail };
+  const login = failure.login ? `. ${attemptLines(failure.login).join(" ")}` : "";
+  return { title: `${t(failure.key, failure.params)}${login}${via}`, detail: failure.detail };
 }
 
 /** Называет любую ошибку команды туннеля. */

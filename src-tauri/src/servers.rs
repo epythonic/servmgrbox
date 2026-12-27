@@ -6,16 +6,17 @@
 //! закрывает, а называет серверы, у которых их надо закрыть.
 
 use crate::host_name::{self, HostProblem};
+use crate::inventory::{records, visits};
 use crate::models::{
-    AuthMethod, SecretChange, ServerDeleteResult, ServerDraft, ServerProfile, ServerSaveResult,
-    SummaryAddress,
+    AuthMethod, SecretChange, ServerCard, ServerDeleteResult, ServerDraft, ServerProfile,
+    ServerSaveResult, SummaryAddress,
 };
 use crate::server_failure::{ServerFailure, ServerField, ServerReason};
 use crate::server_summaries;
 use crate::ssh;
 use crate::ssh_agent;
 use crate::storage::{server_by_id, server_list, Store};
-use chrono::Utc;
+use chrono::{Local, NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -23,8 +24,11 @@ use std::net::Ipv6Addr;
 /// Самые длинные заметки, в байтах.
 const NOTES_LIMIT: usize = 100_000;
 
+/// Самое длинное поле карточки, в знаках: предостережение стоит над каждым разделом.
+const CARD_LIMIT: usize = 500;
+
 /// Отказ базы: в списке осталось то, что было.
-fn not_written(error: rusqlite::Error) -> String {
+pub(crate) fn not_written(error: rusqlite::Error) -> String {
     ServerFailure::new(ServerReason::NotWritten, error).into_error()
 }
 
@@ -38,7 +42,7 @@ fn required(value: &str, field: ServerField) -> Result<String, ServerFailure> {
 
 /// Адрес сервера. Кроме обычных бывают адреса IPv6 с названием сетевой карты
 /// (`fe80::1%en0`): без него к соседу по сети не подключиться.
-fn address(value: &str) -> Result<String, ServerFailure> {
+pub(crate) fn address(value: &str) -> Result<String, ServerFailure> {
     let value = value.trim();
     let is_scoped = value.split_once('%').is_some_and(|(address, scope)| {
         address.parse::<Ipv6Addr>().is_ok()
@@ -68,6 +72,36 @@ fn optional(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Карточка без лишних пробелов или отказ, который называет поле. `today` —
+/// нынешний день по календарю этого компьютера.
+fn card(draft: &ServerCard, today: NaiveDate) -> Result<ServerCard, ServerFailure> {
+    let text = |value: &str, field| match value.trim() {
+        value if value.chars().count() > CARD_LIMIT => {
+            Err(ServerFailure::field(ServerReason::TooLong, field))
+        }
+        value => Ok(value.to_string()),
+    };
+    let checked_on = draft.backup_checked_on.trim();
+    if !checked_on.is_empty() {
+        let failure = |reason| ServerFailure::field(reason, ServerField::BackupCheckedOn);
+        let day = NaiveDate::parse_from_str(checked_on, "%Y-%m-%d")
+            // `%Y` принимает и короткую запись, а в базе она должна быть одна.
+            .ok()
+            .filter(|day| day.to_string() == checked_on)
+            .ok_or_else(|| failure(ServerReason::BadDate))?;
+        if day > today {
+            return Err(failure(ServerReason::FutureDate));
+        }
+    }
+    Ok(ServerCard {
+        responsible: text(&draft.responsible, ServerField::Responsible)?,
+        hosting: text(&draft.hosting, ServerField::Hosting)?,
+        backup_place: text(&draft.backup_place, ServerField::BackupPlace)?,
+        backup_checked_on: checked_on.to_string(),
+        caution: text(&draft.caution, ServerField::Caution)?,
+    })
+}
+
 /// Проверяет, что путь через промежуточные серверы кончается и не возвращается к
 /// этому же серверу.
 fn check_jump(servers: &[ServerProfile], profile: &ServerProfile) -> Result<(), ServerFailure> {
@@ -89,7 +123,12 @@ fn check_jump(servers: &[ServerProfile], profile: &ServerProfile) -> Result<(), 
 }
 
 /// Сервер, каким он станет после сохранения, или отказ, который называет поле.
-fn check(draft: &ServerDraft, servers: &[ServerProfile]) -> Result<ServerProfile, ServerFailure> {
+/// `today` — самый поздний день, которым могли проверить копии.
+pub(crate) fn check(
+    draft: &ServerDraft,
+    servers: &[ServerProfile],
+    today: NaiveDate,
+) -> Result<ServerProfile, ServerFailure> {
     let existing = servers.iter().find(|server| server.id == draft.id);
     if existing.is_none() && !draft.is_new {
         return Err(ServerFailure::new(ServerReason::Gone, ""));
@@ -146,6 +185,7 @@ fn check(draft: &ServerDraft, servers: &[ServerProfile]) -> Result<ServerProfile
             .filter(|tag| !tag.is_empty())
             .collect(),
         notes: draft.notes.clone(),
+        card: card(&draft.card, today)?,
         favorite: draft.favorite,
         created_at: existing.map_or_else(|| now.clone(), |server| server.created_at.clone()),
         updated_at: now,
@@ -173,7 +213,7 @@ fn routed_through(servers: &[ServerProfile], server_id: &str) -> Vec<String> {
 }
 
 /// Серверы, соединения которых сохранение сделает неверными. Имя, группа, метки,
-/// заметки и пароль sudo ничего не закрывают; секрет другого способа входа — тоже.
+/// заметки, карточка и пароль sudo ничего не закрывают; секрет другого способа входа — тоже.
 fn affected(draft: &ServerDraft, next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
     let Some(old) = servers.iter().find(|server| server.id == next.id) else {
         return Vec::new();
@@ -203,11 +243,18 @@ fn moved(next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
     routed_through(servers, &next.id)
 }
 
+/// Забывает собранное на этих серверах: за их адресом может быть другая машина.
+fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite::Result<()> {
+    server_summaries::forget(connection, server_ids)?;
+    records::forget(connection, server_ids)
+}
+
 /// Какие серверы останутся без соединений, если сохранить этот черновик. Ничего
 /// не меняет; черновик с ошибкой отклоняется так же, как при сохранении.
 pub(crate) fn save_effect(store: &Store, draft: &ServerDraft) -> Result<Vec<String>, String> {
     let servers = store.list_servers()?;
-    let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
+    let next =
+        check(draft, &servers, Local::now().date_naive()).map_err(ServerFailure::into_error)?;
     Ok(affected(draft, &next, &servers))
 }
 
@@ -222,9 +269,13 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(not_written)?;
     let servers = server_list(&transaction)?;
-    let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
+    let next =
+        check(draft, &servers, Local::now().date_naive()).map_err(ServerFailure::into_error)?;
     write(&transaction, &next).map_err(not_written)?;
-    server_summaries::forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
+    forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
+    // Данные для входа другие, и прежний отказ сервера о них ничего не говорит.
+    let invalidated_server_ids = affected(draft, &next, &servers);
+    visits::forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
     let server = server_by_id(&transaction, &next.id)?
         .ok_or_else(|| ServerFailure::new(ServerReason::Gone, "").into_error())?;
 
@@ -242,13 +293,13 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
     }
     Ok(ServerSaveResult {
         server,
-        invalidated_server_ids: affected(draft, &next, &servers),
+        invalidated_server_ids,
     })
 }
 
-/// Пишет профиль и заметки. Время последнего подключения у известного сервера не
+/// Пишет профиль, карточку и заметки. Время последнего подключения у известного сервера не
 /// трогает: оно могло измениться, пока форма была открыта.
-fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()> {
+pub(crate) fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()> {
     let auth_method = match server.auth_method {
         AuthMethod::Password => "password",
         AuthMethod::PrivateKey => "privateKey",
@@ -258,8 +309,10 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
         "INSERT INTO servers
             (id, name, host, username, port, auth_method, key_path, group_name,
              tags_json, favorite, created_at, updated_at, jump_host_id,
-             agent_key, agent_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             agent_key, agent_path,
+             responsible, hosting, backup_place, backup_checked_on, caution)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                 ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             host = excluded.host,
@@ -273,6 +326,11 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
             jump_host_id = excluded.jump_host_id,
             agent_key = excluded.agent_key,
             agent_path = excluded.agent_path,
+            responsible = excluded.responsible,
+            hosting = excluded.hosting,
+            backup_place = excluded.backup_place,
+            backup_checked_on = excluded.backup_checked_on,
+            caution = excluded.caution,
             updated_at = excluded.updated_at",
         params![
             server.id,
@@ -290,6 +348,11 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
             server.jump_host_id,
             server.agent_key,
             server.agent_path,
+            server.card.responsible,
+            server.card.hosting,
+            server.card.backup_place,
+            server.card.backup_checked_on,
+            server.card.caution,
         ],
     )?;
     connection.execute(
@@ -302,12 +365,13 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
 
 /// Удаляет сервер. Мастер-пароль не нужен: при запертом хранилище секреты сотрёт
 /// следующее отпирание. Те, кто ходил через этот сервер, станут подключаться
-/// напрямую, и прежние сводки о них больше не верны.
+/// напрямую, и собранное о них больше не верно.
 pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResult, String> {
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(not_written)?;
     let invalidated_server_ids = routed_through(&server_list(&transaction)?, server_id);
-    server_summaries::forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
+    forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
+    visits::forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
     transaction
         .execute("DELETE FROM servers WHERE id = ?1", [server_id])
         .map_err(not_written)?;
@@ -379,6 +443,89 @@ mod tests {
             (ServerReason::Gone, None)
         );
         assert!(temp.store.list_servers().unwrap().is_empty());
+    }
+
+    /// Карточка сохраняется без лишних пробелов и с любым числом пустых полей.
+    #[test]
+    fn a_card_is_kept() {
+        let temp = TempStore::new();
+        let mut draft = draft("web");
+        draft.card = ServerCard {
+            responsible: " Анна ".to_string(),
+            ..ServerCard::default()
+        };
+        save(&temp.store, &draft).unwrap();
+        let kept = || temp.store.get_server(&draft.id).unwrap().card;
+        let only_name = ServerCard {
+            responsible: "Анна".to_string(),
+            ..ServerCard::default()
+        };
+        assert_eq!(kept(), only_name);
+        let full = ServerCard {
+            responsible: "Анна".to_string(),
+            hosting: "Hetzner, до марта".to_string(),
+            backup_place: "S3 acme-backup".to_string(),
+            backup_checked_on: "2026-02-28".to_string(),
+            caution: "Базу не перезапускать\nбез звонка".to_string(),
+        };
+        let mut next = draft.clone();
+        next.is_new = false;
+        next.card = full.clone();
+        save(&temp.store, &next).unwrap();
+        assert_eq!(kept(), full);
+    }
+
+    /// День проверки копий — настоящий и не позже сегодняшнего, а длинный текст
+    /// отклонён со своим полем.
+    #[test]
+    fn a_wrong_card_is_named() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let on = |day: &str| ServerCard {
+            backup_checked_on: day.to_string(),
+            ..ServerCard::default()
+        };
+        for day in ["", "2026-12-27", "2024-02-29"] {
+            assert_eq!(card(&on(day), today).unwrap(), on(day), "{day}");
+        }
+        for (day, reason) in [
+            ("2026-12-28", ServerReason::FutureDate),
+            ("2025-02-29", ServerReason::BadDate),
+            ("27.12.2026", ServerReason::BadDate),
+            ("2026-1-5", ServerReason::BadDate),
+        ] {
+            let failure = card(&on(day), today).unwrap_err();
+            assert_eq!(
+                (failure.reason, failure.field),
+                (reason, Some(ServerField::BackupCheckedOn)),
+                "{day}"
+            );
+        }
+        let long = |size| ServerCard {
+            caution: "я".repeat(size),
+            ..ServerCard::default()
+        };
+        assert!(card(&long(CARD_LIMIT), today).is_ok());
+        let failure = card(&long(CARD_LIMIT + 1), today).unwrap_err();
+        assert_eq!(
+            (failure.reason, failure.field),
+            (ServerReason::TooLong, Some(ServerField::Caution))
+        );
+    }
+
+    /// Отклонённая карточка не меняет сохранённого сервера.
+    #[test]
+    fn a_refused_card_leaves_the_server() {
+        let temp = TempStore::new();
+        let mut draft = draft("web");
+        save(&temp.store, &draft).unwrap();
+        draft.is_new = false;
+        draft.name = "renamed".to_string();
+        draft.card.backup_checked_on = "9999-01-01".to_string();
+        assert_eq!(
+            refusal(&save(&temp.store, &draft).unwrap_err()),
+            Some((ServerReason::FutureDate, Some(ServerField::BackupCheckedOn)))
+        );
+        assert_eq!(temp.store.get_server(&draft.id).unwrap().name, "web");
     }
 
     /// Адрес IPv6 с сетевой картой остаётся как есть, скобки снимаются.
@@ -499,6 +646,7 @@ mod tests {
         gate.is_new = false;
         gate.name = "other name".to_string();
         gate.notes = "other notes".to_string();
+        gate.card.caution = "do not restart".to_string();
         gate.secrets = server(json!({ "sudoPassword": "root", "password": "unused" })).secrets;
         assert!(save_effect(&temp.store, &gate).unwrap().is_empty());
         let saved = save(&temp.store, &gate).unwrap();

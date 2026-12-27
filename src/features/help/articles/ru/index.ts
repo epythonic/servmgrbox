@@ -4,6 +4,7 @@ import { start } from "./start";
 import { connection } from "./connection";
 import { vault } from "./vault";
 import { root } from "./root";
+import { inventory } from "./inventory";
 import { problems } from "./problems";
 import { operations } from "./operations";
 import { shortcuts } from "./shortcuts";
@@ -36,6 +37,7 @@ export const articles: Articles = {
   connection,
   vault,
   root,
+  inventory,
   problems,
   operations,
   shortcuts,
