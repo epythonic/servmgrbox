@@ -2396,6 +2396,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let data_dir = app.path().app_local_data_dir()?;
             // Окно открывается и без данных: в нём интерфейс объясняет, что

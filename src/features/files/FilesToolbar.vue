@@ -9,7 +9,8 @@ import { useI18n } from "vue-i18n";
 import { parentOf, partsOf } from "@/shared/lib/remote-path";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
-import PopupMenu, { type MenuItem } from "@/shared/ui/PopupMenu.vue";
+import type { MenuItem } from "@/shared/ui/MenuList.vue";
+import PopupMenu from "@/shared/ui/PopupMenu.vue";
 import SearchField from "@/shared/ui/SearchField.vue";
 
 /** Сколько ждать после набора, прежде чем искать: поиск читает папку на сервере. */

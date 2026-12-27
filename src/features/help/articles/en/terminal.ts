@@ -7,7 +7,9 @@ export const terminal: SectionArticle = {
     list(
       "The tab keeps working when you go to another section or server or collapse the panel. The name of the server is written on it.",
       "The scrollback keeps up to 10,000 lines.",
-      "Ctrl+C always goes to the program. Copy and paste with Cmd on macOS, and with Ctrl+Shift on Linux and Windows.",
+      "Ctrl+C always goes to the program. Copy and paste with Cmd on macOS (Cmd+C, Cmd+V), and with Ctrl+Shift on Linux and Windows.",
+      "A right click opens a menu: {=terminal.menu.copy}, {=terminal.menu.paste}, {=terminal.menu.selectAll}, {=terminal.clear}.",
+      "In a program that takes the mouse itself (`htop`, `tmux`, `vim`), select text with a key held down: Option on macOS, Shift on Linux and Windows. Such a program does not get the right click.",
     ),
   ],
   changes: [text("The terminal itself changes nothing. The commands that you run in it do: the app does not check them and asks for no confirmation.")],

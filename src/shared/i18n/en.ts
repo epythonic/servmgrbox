@@ -2886,6 +2886,17 @@ export const en: Messages = {
       confirm: "Paste",
       cancel: "Do not paste",
     },
+    menu: {
+      label: "Terminal actions",
+      copy: "Copy",
+      paste: "Paste",
+      selectAll: "Select all",
+      nothingSelected: "Nothing is selected",
+    },
+    clipboard: {
+      copy: "Could not copy: the system did not let the app write to the clipboard.",
+      paste: "Could not paste: the clipboard holds no text, or the system did not let the app read it.",
+    },
     failure: {
       refused: "The server refused a terminal.",
       notStarted: "The shell did not start on the server.",

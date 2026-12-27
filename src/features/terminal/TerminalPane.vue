@@ -6,12 +6,14 @@
 <script setup lang="ts">
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
-import { computed, nextTick, onBeforeUnmount, onMounted, useTemplateRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { readClipboard, writeClipboard } from "@/shared/api/clipboard";
 import type { ServerProfile } from "@/shared/api/models";
 import { platform } from "@/shared/api/window";
 import AppButton from "@/shared/ui/AppButton.vue";
 import FailureReason from "@/shared/ui/FailureReason.vue";
+import MenuList, { type MenuItem } from "@/shared/ui/MenuList.vue";
 import { connectionFailureOf } from "@/shared/lib/connection-failure";
 import { describeTerminalFailure } from "@/shared/lib/terminal-failure";
 import { confirmAction } from "@/shared/ui/confirm";
@@ -40,7 +42,8 @@ const leaveProgram = "\u001b[?1049l";
 /** Мягкий сброс и отдельно мышь: её он не выключает, и щелчки уходили бы новой оболочке знаками. */
 const softReset = "\u001b[!p\u001b[?1000l\u001b[?1006l\r\n";
 
-const screen = new Terminal({ cursorBlink: true, fontFamily: "'IBM Plex Mono', 'SFMono-Regular', monospace", fontSize: 14, scrollback: 10_000, theme });
+// Когда мышь занята программой, выделяют с Option на macOS и с Shift в других системах; первое xterm само не включает.
+const screen = new Terminal({ cursorBlink: true, fontFamily: "'IBM Plex Mono', 'SFMono-Regular', monospace", fontSize: 14, macOptionClickForcesSelection: true, scrollback: 10_000, theme });
 const fitting = new FitAddon();
 screen.loadAddon(fitting);
 
@@ -68,9 +71,19 @@ function relaunch(): void {
   screen.focus();
 }
 
+/** Что не удалось сделать с буфером обмена; `null` после следующей удачи. */
+const clipboardFailure = ref<"copy" | "paste" | null>(null);
+
+/** Кладёт выделенное в буфер. Без выделения прежнее содержимое буфера не трогает. */
+async function copySelection(): Promise<void> {
+  if (!screen.hasSelection()) return;
+  clipboardFailure.value = await writeClipboard(screen.getSelection()).then(() => null, () => "copy" as const);
+}
+
 /** Вставляет текст; о нескольких строках сначала спрашивает, если программа выполнила бы их сразу. */
 async function paste(text: string): Promise<void> {
   if (!text) return;
+  clipboardFailure.value = null;
   const question = pasteQuestion(text, screen.modes.bracketedPasteMode);
   if (!question || await confirmAction(question)) screen.paste(text);
   screen.focus();
@@ -83,6 +96,66 @@ function onPaste(event: ClipboardEvent): void {
   void paste(event.clipboardData?.getData("text") ?? "");
 }
 
+/** На macOS выделенное копирует окно, а не приложение: прежняя неудача после этого не важна. */
+function onCopy(): void {
+  if (screen.hasSelection()) clipboardFailure.value = null;
+}
+
+/** Вставка из меню: текст читает приложение, дальше путь тот же, что у клавиш. */
+async function pasteFromClipboard(): Promise<void> {
+  const text = await readClipboard().catch(() => null);
+  if (text === null) clipboardFailure.value = "paste";
+  else await paste(text);
+}
+
+/** Действие меню терминала. */
+type MenuAction = "copy" | "paste" | "selectAll" | "clear";
+/** Открытое меню: его место и пункты на миг щелчка. */
+const menu = ref<{ left: number; top: number; items: MenuItem<MenuAction>[] } | null>(null);
+
+/** Пункты меню. Выделение живёт внутри xterm, поэтому они собираются при каждом открытии. */
+function menuItems(): MenuItem<MenuAction>[] {
+  const modifier = platform === "macos" ? "⌘" : "Ctrl+Shift+";
+  return [
+    { id: "copy", label: t("terminal.menu.copy"), keys: `${modifier}C`, unavailable: screen.hasSelection() ? undefined : t("terminal.menu.nothingSelected") },
+    { id: "paste", label: t("terminal.menu.paste"), keys: `${modifier}V`, unavailable: view.value?.state === "open" ? undefined : t("terminal.notOpened") },
+    { id: "selectAll", label: t("terminal.menu.selectAll") },
+    { id: "clear", label: t("terminal.clear") },
+  ];
+}
+
+/**
+ * Правая кнопка принадлежит меню. Без этого xterm снял бы или заменил
+ * выделение, а программа с мышью получила бы щелчок. На macOS правый щелчок —
+ * ещё и левый с Ctrl.
+ */
+function onMouseDown(event: MouseEvent): void {
+  if (event.button !== 2 && !(platform === "macos" && event.button === 0 && event.ctrlKey)) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+/** Открывает меню у курсора. */
+function onContextMenu(event: MouseEvent): void {
+  event.preventDefault();
+  event.stopPropagation();
+  menu.value = { left: event.clientX, top: event.clientY, items: menuItems() };
+}
+
+/** Убирает меню; `refocus` — ввод снова идёт в терминал. */
+function closeMenu(refocus: boolean): void {
+  menu.value = null;
+  if (refocus) screen.focus();
+}
+
+/** Выполняет выбранный пункт меню. */
+function runMenu(action: MenuAction): void {
+  if (action === "copy") void copySelection();
+  else if (action === "paste") void pasteFromClipboard();
+  else if (action === "selectAll") screen.selectAll();
+  else screen.clear();
+}
+
 /**
  * Копирование и вставка на Linux и Windows: Ctrl+C и Ctrl+V принадлежат
  * программе. На macOS их делает само окно по Cmd+C и Cmd+V. `false` — xterm
@@ -93,7 +166,7 @@ function onKey(event: KeyboardEvent): boolean {
   if (event.code === "KeyV") return false;
   if (event.code !== "KeyC") return true;
   event.preventDefault();
-  if (event.type === "keydown" && screen.hasSelection()) void navigator.clipboard.writeText(screen.getSelection()).catch(() => undefined);
+  if (event.type === "keydown") void copySelection();
   return false;
 }
 
@@ -119,6 +192,7 @@ onBeforeUnmount(() => {
   screen.dispose();
 });
 watch(() => visible, async (shown) => {
+  menu.value = null;
   if (!shown) return;
   await nextTick();
   fit();
@@ -145,6 +219,8 @@ const again = computed(() => (view.value?.state === "ended" || view.value?.state
     <div class="head">
       <span v-if="server" class="where" :title="`${server.username}@${server.host}`"><strong :class="{ foreign }">{{ server.name }}</strong> <span class="address">{{ server.username }}@{{ server.host }}</span></span>
       <span v-if="view?.state === 'opening' || view?.state === 'new'" class="muted" role="status">{{ t("terminal.opening") }}</span>
+      <!-- Здесь, а не строкой ниже: от перемены размера xterm сбросил бы выделение, которое не удалось скопировать. -->
+      <span v-if="clipboardFailure" class="failure" role="alert" :title="t(`terminal.clipboard.${clipboardFailure}`)" data-terminal="clipboard-failed">{{ t(`terminal.clipboard.${clipboardFailure}`) }}</span>
       <span class="space" />
       <AppButton variant="quiet" icon="trash" :label="t('terminal.clear')" data-terminal="clear" @click="screen.clear()" />
     </div>
@@ -157,7 +233,8 @@ const again = computed(() => (view.value?.state === "ended" || view.value?.state
       </div>
       <AppButton v-if="again" icon="restart" data-terminal="again" @click="relaunch">{{ view?.command === null ? t("terminal.newShell") : t("terminal.again") }}</AppButton>
     </div>
-    <div ref="host" class="screen" data-terminal="screen" @paste.capture="onPaste" />
+    <div ref="host" class="screen" data-terminal="screen" @paste.capture="onPaste" @copy="onCopy" @mousedown.capture="onMouseDown" @contextmenu.capture="onContextMenu" />
+    <MenuList v-if="menu" :key="`${menu.left}:${menu.top}`" :items="menu.items" :label="t('terminal.menu.label')" :left="menu.left" :top="menu.top" data-terminal="menu" @close="closeMenu" @select="runMenu" />
   </div>
 </template>
 
@@ -184,7 +261,16 @@ const again = computed(() => (view.value?.state === "ended" || view.value?.state
     font-size: 13px;
   }
 
-  .where {
+  .failure {
+    flex: 0 1 auto;
+    min-width: 0;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: var(--warn-soft);
+  }
+
+  .where,
+  .failure {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

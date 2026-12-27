@@ -39,6 +39,8 @@
     system: "X11; Linux x86_64",
     /** Занимает ли окно весь экран. */
     fullscreen: false,
+    /** Буфер обмена; `refused` — система не даёт ни читать, ни писать. */
+    clipboard: { text: "", refused: false },
     /** Команды, для которых нет обработчика: сценарий считает это ошибкой. */
     unmocked: [],
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
@@ -1339,6 +1341,12 @@
       if (command === "plugin:dialog|open" && fake.picked) return fake.picked;
       if (command === "plugin:dialog|save") return fake.saveTarget;
       if (command === "plugin:window|is_fullscreen") return fake.fullscreen;
+      if (command.startsWith("plugin:clipboard-manager|")) {
+        if (fake.clipboard.refused) throw "the clipboard is not available";
+        if (command.endsWith("|read_text")) return fake.clipboard.text;
+        fake.clipboard.text = args.text;
+        return null;
+      }
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;
       // Ответ приходит не в том же тике, что и вызов: так сценарий видит операцию в строке, как при настоящем бэкенде.

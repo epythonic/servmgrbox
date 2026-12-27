@@ -629,6 +629,38 @@
   }
 
   /** Открывает интерфейс в отдельном кадре с заданным начальным состоянием. */
+  /** Мышь в терминале кадра: выделение слова, правый щелчок и пункты меню. */
+  const terminalMouse = (page) => {
+    const item = (id) => `[data-terminal="menu"] [data-menu-item="${id}"]`;
+    /** Строка терминала и точка на её первых буквах. */
+    const aim = (line) => {
+      const row = [...page.find(".xterm-rows").children].find((one) => one.textContent.startsWith(line));
+      const { left, top, height } = row.getBoundingClientRect();
+      return { row, at: { bubbles: true, cancelable: true, clientX: left + 12, clientY: top + height / 2, view: page.window } };
+    };
+    return {
+      item,
+      /** Причина, по которой пункт недоступен; пусто у доступного. */
+      reason: (id) => page.text(`${item(id)} small`),
+      /** Сколько частей выделения нарисовано. */
+      selected: () => page.count(".xterm-selection > div"),
+      /** Выделяет первое слово строки двойным щелчком. */
+      select: async (line, init = {}) => {
+        const { row, at } = aim(line);
+        row.dispatchEvent(new page.window.MouseEvent("mousedown", { ...at, detail: 2, buttons: 1, ...init }));
+        row.dispatchEvent(new page.window.MouseEvent("mouseup", { ...at, detail: 2, ...init }));
+        await pause();
+      },
+      /** Правый щелчок, как его присылает система; `init` меняет нажатие. */
+      rightClick: async (line, init = { button: 2, buttons: 2 }) => {
+        const { row, at } = aim(line);
+        row.dispatchEvent(new page.window.PointerEvent("pointerdown", { ...at, ...init }));
+        row.dispatchEvent(new page.window.MouseEvent("mousedown", { ...at, ...init }));
+        row.dispatchEvent(new page.window.MouseEvent("contextmenu", { ...at, ...init }));
+        await pause();
+      },
+    };
+  };
   const openFrame = async (seed, readySelector) => {
     const frame = document.createElement("iframe");
     frame.src = `${location.pathname}?seed=${seed}`;
@@ -5050,6 +5082,65 @@
     await paste("a\nb");
     check("dock: a program that knows a paste gets it as it is", typed().includes("\u001b[200~a") && page.count(shell("confirm")) === 0, JSON.stringify(typed()));
 
+    // Буфер обмена: меню по правому щелчку, клавиши, отказ системы, программа с мышью.
+    const { select, rightClick, item, reason, selected } = terminalMouse(page);
+    const clipboard = server.clipboard;
+    const failure = () => page.text(pane("terminal", "clipboard-failed"));
+    const clipboardCalls = () => server.calls.filter(({ command }) => command.startsWith("plugin:clipboard-manager|")).length;
+    await print("\u001b[?2004l");
+    await rightClick("first line");
+    check("dock: a right click opens the menu of the terminal", page.texts("[data-terminal=menu] [data-menu-item]").length === 4 && page.text(`${item("copy")} kbd`) === "Ctrl+Shift+C" && page.text(`${item("paste")} kbd`) === "Ctrl+Shift+V", page.text("[data-terminal=menu]"));
+    check("dock: without a selection the menu says why nothing can be copied", reason("copy") === "Nothing is selected" && page.attr(item("copy"), "aria-disabled") === "true" && selected() === 0, reason("copy"));
+    await page.click(item("copy"));
+    check("dock: and copies nothing", clipboardCalls() === 0 && page.count("[data-terminal=menu]") === 1);
+    await page.key("[data-terminal=menu]", "Escape");
+    check("dock: Escape closes the menu and the input goes to the terminal again", page.count("[data-terminal=menu]") === 0 && page.find(".xterm-helper-textarea").matches(":focus"));
+    await select("first line");
+    await rightClick("printed while hidden");
+    check("dock: a right click keeps the selection", selected() > 0 && reason("copy") === "", reason("copy"));
+    await page.click(item("copy"));
+    check("dock: the menu copies the selection and leaves it", clipboard.text === "first" && selected() > 0 && page.count("[data-terminal=menu]") === 0, clipboard.text);
+    clipboard.text = "";
+    const copyKeys = () => page.find(".xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key: "C", code: "KeyC", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    copyKeys(); await pause();
+    check("dock: Ctrl+Shift+C copies the same", clipboard.text === "first", clipboard.text);
+    clipboard.refused = true;
+    copyKeys(); await pause();
+    check("dock: a refused copy is told", failure().startsWith("Could not copy"), failure());
+    await rightClick("first line");
+    await page.click(item("paste"));
+    check("dock: a refused paste is told", failure().startsWith("Could not paste"), failure());
+    clipboard.refused = false;
+    let sent = typed().length;
+    clipboard.text = "uname -a";
+    await rightClick("first line");
+    await page.click(item("paste"));
+    check("dock: the menu pastes, and the failure is gone", typed().slice(sent) === "uname -a" && failure() === "", JSON.stringify(typed().slice(sent)));
+    sent = typed().length;
+    clipboard.text = "rm -r build\necho done\n";
+    await rightClick("first line");
+    await page.click(item("paste"));
+    check("dock: several lines pasted from the menu are shown before they run", page.text(shell("confirm")).includes("rm -r build") && typed().length === sent, page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    await rightClick("first line");
+    await page.click(item("selectAll"));
+    await rightClick("first line");
+    await page.click(item("copy"));
+    check("dock: everything can be selected from the menu", clipboard.text.includes("first line") && clipboard.text.includes("printed while hidden"), clipboard.text);
+    await print("\u001b[?1000h\u001b[?1006h");
+    sent = typed().length;
+    await rightClick("first line");
+    check("dock: a program with the mouse does not get the right click", page.count("[data-terminal=menu]") === 1 && typed().length === sent, JSON.stringify(typed().slice(sent)));
+    await page.key("[data-terminal=menu]", "Escape");
+    await select("printed while hidden", { altKey: true, shiftKey: true });
+    await rightClick("first line");
+    await page.click(item("copy"));
+    check("dock: with the key held down its text is selected and copied", clipboard.text === "printed" && typed().length === sent, `${clipboard.text} ${JSON.stringify(typed().slice(sent))}`);
+    await print("\u001b[?1000l\u001b[?1006l");
+    const calls = clipboardCalls();
+    await print("\u001b]52;c;c3RvbGVu\u0007\u001b]52;c;?\u0007");
+    check("dock: a program on the server cannot reach the clipboard", clipboardCalls() === calls && clipboard.text === "printed" && typed().length === sent, JSON.stringify(typed().slice(sent)));
+
     // Высота: стрелки, мышь, пределы, развернуть.
     const height = () => page.rect(shell("dock")).height;
     const before = height();
@@ -5096,6 +5187,9 @@
     server.emit("terminal-closed", { sessionId: session(), end: { kind: "lost", detail: "" } });
     await pause(100);
     check("dock: a lost connection is told and the text stays", page.text(pane("terminal", "end")).includes("connection to the server is lost") && page.text(".xterm-rows").includes("first line"), page.text(pane("terminal", "end")));
+    await rightClick("first line");
+    check("dock: a terminal that has ended says why nothing can be pasted", reason("paste") === "The terminal is not open.", reason("paste"));
+    await page.key("[data-terminal=menu]", "Escape");
     await page.click(pane("terminal", "again"));
     await until(() => server.argsOf("start_terminal").length === 3, "the new shell");
     await calm();
@@ -5929,7 +6023,32 @@
     dock.close();
   }
 
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  /** Меню терминала на macOS: свои клавиши и правый щелчок с Ctrl. */
+  async function macTerminalScenarios() {
+    const page = await openFrame("macos", '[data-server-open="s1"]');
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the server of the terminal");
+    await page.click('[data-section="terminal"]');
+    await until(() => page.fake.argsOf("start_terminal").length === 1 && page.count(".xterm-rows") === 1, "the terminal");
+    await until(() => page.fake.busy() === 0, "the backend to answer");
+    page.fake.emit("terminal-output", { sessionId: page.fake.argsOf("start_terminal")[0].request.sessionId, data: "alpha beta\r\n", size: 12 });
+    await pause(120);
+    const { select, rightClick, item, reason, selected } = terminalMouse(page);
+    await select("alpha");
+    await rightClick("alpha", { button: 0, buttons: 1, ctrlKey: true });
+    check("mac terminal: Ctrl and a click open the menu and keep the selection", selected() > 0 && reason("copy") === "" && page.count("[data-terminal=menu]") === 1);
+    check("mac terminal: the menu names the keys of the system", page.text(`${item("copy")} kbd`) === "⌘C" && page.text(`${item("paste")} kbd`) === "⌘V", page.text("[data-terminal=menu]"));
+    page.fake.clipboard.refused = true;
+    await page.click(item("copy"));
+    const failure = () => page.count('[data-terminal="clipboard-failed"]');
+    check("mac terminal: a refused copy is told and the selection stays", failure() === 1 && selected() > 0, `${failure()} ${selected()}`);
+    page.find(".xterm-helper-textarea").dispatchEvent(new Event("copy", { bubbles: true, cancelable: true }));
+    await pause();
+    check("mac terminal: the message goes after the window has copied", failure() === 0);
+    page.close();
+  }
+
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
