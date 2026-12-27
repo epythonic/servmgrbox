@@ -1,6 +1,6 @@
 /** Команды бэкенда о самом приложении: запуск, вкладки, настройки вида. */
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, HiddenProblem, ProblemLevel, SavedSummary, ServerSummary, StartupError, SummaryAddress, WorkspaceState } from "./models";
+import type { AppSettings, HiddenProblem, InventoryRecord, ProblemLevel, SavedSummary, ServerSummary, StartupError, SummaryAddress, WorkspaceState } from "./models";
 
 /**
  * Удалось ли приложению открыть свои данные. Вызывается первой: если вернулась
@@ -43,6 +43,11 @@ export function setHiddenProblem(serverId: string, problem: string, level: Probl
 /** Последнее известное о состоянии серверов. */
 export function getServerSummaries(): Promise<SavedSummary[]> {
   return invoke("get_server_summaries");
+}
+
+/** Опись всех серверов, какой её прочитали в последний раз. */
+export function getInventory(): Promise<InventoryRecord[]> {
+  return invoke("get_inventory");
 }
 
 /** Запоминает сводку. Если сервер уже на другом адресе, бэкенд её не записывает. */

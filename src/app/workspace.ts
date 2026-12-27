@@ -10,6 +10,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
+import { useInventory } from "@/features/inventory/store";
 import { useSummaries } from "@/features/problems/summaries";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
@@ -250,8 +251,9 @@ export const useWorkspace = defineStore("workspace", () => {
   function serverSaved(result: ServerSaveResult, created: boolean, wanted: boolean): void {
     servers.put(result.server);
     result.invalidatedServerIds.forEach(connectionClosed);
-    // Вместе с адресом бэкенд стёр и сводки, а каких серверов это коснулось, знает он.
+    // Вместе с адресом бэкенд стёр сводки и описи, а каких серверов это коснулось, знает он.
     void useSummaries().load();
+    void useInventory().load();
     if (wanted) connect(result.server.id);
     else if (created) openTab(result.server.id);
   }
@@ -261,6 +263,7 @@ export const useWorkspace = defineStore("workspace", () => {
     result.invalidatedServerIds.forEach(connectionClosed);
     servers.drop(serverId);
     void useSummaries().load();
+    void useInventory().load();
   }
 
   /** Закрывает вкладку вместе с подключением, терминалами и журналами сервера. `false` — вкладка осталась. */

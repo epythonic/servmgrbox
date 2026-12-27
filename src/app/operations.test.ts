@@ -21,6 +21,12 @@ describe("operation summary", () => {
     expect(showsInBar(refresh, 1000 + backgroundQuietMs)).toBe(true);
   });
 
+  it("never shows the inventory the app reads by itself", () => {
+    const inventory = operation("read_inventory_part", "read", 1000, true);
+    expect(showsInBar(inventory, 1000 + backgroundQuietMs)).toBe(false);
+    expect(showsInBar({ ...inventory, background: false }, 1000)).toBe(true);
+  });
+
   it("counts the action next to a background read as before", () => {
     const refresh = operation("get_overview", "read", 1000, true);
     const restart = operation("signal_process", "action", 900);

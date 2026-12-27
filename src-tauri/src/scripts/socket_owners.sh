@@ -6,7 +6,7 @@
 #
 # Часть owners: номер сокета, PID, группа процессов и имя программы через
 # табуляцию. Имя последним: в нём бывает что угодно. Порт, программа которого не
-# видна, в выводе отсутствует.
+# видна, в выводе отсутствует. Часть end — ответ дошёл целиком.
 #
 # Код выхода 0.
 mark=$1
@@ -40,4 +40,5 @@ ls -ln /proc/[0-9]*/fd 2>/dev/null | WAITING=$waiting awk '
   IFS= read -r name 2>/dev/null < "/proc/$pid/comm" || continue
   printf '%s\t%s\t%s\t%s\n' "$ino" "$pid" "$(group 2>/dev/null < "/proc/$pid/cgroup")" "$name"
 done
+printf '%s end\n' "$mark"
 exit 0

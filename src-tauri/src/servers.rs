@@ -6,6 +6,7 @@
 //! закрывает, а называет серверы, у которых их надо закрыть.
 
 use crate::host_name::{self, HostProblem};
+use crate::inventory::records;
 use crate::models::{
     AuthMethod, SecretChange, ServerCard, ServerDeleteResult, ServerDraft, ServerProfile,
     ServerSaveResult, SummaryAddress,
@@ -237,6 +238,12 @@ fn moved(next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
     routed_through(servers, &next.id)
 }
 
+/// Забывает собранное на этих серверах: за их адресом может быть другая машина.
+fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite::Result<()> {
+    server_summaries::forget(connection, server_ids)?;
+    records::forget(connection, server_ids)
+}
+
 /// Какие серверы останутся без соединений, если сохранить этот черновик. Ничего
 /// не меняет; черновик с ошибкой отклоняется так же, как при сохранении.
 pub(crate) fn save_effect(store: &Store, draft: &ServerDraft) -> Result<Vec<String>, String> {
@@ -258,7 +265,7 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
     let servers = server_list(&transaction)?;
     let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
     write(&transaction, &next).map_err(not_written)?;
-    server_summaries::forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
+    forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
     let server = server_by_id(&transaction, &next.id)?
         .ok_or_else(|| ServerFailure::new(ServerReason::Gone, "").into_error())?;
 
@@ -348,12 +355,12 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
 
 /// Удаляет сервер. Мастер-пароль не нужен: при запертом хранилище секреты сотрёт
 /// следующее отпирание. Те, кто ходил через этот сервер, станут подключаться
-/// напрямую, и прежние сводки о них больше не верны.
+/// напрямую, и собранное о них больше не верно.
 pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResult, String> {
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(not_written)?;
     let invalidated_server_ids = routed_through(&server_list(&transaction)?, server_id);
-    server_summaries::forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
+    forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
     transaction
         .execute("DELETE FROM servers WHERE id = ?1", [server_id])
         .map_err(not_written)?;

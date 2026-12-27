@@ -2,11 +2,14 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { useInventory } from "@/features/inventory/store";
 import { useServers } from "@/features/servers/store";
 import { capabilitiesOf } from "@/shared/api/sessions";
+import { useFormatters } from "@/shared/i18n/format";
 import { groupOf } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
+import type { InventoryHit } from "@/features/inventory/search";
 import { missingText } from "./missing";
 import { searchPalette, type PaletteEntry } from "./palette";
 import { useWorkspace } from "./workspace";
@@ -15,14 +18,19 @@ const emit = defineEmits<{ close: []; settings: []; help: [] }>();
 const { t } = useI18n();
 const workspace = useWorkspace();
 const servers = useServers();
+const inventory = useInventory();
+const format = useFormatters();
 const query = ref("");
 const listId = useId();
 const list = useTemplateRef("list");
 
 const groups = computed(() => {
   const current = workspace.activeServer;
-  return searchPalette(query.value, { servers: servers.list, current, capabilities: current ? capabilitiesOf(current.id) : null });
+  return searchPalette(query.value, { servers: servers.list, current, capabilities: current ? capabilitiesOf(current.id) : null, find: inventory.find });
 });
+
+/** У скольких серверов опись не полна: тогда «не нашлось» говорит не обо всех. */
+const unknown = computed(() => inventory.unknownAmong(servers.list));
 
 /** Можно ли выбрать строку. */
 function selectable(entry: PaletteEntry): boolean {
@@ -46,8 +54,20 @@ function label(entry: PaletteEntry): string {
   return entry.kind === "section" ? t(`sections.${entry.id}`) : t(`palette.${entry.id}`);
 }
 
-/** Пояснение справа: адрес, группа раздела или причина, по которой он недоступен. */
+/** Что совпало у сервера, найденного не по имени: первое совпадение, время сведений и число остальных. */
+function match([first, ...rest]: readonly InventoryHit[]): string {
+  if (!first) return "";
+  return [
+    `${t(`inventory.kind.${first.kind}`)} ${first.text}`,
+    first.detail,
+    first.readAt === null ? "" : t("inventory.asOf", { time: format.dateTime(first.readAt) }),
+    rest.length ? t("inventory.more", { count: rest.length }, rest.length) : "",
+  ].filter(Boolean).join(" · ");
+}
+
+/** Пояснение справа: адрес или то, что совпало, группа раздела или причина, по которой он недоступен. */
 function hint(entry: PaletteEntry): string {
+  if (entry.kind === "server" && entry.hits.length) return match(entry.hits);
   if (entry.kind === "server") return entry.server.id === workspace.activeId ? t("palette.current") : `${entry.server.username}@${entry.server.host}`;
   if (entry.kind === "app") return "";
   if (entry.missing) return missingText(entry.missing, workspace.activeId ? capabilitiesOf(workspace.activeId) : null);
@@ -103,7 +123,7 @@ async function onKeydown(event: KeyboardEvent): Promise<void> {
           <span class="hint">{{ hint(entry) }}</span>
         </div>
       </div>
-      <p v-if="!groups.length" class="empty" role="status">{{ t("palette.empty") }}</p>
+      <p v-if="!groups.length" class="empty" role="status">{{ t("palette.empty") }} <template v-if="unknown">{{ t("inventory.unknown", { count: unknown }, unknown) }}</template></p>
     </div>
     <div class="keys">{{ t("palette.hint") }}</div>
   </ModalDialog>

@@ -19,6 +19,7 @@ const STEPS: &[Step] = &[
     remember_summaries,
     add_agent_login,
     add_server_card,
+    remember_inventory,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -224,6 +225,25 @@ fn add_server_card(transaction: &Transaction) -> rusqlite::Result<()> {
          ALTER TABLE servers ADD COLUMN backup_place TEXT NOT NULL DEFAULT '';
          ALTER TABLE servers ADD COLUMN backup_checked_on TEXT NOT NULL DEFAULT '';
          ALTER TABLE servers ADD COLUMN caution TEXT NOT NULL DEFAULT '';",
+    )
+}
+
+/// Версия 8: опись серверов. Содержимое части — JSON: база по нему не ищет.
+/// `failed_at`, `gap` и `detail` говорят о последней неудаче после `read_at`.
+fn remember_inventory(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE server_inventory (
+            server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            part TEXT NOT NULL,
+            read_at INTEGER,
+            as_root INTEGER NOT NULL,
+            complete INTEGER NOT NULL,
+            content TEXT,
+            failed_at INTEGER,
+            gap TEXT,
+            detail TEXT NOT NULL,
+            PRIMARY KEY (server_id, part)
+         );",
     )
 }
 

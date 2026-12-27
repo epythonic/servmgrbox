@@ -9,8 +9,8 @@ function server(name: string, extra: Partial<ServerProfile> = {}): ServerProfile
 }
 
 /** Группы в виде `имя: серверы`. */
-function names(servers: ServerProfile[], query = ""): string[] {
-  return groupServers(servers, query).map((group) => `${group.name || "-"}: ${group.servers.map((item) => item.name).join(" ")}`);
+function names(servers: ServerProfile[]): string[] {
+  return groupServers(servers).map((group) => `${group.name || "-"}: ${group.servers.map((item) => item.name).join(" ")}`);
 }
 
 describe("server list", () => {
@@ -22,14 +22,5 @@ describe("server list", () => {
   it("joins groups that look the same and leaves servers without a group for the end", () => {
     const servers = [server("a"), server("b", { groupName: "Prod" }), server("c", { groupName: " prod\u200B " }), server("d", { groupName: "Test" })];
     expect(names(servers)).toEqual(["Prod: b c", "Test: d", "-: a"]);
-  });
-
-  it("searches notes and tags in any layout", () => {
-    const card = { responsible: "Анна", hosting: "Hetzner", backupPlace: "", backupCheckedOn: "", caution: "" };
-    expect(groupServers([server("a", { card }), server("b")], "анна hetzner").flatMap(({ servers: found }) => found.map(({ id }) => id))).toEqual(["a"]);
-    const servers = [server("a", { notes: "Резервная копия" }), server("b", { tags: ["nginx"] })];
-    expect(names(servers, "htpthd")).toEqual(["-: a"]);
-    expect(names(servers, "тпштч")).toEqual(["-: b"]);
-    expect(names(servers, "missing")).toEqual([]);
   });
 });

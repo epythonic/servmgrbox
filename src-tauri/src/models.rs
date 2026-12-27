@@ -1148,7 +1148,7 @@ pub struct ContainerExec {
 }
 
 /// Протокол открытого порта или соединения.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SocketProtocol {
     Tcp,
@@ -1215,7 +1215,7 @@ pub struct SocketCount {
 }
 
 /// Чем запущен контейнер.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ContainerEngine {
     Docker,
@@ -3752,4 +3752,153 @@ impl From<&ServerProfile> for SummaryAddress {
             jump_host_id: server.jump_host_id.clone(),
         }
     }
+}
+
+/// Часть описи сервера: каждая читается отдельно и помнит своё время.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InventoryPart {
+    System,
+    Containers,
+    Services,
+    Ports,
+    Sites,
+}
+
+/// Контейнер в описи. Переменных окружения и меток здесь нет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryContainer {
+    pub name: String,
+    pub image: String,
+    pub state: ContainerState,
+    /// Проект Compose, который создал контейнер.
+    pub project: Option<String>,
+    /// Имена сайтов из правил Traefik в его метках.
+    pub sites: Vec<String>,
+}
+
+/// Служба systemd в описи.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryService {
+    pub name: String,
+    pub active: ActiveState,
+    pub autostart: Option<Autostart>,
+}
+
+/// Открытый порт в описи. Чьё он, известно не всегда.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryPort {
+    pub port: u16,
+    pub protocol: SocketProtocol,
+    pub address: String,
+    pub program: Option<String>,
+    pub unit: Option<String>,
+    /// Порт держит контейнер.
+    pub engine: Option<ContainerEngine>,
+    /// Когда узнали программу, если это было раньше самого порта: её назвал root,
+    /// а последнее чтение шло без него.
+    pub program_read_at: Option<i64>,
+}
+
+/// Веб-сервер, настройки которого приложение умеет читать.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebServer {
+    Nginx,
+    Apache,
+}
+
+/// Имя сайта и чьи настройки его называют. Ведёт ли имя на этот сервер, не
+/// проверяется.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventorySite {
+    pub name: String,
+    pub server: WebServer,
+}
+
+/// Содержимое части описи; в этом же виде оно лежит в базе.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "part",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum InventoryContent {
+    System {
+        distro: Option<String>,
+        architecture: Option<String>,
+    },
+    /// `None` — на сервере нет ни Docker, ни Podman.
+    Containers {
+        items: Option<Vec<InventoryContainer>>,
+    },
+    /// `None` — на сервере нет systemd.
+    Services {
+        items: Option<Vec<InventoryService>>,
+    },
+    Ports {
+        items: Vec<InventoryPort>,
+    },
+    Sites {
+        items: Vec<InventorySite>,
+        /// Какие веб-серверы нашлись.
+        servers: Vec<WebServer>,
+        /// Сколько подключённых файлов настроек не открылось.
+        unread_files: u32,
+    },
+}
+
+impl InventoryContent {
+    /// Какая это часть.
+    pub fn part(&self) -> InventoryPart {
+        match self {
+            Self::System { .. } => InventoryPart::System,
+            Self::Containers { .. } => InventoryPart::Containers,
+            Self::Services { .. } => InventoryPart::Services,
+            Self::Ports { .. } => InventoryPart::Ports,
+            Self::Sites { .. } => InventoryPart::Sites,
+        }
+    }
+}
+
+/// Почему часть описи не прочитана.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InventoryGap {
+    /// Без root этого не видно, а сама опись от root не читает.
+    NeedsRoot,
+    PasswordMissing,
+    PasswordRejected,
+    /// Сервер не ответил или ответил не целиком; его слова рядом.
+    Failed,
+}
+
+/// Последняя неудача чтения части.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryFailure {
+    /// Миллисекунды по часам приложения.
+    pub at: i64,
+    pub gap: InventoryGap,
+    pub detail: String,
+}
+
+/// Часть описи сервера: последнее известное и последняя неудача после него.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryRecord {
+    pub server_id: String,
+    pub part: InventoryPart,
+    /// Когда прочитана, в миллисекундах по часам приложения; `None` — ни разу.
+    pub read_at: Option<i64>,
+    /// Прочитана от root по просьбе пользователя.
+    pub as_root: bool,
+    /// Уместилось и открылось всё.
+    pub complete: bool,
+    pub content: Option<InventoryContent>,
+    pub failure: Option<InventoryFailure>,
 }

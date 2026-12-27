@@ -32,6 +32,7 @@ mod file_transfer;
 mod firewall;
 mod firewall_failure;
 mod host_name;
+mod inventory;
 mod journal_access;
 mod kernel_address;
 mod key_failure;
@@ -69,6 +70,7 @@ mod server_path;
 mod server_summaries;
 mod servers;
 mod services;
+mod socket_items;
 mod sockets;
 mod ssh;
 mod ssh_agent;
@@ -80,6 +82,7 @@ mod terminal;
 mod terminal_failure;
 mod tunnel_failure;
 mod tunnels;
+mod unit_list;
 mod utf8_stream;
 mod wildcard;
 mod window_place;
@@ -1240,6 +1243,32 @@ fn save_server_summary(
         &server_id,
         &address,
         &summary,
+    )?)
+}
+
+/// Опись всех серверов, какой её прочитали в последний раз. К серверам не
+/// обращается.
+#[tauri::command]
+fn get_inventory(state: State<'_, AppState>) -> Result<Vec<InventoryRecord>, AppError> {
+    Ok(inventory::records::list(&state.store)?)
+}
+
+/// Читает и запоминает часть описи подключённого сервера. `as_root` ставит только
+/// просьба пользователя. `None` — сервер тем временем сменил адрес или удалён.
+#[tauri::command]
+fn read_inventory_part(
+    state: State<'_, AppState>,
+    server_id: String,
+    part: InventoryPart,
+    as_root: bool,
+    operation_id: Option<String>,
+) -> Result<Option<InventoryRecord>, AppError> {
+    Ok(inventory::read_part(
+        &state.store,
+        &server_id,
+        part,
+        as_root,
+        operation_id.as_deref(),
     )?)
 }
 
@@ -2571,6 +2600,8 @@ pub fn run() {
             set_hidden_problem,
             get_server_summaries,
             save_server_summary,
+            get_inventory,
+            read_inventory_part,
             get_outdated_programs,
             set_auto_updates,
             get_power_state,

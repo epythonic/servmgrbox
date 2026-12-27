@@ -13,7 +13,7 @@ export const start: Blocks = [
   ),
   text("On the first connection the app shows the fingerprint of the server key and asks whether to trust it. How to check it is explained in {@connection}. When you save the first password, the app asks you to think of a master password: see {@vault}."),
   heading("The card of a server"),
-  text("In the form of a server you can write down what the server itself will not tell: who is responsible for it, where it is rented, where the backups are and when they were checked. Every field is optional, nothing is sent to the server, and open connections stay open. The search in the server list looks through these fields too."),
+  text("In the form of a server you can write down what the server itself will not tell: who is responsible for it, where it is rented, where the backups are and when they were checked. Every field is optional, nothing is sent to the server, and open connections stay open. The search in the server list looks through these fields too, and through what the app has read on the servers themselves: see {@inventory}."),
   list(
     "{=servers.card.caution} is shown in the server list and over every section of the server, even when the terminal takes the whole place. It does not get in the way and forbids nothing.",
     "The app does not check whether the backups really exist: the card says what you wrote.",

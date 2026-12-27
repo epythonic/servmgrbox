@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
+import type { ServerProfile } from "@/shared/api/models";
 import { isConnected } from "@/shared/api/sessions";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
@@ -9,14 +10,18 @@ import StatusDot from "@/shared/ui/StatusDot.vue";
 import { groupServers } from "./grouping";
 import { useServers } from "./store";
 
-defineProps<{ openIds: readonly string[] }>();
-/** Место под сводку сервера: что в ней, решает каркас. */
-defineSlots<{ summary: (props: { serverId: string }) => unknown }>();
-const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string]; help: [] }>();
+const { openIds, find } = defineProps<{
+  openIds: readonly string[];
+  /** Подходит ли сервер запросу. Где искать, решает каркас: опись — другой раздел. */
+  find: (server: ServerProfile, query: string) => boolean;
+}>();
+/** Места под сводку сервера с тем, что совпало, и под слова о неполных сведениях: что в них, решает каркас. */
+defineSlots<{ summary: (props: { server: ServerProfile; query: string }) => unknown; unknown: () => unknown }>();
+const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string]; inventory: [serverId: string]; help: [] }>();
 const { t } = useI18n();
 const query = ref("");
 const servers = useServers();
-const groups = computed(() => groupServers(servers.list, query.value));
+const groups = computed(() => groupServers(query.value.trim() ? servers.list.filter((server) => find(server, query.value)) : servers.list));
 </script>
 
 <template>
@@ -37,7 +42,7 @@ const groups = computed(() => groupServers(servers.list, query.value));
         <AppIcon name="search" :size="16" />
         <input v-model="query" type="search" data-shell="server-search" autocomplete="off" spellcheck="false" :aria-label="t('servers.search')" :placeholder="t('servers.search')" />
       </label>
-      <p v-if="!groups.length" class="not-found" role="status">{{ t("servers.notFound", { query }) }}</p>
+      <p v-if="!groups.length" class="not-found" role="status" data-server-list="not-found">{{ t("servers.notFound", { query }) }} <slot name="unknown" /></p>
       <section v-for="group in groups" :key="group.name" class="group">
         <h2>{{ group.name || t("servers.ungrouped") }}</h2>
         <ul>
@@ -61,8 +66,9 @@ const groups = computed(() => groupServers(servers.list, query.value));
                 <AppIcon name="warning" :size="14" />
                 <span>{{ server.card.caution }}</span>
               </span>
-              <span :id="`server-summary-${server.id}`" class="summary"><slot name="summary" :server-id="server.id" /></span>
+              <span :id="`server-summary-${server.id}`" class="summary"><slot name="summary" :server="server" :query="query" /></span>
             </button>
+            <AppButton variant="quiet" icon="info" data-server-action="inventory" :label="t('servers.inventory', { name: server.name })" @click="emit('inventory', server.id)" />
             <AppButton variant="quiet" icon="edit" data-server-action="edit" :label="t('servers.edit', { name: server.name })" @click="servers.openForm('edit', server.id)" />
             <AppButton variant="quiet" icon="copy" data-server-action="duplicate" :label="t('servers.duplicate', { name: server.name })" @click="servers.openForm('copy', server.id)" />
             <AppButton variant="quiet" icon="trash" data-server-action="delete" :label="t('servers.delete', { name: server.name })" @click="emit('remove', server.id)" />

@@ -6,20 +6,11 @@
 //! они читаются отдельно и только когда нужны: каждый sudo остаётся в журнале
 //! сервера.
 
-mod parse;
-
 use crate::models::{RightsGap, SocketList, SocketOwners};
-use crate::script_output::{new_mark, sections};
-use crate::ssh::with_client;
+use crate::socket_items;
+use crate::ssh::{with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
-
-/// Скрипты раздела; те же файлы проверяют сценарии в `scripts/access/`.
-const LIST_SCRIPT: &str = include_str!("scripts/socket_list.sh");
-const OWNERS_SCRIPT: &str = include_str!("scripts/socket_owners.sh");
-/// Предел вывода. Соединения сложены на сервере, поэтому растёт он с числом
-/// открытых портов, а не соединений.
-const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+use crate::sudo::{root_gap, RootGap};
 
 /// Открытые порты и соединения вместе с программами, которые видны
 /// пользователю соединения.
@@ -29,13 +20,7 @@ pub fn list(
     operation_id: Option<&str>,
 ) -> Result<SocketList, String> {
     with_client(store, server_id, operation_id, |client, _| {
-        let mark = new_mark();
-        let output = client.exec_posix_script_bounded(
-            &format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}"),
-            &[&mark],
-            OUTPUT_LIMIT,
-        )?;
-        Ok(parse::list(&output, &mark))
+        socket_items::read(client, COMMAND_TIMEOUT)
     })
 }
 
@@ -58,19 +43,8 @@ pub fn owners(
             }
             None => {}
         }
-        let mark = new_mark();
-        let output = execute_privileged_posix_script_bounded(
-            client,
-            profile,
-            store,
-            OWNERS_SCRIPT,
-            &[&mark],
-            OUTPUT_LIMIT,
-        )?;
-        let parts = sections(&output, &mark);
-        let lines = parts.get("owners").map(Vec::as_slice).unwrap_or_default();
         Ok(SocketOwners::Read {
-            programs: parse::programs(lines),
+            programs: socket_items::owners_as_root(client, profile, store)?,
         })
     })
 }

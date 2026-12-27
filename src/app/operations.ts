@@ -63,8 +63,12 @@ export function useOperationTexts() {
  */
 export const backgroundQuietMs = 3000;
 
-/** Показывает ли строка операций эту операцию в момент `now`. */
+/**
+ * Показывает ли строка операций эту операцию в момент `now`. Опись приложение
+ * читает само, пользователь её не ждёт, а зависнуть ей не даёт её же срок.
+ */
 export function showsInBar(operation: Operation, now: number): boolean {
+  if (operation.background && operation.command === "read_inventory_part") return false;
   return !operation.background || now - (operation.startedAt ?? operation.createdAt) >= backgroundQuietMs;
 }
 

@@ -1,5 +1,5 @@
 //! Чтение контейнеров, образов, томов и сетей скриптом `container_items.sh` и
-//! разбор состояния контейнера. Этим пользуются «Контейнеры» и Compose.
+//! разбор состояния контейнера. Этим пользуются «Контейнеры», Compose и опись сервера.
 
 use crate::container_runtime;
 use crate::models::{Container, ContainerHealth, ContainerState, ServerProfile};
@@ -57,22 +57,67 @@ pub(crate) fn containers_without_root(
     runtime: &ContainerRuntime,
     patience: Duration,
 ) -> Result<(Vec<Container>, bool), String> {
+    let (output, mark) = read_without_root(client, runtime, "containers", patience)?;
+    let parts = sections(&output, &mark);
+    Ok((parse_containers(&parts), is_whole(&parts)))
+}
+
+/// Все контейнеры вместе с их метками, с правами среды: от root, только если она
+/// без него недоступна. Второе значение — уместились ли все.
+pub(crate) fn labeled_containers(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    patience: Duration,
+) -> Result<(Vec<(Container, Value)>, bool), String> {
+    let (output, mark) = if runtime.as_root {
+        read_items(client, profile, store, runtime, "labeled", "")?
+    } else {
+        read_without_root(client, runtime, "labeled", patience)?
+    };
+    let parts = sections(&output, &mark);
+    let mut labels: HashMap<_, _> = records(&parts, "states")
+        .into_iter()
+        .map(|mut state| (json_text(&state, "ID"), state["Labels"].take()))
+        .collect();
+    let containers = parse_containers(&parts)
+        .into_iter()
+        .map(|container| {
+            let own = labels.remove(&container.id).unwrap_or_default();
+            (container, own)
+        })
+        .collect();
+    Ok((containers, is_whole(&parts)))
+}
+
+/// Уместились ли в ответ все записи и их состояния.
+fn is_whole(parts: &HashMap<&str, Vec<&str>>) -> bool {
+    !parts.contains_key("cut") && records(parts, "items").len() <= ITEM_LIMIT
+}
+
+/// Читает записи одного раздела от пользователя соединения. Возвращает целый
+/// ответ и его метку.
+fn read_without_root(
+    client: &mut SshClient,
+    runtime: &ContainerRuntime,
+    section: &str,
+    patience: Duration,
+) -> Result<(String, String), String> {
     let mark = new_mark();
     let limit = (ITEM_LIMIT + 1).to_string();
     let room = STATES_LIMIT_BYTES.to_string();
     let output = container_runtime::run_script_without_root(
         client,
         ITEMS_SCRIPT,
-        &[&runtime.program, &mark, "containers", &limit, &room],
+        &[&runtime.program, &mark, section, &limit, &room],
         ITEMS_LIMIT_BYTES,
         patience,
     )?;
-    let parts = sections(&output, &mark);
-    if !parts.contains_key("end") {
+    if !sections(&output, &mark).contains_key("end") {
         return Err("The container runtime returned an incomplete resource response".to_string());
     }
-    let complete = !parts.contains_key("cut") && records(&parts, "items").len() <= ITEM_LIMIT;
-    Ok((parse_containers(&parts), complete))
+    Ok((output, mark))
 }
 
 /// Контейнер по имени или полному идентификатору; `None` — его нет.

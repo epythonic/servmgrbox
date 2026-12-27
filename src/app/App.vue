@@ -8,6 +8,9 @@ import { computed, onBeforeUnmount, nextTick, onMounted, ref, shallowRef, watch 
 import { useI18n } from "vue-i18n";
 import HelpPanel from "@/features/help/HelpPanel.vue";
 import { useHelp } from "@/features/help/store";
+import InventoryDialog from "@/features/inventory/InventoryDialog.vue";
+import InventoryHits from "@/features/inventory/InventoryHits.vue";
+import { useInventory } from "@/features/inventory/store";
 import NewsStack from "@/features/problems/NewsStack.vue";
 import ServerSummary from "@/features/problems/ServerSummary.vue";
 import { useProblems } from "@/features/problems/store";
@@ -41,6 +44,7 @@ import AppHeader from "./AppHeader.vue";
 import CommandPalette from "./CommandPalette.vue";
 import { useDock } from "./dock";
 import DockPanel from "./DockPanel.vue";
+import { useInventoryWatch } from "./inventory-watch";
 import { mayChange } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
@@ -66,12 +70,20 @@ const help = useHelp();
 const { titleOf, serverName } = useOperationTexts();
 const { checkAll } = useProblemWatch();
 useSummaryWatch();
+useInventoryWatch();
+const inventory = useInventory();
 
 const startupError = shallowRef<StartupError | null>(null);
 /** Сбой запуска, который бэкенд не предусмотрел. */
 const crash = ref("");
 /** Окно каркаса поверх экрана. Одновременно открыто не больше одного. */
 const overlay = ref<"palette" | "settings" | "vault" | null>(null);
+
+/** Сервер, опись которого открыта. */
+const described = ref<string | null>(null);
+const describedServer = computed(() => servers.find(described.value));
+/** У скольких серверов опись не полна: тогда «не нашлось» говорит не обо всех. */
+const unknown = computed(() => inventory.unknownAmong(servers.list));
 
 const ready = computed(() => workspace.restored && servers.ready);
 /** Экран раздела выбранной вкладки; `null` — ни одна вкладка не выбрана. */
@@ -141,7 +153,7 @@ async function start(): Promise<void> {
     unwatchUse ??= watchUse(noteUse);
     await servers.load();
     await useProblems().load();
-    await useSummaries().load();
+    await Promise.all([useSummaries().load(), inventory.load()]);
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);
@@ -235,8 +247,12 @@ onBeforeUnmount(() => {
                 <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
               </p>
               <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="(serverId, correction) => servers.openForm('edit', serverId, correction)" />
-              <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
-                <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
+              <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" :find="(server, query) => inventory.find(server, query) !== null" @open="workspace.connect" @remove="removeServer" @inventory="described = $event" @help="help.toggle('start')">
+                <template #summary="{ server, query }">
+                  <InventoryHits v-if="query.trim() && inventory.find(server, query)?.length" :hits="inventory.find(server, query) ?? []" />
+                  <ServerSummary :server-id="server.id" />
+                </template>
+                <template v-if="unknown" #unknown>{{ t("inventory.unknown", { count: unknown }, unknown) }}</template>
               </ServerList>
             </template>
             <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
@@ -257,6 +273,7 @@ onBeforeUnmount(() => {
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
     <VaultDialog v-if="overlay === 'vault'" v-model:lock-minutes="settings.vaultLockMinutes" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
+    <InventoryDialog v-if="describedServer && !servers.form" :server="describedServer" @close="described = null" @edit="servers.openForm('edit', describedServer.id)" />
     <ConfirmDialog />
     <NewsStack :name-of="serverName" @open="workspace.openOn" />
     <QuestionDialogs />

@@ -1441,6 +1441,134 @@
     page.close();
   }
 
+  /**
+   * Опись серверов: поиск по ней в списке и палитре, окно описи без подключения,
+   * чтение после подключения и чтение от root по кнопке.
+   */
+  async function inventoryScenarios() {
+    const page = await openFrame("described", '[data-shell="connect"]');
+    const quiet = async () => { await until(() => page.fake.busy() === 0, "the frame to finish"); await pause(150); };
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const found = () => page.attrs("[data-server]", "data-server").sort().join();
+    const search = async (query) => { await page.fill('[data-shell="server-search"]', query); await pause(60); };
+    const hits = (id) => `[data-server="${id}"] [data-inventory="hits"]`;
+    const part = (name) => `[data-inventory-part="${name}"]`;
+    const describe = async (id) => { await page.click(`[data-server="${id}"] [data-server-action="inventory"]`); await until(() => page.count('[data-inventory="dialog"]') === 1, "the inventory"); };
+
+    await page.click('[data-shell="server-list"]');
+    await search("shop.example.ru");
+    check("inventory: a site is found without a connection, with its source and time", found() === "s1" && flat(hits("s1")).includes("Сайт shop.example.ru · nginx") && flat(hits("s1")).includes("по сведениям на") && page.fake.argsOf("connect_server").length === 0, flat(hits("s1")));
+    await search("postgres");
+    check("inventory: a database is found as a service and as an image", found() === "s1,s2" && flat(hits("s1")).includes("Служба postgresql.service") && flat(hits("s2")).includes("Контейнер <b>db</b> · postgres:16 · billing") && page.count(`${hits("s2")} b`) === 0, `${flat(hits("s1"))} | ${flat(hits("s2"))}`);
+    await search("acme postgres");
+    check("inventory: the group and the service are looked for together", found() === "s1", found());
+    await search("80");
+    check("inventory: a number finds the whole port", found() === "s1" && flat(hits("s1")).includes("Порт 80/tcp · nginx"), found());
+    await search("8080");
+    check("inventory: and not a part of another one", found() === "s2", found());
+    await search("80/tcp");
+    check("inventory: a port is found the way it is shown", found() === "s1", found());
+    await search("nginx");
+    check("inventory: three matches are shown and the rest are counted", page.count(`${hits("s1")} [data-inventory-hit]`) === 3 && flat(`${hits("s1")} [data-inventory="more"]`) === "и ещё 2 совпадения", flat(hits("s1")));
+    await search("Test");
+    check("inventory: a server found by its name needs no explanation", found() === "s1" && page.count(hits("s1")) === 0, found());
+    await search("mongodb");
+    check("inventory: nothing found says that not everything is known", flat('[data-server-list="not-found"]').includes("ничего не нашлось") && flat('[data-server-list="not-found"]').includes("не обо всех серверах: у 2 опись не прочитана или неполна"), flat('[data-server-list="not-found"]'));
+    await search("");
+
+    await page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true, bubbles: true, cancelable: true }));
+    await until(() => page.count(".command-palette") === 1, "the palette");
+    await page.fill(".command-palette input", "who.example");
+    await pause(60);
+    check("inventory: the palette finds a site of Traefik", page.count('[data-palette="server:s2"]') === 1 && flat('[data-palette="server:s2"]').includes("Сайт who.example · Traefik · web · по сведениям на"), flat(".command-palette .list"));
+    page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await pause();
+
+    await describe("s2");
+    check("inventory: it opens without a connection and says so", page.count('[data-inventory="past"]') === 1 && page.count('[data-inventory="as-root"]') === 0 && page.fake.argsOf("connect_server").length === 0);
+    check("inventory: the name of a container is text", flat(part("containers")).includes("<b>db</b>") && page.count(`${part("containers")} b`) === 0, flat(part("containers")));
+    check("inventory: unread settings are counted, and the sources are named", flat(part("sites")).includes("2 файла настроек не прочитаны") && flat(part("sites")).includes("who.example Traefik · web".replace(" Traefik", "Traefik")) && flat(part("sites")).includes("Caddy"), flat(part("sites")));
+    check("inventory: a server without systemd is told from one without services", flat(part("services")).includes("нет systemd"), flat(part("services")));
+    check("inventory: a port without a known owner says so", flat(part("ports")).includes("чей порт, видно только root"), flat(part("ports")));
+    check("inventory: backups nobody wrote about are not set, not absent", flat('[data-inventory-card="backupPlace"]') === "не указано" && page.count('[data-inventory-card="responsible"]') === 0, flat('[data-inventory="card"]'));
+    await page.click('[data-inventory="edit"]');
+    await until(() => page.count('[data-server-form="dialog"]') === 1, "the form");
+    check("inventory: the card is edited in the form of the server", page.count("dialog[open]") === 1 && page.value('[data-server-field="name"]') === "Other");
+    await page.fill('[data-server-field="backupPlace"]', "S3 billing");
+    await page.click('[data-server-form="save"]');
+    await quiet();
+    check("inventory: it comes back with the new card, and what was read stays", flat('[data-inventory-card="backupPlace"]') === "S3 billing" && flat(part("containers")).includes("postgres:16"), flat('[data-inventory="card"]'));
+    await page.click('[data-inventory="close"]');
+
+    await describe("s3");
+    check("inventory: a server never read is not an empty one", page.count('[data-inventory="never"]') === 5 && page.count('[data-inventory="empty"]') === 0, String(page.count('[data-inventory="never"]')));
+    const frame = page.window.frameElement;
+    const before = { width: frame.style.width, height: frame.style.height };
+    Object.assign(frame.style, { width: "640px", height: "480px" });
+    await pause(150);
+    const box = page.rect('[data-inventory="dialog"]');
+    check("inventory: the window fits the smallest one", box.left >= 0 && box.right <= 640 && box.top >= 0 && box.bottom <= 480 && page.window.document.documentElement.scrollWidth <= 640, `${box.left}..${box.right}, ${box.top}..${box.bottom}`);
+    Object.assign(frame.style, before);
+    await page.click('[data-inventory="close"]');
+
+    // Подключение само дочитывает опись, а неудача части оставляет прежнее.
+    page.fake.inventoryAnswers.s2 = {
+      containers: { gap: "needsRoot" },
+      services: { content: { part: "services", items: null } },
+      sites: { content: { part: "sites", items: [{ name: "new.example", server: "nginx" }], servers: ["nginx"], unreadFiles: 1 }, complete: false },
+      ports: { gap: "failed", detail: "<i>timed out</i>" },
+    };
+    page.fake.inventoryAsRoot = {
+      containers: { content: { part: "containers", items: [{ name: "secret", image: "vault:1", state: "exited", project: null, sites: [] }] } },
+      ports: { content: { part: "ports", items: [{ port: 8080, protocol: "tcp", address: "0.0.0.0", program: "java", unit: null, engine: null, programReadAt: null }] } },
+      sites: { content: { part: "sites", items: [{ name: "closed.example", server: "nginx" }, { name: "new.example", server: "nginx" }], servers: ["nginx"], unreadFiles: 0 } },
+    };
+    await page.click('[data-server-open="s2"]');
+    await until(() => page.count(`${tab("s2")} .status-dot.connected`) === 1, "the server to connect");
+    check("inventory: nothing is read before the section", page.fake.argsOf("read_inventory_part").length === 0);
+    await until(() => page.fake.argsOf("read_inventory_part").length === 5, "the inventory to be read", 8000);
+    await quiet();
+    check("inventory: after a connection it is read by itself, never as root, and the operation bar stays calm", page.fake.argsOf("read_inventory_part").every(({ serverId, asRoot }) => serverId === "s2" && asRoot === false) && flat(".operation-bar").includes("Операций нет"), flat(".operation-bar"));
+    await page.click('[data-shell="server-list"]');
+    await search("new.example");
+    check("inventory: what was just read is found", found() === "s2", found());
+    await search("");
+    await describe("s2");
+    check("inventory: a part that was not read keeps the past and names the reason", flat(part("containers")).includes("postgres:16") && flat(`${part("containers")} [data-inventory="failure"]`).includes("нужен root"), flat(part("containers")));
+    check("inventory: names from containers that were not read again keep their own time", /who\.example\s?Traefik · web · по сведениям на/.test(flat(part("sites"))) && !/new\.example\s?nginx · по/.test(flat(part("sites"))), flat(part("sites")));
+    check("inventory: the words of the server are text", flat(`${part("ports")} [data-inventory="failure"]`).includes("<i>timed out</i>") && page.count(`${part("ports")} i`) === 0 && flat(part("ports")).includes("8080/tcp"), flat(part("ports")));
+    await page.click('[data-inventory="as-root"]');
+    await quiet();
+    const asRoot = page.fake.argsOf("read_inventory_part").filter((args) => args.asRoot).map((args) => args.part).join();
+    check("inventory: the button reads as root only what root can tell more about", asRoot === "sites,containers,ports", asRoot);
+    check("inventory: what root has read is shown with its time", flat(part("containers")).includes("secret") && flat(`${part("containers")} [data-inventory="read-at"]`).startsWith("Прочитано от root") && flat(part("sites")).includes("closed.example") && flat(part("ports")).includes("java") && page.count(`${part("containers")} [data-inventory="failure"]`) === 0, flat(part("containers")));
+    check("inventory: nothing more to read as root, and the button is gone", page.count('[data-inventory="as-root"]') === 0);
+    await page.click('[data-inventory="close"]');
+
+    // Без контейнеров не видно и имён из меток Traefik: «сайтов нет» было бы неправдой.
+    page.fake.inventoryAnswers.s3 = { containers: { gap: "needsRoot" } };
+    await page.click('[data-server-open="s3"]');
+    await until(() => page.fake.argsOf("read_inventory_part").filter(({ serverId }) => serverId === "s3").length === 5, "the third server to be read", 8000);
+    await quiet();
+    await page.click('[data-shell="server-list"]');
+    await describe("s3");
+    check("inventory: no sites is not said while the containers are unread", flat(`${part("sites")} [data-inventory="empty"]`).startsWith("В настройках nginx и Apache") && flat(`${part("sites")} [data-inventory="gap"]`).includes("Контейнеры не прочитаны"), flat(part("sites")));
+    await page.click('[data-inventory="close"]');
+
+    // За новым адресом может быть другая машина: прочитанное забыто, карточка нет.
+    await page.click('[data-server="s1"] [data-server-action="edit"]');
+    await quiet();
+    await page.fill('[data-server-field="responsible"]', "Анна");
+    await page.fill('[data-server-field="host"]', "10.0.0.99");
+    await page.click('[data-server-form="save"]');
+    await quiet();
+    await search("shop.example.ru");
+    check("inventory: a new address forgets what was read", page.count("[data-server]") === 0, found());
+    await search("анна");
+    check("inventory: but not the card", found() === "s1", found());
+    page.close();
+  }
+
   /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
   async function connectionScenarios() {
     const failure = (message) => () => { throw { kind: "message", message }; };
@@ -6284,7 +6412,7 @@
     const content = page.find(`${help("panel")} .content`);
     content.scrollTop = 120;
     await page.click(help("contents"));
-    check("help: the contents follow the menu", articleOf() === "Help" && page.count("[data-help-article]") === 30 && page.attr("[data-help-article]", "data-help-article") === "start", String(page.count("[data-help-article]")));
+    check("help: the contents follow the menu", articleOf() === "Help" && page.count("[data-help-article]") === 31 && page.attr("[data-help-article]", "data-help-article") === "start", String(page.count("[data-help-article]")));
     await page.click(help("back"));
     check("help: the way back leads to the same place", content.scrollTop === 120, String(content.scrollTop));
 
@@ -6292,7 +6420,7 @@
     await page.fill(`input${help("search")}`, "nftables");
     check("help: a word of the text is found and shown", page.count('[data-help-article="firewall"]') === 1 && flat('[data-help-article="firewall"]').includes("nftables"), flat(help("outcome")));
     await page.fill(`input${help("search")}`, "qqqqqq");
-    check("help: nothing found is said and the contents stay", flat(help("outcome")).includes("Nothing found") && page.count("[data-help-article]") === 30, flat(help("outcome")));
+    check("help: nothing found is said and the contents stay", flat(help("outcome")).includes("Nothing found") && page.count("[data-help-article]") === 31, flat(help("outcome")));
     await page.fill(`input${help("search")}`, "firewall");
     await page.click('[data-help-article="firewall"]');
     check("help: a found article opens and the search is cleared", articleOf() === "Firewall" && page.value(`input${help("search")}`) === "", articleOf());
@@ -6396,7 +6524,7 @@
     page.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

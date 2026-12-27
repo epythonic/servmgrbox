@@ -2342,3 +2342,67 @@ export interface SavedSummary { serverId: string; summary: ServerSummary }
 
 /** Куда подключались, когда получили сводку: за другим адресом может быть другая машина. */
 export interface SummaryAddress { host: string; port: number; jumpHostId: string | null }
+
+/** Часть описи сервера: каждая читается отдельно и помнит своё время. */
+export type InventoryPart = "system" | "containers" | "services" | "ports" | "sites";
+
+/** Контейнер в описи. Переменных окружения и меток здесь нет. */
+export interface InventoryContainer {
+  name: string;
+  image: string;
+  state: ContainerState;
+  project: string | null;
+  /** Имена сайтов из правил Traefik в его метках. */
+  sites: string[];
+}
+
+/** Служба systemd в описи: работает, упала или запустится вместе с сервером. */
+export interface InventoryService {
+  name: string;
+  active: ActiveState;
+  autostart: Autostart | null;
+}
+
+/** Открытый порт в описи. Чьё он, известно не всегда. */
+export interface InventoryPort {
+  port: number;
+  protocol: SocketProtocol;
+  address: string;
+  program: string | null;
+  unit: string | null;
+  /** Порт держит контейнер. */
+  engine: "docker" | "podman" | null;
+  /** Когда узнали программу, если это было раньше самого порта. */
+  programReadAt: number | null;
+}
+
+/** Имя сайта и чьи настройки его называют. Ведёт ли имя на этот сервер, не проверяется. */
+export interface InventorySite {
+  name: string;
+  server: "nginx" | "apache";
+}
+
+/** Содержимое части описи. `items: null` — на сервере нет контейнеров или systemd совсем. */
+export type InventoryContent =
+  | { part: "system"; distro: string | null; architecture: string | null }
+  | { part: "containers"; items: InventoryContainer[] | null }
+  | { part: "services"; items: InventoryService[] | null }
+  | { part: "ports"; items: InventoryPort[] }
+  | { part: "sites"; items: InventorySite[]; servers: InventorySite["server"][]; unreadFiles: number };
+
+/** Почему часть описи не прочитана. */
+export type InventoryGap = "needsRoot" | "passwordMissing" | "passwordRejected" | "failed";
+
+/** Часть описи сервера: последнее известное и последняя неудача после него. */
+export interface InventoryRecord {
+  serverId: string;
+  part: InventoryPart;
+  /** Когда прочитана, `Date.now()`; `null` — ни разу. */
+  readAt: number | null;
+  /** Прочитана от root по просьбе пользователя. */
+  asRoot: boolean;
+  /** Уместилось и открылось всё. */
+  complete: boolean;
+  content: InventoryContent | null;
+  failure: { at: number; gap: InventoryGap; detail: string } | null;
+}

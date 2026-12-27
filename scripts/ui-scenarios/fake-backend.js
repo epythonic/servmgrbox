@@ -180,6 +180,12 @@
     failListen: null,
     /** Сохранённые серверы. */
     servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: now, updatedAt: now })),
+    /** Сохранённая опись серверов. */
+    inventory: [],
+    /** Что ответит чтение части: `inventoryAnswers[serverId][part]`, а от root — `inventoryAsRoot[part]`; иначе на сервере ничего нет. */
+    inventoryAnswers: {},
+    inventoryAsRoot: {},
+    emptyInventory: { system: { distro: "Debian GNU/Linux 12", architecture: "x86_64" }, containers: { items: null }, services: { items: [] }, ports: { items: [] }, sites: { items: [], servers: [], unreadFiles: 0 } },
     /** Возможности «сервера»: они приходят с подключением. */
     capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     /**
@@ -553,6 +559,29 @@
         "/run/vault.sock": { state: "listed", address: "/run/vault.sock", detail: "", keys: [] },
       };
     },
+    /** Опись двух серверов недельной давности и третьего, где она не читалась; подключённых нет. */
+    described: () => {
+      seeds.restored();
+      fake.servers[0].groupName = "acme";
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Quiet", host: "10.0.0.3" });
+      const at = Date.now() - 7 * 86400000;
+      const record = (serverId, part, content, change) => ({ serverId, part, readAt: at, asRoot: false, complete: true, content: { part, ...content }, failure: null, ...change });
+      const port = (number, program, change) => ({ port: number, protocol: "tcp", address: "0.0.0.0", program, unit: null, engine: null, programReadAt: null, ...change });
+      const container = (name, image, change) => ({ name, image, state: "running", project: null, sites: [], ...change });
+      const service = (name, active = "active") => ({ name, active, autostart: "enabled" });
+      fake.inventory = [
+        record("s1", "system", { distro: "Debian GNU/Linux 12", architecture: "x86_64" }),
+        record("s1", "sites", { items: [{ name: "shop.example.ru", server: "nginx" }, { name: "www.shop.example.ru", server: "nginx" }], servers: ["nginx"], unreadFiles: 0 }),
+        record("s1", "containers", { items: null }),
+        record("s1", "services", { items: [service("nginx.service"), service("postgresql.service"), service("old.service", "failed")] }),
+        record("s1", "ports", { items: [port(80, "nginx"), port(443, "nginx"), port(5432, "postgres", { address: "127.0.0.1" })] }),
+        record("s2", "system", { distro: "Alpine Linux v3.21", architecture: "aarch64" }),
+        record("s2", "sites", { items: [{ name: "open.example", server: "nginx" }], servers: ["nginx"], unreadFiles: 2 }, { complete: false }),
+        record("s2", "containers", { items: [container("<b>db</b>", "postgres:16", { project: "billing" }), container("web", "traefik/whoami", { sites: ["who.example"] })] }),
+        record("s2", "services", { items: null }),
+        record("s2", "ports", { items: [port(8080, null)] }),
+      ];
+    },
     /** Как `restored`, но на второй сервер входят по ключу. */
     keyLogin: () => { seeds.restored(); Object.assign(fake.servers[1], { authMethod: "privateKey", keyPath: "~/.ssh/work" }); },
     /** Список серверов с первого раза не читается. */
@@ -782,10 +811,11 @@
   /** Состояние хранилища паролей. */
   fake.vaultStatus = () => ({ configured: fake.vault.configured, unlocked: !fake.locked && (fake.vault.configured || fake.vault.setUp) });
   /** Сервер и все, кто подключается через него. */
-  /** Стирает сводки сервера и всех, кто подключается через него. */
+  /** Стирает сводки и опись сервера и всех, кто подключается через него. */
   fake.forgetSummaries = (serverId) => {
     const moved = fake.routedThrough(serverId);
     fake.summaries = fake.summaries.filter((item) => !moved.includes(item.serverId));
+    fake.inventory = fake.inventory.filter((item) => !moved.includes(item.serverId));
   };
   fake.routedThrough = (serverId) => {
     const affected = [serverId];
@@ -1103,6 +1133,17 @@
       return structuredClone({ part, memory, load: 0.5, cores: 4, uptimeSeconds: 90000, disks: [fileSystem("/", "/dev/sda2", 18, 22)], services: { status: "known", names: [] }, ...own });
     },
     get_server_summaries: () => structuredClone(fake.summaries),
+    get_inventory: () => structuredClone(fake.inventory),
+    // Как настоящий бэкенд: неудача оставляет прежние сведения с их временем.
+    read_inventory_part: ({ serverId, part, asRoot }) => {
+      const answer = (asRoot && fake.inventoryAsRoot[part]) || fake.inventoryAnswers[serverId]?.[part] || { content: { part, ...fake.emptyInventory[part] } };
+      const before = fake.inventory.find((item) => item.serverId === serverId && item.part === part) ?? { serverId, part, readAt: null, asRoot: false, complete: true, content: null };
+      const record = answer.gap
+        ? { ...before, failure: { at: Date.now(), gap: answer.gap, detail: answer.detail ?? "" } }
+        : { serverId, part, readAt: Date.now(), asRoot, complete: answer.complete ?? true, content: answer.content, failure: null };
+      fake.inventory = [...fake.inventory.filter((item) => item.serverId !== serverId || item.part !== part), record];
+      return structuredClone(record);
+    },
     // Как настоящий бэкенд: сводка с прежнего адреса не записывается.
     save_server_summary: ({ serverId, address, summary }) => {
       const server = fake.servers.find(({ id }) => id === serverId);

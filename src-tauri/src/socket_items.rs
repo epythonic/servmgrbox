@@ -1,16 +1,94 @@
-//! Разбор ответа `scripts/socket_list.sh` и `scripts/socket_owners.sh`: адреса и
-//! порты из вида ядра, службы и контейнеры по группам процессов. Только текст,
-//! без обращения к серверу.
+//! Открытые порты и соединения: чтение по уже взятому соединению и разбор ответа
+//! `scripts/socket_list.sh` и `scripts/socket_owners.sh` — адреса и порты из вида
+//! ядра, службы и контейнеры по группам процессов. Этим пользуются раздел «Порты и
+//! соединения» и опись сервера.
 
 use crate::kernel_address::kernel_address;
 use crate::models::{
-    ContainerEngine, ListenScope, Listener, Peer, PeerState, SocketContainer, SocketCount,
-    SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState,
+    ContainerEngine, ListenScope, Listener, Peer, PeerState, ServerProfile, SocketContainer,
+    SocketCount, SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState,
 };
 use crate::process_group::{container_of, unit_of};
-use crate::script_output::sections;
+use crate::script_output::{new_mark, sections};
+use crate::ssh::SshClient;
+use crate::storage::Store;
+use crate::sudo::execute_privileged_posix_script_bounded;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::time::Duration;
+
+/// Скрипты; те же файлы проверяют сценарии в `scripts/access/`.
+const LIST_SCRIPT: &str = include_str!("scripts/socket_list.sh");
+const OWNERS_SCRIPT: &str = include_str!("scripts/socket_owners.sh");
+/// Предел вывода. Соединения сложены на сервере, поэтому растёт он с числом
+/// открытых портов, а не соединений.
+const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Отказ для ответа без конца: порт без строки выглядел бы закрытым.
+fn whole(output: &str, mark: &str) -> Result<(), String> {
+    if sections(output, mark).contains_key("end") {
+        return Ok(());
+    }
+    Err("The server returned an incomplete list of ports".to_string())
+}
+
+/// Порты и соединения с программами, которые видны пользователю соединения.
+/// Ничего не меняет, root не нужен. `patience` — сколько ждать вывода.
+pub(crate) fn read(client: &mut SshClient, patience: Duration) -> Result<SocketList, String> {
+    let mark = new_mark();
+    let output = client.exec_posix_script_bounded_with_timeout(
+        &format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}"),
+        &[&mark],
+        OUTPUT_LIMIT,
+        patience,
+    )?;
+    whole(&output, &mark)?;
+    Ok(list(&output, &mark))
+}
+
+/// То же глазами root: видны программы всех пользователей.
+pub(crate) fn read_as_root(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<SocketList, String> {
+    let script = format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}");
+    let (output, mark) = as_root(client, profile, store, &script)?;
+    Ok(list(&output, &mark))
+}
+
+/// Только программы открытых портов глазами root.
+pub(crate) fn owners_as_root(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+) -> Result<Vec<SocketProgram>, String> {
+    let (output, mark) = as_root(client, profile, store, OWNERS_SCRIPT)?;
+    let parts = sections(&output, &mark);
+    Ok(programs(
+        parts.get("owners").map(Vec::as_slice).unwrap_or_default(),
+    ))
+}
+
+/// Выполняет скрипт от root и возвращает целый ответ с его меткой.
+fn as_root(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    script: &str,
+) -> Result<(String, String), String> {
+    let mark = new_mark();
+    let output = execute_privileged_posix_script_bounded(
+        client,
+        profile,
+        store,
+        script,
+        &[&mark],
+        OUTPUT_LIMIT,
+    )?;
+    whole(&output, &mark)?;
+    Ok((output, mark))
+}
 
 /// Порт из шестнадцатеричного вида.
 fn port(hex: &str) -> Option<u16> {
@@ -90,7 +168,7 @@ fn proxy(line: &str) -> Option<Proxy> {
 
 /// Программы из части `owners`: процессы одной программы на одном сокете
 /// складываются.
-pub(super) fn programs(lines: &[&str]) -> Vec<SocketProgram> {
+fn programs(lines: &[&str]) -> Vec<SocketProgram> {
     let mut found: Vec<SocketProgram> = Vec::new();
     for line in lines {
         let fields: Vec<&str> = line.splitn(4, '\t').collect();
@@ -170,7 +248,7 @@ fn whose(line: &str) -> Option<(String, Vec<&str>)> {
 }
 
 /// Собирает открытые порты и соединения из ответа скриптов.
-pub(super) fn list(output: &str, mark: &str) -> SocketList {
+fn list(output: &str, mark: &str) -> SocketList {
     let parts = sections(output, mark);
     let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
     let big_endian = lines("order") == ["big"];

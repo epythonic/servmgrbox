@@ -2,8 +2,9 @@
 #
 #   PROGRAM MARK SECTION LIMIT ROOM [ONLY]
 #
-# SECTION — containers, compose, images, volumes или networks; compose — это
-# контейнеры проектов Compose, в их состоянии есть метки, образ и время создания. LIMIT — сколько записей
+# SECTION — containers, labeled, compose, images, volumes или networks; labeled —
+# это контейнеры вместе с их метками, compose — контейнеры проектов Compose, в их
+# состоянии есть метки, образ и время создания. LIMIT — сколько записей
 # напечатать не больше. ROOM — сколько байт отдать состояниям: вывод длиннее
 # своего предела приложение отбросило бы целиком. ONLY — имя или полный
 # идентификатор одного контейнера.
@@ -42,8 +43,11 @@ inspect_states() {
 more=
 filter=
 case "$section" in
-  containers|compose)
-    if [ "$section" = compose ]; then
+  containers|labeled|compose)
+    if [ "$section" = labeled ]; then
+      more=',"Labels":{{json .Config.Labels}}'
+      section=containers
+    elif [ "$section" = compose ]; then
       more=',"Labels":{{json .Config.Labels}},"Image":{{json .Image}},"ImageName":{{json .Config.Image}},"Created":{{json .Created}}'
       filter='--filter label=com.docker.compose.project'
       section=containers
