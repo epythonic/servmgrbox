@@ -12,6 +12,8 @@
 mod live_tests;
 pub(crate) mod records;
 mod sites;
+pub(crate) mod visit;
+pub(crate) mod visits;
 
 use crate::container_items;
 use crate::container_runtime;

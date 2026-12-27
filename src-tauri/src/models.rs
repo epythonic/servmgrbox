@@ -1,6 +1,7 @@
 use crate::credentials::{Secret, SecretKind};
 use crate::cron_failure::CronFailure;
 use crate::cron_schedule::{CronKind, CronSummary};
+use crate::ssh::ConnectionFailure;
 use crate::ssh_agent::KeyUse;
 use crate::tunnel_failure::TunnelFailure;
 use serde::{Deserialize, Serialize};
@@ -3885,6 +3886,69 @@ pub struct InventoryFailure {
     pub at: i64,
     pub gap: InventoryGap,
     pub detail: String,
+}
+
+/// Чем закончился визит обхода к серверу. В том же виде неудача лежит в базе.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum VisitOutcome {
+    /// Опись прочитана, хотя бы частью. Прочитанное в базе лежит отдельно.
+    Read {
+        #[serde(skip_deserializing)]
+        records: Vec<InventoryRecord>,
+    },
+    /// Ключ этого или промежуточного сервера приложению незнаком или изменился:
+    /// решать пользователю.
+    HostKey {
+        server_id: String,
+        changed: bool,
+    },
+    /// Секреты для входа заперты.
+    VaultLocked,
+    /// Этот или промежуточный сервер отклонил вход в прошлый раз; новой попытки не
+    /// было.
+    RejectedBefore {
+        server_id: String,
+    },
+    Failed {
+        failure: ConnectionFailure,
+    },
+    /// Сервер был открыт, но его соединение потеряно или закрыто. Новый вход обход
+    /// не начинал: он не готовился к нему и пользователя о нём не предупредил.
+    Disconnected,
+    /// Причина без кода, как есть.
+    Broken {
+        detail: String,
+    },
+}
+
+/// Последний визит, который не удался.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VisitRecord {
+    pub server_id: String,
+    /// Миллисекунды по часам приложения.
+    pub at: i64,
+    pub outcome: VisitOutcome,
+}
+
+/// Что известно о визите к серверу до обхода.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VisitPlan {
+    pub server_id: String,
+    /// Сервер и его промежуточные, от него к этому компьютеру.
+    pub way: Vec<String>,
+    /// Пользователь к нему подключён: входить не нужно.
+    pub open: bool,
+    /// Вход на него или на промежуточный подписывает агент.
+    pub agent: bool,
+    /// Кто из них отклонил вход в прошлый раз.
+    pub rejected_by: Option<String>,
 }
 
 /// Часть описи сервера: последнее известное и последняя неудача после него.

@@ -56,7 +56,8 @@ export function connectionFailureOf(error: unknown): ConnectionFailure | null {
   const detail = "detail" in error && typeof error.detail === "string" ? error.detail : "";
   const target = "target" in error && typeof error.target === "string" ? error.target : null;
   const login = "login" in error ? loginOf(error.login) : null;
-  return { kind: "connectionFailed", step: error.step, server: error.server, host: error.host, port: error.port, detail, target, message: errorText(error), login };
+  const serverId = "serverId" in error && typeof error.serverId === "string" ? error.serverId : "";
+  return { kind: "connectionFailed", step: error.step, serverId, server: error.server, host: error.host, port: error.port, detail, target, message: errorText(error), login };
 }
 
 /** Нельзя ли повторять такое подключение без пользователя. */

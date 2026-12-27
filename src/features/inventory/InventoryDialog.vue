@@ -15,10 +15,12 @@ import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import AppButton from "@/shared/ui/AppButton.vue";
 import ModalDialog from "@/shared/ui/ModalDialog.vue";
 import InventoryPartView from "./InventoryPartView.vue";
+import { missLines, type NameOf } from "./miss-text";
 import { inventoryParts, partsForRoot } from "./search";
 import { useInventory } from "./store";
+import { missOf } from "./sweep";
 
-const { server } = defineProps<{ server: ServerProfile }>();
+const { server, nameOf } = defineProps<{ server: ServerProfile; nameOf: NameOf }>();
 const emit = defineEmits<{ close: []; edit: [] }>();
 const { t } = useI18n();
 const format = useFormatters();
@@ -26,6 +28,12 @@ const inventory = useInventory();
 const records = computed(() => inventory.recordsOf(server.id));
 const connected = computed(() => isConnected(server.id));
 const forRoot = computed(() => partsForRoot(records.value));
+/** Последний обход не обновил этот сервер: когда и почему. */
+const missed = computed(() => {
+  const visit = inventory.visitOf(server.id);
+  const miss = visit && missOf(visit.outcome);
+  return miss ? { at: visit.at, lines: missLines(miss, server.id, nameOf) } : null;
+});
 onBeforeUnmount(holdNavigation());
 const reading = ref(false);
 /** Почему чтение от root не началось. */
@@ -94,6 +102,10 @@ async function readAsRoot(): Promise<void> {
         <p class="note">{{ t("inventory.rootHint") }}</p>
         <AppButton icon="shield" :disabled="reading" data-inventory="as-root" @click="readAsRoot">{{ t("inventory.asRoot") }}</AppButton>
       </div>
+      <div v-if="missed" class="missed" data-inventory="missed">
+        <p>{{ t("inventory.sweep.missedAt", { time: format.dateTime(missed.at) }) }}</p>
+        <p v-for="(line, index) in missed.lines" :key="index">{{ line }}</p>
+      </div>
       <p v-for="line in problem" :key="line" class="problem" role="alert">{{ line }}</p>
       <InventoryPartView v-for="part in inventoryParts" :key="part" :part="part" :record="records.find((record) => record.part === part)" :routed="part === 'sites' ? routed : []" />
     </div>
@@ -102,6 +114,13 @@ async function readAsRoot(): Promise<void> {
 
 <style scoped>
 @layer components {
+  .missed {
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: var(--warn-soft);
+    overflow-wrap: anywhere;
+  }
+
   .inventory-dialog {
     width: min(720px, calc(100vw - 32px));
   }

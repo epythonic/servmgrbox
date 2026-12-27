@@ -5,8 +5,8 @@
  */
 import { defineStore } from "pinia";
 import { shallowRef } from "vue";
-import { getInventory } from "@/shared/api/backend";
-import type { InventoryPart, InventoryRecord, ServerProfile } from "@/shared/api/models";
+import { getInventory, getServerVisits } from "@/shared/api/backend";
+import type { InventoryPart, InventoryRecord, ServerProfile, VisitRecord } from "@/shared/api/models";
 import { cancelRead, runOperation } from "@/shared/api/operations";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
 import { findIn, indexServer, inventoryParts, isWhole, type InventoryHit, type ServerIndex } from "./search";
@@ -19,6 +19,8 @@ const slotOf = (serverId: string, part: InventoryPart): string => `inventory:${s
 
 export const useInventory = defineStore("inventory", () => {
   const records = shallowRef<ReadonlyMap<string, readonly InventoryRecord[]>>(new Map());
+  /** Последний неудачный визит обхода, по серверам. */
+  const visits = shallowRef<ReadonlyMap<string, VisitRecord>>(new Map());
   /** Подготовленное к поиску; верно, пока сервер и его опись те же самые объекты. */
   const indexes = new WeakMap<ServerProfile, { from: readonly InventoryRecord[]; index: ServerIndex }>();
 
@@ -42,6 +44,26 @@ export const useInventory = defineStore("inventory", () => {
     } catch (error) {
       reportSaveFailure(error);
     }
+    await loadVisits();
+  }
+
+  /** Перечитывает неудачные визиты: подключение и новые данные для входа их стирают. */
+  async function loadVisits(): Promise<void> {
+    try {
+      visits.value = new Map((await getServerVisits()).map((visit) => [visit.serverId, visit]));
+    } catch (error) {
+      reportSaveFailure(error);
+    }
+  }
+
+  /** Заменяет прочитанные части описи сервера. */
+  function put(serverId: string, fresh: readonly InventoryRecord[]): void {
+    if (fresh.length) records.value = new Map(records.value).set(serverId, [...recordsOf(serverId).filter(({ part }) => !fresh.some((record) => record.part === part)), ...fresh]);
+  }
+
+  /** Последний неудачный визит к серверу; `undefined`, если последний удался или его не было. */
+  function visitOf(serverId: string): VisitRecord | undefined {
+    return visits.value.get(serverId);
   }
 
   /**
@@ -52,7 +74,7 @@ export const useInventory = defineStore("inventory", () => {
   async function read(serverId: string, part: InventoryPart, asRoot = false): Promise<void> {
     const slot = slotOf(serverId, part);
     const reading = runOperation<InventoryRecord | null>("read_inventory_part", { serverId, part, asRoot }, { slot, background: !asRoot }).then((record) => {
-      if (record) records.value = new Map(records.value).set(serverId, [...recordsOf(serverId).filter((known) => known.part !== part), record]);
+      if (record) put(serverId, [record]);
     });
     if (asRoot) {
       /** Снимает отметку, если её не заменило новое чтение. */
@@ -89,5 +111,5 @@ export const useInventory = defineStore("inventory", () => {
     return servers.filter(({ id }) => !isWhole(recordsOf(id))).length;
   }
 
-  return { recordsOf, load, read, rootRead, stop, find, unknownAmong };
+  return { recordsOf, visitOf, load, loadVisits, put, read, rootRead, stop, find, unknownAmong };
 });

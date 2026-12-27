@@ -19,6 +19,9 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+use visit::VisitWatch;
+
+pub(crate) mod visit;
 
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
@@ -162,6 +165,9 @@ impl ConnectionStep {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConnectionFailure {
     pub step: ConnectionStep,
+    /// Сервер, на котором подключение прервалось: конечный или промежуточный.
+    #[serde(default)]
+    pub server_id: String,
     /// Имя сервера, на котором подключение прервалось: конечного или
     /// промежуточного.
     pub server: String,
@@ -177,6 +183,10 @@ pub(crate) struct ConnectionFailure {
     /// Чем входили, если сервер отклонил вход; на других шагах пусто.
     #[serde(default)]
     pub login: Option<Box<LoginAttempt>>,
+    /// Сервер засчитал неудачный вход. Одного шага мало: агент может промолчать и
+    /// до подключения, а способ, которого сервер не принимает, не пробуют.
+    #[serde(default)]
+    pub counted: bool,
 }
 
 /// Способ входа, который назвал сервер. Слова, которых приложение не знает,
@@ -250,6 +260,7 @@ impl ConnectionFailure {
         };
         Self {
             step,
+            server_id: profile.id.clone(),
             server: profile.name.clone(),
             host: profile.host.clone(),
             port: profile.port,
@@ -257,6 +268,7 @@ impl ConnectionFailure {
             target: None,
             message,
             login: None,
+            counted: false,
         }
     }
 
@@ -603,7 +615,14 @@ impl SshClient {
         store: &Store,
     ) -> Result<Self, String> {
         let mut visited = Vec::new();
-        Self::connect_profile(profile, cancellation, store, &mut visited, Entry::Fresh)
+        Self::connect_profile(
+            profile,
+            cancellation,
+            store,
+            &mut visited,
+            Entry::Fresh,
+            None,
+        )
     }
 
     /// Подключается ещё раз туда же, куда ведёт это соединение: проверка, что
@@ -621,17 +640,20 @@ impl SshClient {
             store,
             &mut visited,
             Entry::Again(self.address),
+            None,
         )
     }
 
     /// Подключается и входит; промежуточные серверы подключаются так же.
-    /// `visited` — уже пройденные профили: по ним замечается круг.
+    /// `visited` — уже пройденные профили: по ним замечается круг. `watch` — сторож
+    /// визита, если это визит.
     fn connect_profile(
         profile: &ServerProfile,
         cancellation: Option<&Arc<AtomicBool>>,
         store: &Store,
         visited: &mut Vec<String>,
         entry: Entry,
+        watch: Option<&VisitWatch>,
     ) -> Result<Self, String> {
         if visited.iter().any(|id| id == &profile.id) {
             return Err("Bastion profiles contain a connection cycle".to_string());
@@ -646,7 +668,7 @@ impl SshClient {
             AuthMethod::Agent => Some(ready_agent(profile, cancellation)?),
             AuthMethod::Password | AuthMethod::PrivateKey => None,
         };
-        let (session, address) = open_session(profile, cancellation, store, visited, entry)?;
+        let (session, address) = open_session(profile, cancellation, store, visited, entry, watch)?;
         verify_host_key(&session, profile, store)?;
         let mut tried = false;
         let login = ask_login_kinds(&session, profile).and_then(|offers| {
@@ -658,13 +680,20 @@ impl SshClient {
             if !is_accepted(&profile.auth_method, offers) {
                 return Err(ConnectionFailure::rejected(profile, offers, false, "").into_error());
             }
-            tried = true;
             let Some((agent, key)) = &agent else {
+                tried = true;
                 return authenticate(&session, profile, store, offers);
             };
-            let limit = match entry {
-                Entry::Fresh => ssh_agent::SIGN_WAIT,
-                Entry::Again(_) => ssh_agent::CHECK_WAIT,
+            // Подтвердить подпись пользователь не успел бы, а брошенный вход сервер
+            // посчитал бы неудачей.
+            if watch.is_some_and(|watch| watch.sign_wait() < visit::SHORTEST_SIGN_WAIT) {
+                return Err(visit::too_slow(profile).into_error());
+            }
+            tried = true;
+            let limit = match (watch, entry) {
+                (Some(watch), _) => watch.sign_wait(),
+                (None, Entry::Fresh) => ssh_agent::SIGN_WAIT,
+                (None, Entry::Again(_)) => ssh_agent::CHECK_WAIT,
             };
             let wait = Wait {
                 limit,
@@ -672,17 +701,26 @@ impl SshClient {
             };
             login_with_agent(&session, profile, offers, agent, key, wait)
         });
+        // Соединение, которое закрыл сторож визита, libssh2 путает с отказом.
+        let cut = watch.is_some_and(|watch| watch.ended().is_some());
         let rejected = login.as_ref().is_err_and(|error| {
             // Отмена во время входа бывает только при ожидании агента.
             error == OPERATION_CANCELLED
-                || ConnectionFailure::parse(error)
-                    .is_some_and(|failure| failure.step.is_counted_by_server())
+                || !cut
+                    && ConnectionFailure::parse(error)
+                        .is_some_and(|failure| failure.step.is_counted_by_server())
         });
         // Вход, который не начинали, сервер неудачей не считал и адрес за него не закроет.
         if (tried && rejected) || login.is_ok() {
             note_login(route_of(profile), rejected);
         }
-        login?;
+        login.map_err(|error| match ConnectionFailure::parse(&error) {
+            Some(mut failure) if tried && rejected => {
+                failure.counted = true;
+                failure.into_error()
+            }
+            _ => error,
+        })?;
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
         ensure_not_cancelled(cancellation)?;
         visited.pop();
@@ -1198,6 +1236,7 @@ fn open_session(
     store: &Store,
     visited: &mut Vec<String>,
     entry: Entry,
+    watch: Option<&VisitWatch>,
 ) -> Result<(Session, SocketAddr), String> {
     ensure_not_cancelled(cancellation)?;
     let (tcp, address) = if let Some(jump_host_id) = profile.jump_host_id.as_deref() {
@@ -1207,7 +1246,7 @@ fn open_session(
         // Промежуточные узлы всегда сверяются с known_hosts; проверку
         // пропускает только первое знакомство и только для своей цели.
         let jump_client =
-            SshClient::connect_profile(&jump_profile, cancellation, store, visited, entry)
+            SshClient::connect_profile(&jump_profile, cancellation, store, visited, entry, watch)
                 .map_err(|error| through_bastion(&jump_profile.name, &profile.name, error))?;
         let address = jump_client.address;
         (
@@ -1215,7 +1254,11 @@ fn open_session(
             address,
         )
     } else {
-        direct_stream(profile, cancellation, entry)?
+        let direct = direct_stream(profile, cancellation, entry)?;
+        if let Some(watch) = watch {
+            watch.hold(&direct.0)?;
+        }
+        direct
     };
     ensure_not_cancelled(cancellation)?;
     tcp.set_read_timeout(Some(COMMAND_TIMEOUT)).ok();
@@ -1298,8 +1341,11 @@ fn jump_stream(
         .accept()
         .map_err(|error| format!("Could not prepare the bastion relay: {error}"))?;
     thread::spawn(move || {
-        if let Err(error) = relay_jump(&mut jump_client, channel, relay, cancellation.as_ref()) {
-            eprintln!("servmgrbox bastion relay closed: {error}");
+        match relay_jump(&mut jump_client, channel, relay, cancellation.as_ref()) {
+            // Визит окончен или операция отменена: так ретранслятор и заканчивают.
+            Err(error) if error == OPERATION_CANCELLED => {}
+            Err(error) => eprintln!("servmgrbox bastion relay closed: {error}"),
+            Ok(()) => {}
         }
     });
     Ok(transport)
@@ -1634,6 +1680,7 @@ fn verify_host_key(
         Verdict::Unknown => Err(format!(
             "{HOST_KEY_UNKNOWN}{}",
             json!({
+                "serverId": profile.id,
                 "host": profile.host,
                 "port": profile.port,
                 "keyType": format!("{key_type:?}"),
@@ -1643,6 +1690,7 @@ fn verify_host_key(
         Verdict::Changed(previous) => Err(format!(
             "{HOST_KEY_MISMATCH}{}",
             json!({
+                "serverId": profile.id,
                 "host": profile.host,
                 "port": profile.port,
                 "keyType": format!("{key_type:?}"),
@@ -1708,7 +1756,7 @@ fn confirmed_host_key(
         // На самом узле вход не выполняется, а промежуточные до него
         // `open_session` проверяет как обычно.
         let mut visited = vec![node.id.clone()];
-        let (session, _) = open_session(node, None, store, &mut visited, Entry::Fresh)?;
+        let (session, _) = open_session(node, None, store, &mut visited, Entry::Fresh, None)?;
         let Some((key, _)) = session.host_key() else {
             return Err("The SSH server did not present a host key".to_string());
         };

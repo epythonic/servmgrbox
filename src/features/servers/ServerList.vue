@@ -15,8 +15,8 @@ const { openIds, find } = defineProps<{
   /** Подходит ли сервер запросу. Где искать, решает каркас: опись — другой раздел. */
   find: (server: ServerProfile, query: string) => boolean;
 }>();
-/** Места под сводку сервера с тем, что совпало, и под слова о неполных сведениях: что в них, решает каркас. */
-defineSlots<{ summary: (props: { server: ServerProfile; query: string }) => unknown; unknown: () => unknown }>();
+/** Места под кнопку и ход обхода, сводку сервера с тем, что совпало, и под слова о неполных сведениях: что в них, решает каркас. */
+defineSlots<{ actions: () => unknown; sweep: () => unknown; summary: (props: { server: ServerProfile; query: string }) => unknown; unknown: () => unknown }>();
 const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string]; inventory: [serverId: string]; help: [] }>();
 const { t } = useI18n();
 const query = ref("");
@@ -30,6 +30,7 @@ const groups = computed(() => groupServers(query.value.trim() ? servers.list.fil
       <h1 id="server-list-title">{{ t("servers.title") }}</h1>
       <span v-if="servers.list.length" class="count">{{ t("servers.count", { count: servers.list.length }, servers.list.length) }}</span>
       <AppButton variant="quiet" icon="help" class="help" data-shell="list-help" @click="emit('help')">{{ t("help.title") }}</AppButton>
+      <slot v-if="servers.list.length" name="actions" />
       <AppButton variant="primary" icon="plus" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
     </header>
 
@@ -42,6 +43,7 @@ const groups = computed(() => groupServers(query.value.trim() ? servers.list.fil
         <AppIcon name="search" :size="16" />
         <input v-model="query" type="search" data-shell="server-search" autocomplete="off" spellcheck="false" :aria-label="t('servers.search')" :placeholder="t('servers.search')" />
       </label>
+      <slot name="sweep" />
       <p v-if="!groups.length" class="not-found" role="status" data-server-list="not-found">{{ t("servers.notFound", { query }) }} <slot name="unknown" /></p>
       <section v-for="group in groups" :key="group.name" class="group">
         <h2>{{ group.name || t("servers.ungrouped") }}</h2>

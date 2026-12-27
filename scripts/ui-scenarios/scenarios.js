@@ -1569,6 +1569,119 @@
     page.close();
   }
 
+  /** Обход серверов: вопросы до начала, ход, итог, остановка. */
+  async function sweepScenarios() {
+    const page = await openFrame("sweep", '[data-sweep="start"]');
+    const { fake } = page;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const visits = () => fake.argsOf("visit_server").length;
+    const at = (name) => `[data-sweep="${name}"]`;
+    const done = () => until(() => page.count(at("summary")) === 1, "the sweep to end", 15000);
+    const failure = (serverId, step, target = null) => ({ outcome: "failed", failure: { step, serverId, server: `web-${serverId.slice(1).padStart(2, "0")}`, host: "10.0.0.7", port: 22, detail: "", target, message: "", login: null } });
+    const order = page.attrs("[data-server]", "data-server").join();
+
+    await page.click('[data-server-open="s1"]');
+    await until(() => fake.argsOf("read_inventory_part").length === 5, "the inventory of the open server", 8000);
+    await page.click('[data-shell="server-list"]');
+    fake.locked = true;
+    await page.click(at("start"));
+    await until(() => page.count('[data-question="unlock"]') === 1, "the master password question");
+    check("sweep: the master password is asked before the first visit", visits() === 0 && page.find(at("start")).disabled);
+    await page.click('[data-question="refuse"]');
+    await until(() => !page.find(at("start")).disabled, "the button to come back");
+    check("sweep: a refusal starts nothing and is not a failure", visits() === 0 && page.count(at("done")) === 0 && page.count(at("running")) === 0);
+
+    fake.visitMs = 250;
+    await page.click(at("start"));
+    await page.fill('[data-question="password"]', "correct horse");
+    await page.enter('[data-question="password"]');
+    await until(() => page.count(at("progress")) === 1 && visits() > 4, "the sweep to go");
+    check("sweep: the progress is shown and the operation bar stays calm", /Обновляем опись: \d+ из 50/.test(flat(at("progress"))) && flat(at("current")) !== "" && flat(".operation-bar").includes("Операций нет"), `${flat(at("progress"))} | ${flat(".operation-bar")}`);
+    check("sweep: a second one cannot be started", page.find(at("start")).disabled);
+    await page.click(tab("s1"));
+    await until(() => page.count(at("running")) === 0, "another section");
+    const before = visits();
+    await until(() => visits() > before, "the sweep to go on in another section");
+    await page.click('[data-shell="server-list"]');
+    check("sweep: it goes on in another section and is seen again", page.count(at("running")) === 1, flat(at("progress")));
+    fake.visitMs = 20;
+    await done();
+    check("sweep: every server is visited once, four at a time at most", visits() === 50 && new Set(fake.argsOf("visit_server").map(({ serverId }) => serverId)).size === 50 && fake.widestVisits === 4, `${visits()} visits, ${fake.widestVisits} at a time`);
+    check("sweep: all of them are said to be read", flat(at("summary")) === "Опись обновлена: прочитаны все 50 серверов." && page.count("[data-sweep-row]") === 0, flat(at("summary")));
+    check("sweep: it opens no tabs, connects nothing and moves nobody", page.count("[data-tab]") === 1 && fake.argsOf("connect_server").length === 1 && page.count("[data-server] .connected") === 1 && page.attrs("[data-server]", "data-server").join() === order);
+
+    // Причины: изменившийся ключ стоит первым, а за упавшим промежуточным никого не тревожат.
+    for (const id of ["s6", "s8"]) fake.servers.find((server) => server.id === id).jumpHostId = "s7";
+    Object.assign(fake.visitAnswers, {
+      s3: { outcome: "hostKey", serverId: "s3", changed: true },
+      s4: failure("s4", "timeout"),
+      s5: { outcome: "read", gaps: { containers: "needsRoot" } },
+      s6: failure("s7", "refused", "web-06"),
+      s9: { outcome: "hostKey", serverId: "s9", changed: false },
+    });
+    fake.rejectedVisits.s10 = true;
+    await page.click(at("start"));
+    await done();
+    const row = (id) => flat(`[data-sweep-row="${id}"]`);
+    check("sweep: the numbers are not called a success", flat(at("summary")) === "Обновлено полностью 42 из 50. Частично — 1 сервер. Не обновлены 7 серверов.", flat(at("summary")));
+    check("sweep: a changed key stands first and apart", page.attr("[data-sweep-row]", "data-sweep-row") === "s3" && page.find('[data-sweep-row="s3"]').classList.contains("danger") && row("s3").includes("Ключ сервера изменился"), row("s3"));
+    check("sweep: every reason is named", row("s4").includes("web-04") && row("s5").includes("Контейнеры: нужен root") && row("s9").includes("незнаком") && row("s10").includes("раньше отклонил вход"), [row("s4"), row("s5"), row("s9"), row("s10")].join(" | "));
+    const tried = fake.argsOf("visit_server").slice(50).map(({ serverId }) => serverId);
+    check("sweep: nobody is visited behind a jump host that failed, nor after a rejected login", !tried.includes("s8") && !tried.includes("s10") && row("s8").includes("промежуточный сервер «web-07»"), `${row("s8")} | ${tried.length}`);
+    const frame = page.window.frameElement;
+    const size = { width: frame.style.width, height: frame.style.height };
+    Object.assign(frame.style, { width: "640px", height: "480px" });
+    await pause(150);
+    const box = page.rect(at("done"));
+    check("sweep: the result fits the smallest window", box.left >= 0 && box.right <= 640 && page.window.document.documentElement.scrollWidth <= 640, `${box.left}..${box.right}`);
+    Object.assign(frame.style, size);
+    await page.click('[data-server="s4"] [data-server-action="inventory"]');
+    check("sweep: the inventory says that the last visit failed", flat('[data-inventory="missed"]').includes("не обновил"), flat('[data-inventory="missed"]'));
+    await page.click('[data-inventory="close"]');
+    await page.click('[data-sweep-row="s4"] .name');
+    await until(() => fake.argsOf("connect_server").some(({ serverId }) => serverId === "s4"), "the server to open");
+    check("sweep: a server opens from the result", page.count("[data-tab]") === 2);
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server="s4"] [data-server-action="inventory"]');
+    check("sweep: a connection forgets the failed visit", page.count('[data-inventory="missed"]') === 0);
+    await page.click('[data-inventory="close"]');
+    await page.click(at("dismiss"));
+    check("sweep: the result goes away when asked", page.count(at("done")) === 0);
+
+    // Остановка: идущие прекращены, новые не начаты, прочитанное осталось.
+    fake.visitAnswers = {};
+    fake.rejectedVisits = {};
+    fake.visitMs = 60;
+    const earlier = visits();
+    await page.click(at("start"));
+    await until(() => visits() > earlier + 8, "some visits");
+    await page.click(at("stop"));
+    await done();
+    const stoppedAt = visits();
+    await pause(300);
+    check("sweep: stopping starts no new visits and keeps what was read", visits() === stoppedAt && stoppedAt < earlier + 50 && flat(at("summary")).startsWith("Обход остановлен.") && row("s50").includes("обход остановлен"), flat(at("summary")));
+
+    // Агент: сначала сказано, сколько серверов он откроет.
+    for (const id of ["s11", "s12", "s13"]) fake.servers.find((server) => server.id === id).authMethod = "agent";
+    fake.visitMs = 10;
+    await page.click(at("start"));
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the agent");
+    check("sweep: the number of servers behind the agent is told first", flat('[data-shell="confirm"]').includes("Через агент входят 3 сервера") && visits() === stoppedAt, flat('[data-shell="confirm"]'));
+    await page.click('[data-shell="confirm-no"]');
+    await pause(100);
+    check("sweep: a refusal of the agent starts nothing", visits() === stoppedAt);
+    fake.visitAnswers.s11 = failure("s11", "agentRefused");
+    await page.click(at("start"));
+    await page.click('[data-shell="confirm-yes"]');
+    await done();
+    const asked = fake.argsOf("visit_server").slice(stoppedAt).map(({ serverId }) => serverId);
+    check("sweep: after a refused signature the agent is left alone", asked.includes("s11") && !asked.includes("s12") && !asked.includes("s13") && row("s12").includes("SSH-агент отказал") && asked.length === 48, `${asked.length} | ${row("s12")}`);
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="en"]');
+    check("sweep: the result is told in English too", flat(at("summary")) === "Fully updated: 47 of 50. Not updated: 3 servers." && row("s12").includes("the SSH agent refused"), `${flat(at("summary"))} | ${row("s12")}`);
+    page.close();
+  }
+
   /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
   async function connectionScenarios() {
     const failure = (message) => () => { throw { kind: "message", message }; };
@@ -6524,7 +6637,7 @@
     page.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

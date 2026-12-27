@@ -58,7 +58,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Starea serverului</h3>
-      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat. Clopoțelul din antet adună problemele tuturor serverelor conectate, orice ar fi deschis: discuri, memorie, încărcare, servicii căzute, containere. Ce nu s-a putut verifica este numit, nu considerat sănătos. În lista serverelor se văd memoria, discul cel mai plin, încărcarea și timpul de funcționare al serverelor conectate, iar la celelalte — ultimele valori cunoscute, cu ora lor. Fiecare server are o fișă: cine răspunde, unde sunt copiile de rezervă, la ce să fii atent. Aplicația ține minte ce rulează pe server, iar căutarea găsește fără conectare unde este un site, o bază de date sau un port.
+      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat. Clopoțelul din antet adună problemele tuturor serverelor conectate, orice ar fi deschis: discuri, memorie, încărcare, servicii căzute, containere. Ce nu s-a putut verifica este numit, nu considerat sănătos. În lista serverelor se văd memoria, discul cel mai plin, încărcarea și timpul de funcționare al serverelor conectate, iar la celelalte — ultimele valori cunoscute, cu ora lor. Fiecare server are o fișă: cine răspunde, unde sunt copiile de rezervă, la ce să fii atent. Aplicația ține minte ce rulează pe server, iar căutarea găsește fără conectare unde este un site, o bază de date sau un port. Un singur buton parcurge toate serverele și actualizează aceste date.
     </td>
     <td valign="top">
       <h3>Loguri</h3>
@@ -307,7 +307,7 @@ servmgrbox/
 │   │   ├── credential_failure.rs # motivul pentru care seiful de parole nu a fost deschis sau modificat
 │   │   ├── credentials.rs    # secrete criptate
 │   │   ├── server_summaries.rs # ultima stare cunoscută a serverelor; se uită odată cu adresa
-│   │   ├── inventory.rs      # inventarul serverelor: sistem, site-uri, containere, servicii, porturi
+│   │   ├── inventory.rs      # inventarul serverelor și vizitele care îl actualizează: sistem, site-uri, containere, servicii, porturi
 │   │   ├── migrations.rs     # actualizarea schemei bazei de date, pas cu pas
 │   │   ├── workspace.rs      # filele deschise și setările de aspect
 │   │   ├── storage.rs        # SQLite

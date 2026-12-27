@@ -237,7 +237,9 @@ export interface LoginAttempt {
 export interface ConnectionFailure {
   kind: "connectionFailed";
   step: ConnectionStep;
-  /** Имя сервера, на котором подключение прервалось: конечного или промежуточного. */
+  /** Сервер, на котором подключение прервалось: конечный или промежуточный. */
+  serverId: string;
+  /** Имя этого сервера. */
   server: string;
   host: string;
   port: number;
@@ -2405,4 +2407,41 @@ export interface InventoryRecord {
   complete: boolean;
   content: InventoryContent | null;
   failure: { at: number; gap: InventoryGap; detail: string } | null;
+}
+
+/** Причина неудачного подключения внутри итога визита. */
+export type VisitFailure = Omit<ConnectionFailure, "kind">;
+
+/** Чем закончился визит обхода. Вопросов визит не задаёт: то, что решает пользователь, — тоже итог. */
+export type VisitOutcome =
+  | { outcome: "read"; records: InventoryRecord[] }
+  /** Ключ этого или промежуточного сервера незнаком или изменился. */
+  | { outcome: "hostKey"; serverId: string; changed: boolean }
+  | { outcome: "vaultLocked" }
+  /** Этот или промежуточный сервер отклонил вход раньше; новой попытки не было. */
+  | { outcome: "rejectedBefore"; serverId: string }
+  | { outcome: "failed"; failure: VisitFailure }
+  /** Соединение, открытое пользователем, пропало; заново обход не входил. */
+  | { outcome: "disconnected" }
+  | { outcome: "broken"; detail: string };
+
+/** Последний визит, который не удался. */
+export interface VisitRecord {
+  serverId: string;
+  /** `Date.now()`. */
+  at: number;
+  outcome: VisitOutcome;
+}
+
+/** Что известно о визите до обхода. */
+export interface VisitPlan {
+  serverId: string;
+  /** Сервер и его промежуточные, от него к этому компьютеру. */
+  way: string[];
+  /** Пользователь к нему подключён: входить не нужно. */
+  open: boolean;
+  /** Вход на него или на промежуточный подписывает агент. */
+  agent: boolean;
+  /** Кто из них отклонил вход в прошлый раз. */
+  rejectedBy: string | null;
 }

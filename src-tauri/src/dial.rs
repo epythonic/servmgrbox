@@ -9,11 +9,15 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{LazyLock, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Сколько ждать соединения со всеми адресами вместе.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Как часто, ожидая адреса имени, проверять отмену.
+const RESOLVE_CHECK: Duration = Duration::from_millis(50);
 /// Из какого промежутка берётся случайный порт этого компьютера: он отведён для
 /// временных портов (RFC 6335).
 const RANDOM_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
@@ -56,10 +60,7 @@ pub(crate) fn dial(
 ) -> Result<(TcpStream, SocketAddr), DialFailure> {
     let addresses = match entry {
         Entry::Again(address) => vec![address],
-        Entry::Fresh => format!("{host}:{port}")
-            .to_socket_addrs()
-            .map_err(|error| DialFailure::Unresolved(error.to_string()))?
-            .collect(),
+        Entry::Fresh => resolve(format!("{host}:{port}"), &may_continue)?,
     };
     try_each(
         &addresses,
@@ -70,6 +71,32 @@ pub(crate) fn dial(
             Entry::Again(_) => connect_from(address, time, random_port),
         },
     )
+}
+
+/// Находит адреса имени. Система ищет их сколько захочет и прервать себя не даёт,
+/// поэтому ждёт её отдельный поток: отменённая операция его бросает.
+fn resolve(
+    name: String,
+    may_continue: impl Fn() -> Result<(), String>,
+) -> Result<Vec<SocketAddr>, DialFailure> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let found = name.to_socket_addrs().map(Iterator::collect);
+        // Ответ, которого уже не ждут, никому не нужен.
+        let _ = sender.send(found);
+    });
+    loop {
+        may_continue().map_err(DialFailure::Stopped)?;
+        match receiver.recv_timeout(RESOLVE_CHECK) {
+            Ok(found) => {
+                return found.map_err(|error: Error| DialFailure::Unresolved(error.to_string()))
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(DialFailure::Unresolved(String::new()))
+            }
+        }
+    }
 }
 
 /// Пробует адреса по порядку до первого ответившего. Адресу, за которым есть

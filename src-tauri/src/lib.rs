@@ -1253,6 +1253,37 @@ fn get_inventory(state: State<'_, AppState>) -> Result<Vec<InventoryRecord>, App
     Ok(inventory::records::list(&state.store)?)
 }
 
+/// Последние неудачные визиты обхода: они видны рядом с описью и после перезапуска.
+#[tauri::command]
+fn get_server_visits(state: State<'_, AppState>) -> Result<Vec<VisitRecord>, AppError> {
+    Ok(inventory::visits::list(&state.store)?)
+}
+
+/// Что известно об обходе заранее. С `secrets` просит отпереть хранилище, если оно
+/// кому-то из серверов нужно; сама ни к кому не подключается.
+#[tauri::command]
+fn plan_visits(state: State<'_, AppState>, secrets: bool) -> Result<Vec<VisitPlan>, AppError> {
+    Ok(inventory::visit::plan(&state.store, secrets)?)
+}
+
+/// Один визит обхода: подключиться, прочитать опись и отключиться. Вопросов не
+/// задаёт: то, что решает пользователь, возвращается итогом. `open` — в плане сервер
+/// был подключён, и входить на него заново нельзя.
+#[tauri::command]
+fn visit_server(
+    state: State<'_, AppState>,
+    server_id: String,
+    open: bool,
+    operation_id: Option<String>,
+) -> Result<VisitOutcome, AppError> {
+    Ok(inventory::visit::visit(
+        &state.store,
+        &server_id,
+        open,
+        operation_id.as_deref(),
+    )?)
+}
+
 /// Читает и запоминает часть описи подключённого сервера. `as_root` ставит только
 /// просьба пользователя. `None` — сервер тем временем сменил адрес или удалён.
 #[tauri::command]
@@ -1526,11 +1557,9 @@ fn connect_server(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ServerConnection, AppError> {
-    Ok(overview::connect(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    let connection = overview::connect(&state.store, &server_id, operation_id.as_deref())?;
+    inventory::visits::connected(&state.store, &server_id)?;
+    Ok(connection)
 }
 
 #[tauri::command]
@@ -2602,6 +2631,9 @@ pub fn run() {
             save_server_summary,
             get_inventory,
             read_inventory_part,
+            get_server_visits,
+            plan_visits,
+            visit_server,
             get_outdated_programs,
             set_auto_updates,
             get_power_state,

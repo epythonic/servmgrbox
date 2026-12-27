@@ -11,6 +11,8 @@ import { useHelp } from "@/features/help/store";
 import InventoryDialog from "@/features/inventory/InventoryDialog.vue";
 import InventoryHits from "@/features/inventory/InventoryHits.vue";
 import { useInventory } from "@/features/inventory/store";
+import { useSweep } from "@/features/inventory/sweep-store";
+import SweepPanel from "@/features/inventory/SweepPanel.vue";
 import NewsStack from "@/features/problems/NewsStack.vue";
 import ServerSummary from "@/features/problems/ServerSummary.vue";
 import { useProblems } from "@/features/problems/store";
@@ -72,6 +74,7 @@ const { checkAll } = useProblemWatch();
 useSummaryWatch();
 useInventoryWatch();
 const inventory = useInventory();
+const sweep = useSweep();
 
 const startupError = shallowRef<StartupError | null>(null);
 /** Сбой запуска, который бэкенд не предусмотрел. */
@@ -248,6 +251,8 @@ onBeforeUnmount(() => {
               </p>
               <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="(serverId, correction) => servers.openForm('edit', serverId, correction)" />
               <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" :find="(server, query) => inventory.find(server, query) !== null" @open="workspace.connect" @remove="removeServer" @inventory="described = $event" @help="help.toggle('start')">
+                <template #actions><AppButton icon="refresh" :disabled="sweep.busy" data-sweep="start" @click="sweep.start()">{{ t("inventory.sweep.start") }}</AppButton></template>
+                <template #sweep><SweepPanel :name-of="serverName" @open="workspace.connect" /></template>
                 <template #summary="{ server, query }">
                   <InventoryHits v-if="query.trim() && inventory.find(server, query)?.length" :hits="inventory.find(server, query) ?? []" />
                   <ServerSummary :server-id="server.id" />
@@ -273,7 +278,7 @@ onBeforeUnmount(() => {
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
     <VaultDialog v-if="overlay === 'vault'" v-model:lock-minutes="settings.vaultLockMinutes" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
-    <InventoryDialog v-if="describedServer && !servers.form" :server="describedServer" @close="described = null" @edit="servers.openForm('edit', describedServer.id)" />
+    <InventoryDialog v-if="describedServer && !servers.form" :server="describedServer" :name-of="serverName" @close="described = null" @edit="servers.openForm('edit', describedServer.id)" />
     <ConfirmDialog />
     <NewsStack :name-of="serverName" @open="workspace.openOn" />
     <QuestionDialogs />

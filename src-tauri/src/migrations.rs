@@ -20,6 +20,7 @@ const STEPS: &[Step] = &[
     add_agent_login,
     add_server_card,
     remember_inventory,
+    remember_visits,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -243,6 +244,19 @@ fn remember_inventory(transaction: &Transaction) -> rusqlite::Result<()> {
             gap TEXT,
             detail TEXT NOT NULL,
             PRIMARY KEY (server_id, part)
+         );",
+    )
+}
+
+/// Версия 9: последний неудачный визит обхода. `rejected` — сервер отклонил вход, и
+/// без пользователя на него больше не входят.
+fn remember_visits(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE server_visits (
+            server_id TEXT PRIMARY KEY NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            visited_at INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            rejected INTEGER NOT NULL
          );",
     )
 }

@@ -186,6 +186,16 @@
     inventoryAnswers: {},
     inventoryAsRoot: {},
     emptyInventory: { system: { distro: "Debian GNU/Linux 12", architecture: "x86_64" }, containers: { items: null }, services: { items: [] }, ports: { items: [] }, sites: { items: [], servers: [], unreadFiles: 0 } },
+    /** Чем кончится визит обхода, по серверу; чего здесь нет, то прочитано. Прежний отказ — `rejectedVisits`. */
+    visitAnswers: {},
+    rejectedVisits: {},
+    /** Неудачные визиты в «базе», сколько визитов идёт сейчас, шло сразу и сколько длится один. */
+    visits: [],
+    visiting: 0,
+    widestVisits: 0,
+    visitMs: 30,
+    /** Серверы, к которым подключён пользователь. */
+    openServers: new Set(),
     /** Возможности «сервера»: они приходят с подключением. */
     capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
     /**
@@ -442,6 +452,12 @@
       for (let number = 3; number <= 30; number += 1) fake.servers.push({ ...fake.servers[0], id: `s${number}`, name: `web-${number}.production.example`, port: 2300 + number, groupName: number % 3 ? "Рабочие" : undefined, tags: number % 4 ? [] : ["база", "резерв"] });
       fake.summaries = fake.servers.filter((_, index) => index % 2).map(({ id }, index) => ({ serverId: id, summary: { readAt: Date.UTC(2026, 11, 20, 10, index), memoryPercent: index % 5 ? 20 + index : null, disk: { mount: index % 3 ? "/" : "/var/lib/docker/volumes/customers/postgresql", percent: 40 + index }, load: index / 4, cores: 1 + (index % 8), problems: index % 4, level: index % 4 ? "attention" : null } }));
       fake.signals = { s1: { system: { load: 9.5, disks: [fileSystem("/", "/dev/sda2", 97, 3)], services: { status: "known", names: ["nginx.service"] } } } };
+    },
+    /** Пятьдесят серверов для обхода; вкладка открыта у первого. */
+    sweep: () => {
+      fake.settings.language = "ru";
+      fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }], activeServerId: null };
+      for (let number = 3; number <= 50; number += 1) fake.servers.push({ ...fake.servers[0], id: `s${number}`, name: `web-${String(number).padStart(2, "0")}`, port: 2300 + number });
     },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
@@ -895,8 +911,12 @@
       return fake.vaultStatus();
     },
     reset_credentials: () => { fake.vault = { configured: false, setUp: false, password: null }; fake.secrets = {}; fake.locked = false; return fake.vaultStatus(); },
-    connect_server: ({ serverId }) => ({ serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) }),
-    disconnect_server: () => null,
+    connect_server: ({ serverId }) => {
+      fake.openServers.add(serverId);
+      fake.visits = fake.visits.filter((visit) => visit.serverId !== serverId);
+      return { serverId, connectedAt: now, capabilities: structuredClone(fake.capabilities) };
+    },
+    disconnect_server: ({ serverId }) => { fake.openServers.delete(serverId); return null; },
     cancel_operation: () => null,
     // Между двумя чтениями процессор занят на пятую часть времени.
     get_overview: ({ serverId }) => {
@@ -1143,6 +1163,34 @@
         : { serverId, part, readAt: Date.now(), asRoot, complete: answer.complete ?? true, content: answer.content, failure: null };
       fake.inventory = [...fake.inventory.filter((item) => item.serverId !== serverId || item.part !== part), record];
       return structuredClone(record);
+    },
+    get_server_visits: () => structuredClone(fake.visits),
+    // Как настоящий бэкенд: хранилище нужно, только если к кому-то входят с сохранённым секретом.
+    plan_visits: ({ secrets }) => fake.servers.map((server) => {
+      const way = [server];
+      while (way.at(-1).jumpHostId) way.push(fake.servers.find(({ id }) => id === way.at(-1).jumpHostId));
+      const open = fake.openServers.has(server.id);
+      const rejectedBy = open ? null : way.find(({ id }) => fake.rejectedVisits[id])?.id ?? null;
+      if (secrets && fake.locked && !open && !rejectedBy && way.some(({ authMethod }) => authMethod !== "agent")) throw { kind: "masterPasswordRequired", message: "Unlock the credential vault" };
+      return { serverId: server.id, way: way.map(({ id }) => id), open, agent: !open && way.some(({ authMethod }) => authMethod === "agent"), rejectedBy };
+    }),
+    visit_server: async ({ serverId }) => {
+      fake.visiting += 1;
+      fake.widestVisits = Math.max(fake.widestVisits, fake.visiting);
+      await new Promise((resolve) => setTimeout(resolve, fake.visitMs));
+      fake.visiting -= 1;
+      const answer = fake.visitAnswers[serverId] ?? { outcome: "read" };
+      fake.visits = fake.visits.filter((visit) => visit.serverId !== serverId);
+      if (answer.outcome !== "read") {
+        fake.visits.push({ serverId, at: Date.now(), outcome: answer });
+        return structuredClone(answer);
+      }
+      const records = ["system", "sites", "containers", "services", "ports"].map((part) => {
+        const gap = answer.gaps?.[part];
+        return { serverId, part, readAt: gap ? null : Date.now(), asRoot: false, complete: true, content: gap ? null : { part, ...fake.emptyInventory[part] }, failure: gap ? { at: Date.now(), gap, detail: "" } : null };
+      });
+      fake.inventory = [...fake.inventory.filter((item) => item.serverId !== serverId), ...records];
+      return structuredClone({ outcome: "read", records });
     },
     // Как настоящий бэкенд: сводка с прежнего адреса не записывается.
     save_server_summary: ({ serverId, address, summary }) => {

@@ -32,7 +32,7 @@ describe("tunnel failure", () => {
 
   it("says at which step the connection to the server failed", () => {
     setLanguage("en");
-    const connection = { step: "refused", server: "Alpha", host: "10.0.0.1", port: 22, target: null, detail: "os error 61", message: "Could not connect", login: null } as const;
+    const connection = { step: "refused", serverId: "a", server: "Alpha", host: "10.0.0.1", port: 22, target: null, detail: "os error 61", message: "Could not connect", login: null } as const;
     const text = tunnelFailureText(failure("connection", { connection }));
     expect(text.title).toBe(i18n.global.t("connect.failure.refused", { server: "Alpha", host: "10.0.0.1", port: "22" }));
     expect(text.detail).toBe("os error 61");

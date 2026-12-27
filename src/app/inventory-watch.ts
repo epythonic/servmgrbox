@@ -89,6 +89,8 @@ export function useInventoryWatch(): void {
       for (const { serverId, at } of connected) {
         if (passes.has(serverId)) continue;
         const since = Date.now();
+        // Удачное подключение сняло с сервера прежнюю неудачу обхода.
+        void inventory.loadVisits();
         const pass = startInventoryPass((part) => readPart(serverId, part, at, since));
         passes.set(serverId, { openedAt: at, pass });
       }
