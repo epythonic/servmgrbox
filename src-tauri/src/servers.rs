@@ -8,9 +8,12 @@
 use crate::host_name::{self, HostProblem};
 use crate::models::{
     AuthMethod, SecretChange, ServerDeleteResult, ServerDraft, ServerProfile, ServerSaveResult,
+    SummaryAddress,
 };
 use crate::server_failure::{ServerFailure, ServerField, ServerReason};
+use crate::server_summaries;
 use crate::ssh;
+use crate::ssh_agent;
 use crate::storage::{server_by_id, server_list, Store};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -91,13 +94,29 @@ fn check(draft: &ServerDraft, servers: &[ServerProfile]) -> Result<ServerProfile
     if existing.is_none() && !draft.is_new {
         return Err(ServerFailure::new(ServerReason::Gone, ""));
     }
-    let key_path = match draft.auth_method {
-        AuthMethod::Password => None,
-        AuthMethod::PrivateKey => Some(required(
-            draft.key_path.as_deref().unwrap_or_default(),
-            ServerField::KeyPath,
-        )?),
-    };
+    // Поля другого способа входа не сохраняются: форма их не показывает.
+    let (mut key_path, mut agent_key, mut agent_path) = (None, None, None);
+    match draft.auth_method {
+        AuthMethod::Password => {}
+        AuthMethod::PrivateKey => {
+            key_path = Some(required(
+                draft.key_path.as_deref().unwrap_or_default(),
+                ServerField::KeyPath,
+            )?);
+        }
+        AuthMethod::Agent => {
+            // Строка, в которой ключа нет, — то же, что не выбранный ключ.
+            agent_key = optional(draft.agent_key.as_deref())
+                .filter(|line| ssh_agent::blob_of(line).is_some());
+            if agent_key.is_none() {
+                return Err(ServerFailure::field(
+                    ServerReason::Empty,
+                    ServerField::AgentKey,
+                ));
+            }
+            agent_path = optional(draft.agent_path.as_deref());
+        }
+    }
     if draft.notes.len() > NOTES_LIMIT {
         return Err(ServerFailure::field(
             ServerReason::NotesTooLong,
@@ -116,6 +135,8 @@ fn check(draft: &ServerDraft, servers: &[ServerProfile]) -> Result<ServerProfile
             .ok_or_else(|| ServerFailure::field(ServerReason::BadPort, ServerField::Port))?,
         auth_method: draft.auth_method.clone(),
         key_path,
+        agent_key,
+        agent_path,
         jump_host_id: optional(draft.jump_host_id.as_deref()),
         group_name: optional(draft.group_name.as_deref()),
         tags: draft
@@ -157,12 +178,26 @@ fn affected(draft: &ServerDraft, next: &ServerProfile, servers: &[ServerProfile]
     let Some(old) = servers.iter().find(|server| server.id == next.id) else {
         return Vec::new();
     };
-    let secret = match next.auth_method {
-        AuthMethod::Password => &draft.secrets.password,
-        AuthMethod::PrivateKey => &draft.secrets.key_passphrase,
+    let kept = match next.auth_method {
+        AuthMethod::Password => matches!(draft.secrets.password, SecretChange::Keep),
+        AuthMethod::PrivateKey => matches!(draft.secrets.key_passphrase, SecretChange::Keep),
+        AuthMethod::Agent => true,
     };
-    let kept = matches!(secret, SecretChange::Keep);
     if kept && ssh::profile_key(old) == ssh::profile_key(next) {
+        return Vec::new();
+    }
+    routed_through(servers, &next.id)
+}
+
+/// Серверы, за адресом которых после сохранения может быть другая машина: этот,
+/// если у него сменили адрес, порт или промежуточный сервер, и все, кто
+/// подключается через него.
+fn moved(next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
+    let same = servers
+        .iter()
+        .find(|server| server.id == next.id)
+        .is_none_or(|old| SummaryAddress::from(old) == SummaryAddress::from(next));
+    if same {
         return Vec::new();
     }
     routed_through(servers, &next.id)
@@ -189,6 +224,7 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
     let servers = server_list(&transaction)?;
     let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
     write(&transaction, &next).map_err(not_written)?;
+    server_summaries::forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
     let server = server_by_id(&transaction, &next.id)?
         .ok_or_else(|| ServerFailure::new(ServerReason::Gone, "").into_error())?;
 
@@ -216,12 +252,14 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
     let auth_method = match server.auth_method {
         AuthMethod::Password => "password",
         AuthMethod::PrivateKey => "privateKey",
+        AuthMethod::Agent => "agent",
     };
     connection.execute(
         "INSERT INTO servers
             (id, name, host, username, port, auth_method, key_path, group_name,
-             tags_json, favorite, created_at, updated_at, jump_host_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             tags_json, favorite, created_at, updated_at, jump_host_id,
+             agent_key, agent_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             host = excluded.host,
@@ -233,6 +271,8 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
             tags_json = excluded.tags_json,
             favorite = excluded.favorite,
             jump_host_id = excluded.jump_host_id,
+            agent_key = excluded.agent_key,
+            agent_path = excluded.agent_path,
             updated_at = excluded.updated_at",
         params![
             server.id,
@@ -248,6 +288,8 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
             server.created_at,
             server.updated_at,
             server.jump_host_id,
+            server.agent_key,
+            server.agent_path,
         ],
     )?;
     connection.execute(
@@ -260,13 +302,16 @@ fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()
 
 /// Удаляет сервер. Мастер-пароль не нужен: при запертом хранилище секреты сотрёт
 /// следующее отпирание. Те, кто ходил через этот сервер, станут подключаться
-/// напрямую.
+/// напрямую, и прежние сводки о них больше не верны.
 pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResult, String> {
-    let connection = store.connection()?;
-    let invalidated_server_ids = routed_through(&server_list(&connection)?, server_id);
-    connection
+    let mut connection = store.connection()?;
+    let transaction = connection.transaction().map_err(not_written)?;
+    let invalidated_server_ids = routed_through(&server_list(&transaction)?, server_id);
+    server_summaries::forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
+    transaction
         .execute("DELETE FROM servers WHERE id = ?1", [server_id])
         .map_err(not_written)?;
+    transaction.commit().map_err(not_written)?;
     Ok(ServerDeleteResult {
         secrets_erased: store.credentials().remove(server_id),
         invalidated_server_ids,
@@ -315,6 +360,16 @@ mod tests {
             check(|draft| draft.key_path = None),
             field(ServerReason::Empty, ServerField::KeyPath)
         );
+        for key in [None, Some("ssh-ed25519 AAAA"), Some("not a key")] {
+            let mut wrong = draft("web");
+            wrong.auth_method = AuthMethod::Agent;
+            wrong.agent_key = key.map(str::to_string);
+            assert_eq!(
+                refusal(&save(&temp.store, &wrong).unwrap_err()),
+                Some(field(ServerReason::Empty, ServerField::AgentKey)),
+                "{key:?}"
+            );
+        }
         assert_eq!(
             check(|draft| draft.notes = "a".repeat(NOTES_LIMIT + 1)),
             field(ServerReason::NotesTooLong, ServerField::Notes)
@@ -392,7 +447,7 @@ mod tests {
         assert_eq!(temp.store.list_servers().unwrap().len(), 1);
     }
 
-    /// Если база не записана, секреты остаются прежними.
+    /// Если база не записана, секреты и сводка остаются прежними.
     #[test]
     fn a_failed_database_restores_the_secrets() {
         let temp = TempStore::new();
@@ -400,7 +455,8 @@ mod tests {
         let mut draft = server(json!({
             "name": "web", "host": "web", "username": "root", "port": 22, "password": "old",
         }));
-        save(&temp.store, &draft).unwrap();
+        let saved = save(&temp.store, &draft).unwrap().server;
+        server_summaries::tests::remember(&temp.store, &saved);
         temp.store
             .connection()
             .unwrap()
@@ -413,12 +469,15 @@ mod tests {
             .unwrap();
         draft.secrets = server(json!({ "password": "new" })).secrets;
         draft.name = "renamed".to_string();
+        draft.host = "192.0.2.11".to_string();
+        draft.is_new = false;
         let error = save(&temp.store, &draft).unwrap_err();
         assert_eq!(refusal(&error), Some((ServerReason::NotWritten, None)));
         drop(reader);
         let secret = temp.store.get_secret(&draft.id, SecretKind::Password);
         assert_eq!(secret.unwrap().unwrap().as_str(), "old");
         assert_eq!(temp.store.get_server(&draft.id).unwrap().name, "web");
+        assert_eq!(server_summaries::tests::remembered(&temp.store), [draft.id]);
     }
 
     /// Соединения закрывает только то, от чего они зависят, и вместе с ними
@@ -467,6 +526,104 @@ mod tests {
             refusal(&save(&temp.store, &gate).unwrap_err()),
             Some((ServerReason::JumpGone, Some(ServerField::JumpHost)))
         );
+    }
+
+    /// Вход через агент хранит ключ и адрес агента, не просит хранилища и не
+    /// оставляет полей прежнего способа. Другой ключ или агент закрывают
+    /// соединения, а новое имя того же ключа — нет.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_through_an_agent_is_kept() {
+        use crate::ssh_agent::{public_line, tests::blob, AgentKey};
+        let line = |kind: &str, name: &str| {
+            let (blob, name) = (blob(kind), name.to_string());
+            Some(public_line(&AgentKey { blob, name }))
+        };
+        let temp = TempStore::new();
+        let mut draft = draft("web");
+        draft.auth_method = AuthMethod::Agent;
+        draft.agent_key = line("ssh-ed25519", "work");
+        draft.agent_path = Some(" ~/agent.sock ".to_string());
+        save(&temp.store, &draft).unwrap();
+        let kept = temp.store.get_server(&draft.id).unwrap();
+        assert_eq!(kept.auth_method, AuthMethod::Agent);
+        assert_eq!(kept.agent_key, draft.agent_key);
+        assert_eq!(kept.agent_path.as_deref(), Some("~/agent.sock"));
+        assert_eq!(kept.key_path, None);
+
+        draft.is_new = false;
+        draft.agent_key = line("ssh-ed25519", "home");
+        assert!(save_effect(&temp.store, &draft).unwrap().is_empty());
+        let mut other = draft.clone();
+        other.agent_path = None;
+        assert_eq!(
+            save_effect(&temp.store, &other).unwrap(),
+            [draft.id.clone()]
+        );
+        other = draft.clone();
+        other.agent_key = line("ssh-rsa", "work");
+        assert_eq!(
+            save_effect(&temp.store, &other).unwrap(),
+            [draft.id.clone()]
+        );
+
+        draft.auth_method = AuthMethod::PrivateKey;
+        let changed = save(&temp.store, &draft).unwrap().server;
+        assert_eq!((changed.agent_key, changed.agent_path), (None, None));
+    }
+
+    /// Сводка остаётся, пока за адресом та же машина, и уходит вместе со сводками
+    /// тех, кто подключается через этот сервер. Соседей это не касается.
+    #[test]
+    fn a_summary_is_forgotten_with_the_address() {
+        let temp = TempStore::new();
+        let store = &temp.store;
+        let mut gate = draft("gate");
+        let mut inner = draft("inner");
+        inner.jump_host_id = Some(gate.id.clone());
+        let mut deep = draft("deep");
+        deep.jump_host_id = Some(inner.id.clone());
+        let other = draft("other");
+        for draft in [&gate, &inner, &deep, &other] {
+            save(store, draft).unwrap();
+        }
+        let remember_all = || {
+            for server in store.list_servers().unwrap() {
+                server_summaries::tests::remember(store, &server);
+            }
+        };
+        let left = |mut wanted: Vec<&String>| {
+            wanted.sort();
+            let found = server_summaries::tests::remembered(store);
+            assert_eq!(found.iter().collect::<Vec<_>>(), wanted);
+        };
+        let all = || vec![&other.id, &inner.id, &deep.id];
+
+        remember_all();
+        gate.is_new = false;
+        gate.name = "other name".to_string();
+        gate.username = "admin".to_string();
+        save(store, &gate).unwrap();
+        left([all(), vec![&gate.id]].concat());
+
+        gate.host = "192.0.2.11".to_string();
+        save(store, &gate).unwrap();
+        left(vec![&other.id]);
+
+        remember_all();
+        gate.port = 2222;
+        save(store, &gate).unwrap();
+        left(vec![&other.id]);
+
+        remember_all();
+        inner.is_new = false;
+        inner.jump_host_id = Some(other.id.clone());
+        save(store, &inner).unwrap();
+        left(vec![&gate.id, &other.id]);
+
+        remember_all();
+        delete(store, &inner.id).unwrap();
+        left(vec![&gate.id, &other.id]);
     }
 
     /// Удаление не просит мастер-пароль, а секреты стирает следующее отпирание.

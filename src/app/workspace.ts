@@ -10,6 +10,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
+import { useSummaries } from "@/features/problems/summaries";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
@@ -150,6 +151,11 @@ export const useWorkspace = defineStore("workspace", () => {
     else go(activeId.value, section, inside);
   }
 
+  /** Переходит к разделу другого сервера: туда ведёт список проблем. Вкладка у сервера уже есть. */
+  function openOn(serverId: string, section: ScreenId, inside?: SectionTarget): void {
+    if (tabs.value.some((tab) => tab.serverId === serverId)) go(serverId, section, inside);
+  }
+
   /**
    * Показывает терминал или журнал сервера в нижней панели. Просьба без цели
    * возвращает к последней такой вкладке. К серверу сначала подключаются: не
@@ -235,6 +241,8 @@ export const useWorkspace = defineStore("workspace", () => {
   function serverSaved(result: ServerSaveResult, created: boolean, wanted: boolean): void {
     servers.put(result.server);
     result.invalidatedServerIds.forEach(connectionClosed);
+    // Вместе с адресом бэкенд стёр и сводки, а каких серверов это коснулось, знает он.
+    void useSummaries().load();
     if (wanted) connect(result.server.id);
     else if (created) openTab(result.server.id);
   }
@@ -243,6 +251,7 @@ export const useWorkspace = defineStore("workspace", () => {
   function serverDeleted(serverId: string, result: ServerDeleteResult): void {
     result.invalidatedServerIds.forEach(connectionClosed);
     servers.drop(serverId);
+    void useSummaries().load();
   }
 
   /** Закрывает вкладку вместе с подключением, терминалами и журналами сервера. `false` — вкладка осталась. */
@@ -321,5 +330,5 @@ export const useWorkspace = defineStore("workspace", () => {
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openTool, openTerminal, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
 });

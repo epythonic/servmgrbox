@@ -6,6 +6,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import HelpPanel from "@/features/help/HelpPanel.vue";
+import { useHelp } from "@/features/help/store";
+import NewsStack from "@/features/problems/NewsStack.vue";
+import ServerSummary from "@/features/problems/ServerSummary.vue";
+import { useProblems } from "@/features/problems/store";
+import { useSummaries } from "@/features/problems/summaries";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
 import ServerDialog from "@/features/servers/ServerDialog.vue";
 import ServerList from "@/features/servers/ServerList.vue";
@@ -20,7 +26,9 @@ import { useCommands } from "@/features/commands/store";
 import { useLogs } from "@/features/logs/store";
 import { useTerminals } from "@/features/terminal/store";
 import { useTunnels } from "@/features/tunnels/store";
+import { noteUse } from "@/shared/api/vault";
 import { onCloseRequested, platform, setQuitLabel } from "@/shared/api/window";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { errorText } from "@/shared/lib/error-text";
 import { hasUnsavedWork, navigationHeld } from "@/shared/lib/navigation-lock";
 import { saveFailure } from "@/shared/lib/save-failure";
@@ -35,6 +43,7 @@ import DockPanel from "./DockPanel.vue";
 import { mayChange } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
+import { useProblemWatch } from "./problem-watch";
 import QuestionDialogs from "./QuestionDialogs.vue";
 import { prompts, questionOpen } from "@/shared/lib/questions";
 import { removeServer } from "./remove-server";
@@ -42,14 +51,20 @@ import { screens } from "./screens";
 import { shortcutFor } from "./shortcuts";
 import SideBar from "./SideBar.vue";
 import StartupErrorScreen from "./StartupErrorScreen.vue";
+import { useSummaryWatch } from "./summary-watch";
 import { useWorkspace } from "./workspace";
+import { watchUse } from "./use-watch";
 
 const { t, locale } = useI18n();
 const settings = useSettings();
 const workspace = useWorkspace();
 const dock = useDock();
+const agentLogins = useAgentLogins();
 const servers = useServers();
-const { titleOf } = useOperationTexts();
+const help = useHelp();
+const { titleOf, serverName } = useOperationTexts();
+const { checkAll } = useProblemWatch();
+useSummaryWatch();
 
 const startupError = shallowRef<StartupError | null>(null);
 /** Сбой запуска, который бэкенд не предусмотрел. */
@@ -60,6 +75,8 @@ const overlay = ref<"palette" | "settings" | "vault" | null>(null);
 const ready = computed(() => workspace.restored && servers.ready);
 /** Экран раздела выбранной вкладки; `null` — ни одна вкладка не выбрана. */
 const screen = computed(() => (workspace.active ? screens[workspace.active.section] : null));
+/** О чём справка сейчас: об открытом разделе, а без него — о начале работы. */
+const helpTopic = computed(() => workspace.active?.section ?? "start");
 /** Навигация запрещена: открыт вопрос операции или окно с несохранённым или незавершённым. */
 const locked = computed(() => questionOpen.value || navigationHeld.value);
 /** Почему не прочитан список серверов. */
@@ -103,6 +120,10 @@ async function mayClose(): Promise<boolean> {
 // Меню приложения рисует система, а не интерфейс: свой пункт в нём подписывается на языке интерфейса.
 watch(locale, () => { void setQuitLabel(t("app.quit")).catch(() => undefined); }, { immediate: true });
 
+/** Отписка от событий, по которым видно, что приложением пользуются. */
+let unwatchUse: (() => void) | undefined;
+onBeforeUnmount(() => unwatchUse?.());
+
 /** Готовит приложение к работе. */
 async function start(): Promise<void> {
   try {
@@ -116,7 +137,10 @@ async function start(): Promise<void> {
     await useTerminals().watch();
     await useLogs().watch();
     await onCloseRequested(mayClose);
+    unwatchUse ??= watchUse(noteUse);
     await servers.load();
+    await useProblems().load();
+    await useSummaries().load();
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);
@@ -137,6 +161,12 @@ function open(name: "palette" | "settings"): void {
   if (ready.value && !locked.value) overlay.value = name;
 }
 
+/** Меняет палитру на справку. Палитра сначала возвращает фокус туда, где он был: туда же его вернёт справка. */
+function helpFromPalette(): void {
+  overlay.value = null;
+  void nextTick(() => { help.ask(helpTopic.value); });
+}
+
 /** Вносит сохранённый сервер и закрывает форму. */
 function onServerSaved(result: ServerSaveResult, created: boolean, connect: boolean): void {
   // Форма держит навигацию: вкладка откроется, только когда её уже нет.
@@ -152,6 +182,7 @@ function onKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   event.stopPropagation();
   if (shortcut === "palette") open("palette");
+  else if (shortcut === "help") { if (ready.value && !locked.value) help.toggle(helpTopic.value); }
   // Окно выбора журнала лежит в панели: свёрнутое вместе с ней, оно держало бы всё приложение.
   else if (shortcut === "dock") { if (!locked.value) dock.toggle(); }
   else if (shortcut === "scaleReset") settings.resetScale();
@@ -176,7 +207,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app">
-    <AppHeader :ready="ready" :blocked="locked" @palette="open('palette')" @settings="open('settings')" />
+    <AppHeader :ready="ready" :blocked="locked" @palette="open('palette')" @settings="open('settings')" @check="checkAll" />
     <div v-if="saveFailure" class="notice" role="alert">
       <span>{{ t("app.saveFailed", { reason: saveFailure }) }}</span>
       <AppButton variant="quiet" icon="close" :label="t('app.dismiss')" @click="saveFailure = null" />
@@ -194,9 +225,14 @@ onBeforeUnmount(() => {
           <template v-else-if="ready">
             <!-- Экран создаётся заново для каждого сервера: его чтения и расписание принадлежат одному серверу. -->
             <component :is="screen" v-if="workspace.shown === 'screen' && screen && workspace.activeServer" :key="workspace.activeServer.id" :server="workspace.activeServer" @open="workspace.openSection" />
-            <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</p>
+            <p v-else-if="workspace.shown === 'connecting' && workspace.activeServer" class="boot" role="status" data-shell="connecting">
+              <span>{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</span>
+              <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
+            </p>
             <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="servers.openForm('edit', workspace.active.serverId)" />
-            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" />
+            <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
+              <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
+            </ServerList>
           </template>
           <div v-else-if="listFailure" class="boot" role="alert" data-shell="list-failed">
             <strong>{{ t("servers.failure.list") }}</strong>
@@ -207,14 +243,16 @@ onBeforeUnmount(() => {
         </div>
         <DockPanel v-if="ready" />
       </main>
+      <HelpPanel v-if="ready && help.open" :current="helpTopic" />
     </div>
     <!-- Не блокируется окнами: отменить операцию нужно и тогда, когда открыт редактор. -->
     <OperationBar v-if="ready" />
-    <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" />
+    <CommandPalette v-if="overlay === 'palette'" @close="overlay = null" @settings="open('settings')" @help="helpFromPalette" />
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
-    <VaultDialog v-if="overlay === 'vault'" @close="overlay = null" />
+    <VaultDialog v-if="overlay === 'vault'" v-model:lock-minutes="settings.vaultLockMinutes" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
     <ConfirmDialog />
+    <NewsStack :name-of="serverName" @open="workspace.openOn" />
     <QuestionDialogs />
   </div>
 </template>
@@ -228,6 +266,7 @@ onBeforeUnmount(() => {
   }
 
   .workspace {
+    position: relative;
     display: flex;
     flex: 1;
     min-height: 0;

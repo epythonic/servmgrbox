@@ -8,7 +8,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { shallowRef } from "vue";
-import { connectionFailureOf } from "../lib/connection-failure";
+import { connectionFailureOf, needsUser } from "../lib/connection-failure";
 import { OperationCancelledError } from "../lib/operation-queue";
 import { QuestionRefusedError } from "../lib/question-gate";
 import type { ServerCapabilities, ServerConnection } from "./models";
@@ -128,7 +128,7 @@ export function endSessionAfter(serverId: string, error: unknown): boolean {
     return true;
   }
   const step = connectionFailureOf(error)?.step;
-  if (step !== "authentication" && step !== "penalized" && step !== "privateKey" && step !== "noSecret") return false;
+  if (!step || !needsUser(step)) return false;
   closeSession(serverId);
   store(serverId, { state: "failed", failure: error });
   return true;

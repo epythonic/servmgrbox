@@ -30,7 +30,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
 ---
 
 > [!WARNING]
-> Proiectul este în dezvoltare și are erori cunoscute care vă pot lăsa fără acces la un server sau fără datele de pe el. Sunt descrise în secțiunea 1 a [raportului de audit](docs/AUDIT.md) (în rusă). Până la remedierea lor, nu conectați servere de producție.
+> Proiectul este tânăr. Erorile din secțiunea 1 a [raportului de audit](docs/AUDIT.md) (în rusă), care puteau duce la pierderea accesului sau a datelor, sunt remediate, dar aplicația a fost verificată mai ales pe servere de test în containere. Începeți cu un server pe care vă permiteți să-l pierdeți și păstrați o altă cale de acces și o copie de rezervă. Ce s-a verificat pe fiecare sistem este scris la [Instalare](#instalare).
 
 ## Funcții
 
@@ -38,7 +38,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td width="50%" valign="top">
       <h3>Conectare</h3>
-      Autentificare cu parolă sau cheie, lanțuri de servere intermediare (bastion), import de hosturi din <code>~/.ssh/config</code>. O cheie de server nouă sau schimbată este afișată înainte de conectare.
+      Autentificare cu parolă, cheie sau prin ssh-agent, lanțuri de servere intermediare (bastion), import de hosturi din <code>~/.ssh/config</code>. O cheie de server nouă sau schimbată este afișată înainte de conectare.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
@@ -58,7 +58,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Starea serverului</h3>
-      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat.
+      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat. Clopoțelul din antet adună problemele tuturor serverelor conectate, orice ar fi deschis: discuri, memorie, încărcare, servicii căzute, containere. Ce nu s-a putut verifica este numit, nu considerat sănătos. În lista serverelor se văd memoria, discul cel mai plin, încărcarea și timpul de funcționare al serverelor conectate, iar la celelalte — ultimele valori cunoscute, cu ora lor.
     </td>
     <td valign="top">
       <h3>Loguri</h3>
@@ -72,7 +72,13 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
     </td>
     <td valign="top">
       <h3>Tuneluri și secrete</h3>
-      Tuneluri SSH locale și la distanță și un proxy SOCKS5: un tunel este numit activ doar când funcționează, spune de ce o conexiune nu a trecut și revine singur după ce legătura se pierde. Parolele rămân pe calculatorul dumneavoastră, într-un fișier criptat, protejat de o parolă principală.
+      Tuneluri SSH locale și la distanță și un proxy SOCKS5: un tunel este numit activ doar când funcționează, spune de ce o conexiune nu a trecut și revine singur după ce legătura se pierde. Parolele rămân pe calculatorul dumneavoastră, într-un fișier criptat, protejat de o parolă principală, care se blochează singur când aplicația nu este folosită.
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <h3>Ajutor în aplicație</h3>
+      Un articol despre fiecare secțiune, în rusă și engleză: ce se afișează, ce se schimbă pe server, când este nevoie de root, ce poate merge prost și cum se anulează. Se deschide lângă secțiune, are căutare și funcționează fără internet.
     </td>
   </tr>
 </table>
@@ -103,7 +109,7 @@ Fiecare comandă trimisă unui server este o operație separată. O citire de ca
 ```mermaid
 flowchart LR
     C([Conectare]) --> H{Cheia serverului<br/>este în known_hosts?}
-    H -->|coincide| A[Autentificare cu parolă<br/>sau cheie]
+    H -->|coincide| A[Autentificare cu parolă, cheie<br/>sau prin ssh-agent]
     H -->|nouă sau diferită| Q[Afișează amprenta<br/>și întreabă]
     Q -->|acceptată| A
     A --> P[Detectează ce are<br/>serverul]
@@ -124,7 +130,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 | Fără agent pe server | Nimic de instalat, actualizat sau securizat: ajunge accesul SSH | Datele vin din rezultatul comenzilor, care diferă de la o distribuție la alta |
 | Tauri 2 și Rust | O aplicație ușoară, pe webview-ul sistemului; SSH și secretele rămân în Rust | macOS, Windows și Linux au webview-uri diferite, deci interfața trebuie verificată pe fiecare |
 | Toată interfața este din componente Vue 3, iar fiecare text se află într-un dicționar | O modificare pe un ecran nu strică altul, iar rusa și engleza rămân la fel de complete | Un text nou trebuie scris deodată în ambele limbi |
-| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Fără suport pentru ssh-agent. `~/.ssh/config` este citit după regulile OpenSSH, dar condițiile `Match` nu sunt evaluate, iar formularul spune acest lucru |
+| Conexiune SSH proprie, prin libssh2 | Funcționează la fel pe orice sistem, chiar dacă `ssh` nu este instalat | Pentru autentificarea prin ssh-agent, o funcție din libssh2 este apelată direct, iar acesta este unul dintre cele două module ale proiectului cu `unsafe`; celălalt pune întrebarea înainte ca macOS să închidă aplicația. `~/.ssh/config` este citit după regulile OpenSSH, dar condițiile `Match` nu sunt evaluate, iar formularul spune acest lucru |
 | `known_hosts` comun cu OpenSSH | Serverele deja cunoscute nu trebuie aprobate din nou | O greșeală în acest fișier afectează și comanda `ssh` obișnuită |
 | Secretele într-un fișier criptat propriu | Funcționează la fel peste tot, iar fișierul este inutil fără parola principală | O parolă principală uitată nu poate fi recuperată: rămâne doar ștergerea tuturor parolelor salvate, pentru care nu este nevoie de ea |
 
@@ -221,7 +227,7 @@ servmgrbox/
 ├── src/                      # interfața
 │   ├── main.ts               # punctul de intrare
 │   ├── app/                  # carcasa: antet, filele serverelor, arborele secțiunilor, panoul de jos, paleta, bara operațiilor
-│   ├── features/             # secțiuni: sumarul, fișierele, serviciile, containerele, terminalul, jurnalele, lista și formularul serverelor, seiful de parole, setări
+│   ├── features/             # secțiuni: sumarul, fișierele, serviciile, containerele, terminalul, jurnalele, lista și formularul serverelor, seiful de parole, setări, ajutor
 │   ├── shared/               # comenzile backendului și tipurile răspunsurilor, sesiunile serverelor, coada operațiilor, componente comune, funcții, dicționare ru și en
 │   └── styles/               # teme și stiluri de bază
 ├── src-tauri/
@@ -232,6 +238,9 @@ servmgrbox/
 │   │   ├── dial.rs           # adresele serverului pe rând, portul local, memoria autentificărilor respinse
 │   │   ├── server_path.rs    # calea de pe server: aceeași pe orice sistem rulează aplicația
 │   │   ├── server_files.rs   # SFTP: singurul loc unde calea de pe server ajunge în bibliotecă
+│   │   ├── ssh_agent.rs      # dialogul cu ssh-agent: cheile și semnăturile lui
+│   │   ├── agent_login.rs    # autentificarea pe server cu semnătura agentului
+│   │   ├── quit_request.rs   # întrebarea înainte ca macOS să închidă aplicația
 │   │   ├── known_hosts.rs    # fișierul cu cheile serverelor, comun cu OpenSSH
 │   │   ├── sudo.rs           # rularea comenzilor ca root, verificarea parolei sudo
 │   │   ├── container_runtime.rs  # Docker sau Podman și drepturile necesare
@@ -251,6 +260,8 @@ servmgrbox/
 │   │   ├── authorized_keys.rs # chei SSH: lista, dacă o cheie este acceptată, adăugarea și ștergerea
 │   │   ├── key_failure.rs    # motivul pentru care citirea sau modificarea cheilor SSH a fost refuzată
 │   │   ├── overview.rs       # conectarea și sumarul
+│   │   ├── problems.rs       # faptele pentru centrul de probleme: discuri, memorie, încărcare, servicii, containere, remedieri
+│   │   ├── memory_load.rs    # memoria și încărcarea; comun pentru sumar și centrul de probleme
 │   │   ├── processes.rs      # procese: încărcarea curentă din /proc, detalii, încheierea unuia
 │   │   ├── process_failure.rs # motivul pentru care un proces nu a primit semnalul
 │   │   ├── process_group.rs  # al cui este procesul: un serviciu systemd sau un container
@@ -293,6 +304,7 @@ servmgrbox/
 │   │   ├── private_keys.rs   # ce este fișierul ales drept cheie și dacă are nevoie de frază
 │   │   ├── credential_failure.rs # motivul pentru care seiful de parole nu a fost deschis sau modificat
 │   │   ├── credentials.rs    # secrete criptate
+│   │   ├── server_summaries.rs # ultima stare cunoscută a serverelor; se uită odată cu adresa
 │   │   ├── migrations.rs     # actualizarea schemei bazei de date, pas cu pas
 │   │   ├── workspace.rs      # filele deschise și setările de aspect
 │   │   ├── storage.rs        # SQLite
@@ -311,7 +323,7 @@ servmgrbox/
 - [x] Curățenie, logo și README proprii
 - [x] Nume și identificator proprii
 - [x] Actualizarea dependențelor cu vulnerabilități cunoscute
-- [ ] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
+- [x] Remedierea erorilor care pot duce la pierderea accesului sau a datelor
 - [x] SOCKS5 pe macOS
 - [ ] Teste automate și CI
 - [x] Împărțirea `providers.rs` în module

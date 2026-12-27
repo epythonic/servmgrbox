@@ -30,7 +30,7 @@ Nothing to install on the servers: SSH is enough.
 ---
 
 > [!WARNING]
-> The project is in development and has known bugs that can cost you access to a server or data on it. Section 1 of the [audit report](docs/AUDIT.md) (in Russian) describes them. Until they are fixed, do not connect production servers.
+> The project is young. The bugs from section 1 of the [audit report](docs/AUDIT.md) (in Russian) that could cost access or data are fixed, but the app was checked mostly on test servers in containers. Start with a server you can afford to lose, and keep another way in and a backup. What was checked on each system is said under [Installation](#installation).
 
 ## Features
 
@@ -38,7 +38,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td width="50%" valign="top">
       <h3>Connections</h3>
-      Sign in with a password or a key, go through a chain of bastion hosts, import hosts from <code>~/.ssh/config</code>. A new or changed host key is shown before the connection goes on.
+      Sign in with a password, a key or ssh-agent, go through a chain of bastion hosts, import hosts from <code>~/.ssh/config</code>. A new or changed host key is shown before the connection goes on.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
@@ -58,7 +58,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Server state</h3>
-      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected.
+      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected. A bell in the header gathers the problems of all connected servers, whatever is open: disks, memory, load, failed services, containers. What could not be checked is named, not taken for healthy. The server list shows memory, the fullest disk, load and uptime of the connected servers, and the last known values of the others with their time.
     </td>
     <td valign="top">
       <h3>Logs</h3>
@@ -72,7 +72,13 @@ Nothing to install on the servers: SSH is enough.
     </td>
     <td valign="top">
       <h3>Tunnels and secrets</h3>
-      Local and remote SSH tunnels and a SOCKS5 proxy: a tunnel is called running only when it works, says why a connection did not get through, and comes back by itself after the link is lost. Passwords stay on your computer, in an encrypted file behind a master password.
+      Local and remote SSH tunnels and a SOCKS5 proxy: a tunnel is called running only when it works, says why a connection did not get through, and comes back by itself after the link is lost. Passwords stay on your computer, in an encrypted file behind a master password, and the file locks itself when the app is not used.
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <h3>Help inside the app</h3>
+      An article about every section, in Russian and English: what is shown, what changes on the server, when root is needed, what can go wrong and how to undo it. It opens beside the section, has a search and works without the internet.
     </td>
   </tr>
 </table>
@@ -103,7 +109,7 @@ Every command sent to a server is an operation of its own. A read that is no lon
 ```mermaid
 flowchart LR
     C([Connect]) --> H{Host key<br/>in known_hosts?}
-    H -->|matches| A[Sign in with a password<br/>or a key]
+    H -->|matches| A[Sign in with a password,<br/>a key or ssh-agent]
     H -->|new or different| Q[Show the fingerprint<br/>and ask]
     Q -->|accepted| A
     A --> P[Detect what<br/>the server has]
@@ -124,7 +130,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 | No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
 | Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
 | The whole interface is Vue 3 components, and every text lives in a dictionary | A change on one screen does not break another, and Russian and English stay equally complete | A new text has to be written in both languages at once |
-| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | No ssh-agent support. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
+| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | One function of libssh2 is called directly to sign in with ssh-agent, which takes one of the two `unsafe` modules of the project; the other asks the question before macOS ends the app. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
 | `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
 | Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered: only deleting all saved passwords is left, and it does not need that password |
 
@@ -221,7 +227,7 @@ servmgrbox/
 ├── src/                      # interface
 │   ├── main.ts               # entry point
 │   ├── app/                  # shell: header, server tabs, section tree, bottom panel, palette, operation bar
-│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list and form, password vault, settings
+│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list and form, password vault, settings, help
 │   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
 │   └── styles/               # themes and base styles
 ├── src-tauri/
@@ -232,6 +238,9 @@ servmgrbox/
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
 │   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
 │   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
+│   │   ├── ssh_agent.rs      # talking to ssh-agent: its keys and signatures
+│   │   ├── agent_login.rs    # signing in with a signature of the agent
+│   │   ├── quit_request.rs   # the question before macOS ends the app
 │   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
 │   │   ├── sudo.rs           # running commands as root, checking the sudo password
 │   │   ├── container_runtime.rs  # Docker or Podman and the rights they need
@@ -251,6 +260,8 @@ servmgrbox/
 │   │   ├── authorized_keys.rs # SSH keys: the list, whether a key is accepted, adding and removing
 │   │   ├── key_failure.rs    # the reason reading or changing the SSH keys was refused
 │   │   ├── overview.rs       # connecting and the overview
+│   │   ├── problems.rs       # the facts for the problem center: disks, memory, load, services, containers, fixes
+│   │   ├── memory_load.rs    # memory and load; shared by the overview and the problem center
 │   │   ├── processes.rs      # processes: their current load from /proc, details, ending one
 │   │   ├── process_failure.rs # the reason a process got no signal
 │   │   ├── process_group.rs  # whose process it is: a systemd unit or a container
@@ -293,6 +304,7 @@ servmgrbox/
 │   │   ├── private_keys.rs   # what the chosen key file is and whether it needs a passphrase
 │   │   ├── credential_failure.rs # the reason the password vault was not opened or changed
 │   │   ├── credentials.rs    # encrypted secrets
+│   │   ├── server_summaries.rs # the last known state of the servers, forgotten together with the address
 │   │   ├── migrations.rs     # database schema upgrades, step by step
 │   │   ├── workspace.rs      # open tabs and appearance settings
 │   │   ├── storage.rs        # SQLite
@@ -311,7 +323,7 @@ servmgrbox/
 - [x] Cleanup, a logo and a README of its own
 - [x] Its own name and identifier
 - [x] Update the dependencies with known vulnerabilities
-- [ ] Fix the bugs that can cost access or data
+- [x] Fix the bugs that can cost access or data
 - [x] SOCKS5 on macOS
 - [ ] Automated tests and CI
 - [x] Split `providers.rs` into modules

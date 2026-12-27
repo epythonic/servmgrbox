@@ -10,7 +10,8 @@ import type { SecurityState } from "@/shared/api/models";
 import { useFormatters } from "@/shared/i18n/format";
 import AppButton from "@/shared/ui/AppButton.vue";
 import PanelBox from "@/shared/ui/PanelBox.vue";
-import { areListsOld, canInstall, isSourceSilent, pageSize, verdictOf } from "./security";
+import { areListsOld, isSourceSilent, verdictOf } from "@/shared/lib/security-updates";
+import { canInstall, pageSize } from "./security";
 
 const { state } = defineProps<{ state: SecurityState }>();
 const emit = defineEmits<{ install: []; packages: [] }>();

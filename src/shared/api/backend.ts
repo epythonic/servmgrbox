@@ -1,6 +1,6 @@
 /** Команды бэкенда о самом приложении: запуск, вкладки, настройки вида. */
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, StartupError, WorkspaceState } from "./models";
+import type { AppSettings, HiddenProblem, ProblemLevel, SavedSummary, ServerSummary, StartupError, SummaryAddress, WorkspaceState } from "./models";
 
 /**
  * Удалось ли приложению открыть свои данные. Вызывается первой: если вернулась
@@ -28,4 +28,24 @@ export function getSettings(): Promise<AppSettings> {
 /** Сохраняет настройки вида, заменяя прежние. */
 export function saveSettings(settings: AppSettings): Promise<void> {
   return invoke("save_settings", { settings });
+}
+
+/** Проблемы, которые пользователь скрыл, на всех серверах. */
+export function getHiddenProblems(): Promise<HiddenProblem[]> {
+  return invoke("get_hidden_problems");
+}
+
+/** Скрывает проблему с этим уровнем; `null` забывает, что она скрыта. */
+export function setHiddenProblem(serverId: string, problem: string, level: ProblemLevel | null): Promise<void> {
+  return invoke("set_hidden_problem", { serverId, problem, level });
+}
+
+/** Последнее известное о состоянии серверов. */
+export function getServerSummaries(): Promise<SavedSummary[]> {
+  return invoke("get_server_summaries");
+}
+
+/** Запоминает сводку. Если сервер уже на другом адресе, бэкенд её не записывает. */
+export function saveServerSummary(serverId: string, address: SummaryAddress, summary: ServerSummary): Promise<void> {
+  return invoke("save_server_summary", { serverId, address, summary });
 }

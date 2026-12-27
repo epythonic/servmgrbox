@@ -1,8 +1,9 @@
-<!-- Чем входить на сервер: пароль или ключ с фразой, и пароль sudo для действий от root. -->
+<!-- Чем входить на сервер: пароль, ключ с фразой или ключ у агента, и пароль sudo для действий от root. -->
 <script setup lang="ts">
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { AuthMethod, SavedSecrets, ServerField, SshKey } from "@/shared/api/models";
+import AgentKeyField from "./AgentKeyField.vue";
 import FormSection from "./FormSection.vue";
 import KeyFileField from "./KeyFileField.vue";
 import SecretField from "./SecretField.vue";
@@ -18,7 +19,7 @@ const { errors, saved } = defineProps<{
 const fields = defineModel<ServerFields>("fields", { required: true });
 const emit = defineEmits<{ touched: [field: ServerField] }>();
 const { t } = useI18n();
-const methods: readonly AuthMethod[] = ["password", "privateKey"];
+const methods: readonly AuthMethod[] = ["password", "privateKey", "agent"];
 
 /** Путь к ключу; правка убирает прежнюю причину отказа. */
 const keyPath = computed({
@@ -26,6 +27,14 @@ const keyPath = computed({
   set: (path: string) => {
     fields.value.keyPath = path;
     emit("touched", "keyPath");
+  },
+});
+/** Ключ у агента; выбор убирает прежнюю причину отказа. */
+const agentKey = computed({
+  get: () => fields.value.agentKey,
+  set: (key: string) => {
+    fields.value.agentKey = key;
+    emit("touched", "agentKey");
   },
 });
 const phraseReady = computed(() => {
@@ -44,6 +53,7 @@ const phraseReady = computed(() => {
       </label>
     </div>
     <SecretField v-if="fields.authMethod === 'password'" v-model:entry="fields.secrets.password" field="password" :label="t('servers.form.password')" :saved="saved && saved.password" :copied="copied" :hint="t('servers.form.passwordHint')" />
+    <AgentKeyField v-else-if="fields.authMethod === 'agent'" v-model:chosen="agentKey" v-model:address="fields.agentPath" :error="errors.agentKey" />
     <template v-else>
       <KeyFileField v-model="keyPath" :keys="keys" :error="errors.keyPath" :phrase-ready="phraseReady" />
       <SecretField v-model:entry="fields.secrets.keyPassphrase" field="keyPassphrase" :label="t('servers.form.passphrase')" :saved="saved && saved.keyPassphrase" :copied="copied" :hint="t('servers.form.passphraseHint')" />

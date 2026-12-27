@@ -2,6 +2,7 @@
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerProfile, SshConfigEntry } from "@/shared/api/models";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { applyEntry, draftOf, fieldsOf, findJump, newFields, portNumber, possibleJumps, problemsOf, routeTo, undoEntry } from "./server-form";
 import { useServers } from "./store";
 
@@ -15,7 +16,7 @@ function server(id: string, change: Partial<ServerProfile> = {}): ServerProfile 
 
 /** Запись `~/.ssh/config`. */
 function entry(change: Partial<SshConfigEntry> = {}): SshConfigEntry {
-  return { alias: "web", host: "10.0.0.1", username: "anna", port: 2200, keyPath: null, jump: null, partial: false, ...change };
+  return { alias: "web", host: "10.0.0.1", username: "anna", port: 2200, keyPath: null, agent: null, jump: null, partial: false, ...change };
 }
 
 describe("fields of the server form", () => {
@@ -71,6 +72,37 @@ describe("fields of the server form", () => {
     expect(findJump([gate], { ...jump, username: null })).toBe(gate);
   });
 
+  it("lead to the agent of an entry and give up its address with the key", () => {
+    const fields = newFields();
+    const agent = { path: "/run/agent.sock", key: null };
+    const { trace } = applyEntry(fields, entry({ agent }), []);
+    expect(fields).toMatchObject({ authMethod: "agent", agentPath: "/run/agent.sock", agentKey: "" });
+    undoEntry(fields, trace);
+    expect(fields).toEqual(newFields());
+    // Ключ, выбранный после импорта, остаётся вместе с агентом, у которого он есть.
+    const again = applyEntry(fields, entry({ agent }), []).trace;
+    fields.agentKey = "ssh-ed25519 AAAA mine";
+    undoEntry(fields, again);
+    expect(fields).toMatchObject({ authMethod: "agent", agentPath: "/run/agent.sock", agentKey: "ssh-ed25519 AAAA mine", host: "" });
+    // Файл закрытого ключа важнее агента.
+    const both = newFields();
+    applyEntry(both, entry({ keyPath: "/keys/one", agent }), []);
+    expect(both).toMatchObject({ authMethod: "privateKey", keyPath: "/keys/one", agentPath: "" });
+  });
+
+  it("ask for the key of an agent and send nothing of the other logins", () => {
+    const fields = { ...newFields(), name: "web", host: "web", authMethod: "agent" as const, agentPath: " ~/agent.sock ", keyPath: "/keys/one" };
+    fields.secrets.password = { mode: "set", value: "typed" };
+    fields.secrets.keyPassphrase = { mode: "set", value: "phrase" };
+    expect(problemsOf(fields)).toEqual([{ field: "agentKey", reason: "notChosen" }]);
+    fields.agentKey = "ssh-ed25519 AAAA mine";
+    expect(problemsOf(fields)).toEqual([]);
+    const draft = draftOf({ id: "web", isNew: true }, fields);
+    expect(draft).toMatchObject({ authMethod: "agent", agentKey: "ssh-ed25519 AAAA mine", agentPath: "~/agent.sock", secrets: { password: { kind: "keep" }, keyPassphrase: { kind: "keep" } } });
+    expect(draft.keyPath).toBeUndefined();
+    expect(draftOf({ id: "web", isNew: true }, { ...fields, authMethod: "password" }).agentKey).toBeUndefined();
+  });
+
   it("keep what was corrected after an entry when another one is chosen", () => {
     const fields = newFields();
     const { trace } = applyEntry(fields, entry({ keyPath: "/keys/one" }), []);
@@ -92,6 +124,17 @@ describe("the list of servers", () => {
     backend.listServers.mockResolvedValueOnce([server("a")]);
     await servers.load();
     expect([servers.ready, servers.failure, servers.nameOf("a"), servers.nameOf("gone")]).toEqual([true, null, "a", "gone"]);
+  });
+
+  it("knows which servers are entered through an agent, also on the way", () => {
+    const servers = useServers();
+    const logins = useAgentLogins();
+    for (const next of [server("gate", { authMethod: "agent" }), server("inner", { jumpHostId: "gate" }), server("other")]) servers.put(next);
+    expect(["gate", "inner", "other"].map(logins.isUsedBy)).toEqual([true, true, false]);
+    expect(logins.checkWarning("inner")).toHaveLength(1);
+    expect(logins.checkWarning("other")).toEqual([]);
+    servers.drop("gate");
+    expect(logins.isUsedBy("inner")).toBe(false);
   });
 
   it("follows what was saved and deleted", () => {

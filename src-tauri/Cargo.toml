@@ -1,6 +1,6 @@
 [package]
 name = "servmgrbox"
-version = "2.0.0"
+version = "2.1.0"
 description = "Agentless desktop control panel for Linux servers over SSH. Based on Serverbox."
 authors = ["epythonic", "Serverbox contributors"]
 license = "MIT"
@@ -26,6 +26,7 @@ sha2 = "0.10"
 sha1 = "0.11"
 hmac = "0.13"
 rusqlite = { version = "0.44", features = ["bundled"] }
+libc = "0.2"
 socket2 = "0.6"
 ssh2 = { version = "0.9", features = ["vendored-openssl", "openssl-on-win32"] }
 aes-gcm = "0.10"
@@ -36,8 +37,10 @@ dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 walkdir = "2"
+tauri-plugin-clipboard-manager = "2"
 
 [dev-dependencies]
+ring = "0.17"
 tauri = { version = "2", features = ["test"] }
 
 [profile.release]
@@ -45,3 +48,13 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# Макросы и сценарии сборки в приложение не попадают. Урезанные, они иногда
+# получают невыровненную таблицу имён, и macOS 27 отказывается их загружать:
+# сборка падает с «can't find crate».
+[profile.release.build-override]
+strip = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }

@@ -33,7 +33,7 @@ const state = computed(() => {
 });
 const restart = computed(() => {
   const policy = profile?.container.restartPolicy;
-  if (!policy) return t("containers.restart.no");
+  if (!policy) return t(profile?.container.autoRemove ? "containers.restart.removed" : "containers.restart.no");
   return policies[policy] ? t(`containers.restart.${policies[policy]}`) : policy;
 });
 const limits = computed(() => {

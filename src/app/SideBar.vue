@@ -5,13 +5,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { useHelp } from "@/features/help/store";
 import { useSettings } from "@/features/settings/store";
+import ProblemMark from "@/features/problems/ProblemMark.vue";
+import { worstOf } from "@/features/problems/rules";
+import { useProblems } from "@/features/problems/store";
 import { useServers } from "@/features/servers/store";
-import type { ServerProfile } from "@/shared/api/models";
+import type { ProblemLevel, ServerProfile } from "@/shared/api/models";
 import { capabilitiesOf, isConnected } from "@/shared/api/sessions";
 import { groupOf, missingRequirement, navigation, sections, type SectionId } from "@/shared/sections";
 import AppIcon from "@/shared/ui/AppIcon.vue";
-import PopupMenu, { type MenuItem } from "@/shared/ui/PopupMenu.vue";
+import type { MenuItem } from "@/shared/ui/MenuList.vue";
+import PopupMenu from "@/shared/ui/PopupMenu.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
 import { useDock } from "./dock";
 import { missingText } from "./missing";
@@ -24,6 +29,12 @@ const settings = useSettings();
 const workspace = useWorkspace();
 const servers = useServers();
 const dock = useDock();
+const problems = useProblems();
+const help = useHelp();
+/** Открыта ли сейчас статья об этом разделе. */
+const helpShown = computed(() => help.open && help.place.article === section);
+/** Разделы, куда ведут проблемы сервера, и самый тяжёлый уровень каждого. */
+const marks = computed<ReadonlyMap<SectionId, ProblemLevel>>(() => problems.sectionsOf(server.id));
 /** Сколько терминалов и журналов этого сервера открыто в нижней панели. */
 const opened = computed(() => ({ terminal: dock.countOf(server.id, "terminal"), logs: dock.countOf(server.id, "logs") }));
 
@@ -66,8 +77,14 @@ function run(action: ServerAction): void {
 function groupItems(children: readonly SectionId[]): MenuItem<SectionId>[] {
   return children.map((id) => {
     const missing = missingRequirement(id, capabilities.value);
-    return { id, label: t(`sections.${id}`), icon: sections[id].icon, selected: id === section, unavailable: missing ? missingText(missing, capabilities.value) : undefined };
+    const mark = marks.value.get(id);
+    return { id, label: mark ? `${t(`sections.${id}`)}: ${t(`problems.level.${mark}`)}` : t(`sections.${id}`), icon: sections[id].icon, selected: id === section, unavailable: missing ? missingText(missing, capabilities.value) : undefined };
   });
+}
+
+/** Уровень самой тяжёлой проблемы среди разделов группы. */
+function groupMark(children: readonly SectionId[]): ProblemLevel | null {
+  return worstOf(children.flatMap((id) => marks.value.get(id) ?? []));
 }
 
 /** Подпись раздела верхнего уровня в узком виде вместе с причиной недоступности. */
@@ -93,19 +110,26 @@ function title(id: SectionId): string {
     </div>
 
     <div class="sections">
-      <SectionTree v-if="!narrow" :current="section" :expanded="settings.expandedGroups" :capabilities="capabilities" :opened="opened" @select="workspace.openSection" @toggle="settings.toggleGroup($event)" />
+      <SectionTree v-if="!narrow" :current="section" :expanded="settings.expandedGroups" :capabilities="capabilities" :opened="opened" :marks="marks" @select="workspace.openSection" @toggle="settings.toggleGroup($event)" />
       <template v-for="item in navigation" v-else :key="item.id">
         <button v-if="item.kind === 'section'" type="button" :class="['icon-row', { selected: item.id === section }]" :data-section="item.id" :aria-label="title(item.id)" :title="title(item.id)" :aria-current="item.id === section ? 'page' : undefined" @click="workspace.openSection(item.id)">
           <AppIcon :name="sections[item.id].icon" />
         </button>
         <PopupMenu v-else :items="groupItems(item.children)" :label="t(`groups.${item.id}`)" :button-class="groupOf(section) === item.id ? 'icon-row selected' : 'icon-row'" @select="workspace.openSection">
-          <template #button><AppIcon :name="item.icon" /></template>
+          <template #button>
+            <AppIcon :name="item.icon" />
+            <ProblemMark v-if="groupMark(item.children)" class="corner" :level="groupMark(item.children) ?? 'attention'" :size="13" />
+          </template>
         </PopupMenu>
       </template>
     </div>
 
-    <div v-if="!windowIsNarrow" class="foot">
-      <button type="button" class="icon-row wide" data-shell="collapse" :aria-label="narrow ? t('sidebar.expand') : t('sidebar.collapse')" :title="narrow ? t('sidebar.expand') : t('sidebar.collapse')" @click="settings.sidebarCollapsed = !settings.sidebarCollapsed">
+    <div class="foot">
+      <button type="button" :class="['icon-row', 'wide', { selected: helpShown }]" data-shell="help" :aria-label="t('help.open', { section: t(`sections.${section}`) })" :title="t('help.open', { section: t(`sections.${section}`) })" :aria-expanded="helpShown" @click="help.toggle(section)">
+        <AppIcon name="help" />
+        <span v-if="!narrow">{{ t("help.title") }}</span>
+      </button>
+      <button v-if="!windowIsNarrow" type="button" class="icon-row wide" data-shell="collapse" :aria-label="narrow ? t('sidebar.expand') : t('sidebar.collapse')" :title="narrow ? t('sidebar.expand') : t('sidebar.collapse')" @click="settings.sidebarCollapsed = !settings.sidebarCollapsed">
         <AppIcon :name="narrow ? 'expand' : 'collapse'" />
         <span v-if="!narrow">{{ t("sidebar.collapse") }}</span>
       </button>
@@ -191,9 +215,15 @@ function title(id: SectionId): string {
     overflow-y: auto;
     scrollbar-color: var(--line-strong) transparent;
     scrollbar-width: thin;
+
+    /* В низком окне значки прокручиваются, а не сжимаются. */
+    > * {
+      flex: none;
+    }
   }
 
   .side-bar :deep(.icon-row) {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -211,6 +241,12 @@ function title(id: SectionId): string {
       background: var(--sel);
       color: var(--acc);
     }
+  }
+
+  .corner {
+    position: absolute;
+    top: 2px;
+    right: 2px;
   }
 
   .side-bar:not(.narrow) .icon-row.wide {

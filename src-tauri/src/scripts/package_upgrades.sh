@@ -82,3 +82,22 @@ package_upgrades() {
       ;;
   esac
 }
+
+# security_sources: часть sources — по строке на загруженный источник
+# исправлений безопасности: когда он менялся, в секундах Unix, или «?». Есть
+# только у APT.
+security_sources() {
+  [ "$manager" = apt ] || return 0
+  part sources
+  fix_targets | while IFS='|' read -r file key rest; do
+    # Имя файла — адрес папки выпуска, «_» и путь списка внутри неё.
+    base=${file%"$(printf %s "$key" | tr / _)"*}
+    changed=
+    for candidate in "${base}InRelease" "${base}Release"; do
+      [ -r "$candidate" ] || continue
+      changed=$(sed -n 's/^Date: //p' "$candidate" | head -n 1)
+      break
+    done
+    if [ -n "$changed" ]; then date -d "$changed" +%s 2>/dev/null || echo '?'; else echo '?'; fi
+  done | sort -u
+}

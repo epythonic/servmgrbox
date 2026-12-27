@@ -13,7 +13,8 @@ export default defineConfig({
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },
-  // Файлы читаются с диска, а не по сети: делить сборку на части незачем.
+  // Файлы читаются с диска, а не по сети: делить сборку на части незачем. Отдельно
+  // лежат только статьи справки: при запуске они не нужны.
   build: { chunkSizeWarningLimit: 1500 },
   server: {
     port: 1420,

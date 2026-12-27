@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
+import { useSummaries } from "@/features/problems/summaries";
 import { useProcesses } from "@/features/processes/store";
 import { useServers } from "@/features/servers/store";
 import { useServices } from "@/features/services/store";
 import { useTerminals } from "@/features/terminal/store";
 import { useTunnels } from "@/features/tunnels/store";
-import type { ServerProfile, WorkspaceState } from "@/shared/api/models";
+import type { SavedSummary, ServerProfile, WorkspaceState } from "@/shared/api/models";
 import { closeSession, openSession, sessionOf } from "@/shared/api/sessions";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import { useDock } from "./dock";
@@ -21,7 +22,7 @@ import type { Operation } from "@/shared/lib/operation-queue";
 import { openConfirm } from "@/shared/ui/confirm";
 import { useWorkspace } from "./workspace";
 
-const backend = vi.hoisted(() => ({ getWorkspace: vi.fn(), saveWorkspace: vi.fn() }));
+const backend = vi.hoisted(() => ({ getWorkspace: vi.fn(), saveWorkspace: vi.fn(), getServerSummaries: vi.fn<() => Promise<SavedSummary[]>>(() => Promise.resolve([])) }));
 vi.mock("@/shared/api/backend", () => backend);
 /** Бэкенд: отключение и удаление серверов. */
 const core = vi.hoisted(() => ({ invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>() }));
@@ -552,6 +553,24 @@ describe("workspace", () => {
     await settle();
     expect(workspace.shown).toBe("screen");
     expect(sessionOf("b")?.state).toBe("connected");
+  });
+
+  it("forgets the summaries the backend erased together with an address", async () => {
+    const summary = { readAt: 1, memoryPercent: 40, disk: null, load: null, cores: null, problems: 0, level: null };
+    backend.getServerSummaries.mockResolvedValue(["a", "b", "c"].map((serverId) => ({ serverId, summary })));
+    const workspace = await start();
+    await useSummaries().load();
+    /** Серверы, о которых ещё что-то известно. */
+    const known = (): string[] => ["a", "b", "c"].filter((id) => useSummaries().shownOf(id));
+    expect(known()).toEqual(["a", "b", "c"]);
+    backend.getServerSummaries.mockResolvedValue([{ serverId: "a", summary }, { serverId: "c", summary }]);
+    workspace.serverSaved({ server: { ...server("b"), host: "other" }, invalidatedServerIds: ["b"] }, false, false);
+    await settle();
+    expect(known()).toEqual(["a", "c"]);
+    backend.getServerSummaries.mockResolvedValue([{ serverId: "a", summary }]);
+    workspace.serverDeleted("c", { invalidatedServerIds: ["c"], secretsErased: true });
+    await settle();
+    expect(known()).toEqual(["a"]);
   });
 
   it("asks once about the work on every server a change would disconnect", async () => {

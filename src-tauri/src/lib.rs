@@ -1,5 +1,8 @@
+#![deny(unsafe_code)]
+
 mod account_failure;
 mod accounts;
+mod agent_login;
 mod authorized_keys;
 mod cleanup;
 mod cleanup_failure;
@@ -37,6 +40,7 @@ mod log_failure;
 mod log_stream;
 mod logs;
 mod long_session;
+mod memory_load;
 mod migrations;
 mod models;
 mod overview;
@@ -47,9 +51,12 @@ mod packages;
 mod power;
 mod power_failure;
 mod private_keys;
+mod problems;
 mod process_failure;
 mod process_group;
 mod processes;
+#[cfg(target_os = "macos")]
+mod quit_request;
 mod reboot_need;
 mod remote_write;
 mod saved_commands;
@@ -59,10 +66,12 @@ mod security_failure;
 mod server_failure;
 mod server_files;
 mod server_path;
+mod server_summaries;
 mod servers;
 mod services;
 mod sockets;
 mod ssh;
+mod ssh_agent;
 mod ssh_config;
 mod ssh_config_check;
 mod storage;
@@ -411,6 +420,13 @@ fn lock_credentials(state: State<'_, AppState>) -> CredentialStatus {
     state.store.credentials().lock()
 }
 
+/// Приложением пользуются: срок, после которого хранилище паролей запрётся
+/// само, начинается заново.
+#[tauri::command]
+fn note_use(state: State<'_, AppState>) {
+    state.store.credentials().note_use();
+}
+
 /// Меняет мастер-пароль; соединений не касается.
 #[tauri::command]
 fn change_master_password(
@@ -452,6 +468,15 @@ fn read_ssh_sources() -> SshSources {
 #[tauri::command]
 fn inspect_private_key(path: String) -> KeyFileCheck {
     private_keys::inspect(&ssh::expand_path(&path))
+}
+
+/// Ключи агента по этому адресу, а без него — системного агента. К серверам не
+/// обращается; ждёт ответа не дольше десяти секунд. `known` — ключ, уже
+/// выбранный в форме.
+#[tauri::command]
+fn list_agent_keys(path: Option<String>, known: Option<String>) -> AgentKeys {
+    let path = path.as_deref().map(str::trim);
+    ssh_agent::list(path.filter(|path| !path.is_empty()), known.as_deref())
 }
 
 /// Какие секреты сервера сохранены; `None`, если хранилище заперто.
@@ -1154,6 +1179,67 @@ fn get_security_state(
         &state.store,
         &server_id,
         operation_id.as_deref(),
+    )?)
+}
+
+/// Часть признаков, по которым видно, что с сервером не так. Идёт по расписанию
+/// и от root ничего не выполняет.
+#[tauri::command]
+fn read_problem_signals(
+    state: State<'_, AppState>,
+    server_id: String,
+    part: ProblemPart,
+    operation_id: Option<String>,
+) -> Result<ProblemSignals, AppError> {
+    Ok(problems::read(
+        &state.store,
+        &server_id,
+        part,
+        operation_id.as_deref(),
+    )?)
+}
+
+/// Проблемы, которые пользователь скрыл, на всех серверах.
+#[tauri::command]
+fn get_hidden_problems(state: State<'_, AppState>) -> Result<Vec<HiddenProblem>, AppError> {
+    Ok(problems::hidden::list(&state.store)?)
+}
+
+/// Скрывает проблему сервера с её уровнем; без уровня — возвращает.
+#[tauri::command]
+fn set_hidden_problem(
+    state: State<'_, AppState>,
+    server_id: String,
+    problem: String,
+    level: Option<ProblemLevel>,
+) -> Result<(), AppError> {
+    Ok(problems::hidden::set(
+        &state.store,
+        &server_id,
+        &problem,
+        level,
+    )?)
+}
+
+/// Последнее известное о состоянии серверов: для списка серверов.
+#[tauri::command]
+fn get_server_summaries(state: State<'_, AppState>) -> Result<Vec<SavedSummary>, AppError> {
+    Ok(server_summaries::list(&state.store)?)
+}
+
+/// Запоминает сводку сервера, если он всё ещё на том адресе, где её получили.
+#[tauri::command]
+fn save_server_summary(
+    state: State<'_, AppState>,
+    server_id: String,
+    address: SummaryAddress,
+    summary: ServerSummary,
+) -> Result<(), AppError> {
+    Ok(server_summaries::save(
+        &state.store,
+        &server_id,
+        &address,
+        &summary,
     )?)
 }
 
@@ -2302,6 +2388,49 @@ fn install_app_menu(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Сколько ждать, пока интерфейс отзовётся на просьбу системы завершиться.
+#[cfg(target_os = "macos")]
+const QUIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Показывает окно и просит его закрыться: вопрос задаст интерфейс. Если он не
+/// отзывается, приложение завершается без вопроса.
+#[cfg(target_os = "macos")]
+fn ask_before_quit(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        app.exit(0);
+        return;
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    let _ = window.close();
+    let (app, asked) = (app.clone(), quit_request::number());
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIT_PATIENCE);
+        let _ = app.run_on_main_thread(move || quit_request::give_up(asked));
+    });
+}
+
+/// Интерфейс узнал о просьбе закрыться и ответит на неё сам.
+#[tauri::command]
+fn note_quit_question() {
+    #[cfg(target_os = "macos")]
+    quit_request::heard();
+}
+
+/// Говорит системе, что пользователь отказался завершать приложение. Если она
+/// ни о чём не просила, команда ничего не делает. Согласие отдельной команды не
+/// требует: о нём говорит закрытое окно.
+#[tauri::command]
+fn refuse_quit(app: AppHandle) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    app.run_on_main_thread(|| quit_request::answer(false))
+        .map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    Ok(())
+}
+
 /// Подписывает пункт меню «Завершить» на языке интерфейса. Меню приложения
 /// есть только в macOS; в остальных системах команда ничего не делает.
 #[tauri::command]
@@ -2319,12 +2448,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let data_dir = app.path().app_local_data_dir()?;
             // Окно открывается и без данных: в нём интерфейс объясняет, что
             // случилось. Остальные команды он в этом случае не вызывает.
             let startup_error = match AppState::open(&data_dir) {
                 Ok(state) => {
+                    workspace::watch_vault(&state.store);
                     app.manage(state);
                     None
                 }
@@ -2336,16 +2467,31 @@ pub fn run() {
                 let _ = window.emit("tunnel-changed", report);
             });
             #[cfg(target_os = "macos")]
-            install_app_menu(app)?;
+            {
+                install_app_menu(app)?;
+                let handle = app.handle().clone();
+                let installed = quit_request::install(move || ask_before_quit(&handle));
+                if !installed {
+                    eprintln!("The system will not ask before it ends the app");
+                }
+            }
             if let Some(window) = app.get_webview_window("main") {
                 window_place::place(&window);
                 window.show()?;
             }
             Ok(())
         })
+        .on_window_event(|_window, _event| {
+            #[cfg(target_os = "macos")]
+            if matches!(_event, tauri::WindowEvent::Destroyed) {
+                quit_request::answer(true);
+            }
+        })
         .invoke_handler(command_guard::guarded(tauri::generate_handler![
             get_startup_error,
             set_quit_label,
+            refuse_quit,
+            note_quit_question,
             get_workspace,
             save_workspace,
             get_settings,
@@ -2353,11 +2499,13 @@ pub fn run() {
             get_credential_status,
             unlock_credentials,
             lock_credentials,
+            note_use,
             change_master_password,
             reset_credentials,
             list_servers,
             read_ssh_sources,
             inspect_private_key,
+            list_agent_keys,
             get_saved_secrets,
             get_server_change_effect,
             get_server_delete_effect,
@@ -2418,6 +2566,11 @@ pub fn run() {
             add_authorized_key,
             remove_authorized_key,
             get_security_state,
+            read_problem_signals,
+            get_hidden_problems,
+            set_hidden_problem,
+            get_server_summaries,
+            save_server_summary,
             get_outdated_programs,
             set_auto_updates,
             get_power_state,

@@ -1,6 +1,7 @@
 use crate::credentials::{Secret, SecretKind};
 use crate::cron_failure::CronFailure;
 use crate::cron_schedule::{CronKind, CronSummary};
+use crate::ssh_agent::KeyUse;
 use crate::tunnel_failure::TunnelFailure;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
@@ -11,6 +12,8 @@ pub enum AuthMethod {
     #[default]
     Password,
     PrivateKey,
+    /// Ключом, который хранит ssh-agent.
+    Agent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +26,10 @@ pub struct ServerProfile {
     pub port: u16,
     pub auth_method: AuthMethod,
     pub key_path: Option<String>,
+    /// Открытый ключ для входа через агент: вид, данные и имя одной строкой.
+    pub agent_key: Option<String>,
+    /// Адрес агента; `None` — тот же, что у команды `ssh`.
+    pub agent_path: Option<String>,
     pub jump_host_id: Option<String>,
     pub group_name: Option<String>,
     pub tags: Vec<String>,
@@ -111,6 +118,10 @@ pub struct ServerDraft {
     #[serde(default)]
     pub key_path: Option<String>,
     #[serde(default)]
+    pub agent_key: Option<String>,
+    #[serde(default)]
+    pub agent_path: Option<String>,
+    #[serde(default)]
     pub jump_host_id: Option<String>,
     #[serde(default)]
     pub group_name: Option<String>,
@@ -150,7 +161,7 @@ pub enum KeyFileState {
     PublicKey,
     /// Формат PuTTY, приложение его не читает.
     Putty,
-    /// Ключ в аппаратном брелоке, приложение с ними не работает.
+    /// Ключ в аппаратном брелоке: войти с ним можно только через агент.
     Hardware,
     NotAKey,
     Missing,
@@ -165,6 +176,45 @@ pub struct KeyFileCheck {
     pub state: KeyFileState,
     /// Тип ключа так, как его называет OpenSSH.
     pub algorithm: Option<String>,
+}
+
+/// Что ответил агент на вопрос о ключах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentState {
+    Listed,
+    /// Система адреса агента не назвала.
+    NoAddress,
+    /// По адресу никто не отвечает или отвечает не агент.
+    Unavailable,
+    /// Агент молчал до конца срока.
+    Silent,
+}
+
+/// Ключ агента для выбора в форме.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeyChoice {
+    /// Открытый ключ строкой: она и сохраняется в сервере.
+    pub public_key: String,
+    pub name: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub usage: KeyUse,
+}
+
+/// Ключи агента или причина, по которой их не видно.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeys {
+    pub state: AgentState,
+    /// К кому обращались; `None`, если адреса нет.
+    pub address: Option<String>,
+    /// Слова системы; пусто, если их нет.
+    pub detail: String,
+    pub keys: Vec<AgentKeyChoice>,
+    /// Ключ, о котором спросила форма: её сохранённого у агента может и не быть.
+    pub known: Option<AgentKeyChoice>,
 }
 
 /// Что для формы сервера нашлось в `~/.ssh`.
@@ -185,10 +235,23 @@ pub struct SshConfigEntry {
     pub username: Option<String>,
     pub port: u16,
     pub key_path: Option<String>,
+    /// Вход через агент, если запись ведёт к нему.
+    pub agent: Option<SshConfigAgent>,
     pub jump: Option<SshConfigJump>,
     /// В файле есть то, что приложение не вычисляет: условия `Match`, своя
     /// программа подключения, недоступный файл. Настройки могут отличаться.
     pub partial: bool,
+}
+
+/// Каким агентом и ключом входит запись `~/.ssh/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigAgent {
+    /// Адрес из `IdentityAgent`; `None` — системный агент.
+    pub path: Option<String>,
+    /// Открытый ключ, на который указывает `IdentityFile`; без него ключ
+    /// выбирает пользователь.
+    pub key: Option<String>,
 }
 
 /// Промежуточный сервер из `ProxyJump`.
@@ -888,6 +951,8 @@ pub struct Container {
     /// Порты в записи программы: `0.0.0.0:8080->80/tcp`.
     pub ports: Vec<String>,
     pub restart_policy: Option<String>,
+    /// Создан с `--rm`: остановка удалит его вместе с безымянными томами.
+    pub auto_remove: bool,
     /// Проект Compose, который создал контейнер.
     pub project: Option<String>,
 }
@@ -3460,6 +3525,9 @@ pub struct AppSettings {
     pub expanded_groups: Option<Vec<String>>,
     /// Высота нижней панели, точек.
     pub dock_height: Option<u32>,
+    /// Через сколько минут простоя запереть хранилище паролей; 0 — никогда,
+    /// `None` — не выбирали, и действует обычный срок.
+    pub vault_lock_minutes: Option<u32>,
 }
 
 /// Почему приложение не смогло открыть свои данные при запуске.
@@ -3478,4 +3546,189 @@ pub enum StartupError {
     CredentialsUnreadable { path: String, detail: String },
     /// Не удалось создать папку с данными.
     DataFolder { path: String, detail: String },
+}
+
+/// Какую часть признаков прочитать: у каждой свой период и своя причина сбоя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProblemPart {
+    /// Память, нагрузка, диски, службы.
+    System,
+    Containers,
+    /// Исправления безопасности и перезагрузка.
+    Updates,
+}
+
+/// Факты, по которым интерфейс решает, что с сервером не так.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "part", rename_all = "camelCase")]
+pub enum ProblemSignals {
+    System(SystemSignals),
+    Containers(ContainerSignals),
+    Updates(UpdateSignals),
+}
+
+/// Частые признаки. `None` — сервер этого не сообщил.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSignals {
+    pub memory: Option<MemoryStats>,
+    /// Средняя нагрузка за пять минут.
+    pub load: Option<f64>,
+    pub cores: Option<u32>,
+    pub uptime_seconds: Option<u64>,
+    pub disks: Vec<FileSystem>,
+    pub services: FailedServices,
+}
+
+/// Службы systemd в состоянии сбоя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum FailedServices {
+    /// На сервере нет systemd.
+    Absent,
+    /// systemd не ответил; почему — его словами.
+    Unread {
+        detail: String,
+    },
+    Known {
+        names: Vec<String>,
+    },
+}
+
+/// Что не так с контейнером.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerTrouble {
+    /// Работает, но собственную проверку не проходит.
+    Unhealthy,
+    /// Завершается, и программа запускает его снова.
+    Restarting,
+}
+
+/// Контейнер, с которым что-то не так.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TroubledContainer {
+    pub name: String,
+    pub trouble: ContainerTrouble,
+}
+
+/// Признаки контейнеров.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ContainerSignals {
+    /// На сервере нет ни Docker, ни Podman.
+    Absent,
+    /// Среда доступна только root, а проверка по расписанию его не использует.
+    NeedsRoot,
+    /// Среда не ответила; почему — её словами.
+    Failed { detail: String },
+    Known {
+        troubled: Vec<TroubledContainer>,
+        /// Проверены ли все контейнеры: очень длинный список читается не весь.
+        complete: bool,
+    },
+}
+
+/// Редкие признаки. Поля те же, что у [`SecurityState`]: два места не должны
+/// отвечать по-разному.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSignals {
+    pub manager: Option<PackageManager>,
+    pub manager_name: String,
+    pub updates: Option<SecurityUpdates>,
+    pub reboot: RebootNeed,
+    pub now: Option<i64>,
+}
+
+/// Насколько проблема серьёзна.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProblemLevel {
+    /// Сведения: действовать можно, когда удобно.
+    Notice,
+    Attention,
+    Critical,
+}
+
+impl ProblemLevel {
+    /// Слово, которым уровень записан в базе.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Attention => "attention",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Уровень по слову из базы; `None` — слово написала другая версия.
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::Notice, Self::Attention, Self::Critical]
+            .into_iter()
+            .find(|level| level.word() == word)
+    }
+}
+
+/// Проблема, которую пользователь скрыл, и уровень, который она тогда имела.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenProblem {
+    pub server_id: String,
+    pub problem: String,
+    pub level: ProblemLevel,
+}
+
+/// Самый заполненный диск в сводке сервера.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryDisk {
+    pub mount: String,
+    pub percent: f64,
+}
+
+/// Последнее известное о состоянии сервера. `None` — сервер этого не сообщил.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSummary {
+    /// Когда получено, в миллисекундах по часам приложения.
+    pub read_at: i64,
+    pub memory_percent: Option<f64>,
+    pub disk: Option<SummaryDisk>,
+    /// Средняя нагрузка за пять минут.
+    pub load: Option<f64>,
+    pub cores: Option<u32>,
+    /// Сколько проблем было показано; сведения и скрытое не считаются.
+    pub problems: u32,
+    /// Уровень самой тяжёлой из них; `None` — проблем не было.
+    pub level: Option<ProblemLevel>,
+}
+
+/// Сводка и сервер, которому она принадлежит.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSummary {
+    pub server_id: String,
+    pub summary: ServerSummary,
+}
+
+/// Куда подключались, когда получили сводку. За другим адресом может быть другая
+/// машина.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryAddress {
+    pub host: String,
+    pub port: u16,
+    pub jump_host_id: Option<String>,
+}
+
+impl From<&ServerProfile> for SummaryAddress {
+    fn from(server: &ServerProfile) -> Self {
+        Self {
+            host: server.host.clone(),
+            port: server.port,
+            jump_host_id: server.jump_host_id.clone(),
+        }
+    }
 }

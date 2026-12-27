@@ -184,7 +184,7 @@ export function removalQuestion(rule: FirewallRule, firewall: Firewall, danger: 
   // Правило только из постоянных настроек сейчас не действует, и проверять соединением нечего.
   const later = !enabled ? [t(danger === "ssh" ? "firewall.confirm.removeSshOff" : "firewall.confirm.off")]
     : rule.scope === "permanent" ? [t("firewall.confirm.permanent")]
-      : blocks(rule) ? [] : [t("firewall.confirm.removeCheck")];
+      : isRemovalChecked(rule, firewall) ? [t("firewall.confirm.removeCheck")] : [];
   return {
     title: t(title[danger]),
     text: [rule.id, effect, ...(danger === "none" && rule.opensSsh ? [t("firewall.confirm.sshStays", { port })] : []), ...later],
@@ -192,6 +192,11 @@ export function removalQuestion(rule: FirewallRule, firewall: Firewall, danger: 
     cancelLabel: t("firewall.confirm.keep"),
     danger: danger !== "none",
   };
+}
+
+/** Проверяется ли удаление новыми входами: так делают, только если оно сужает доступ прямо сейчас. */
+export function isRemovalChecked(rule: FirewallRule, { enabled }: Firewall): boolean {
+  return enabled && rule.scope !== "permanent" && !blocks(rule);
 }
 
 /** Вопрос перед запретом порта, через который пользователь подключён. */

@@ -2,7 +2,7 @@
  * Типы ответов бэкенда. Повторяют `src-tauri/src/models.rs` и меняются вместе
  * с ним в одном коммите.
  */
-export type AuthMethod = "password" | "privateKey";
+export type AuthMethod = "password" | "privateKey" | "agent";
 
 export interface ServerProfile {
   id: string;
@@ -12,6 +12,10 @@ export interface ServerProfile {
   port: number;
   authMethod: AuthMethod;
   keyPath?: string;
+  /** Открытый ключ для входа через агент: вид, данные и имя одной строкой. */
+  agentKey?: string;
+  /** Адрес агента; без него — тот же, что у команды `ssh`. */
+  agentPath?: string;
   jumpHostId?: string;
   groupName?: string;
   tags: string[];
@@ -36,7 +40,7 @@ export interface SecretChanges {
 export type SavedSecrets = Record<keyof SecretChanges, boolean>;
 
 /** Сервер из формы. */
-export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "favorite"> {
+export interface ServerDraft extends Pick<ServerProfile, "id" | "name" | "host" | "username" | "port" | "authMethod" | "keyPath" | "agentKey" | "agentPath" | "jumpHostId" | "groupName" | "tags" | "notes" | "favorite"> {
   /** Идентификатор нового сервера выбирает интерфейс: повтор не создаёт второго. */
   isNew: boolean;
   secrets: SecretChanges;
@@ -61,7 +65,7 @@ export interface ServerDeleteResult {
 export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "jumpCycle" | "jumpGone" | "gone" | "notWritten";
 
 /** Поле формы сервера, к которому относится отказ. */
-export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "jumpHost" | "notes";
+export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "agentKey" | "jumpHost" | "notes";
 
 /** Ошибка бэкенда «сервер не сохранён» (`AppError::ServerFailed`). */
 export interface ServerFailure {
@@ -105,6 +109,39 @@ export interface KeyFileCheck {
   algorithm: string | null;
 }
 
+/** Годится ли ключ агента для входа: сертификатом и незнакомым видом приложение войти не умеет. */
+export type AgentKeyUse = "usable" | "certificate" | "unsupported";
+
+/** Ключ агента для выбора в форме. */
+export interface AgentKeyChoice {
+  /** Открытый ключ строкой: она и сохраняется в сервере. */
+  publicKey: string;
+  name: string;
+  algorithm: string;
+  fingerprint: string;
+  usage: AgentKeyUse;
+}
+
+/** Ключи агента или причина, по которой их не видно. */
+export interface AgentKeys {
+  state: "listed" | "noAddress" | "unavailable" | "silent";
+  /** К кому обращались; `null`, если адреса нет. */
+  address: string | null;
+  /** Слова системы; пусто, если их нет. */
+  detail: string;
+  keys: AgentKeyChoice[];
+  /** Ключ, о котором спросила форма: у агента его может и не быть. */
+  known: AgentKeyChoice | null;
+}
+
+/** Каким агентом и ключом входит запись `~/.ssh/config`. */
+export interface SshConfigAgent {
+  /** Адрес из `IdentityAgent`; `null` — системный агент. */
+  path: string | null;
+  /** Открытый ключ из `IdentityFile`; без него ключ выбирает пользователь. */
+  key: string | null;
+}
+
 /** Промежуточный сервер из `ProxyJump`. */
 export interface SshConfigJump {
   /** Как он записан в файле. */
@@ -123,6 +160,8 @@ export interface SshConfigEntry {
   username: string | null;
   port: number;
   keyPath: string | null;
+  /** Вход через агент, если запись ведёт к нему. */
+  agent: SshConfigAgent | null;
   jump: SshConfigJump | null;
   /** В файле есть то, что приложение не вычисляет: настройки могут отличаться. */
   partial: boolean;
@@ -162,7 +201,7 @@ export interface ServerCapabilities {
 }
 
 /** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
-export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "penalized" | "authentication" | "privateKey" | "noSecret";
+export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "penalized" | "authentication" | "privateKey" | "noSecret" | "agentUnavailable" | "agentKeyMissing" | "agentRefused" | "agentSilent";
 
 /** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
 export interface ConnectionFailure {
@@ -664,6 +703,8 @@ export interface Container {
   /** Порты в записи программы: `0.0.0.0:8080->80/tcp`. */
   ports: string[];
   restartPolicy: string | null;
+  /** Создан с `--rm`: остановка удалит его вместе с безымянными томами. */
+  autoRemove: boolean;
   /** Проект Compose, который создал контейнер. */
   project: string | null;
 }
@@ -2189,9 +2230,83 @@ export interface AppSettings {
   expandedGroups: string[] | null;
   /** Высота нижней панели, точек. */
   dockHeight: number | null;
+  /** Через сколько минут простоя запереть хранилище паролей; 0 — никогда, `null` — не выбирали. */
+  vaultLockMinutes: number | null;
 }
 
 /** Почему приложение не смогло открыть свои данные при запуске. */
 export type StartupError =
   | { kind: "databaseTooNew"; path: string }
   | { kind: "databaseUnreadable" | "credentialsUnreadable" | "dataFolder"; path: string; detail: string };
+
+/** Часть признаков для центра проблем: у каждой свой период и своя причина сбоя. */
+export type ProblemPart = "system" | "containers" | "updates";
+
+/**
+ * Службы systemd в сбое. `absent` — на сервере нет systemd, `unread` — systemd не
+ * ответил, причина его словами.
+ */
+export type FailedServices = { status: "absent" } | { status: "unread"; detail: string } | { status: "known"; names: string[] };
+
+/** Частые признаки; `null` — сервер этого не сообщил. */
+export interface SystemSignals {
+  memory: MemoryStats | null;
+  /** Средняя нагрузка за пять минут. */
+  load: number | null;
+  cores: number | null;
+  uptimeSeconds: number | null;
+  disks: FileSystem[];
+  services: FailedServices;
+}
+
+/** Контейнер, который не проходит свою проверку или перезапускается по кругу. */
+export interface TroubledContainer { name: string; trouble: "unhealthy" | "restarting" }
+
+/**
+ * Признаки контейнеров. `absent` — нет ни Docker, ни Podman; `needsRoot` — среда
+ * доступна только root, а проверка по расписанию его не использует. `complete` —
+ * проверены ли все контейнеры.
+ */
+export type ContainerSignals =
+  | { status: "absent" | "needsRoot" }
+  | { status: "failed"; detail: string }
+  | { status: "known"; troubled: TroubledContainer[]; complete: boolean };
+
+/** Редкие признаки: те же поля, что у `SecurityState`. */
+export type UpdateSignals = Pick<SecurityState, "manager" | "managerName" | "updates" | "reboot" | "now">;
+
+/** Ответ на вопрос об одной части признаков. */
+export type ProblemSignals =
+  | ({ part: "system" } & SystemSignals)
+  | ({ part: "containers" } & ContainerSignals)
+  | ({ part: "updates" } & UpdateSignals);
+
+/** Насколько проблема серьёзна: сведения, внимание, критично. */
+export type ProblemLevel = "notice" | "attention" | "critical";
+
+/** Проблема, которую пользователь скрыл, и уровень, который она тогда имела. */
+export interface HiddenProblem { serverId: string; problem: string; level: ProblemLevel }
+
+/** Самый заполненный диск в сводке сервера. */
+export interface SummaryDisk { mount: string; percent: number }
+
+/** Последнее известное о состоянии сервера; `null` — сервер этого не сообщил. */
+export interface ServerSummary {
+  /** Когда получено, `Date.now()`. */
+  readAt: number;
+  memoryPercent: number | null;
+  disk: SummaryDisk | null;
+  /** Средняя нагрузка за пять минут. */
+  load: number | null;
+  cores: number | null;
+  /** Сколько проблем было показано; сведения и скрытое не считаются. */
+  problems: number;
+  /** Уровень самой тяжёлой из них; `null` — проблем не было. */
+  level: ProblemLevel | null;
+}
+
+/** Сводка и сервер, которому она принадлежит. */
+export interface SavedSummary { serverId: string; summary: ServerSummary }
+
+/** Куда подключались, когда получили сводку: за другим адресом может быть другая машина. */
+export interface SummaryAddress { host: string; port: number; jumpHostId: string | null }

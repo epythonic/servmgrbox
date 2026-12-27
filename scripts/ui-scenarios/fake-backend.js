@@ -35,6 +35,12 @@
       files: { files: [{ path: "/var/log/nginx/access.log", size: 20480, modified: 1798200000, readable: true }, { path: "/var/log/auth.log", size: 512, modified: 1798100000, readable: false }], closedFolders: true, truncated: false },
       session: null,
     },
+    /** Система, которую видит интерфейс: сценарии не должны зависеть от компьютера, где они идут. */
+    system: "X11; Linux x86_64",
+    /** Занимает ли окно весь экран. */
+    fullscreen: false,
+    /** Буфер обмена; `refused` — система не даёт ни читать, ни писать. */
+    clipboard: { text: "", refused: false },
     /** Команды, для которых нет обработчика: сценарий считает это ошибкой. */
     unmocked: [],
     files: { "/etc/app.conf": { content: "port=80\n", sha: "sha-1", lineEnding: "lf" } },
@@ -101,6 +107,15 @@
       autoUpdates: { installed: true, switchedOn: false, problems: [{ kind: "switchedOff" }, { kind: "timerOff", name: "apt-daily-upgrade.timer" }], lastRunAt: 1798000000, reboots: false, rebootTime: null, skippedSources: [], skippedPackages: [], onlyPackages: [] },
       reboot: { state: "unknown", running: "6.1.0-9-amd64" }, now: 1798200000,
     },
+    /**
+     * Признаки бед по серверам: чего здесь нет, то спокойно. `system` и `containers`
+     * дополняют обычный ответ, `updates` заменяет его.
+     */
+    signals: {},
+    /** Проблемы, которые скрыл пользователь. */
+    hiddenProblems: [],
+    /** Прошлые сводки серверов: `{ serverId, summary }`. */
+    summaries: [],
     /** Файл, который отменяет записанную настройку автоматических обновлений. */
     autoOverride: null,
     /** Программы со старыми файлами. */
@@ -148,7 +163,7 @@
     tunnelOutcomes: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
-    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
+    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, vaultLockMinutes: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
     /** Ошибка, с которой «запустилось» приложение. */
     startupError: null,
     /** Хранилище паролей заперто: команды к серверам отвечают просьбой о мастер-пароле. */
@@ -217,6 +232,8 @@
     },
     /** Правила файрвола, с которыми бывает всякое. */
     firewall: () => {
+      // На первый сервер входят через агент: вопросы предупреждают о подтверждении.
+      Object.assign(fake.servers[0], { authMethod: "agent", agentKey: "ssh-ed25519 AAAAwork work" });
       fake.workspace = { tabs: [{ serverId: "s1", section: "firewall" }, { serverId: "s2", section: "firewall" }], activeServerId: "s1" };
       fake.firewall.rules = [
         fake.rule("allow 22/tcp"),
@@ -229,6 +246,7 @@
     },
     /** Пользователи и группы, с которыми бывает всякое. */
     users: () => {
+      Object.assign(fake.servers[0], { authMethod: "agent", agentKey: "ssh-ed25519 AAAAwork work" });
       fake.workspace = { tabs: [{ serverId: "s1", section: "users" }, { serverId: "s2", section: "users" }], activeServerId: "s1" };
       fake.accounts.active = "alice";
       fake.accounts.users = [
@@ -385,6 +403,40 @@
     },
     /** Две вкладки прошлого запуска, выбрана вторая. */
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
+    /** Окно macOS: рамку и кнопки рисует система, интерфейс увеличен. */
+    macos: () => { fake.system = "Macintosh; Intel Mac OS X 10_15_7"; fake.settings.scale = 160; },
+    /**
+     * Беды двух серверов: у первого полный диск, упавшая служба, больной контейнер
+     * и ждущие исправления, у второго Docker доступен только root.
+     */
+    problems: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "files" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" };
+      fake.settings.expandedGroups = ["storage"];
+      fake.units = [{ name: "nginx.service", description: "A web server", active: "failed", sub: "failed" }, { name: "ssh.service", description: "OpenBSD Secure Shell server" }];
+      fake.signals = {
+        s1: {
+          system: { disks: [fileSystem("/", "/dev/sda2", 92, 8), { ...fileSystem("/mnt/nas", "nas:/srv", 1, 1), silent: true, space: null, inodes: null }], services: { status: "known", names: ["nginx.service"] } },
+          containers: { status: "known", troubled: [{ name: "<b>api</b>", trouble: "restarting" }], complete: true },
+          updates: { manager: "apt", managerName: "apt", now: 1798200000, reboot: { state: "unknown", running: "6.1.0-9-amd64" }, updates: { answer: "known", fixes: [{ name: "libssl3", from: "1", to: "2", held: false }], others: 0, listsUpdatedAt: 1798195328, sourceChangedAt: 1798190000, detail: "" } },
+        },
+        s2: { containers: { status: "needsRoot" } },
+      };
+    },
+    /** Три сервера без вкладок: о втором есть прошлая сводка, о третьем ничего не известно. */
+    summary: () => {
+      fake.workspace = { tabs: [], activeServerId: null };
+      fake.servers.push({ ...fake.servers[0], id: "s3", name: "Third", port: 2300 });
+      fake.summaries = [{ serverId: "s2", summary: { readAt: Date.UTC(2026, 11, 20, 10, 0), memoryPercent: 61, disk: { mount: "/var", percent: 93 }, load: 0.25, cores: 2, problems: 1, level: "attention" } }];
+      fake.signals = { s1: { system: { disks: [fileSystem("/", "/dev/sda2", 41, 59), fileSystem("/srv/projects/customers/archive/postgresql", "/dev/sdb1", 78, 22)] } } };
+    },
+    /** Тридцать серверов на русском, у каждого второго есть прошлая сводка. */
+    manyServers: () => {
+      fake.settings.language = "ru";
+      fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }], activeServerId: null };
+      for (let number = 3; number <= 30; number += 1) fake.servers.push({ ...fake.servers[0], id: `s${number}`, name: `web-${number}.production.example`, port: 2300 + number, groupName: number % 3 ? "Рабочие" : undefined, tags: number % 4 ? [] : ["база", "резерв"] });
+      fake.summaries = fake.servers.filter((_, index) => index % 2).map(({ id }, index) => ({ serverId: id, summary: { readAt: Date.UTC(2026, 11, 20, 10, index), memoryPercent: index % 5 ? 20 + index : null, disk: { mount: index % 3 ? "/" : "/var/lib/docker/volumes/customers/postgresql", percent: 40 + index }, load: index / 4, cores: 1 + (index % 8), problems: index % 4, level: index % 4 ? "attention" : null } }));
+      fake.signals = { s1: { system: { load: 9.5, disks: [fileSystem("/", "/dev/sda2", 97, 3)], services: { status: "known", names: ["nginx.service"] } } } };
+    },
     /** База, которую обновила более новая версия. */
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
     /** Прежняя версия сохранила вкладку на терминале: теперь он открывается в нижней панели. */
@@ -482,17 +534,22 @@
       fake.settings.language = "ru";
       fake.servers.push({ ...fake.servers[1], id: "s3", name: "Inner", host: "10.0.0.3", port: 22, jumpHostId: "s2", groupName: "Home", tags: ["db"], notes: "first line" });
       fake.secrets = { s1: { password: true, sudoPassword: true } };
-      const entry = (alias, change) => ({ alias, host: alias, username: null, port: 22, keyPath: null, jump: null, partial: false, ...change });
+      const entry = (alias, change) => ({ alias, host: alias, username: null, port: 22, keyPath: null, agent: null, jump: null, partial: false, ...change });
       fake.ssh = {
         sources: {
           keys: [{ path: "/home/u/.ssh/id_ed25519", name: "id_ed25519", algorithm: "ssh-ed25519", encrypted: true }],
           entries: [
             entry("web", { host: "10.0.0.9", username: "anna", port: 2200, keyPath: "/home/u/.ssh/id_ed25519" }),
             entry("inside", { partial: true, jump: { name: "bastion", host: "bastion.example", username: null, port: 22, several: true } }),
+            entry("agented", { host: "10.0.0.8", agent: { path: "/run/vault.sock", key: null } }),
             entry("nested", { jump: { name: "other", host: "localhost", username: "root", port: 2222, several: false } }),
           ],
         },
         files: { "/home/u/.ssh/id_ed25519": { state: "encrypted", algorithm: "ssh-ed25519" }, "/home/u/.ssh/id_ed25519.pub": { state: "publicKey" } },
+      };
+      fake.agents = {
+        "": { state: "listed", address: "/run/agent.sock", detail: "", keys: [fake.agentKey("work <b>laptop</b>"), fake.agentKey("signed", { usage: "certificate", algorithm: "ssh-ed25519-cert-v01@openssh.com" })] },
+        "/run/vault.sock": { state: "listed", address: "/run/vault.sock", detail: "", keys: [] },
       };
     },
     /** Список серверов с первого раза не читается. */
@@ -525,6 +582,8 @@
     const server = fake.servers.find((item) => item.id === serverId);
     return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
   };
+  /** Ключ агента в том виде, в каком его отдаёт бэкенд. */
+  fake.agentKey = (name, change = {}) => ({ publicKey: `ssh-ed25519 AAAA${name.replace(/\W/g, "")} ${name}`, name, algorithm: "ssh-ed25519", fingerprint: `SHA256:${name.replace(/\W/g, "")}`, usage: "usable", ...change });
   /** Сохранённая команда сервера `s1`. */
   fake.command = (id, name, command, change = {}) => ({ id, serverId: "s1", name, command, asRoot: false, ask: false, ...change });
   /** Вывод команды, которая сейчас выполняется. */
@@ -663,7 +722,7 @@
   /** Отказ по crontab в том виде, в каком его отдаёт бэкенд. */
   fake.cronFailure = (reason, change = {}) => ({ kind: "cronFailed", reason, target: "", detail: "", field: null, hint: null, ...change });
   /** Контейнер «сервера» в том виде, в каком его отдаёт бэкенд; идентификатор — имя, дополненное нулями. */
-  fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...given,
+  fake.container = (given) => ({ id: given.name.padEnd(64, "0"), image: "app:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, autoRemove: false, project: null, ...given,
     // Время работы считает сервер по своим часам.
     runningSeconds: (given.state ?? "running") === "running" && given.startedAt ? Math.floor(Date.now() / 1000) - given.startedAt : null });
   /** Итог удавшегося действия в том виде, в каком его отдаёт бэкенд. */
@@ -720,6 +779,11 @@
   /** Состояние хранилища паролей. */
   fake.vaultStatus = () => ({ configured: fake.vault.configured, unlocked: !fake.locked && (fake.vault.configured || fake.vault.setUp) });
   /** Сервер и все, кто подключается через него. */
+  /** Стирает сводки сервера и всех, кто подключается через него. */
+  fake.forgetSummaries = (serverId) => {
+    const moved = fake.routedThrough(serverId);
+    fake.summaries = fake.summaries.filter((item) => !moved.includes(item.serverId));
+  };
   fake.routedThrough = (serverId) => {
     const affected = [serverId];
     for (const id of affected) affected.push(...fake.servers.filter((server) => server.jumpHostId === id && !affected.includes(server.id)).map((server) => server.id));
@@ -727,6 +791,7 @@
   };
   // Начальное состояние собирается помощниками, поэтому задаётся после них.
   seeds[new URLSearchParams(location.search).get("seed")]?.();
+  Object.defineProperty(navigator, "userAgent", { value: `Mozilla/5.0 (${fake.system})` });
 
   const handlers = {
     get_startup_error: () => fake.startupError,
@@ -738,11 +803,16 @@
     list_servers: () => structuredClone(fake.servers),
     read_ssh_sources: () => structuredClone(fake.ssh.sources),
     inspect_private_key: ({ path }) => ({ state: "missing", algorithm: null, ...fake.ssh.files[path] }),
+    // Агентов может быть несколько: системный лежит под пустым адресом.
+    list_agent_keys: ({ path, known }) => ({
+      ...structuredClone(fake.agents[path ?? ""] ?? { state: "unavailable", address: path, detail: `${path}: No such file or directory`, keys: [] }),
+      known: known && fake.agentKey(known.split(" ").slice(2).join(" "), { publicKey: known, fingerprint: "SHA256:kept" }),
+    }),
     get_saved_secrets: ({ serverId }) => (fake.locked ? null : { password: false, keyPassphrase: false, sudoPassword: false, ...fake.secrets[serverId] }),
     get_server_change_effect: ({ draft }) => {
       const known = fake.servers.find((server) => server.id === draft.id);
       const secret = draft.secrets[draft.authMethod === "password" ? "password" : "keyPassphrase"];
-      const same = known && ["host", "port", "username", "authMethod", "keyPath", "jumpHostId"].every((name) => (known[name] ?? "") === (draft[name] ?? ""));
+      const same = known && ["host", "port", "username", "authMethod", "keyPath", "agentKey", "agentPath", "jumpHostId"].every((name) => (known[name] ?? "") === (draft[name] ?? ""));
       return !known || (same && secret.kind === "keep") ? [] : fake.routedThrough(draft.id);
     },
     get_server_delete_effect: ({ serverId }) => fake.routedThrough(serverId),
@@ -761,12 +831,14 @@
       }
       const known = fake.servers.find((server) => server.id === draft.id);
       const server = { ...(known ?? { createdAt: now }), ...fields, updatedAt: now };
+      if (["host", "port", "jumpHostId"].some((name) => known && (known[name] ?? "") !== (server[name] ?? ""))) fake.forgetSummaries(draft.id);
       if (known) Object.assign(known, server);
       else if (isNew) fake.servers.push(server);
       return { server: structuredClone(server), invalidatedServerIds };
     },
     delete_server: ({ serverId }) => {
       const invalidatedServerIds = fake.routedThrough(serverId);
+      fake.forgetSummaries(serverId);
       fake.servers = fake.servers.filter((server) => server.id !== serverId);
       if (!fake.locked) delete fake.secrets[serverId];
       return { invalidatedServerIds, secretsErased: !fake.locked };
@@ -779,6 +851,9 @@
       fake.locked = false;
       return fake.vaultStatus();
     },
+    note_use: () => null,
+    refuse_quit: () => null,
+    note_quit_question: () => null,
     lock_credentials: () => { fake.locked = fake.vault.configured; fake.vault.setUp = false; return fake.vaultStatus(); },
     change_master_password: ({ currentPassword, newPassword }) => {
       if (fake.vault.password && currentPassword !== fake.vault.password) throw { kind: "masterPasswordInvalid", message: "The master password is incorrect" };
@@ -908,7 +983,8 @@
     inspect_resource: ({ kind, name }) => JSON.stringify([{ kind, name, Env: ["SECRET=hunter2"] }], null, 2),
     run_container_action: ({ container, action }) => {
       const found = fake.findContainer(container);
-      if (action === "remove") {
+      // Созданный с `--rm` после остановки удаляет себя.
+      if (action === "remove" || (action === "stop" && found.autoRemove)) {
         fake.containers = fake.containers.filter((item) => item !== found);
         return fake.outcome(null);
       }
@@ -1015,6 +1091,27 @@
       const beforeBytes = fake.cleanup[key];
       fake.cleanup[key] = job.kind === "journal" ? Math.min(beforeBytes, job.keepMegabytes * 1024 ** 2) : 0;
       return { outcome: "measured", beforeBytes, afterBytes: fake.cleanup[key] };
+    },
+    read_problem_signals: ({ serverId, part }) => {
+      const own = fake.signals[serverId]?.[part];
+      if (part === "containers") return structuredClone({ part, ...(own ?? { status: "known", troubled: [], complete: true }) });
+      if (part === "updates") return structuredClone({ part, ...(own ?? { manager: "apt", managerName: "apt", now: 1798200000, reboot: { state: "notNeeded", running: "6.1.0-9-amd64" }, updates: { answer: "known", fixes: [], others: 0, listsUpdatedAt: 1798195328, sourceChangedAt: 1798190000, detail: "" } }) });
+      const memory = { usedBytes: 3 * 1024 ** 3, freeBytes: 5 * 1024 ** 3, totalBytes: 8 * 1024 ** 3, percent: 37.5 };
+      return structuredClone({ part, memory, load: 0.5, cores: 4, uptimeSeconds: 90000, disks: [fileSystem("/", "/dev/sda2", 18, 22)], services: { status: "known", names: [] }, ...own });
+    },
+    get_server_summaries: () => structuredClone(fake.summaries),
+    // Как настоящий бэкенд: сводка с прежнего адреса не записывается.
+    save_server_summary: ({ serverId, address, summary }) => {
+      const server = fake.servers.find(({ id }) => id === serverId);
+      if (!server || server.host !== address.host || server.port !== address.port || (server.jumpHostId ?? null) !== address.jumpHostId) return null;
+      fake.summaries = [...fake.summaries.filter((item) => item.serverId !== serverId), { serverId, summary: structuredClone(summary) }];
+      return null;
+    },
+    get_hidden_problems: () => structuredClone(fake.hiddenProblems),
+    set_hidden_problem: ({ serverId, problem, level }) => {
+      fake.hiddenProblems = fake.hiddenProblems.filter((item) => item.serverId !== serverId || item.problem !== problem);
+      if (level) fake.hiddenProblems.push({ serverId, problem, level });
+      return null;
     },
     get_security_state: () => structuredClone(fake.security),
     get_outdated_programs: () => structuredClone(fake.outdated),
@@ -1246,6 +1343,13 @@
       // Окно выбора файлов: сценарий заранее говорит, что «выбрал пользователь».
       if (command === "plugin:dialog|open" && fake.picked) return fake.picked;
       if (command === "plugin:dialog|save") return fake.saveTarget;
+      if (command === "plugin:window|is_fullscreen") return fake.fullscreen;
+      if (command.startsWith("plugin:clipboard-manager|")) {
+        if (fake.clipboard.refused) throw "the clipboard is not available";
+        if (command.endsWith("|read_text")) return fake.clipboard.text;
+        fake.clipboard.text = args.text;
+        return null;
+      }
       if (command.startsWith("plugin:")) return command.includes("listen") ? 1 : null;
       if (fake.held[command]) await fake.held[command].gate;
       // Ответ приходит не в том же тике, что и вызов: так сценарий видит операцию в строке, как при настоящем бэкенде.

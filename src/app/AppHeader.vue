@@ -1,7 +1,16 @@
-<!-- Верхняя полоса: вкладки серверов, поиск, настройки и кнопки окна. За свободное место окно перетаскивают. -->
+<!--
+  Верхняя полоса: вкладки серверов, поиск, настройки и кнопки окна. За свободное
+  место окно перетаскивают. На macOS кнопки окна рисует система поверх полосы, и
+  полоса только оставляет под них место.
+-->
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { platform } from "@/shared/api/window";
+import ProblemMenu from "@/features/problems/ProblemMenu.vue";
+import { useServers } from "@/features/servers/store";
+import { useSettings } from "@/features/settings/store";
+import { platform, watchFullscreen } from "@/shared/api/window";
+import { isConnected } from "@/shared/api/sessions";
 import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import ServerTabs from "./ServerTabs.vue";
@@ -10,15 +19,41 @@ import { useWorkspace } from "./workspace";
 
 /** `ready` — список серверов загружен; `blocked` — открыт вопрос, навигация недоступна. */
 defineProps<{ ready: boolean; blocked: boolean }>();
-const emit = defineEmits<{ palette: []; settings: [] }>();
+const emit = defineEmits<{ palette: []; settings: []; check: [] }>();
 const { t } = useI18n();
 const workspace = useWorkspace();
+const settings = useSettings();
+const servers = useServers();
+/** Подключённые серверы в порядке вкладок: за ними следит список проблем. */
+const watched = computed(() => workspace.tabs.flatMap(({ serverId }) => (isConnected(serverId) ? [{ id: serverId, name: servers.find(serverId)?.name ?? "" }] : [])));
 const shortcut = platform === "macos" ? "⌘ K" : "Ctrl K";
+
+/** Сколько точек экрана слева занимают системные кнопки вместе с полями. */
+const systemButtonsWidth = 80;
+/** Окно на весь экран: системных кнопок в нём нет. */
+const fullscreen = ref(false);
+/** Ширина места под системные кнопки. Масштаб интерфейса их не меняет, поэтому отступ на него делится. */
+const systemButtons = computed(() => (platform === "macos" && !fullscreen.value ? `${systemButtonsWidth / (settings.scale / 100)}px` : null));
+
+if (platform === "macos") {
+  let stop: (() => void) | null = null;
+  let gone = false;
+  onMounted(async () => {
+    // Не ответило окно — место под кнопки остаётся: пустота лучше кнопок поверх вкладок.
+    const unwatch = await watchFullscreen((value) => { fullscreen.value = value; }).catch(() => null);
+    if (gone) unwatch?.();
+    else stop = unwatch;
+  });
+  onBeforeUnmount(() => {
+    gone = true;
+    stop?.();
+  });
+}
 </script>
 
 <template>
   <header class="app-header" data-tauri-drag-region>
-    <WindowControls v-if="platform === 'macos'" />
+    <div v-if="systemButtons" class="system-buttons" data-shell="system-buttons" data-tauri-drag-region :style="{ inlineSize: systemButtons }" />
     <div class="brand" data-tauri-drag-region>
       <img src="@/app-icon.svg" alt="" width="20" height="20" draggable="false" />
       <span class="wordmark" data-tauri-drag-region>servmgrbox</span>
@@ -36,6 +71,7 @@ const shortcut = platform === "macos" ? "⌘ K" : "Ctrl K";
         <span class="text">{{ t("header.search") }}</span>
         <kbd>{{ shortcut }}</kbd>
       </button>
+      <ProblemMenu :servers="watched" @open="workspace.openOn" @check="emit('check')" />
       <AppButton variant="quiet" icon="settings" data-shell="settings" :label="t('header.settings')" @click="emit('settings')" />
     </div>
     <WindowControls v-if="platform !== 'macos'" />
@@ -51,6 +87,10 @@ const shortcut = platform === "macos" ? "⌘ K" : "Ctrl K";
     border-bottom: 1px solid var(--line);
     background: var(--panel);
     user-select: none;
+  }
+
+  .system-buttons {
+    flex: none;
   }
 
   .brand {

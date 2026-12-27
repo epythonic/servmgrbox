@@ -168,6 +168,31 @@ pub(crate) fn run_script(
     result
 }
 
+/// Выполняет читающий скрипт от пользователя соединения, даже если среда требует
+/// root: так читает то, что идёт само, по расписанию. `patience` — сколько ждать
+/// вывода от зависшей программы.
+pub(crate) fn run_script_without_root(
+    client: &mut SshClient,
+    script: &str,
+    arguments: &[&str],
+    max_output_bytes: usize,
+    patience: Duration,
+) -> Result<String, String> {
+    let result = client.exec_posix_script_bounded_with_timeout(
+        script,
+        arguments,
+        max_output_bytes,
+        patience,
+    );
+    if result
+        .as_ref()
+        .is_err_and(|error| is_permission_message(error))
+    {
+        client.remember_container_runtime(None);
+    }
+    result
+}
+
 /// Ищет оболочку в контейнере. `probe` запускает в нём `ОБОЛОЧКА -c exit`;
 /// коды 126 и 127 значат, что такой оболочки нет. `None` — нет ни одной.
 fn first_shell(
@@ -363,7 +388,8 @@ pub(crate) mod live_tests {
 
     /// Записывает каждый вызов с именем пользователя. Режимы: `open` —
     /// доступен всем, `closed` — только root, `stopped` — служба не отвечает,
-    /// `hidden` — как `closed`, и Compose есть только у root.
+    /// `hidden` — как `closed`, и Compose есть только у root, `stuck` — доступен, но
+    /// список контейнеров не отдаёт.
     /// Команды в контейнере пишут «Permission denied» и завершаются с кодом 1.
     /// Ответы `ps` и `stats` берутся из одноимённых файлов рядом с журналом.
     const PROGRAM: &str = r#"#!/bin/sh
@@ -380,6 +406,7 @@ denied() { echo 'sh: /data: Permission denied' >&2; exit 1; }
 if [ "$1" = info ]; then daemon 2>&1; exit 0; fi
 if [ "$1" != compose ]; then
   daemon
+  case "$(cat $dir/mode) $*" in 'stuck ps -a'*) exec sleep 30 ;; esac
   case "$*" in *' -c exit') exit 0 ;; inspect*) echo true ;; run*|exec*) denied ;; 'ps -a'*|stats*) cat "$dir/$1" 2>/dev/null ;; esac
   exit 0
 fi

@@ -47,6 +47,7 @@ export const iconPaths = {
   disk: '<path d="M5 4h14v16H5zM8 7h8M8 11h8"/><circle cx="16" cy="17" r="1" fill="currentColor" stroke="none"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9h.01"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.4 9.4a2.7 2.7 0 1 1 3.9 2.5c-.9.4-1.3 1-1.3 1.9m0 2.9h.01"/>',
   terminalSmall: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   collapse: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m7-11-3 3 3 3"/>',
@@ -58,6 +59,10 @@ export const iconPaths = {
   drum: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
   stack: '<rect x="4" y="4" width="16" height="6" rx="1"/><rect x="4" y="14" width="16" height="6" rx="1"/><path d="M8 7h.01M8 17h.01"/>',
   tunnel: '<path d="M4 19v-6a8 8 0 0 1 16 0v6M9 19v-6a3 3 0 0 1 6 0v6M3 19h18"/>',
+  hide: '<path d="M4 4l16 16M9.9 5.8A9.6 9.6 0 0 1 12 5.5c5 0 8.5 4 9.5 6.5a12 12 0 0 1-2.6 3.7M6.4 7.8A12 12 0 0 0 2.5 12c1 2.5 4.5 6.5 9.5 6.5a9.3 9.3 0 0 0 4-.9M10 10a2.8 2.8 0 0 0 4 4"/>',
+  bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4"/>',
+  warning: '<path d="M12 4 2.8 20h18.4zM12 10v4.5m0 2.7h.01"/>',
+  alert: '<circle cx="12" cy="12" r="10" fill="currentColor" stroke="none"/><path d="M12 7v6m0 3.8h.01" stroke="var(--panel)" stroke-width="2.4"/>',
   wrench: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4L15 12l-3-3z"/>',
 } as const;
 

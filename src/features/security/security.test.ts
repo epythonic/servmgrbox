@@ -2,7 +2,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AutoProblem, AutoUpdates, OutdatedProgram, SecurityState, SecurityUpdates } from "@/shared/api/models";
 import { setLanguage } from "@/shared/i18n";
-import { areListsOld, autoNotice, canInstall, canSwitchOn, filesText, isSourceSilent, limitTexts, orderedPrograms, supportStage, verdictOf } from "./security";
+import { areListsOld, isSourceSilent, verdictOf } from "@/shared/lib/security-updates";
+import { autoNotice, canInstall, canSwitchOn, filesText, limitTexts, orderedPrograms, supportStage } from "./security";
 
 const day = 86_400;
 const now = 1_798_200_000;

@@ -4,9 +4,15 @@
  * бэкенд по месту сбоя; текст сервера сюда попадает только подробностью.
  */
 import type { ConnectionFailure, ConnectionStep } from "../api/models";
+import { i18n } from "../i18n";
 import { errorText } from "./error-text";
 
-const steps: ReadonlySet<string> = new Set<ConnectionStep>(["resolve", "refused", "timeout", "unreachable", "handshake", "penalized", "authentication", "privateKey", "noSecret"]);
+const steps: ReadonlySet<string> = new Set<ConnectionStep>(["resolve", "refused", "timeout", "unreachable", "handshake", "penalized", "authentication", "privateKey", "noSecret", "agentUnavailable", "agentKeyMissing", "agentRefused", "agentSilent"]);
+/**
+ * Сбои, которые без пользователя не исправить: сервер считает неудачные входы,
+ * а агент каждый раз просит подтверждение. Повторяет `ConnectionStep::needs_user`.
+ */
+const personal: ReadonlySet<ConnectionStep> = new Set<ConnectionStep>(["penalized", "authentication", "privateKey", "noSecret", "agentUnavailable", "agentKeyMissing", "agentRefused", "agentSilent"]);
 
 /** Отличает известный шаг от того, чего интерфейс назвать не сумеет. */
 function isStep(value: unknown): value is ConnectionStep {
@@ -28,6 +34,11 @@ export function connectionFailureOf(error: unknown): ConnectionFailure | null {
   const detail = "detail" in error && typeof error.detail === "string" ? error.detail : "";
   const target = "target" in error && typeof error.target === "string" ? error.target : null;
   return { kind: "connectionFailed", step: error.step, server: error.server, host: error.host, port: error.port, detail, target, message: errorText(error) };
+}
+
+/** Нельзя ли повторять такое подключение без пользователя. */
+export function needsUser(step: ConnectionStep): boolean {
+  return personal.has(step);
 }
 
 /** Причина сбоя для показа. */
@@ -52,4 +63,21 @@ export function describeFailure(error: unknown): FailureText {
   if (!failure) return { coded: false, detail: errorText(error) };
   const { step, server, host, port, target, detail } = failure;
   return { coded: true, key: `connect.failure.${step}`, params: { server, host, port }, target, detail };
+}
+
+/**
+ * Абзацы для ошибки действия, у которой нет причины своего раздела. Действие
+ * могло не начаться из-за подключения, и тогда названа его причина на языке
+ * интерфейса; любая другая ошибка показывается своим текстом.
+ */
+export function failureParagraphs(error: unknown): string[] {
+  const { t } = i18n.global;
+  const failure = describeFailure(error);
+  if (!failure.coded) return [failure.detail];
+  const { key, params, target, detail } = failure;
+  return [
+    t(key, params),
+    ...(target ? [t("connect.failure.via", { target, server: params.server })] : []),
+    ...(detail ? [`${t("connect.failure.detail")}: ${detail}`] : []),
+  ];
 }

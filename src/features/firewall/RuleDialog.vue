@@ -7,6 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { NewFirewallRule } from "@/shared/api/models";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { holdNavigation } from "@/shared/lib/navigation-lock";
 import AppButton from "@/shared/ui/AppButton.vue";
 import { confirmAction } from "@/shared/ui/confirm";
@@ -21,6 +22,7 @@ const { serverId, enabled } = defineProps<{
 }>();
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
+const agentLogins = useAgentLogins();
 
 const effect = ref<NewFirewallRule["effect"]>("allow");
 const port = ref("");
@@ -40,7 +42,7 @@ const dirty = computed(() => port.value.trim() !== "" || source.value.trim() !==
 /** Что будет с этим правилом после добавления. */
 const hints = computed(() => [
   ...(effect.value === "deny" ? [t("firewall.form.denyFirst")] : []),
-  ...(enabled ? (effect.value === "deny" ? [t("firewall.form.checked")] : []) : [t("firewall.form.off")]),
+  ...(enabled ? (effect.value === "deny" ? [t("firewall.form.checked"), ...agentLogins.checkWarning(serverId)] : []) : [t("firewall.form.off")]),
 ]);
 
 let release: (() => void) | undefined;

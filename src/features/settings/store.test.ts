@@ -11,7 +11,7 @@ vi.mock("@/shared/api/backend", () => backend);
 const appWindow = vi.hoisted(() => ({ setZoom: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/shared/api/window", () => appWindow);
 
-const nothing: AppSettings = { language: null, theme: null, scale: null, sidebarCollapsed: null, expandedGroups: null, dockHeight: null };
+const nothing: AppSettings = { language: null, theme: null, scale: null, sidebarCollapsed: null, expandedGroups: null, dockHeight: null, vaultLockMinutes: null };
 
 /** Подставная тема системы: `change` сообщает о переключении. */
 const systemTheme: { matches: boolean; change: (dark: boolean) => void } = { matches: false, change: () => undefined };

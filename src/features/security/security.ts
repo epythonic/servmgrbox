@@ -15,38 +15,9 @@ export const filesShown = 3;
 /** Программа, которая ставит обновления в APT. */
 export const autoUpdatesPackage = "unattended-upgrades";
 
-const daySeconds = 86_400;
-/** Списки старше этого о новых исправлениях не знают. */
-const listsLimitDays = 7;
-/** Живой источник исправлений меняется раз в день-два. */
-const sourceLimitDays = 30;
-
-/** Главный ответ экрана. */
-export type Verdict = "waiting" | "none" | "untold" | "noLists" | "noSource" | "unread" | "unsupported" | "noManager";
-
-/** Что сказать об исправлениях: «нет» — только если на это есть основания. */
-export function verdictOf({ manager, managerName, updates }: SecurityState): Verdict {
-  if (!manager || !updates) return managerName ? "unsupported" : "noManager";
-  if (updates.answer !== "known") return updates.answer;
-  return updates.fixes.length ? "waiting" : "none";
-}
-
 /** Есть ли что поставить: удержанные пакеты сами не обновляются. */
 export function canInstall({ updates }: SecurityState): boolean {
   return updates?.fixes.some(({ held }) => !held) ?? false;
-}
-
-/** Не загружал ли сервер списки слишком давно. По часам сервера; без них неизвестно. */
-export function areListsOld({ updates, now }: SecurityState): boolean {
-  return now !== null && updates?.listsUpdatedAt != null && now - updates.listsUpdatedAt > listsLimitDays * daySeconds;
-}
-
-/**
- * Перестал ли источник исправлений меняться. Сравнивается с днём загрузки списков,
- * а не с сегодняшним: что было с источником после неё, сервер не знает.
- */
-export function isSourceSilent({ updates }: SecurityState): boolean {
-  return updates?.listsUpdatedAt != null && updates.sourceChangedAt !== null && updates.listsUpdatedAt - updates.sourceChangedAt > sourceLimitDays * daySeconds;
 }
 
 /** Идёт ли поддержка выпуска: обычная, продлённая или уже никакая; `null` — сервер не знает. */

@@ -6,10 +6,12 @@
 import { computed, ref, shallowRef } from "vue";
 import { useI18n } from "vue-i18n";
 import type { AccountGroup, AccountUser } from "@/shared/api/models";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
 import { groupChange } from "./accounts";
 import AccountForm from "./AccountForm.vue";
 import { changeGroups, failureLines, isUnfinished } from "./actions";
 import GroupPicker from "./GroupPicker.vue";
+import { useAccounts } from "./store";
 
 const { serverId, user, groups } = defineProps<{
   serverId: string;
@@ -20,6 +22,8 @@ const { serverId, user, groups } = defineProps<{
 const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
 
+/** Группы своей записи приложение проверяет новым входом. */
+const warning = computed(() => (useAccounts().stateOf(serverId).list?.active === user.name ? useAgentLogins().checkWarning(serverId) : []));
 const before = user.supplementaryGroups;
 /** Основная группа остаётся всегда, поэтому её в списке нет. */
 const offered = computed(() => groups.filter((group) => group.name !== user.primaryGroup));
@@ -52,6 +56,7 @@ async function submit(): Promise<void> {
       <p v-if="!dirty" class="muted">{{ t("accounts.form.unchanged") }}</p>
     </div>
     <p class="muted">{{ t("accounts.form.relogin") }}</p>
+    <p v-for="line in warning" :key="line" class="muted" data-users="groups-agent">{{ line }}</p>
   </AccountForm>
 </template>
 

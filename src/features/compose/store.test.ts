@@ -27,7 +27,7 @@ let logins = 0;
 
 /** Контейнер службы, изменённый по `change`. */
 function container(name: string, change: Partial<Container> = {}): Container {
-  return { id: name, name, image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, project: null, ...change };
+  return { id: name, name, image: "nginx:1", state: "running", stateRaw: null, health: null, startedAt: null, finishedAt: null, runningSeconds: null, exitCode: null, outOfMemory: false, ports: [], restartPolicy: null, autoRemove: false, project: null, ...change };
 }
 
 /** Проект из `/srv/<имя>`; у каждой службы один контейнер. */

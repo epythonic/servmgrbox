@@ -221,6 +221,7 @@ mod tests {
             out_of_memory: false,
             ports: Vec::new(),
             restart_policy: None,
+            auto_remove: false,
             project: None,
         }
     }

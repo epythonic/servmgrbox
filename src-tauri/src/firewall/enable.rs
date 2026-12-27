@@ -6,7 +6,7 @@ use super::state::{current, latest};
 use super::Provider;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::models::{Firewall, FirewallActionResult, FirewallEnablePlan, RuleAction};
-use crate::ssh::ExecOutput;
+use crate::ssh::{error_text, ConnectionFailure, ExecOutput};
 use std::time::{Duration, Instant};
 
 /// Скрипт включения с откатом; тот же файл проверяют сценарии в
@@ -256,7 +256,13 @@ pub(super) fn verify(host: &mut dyn Host, dir: &str, limited: bool) -> Verdict {
                 break;
             }
             // Причина уходит в отчёт текстом, без пометки сбоя подключения.
-            Err(error) => reason = crate::ssh::error_text(&error),
+            Err(error) => {
+                reason = error_text(&error);
+                // Агента, который не подписал, второй раз не спрашивают.
+                if ConnectionFailure::parse(&error).is_some_and(|failure| failure.step.is_agent()) {
+                    break;
+                }
+            }
         }
     }
     match host.script(&["rollback", dir]) {
@@ -438,6 +444,27 @@ mod tests {
         assert_eq!(host.calls_of("fresh").len(), 3);
         assert_eq!(host.calls_of("pause").len(), 2);
         assert_eq!(host.calls_of("script")[1], format!("script rollback {DIR}"));
+    }
+
+    /// Агент не подписал вход: откат сразу, второй раз его не спрашивают.
+    #[test]
+    fn an_agent_that_did_not_sign_is_not_asked_again() {
+        for step in ["agentRefused", "agentSilent", "agentUnavailable"] {
+            let mut host = Fake::ufw();
+            host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
+            host.entries.push_back(Err(format!(
+                "CONNECTION_FAILED:{}",
+                serde_json::json!({
+                    "step": step, "server": "web", "host": "web", "port": 22,
+                    "detail": "", "target": null, "message": "no signature",
+                })
+            )));
+            assert_eq!(
+                verify(&mut host, DIR, false),
+                Verdict::RolledBack("no signature".to_string())
+            );
+            assert_eq!(host.calls_of("enter").len(), 1, "{step}");
+        }
     }
 
     /// Вторая попытка соединения удалась: отката нет.

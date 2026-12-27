@@ -6,10 +6,12 @@
 import type { FirewallActionResult, FirewallEnablePlan, FirewallRule, FirewallRuleCheck, FirewallRuleResult, NewFirewallRule } from "@/shared/api/models";
 import { runLocal, runOperation } from "@/shared/api/operations";
 import { i18n } from "@/shared/i18n";
+import { useAgentLogins } from "@/shared/lib/agent-logins";
+import { failureParagraphs } from "@/shared/lib/connection-failure";
 import { describeFirewallFailure } from "@/shared/lib/firewall-failure";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
-import { confirmAction } from "@/shared/ui/confirm";
-import { dangerOf, denySshQuestion, disableQuestion, enableQuestion, powerNotice, removalQuestion, ruleNotice, targetText } from "./rules";
+import { confirmAction, type ConfirmRequest } from "@/shared/ui/confirm";
+import { dangerOf, denySshQuestion, disableQuestion, enableQuestion, isRemovalChecked, powerNotice, removalQuestion, ruleNotice, targetText } from "./rules";
 import { knownFirewall, useFirewall } from "./store";
 
 /** Чем кончилось добавление. `declined` — пользователь отказался запрещать порт SSH. */
@@ -19,8 +21,13 @@ export type AddOutcome = FirewallRuleResult | { status: "cancelled" } | { status
 export function failureLines(error: unknown): string[] {
   const { t } = i18n.global;
   const failure = describeFirewallFailure(error);
-  if (!failure.coded) return [failure.detail];
+  if (!failure.coded) return failureParagraphs(error);
   return [t(failure.key, failure.params), ...(failure.detail ? [`${t("operations.serverMessage")}: ${failure.detail}`] : [])];
+}
+
+/** Вопрос об изменении, которое проверят новые входы: агент может попросить подтверждение. */
+function checked(serverId: string, question: ConfirmRequest): ConfirmRequest {
+  return { ...question, text: [...question.text, ...useAgentLogins().checkWarning(serverId)] };
 }
 
 /** Проверяет правило до отправки. Команда местная: к серверу она не обращается. */
@@ -42,7 +49,8 @@ async function sendRule(serverId: string, rule: NewFirewallRule, enabled: boolea
     const answer = await send(false);
     // С экрана ушли: вопрос о порте одного сервера не задаётся поверх другого.
     if (answer.status !== "needsConsent" || !store.isWatched(serverId)) return answer;
-    return await confirmAction(denySshQuestion(answer.sshPort, enabled)) ? await send(true) : { status: "declined" };
+    const question = denySshQuestion(answer.sshPort, enabled);
+    return await confirmAction(enabled ? checked(serverId, question) : question) ? await send(true) : { status: "declined" };
   } catch (error) {
     // Бэкенд знает, началось ли изменение, поэтому «отменено» значит «ничего не изменено».
     return error instanceof OperationCancelledError ? { status: "cancelled" } : { status: "failed", error };
@@ -88,7 +96,8 @@ export async function removeRule(serverId: string, rule: FirewallRule): Promise<
   let danger = dangerOf(rule, firewall);
   let sent = false;
   for (;;) {
-    if (!(await confirmAction(removalQuestion(rule, firewall, danger)))) break;
+    const question = removalQuestion(rule, firewall, danger);
+    if (!(await confirmAction(isRemovalChecked(rule, firewall) ? checked(serverId, question) : question))) break;
     sent = true;
     store.setActing(serverId, true);
     store.setNotice(serverId, null);
@@ -145,7 +154,7 @@ export async function enableFirewall(serverId: string): Promise<void> {
   await whileActing(serverId, async () => {
     const plan = await runOperation<FirewallEnablePlan>("firewall_enable_plan", { serverId }, { slot: `firewall-plan:${serverId}` });
     // Пока план читался, с экрана могли уйти.
-    if (!useFirewall().isWatched(serverId) || !(await confirmAction(enableQuestion(plan)))) return;
+    if (!useFirewall().isWatched(serverId) || !(await confirmAction(checked(serverId, enableQuestion(plan))))) return;
     await switchPower(serverId, "enable", { expectedSshPort: plan.sshPort });
   });
 }

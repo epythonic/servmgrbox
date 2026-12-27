@@ -10,7 +10,9 @@ import { groupServers } from "./grouping";
 import { useServers } from "./store";
 
 defineProps<{ openIds: readonly string[] }>();
-const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string] }>();
+/** Место под сводку сервера: что в ней, решает каркас. */
+defineSlots<{ summary: (props: { serverId: string }) => unknown }>();
+const emit = defineEmits<{ open: [serverId: string]; remove: [serverId: string]; help: [] }>();
 const { t } = useI18n();
 const query = ref("");
 const servers = useServers();
@@ -22,7 +24,8 @@ const groups = computed(() => groupServers(servers.list, query.value));
     <header>
       <h1 id="server-list-title">{{ t("servers.title") }}</h1>
       <span v-if="servers.list.length" class="count">{{ t("servers.count", { count: servers.list.length }, servers.list.length) }}</span>
-      <AppButton variant="primary" icon="plus" class="add" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
+      <AppButton variant="quiet" icon="help" class="help" data-shell="list-help" @click="emit('help')">{{ t("help.title") }}</AppButton>
+      <AppButton variant="primary" icon="plus" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
     </header>
 
     <div v-if="!servers.list.length" class="empty">
@@ -39,18 +42,22 @@ const groups = computed(() => groupServers(servers.list, query.value));
         <h2>{{ group.name || t("servers.ungrouped") }}</h2>
         <ul>
           <li v-for="server in group.servers" :key="server.id" :data-server="server.id">
-            <button type="button" class="open" :data-server-open="server.id" @click="emit('open', server.id)">
-              <StatusDot :connected="isConnected(server.id)" />
-              <span class="name">
-                <strong>{{ server.name }}</strong>
-                <AppIcon v-if="server.favorite" name="star" :size="14" />
-                <span v-if="server.favorite" class="visually-hidden">{{ t("servers.favorite") }}</span>
+            <!-- Кнопка называется именем и адресом, а сводка её только описывает. -->
+            <button type="button" class="open" :data-server-open="server.id" :aria-labelledby="`server-name-${server.id}`" :aria-describedby="`server-summary-${server.id}`" @click="emit('open', server.id)">
+              <span :id="`server-name-${server.id}`" class="identity">
+                <StatusDot :connected="isConnected(server.id)" />
+                <span class="name">
+                  <strong>{{ server.name }}</strong>
+                  <AppIcon v-if="server.favorite" name="star" :size="14" />
+                  <span v-if="server.favorite" class="visually-hidden">{{ t("servers.favorite") }}</span>
+                </span>
+                <span class="address">{{ server.username }}@{{ server.host }}<template v-if="server.port !== 22">:{{ server.port }}</template></span>
+                <span class="tags">
+                  <span v-for="tag in server.tags" :key="tag" class="tag">{{ tag }}</span>
+                  <span v-if="openIds.includes(server.id)" class="tag open-tag">{{ t("servers.open") }}</span>
+                </span>
               </span>
-              <span class="address">{{ server.username }}@{{ server.host }}<template v-if="server.port !== 22">:{{ server.port }}</template></span>
-              <span class="tags">
-                <span v-for="tag in server.tags" :key="tag" class="tag">{{ tag }}</span>
-                <span v-if="openIds.includes(server.id)" class="tag open-tag">{{ t("servers.open") }}</span>
-              </span>
+              <span :id="`server-summary-${server.id}`" class="summary"><slot name="summary" :server-id="server.id" /></span>
             </button>
             <AppButton variant="quiet" icon="edit" data-server-action="edit" :label="t('servers.edit', { name: server.name })" @click="servers.openForm('edit', server.id)" />
             <AppButton variant="quiet" icon="copy" data-server-action="duplicate" :label="t('servers.duplicate', { name: server.name })" @click="servers.openForm('copy', server.id)" />
@@ -94,7 +101,7 @@ const groups = computed(() => groupServers(servers.list, query.value));
     color: var(--muted);
   }
 
-  .add {
+  .help {
     margin-left: auto;
   }
 
@@ -160,11 +167,24 @@ const groups = computed(() => groupServers(servers.list, query.value));
     flex: 1;
     grid-template-columns: 8px minmax(0, 3fr) minmax(0, 4fr) minmax(0, 4fr);
     align-items: center;
-    gap: 14px;
+    gap: 2px 14px;
     min-width: 0;
     min-height: 48px;
     padding: 6px 14px 6px 16px;
     border-radius: 8px;
+  }
+
+  .identity {
+    display: contents;
+  }
+
+  .summary {
+    grid-column: 2 / -1;
+    min-width: 0;
+
+    &:empty {
+      display: none;
+    }
   }
 
   .name {
@@ -179,10 +199,10 @@ const groups = computed(() => groupServers(servers.list, query.value));
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+  }
 
-    :deep(.app-icon) {
-      color: var(--warn);
-    }
+  .name :deep(.app-icon) {
+    color: var(--warn);
   }
 
   .address {
@@ -243,7 +263,8 @@ const groups = computed(() => groupServers(servers.list, query.value));
     }
 
     .address,
-    .tags {
+    .tags,
+    .summary {
       grid-column: 2;
       justify-content: flex-start;
     }

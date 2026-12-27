@@ -629,6 +629,38 @@
   }
 
   /** Открывает интерфейс в отдельном кадре с заданным начальным состоянием. */
+  /** Мышь в терминале кадра: выделение слова, правый щелчок и пункты меню. */
+  const terminalMouse = (page) => {
+    const item = (id) => `[data-terminal="menu"] [data-menu-item="${id}"]`;
+    /** Строка терминала и точка на её первых буквах. */
+    const aim = (line) => {
+      const row = [...page.find(".xterm-rows").children].find((one) => one.textContent.startsWith(line));
+      const { left, top, height } = row.getBoundingClientRect();
+      return { row, at: { bubbles: true, cancelable: true, clientX: left + 12, clientY: top + height / 2, view: page.window } };
+    };
+    return {
+      item,
+      /** Причина, по которой пункт недоступен; пусто у доступного. */
+      reason: (id) => page.text(`${item(id)} small`),
+      /** Сколько частей выделения нарисовано. */
+      selected: () => page.count(".xterm-selection > div"),
+      /** Выделяет первое слово строки двойным щелчком. */
+      select: async (line, init = {}) => {
+        const { row, at } = aim(line);
+        row.dispatchEvent(new page.window.MouseEvent("mousedown", { ...at, detail: 2, buttons: 1, ...init }));
+        row.dispatchEvent(new page.window.MouseEvent("mouseup", { ...at, detail: 2, ...init }));
+        await pause();
+      },
+      /** Правый щелчок, как его присылает система; `init` меняет нажатие. */
+      rightClick: async (line, init = { button: 2, buttons: 2 }) => {
+        const { row, at } = aim(line);
+        row.dispatchEvent(new page.window.PointerEvent("pointerdown", { ...at, ...init }));
+        row.dispatchEvent(new page.window.MouseEvent("mousedown", { ...at, ...init }));
+        row.dispatchEvent(new page.window.MouseEvent("contextmenu", { ...at, ...init }));
+        await pause();
+      },
+    };
+  };
   const openFrame = async (seed, readySelector) => {
     const frame = document.createElement("iframe");
     frame.src = `${location.pathname}?seed=${seed}`;
@@ -816,6 +848,22 @@
     check("start: connecting opens the restored section", restored.fake.argsOf("connect_server")[0]?.serverId === "s1");
     restored.close();
 
+    check("shell: on Linux the app draws the window buttons on the right", count(".window-controls [data-window]") === 3 && $(".app-header").lastElementChild === $(".window-controls") && !$('[data-shell="system-buttons"]'));
+    // На macOS кнопки рисует система, и полоса оставляет под них место: на весь экран оно не нужно.
+    const macos = await openFrame("macos", '[data-shell="server-list"]');
+    const space = '[data-shell="system-buttons"]';
+    check("shell: on macOS the system draws the window buttons", macos.count("[data-window]") === 0 && macos.count(space) === 1);
+    check("shell: the space for them does not grow with the interface", Math.round(macos.rect(space).width) === 50 && macos.rect(space).left === 0 && macos.rect(".brand").left === macos.rect(space).right, String(macos.rect(space).width));
+    macos.fake.fullscreen = true;
+    macos.fake.emit("tauri://resize", { width: 1920, height: 1080 });
+    await until(() => macos.count(space) === 0, "the full screen window");
+    check("shell: a full screen window leaves no empty space", macos.rect(".brand").left === 0);
+    macos.fake.fullscreen = false;
+    macos.fake.emit("tauri://resize", { width: 1100, height: 700 });
+    await until(() => macos.count(space) === 1, "the usual window");
+    check("shell: the space comes back with the window buttons", macos.rect(".brand").left > 0);
+    macos.close();
+
     const tooNew = await openFrame("tooNew", ".startup-error");
     check("start: a newer database is explained with its location", tooNew.text(".startup-error").includes("/data/servmgrbox.sqlite3") && tooNew.text("h1").includes("newer version"), tooNew.text(".startup-error"));
     check("start: nothing else is asked of the backend after that", tooNew.fake.calls.every((call) => ["get_startup_error", "set_quit_label"].includes(call.command) || call.command.startsWith("plugin:")), tooNew.fake.calls.map((call) => call.command).join());
@@ -997,6 +1045,7 @@
 
     // Закрытие окна при идущем действии.
     const destroyed = () => fake.calls.filter((call) => call.command === "plugin:window|destroy").length;
+    const refusals = () => fake.argsOf("refuse_quit").length;
     await showCron();
     fake.hold("run_cron_action");
     await cronAct("/usr/bin/backup", "disable");
@@ -1004,13 +1053,19 @@
     fake.emit("tauri://close-requested", null);
     await until(() => $('[data-shell="confirm"]'), "the question before closing the window");
     check("operations: closing the window during an action warns that its outcome will stay unknown", text('[data-shell="confirm"]').includes("stay unknown") && destroyed() === 0, text('[data-shell="confirm"]'));
+    // Система просит завершиться, пока вопрос уже открыт: второго нет, а ответ один на обе просьбы.
+    fake.emit("tauri://close-requested", null);
+    await pause(150);
+    check("operations: a repeated request to close asks no second question", count('[data-shell="confirm"]') === 1 && refusals() === 0);
     await click('[data-shell="confirm-no"]');
-    check("operations: declining keeps the window", destroyed() === 0);
+    await pause(150);
+    check("operations: declining keeps the window and tells the system so", destroyed() === 0 && refusals() > 0 && !$('[data-shell="confirm"]'), String(refusals()));
+    const refused = refusals();
     fake.release("run_cron_action");
     await until(() => idle() && !$('[data-shell="cancel-operation"]'), "the action to finish");
     fake.emit("tauri://close-requested", null);
     await pause(150);
-    check("operations: without running work the window closes without a question", !$('[data-shell="confirm"]') && destroyed() === 1, String(destroyed()));
+    check("operations: without running work the window closes without a question", !$('[data-shell="confirm"]') && destroyed() === 1 && refusals() === refused, String(destroyed()));
     await clearOutcomes();
   }
 
@@ -2095,6 +2150,19 @@
     await calm();
     check("containers: a container stopped from outside is not in trouble", cell("web", "state") === "stopped, code 143" && actions() === "start remove" && page.count(at("notice")) === 0, cell("web", "state"));
 
+    // Созданный с `--rm`: вопрос говорит, что контейнер исчезнет, а не остановится до запуска.
+    server.containers.push({ name: "brief", image: "tool:1", autoRemove: true });
+    await page.click(at("refresh"));
+    await until(() => page.count(row("brief")) === 1, "the container that removes itself");
+    await pick("brief");
+    await press("stop");
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the removal");
+    check("containers: stopping one that removes itself is called a removal", question().includes("brief was created to be removed") && question().includes("cannot be started again") && !question().includes("until it is started") && page.text('[data-shell="confirm-yes"]').includes("Stop and remove"), question());
+    await agree();
+    await until(() => page.count(row("brief")) === 0, "the container to disappear");
+    await calm();
+    check("containers: and afterwards it is said that it is gone", noticeText().includes("brief ended and removed itself") && page.attr(at("notice"), "role") !== "alert", noticeText());
+
     // Запустился и сразу завершился.
     await pick("job");
     server.next.run_container_action = () => server.outcome(server.containers.find((item) => item.name === "job"));
@@ -3016,6 +3084,7 @@
     await power();
     check("firewall: enabling asks first", title() === "Enable UFW?", title());
     check("firewall: the plan names the port of the connection and the rule to add", question().includes("port 2222") && question().includes("ufw allow 2222/tcp"), question());
+    check("firewall: the question warns that the agent may ask", question().includes("through the agent") && question().includes("answer at once"), question());
     check("firewall: the plan explains the rollback", question().includes("turned off") && question().includes("90 s"), question());
     await answer(false);
     check("firewall: declining changes nothing", server.argsOf("enable_firewall").length === 0 && !server.firewall.enabled && page.attr(at("power"), "disabled") === null);
@@ -3111,7 +3180,12 @@
     await page.click(at("add"));
     await page.click(at("effect-deny"));
     check("firewall: the form says how a deny is checked", page.text(at("hints")).includes("the deny is undone"), page.text(at("hints")));
+    check("firewall: the form warns that the agent may ask", page.text(at("hints")).includes("through the agent"), page.text(at("hints")));
     await type("8080", "203.0.113.0/24");
+    server.next.add_firewall_rule = () => { throw server.connectionFailure("agentUnavailable", "s1", "/run/agent.sock: gone"); };
+    await submit();
+    await calm();
+    check("firewall: without the agent the change does not start, and the reason is worded by the app", formOpen() && page.text(at("problem")).includes("The agent that keeps the key for “Test” is not available") && page.text(at("problem")).includes("/run/agent.sock: gone"), page.text(at("problem")));
     await submit();
     await calm();
     check("firewall: a deny for another port needs no second question and stands first", !formOpen() && added().at(-1).rule.source === "203.0.113.0/24" && shown()[0] === "8080", shown().join());
@@ -3353,6 +3427,7 @@
 
     // Группы: разница до записи, потеря root — отдельный вопрос.
     await act("bob", "open-groups");
+    check("users: another account is not checked by a login, so the agent is not mentioned", page.count(at("groups-agent")) === 0);
     check("users: the group form opens with what is on the server", page.text(at("change")).includes("the same") && page.text(at("form")).includes("primary group bob") && page.count('[data-users-group="bob"]') === 0, page.text(at("change")));
     await tick("sudo");
     await tick("docker");
@@ -3367,6 +3442,7 @@
     await send();
     check("users: the shown groups are sent for comparison", !formOpen() && args("change_account_groups").at(-1).expected.join() === "docker" && args("change_account_groups").at(-1).groups.join() === "sudo" && said().includes("groups of bob were changed"), JSON.stringify(args("change_account_groups").at(-1)));
     await act("alice", "open-groups");
+    check("users: before the own account changes it is said that the agent may ask", page.text(at("groups-agent")).includes("through the agent"), page.text(at("groups-agent")));
     await tick("ops");
     await submit();
     await asked();
@@ -5013,6 +5089,65 @@
     await paste("a\nb");
     check("dock: a program that knows a paste gets it as it is", typed().includes("\u001b[200~a") && page.count(shell("confirm")) === 0, JSON.stringify(typed()));
 
+    // Буфер обмена: меню по правому щелчку, клавиши, отказ системы, программа с мышью.
+    const { select, rightClick, item, reason, selected } = terminalMouse(page);
+    const clipboard = server.clipboard;
+    const failure = () => page.text(pane("terminal", "clipboard-failed"));
+    const clipboardCalls = () => server.calls.filter(({ command }) => command.startsWith("plugin:clipboard-manager|")).length;
+    await print("\u001b[?2004l");
+    await rightClick("first line");
+    check("dock: a right click opens the menu of the terminal", page.texts("[data-terminal=menu] [data-menu-item]").length === 4 && page.text(`${item("copy")} kbd`) === "Ctrl+Shift+C" && page.text(`${item("paste")} kbd`) === "Ctrl+Shift+V", page.text("[data-terminal=menu]"));
+    check("dock: without a selection the menu says why nothing can be copied", reason("copy") === "Nothing is selected" && page.attr(item("copy"), "aria-disabled") === "true" && selected() === 0, reason("copy"));
+    await page.click(item("copy"));
+    check("dock: and copies nothing", clipboardCalls() === 0 && page.count("[data-terminal=menu]") === 1);
+    await page.key("[data-terminal=menu]", "Escape");
+    check("dock: Escape closes the menu and the input goes to the terminal again", page.count("[data-terminal=menu]") === 0 && page.find(".xterm-helper-textarea").matches(":focus"));
+    await select("first line");
+    await rightClick("printed while hidden");
+    check("dock: a right click keeps the selection", selected() > 0 && reason("copy") === "", reason("copy"));
+    await page.click(item("copy"));
+    check("dock: the menu copies the selection and leaves it", clipboard.text === "first" && selected() > 0 && page.count("[data-terminal=menu]") === 0, clipboard.text);
+    clipboard.text = "";
+    const copyKeys = () => page.find(".xterm-helper-textarea").dispatchEvent(new KeyboardEvent("keydown", { key: "C", code: "KeyC", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    copyKeys(); await pause();
+    check("dock: Ctrl+Shift+C copies the same", clipboard.text === "first", clipboard.text);
+    clipboard.refused = true;
+    copyKeys(); await pause();
+    check("dock: a refused copy is told", failure().startsWith("Could not copy"), failure());
+    await rightClick("first line");
+    await page.click(item("paste"));
+    check("dock: a refused paste is told", failure().startsWith("Could not paste"), failure());
+    clipboard.refused = false;
+    let sent = typed().length;
+    clipboard.text = "uname -a";
+    await rightClick("first line");
+    await page.click(item("paste"));
+    check("dock: the menu pastes, and the failure is gone", typed().slice(sent) === "uname -a" && failure() === "", JSON.stringify(typed().slice(sent)));
+    sent = typed().length;
+    clipboard.text = "rm -r build\necho done\n";
+    await rightClick("first line");
+    await page.click(item("paste"));
+    check("dock: several lines pasted from the menu are shown before they run", page.text(shell("confirm")).includes("rm -r build") && typed().length === sent, page.text(shell("confirm")));
+    await page.click(shell("confirm-no"));
+    await rightClick("first line");
+    await page.click(item("selectAll"));
+    await rightClick("first line");
+    await page.click(item("copy"));
+    check("dock: everything can be selected from the menu", clipboard.text.includes("first line") && clipboard.text.includes("printed while hidden"), clipboard.text);
+    await print("\u001b[?1000h\u001b[?1006h");
+    sent = typed().length;
+    await rightClick("first line");
+    check("dock: a program with the mouse does not get the right click", page.count("[data-terminal=menu]") === 1 && typed().length === sent, JSON.stringify(typed().slice(sent)));
+    await page.key("[data-terminal=menu]", "Escape");
+    await select("printed while hidden", { altKey: true, shiftKey: true });
+    await rightClick("first line");
+    await page.click(item("copy"));
+    check("dock: with the key held down its text is selected and copied", clipboard.text === "printed" && typed().length === sent, `${clipboard.text} ${JSON.stringify(typed().slice(sent))}`);
+    await print("\u001b[?1000l\u001b[?1006l");
+    const calls = clipboardCalls();
+    await print("\u001b]52;c;c3RvbGVu\u0007\u001b]52;c;?\u0007");
+    check("dock: a program on the server cannot reach the clipboard", clipboardCalls() === calls && clipboard.text === "printed" && typed().length === sent, JSON.stringify(typed().slice(sent)));
+
     // Высота: стрелки, мышь, пределы, развернуть.
     const height = () => page.rect(shell("dock")).height;
     const before = height();
@@ -5059,6 +5194,9 @@
     server.emit("terminal-closed", { sessionId: session(), end: { kind: "lost", detail: "" } });
     await pause(100);
     check("dock: a lost connection is told and the text stays", page.text(pane("terminal", "end")).includes("connection to the server is lost") && page.text(".xterm-rows").includes("first line"), page.text(pane("terminal", "end")));
+    await rightClick("first line");
+    check("dock: a terminal that has ended says why nothing can be pasted", reason("paste") === "The terminal is not open.", reason("paste"));
+    await page.key("[data-terminal=menu]", "Escape");
     await page.click(pane("terminal", "again"));
     await until(() => server.argsOf("start_terminal").length === 3, "the new shell");
     await calm();
@@ -5352,6 +5490,70 @@
     await page.click(form("cancel"));
     await page.click('[data-shell="confirm-yes"]');
 
+    // Агент: ключ выбирают из списка, а его сбои не мешают сохранить сервер.
+    const keyList = () => [...page.find(field("agentKey")).options].map(({ textContent, disabled }) => `${textContent.trim()}${disabled ? " (off)" : ""}`);
+    const agentState = () => flat(form("agent-state"));
+    const answered = () => until(() => page.count(form("agent-state")) === 1 && !agentState().includes("Спрашиваем"), "the answer of the agent");
+    await act("s2", "edit");
+    server.hold("list_agent_keys");
+    await page.click('[data-server-auth="agent"]');
+    await until(() => agentState().includes("Спрашиваем агента"), "the question to the agent");
+    server.release("list_agent_keys");
+    await answered();
+    check("agent: its keys are listed, a certificate cannot be chosen and names are text", keyList().join("|") === "Выберите ключ|work <b>laptop</b> · ssh-ed25519|signed · ssh-ed25519-cert-v01@openssh.com · сертификат, войти им приложение не умеет (off)" && page.count(`${field("agentKey")} b`) === 0, keyList().join("|"));
+    const sentBefore = saves().length;
+    await page.click(form("save"));
+    check("agent: a login through it needs a key", wrong() === "agentKey" && flat(form("dialog")).includes("Выберите ключ.") && saves().length === sentBefore, wrong());
+    await select(field("agentKey"), page.find(field("agentKey")).options[1].value);
+    check("agent: a chosen key shows its fingerprint", wrong() === "" && agentState() === "ssh-ed25519 SHA256:workblaptopb", agentState());
+    await page.fill(field("agentPath"), "/run/missing.sock");
+    await until(() => agentState().includes("Агент недоступен"), "the missing agent");
+    check("agent: a missing agent is named and the choice stays", agentState().includes("/run/missing.sock: No such file") && page.find(field("agentKey")).selectedIndex === 1 && page.value(field("agentPath")) === "/run/missing.sock", agentState());
+    server.agents["/run/missing.sock"] = { state: "listed", address: "/run/missing.sock", detail: "", keys: [server.agentKey("other")] };
+    await page.click(form("agent-refresh"));
+    await until(() => agentState().includes("этого ключа у агента нет"), "the answer after a retry");
+    check("agent: a key that is not there now stays chosen with its fingerprint", agentState().includes("SHA256:kept") && keyList().some((text) => text.startsWith("other")) && !page.find(form("save")).disabled, agentState());
+    server.agents["/run/missing.sock"].state = "silent";
+    await page.click(form("agent-refresh"));
+    await until(() => agentState().includes("не ответил"), "the silent agent");
+    await page.fill(field("agentPath"), "");
+    await until(() => agentState() === "ssh-ed25519 SHA256:workblaptopb", "the system agent again");
+    server.agents[""].state = "noAddress";
+    await page.click(form("agent-refresh"));
+    await until(() => agentState().includes("SSH_AUTH_SOCK"), "the missing address");
+    server.agents[""].state = "listed";
+    await page.click(form("save"));
+    await calm();
+    const agented = saves().at(-1);
+    check("agent: the key is saved whole and no secret is touched", !open() && agented.authMethod === "agent" && agented.agentKey === "ssh-ed25519 AAAAworkblaptopb work <b>laptop</b>" && agented.keyPath === undefined && Object.values(agented.secrets).every(({ kind }) => kind === "keep") && page.count('[data-question="unlock"]') === 0, JSON.stringify(agented));
+    await act("s1", "edit");
+    await select(form("import"), "agented");
+    await until(() => page.count(form("agent-state")) === 1 && agentState().includes("Ключей нет"), "the agent of the entry");
+    check("agent: an entry leads to its agent, and an empty list is not called missing keys only", page.find('[data-server-auth="agent"]').checked && page.value(field("agentPath")) === "/run/vault.sock" && agentState().includes("или агент заперт"), agentState());
+    await select(form("import"), "web");
+    check("agent: a file of a private key wins over the agent of another entry", page.find('[data-server-auth="privateKey"]').checked);
+    await page.click(form("cancel"));
+    await page.click('[data-shell="confirm-yes"]');
+
+    // Подключение через агент: подсказка, пока ждут, и свои слова у каждого сбоя.
+    server.locked = false;
+    const failures = [["agentUnavailable", "недоступен"], ["agentKeyMissing", "нет ключа"], ["agentRefused", "не подписал"], ["agentSilent", "не ответил вовремя"]];
+    const lost = () => flat('[data-shell="connect-failure"]');
+    for (const [index, [step, words]] of failures.entries()) {
+      server.next.connect_server = () => { throw server.connectionFailure(step, "s2", `detail ${index}`); };
+      if (index === 0) server.hold("connect_server");
+      await page.click(index === 0 ? '[data-server-open="s2"]' : '[data-shell="connect"]');
+      if (index === 0) {
+        await until(() => page.count('[data-shell="connecting"]') === 1, "the connection to start");
+        check("agent: while connecting it is said that the agent may ask", flat('[data-shell="connecting"]').includes("попросить подтверждение"), flat('[data-shell="connecting"]'));
+        server.release("connect_server");
+      }
+      await until(() => lost().includes(`detail ${index}`), `the failure ${step}`);
+      check(`agent: ${step} is named and is not a rejected login`, lost().includes(words) && !lost().includes("отклонил вход"), lost());
+    }
+    check("agent: nothing connects again on its own", server.argsOf("connect_server").length === failures.length, String(server.argsOf("connect_server").length));
+    await page.click('[data-shell="server-list"]');
+
     // Копия: до сохранения её нет, секреты берутся у исходного сервера.
     server.locked = false;
     const before = server.servers.length;
@@ -5411,6 +5613,18 @@
     const openVault = async () => { await page.click('[data-shell="settings"]'); await page.click('[data-shell="vault"]'); await calm(); };
     await openVault();
     check("vault: the state is told", flat(vault("state")).includes("Хранилище открыто") && page.count("dialog[open]") === 1, flat(vault("state")));
+    // Запирание по простою: срок выбирают здесь, а соблюдает его бэкенд.
+    const autoLock = `select${vault("auto-lock")}`;
+    const chooseDelay = async (value) => { const field = page.find(autoLock); field.value = value; field.dispatchEvent(new Event("change", { bubbles: true })); await pause(150); };
+    check("vault: without a choice the usual delay is shown", page.value(autoLock) === "30" && server.settings.vaultLockMinutes === null && page.find(autoLock).options.length === 5, page.value(autoLock));
+    check("vault: the delay says what happens to tunnels", flat(vault("dialog")).includes("туннель, который потеряет связь после запирания"));
+    await chooseDelay("5");
+    check("vault: another delay is saved", server.settings.vaultLockMinutes === 5, String(server.settings.vaultLockMinutes));
+    await chooseDelay("0");
+    check("vault: the locking can be turned off", server.settings.vaultLockMinutes === 0 && page.find(autoLock).selectedOptions[0].textContent === "Никогда");
+    page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Shift", bubbles: true }));
+    await pause();
+    check("vault: the backend learns that the app is used", server.argsOf("note_use").length >= 1);
     await page.click(vault("lock"));
     await calm();
     check("vault: locking says that connections go on", server.locked && flat(vault("done")).includes("соединения работают") && page.count(vault("lock")) === 0 && server.argsOf("disconnect_server").length === 0);
@@ -5490,7 +5704,370 @@
     broken.close();
   }
 
-  const framed = [overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios];
+  /** Центр проблем: число и список, переход, отметки, скрытие, сообщение и то, чего проверить не удалось. */
+  async function problemsScenarios() {
+    const page = await openFrame("problems", '[data-shell="connect"]');
+    const server = page.fake;
+    const bell = '[data-shell="problems"]';
+    const list = '[data-problems="list"]';
+    const of = (id) => `[data-problems-server="${id}"]`;
+    const problem = (key) => `[data-problem="${key}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = () => until(() => server.busy() === 0, "the checks to finish").then(() => pause(100));
+    const asked = (part) => server.argsOf("read_problem_signals").filter((args) => args.part === part);
+
+    await page.click(bell);
+    check("problems: without a connected server the list does not say that all is well", flat(list).includes("No server is connected") && asked("system").length === 0, flat(list));
+    page.find(list).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await until(() => page.count(list) === 0, "Escape to close the list");
+    check("problems: Escape closes the list and returns the focus", page.find(bell) === page.find(bell).ownerDocument.activeElement);
+
+    // Первая проверка идёт сразу после подключения и сообщает о критическом.
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count("[data-problem-news]") === 1, "the message about the failed service");
+    await calm();
+    check("problems: every part is checked at once after the connection", ["system", "containers", "updates"].every((part) => asked(part).length === 1), JSON.stringify(server.argsOf("read_problem_signals")));
+    check("problems: the message names the server and the problem", ["Test", "nginx.service"].every((word) => flat("[data-problem-news]").includes(word)), flat("[data-problem-news]"));
+    check("problems: the message does not take the focus", !page.find("[data-problem-news]").contains(page.find("[data-problem-news]").ownerDocument.activeElement));
+    check("problems: notices are not in the count", page.text('[data-problems="count"]') === "3" && page.attr(bell, "aria-label") === "Problems: 3", page.text(bell));
+    check("problems: the checks do not disturb the operation bar", page.text(".operation-bar").includes("No operations"), page.text(".operation-bar"));
+    check("problems: the tab carries the worst mark", page.attr('[data-tab="s1"] [data-problem-mark]', "data-problem-mark") === "critical" && page.count('[data-tab="s2"] [data-problem-mark]') === 0);
+    check("problems: a closed group is marked for its section", page.attr('[data-group="system"] [data-problem-mark]', "data-problem-mark") === "critical" && page.attr('[data-section="disk"] [data-problem-mark]', "data-problem-mark") === "attention" && page.count('[data-group="storage"] [data-problem-mark]') === 0);
+    await page.click('[data-group="system"]');
+    check("problems: an open group leaves the mark to its section", page.count('[data-group="system"] [data-problem-mark]') === 0 && page.attr('[data-section="services"] [data-problem-mark]', "data-problem-mark") === "critical");
+    check("problems: the mark says in words what it means", page.attr('[data-section="services"] [data-problem-mark]', "aria-label") === "There is a critical problem");
+
+    // Список: порядок, слова, непроверенное.
+    await page.click(bell);
+    check("problems: opening the list takes the message away", page.count("[data-problem-news]") === 0);
+    check("problems: critical ones come first, notices last", page.attrs(`${of("s1")} [data-problem]`, "data-problem").join() === "service:nginx.service,disk:/,container:<b>api</b>,fixes", page.attrs(`${of("s1")} [data-problem]`, "data-problem").join());
+    check("problems: the level is told in words", flat(problem("service:nginx.service")).startsWith("Critical.") && flat(problem("disk:/")).includes("92% of the space"), flat(of("s1")));
+    check("problems: a name from the server stays a text", page.count(`${of("s1")} b b`) === 0 && flat(of("s1")).includes("<b>api</b>"));
+    check("problems: what was not checked is named", ["/mnt/nas: the network file system does not answer", "reboot"].every((word) => flat(`${of("s1")} [data-problems="unchecked"]`).includes(word)), flat(`${of("s1")} [data-problems="unchecked"]`));
+    check("problems: the time of the check is there", /Checked at \d/.test(flat(`${of("s1")} [data-problems="checked"]`)));
+
+    // Скрытие и возврат.
+    await page.click('[data-problem-hide="disk:/"]');
+    check("problems: a hidden one leaves the count and the marks", page.text('[data-problems="count"]') === "2" && page.count('[data-section="disk"] [data-problem-mark]') === 0 && flat(`${of("s1")} [data-problems="hidden"]`).includes("Hidden: 1"), flat(of("s1")));
+    check("problems: it is saved with its level", JSON.stringify(server.hiddenProblems) === JSON.stringify([{ serverId: "s1", problem: "disk:/", level: "attention" }]), JSON.stringify(server.hiddenProblems));
+    await page.click('[data-problem-unhide="disk:/"]');
+    check("problems: a returned one is counted again", page.text('[data-problems="count"]') === "3" && server.hiddenProblems.length === 0);
+
+    // Переход: раздел и поиск внутри него.
+    await page.click(problem("service:nginx.service"));
+    await until(() => page.attr('[aria-selected=true][data-section]', "data-section") === "services", "the services");
+    await calm();
+    check("problems: a problem leads to its section with the search filled in", page.count(list) === 0 && [...page.find("main").querySelectorAll("input")].some((input) => input.value === "nginx.service"));
+
+    // Починили — проверка идёт сразу, ждать минуту не нужно.
+    const before = asked("system").length;
+    server.signals.s1.system.services.names = [];
+    await page.click('[data-services-unit="nginx.service"]');
+    await until(() => page.find('[data-services-action="start"]'), "the start button");
+    await page.click('[data-services-action="start"]');
+    await until(() => asked("system").length > before, "the check after the action");
+    await calm();
+    check("problems: a repaired service leaves at once", page.count('[data-section="services"] [data-problem-mark]') === 0 && page.text('[data-problems="count"]') === "2", page.text(bell));
+
+    // Второй сервер: проблем нет, но проверено не всё.
+    await page.click('[data-tab="s2"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s2"] .status-dot.connected') === 1, "the second server");
+    await calm();
+    await page.click(bell);
+    check("problems: 'none' stands together with what was not checked", flat(`${of("s2")} [data-problems="none"]`) === "No problems found." && flat(`${of("s2")} [data-problems="unchecked"]`).includes("only root"), flat(of("s2")));
+    check("problems: both servers are in the list", page.attrs("[data-problems-server]", "data-problems-server").join() === "s1,s2");
+    await page.click(problem("disk:/"));
+    check("problems: a problem of another server opens its tab", page.count('[data-tab="s1"].active') === 1 && page.attr('[aria-selected=true][data-section]', "data-section") === "disk");
+
+    // Неудачное чтение ничего не снимает.
+    await page.click(bell);
+    server.next.read_problem_signals = () => { throw { kind: "message", message: "the server is silent" }; };
+    await page.click('[data-problems="check"]');
+    await calm();
+    check("problems: a failed check keeps the problems and says why", page.count(problem("disk:/")) === 1 && flat(list).includes("the server is silent") && flat(problem("disk:/")).includes("Last seen at"), flat(list));
+
+    // Стало хуже: сообщение приходит, а несколько бед дают одно сообщение со списком.
+    server.signals.s1.system.disks[0].space.percent = 97;
+    server.signals.s1.system.services.names = ["a.service", "b.service"];
+    await page.click('[data-problems="check"]');
+    await page.click('[data-problems="close"]');
+    await until(() => page.count("[data-problem-news]") === 1, "the message about several problems");
+    check("problems: several new ones give one message with their number", flat("[data-problem-news]").includes("3 critical problems"), flat("[data-problem-news]"));
+    await page.click("[data-problem-news-open]");
+    check("problems: it opens the list", page.count(list) === 1 && page.count("[data-problem-news]") === 0);
+    await page.click('[data-problems="close"]');
+    await calm();
+
+    // Окно экрана держит навигацию: список закрыт, и открыть его нельзя.
+    server.signals.s1.system.services.names = ["a.service", "b.service", "c.service"];
+    await page.click('[data-section="commands"]');
+    await page.click('[data-commands="add"]');
+    await until(() => page.count("dialog[open]") === 1, "the form of a command");
+    check("problems: the button waits while a dialog holds the navigation", page.find(bell).closest("[inert]") !== null);
+    page.close();
+  }
+
+  /** Сводка серверов в их списке: нынешнее, прошлое, неизвестное и смена адреса. */
+  async function summaryScenarios() {
+    const page = await openFrame("summary", '[data-server-open="s1"]');
+    const { fake: server } = page;
+    const row = (id, rest = "") => `[data-server="${id}"] ${rest}`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const item = (id, name) => flat(row(id, `[data-summary-item="${name}"]`));
+    const state = (id) => page.attr(row(id, "[data-summary]"), "data-summary");
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const list = async () => { if (!page.count("[data-server]")) await page.click('[data-shell="server-list"]'); };
+    const recheck = async () => { await page.click('[data-shell="problems"]'); await page.click('[data-problems="check"]'); await calm(); await page.click('[data-problems="close"]'); };
+    /** Текст, который собирают из элементов с этими идентификаторами. */
+    const referred = (id, name) => page.find(`[data-server-open="${id}"]`).getAttribute(name).split(" ").map((target) => page.window.document.getElementById(target)?.textContent ?? "").join(" ").replace(/\s+/g, " ").trim();
+    const order = () => page.attrs("[data-server]", "data-server").join();
+    const system = server.signals.s1.system;
+
+    // До подключений: прошлое с временем, неизвестное без нулей, и никто не подключается сам.
+    check("summary: the past is shown with its time", state("s2") === "past" && item("s2", "time").startsWith("As of Dec 20, 2026") && item("s2", "memory").startsWith("Memory 61%") && item("s2", "disk").startsWith("Disk /var 93%") && item("s2", "load").startsWith("Load 0.25 on 2 cores"), flat(row("s2")));
+    check("summary: the past tells the problems but not the uptime", item("s2", "problems") === "Attention: 1 problem" && page.count(row("s2", '[data-summary-item="uptime"]')) === 0);
+    check("summary: a past problem is not counted by the button", page.count('[data-problems="count"]') === 0 && page.attr('[data-shell="problems"]', "aria-label") === "Problems");
+    check("summary: a server that was never read has no values", page.count(row("s3", "[data-summary]")) === 0 && !/\d%/.test(flat(row("s3"))), flat(row("s3")));
+    check("summary: the list connects to nobody", server.argsOf("connect_server").length === 0 && server.argsOf("read_problem_signals").length === 0);
+    check("summary: the button is named by the server and described by the summary", referred("s2", "aria-labelledby").includes("root@localhost:2222") && !referred("s2", "aria-labelledby").includes("Memory") && referred("s2", "aria-describedby").includes("Memory 61%"), referred("s2", "aria-labelledby"));
+
+    // Подключённый сервер: сначала ждём, потом величины и запись с адресом.
+    const before = order();
+    let answer;
+    server.next.read_problem_signals = () => new Promise((resolve) => { answer = resolve; });
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the first server");
+    await until(() => answer, "the first check");
+    await list();
+    check("summary: before the first answer the row says that it is being read", state("s1") === "waiting" && flat(row("s1", "[data-summary]")) === "Reading the state…", flat(row("s1")));
+    answer({ part: "system", memory: { usedBytes: 3, freeBytes: 5, totalBytes: 8, percent: 37.5 }, load: 0.5, cores: 4, uptimeSeconds: 90000, services: { status: "known", names: [] }, ...system });
+    await calm();
+    check("summary: a connected server shows its values of now", state("s1") === "now" && item("s1", "memory").startsWith("Memory 38%") && item("s1", "load").startsWith("Load 0.50 on 4 cores") && item("s1", "uptime").startsWith("Up 1 day 1 hour") && page.count(row("s1", '[data-summary-item="time"]')) === 0, flat(row("s1")));
+    check("summary: the fullest disk is named, a long path keeps its end", item("s1", "disk").includes("postgresql 78%") && item("s1", "disk").includes("…") && page.attr(row("s1", '[data-summary-item="disk"]'), "title") === "/srv/projects/customers/archive/postgresql", item("s1", "disk"));
+    check("summary: it is saved with the address", JSON.stringify(server.argsOf("save_server_summary").at(-1).address) === JSON.stringify({ host: "localhost", port: 2221, jumpHostId: null }) && server.summaries.length === 2, JSON.stringify(server.argsOf("save_server_summary").at(-1)));
+    check("summary: the order of the servers stays", order() === before, order());
+
+    // Чего сервер не сообщил, то названо неизвестным; величина с проблемой отмечена.
+    Object.assign(system, { memory: null, cores: null });
+    system.disks[1].space.percent = 97;
+    await recheck();
+    check("summary: the unknown is called unknown", item("s1", "memory").startsWith("Memory no data") && item("s1", "load").replace(".", "") === "Load 050." , `${item("s1", "memory")} / ${item("s1", "load")}`);
+    check("summary: a value with a problem is marked and the level is a word", page.attr(row("s1", '[data-summary-item="disk"] [data-problem-mark]'), "data-problem-mark") === "critical" && page.count(row("s1", '[data-summary-item="memory"] [data-problem-mark]')) === 0 && item("s1", "problems") === "Critical: 1 problem", item("s1", "problems"));
+
+    // Неудачная проверка: величины остались, но уже не нынешние.
+    server.next.read_problem_signals = () => { throw { kind: "message", message: "the server is silent" }; };
+    await recheck();
+    check("summary: after a failed check the values get their time", state("s1") === "past" && item("s1", "time").startsWith("As of ") && item("s1", "disk").includes("97%"), flat(row("s1")));
+    await recheck();
+    check("summary: a check that succeeded takes the time away", state("s1") === "now");
+
+    // Наименьшее окно и длинный путь: ничего не выходит за край.
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await pause(200);
+    const outside = [...page.window.document.querySelectorAll("[data-server] *")].filter((element) => element.getBoundingClientRect().right > page.rect("[data-server]").right + 1 && !element.closest(".visually-hidden"));
+    check("summary: in the smallest window the values and the actions are inside", outside.length === 0 && page.window.document.documentElement.scrollWidth <= 640 && page.rect(row("s1", '[data-server-action="delete"]')).right <= 640, outside.map((element) => element.className).join());
+    Object.assign(page.window.frameElement.style, { width: "1100px", height: "700px" });
+
+    // Отключение: то же самое, но прошлое.
+    await page.click('[data-tab="s1"]');
+    await page.click('.side-bar .server-button');
+    await page.click('[data-menu-item="disconnect"]');
+    await until(() => page.count('[data-shell="connect"]') === 1, "the connect card after disconnecting");
+    await list();
+    check("summary: a disconnected server keeps the last known, without the uptime and the mark", state("s1") === "past" && item("s1", "disk").includes("97%") && page.count(row("s1", '[data-summary-item="uptime"]')) === 0 && page.count(row("s1", "[data-problem-mark]")) === 0 && item("s1", "problems") === "Critical: 1 problem", flat(row("s1")));
+
+    // Имя сводку не трогает, а за новым адресом может быть другая машина.
+    const edit = async (id, name, value) => {
+      await page.click(row(id, '[data-server-action="edit"]'));
+      await calm();
+      await page.fill(`[data-server-field="${name}"]`, value);
+      await page.click('[data-server-form="save"]');
+      await calm();
+      await list();
+    };
+    await edit("s2", "name", "Renamed");
+    check("summary: a new name keeps the summary", flat(row("s2")).includes("Renamed") && state("s2") === "past", flat(row("s2")));
+    await edit("s2", "host", "elsewhere");
+    check("summary: a new address forgets it, the neighbour keeps its own", page.count(row("s2", "[data-summary]")) === 0 && state("s1") === "past", flat(row("s2")));
+
+    // База не записывает: об этом сказано, а величины обновляются.
+    server.next.save_server_summary = () => { throw { kind: "message", message: "disk I/O error" }; };
+    Object.assign(system, { memory: undefined, cores: 4 });
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the first server again");
+    await calm();
+    await list();
+    check("summary: a failed save is told and does not stop the list", page.window.document.body.textContent.includes("disk I/O error") && state("s1") === "now", flat(row("s1")));
+    page.close();
+
+    // Длинный список: обновление величин не двигает ни строки, ни прокрутку.
+    const many = await openFrame("manyServers", '[data-tab="s1"]');
+    await many.click('[data-tab="s1"]');
+    await many.click('[data-shell="connect"]');
+    await until(() => many.count('[data-tab="s1"] .status-dot.connected') === 1, "the server of the long list");
+    await many.click('[data-shell="server-list"]');
+    await until(() => many.fake.busy() === 0, "the checks of the long list");
+    const scroller = [...many.window.document.querySelectorAll("*")].find((element) => element.contains(many.find("[data-server]")) && element.scrollHeight > element.clientHeight + 50 && ["auto", "scroll"].includes(many.window.getComputedStyle(element).overflowY));
+    scroller.scrollTop = 400;
+    const rows = many.attrs("[data-server]", "data-server").join();
+    const top = many.rect('[data-server="s20"]').top;
+    many.fake.signals.s1.system.disks[0].space.percent = 50;
+    await many.click('[data-shell="problems"]');
+    await many.click('[data-problems="check"]');
+    await until(() => many.fake.busy() === 0, "the second check of the long list");
+    await many.click('[data-problems="close"]');
+    check("summary: an update moves neither the order nor the scroll of a long list", many.count("[data-server]") === 30 && many.attrs("[data-server]", "data-server").join() === rows && scroller.scrollTop === 400 && many.rect('[data-server="s20"]').top === top && many.text('[data-server="s1"] [data-summary-item="disk"]').replace(/\s+/g, " ").includes("50"), `${scroller.scrollTop} ${top} ${many.rect('[data-server="s20"]').top}`);
+    many.close();
+  }
+
+  /** Справка: откуда открывается, что показывает, поиск, возврат и место рядом с разделом. */
+  async function helpScenarios() {
+    const page = await openFrame("problems", '[data-shell="help"]');
+    const { fake: server } = page;
+    const document = page.window.document;
+    const help = (name) => `[data-help="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const f1 = async (target = document.body) => { target.dispatchEvent(new KeyboardEvent("keydown", { key: "F1", code: "F1", bubbles: true, cancelable: true })); await pause(100); };
+    const articleOf = () => flat(help("title"));
+
+    // Низ бокового меню: статья о текущем разделе, без подключения к серверу.
+    await page.click('[data-shell="help"]');
+    await until(() => page.count("[data-help-part]") === 5, "the article about the section");
+    check("help: the link in the menu opens the article about the section", articleOf() === "File browser", articleOf());
+    check("help: it answers the five questions in order", page.attrs("[data-help-part]", "data-help-part").join() === "shows,changes,root,risks,undo" && page.texts("[data-help-part] > h3")[4] === "How to undo it");
+    check("help: it needs no connection", server.argsOf("connect_server").length === 0);
+    check("help: the title has the focus", document.activeElement === page.find(help("title")));
+
+    // Рядом с разделом: экран работает, а статья остаётся.
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the server");
+    await calm();
+    const [panel, main] = [page.rect(help("panel")), page.rect("main")];
+    const shownBefore = articleOf();
+    check("help: it stands beside the section", panel.left >= main.right - 1 && panel.right <= 1100 && articleOf() === shownBefore, `${main.right} ${panel.left} ${panel.right}`);
+    await page.click('[data-section="disk"]');
+    await calm();
+    check("help: another section does not change the article but is offered", articleOf() === shownBefore && flat(help("current")).includes("Disk usage"), flat(help("current")));
+    await page.click(help("current"));
+    check("help: the offered article opens and there is a way back", articleOf() !== shownBefore && page.count(help("current")) === 0 && page.count(help("back")) === 1, articleOf());
+    const content = page.find(`${help("panel")} .content`);
+    content.scrollTop = 120;
+    await page.click(help("contents"));
+    check("help: the contents follow the menu", articleOf() === "Help" && page.count("[data-help-article]") === 30 && page.attr("[data-help-article]", "data-help-article") === "start", String(page.count("[data-help-article]")));
+    await page.click(help("back"));
+    check("help: the way back leads to the same place", content.scrollTop === 120, String(content.scrollTop));
+
+    // Поиск.
+    await page.fill(`input${help("search")}`, "nftables");
+    check("help: a word of the text is found and shown", page.count('[data-help-article="firewall"]') === 1 && flat('[data-help-article="firewall"]').includes("nftables"), flat(help("outcome")));
+    await page.fill(`input${help("search")}`, "qqqqqq");
+    check("help: nothing found is said and the contents stay", flat(help("outcome")).includes("Nothing found") && page.count("[data-help-article]") === 30, flat(help("outcome")));
+    await page.fill(`input${help("search")}`, "firewall");
+    await page.click('[data-help-article="firewall"]');
+    check("help: a found article opens and the search is cleared", articleOf() === "Firewall" && page.value(`input${help("search")}`) === "", articleOf());
+    check("help: the names of buttons come from the interface", page.texts("[data-help-part=changes] strong").includes("Add rule"), page.texts("[data-help-part=changes] strong").join());
+
+    // Escape: сначала поиск, затем сама справка; фокус возвращается.
+    await page.fill(`input${help("search")}`, "root");
+    page.find(`input${help("search")}`).focus();
+    await page.key(`input${help("search")}`, "Escape");
+    check("help: Escape first clears the search", page.count(help("panel")) === 1 && page.value(`input${help("search")}`) === "");
+    await page.key(`input${help("search")}`, "Escape");
+    check("help: the second Escape closes the help", page.count(help("panel")) === 0);
+
+    // F1 и палитра.
+    page.find('[data-shell="settings"]').focus();
+    await f1(page.find('[data-shell="settings"]'));
+    await until(() => page.count("[data-help-part]") === 5, "the article after F1");
+    check("help: F1 opens the article about the section", articleOf().includes("Disk"), articleOf());
+    await f1(page.find(help("title")));
+    check("help: F1 closes it and returns the focus", page.count(help("panel")) === 0 && document.activeElement === page.find('[data-shell="settings"]'));
+    await page.click('[data-shell="palette"]');
+    await page.click('[data-palette="app:help"]');
+    await until(() => page.count(help("panel")) === 1, "the help from the palette");
+    check("help: the palette opens it too", articleOf().includes("Disk"), articleOf());
+    await page.click('[data-shell="palette"]');
+    await page.click('[data-palette="app:settings"]');
+    check("palette: the settings open from it", page.count('[data-shell="close-settings"]') === 1 && page.count(".command-palette") === 0);
+    await page.click('[data-shell="close-settings"]');
+
+    // Вопрос операции лежит поверх и ждёт ответа, а справка остаётся.
+    await page.click('[data-section="commands"]');
+    await calm();
+    await page.click('[data-commands="add"]');
+    await until(() => page.count("dialog[open]") === 1, "a window over the help");
+    await f1();
+    check("help: a window lies over the help and F1 waits", page.count("dialog[open]") === 1 && page.count(help("panel")) === 1);
+    await page.key("dialog[open]", "Escape");
+    page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await until(() => page.count("dialog[open]") === 0, "the window to close");
+    check("help: it is still there after the window", page.count(help("panel")) === 1);
+
+    // Наименьшее окно: поверх раздела, в пределах окна, ссылка видна в узком меню.
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await pause(250);
+    const small = page.rect(help("panel"));
+    const close = page.rect(help("close"));
+    check("help: in the smallest window it lies over the section and can be closed", small.left >= 0 && small.right <= 640 && small.bottom <= 480 && close.right <= 640 && close.width > 0 && page.find(`${help("panel")} .content`).scrollHeight > page.find(`${help("panel")} .content`).clientHeight, `${small.left} ${small.right} ${small.bottom}`);
+    await page.click(help("close"));
+    check("help: the narrow menu keeps the link", page.rect('[data-shell="help"]').width > 0 && page.attr('[data-shell="help"]', "aria-label").includes("Saved commands"), page.attr('[data-shell="help"]', "aria-label"));
+    Object.assign(page.window.frameElement.style, { width: "1100px", height: "700px" });
+
+    // Со списка серверов — начало работы; язык меняется вместе с интерфейсом.
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-shell="list-help"]');
+    await until(() => articleOf() === "Getting started", "the first article");
+    await page.click('[data-help-link="vault"]');
+    check("help: a link inside an article leads to another one", articleOf() === "Passwords and the vault");
+    await page.click('[data-shell="settings"]');
+    [...document.querySelectorAll('input[name="language"]')][1].click();
+    await until(() => page.text(`${help("panel")} .content`).includes("Мастер-пароль"), "the article in Russian");
+    check("help: the language changes and the article stays", articleOf() === "Пароли и хранилище", articleOf());
+    page.close();
+
+    // F1 в терминале принадлежит программе на сервере.
+    const dock = await openFrame("dock", '[data-shell="connect"]');
+    await dock.click('[data-shell="connect"]');
+    await until(() => dock.count('[data-tab="s1"] .status-dot.connected') === 1, "the server of the terminal");
+    await dock.click('[data-section="terminal"]');
+    const keys = await until(() => dock.find(".xterm-helper-textarea"), "the terminal");
+    keys.focus();
+    const event = new KeyboardEvent("keydown", { key: "F1", code: "F1", keyCode: 112, bubbles: true, cancelable: true });
+    keys.dispatchEvent(event);
+    await pause(150);
+    const sent = dock.fake.argsOf("terminal_input").map((args) => JSON.stringify(args)).join();
+    check("help: F1 in a terminal goes to the program on the server", dock.count(help("panel")) === 0 && sent.includes("OP"), sent);
+    dock.close();
+  }
+
+  /** Меню терминала на macOS: свои клавиши и правый щелчок с Ctrl. */
+  async function macTerminalScenarios() {
+    const page = await openFrame("macos", '[data-server-open="s1"]');
+    await page.click('[data-server-open="s1"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the server of the terminal");
+    await page.click('[data-section="terminal"]');
+    await until(() => page.fake.argsOf("start_terminal").length === 1 && page.count(".xterm-rows") === 1, "the terminal");
+    await until(() => page.fake.busy() === 0, "the backend to answer");
+    page.fake.emit("terminal-output", { sessionId: page.fake.argsOf("start_terminal")[0].request.sessionId, data: "alpha beta\r\n", size: 12 });
+    await pause(120);
+    const { select, rightClick, item, reason, selected } = terminalMouse(page);
+    await select("alpha");
+    await rightClick("alpha", { button: 0, buttons: 1, ctrlKey: true });
+    check("mac terminal: Ctrl and a click open the menu and keep the selection", selected() > 0 && reason("copy") === "" && page.count("[data-terminal=menu]") === 1);
+    check("mac terminal: the menu names the keys of the system", page.text(`${item("copy")} kbd`) === "⌘C" && page.text(`${item("paste")} kbd`) === "⌘V", page.text("[data-terminal=menu]"));
+    page.fake.clipboard.refused = true;
+    await page.click(item("copy"));
+    const failure = () => page.count('[data-terminal="clipboard-failed"]');
+    check("mac terminal: a refused copy is told and the selection stays", failure() === 1 && selected() > 0, `${failure()} ${selected()}`);
+    page.find(".xterm-helper-textarea").dispatchEvent(new Event("copy", { bubbles: true, cancelable: true }));
+    await pause();
+    check("mac terminal: the message goes after the window has copied", failure() === 0);
+    page.close();
+  }
+
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
