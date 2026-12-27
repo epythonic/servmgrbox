@@ -1,7 +1,7 @@
 <!--
   Нижняя панель под разделом: вкладки терминалов и журналов, граница, которой
-  меняют высоту, и кнопки. Содержимое всех вкладок на месте всегда, а невидимое
-  скрыто: терминал живёт столько же, сколько вкладка.
+  меняют высоту, и кнопки. Содержимое вкладок всех серверов на месте всегда, а видна
+  одна, выбранная у показанного сервера: терминал живёт столько же, сколько вкладка.
 -->
 <script setup lang="ts">
 import { computed, ref, useTemplateRef } from "vue";
@@ -92,15 +92,17 @@ function onKeydown(event: KeyboardEvent): void {
       </div>
     </div>
     <template v-for="tab in dock.tabs" :key="tab.id">
-      <component
-        :is="tab.kind === 'logs' ? LogPane : TerminalPane"
+      <LogPane v-if="tab.kind === 'logs'" v-show="tab.id === dock.activeId" :id="`dock-pane-${tab.id}`" role="tabpanel" :tab-id="tab.id" :server="servers.find(tab.serverId)" :visible="dock.visible && tab.id === dock.activeId" />
+      <TerminalPane
+        v-else
         v-show="tab.id === dock.activeId"
         :id="`dock-pane-${tab.id}`"
         role="tabpanel"
         :tab-id="tab.id"
         :server="servers.find(tab.serverId)"
-        :foreign="tab.serverId !== workspace.activeId"
         :visible="dock.visible && tab.id === dock.activeId"
+        :wanted="tab.id === dock.focusId"
+        @focused="dock.focused(tab.id)"
       />
     </template>
   </section>

@@ -229,7 +229,7 @@ onBeforeUnmount(() => {
               <span>{{ t("connect.connecting", { name: workspace.activeServer.name }) }}</span>
               <span v-if="agentLogins.isUsedBy(workspace.activeServer.id)">{{ t("connect.agent.hint") }}</span>
             </p>
-            <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="servers.openForm('edit', workspace.active.serverId)" />
+            <ConnectCard v-else-if="workspace.active && workspace.activeServer" :server="workspace.activeServer" :section="workspace.active.section" @connect="workspace.connect(workspace.active.serverId)" @edit="(serverId, correction) => servers.openForm('edit', serverId, correction)" />
             <ServerList v-else :open-ids="workspace.tabs.map((tab) => tab.serverId)" @open="workspace.connect" @remove="removeServer" @help="help.toggle('start')">
               <template #summary="{ serverId }"><ServerSummary :server-id="serverId" /></template>
             </ServerList>

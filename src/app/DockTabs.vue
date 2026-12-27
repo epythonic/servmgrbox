@@ -1,25 +1,18 @@
 <!--
-  Вкладки нижней панели: терминалы и журналы всех серверов. На каждой стоит имя её
-  сервера; если показан раздел другого сервера, оно выделено. Щелчок и Enter
-  выбирают вкладку, Delete и средняя кнопка закрывают.
+  Вкладки нижней панели: терминалы и журналы сервера, чья вкладка выбрана сверху.
+  Щелчок и Enter выбирают вкладку, Delete и средняя кнопка закрывают.
 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, useTemplateRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import { useDock } from "./dock";
-import { useWorkspace } from "./workspace";
 
 const { t } = useI18n();
 const dock = useDock();
-const workspace = useWorkspace();
 const list = useTemplateRef("list");
 
-const tabs = computed(() => dock.tabs.map((tab) => {
-  const server = dock.serverName(tab.serverId);
-  const title = dock.titleOf(tab);
-  return { ...tab, server, title, name: `${server} · ${title}`, foreign: tab.serverId !== workspace.activeId };
-}));
+const tabs = computed(() => dock.shown.map((tab) => ({ ...tab, title: dock.titleOf(tab) })));
 
 /** Элементы вкладок по порядку. */
 function elements(): HTMLElement[] {
@@ -30,7 +23,7 @@ function elements(): HTMLElement[] {
 async function closeAndFocus(id: string, index: number): Promise<void> {
   await dock.close(id);
   await nextTick();
-  elements().at(Math.min(index, dock.tabs.length - 1))?.focus();
+  elements().at(Math.min(index, tabs.value.length - 1))?.focus();
 }
 
 /** Управление с клавиатуры: стрелки переводят фокус, Enter выбирает. */
@@ -75,15 +68,14 @@ onBeforeUnmount(() => { resizing.disconnect(); });
       :aria-controls="`dock-pane-${tab.id}`"
       :tabindex="tab.id === dock.activeId ? 0 : -1"
       aria-keyshortcuts="Delete"
-      :title="tab.name"
+      :title="tab.title"
       @pointerdown="onPointerdown($event, tab.id)"
       @click="dock.select(tab.id)"
       @keydown="onKeydown($event, tab.id, index)"
     >
       <AppIcon :name="tab.kind === 'logs' ? 'logs' : 'terminalSmall'" :size="16" />
-      <span :class="['server', { foreign: tab.foreign }]">{{ tab.server }}</span>
       <span class="title">{{ tab.title }}</span>
-      <button type="button" class="close" tabindex="-1" :aria-label="t('dock.close', { name: tab.name })" :title="t('dock.close', { name: tab.name })" @pointerdown.stop @click.stop="dock.close(tab.id)">
+      <button type="button" class="close" tabindex="-1" :aria-label="t('dock.close', { name: tab.title })" :title="t('dock.close', { name: tab.title })" @pointerdown.stop @click.stop="dock.close(tab.id)">
         <AppIcon name="close" :size="12" />
       </button>
     </div>
@@ -124,26 +116,10 @@ onBeforeUnmount(() => { resizing.disconnect(); });
     }
   }
 
-  .server,
   .title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  /* Имя сервера не уступает места длинному имени журнала: по нему и различают вкладки. */
-  .server {
-    flex: none;
-    max-width: 120px;
-    font-weight: 600;
-
-    /* Команда не на том сервере стоит дорого: чужое имя видно и боковым зрением. */
-    &.foreign {
-      padding: 0 6px;
-      border-radius: 4px;
-      background: var(--warn-soft);
-      color: var(--text);
-    }
   }
 
   .close {

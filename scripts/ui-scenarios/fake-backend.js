@@ -441,12 +441,13 @@
     tooNew: () => { fake.startupError = { kind: "databaseTooNew", path: "/data/servmgrbox.sqlite3" }; },
     /** Прежняя версия сохранила вкладку на терминале: теперь он открывается в нижней панели. */
     terminal: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "terminal" }], activeServerId: "s1" }; },
-    /** Две вкладки прошлого запуска, службы и контейнеры: для нижней панели. */
+    /** Две вкладки прошлого запуска, третий сервер без вкладки, службы и контейнеры: для нижней панели. */
     dock: () => {
       fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }, { serverId: "s2", section: "overview" }], activeServerId: "s1" };
       Object.assign(fake.capabilities, { systemd: true, journalctl: true, docker: true });
       fake.units = [{ name: "ssh.service", description: "OpenBSD Secure Shell server" }, { name: "nginx.service", description: "A web server" }];
       fake.containers = [{ name: "web", image: "nginx:1" }];
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Third", port: 2223 });
     },
     /** При первой загрузке окна не удалось подписаться на события бэкенда; повтор проходит. */
     noEvents: () => { if (performance.getEntriesByType("navigation")[0].type !== "reload") fake.failListen = "log-stream-output"; },
@@ -552,6 +553,8 @@
         "/run/vault.sock": { state: "listed", address: "/run/vault.sock", detail: "", keys: [] },
       };
     },
+    /** Как `restored`, но на второй сервер входят по ключу. */
+    keyLogin: () => { seeds.restored(); Object.assign(fake.servers[1], { authMethod: "privateKey", keyPath: "~/.ssh/work" }); },
     /** Список серверов с первого раза не читается. */
     listFails: () => { fake.next.list_servers = () => { throw { kind: "message", message: "Could not read servers: database is locked" }; }; },
     bareContainers: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }], activeServerId: "s1" }; },
@@ -576,11 +579,11 @@
   fake.busy = () => fake.running;
   /**
    * Сбой подключения в том виде, в каком его отдаёт бэкенд: шаг назван кодом,
-   * сообщение сервера лежит рядом.
+   * сообщение сервера лежит рядом, а `login` говорит, чем входили.
    */
-  fake.connectionFailure = (step, serverId, detail, target = null) => {
+  fake.connectionFailure = (step, serverId, detail, target = null, login = null) => {
     const server = fake.servers.find((item) => item.id === serverId);
-    return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}` };
+    return { kind: "connectionFailed", step, server: server.name, host: server.host, port: server.port, detail, target, message: `Could not connect to ${server.host}: ${detail}`, login: login && { serverId, username: server.username, method: server.authMethod, key: null, offers: null, secondFactor: false, ...login } };
   };
   /** Ключ агента в том виде, в каком его отдаёт бэкенд. */
   fake.agentKey = (name, change = {}) => ({ publicKey: `ssh-ed25519 AAAA${name.replace(/\W/g, "")} ${name}`, name, algorithm: "ssh-ed25519", fingerprint: `SHA256:${name.replace(/\W/g, "")}`, usage: "usable", ...change });

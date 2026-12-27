@@ -148,5 +148,7 @@ describe("the list of servers", () => {
     expect(servers.form).toBeNull();
     servers.openForm("edit", "a");
     expect(servers.form).toMatchObject({ kind: "edit", server: { id: "a" } });
+    servers.openForm("edit", "c", { field: "password", method: "password" });
+    expect(servers.form).toMatchObject({ server: { id: "c" }, correction: { field: "password", method: "password" } });
   });
 });

@@ -42,7 +42,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
-      Într-un panou de jos, lângă orice secțiune, cu file ale mai multor servere deodată. Înainte de închidere aplicația află ce rulează în terminal și nu întrerupe un program pe tăcute; mai multe linii lipite sunt arătate întâi.
+      Într-un panou de jos, lângă orice secțiune a aceluiași server. Terminalele celorlalte servere continuă să ruleze, iar lista lor se deschide în partea de jos a ferestrei. Înainte de închidere aplicația află ce rulează în terminal și nu întrerupe un program pe tăcute; mai multe linii lipite sunt arătate întâi.
     </td>
   </tr>
   <tr>

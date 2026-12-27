@@ -1,7 +1,8 @@
 <!--
   Нижняя строка: главная операция, сколько их идёт и сколько ждёт, отметка об
-  итогах, которых пользователь ещё не видел, кнопка списка всех операций и кнопка
-  нижней панели со счётчиком её вкладок.
+  итогах, которых пользователь ещё не видел, кнопка списка всех операций, список
+  терминалов и журналов на других серверах и кнопка нижней панели со счётчиком её
+  вкладок.
 -->
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
@@ -10,6 +11,7 @@ import { operations } from "@/shared/api/operations";
 import { formatElapsed } from "@/shared/lib/format-duration";
 import OperationList from "./OperationList.vue";
 import { useDock } from "./dock";
+import ElsewhereMenu from "./ElsewhereMenu.vue";
 import { useClock, useOperationSummary, useOperationTexts } from "./operations";
 import { questionOpen } from "@/shared/lib/questions";
 
@@ -69,7 +71,8 @@ watch(() => operations.value.active.length + operations.value.results.length, (c
     >
       {{ attention > 0 ? t("operations.attention", { count: attention }) : t("operations.open") }}
     </button>
-    <button v-if="dock.tabs.length" type="button" class="action" data-shell="dock-toggle" :aria-expanded="dock.visible" :title="dock.visible ? t('dock.hide') : t('dock.show')" @click="dock.toggle">{{ t("dock.summary", { count: dock.tabs.length }) }}</button>
+    <ElsewhereMenu v-if="dock.elsewhere.length" />
+    <button v-if="dock.shown.length" type="button" class="action" data-shell="dock-toggle" :aria-expanded="dock.visible" :title="dock.visible ? t('dock.hide') : t('dock.show')" @click="dock.toggle">{{ t("dock.summary", { count: dock.shown.length }) }}</button>
     <OperationList v-if="listOpen" @close="closeList" />
   </footer>
 </template>

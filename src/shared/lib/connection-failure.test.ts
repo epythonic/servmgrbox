@@ -56,6 +56,18 @@ describe("connection failure", () => {
     expect(i18n.global.t("connect.failure.via", { target: "web-1", server: "gate" })).toBe("К серверу «web-1» приложение подключается через «gate», и подключение прервалось на нём.");
   });
 
+  it("reads what the login was tried with and drops what it does not know", () => {
+    const login = { serverId: "gate", username: "anna", method: "privateKey", key: "~/.ssh/work", offers: ["publicKey", "password"], secondFactor: false };
+    expect(connectionFailureOf(failure("authentication", { login }))?.login).toEqual(login);
+    expect(connectionFailureOf(failure("authentication", { login: { ...login, offers: ["password", "<b>new</b>", 1] } }))?.login?.offers).toEqual(["password"]);
+    expect(connectionFailureOf(failure("authentication", { login: { ...login, offers: null } }))?.login?.offers).toBeNull();
+    for (const broken of [undefined, null, "x", { ...login, method: "magic" }, { ...login, username: 1 }]) {
+      expect(connectionFailureOf(failure("authentication", { login: broken }))).toMatchObject({ step: "authentication", login: null });
+    }
+    setLanguage("ru");
+    expect(failureParagraphs(failure("authentication", { login, detail: "" }))).toEqual(["Сервер «web-1» отклонил вход", "Входили как «anna» по ключу ~/.ssh/work."]);
+  });
+
   it("shows a reason without a code by its own text", () => {
     expect(describeFailure({ kind: "message", message: "Could not lock the connection." })).toEqual({ coded: false, detail: "Could not lock the connection." });
     expect(describeFailure("plain text")).toEqual({ coded: false, detail: "plain text" });

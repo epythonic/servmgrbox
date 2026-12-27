@@ -5,6 +5,7 @@ export const logs: SectionArticle = {
   shows: [
     text("One tab of the bottom panel shows one log: the system log, or that of a service, a container, a Compose project or a file. The log of a service exists only with systemd, the logs of containers and Compose with Docker or Podman."),
     list(
+      "The panel shows the logs of one server, the one whose tab is chosen at the top. On other servers the reading goes on, and their list opens at the bottom of the window.",
       "The system log is taken from journald, and without it from the memory or the file of `syslogd`.",
       "First come the last lines, then new ones as they appear. {=logs.pause} stops only the display.",
       "The search goes through the received lines, not through the whole log on the server.",

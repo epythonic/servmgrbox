@@ -42,7 +42,7 @@ Nothing to install on the servers: SSH is enough.
     </td>
     <td width="50%" valign="top">
       <h3>Terminal</h3>
-      In a panel at the bottom, beside any section, with tabs of several servers at once. Before a tab closes the app finds out what is running in it and never interrupts a program silently; several pasted lines are shown first.
+      In a panel at the bottom, beside any section of the same server. The terminals of other servers keep working, and their list opens at the bottom of the window. Before a tab closes the app finds out what is running in it and never interrupts a program silently; several pasted lines are shown first.
     </td>
   </tr>
   <tr>

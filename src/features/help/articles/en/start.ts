@@ -16,7 +16,7 @@ export const start: Blocks = [
   list(
     "At the top are the tabs of the servers. A server has one tab, and the “+” button returns to the list.",
     "On the left are the sections of the server. If a section is not available, what the server lacks is written next to it.",
-    "Terminals and logs of all servers open at the bottom: every tab carries the name of its server.",
+    "Terminals and logs of the server whose tab is chosen open at the bottom. The last line of the window says how many are open on other servers.",
     "The very last line is the operation bar: what the app is doing on the servers now. See {@operations}.",
     "The bell at the top gathers the problems of the connected servers. See {@problems}.",
   ),

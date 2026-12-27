@@ -30,5 +30,15 @@ export const connection: Blocks = [
     "If a name has several addresses, the app tries them one by one. A rejected login is not repeated at another address.",
     "After several failed logins a new OpenSSH stops accepting connections from your address for a while. It counts a login the agent did not sign as failed too. Check what you log in with and wait a few minutes.",
   ),
+  heading("If the server rejected the login"),
+  text("The server does not say what exactly was wrong. The connect card shows who you logged in as, what with, and what the server accepts, and its buttons open the form right at the field to correct. Nothing changes until you save the form."),
+  list(
+    "Check the username. To a user that does not exist the server answers the same way as to a wrong password.",
+    "Many servers do not let `root` log in: use an ordinary user.",
+    "To log in with a key, its public part must be in the file `~/.ssh/authorized_keys` of this user on the server.",
+    "If the server does not accept the chosen way, the app sends it neither the password nor the key, and offers another way if the server named one.",
+    "The app does not support a login with a second factor, for example with a one-time code, or with both a key and a password. A server that needs both names only the first one beforehand.",
+    "If a jump host rejected the login, all of this is about that host, and its form is the one that opens.",
+  ),
   text("If a connection is lost, the screen says so and offers to connect again."),
 ];

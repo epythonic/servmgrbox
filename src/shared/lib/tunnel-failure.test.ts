@@ -1,6 +1,6 @@
 /** Проверки отказа по туннелям: код причины даёт текст на обоих языках, остальное показано как есть. */
 import { describe, expect, it } from "vitest";
-import type { TunnelFailure, TunnelReason } from "../api/models";
+import type { LoginAttempt, TunnelFailure, TunnelReason } from "../api/models";
 import { i18n, setLanguage } from "../i18n";
 import { describeTunnelError, isTunnelFailure, tunnelFailureText } from "./tunnel-failure";
 
@@ -32,10 +32,16 @@ describe("tunnel failure", () => {
 
   it("says at which step the connection to the server failed", () => {
     setLanguage("en");
-    const connection = { step: "refused", server: "Alpha", host: "10.0.0.1", port: 22, target: null, detail: "os error 61", message: "Could not connect" } as const;
+    const connection = { step: "refused", server: "Alpha", host: "10.0.0.1", port: 22, target: null, detail: "os error 61", message: "Could not connect", login: null } as const;
     const text = tunnelFailureText(failure("connection", { connection }));
     expect(text.title).toBe(i18n.global.t("connect.failure.refused", { server: "Alpha", host: "10.0.0.1", port: "22" }));
     expect(text.detail).toBe("os error 61");
+    const login = { serverId: "a", username: "anna", method: "password", key: null, offers: null, secondFactor: false } as const;
+    expect(tunnelFailureText(failure("connection", { connection: { ...connection, step: "authentication", login } })).title)
+      .toBe("“Alpha” rejected the login. The app tried to log in as “anna” with a password.");
+    const byKey: LoginAttempt = { ...login, method: "privateKey", key: "~/.ssh/work", offers: ["password"] };
+    expect(tunnelFailureText(failure("connection", { connection: { ...connection, step: "authentication", login: byKey } })).title)
+      .toContain("with the key ~/.ssh/work. This server");
   });
 
   it("keeps any other error as it is", () => {

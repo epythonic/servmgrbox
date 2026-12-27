@@ -7,7 +7,7 @@ export const shortcuts: Blocks = [
   list(
     "`Ctrl+K` — search for servers and sections. On Linux and Windows the shell owns it in a terminal, press `Ctrl+Shift+K` there.",
     "`F1` — help about the current section, once more to close it. In a terminal the program on the server gets the key.",
-    "`Ctrl` and the key to the left of 1 — show or collapse the bottom panel. On macOS it is Ctrl too.",
+    "`Ctrl` and the key to the left of 1 — show or collapse the bottom panel of this server. On macOS it is Ctrl too.",
     "`Ctrl++`, `Ctrl+-`, `Ctrl+0` — the scale: larger, smaller, normal.",
     "`Esc` — close the top window or menu.",
   ),

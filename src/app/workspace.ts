@@ -102,7 +102,7 @@ export const useWorkspace = defineStore("workspace", () => {
     if (connected) void openSession(serverId).catch(() => undefined);
     if (tab) tab.section = target;
     activeId.value = tab ? tab.serverId : null;
-    dock.uncover();
+    dock.uncover(activeId.value);
     return true;
   }
 
@@ -137,7 +137,7 @@ export const useWorkspace = defineStore("workspace", () => {
   /** Переходит на вкладку, не подключаясь; `null` показывает список серверов. */
   function activate(serverId: string | null): void {
     if (serverId !== activeId.value) go(serverId);
-    else if (!locked()) dock.uncover();
+    else if (!locked()) dock.uncover(serverId);
   }
 
   /**
@@ -173,7 +173,7 @@ export const useWorkspace = defineStore("workspace", () => {
       await openSession(serverId);
     } catch {
       // Причину показывает карточка сервера: панель не должна её заслонять.
-      dock.uncover();
+      dock.uncover(serverId);
       return;
     }
     // Пока шло подключение, вкладку сервера могли закрыть, а от него — отключиться.
@@ -191,10 +191,19 @@ export const useWorkspace = defineStore("workspace", () => {
     try {
       await openSession(serverId);
     } catch {
-      dock.uncover();
+      dock.uncover(serverId);
       return;
     }
     if (opened.value.has(serverId)) dock.add(serverId, "terminal");
+  }
+
+  /**
+   * Переходит к терминалу или журналу другого сервера: сначала на вкладку
+   * сервера, потом на вкладку панели. Если переход запрещён, не меняется ничего.
+   */
+  function openDockTab(id: string): void {
+    const target = dock.tabs.find((tab) => tab.id === id);
+    if (target && tabs.value.some((tab) => tab.serverId === target.serverId) && go(target.serverId)) dock.select(id);
   }
 
   /** Убирает вкладку и показывает соседнюю, если убрана выбранная. */
@@ -299,6 +308,9 @@ export const useWorkspace = defineStore("workspace", () => {
     }
   }
 
+  // Сразу, а не к следующему кадру: терминал прежнего сервера не должен остаться
+  // под новой вкладкой ни на миг.
+  watch(activeId, dock.show, { immediate: true, flush: "sync" });
   const save = createLatestSaver(saveWorkspace, reportSaveFailure);
   watch(() => servers.list, () => { if (restored.value) follow(); });
   // Открытый сервер — это сервер, сеанс которого открыт или открывается. Сбой
@@ -330,5 +342,5 @@ export const useWorkspace = defineStore("workspace", () => {
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, openDockTab, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
 });

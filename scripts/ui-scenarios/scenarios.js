@@ -1255,6 +1255,102 @@
     await openServer("s1");
   }
 
+  /**
+   * Отклонённый вход: карточка говорит, чем входили и что проверить, а кнопки
+   * открывают форму того сервера, который отказал. У `s1` сохранён вход по
+   * паролю, у `s2` — по ключу.
+   */
+  async function loginScenarios() {
+    const page = await openFrame("keyLogin", '[data-shell="connect"]');
+    const quiet = async (frame) => { await until(() => frame.fake.busy() === 0, "the frame to finish"); await pause(150); };
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const card = () => flat(".connect-card");
+    const checks = () => [...page.window.document.querySelectorAll("[data-login-check]")].map((item) => item.dataset.loginCheck).join();
+    const fixes = () => [...page.window.document.querySelectorAll("[data-login-fix]")].map((item) => item.dataset.loginFix).join();
+    const focused = () => page.window.document.activeElement;
+    const dialog = '[data-server-form="dialog"]';
+    const reject = async (shown, login, detail = "denied", serverId = shown, target = null) => {
+      await page.click(tab(shown));
+      page.fake.next.connect_server = () => { throw page.fake.connectionFailure("authentication", serverId, detail, target, login); };
+      await page.click('[data-shell="connect"]');
+      await quiet(page);
+    };
+    const shut = async () => { await page.click('[data-server-form="cancel"]'); await quiet(page); };
+
+    await reject("s2", { username: "anna", method: "privateKey", key: "~/.ssh/work", offers: ["publicKey", "password"] });
+    check("rejected login: the user, the key and both ways are named", card().includes("Входили как «anna» по ключу ~/.ssh/work") && card().includes("принимает и пароль, и ключ") && card().includes("сервер не говорит"), card());
+    check("rejected login: the username and the key on the server are to be checked", checks() === "username,keyAdded" && fixes() === "username,key,byPassword" && page.count('[data-shell="edit-server"]') === 0, `${checks()} | ${fixes()}`);
+    const frame = page.window.frameElement;
+    const before = { width: frame.style.width, height: frame.style.height };
+    Object.assign(frame.style, { width: "640px", height: "480px" });
+    await pause(200);
+    const last = [...page.window.document.querySelectorAll("[data-login-fix]")].at(-1);
+    last.scrollIntoView({ block: "end" });
+    await pause();
+    const place = last.getBoundingClientRect();
+    check("rejected login: in the smallest window every button is within reach", place.top >= 0 && place.bottom <= 480 && place.right <= 640 && page.window.document.documentElement.scrollWidth <= 640, `${place.top}..${place.bottom}, ${place.right}`);
+    Object.assign(frame.style, before);
+    await page.click('[data-shell="settings"]');
+    await page.click('dialog[open] input[name="language"][value="en"]');
+    check("rejected login: the advice follows the language", card().includes("tried to log in as “anna” with the key ~/.ssh/work") && !/[а-яё]/i.test(flat('[data-shell="login-advice"]')), card());
+    await page.click('dialog[open] input[name="language"][value="ru"]');
+    await page.click('[data-shell="close-settings"]');
+
+    await page.click('[data-login-fix="username"]');
+    await quiet(page);
+    check("rejected login: 'Change the username' opens the form at the username", page.count(dialog) === 1 && focused().dataset.serverField === "username", focused().outerHTML.slice(0, 120));
+    await shut();
+    check("rejected login: a form where nothing was changed closes without a question", page.count("dialog[open]") === 0);
+
+    // Другой способ живёт только в форме.
+    const saves = page.fake.argsOf("save_server").length;
+    await page.click('[data-login-fix="byPassword"]');
+    await quiet(page);
+    check("rejected login: 'Log in with a password' opens the form at the password", page.find('[data-server-auth="password"]').checked && focused().type === "password" && Boolean(focused().closest('[data-server-secret="password"]')), focused().outerHTML.slice(0, 120));
+    check("rejected login: the saved server stays as it was", page.fake.argsOf("save_server").length === saves);
+
+    // Пароль: сам он нигде не показан, root назван отдельно.
+    await shutChanged();
+    await reject("s1", { username: "root", offers: null });
+    check("rejected login: a password and root have advice of their own", card().includes("Входили как «root» по паролю") && checks() === "username,root,password", `${checks()} | ${card()}`);
+    check("rejected login: silence of the server is not taken for an answer", card().includes("он не сообщил") && fixes() === "username,password", fixes());
+    await page.click('[data-login-fix="password"]');
+    await quiet(page);
+    check("rejected login: 'Type another password' shows the field at once", focused().type === "password" && focused().value === "", focused().outerHTML.slice(0, 120));
+    await shut();
+    check("rejected login: an empty field of a new password is not a change", page.count("dialog[open]") === 0);
+
+    // Способ не подходит: об этом сказано раньше всего, а проверять нечего.
+    await reject("s1", { username: "anna", offers: ["publicKey"] }, "");
+    check("rejected login: a server that takes only keys says so first", flat('[data-shell="connect-failure"]').includes("Войти по одному паролю этот сервер не даёт, и пароль ему не отправлен") && checks() === "" && fixes() === "byKey" && page.count('[data-shell="edit-server"]') === 1, card());
+    await page.click('[data-login-fix="byKey"]');
+    await quiet(page);
+    check("rejected login: 'Log in with a key' opens the form at the key file", page.find('[data-server-auth="privateKey"]').checked && focused().dataset.serverField === "keyPath", focused().outerHTML.slice(0, 120));
+    await shutChanged();
+    await reject("s2", { username: "anna", method: "privateKey", key: "~/.ssh/work", offers: ["password"] }, "");
+    check("rejected login: a server that takes only passwords says so first", flat('[data-shell="connect-failure"]').includes("Войти по одному ключу этот сервер не даёт") && fixes() === "byPassword", card());
+    await reject("s1", { username: "anna", offers: ["keyboardInteractive"], secondFactor: true }, "Verification code:");
+    check("rejected login: a second factor is named as probable, and the password can still be corrected", card().includes("Вероятно, он просит второй фактор") && card().includes("такой вход приложение не поддерживает") && checks() === "username,password" && fixes() === "username,password", card());
+
+    // Отказал промежуточный сервер: и слова, и форма — о нём.
+    await reject("s2", { username: "gatekeeper", offers: ["password"] }, "denied", "s1", "Other");
+    check("rejected login: on a bastion its own user is named", card().includes("Входили как «gatekeeper»") && card().includes("через «Test»"), card());
+    await page.click('[data-login-fix="username"]');
+    await quiet(page);
+    check("rejected login: on a bastion its own form is opened", page.value('[data-server-field="name"]') === "Test" && focused().dataset.serverField === "username", page.value('[data-server-field="name"]'));
+    await shut();
+    page.close();
+
+    /** Закрывает форму, в которой выбран другой способ: она обязана спросить. */
+    async function shutChanged() {
+      await page.click('[data-server-form="cancel"]');
+      await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the changes");
+      check("rejected login: a form with another way to log in asks before closing", page.count(dialog) === 1 && page.fake.argsOf("save_server").length === saves);
+      await page.click('[data-shell="confirm-yes"]');
+      await quiet(page);
+    }
+  }
+
   /** Подключение: сбой, повтор и то, что закрывает подключение без просьбы пользователя. */
   async function connectionScenarios() {
     const failure = (message) => () => { throw { kind: "message", message }; };
@@ -5046,7 +5142,7 @@
     const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
     const shell = (name) => `[data-shell="${name}"]`;
     const pane = (kind, name) => `[data-${kind}="pane"]:not([style*="none"]) [data-${kind}="${name}"]`;
-    const titles = () => page.texts("[data-dock-tab]").map((title) => title.replace(/^(Test|Other)\s*/u, "$1 ")).join(" | ");
+    const titles = () => page.texts("[data-dock-tab]").join(" | ");
     // Второй терминал в наборе закрывается, поэтому сеанс — первый, а не последний.
     const session = () => server.argsOf("start_terminal")[0].request.sessionId;
     const print = async (data) => { server.emit("terminal-output", { sessionId: session(), data, size: data.length }); await pause(80); };
@@ -5067,7 +5163,7 @@
     await page.click('[data-section="terminal"]');
     await until(() => page.count(".xterm-rows") === 1 && server.argsOf("start_terminal").length === 1, "the terminal");
     await calm();
-    check("dock: the terminal opens under the section", page.count('[data-section="overview"][aria-selected=true]') === 1 && titles() === "Test Terminal" && page.text('[data-section="terminal"] [data-shell="opened"]') === "1", titles());
+    check("dock: the terminal opens under the section", page.count('[data-section="overview"][aria-selected=true]') === 1 && titles() === "Terminal" && page.text('[data-section="terminal"] [data-shell="opened"]') === "1", titles());
     await print("first line\r\n");
     check("dock: shown output is confirmed", server.argsOf("terminal_seen").at(-1)?.size === 12, JSON.stringify(server.argsOf("terminal_seen")));
     await page.click(shell("dock-collapse"));
@@ -5169,18 +5265,134 @@
     await page.click(shell("dock-new"));
     await until(() => server.argsOf("start_terminal").length === 2, "the second terminal");
     await calm();
-    check("dock: another terminal of the same server is told apart", titles() === "Test Terminal | Test Terminal 2", titles());
+    check("dock: another terminal of the same server is told apart", titles() === "Terminal | Terminal 2", titles());
     await page.click("[data-dock-tab]:last-child .close");
     await calm();
-    check("dock: an idle shell closes without a question", titles() === "Test Terminal" && server.argsOf("close_terminal").length === 1, titles());
+    check("dock: an idle shell closes without a question", titles() === "Terminal" && server.argsOf("close_terminal").length === 1, titles());
     server.terminalJob = { state: "running", name: "vim" };
     await page.click("[data-dock-tab] .close");
     await calm();
     check("dock: a running program is named before it is interrupted", page.text(shell("confirm")).includes("vim"), page.text(shell("confirm")));
     await page.click(shell("confirm-no"));
-    check("dock: the refusal keeps it running", titles() === "Test Terminal" && server.argsOf("close_terminal").length === 1);
+    check("dock: the refusal keeps it running", titles() === "Terminal" && server.argsOf("close_terminal").length === 1);
+
+    // Другой сервер: его панель пуста, а терминал первого работает и ничего не теряет.
+    const focused = () => page.window.document.activeElement;
+    const inTerminal = () => focused()?.classList.contains("xterm-helper-textarea") ?? false;
+    const elsewhere = `${shell("dock-elsewhere")} button`;
+    const otherTabs = () => page.attrs(`${shell("dock-elsewhere")} [data-menu-item]`, "aria-label").join(" | ");
+    const typedBefore = typed().length;
+    const seen = server.argsOf("terminal_seen").length;
+    page.find(tab("s2")).focus();
+    await page.key(tab("s2"), "Enter");
+    await calm();
+    check("dock: another server shows no terminal of the first one", page.count("[data-dock-tab]") === 0 && page.find(shell("dock")).offsetHeight === 0 && page.count(shell("dock-toggle")) === 0);
+    check("dock: and says how many are open elsewhere", page.text(elsewhere).trim() === "On other servers: 1", page.text(elsewhere));
+    await print("built meanwhile\r\n");
+    check("dock: the output of a terminal on another server is confirmed", server.argsOf("terminal_seen").length === seen + 1);
+    page.find(tab("s1")).focus();
+    await page.key(tab("s1"), "Enter");
+    await pause(100);
+    check("dock: coming back shows the same terminal with everything printed", titles() === "Terminal" && page.text(".xterm-rows").includes("built meanwhile") && page.count(elsewhere) === 0, titles());
+    check("dock: going to a server does not take the input into its terminal", focused() === page.find(tab("s1")) && typed().length === typedBefore, focused()?.className);
+    await page.click("[data-dock-tab]");
+    await pause(100);
+    check("dock: the terminal the user chooses takes the input", inTerminal(), focused()?.className);
+    // Через палитру: окно палитры возвращает фокус в терминал раньше, чем тот скрыт.
+    const palette = async (query) => {
+      await keydown("K", { code: "KeyK", ctrlKey: true, shiftKey: true });
+      await page.fill("dialog[open] input", query);
+      await page.key("dialog[open] input", "Enter");
+    };
+    const hiddenInput = focused();
+    let lost = 0;
+    hiddenInput.addEventListener("blur", () => { lost += 1; });
+    const blurred = [];
+    hiddenInput.blur = function blur() { blurred.push(page.attr(tab("s2"), "aria-selected")); page.window.HTMLElement.prototype.blur.call(this); };
+    await palette("Other");
+    check("dock: leaving through the palette takes the input from the terminal at once, without waiting for the browser", page.attr(tab("s2"), "aria-selected") === "true" && !inTerminal() && blurred.length === 1 && lost > 0, `${blurred.length} ${lost} ${focused()?.className}`);
+    delete hiddenInput.blur;
+    await page.click(tab("s1"));
+    await page.click('[data-section="terminal"]');
+    await pause(100);
+    check("dock: the terminal chosen in the tree takes the input", inTerminal(), focused()?.className);
+    // Вопрос о вставке не переживает ухода: строки не должны выполниться там, где их не видно.
+    server.emit("terminal-output", { sessionId: session(), data: "\u001b[?2004l", size: 8 });
+    await pause(80);
+    const beforePaste = typed().length;
+    await paste("rm -r build\nls\n");
+    await palette("Other");
+    const left = page.attr(tab("s2"), "aria-selected") === "true";
+    await page.click(shell("confirm-yes"));
+    await pause(100);
+    check("dock: agreed lines are not pasted into a terminal that is no longer shown", left && typed().length === beforePaste, `${left} ${JSON.stringify(typed().slice(beforePaste))}`);
+    await page.click(tab("s1"));
+    await page.click("[data-dock-tab]");
+    await pause(100);
+    await keydown("`", { code: "Backquote", ctrlKey: true });
+    page.find(tab("s1")).focus();
+    await keydown("`", { code: "Backquote", ctrlKey: true });
+    await pause(100);
+    check("dock: Ctrl+` brings the panel back together with the input", inTerminal(), focused()?.className);
+
+    // Свёрнута она только у своего сервера, а список ведёт прямо к терминалу.
+    await page.click(shell("dock-collapse"));
     await page.click(tab("s2"));
-    check("dock: another server does not change the panel, and the foreign name stands out", titles() === "Test Terminal" && page.count("[data-dock-tab] .server.foreign") === 1 && page.count(`${pane("terminal", "screen")}`) === 1);
+    await page.click('[data-section="terminal"]');
+    await until(() => server.argsOf("start_terminal").length === 3, "the terminal of the second server");
+    await calm();
+    check("dock: the panel collapsed on one server is open on another", page.find(shell("dock")).offsetHeight > 0 && page.text(`${pane("terminal", "screen")}`) !== "" && page.text('[data-terminal="pane"]:not([style*="none"]) .where strong') === "Other", page.text('[data-terminal="pane"]:not([style*="none"]) .where'));
+    // Высоту меняют на другом сервере: терминал первого узнаёт новый размер, когда его покажут.
+    const rowsOf = (sessionId) => server.argsOf("terminal_resize").map(({ request }) => request).filter((request) => request.sessionId === sessionId).at(-1)?.rows;
+    const rowsBefore = page.count(`${pane("terminal", "screen")} .xterm-rows > div`);
+    for (let less = 0; less < 3; less += 1) await page.key(shell("dock-edge"), "ArrowDown");
+    await pause(150);
+    const rowsAfter = page.count(`${pane("terminal", "screen")} .xterm-rows > div`);
+    await page.click(tab("s1"));
+    check("dock: and is still collapsed on the first", page.find(shell("dock")).offsetHeight === 0 && page.text(shell("dock-toggle")).includes("1"));
+    await page.click(tab("s2"));
+    await page.click(elsewhere);
+    const list = page.rect(`${shell("dock-elsewhere")} [role=menu]`);
+    check("dock: the list names the server of every tab and does not cover its button", otherTabs() === "Test · Terminal" && list.bottom <= page.rect(elsewhere).top && list.top >= 0, `${otherTabs()} ${list.bottom} / ${page.rect(elsewhere).top}`);
+    await page.key(`${shell("dock-elsewhere")} [role=menu]`, "Escape");
+    check("dock: Escape closes the list and gives the focus back", page.count(`${shell("dock-elsewhere")} [role=menu]`) === 0 && focused() === page.find(elsewhere));
+    await page.click(elsewhere);
+    await page.click(`${shell("dock-elsewhere")} [data-menu-item]`);
+    await pause(100);
+    check("dock: a terminal shown again learns the height changed on another server", rowsAfter < rowsBefore && rowsOf(session()) === rowsAfter, `${rowsBefore} → ${rowsAfter}, sent ${rowsOf(session())}`);
+    for (let more = 0; more < 3; more += 1) await page.key(shell("dock-edge"), "ArrowUp");
+    check("dock: a line of the list goes to the server, raises its panel and takes the input", page.attr(tab("s1"), "aria-selected") === "true" && titles() === "Terminal" && page.find(shell("dock")).offsetHeight > 0 && page.text(".xterm-rows").includes("built meanwhile") && inTerminal(), `${titles()} ${focused()?.className}`);
+    await page.click('[data-shell="server-list"]');
+    check("dock: the list of servers has no panel but leads to what is open", page.find(shell("dock")).offsetHeight === 0 && page.text(elsewhere).trim() === "Terminals and logs: 2", page.text(elsewhere));
+    await page.click(elsewhere);
+    check("dock: there the list has both servers", otherTabs() === "Test · Terminal | Other · Terminal", otherTabs());
+    await page.key(`${shell("dock-elsewhere")} [role=menu]`, "Escape");
+    await page.click(tab("s2"));
+
+    // Открыт редактор: список виден, но от несохранённого текста не уводит и говорит почему.
+    await page.click('[data-section="files"]');
+    await page.click('[data-files-entry="etc"] [data-files="name"]');
+    await page.dblclick('[data-files-entry="app.conf"] [data-files="name"]');
+    await until(() => page.count('[data-files="editor-text"]') === 1, "the editor");
+    await calm();
+    await page.click(elsewhere);
+    const held = `${shell("dock-elsewhere")} [data-menu-item]`;
+    check("dock: with the editor open the list says why it leads nowhere", page.attr(held, "aria-disabled") === "true" && page.text(held).includes("Close the open window first"), page.text(held));
+    await page.click(held);
+    check("dock: and the editor stays", page.attr(tab("s2"), "aria-selected") === "true" && page.count('[data-files="editor-text"]') === 1);
+    await page.key(`${shell("dock-elsewhere")} [role=menu]`, "Escape");
+    await page.click('[data-files="editor-close"]');
+    await page.click('[data-section="overview"]');
+    await calm();
+
+    server.terminalJob = { state: "idle" };
+    await page.click("[data-dock-tab] .close");
+    await calm();
+    check("dock: closing the last tab of one server leaves those of another", page.count("[data-dock-tab]") === 0 && page.text(elsewhere).trim() === "On other servers: 1" && server.argsOf("close_terminal").length === 2, page.text(elsewhere));
+    // Дальше второй сервер подключат заново, и на нём не будет Docker.
+    await page.click(".server-button");
+    await page.click('[data-menu-item="disconnect"]');
+    await calm();
     server.terminalJob = { state: "unknown" };
     await page.click(tab("s1"));
     await page.click(`${tab("s1")} .close`);
@@ -5198,9 +5410,9 @@
     check("dock: a terminal that has ended says why nothing can be pasted", reason("paste") === "The terminal is not open.", reason("paste"));
     await page.key("[data-terminal=menu]", "Escape");
     await page.click(pane("terminal", "again"));
-    await until(() => server.argsOf("start_terminal").length === 3, "the new shell");
+    await until(() => server.argsOf("start_terminal").length === 4, "the new shell");
     await calm();
-    check("dock: a new shell opens in the same tab under the old text", page.count(pane("terminal", "end")) === 0 && page.text(".xterm-rows").includes("first line") && titles() === "Test Terminal");
+    check("dock: a new shell opens in the same tab under the old text", page.count(pane("terminal", "end")) === 0 && page.text(".xterm-rows").includes("first line") && titles() === "Terminal");
     const sizes = server.argsOf("terminal_resize").map(({ request }) => request).filter(({ sessionId }) => sessionId === server.argsOf("start_terminal").at(-1).request.sessionId);
     check("dock: the new shell learns the size the screen took after the notice was gone", sizes.at(-1)?.rows > server.argsOf("start_terminal").at(-1).request.rows, `${JSON.stringify(sizes)} after ${server.argsOf("start_terminal").at(-1).request.rows} rows`);
     server.emit("terminal-output", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, data: "$ fresh", size: 7 });
@@ -5304,13 +5516,13 @@
     Object.assign(server.capabilities, { docker: false, podman: false });
     await page.click(tab("s2"));
     await page.click('[data-section="logs"]');
-    await until(() => page.count("[data-dock-tab]") === 2, "the log of the second server");
+    await until(() => page.count("[data-dock-tab]") === 1 && page.text(elsewhere).includes("1"), "the log of the second server");
     await calm();
     await page.click(pane("logs", "choose"));
     check("dock: a source the server does not have cannot be chosen, and the reason is told", page.find('[data-logs-kind="container"]').disabled && page.text('[data-logs="dialog"]').includes("Docker"), page.text('[data-logs="dialog"]'));
     await page.click('[data-logs="cancel"]');
 
-    // Длинное имя журнала не вытесняет имя сервера.
+    // Длинное имя журнала не растягивает вкладку, а сервер назван над журналом.
     server.containers = [{ name: "very-long-container-name-of-the-payment-gateway-worker-17", image: "nginx:1" }];
     Object.assign(server.capabilities, { docker: true });
     await page.click(tab("s1"));
@@ -5319,13 +5531,12 @@
     await page.click('[data-logs-kind="container"]');
     await page.click("[data-logs-choice]");
     await calm();
-    const named = page.find("[data-dock-tab][aria-selected=true] .server");
-    check("dock: a long name of a log leaves the name of the server on the tab", named.textContent === "Test" && named.clientWidth >= named.scrollWidth && named.clientWidth > 20 && page.rect("[data-dock-tab][aria-selected=true]").width <= 261, `${named.clientWidth} of ${named.scrollWidth}`);
+    const above = page.find('[data-logs="pane"]:not([style*="none"]) .facts strong');
+    check("dock: a long name of a log stays within its tab, and the server is named above the log", above.textContent === "Test" && above.clientWidth >= above.scrollWidth && page.rect("[data-dock-tab][aria-selected=true]").width <= 261, `${above.textContent}, ${page.rect("[data-dock-tab][aria-selected=true]").width}`);
 
-    // Новый терминал открывается на сервере выбранной вкладки панели, и кнопка его называет.
+    // Новый терминал открывается на показанном сервере, и кнопка его называет.
     await page.click(tab("s2"));
-    check("dock: the new terminal button names the server of the chosen tab, not of the section above", page.attr(shell("dock-new"), "aria-label") === "New terminal: Test", page.attr(shell("dock-new"), "aria-label"));
-    await page.click("[data-dock-tab]:nth-child(2)");
+    check("dock: the new terminal button names the shown server", page.attr(shell("dock-new"), "aria-label") === "New terminal: Other", page.attr(shell("dock-new"), "aria-label"));
 
     // Закрытие приложения: один вопрос на программы всех серверов, и зависший ответ его не отменяет.
     const destroyed = () => server.calls.filter((call) => call.command === "plugin:window|destroy").length;
@@ -5343,14 +5554,22 @@
     const programs = page.text(shell("confirm"));
     check("dock: closing the app asks once and names the programs with their servers", programs.includes("vim (Test)") && programs.includes("top (Other)") && destroyed() === 0, programs);
     await page.click(shell("confirm-no"));
-    check("dock: the refusal keeps the app and the terminals", destroyed() === 0 && page.count("[data-dock-tab]") === 4 && page.count(shell("confirm")) === 0);
+    check("dock: the refusal keeps the app and the terminals", destroyed() === 0 && page.count("[data-dock-tab]") === 2 && page.text(elsewhere).includes("2") && page.count(shell("confirm")) === 0);
     server.terminalJobs = {};
     server.emit("tauri://close-requested", null);
     await until(() => destroyed() === 1, "the app to close");
     check("dock: idle shells do not hold the app", page.count(shell("confirm")) === 0);
 
     // Наименьшее окно и много вкладок: всё достижимо и не вылезает за край.
-    for (let more = 0; more < 6; more += 1) { await page.click(shell("dock-new")); await calm(); }
+    for (let more = 0; more < 8; more += 1) { await page.click(shell("dock-new")); await calm(); }
+    // Терминал третьего сервера: дальше открытое есть на всех трёх.
+    await page.click('[data-shell="server-list"]');
+    await page.click('[data-server-open="s3"]');
+    await calm();
+    await page.click('[data-section="terminal"]');
+    await until(() => server.argsOf("start_terminal").at(-1).request.serverId === "s3", "the terminal of the third server");
+    await calm();
+    await page.click(tab("s1"));
     page.window.frameElement.style.width = "640px";
     page.window.frameElement.style.height = "480px";
     await pause(400);
@@ -5358,6 +5577,26 @@
     const wide = page.window.document.documentElement.scrollWidth;
     check("dock: in the smallest window ten tabs and the buttons of the panel are within reach", page.count("[data-dock-tab]") === 10 && wide <= 640 && [shell("dock"), "[data-dock-tab][aria-selected=true]", shell("dock-new"), shell("dock-maximize"), shell("dock-collapse")].every(inside), `${page.count("[data-dock-tab]")} tabs, ${wide} px`);
     check("dock: the section over the panel keeps its place there and scrolls", page.rect(".screen").height >= 100 && page.rect(shell("dock")).height >= 100, `${page.rect(".screen").height} over ${page.rect(shell("dock")).height}`);
+    // Идёт операция, и в нижней строке тесно: отмена и список остаются доступны.
+    server.hold("get_overview");
+    await page.click(tab("s2"));
+    await until(() => page.count(shell("cancel-operation")) === 1, "the slow reading to show up", 6000);
+    check("dock: a running operation can be cancelled there next to both buttons of the panel", [shell("cancel-operation"), elsewhere, shell("dock-toggle")].every(inside), page.text(".operation-bar"));
+    await page.click(elsewhere);
+    const long = page.find(`${shell("dock-elsewhere")} [role=menu]`);
+    const small = long.getBoundingClientRect();
+    const owners = [...new Set(otherTabs().split(" | ").map((name) => name.split(" · ")[0]))].join();
+    check("dock: there a long list of two other servers scrolls and does not cover its button", owners === "Test,Third" && long.scrollHeight > long.clientHeight && small.top >= 0 && small.bottom <= page.rect(elsewhere).top && small.right <= 640 && page.window.document.documentElement.scrollWidth <= 640, `${owners} ${long.scrollHeight}/${long.clientHeight}, ${small.top}..${small.bottom} over ${page.rect(elsewhere).top}`);
+    await page.key(`${shell("dock-elsewhere")} [role=menu]`, "End");
+    const last = focused().getBoundingClientRect();
+    check("dock: its last line is reached from the keyboard", focused().getAttribute("aria-label") === "Third · Terminal" && last.bottom <= small.bottom, `${focused().getAttribute("aria-label")} ${last.bottom}`);
+    await page.key(`${shell("dock-elsewhere")} [role=menu]`, "Escape");
+    // Журнал ввода не берёт: фокус встаёт на его вкладку, а не пропадает вместе с кнопкой меню.
+    await page.click(elsewhere);
+    const log1 = [...page.window.document.querySelectorAll(`${shell("dock-elsewhere")} [role=menuitem]`)].find((item) => item.querySelector("span span").textContent !== "Terminal" && !item.textContent.startsWith("Terminal"));
+    log1.click();
+    await pause(150);
+    check("dock: a log chosen in the list gets the focus on its tab", focused().dataset.dockTab !== undefined && focused().getAttribute("aria-selected") === "true" && focused().dataset.dockKind === "logs", focused().outerHTML.slice(0, 120));
     page.close();
   }
 
@@ -6067,7 +6306,7 @@
     page.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

@@ -174,6 +174,37 @@ pub(crate) struct ConnectionFailure {
     /// Причина одной английской строкой — для мест, где ошибка хранится
     /// текстом (состояние туннеля, отчёт файрвола), и для старых экранов.
     pub message: String,
+    /// Чем входили, если сервер отклонил вход; на других шагах пусто.
+    #[serde(default)]
+    pub login: Option<Box<LoginAttempt>>,
+}
+
+/// Способ входа, который назвал сервер. Слова, которых приложение не знает,
+/// сюда не попадают: текст сервера на экран не идёт.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LoginKind {
+    Password,
+    /// Вопросы сервера; для входа по паролю годятся и они.
+    KeyboardInteractive,
+    PublicKey,
+}
+
+/// Отклонённая попытка входа. Пароля и фразы ключа здесь нет.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoginAttempt {
+    /// Сервер, который отклонил вход: конечный или промежуточный.
+    pub server_id: String,
+    pub username: String,
+    pub method: AuthMethod,
+    /// Путь к файлу ключа или отпечаток и имя ключа у агента.
+    pub key: Option<String>,
+    /// Что сервер принимает; `None` — он не сказал.
+    pub offers: Option<Vec<LoginKind>>,
+    /// Сервер задал вопрос, на который приложение не отвечает: скорее всего,
+    /// просит второй фактор, но так же выглядит и незнакомая просьба о пароле.
+    pub second_factor: bool,
 }
 
 impl ConnectionFailure {
@@ -225,6 +256,46 @@ impl ConnectionFailure {
             detail,
             target: None,
             message,
+            login: None,
+        }
+    }
+
+    /// Сервер отклонил вход, или начинать его незачем: способ не подходит.
+    fn rejected(
+        profile: &ServerProfile,
+        offers: Option<&[LoginKind]>,
+        second_factor: bool,
+        detail: impl ToString,
+    ) -> Self {
+        let key = match profile.auth_method {
+            AuthMethod::Password => None,
+            AuthMethod::PrivateKey => profile.key_path.clone(),
+            AuthMethod::Agent => profile.agent_key.as_deref().map(ssh_agent::describe),
+        };
+        Self {
+            login: Some(Box::new(LoginAttempt {
+                server_id: profile.id.clone(),
+                username: profile.username.clone(),
+                method: profile.auth_method.clone(),
+                key,
+                offers: offers.map(<[LoginKind]>::to_vec),
+                second_factor,
+            })),
+            ..Self::new(ConnectionStep::Authentication, profile, detail)
+        }
+    }
+
+    /// Причина по ошибке libssh2 во время входа.
+    fn during_login(
+        profile: &ServerProfile,
+        offers: Option<&[LoginKind]>,
+        error: &ssh2::Error,
+    ) -> Self {
+        match login_failure_step(error.code()) {
+            ConnectionStep::Authentication => {
+                Self::rejected(profile, offers, false, error.message())
+            }
+            step => Self::new(step, profile, error.message()),
         }
     }
 
@@ -300,6 +371,54 @@ fn login_failure_step(code: ErrorCode) -> ConnectionStep {
         ErrorCode::Session(TIMEOUT | SOCKET_TIMEOUT) => ConnectionStep::Timeout,
         ErrorCode::Session(SOCKET_SEND | SOCKET_RECV) => ConnectionStep::Handshake,
         _ => ConnectionStep::Authentication,
+    }
+}
+
+/// Способы входа из ответа сервера; `None`, если он ничего не назвал.
+fn login_kinds(answer: &str) -> Option<Vec<LoginKind>> {
+    (!answer.trim().is_empty()).then(|| {
+        answer
+            .split(',')
+            .filter_map(|word| match word.trim() {
+                "password" => Some(LoginKind::Password),
+                "keyboard-interactive" => Some(LoginKind::KeyboardInteractive),
+                "publickey" => Some(LoginKind::PublicKey),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Годится ли способ входа из профиля. Если сервер способов не назвал, годится
+/// любой: узнать это можно только попыткой.
+fn is_accepted(method: &AuthMethod, offers: Option<&[LoginKind]>) -> bool {
+    offers.is_none_or(|offers| {
+        offers.iter().any(|kind| match method {
+            AuthMethod::Password => *kind != LoginKind::PublicKey,
+            AuthMethod::PrivateKey | AuthMethod::Agent => *kind == LoginKind::PublicKey,
+        })
+    })
+}
+
+/// Спрашивает, чем на сервер можно войти. Вопрос обязан быть первым запросом
+/// входа в соединении: тогда OpenSSH не засчитывает его неудачей. Сервер, у
+/// которого входить незачем, после вопроса уже впустил.
+fn ask_login_kinds(
+    session: &Session,
+    profile: &ServerProfile,
+) -> Result<Option<Vec<LoginKind>>, String> {
+    match session.auth_methods(&profile.username) {
+        Ok(answer) => Ok(login_kinds(answer)),
+        // Входить по пропавшей связи — ждать ещё один срок.
+        Err(error)
+            if matches!(
+                login_failure_step(error.code()),
+                ConnectionStep::Timeout | ConnectionStep::Handshake
+            ) =>
+        {
+            Err(ConnectionFailure::during_login(profile, None, &error).into_error())
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -529,27 +648,38 @@ impl SshClient {
         };
         let (session, address) = open_session(profile, cancellation, store, visited, entry)?;
         verify_host_key(&session, profile, store)?;
-        let login = match &agent {
-            Some((agent, key)) => {
-                let limit = match entry {
-                    Entry::Fresh => ssh_agent::SIGN_WAIT,
-                    Entry::Again(_) => ssh_agent::CHECK_WAIT,
-                };
-                let wait = Wait {
-                    limit,
-                    cancellation,
-                };
-                login_with_agent(&session, profile, agent, key, wait)
+        let mut tried = false;
+        let login = ask_login_kinds(&session, profile).and_then(|offers| {
+            let offers = offers.as_deref();
+            if session.authenticated() {
+                return Ok(());
             }
-            None => authenticate(&session, profile, store),
-        };
+            // Сервер засчитал бы неудачу, а удаться такой вход не может.
+            if !is_accepted(&profile.auth_method, offers) {
+                return Err(ConnectionFailure::rejected(profile, offers, false, "").into_error());
+            }
+            tried = true;
+            let Some((agent, key)) = &agent else {
+                return authenticate(&session, profile, store, offers);
+            };
+            let limit = match entry {
+                Entry::Fresh => ssh_agent::SIGN_WAIT,
+                Entry::Again(_) => ssh_agent::CHECK_WAIT,
+            };
+            let wait = Wait {
+                limit,
+                cancellation,
+            };
+            login_with_agent(&session, profile, offers, agent, key, wait)
+        });
         let rejected = login.as_ref().is_err_and(|error| {
             // Отмена во время входа бывает только при ожидании агента.
             error == OPERATION_CANCELLED
                 || ConnectionFailure::parse(error)
                     .is_some_and(|failure| failure.step.is_counted_by_server())
         });
-        if rejected || login.is_ok() {
+        // Вход, который не начинали, сервер неудачей не считал и адрес за него не закроет.
+        if (tried && rejected) || login.is_ok() {
             note_login(route_of(profile), rejected);
         }
         login?;
@@ -1368,6 +1498,7 @@ fn ready_agent(
 fn login_with_agent(
     session: &Session,
     profile: &ServerProfile,
+    offers: Option<&[LoginKind]>,
     agent: &Agent,
     key: &[u8],
     wait: Wait<'_>,
@@ -1376,8 +1507,7 @@ fn login_with_agent(
         |failure| match failure {
             LoginFailure::Agent(failure) => agent_failure(profile, failure),
             LoginFailure::Server(error) => {
-                let step = login_failure_step(error.code());
-                ConnectionFailure::new(step, profile, error.message()).into_error()
+                ConnectionFailure::during_login(profile, offers, &error).into_error()
             }
         },
     )
@@ -1385,11 +1515,15 @@ fn login_with_agent(
 
 /// Входит на сервер паролем или ключом из файла. Отказ сервера, негодный
 /// файл ключа и связь, пропавшая посреди входа, возвращаются причиной сбоя
-/// подключения со своим шагом.
-fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Result<(), String> {
-    let rejected = |detail: String| {
-        ConnectionFailure::new(ConnectionStep::Authentication, profile, detail).into_error()
-    };
+/// подключения со своим шагом. `offers` — что сервер принимает, если он сказал.
+fn authenticate(
+    session: &Session,
+    profile: &ServerProfile,
+    store: &Store,
+    offers: Option<&[LoginKind]>,
+) -> Result<(), String> {
+    let rejected =
+        |detail: String| ConnectionFailure::rejected(profile, offers, false, detail).into_error();
     /// Причина, если связь с сервером пропала; `None`, если сервер ответил.
     fn lost(error: &ssh2::Error, profile: &ServerProfile) -> Option<String> {
         let step = login_failure_step(error.code());
@@ -1403,26 +1537,9 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                 .get_secret(&profile.id, SecretKind::Password)?
                 .ok_or_else(nothing)?;
 
-            let methods = match session.auth_methods(&profile.username) {
-                Ok(methods) => methods,
-                // Пробовать пароль по пропавшей связи — ждать ещё один таймаут.
-                Err(error) => match lost(&error, profile) {
-                    Some(reason) => return Err(reason),
-                    None => "",
-                },
-            };
-            let supports_password =
-                methods.is_empty() || methods.split(',').any(|m| m.trim() == "password");
-            let supports_kbdint = methods.is_empty()
-                || methods
-                    .split(',')
-                    .any(|m| m.trim() == "keyboard-interactive");
-
-            if !supports_password && !supports_kbdint {
-                return Err(rejected(format!(
-                    "Password authentication is not offered (the server offers: {methods}). Try using an SSH private key."
-                )));
-            }
+            let takes = |kind| offers.is_none_or(|offers| offers.contains(&kind));
+            let supports_password = takes(LoginKind::Password);
+            let supports_kbdint = takes(LoginKind::KeyboardInteractive);
 
             let mut pwd_error = None;
             let mut kbd_error = None;
@@ -1449,10 +1566,10 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
             }
 
             if !session.authenticated() {
-                if let Some(mfa) = prompter.mfa_prompt {
-                    return Err(rejected(format!(
-                        "The server requires multi-factor authentication or an interactive challenge ('{mfa}'), which is not supported for stored password connections. Consider using an SSH key."
-                    )));
+                if let Some(question) = &prompter.mfa_prompt {
+                    return Err(
+                        ConnectionFailure::rejected(profile, offers, true, question).into_error()
+                    );
                 }
 
                 let detail = match (pwd_error, kbd_error) {
@@ -1488,12 +1605,7 @@ fn authenticate(session: &Session, profile: &ServerProfile, store: &Store) -> Re
                     passphrase.as_deref().map(|value| value.as_str()),
                 )
                 .map_err(|error| {
-                    ConnectionFailure::new(
-                        login_failure_step(error.code()),
-                        profile,
-                        error.message(),
-                    )
-                    .into_error()
+                    ConnectionFailure::during_login(profile, offers, &error).into_error()
                 })?;
         }
         // Этот вход выполняет `login_with_agent`: ему нужны агент и срок.
@@ -2493,6 +2605,62 @@ mod tests {
         });
         assert!(crashed.is_err());
         assert!(!operations().lock().unwrap().contains_key(&id));
+    }
+
+    /// Способы входа берутся из ответа сервера кодами: незнакомые слова до
+    /// интерфейса не доходят, а молчание сервера значит «неизвестно».
+    #[test]
+    fn login_kinds_are_known_words_only() {
+        use LoginKind::{KeyboardInteractive, Password, PublicKey};
+        assert_eq!(login_kinds(""), None);
+        assert_eq!(
+            login_kinds("publickey, password"),
+            Some(vec![PublicKey, Password])
+        );
+        assert_eq!(login_kinds("gssapi-with-mic,<b>x</b>"), Some(Vec::new()));
+        for method in [
+            AuthMethod::Password,
+            AuthMethod::PrivateKey,
+            AuthMethod::Agent,
+        ] {
+            let by_key = method != AuthMethod::Password;
+            assert!(is_accepted(&method, None), "the server said nothing");
+            assert!(!is_accepted(&method, Some(&[])));
+            assert_eq!(is_accepted(&method, Some(&[PublicKey])), by_key);
+            assert_eq!(is_accepted(&method, Some(&[Password])), !by_key);
+            assert_eq!(is_accepted(&method, Some(&[KeyboardInteractive])), !by_key);
+        }
+    }
+
+    /// Причина отказа говорит, чем входили, переживает дорогу строкой, а у
+    /// других шагов этих сведений нет.
+    #[test]
+    fn a_rejection_tells_the_attempt() {
+        let mut profile = ServerProfile {
+            id: "gate".to_string(),
+            username: "anna".to_string(),
+            auth_method: AuthMethod::PrivateKey,
+            key_path: Some("~/.ssh/work".to_string()),
+            ..failing_profile("gate")
+        };
+        let error =
+            ConnectionFailure::rejected(&profile, Some(&[LoginKind::Password]), false, "no")
+                .into_error();
+        let login = ConnectionFailure::parse(&error).unwrap().login.unwrap();
+        assert_eq!(
+            (login.server_id.as_str(), login.username.as_str()),
+            ("gate", "anna")
+        );
+        assert_eq!(login.key.as_deref(), Some("~/.ssh/work"));
+        assert_eq!(login.offers, Some(vec![LoginKind::Password]));
+        profile.auth_method = AuthMethod::Password;
+        let failure = ConnectionFailure::rejected(&profile, None, true, "Code:");
+        let login = failure.login.unwrap();
+        assert!(login.second_factor && login.key.is_none() && login.offers.is_none());
+        assert_eq!(
+            ConnectionFailure::new(ConnectionStep::Timeout, &profile, "").login,
+            None
+        );
     }
 
     /// Отмена скрывает результат операции, пока та не начала замену на
@@ -3611,6 +3779,108 @@ pub(crate) mod live_tests {
         assert_eq!(failure.step, ConnectionStep::Penalized, "{failure:?}");
     }
 
+    /// Способ, которого сервер не принимает, назван без попытки войти, а
+    /// отклонённый ключ сервер засчитывает один раз: вопрос о способах неудачей
+    /// не считается. Свои `sshd` стоят за промежуточным сервером; о неудачах
+    /// не с паролем они пишут только на уровне `VERBOSE`.
+    #[test]
+    #[ignore = "needs the SSH test servers"]
+    fn live_a_rejected_login_says_what_the_server_accepts() {
+        use LoginKind::{KeyboardInteractive, Password, PublicKey};
+        const KEYS_ONLY: u16 = 2311;
+        const PASSWORDS_ONLY: u16 = 2312;
+        const BOTH: u16 = 2313;
+        let _turn = firewall_server_turn();
+        let mut root =
+            SshClient::connect_for_tests("127.0.0.1:2224", "root", "servmgrbox123").unwrap();
+        for (port, options) in [
+            (
+                KEYS_ONLY,
+                "-o PasswordAuthentication=no -o KbdInteractiveAuthentication=no",
+            ),
+            (
+                PASSWORDS_ONLY,
+                "-o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no",
+            ),
+            (BOTH, ""),
+        ] {
+            root.exec_ok(&format!(
+                "rm -f /tmp/sbx-{port}.log; /usr/sbin/sshd -p {port} -E /tmp/sbx-{port}.log -o ListenAddress=127.0.0.1 -o PidFile=/run/sbx-{port}.pid -o PerSourcePenalties=no -o LogLevel=VERBOSE {options}"
+            ))
+            .unwrap();
+        }
+        let live = Live::new();
+        live.write(
+            &[WITH_CERTIFICATE, KEYS_ONLY, PASSWORDS_ONLY, BOTH].map(|port| {
+                live.real_line(
+                    &format!("[127.0.0.1]:{port}"),
+                    WITH_CERTIFICATE,
+                    "ssh-ed25519",
+                )
+            }),
+        );
+        let key = live.dir.join("stranger");
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let gate = live.server(WITH_CERTIFICATE, None);
+        let attempt = |port: u16, with_key: bool| {
+            let mut draft = json!({
+                "name": format!("behind {port}"), "host": "127.0.0.1", "username": "root",
+                "port": port, "password": "not-the-password", "jumpHostId": gate.id,
+            });
+            if with_key {
+                draft["authMethod"] = json!("privateKey");
+                draft["keyPath"] = json!(key);
+            }
+            let failure = failure_of(&live, draft);
+            assert_eq!(failure.step, ConnectionStep::Authentication);
+            *failure.login.unwrap()
+        };
+        let password_refused = attempt(KEYS_ONLY, false);
+        let key_refused = attempt(PASSWORDS_ONLY, true);
+        // Память об отказах различает серверы по тому, через кого к ним идут.
+        let remembered = |port| {
+            live.store.list_servers().unwrap().iter().any(|server| {
+                server.port == port
+                    && server.jump_host_id.is_some()
+                    && was_rejected_recently(route_of(server))
+            })
+        };
+        assert!(!remembered(KEYS_ONLY) && !remembered(PASSWORDS_ONLY));
+        let key_rejected = attempt(BOTH, true);
+        let password_rejected = attempt(BOTH, false);
+        assert!(remembered(BOTH));
+        let mut failures = |port: u16| {
+            root.exec_ok(&format!(
+                "sleep 0.3; kill $(cat /run/sbx-{port}.pid); grep -c '^Failed ' /tmp/sbx-{port}.log || true"
+            ))
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        let counted = [KEYS_ONLY, PASSWORDS_ONLY, BOTH].map(&mut failures);
+
+        assert_eq!(password_refused.offers, Some(vec![PublicKey]));
+        assert_eq!(password_refused.key, None);
+        assert_eq!(key_refused.offers, Some(vec![Password]));
+        assert_eq!(key_refused.key, Some(key.display().to_string()));
+        assert_eq!(key_rejected.method, AuthMethod::PrivateKey);
+        assert_eq!(key_rejected.username, "root");
+        assert_eq!(
+            key_rejected.offers,
+            Some(vec![PublicKey, Password, KeyboardInteractive])
+        );
+        assert!(!password_rejected.second_factor);
+        assert_eq!(counted[..2], ["0", "0"], "nothing was tried in vain");
+        // По одной на ключ и на пароль. О входе вопросами, который идёт вслед за
+        // паролем, этот `sshd` строки не пишет.
+        assert_eq!(counted[2], "2");
+    }
+
     /// Чем заканчивается соединение посреди входа.
     #[derive(Clone, Copy, PartialEq)]
     enum Loss {
@@ -3621,9 +3891,15 @@ pub(crate) mod live_tests {
     }
 
     /// Начинает вход на `PLAIN`, когда рукопожатие уже прошло, а соединение
-    /// пропало, и возвращает названный шаг. Настоящий сервер стоит за
+    /// пропало, и возвращает названный шаг. С `asks_first` связь пропадает уже на
+    /// вопросе о способах входа. Настоящий сервер стоит за
     /// посредником: иначе сеть не оборвать в нужный миг.
-    fn step_of_a_lost_login(live: &Live, profile: &ServerProfile, loss: Loss) -> ConnectionStep {
+    fn step_of_a_lost_login(
+        live: &Live,
+        profile: &ServerProfile,
+        loss: Loss,
+        asks_first: bool,
+    ) -> ConnectionStep {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (relay, _) = listener.accept().unwrap();
@@ -3649,7 +3925,12 @@ pub(crate) mod live_tests {
         if loss == Loss::Closed {
             relay.shutdown(std::net::Shutdown::Both).unwrap();
         }
-        let error = authenticate(&session, profile, &live.store).unwrap_err();
+        let error = if asks_first {
+            ask_login_kinds(&session, profile).map(|_| ())
+        } else {
+            authenticate(&session, profile, &live.store, None)
+        }
+        .unwrap_err();
         let _ = relay.shutdown(std::net::Shutdown::Both);
         let _ = server.shutdown(std::net::Shutdown::Both);
         for thread in threads {
@@ -3665,14 +3946,17 @@ pub(crate) mod live_tests {
     fn live_a_connection_lost_during_the_login_is_not_a_rejection() {
         let live = Live::new();
         let profile = live.server(PLAIN, None);
-        assert_eq!(
-            step_of_a_lost_login(&live, &profile, Loss::Silence),
-            ConnectionStep::Timeout
-        );
-        assert_eq!(
-            step_of_a_lost_login(&live, &profile, Loss::Closed),
-            ConnectionStep::Handshake
-        );
+        for asks_first in [true, false] {
+            for (loss, step) in [
+                (Loss::Silence, ConnectionStep::Timeout),
+                (Loss::Closed, ConnectionStep::Handshake),
+            ] {
+                assert_eq!(
+                    step_of_a_lost_login(&live, &profile, loss, asks_first),
+                    step
+                );
+            }
+        }
     }
 
     /// Отказ во входе на промежуточный сервер называет его, а не конечный.

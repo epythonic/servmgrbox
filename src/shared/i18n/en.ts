@@ -128,6 +128,40 @@ export const en: Messages = {
       other: "Could not connect",
       detail: "Message from the system or the server",
     },
+    login: {
+      attempt: {
+        password: "The app tried to log in as “{username}” with a password.",
+        privateKey: "The app tried to log in as “{username}” with the key {key}.",
+        agent: "The app tried to log in as “{username}” through the agent with the key {key}.",
+      },
+      barrier: {
+        passwordNotAccepted: "This server does not accept a password alone, and the password was not sent.",
+        keyNotAccepted: "This server does not accept a key alone, and the key was not offered.",
+        secondFactor: "The server asked a question the app does not answer. It probably wants a second factor, for example a one-time code: the app does not support such a login.",
+      },
+      accepts: {
+        unknown: "The server did not say which ways to log in it accepts.",
+        none: "Neither a password nor a key is among the ways to log in that the server accepts.",
+        password: "The server says that it accepts only a password.",
+        key: "The server says that it accepts only a key.",
+        both: "The server says that it accepts both a password and a key.",
+      },
+      silent: "The server does not say what exactly was wrong. Check:",
+      check: {
+        username: "whether the username is right: “{username}”",
+        root: "whether root may log in: many servers forbid it and need an ordinary user",
+        password: "whether the password is right: the saved one is not shown here, but you can type it again",
+        keyAdded: "whether the key was added to the server: its public part must be in the file ~/.ssh/authorized_keys of this user",
+        severalSteps: "whether the server needs both a key and a password: the app does not support such a login",
+      },
+      fix: {
+        username: "Change the username",
+        password: "Type another password",
+        key: "Choose another key",
+        byPassword: "Log in with a password",
+        byKey: "Log in with a key",
+      },
+    },
   },
   units: {
     amount: "{value}\u00a0{unit}",
@@ -2857,6 +2891,9 @@ export const en: Messages = {
     numbered: "Terminal {number}",
     opened: "Open: {count}",
     summary: "Panel: {count}",
+    elsewhere: "On other servers: {count}",
+    onServers: "Terminals and logs: {count}",
+    held: "Close the open window first",
     show: "Show the panel (Ctrl+`)",
     hide: "Collapse the panel (Ctrl+`)",
     losses: {

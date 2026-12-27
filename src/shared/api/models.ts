@@ -203,6 +203,23 @@ export interface ServerCapabilities {
 /** Шаг, на котором подключение прервалось. Назначает бэкенд по месту сбоя, а не по тексту. */
 export type ConnectionStep = "resolve" | "refused" | "timeout" | "unreachable" | "handshake" | "penalized" | "authentication" | "privateKey" | "noSecret" | "agentUnavailable" | "agentKeyMissing" | "agentRefused" | "agentSilent";
 
+/** Способ входа, который назвал сервер. `keyboardInteractive` — вопросы сервера, на них приложение отвечает паролем. */
+export type LoginKind = "password" | "keyboardInteractive" | "publicKey";
+
+/** Чем входили, когда сервер отклонил вход. Пароля и фразы ключа здесь нет. */
+export interface LoginAttempt {
+  /** Сервер, который отклонил вход: конечный или промежуточный. */
+  serverId: string;
+  username: string;
+  method: AuthMethod;
+  /** Путь к файлу ключа или отпечаток и имя ключа у агента; `null` у входа по паролю. */
+  key: string | null;
+  /** Что сервер принимает; `null` — он не сказал. */
+  offers: LoginKind[] | null;
+  /** Сервер задал вопрос, на который приложение не отвечает: вероятно, просит второй фактор. */
+  secondFactor: boolean;
+}
+
 /** Ошибка бэкенда «подключиться не удалось» (`AppError::ConnectionFailed`). */
 export interface ConnectionFailure {
   kind: "connectionFailed";
@@ -217,6 +234,8 @@ export interface ConnectionFailure {
   target: string | null;
   /** Причина одной английской строкой: для старых экранов и журналов. */
   message: string;
+  /** Чем входили; есть только у отклонённого входа. */
+  login: LoginAttempt | null;
 }
 
 /** Ответ на подключение: соединение открыто, и известно, что есть на сервере. */

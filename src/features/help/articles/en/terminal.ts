@@ -5,7 +5,9 @@ export const terminal: SectionArticle = {
   shows: [
     text("The shell of the user of the connection, or a command that another section has opened. Each terminal is a separate tab of the bottom panel with its own SSH connection."),
     list(
-      "The tab keeps working when you go to another section or server or collapse the panel. The name of the server is written on it.",
+      "The panel shows the terminals of one server, the one whose tab is chosen at the top. The name of the server is written above the terminal.",
+      "A terminal keeps working when you go to another section or server or collapse the panel. The bottom of the window says how many terminals and logs are open on other servers: click it to see the list and go to one of them.",
+      "Going to the tab of a server does not put the input into its terminal: click the terminal or its tab first.",
       "The scrollback keeps up to 10,000 lines.",
       "Ctrl+C always goes to the program. Copy and paste with Cmd on macOS (Cmd+C, Cmd+V), and with Ctrl+Shift on Linux and Windows.",
       "A right click opens a menu: {=terminal.menu.copy}, {=terminal.menu.paste}, {=terminal.menu.selectAll}, {=terminal.clear}.",

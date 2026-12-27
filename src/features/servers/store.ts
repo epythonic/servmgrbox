@@ -8,10 +8,11 @@ import { ref, shallowRef, watch } from "vue";
 import type { ServerProfile } from "@/shared/api/models";
 import { listServers } from "@/shared/api/servers";
 import { useAgentLogins } from "@/shared/lib/agent-logins";
+import type { LoginCorrection } from "@/shared/lib/login-advice";
 import { routeTo } from "./server-form";
 
-/** С чем открыта форма: новый сервер, правка или копия. */
-export type ServerFormRequest = { kind: "new" } | { kind: "edit" | "copy"; server: ServerProfile };
+/** С чем открыта форма: новый сервер, правка или копия. `correction` — что в ней собираются исправить. */
+export type ServerFormRequest = { kind: "new" } | { kind: "edit" | "copy"; server: ServerProfile; correction?: LoginCorrection };
 
 export const useServers = defineStore("servers", () => {
   const list = shallowRef<readonly ServerProfile[]>([]);
@@ -67,10 +68,10 @@ export const useServers = defineStore("servers", () => {
     form.value = { kind: "new" };
   }
 
-  /** Открывает форму с этим сервером или с его копией. Удалённый сервер не открыть. */
-  function openForm(kind: "edit" | "copy", serverId: string): void {
+  /** Открывает форму с этим сервером или с его копией, если нужно — сразу на том, что исправляют. Удалённый сервер не открыть. */
+  function openForm(kind: "edit" | "copy", serverId: string, correction?: LoginCorrection): void {
     const server = find(serverId);
-    if (server) form.value = { kind, server };
+    if (server) form.value = { kind, server, correction };
   }
 
   /** Закрывает форму. */
