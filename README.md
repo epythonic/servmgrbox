@@ -146,7 +146,7 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 
 ## Installation
 
-There are no releases yet: the installer is built from the sources, as described below. What changes between versions is in the [changelog](CHANGELOG.md) (in Russian).
+A ready installer for macOS is in the [releases](https://github.com/epythonic/servmgrbox/releases). For Linux and Windows it is built from the sources, as described below. What changes between versions is in the [changelog](CHANGELOG.md) (in Russian).
 
 | System | File | What was checked |
 | --- | --- | --- |

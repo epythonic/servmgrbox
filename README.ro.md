@@ -146,7 +146,7 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 
 ## Instalare
 
-Încă nu există versiuni publicate: programul de instalare se construiește din surse, așa cum este descris mai jos. Ce se schimbă de la o versiune la alta este scris în [lista modificărilor](CHANGELOG.md) (în rusă).
+Programul de instalare pentru macOS se află la [versiunile publicate](https://github.com/epythonic/servmgrbox/releases). Pentru Linux și Windows se construiește din surse, așa cum este descris mai jos. Ce se schimbă de la o versiune la alta este scris în [lista modificărilor](CHANGELOG.md) (în rusă).
 
 | Sistem | Fișier | Ce s-a verificat |
 | --- | --- | --- |
