@@ -93,6 +93,8 @@ pub(crate) const LOG_FAILED: &str = "LOG_FAILED:";
 pub(crate) const SERVER_FAILED: &str = "SERVER_FAILED:";
 /// Начало ошибки о хранилище паролей; дальше идёт JSON `CredentialFailure`.
 pub(crate) const CREDENTIAL_FAILED: &str = "CREDENTIAL_FAILED:";
+/// Начало ошибки о файле со списком серверов; дальше идёт JSON `ServerListFailure`.
+pub(crate) const SERVER_LIST_FAILED: &str = "SERVER_LIST_FAILED:";
 pub const OPERATION_CANCELLED: &str = "Operation cancelled";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
@@ -2283,7 +2285,7 @@ fn invalidate_cached(
 /// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
 /// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
 /// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 25] = [
+const CONTROL_MARKERS: [&str; 26] = [
     HOST_KEY_MISMATCH,
     HOST_KEY_UNKNOWN,
     CONNECTION_FAILED,
@@ -2306,6 +2308,7 @@ const CONTROL_MARKERS: [&str; 25] = [
     LOG_FAILED,
     SERVER_FAILED,
     CREDENTIAL_FAILED,
+    SERVER_LIST_FAILED,
     "MASTER_PASSWORD_REQUIRED:",
     "MASTER_PASSWORD_SETUP_REQUIRED:",
     "MASTER_PASSWORD_INVALID:",

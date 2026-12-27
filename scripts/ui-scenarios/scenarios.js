@@ -6742,7 +6742,140 @@
     page.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  /** Список серверов в файле: выгрузка под паролем, показ содержимого и загрузка только нового. */
+  async function listFileScenarios() {
+    const page = await openFrame("servers", '[data-server-open="s1"]');
+    const { fake: server } = page;
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const part = (name) => `[data-list-file="${name}"]`;
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const choose = async (item) => { await page.click(`${part("menu")} button`); await page.click(`[data-menu-item="${item}"]`); await calm(); };
+    const errorOf = (name) => page.find(part(name)).closest(".text-field").querySelector(".error").textContent;
+    const names = (name) => page.texts(`${part(name)} strong`).join();
+    const size = async (width, height) => { Object.assign(page.window.frameElement.style, { width, height }); await pause(100); };
+    const fits = (selector) => { const box = page.rect(selector); return box.top >= 0 && box.left >= 0 && box.bottom <= page.window.innerHeight && box.right <= page.window.innerWidth && box.height > 0; };
+
+    // Выгрузка.
+    await choose("export");
+    check("list file: the export tells what is not in the file and warns about the notes", flat(part("secrets")).includes("Паролей серверов, фраз ключей и паролей sudo в файле не будет") && flat(part("secrets")).includes("в заметках или карточке, уйдёт"), flat(part("secrets")));
+    await page.fill(part("password"), "short");
+    await page.fill(part("repeat"), "short");
+    await page.click(part("submit"));
+    check("list file: a short password is refused at its field", errorOf("password").includes("восьми знаков") && server.argsOf("export_server_list").length === 0, errorOf("password"));
+    await page.fill(part("password"), "file password");
+    await page.fill(part("repeat"), "file pasword");
+    await page.click(part("submit"));
+    check("list file: a mistyped password is refused at the second field", errorOf("repeat").includes("не совпадают") && server.argsOf("export_server_list").length === 0, errorOf("repeat"));
+    await size("640px", "480px");
+    check("list file: the export and its buttons fit the smallest window", fits(part("dialog")) && fits(part("submit")));
+    await size("1100px", "700px");
+    await page.fill(part("repeat"), "file password");
+    await page.click(part("submit"));
+    await calm();
+    check("list file: without a place nothing is written and the password stays", server.argsOf("export_server_list").length === 0 && page.value(part("password")) === "file password" && page.count(part("problem")) === 0);
+    server.saveTarget = "/local/list.servmgrbox";
+    server.next.export_server_list = () => { throw { kind: "serverListFailed", reason: "notWritten", detail: "No space left on device (os error 28)" }; };
+    await page.click(part("submit"));
+    await until(() => page.count(part("problem")) === 1, "the reason of the failed export");
+    check("list file: a failed export names the reason and keeps the form", flat(part("problem")).includes("прежний, он цел") && flat(part("problem")).includes("No space left on device") && page.count(part("password")) === 1, flat(part("problem")));
+    await page.click(part("submit"));
+    await until(() => page.count(part("exported")) === 1, "the export");
+    const exported = server.argsOf("export_server_list").at(-1);
+    check("list file: the export tells how many servers are in the file", exported.path === "/local/list.servmgrbox" && exported.password === "file password" && flat(part("exported")).includes(`${server.servers.length} `), flat(part("exported")));
+    await page.click(part("done"));
+
+    // Загрузка.
+    await choose("import");
+    check("list file: without a file the import does not open", page.count(part("dialog")) === 0);
+    server.picked = "/local/photo.png";
+    server.listFiles["/local/photo.png"] = { reason: "notList" };
+    await choose("import");
+    check("list file: another file is named before any password", flat(part("problem")).includes("Это не список серверов") && page.count(part("password")) === 0 && page.count(part("submit")) === 0, flat(part("problem")));
+    server.picked = null;
+    await page.click(part("another"));
+    await calm();
+    check("list file: without another file the reason about this one stays", flat(part("problem")).includes("Это не список серверов") && flat(part("path")).includes("photo.png"), flat(part("dialog")));
+    server.picked = "/local/newer.servmgrbox";
+    server.listFiles["/local/newer.servmgrbox"] = { reason: "tooNew" };
+    await page.click(part("another"));
+    await calm();
+    check("list file: a file of a newer version asks to update the app", flat(part("problem")).includes("Обновите приложение") && page.count(part("password")) === 0, flat(part("problem")));
+    const one = (name, change) => ({ name, host: `${name}.example.org`, port: 22, username: "root", ...change });
+    server.picked = "/local/list.servmgrbox";
+    server.listFiles["/local/list.servmgrbox"] = { password: "file password", preview: { fingerprint: "f1", exportedOn: "2026-12-27", added: [one("<b>web</b>", { host: "web.example.org" }), one("db", { port: 2222 })], known: [{ ...one("gate"), nameHere: "Test", differs: true }, { ...one("Other"), nameHere: "Other", differs: false }], refused: [one("bad", { port: 70000, reason: "badPort", field: "port" }), one("", { reason: "empty", field: "name" })] } };
+    await page.click(part("another"));
+    await calm();
+    await page.fill(part("password"), "wrong password");
+    await page.enter(part("password"));
+    await calm();
+    check("list file: a wrong password can be typed again", errorOf("password").includes("Пароль не подошёл, или файл повреждён") && page.count(part("preview")) === 0 && page.find(part("password")) === page.window.document.activeElement, errorOf("password"));
+    const before = server.servers.length;
+    await page.fill(part("password"), "file password");
+    await page.enter(part("password"));
+    await until(() => page.count(part("preview")) === 1, "the content of the file");
+    check("list file: new servers are named with their addresses, a name with markup as text", names("added") === "<b>web</b>,db" && page.count(`${part("added")} b`) === 0 && flat(part("added")).includes("root@db.example.org:2222") && flat(part("added")).includes("Будут добавлены 2 сервера"), flat(part("added")));
+    check("list file: a server that is here is told apart and is said to stay", flat(part("known")).includes("здесь называется «Test»; в файле он другой, но изменён не будет") && page.texts(`${part("known")} li`)[1] === "Otherroot@Other.example.org", flat(part("known")));
+    check("list file: a server that does not fit is named with the reason", flat(part("refused")).includes("root@bad.example.org:70000") && flat(part("refused")).includes("порт не от 1 до 65535") && flat(part("refused")).includes("не заполнено: Название"), flat(part("refused")));
+    check("list file: nothing is added before the consent", server.servers.length === before && server.argsOf("import_server_list").length === 0 && flat(part("submit")) === "Добавить 2 сервера", flat(part("submit")));
+    server.listFiles["/local/list.servmgrbox"].preview.fingerprint = "f2";
+    await page.click(part("submit"));
+    await until(() => page.count(part("problem")) === 1, "the refusal of the changed file");
+    check("list file: a file changed after the look is not imported", flat(part("problem")).includes("Файл изменился") && page.count(part("preview")) === 0 && server.servers.length === before, flat(part("problem")));
+    await page.enter(part("password"));
+    await until(() => page.count(part("preview")) === 1, "the new content of the file");
+    await page.click(part("submit"));
+    await until(() => page.count(part("imported")) === 1, "the import");
+    check("list file: the result tells how many were added and that passwords are to be entered", flat(part("dialog")).includes("Добавлены 2 сервера") && flat(part("dialog")).includes("Паролей в файле не было"), flat(part("dialog")));
+    await page.click(part("cancel"));
+    check("list file: the new servers are in the list and nothing connects to them", page.count('[data-server="loaded-0"]') === 1 && page.count('[data-server="loaded-1"]') === 1 && page.count('[data-server="loaded-0"] b') === 0 && server.argsOf("connect_server").length === 0);
+
+    // Всё уже есть.
+    server.listFiles["/local/list.servmgrbox"].preview = { fingerprint: "f3", exportedOn: "2026-12-27", added: [], known: [{ ...one("db"), nameHere: "db", differs: false }], refused: [] };
+    await choose("import");
+    await page.fill(part("password"), "file password");
+    await page.enter(part("password"));
+    await until(() => page.count(part("preview")) === 1, "the content of the file");
+    check("list file: with nothing new there is no button to import", flat(part("nothing")).includes("Добавлять нечего") && page.count(part("submit")) === 0, flat(part("nothing")));
+    await page.click(part("cancel"));
+
+    server.listFiles["/local/list.servmgrbox"].preview = { fingerprint: "f3", exportedOn: "2026-12-27", added: [], known: [], refused: [one("bad", { port: 70000, reason: "badPort", field: "port" })] };
+    await choose("import");
+    await page.fill(part("password"), "file password");
+    await page.enter(part("password"));
+    await until(() => page.count(part("preview")) === 1, "the content of the file");
+    check("list file: new servers that do not fit are not called absent", flat(part("nothing")).includes("загрузить нельзя") && !flat(part("nothing")).includes("новых серверов в файле нет"), flat(part("nothing")));
+    await page.click(part("cancel"));
+
+    // Пятьдесят серверов в самом маленьком окне.
+    server.listFiles["/local/list.servmgrbox"].preview = { fingerprint: "f4", exportedOn: "2026-12-27", added: Array.from({ length: 50 }, (_, place) => one(`web-${place}`)), known: [], refused: [] };
+    await size("640px", "480px");
+    await choose("import");
+    await page.fill(part("password"), "file password");
+    await page.enter(part("password"));
+    await until(() => page.count(`${part("added")} li`) === 50, "fifty servers");
+    check("list file: fifty servers scroll and the button stays in sight", fits(part("dialog")) && fits(part("submit")) && flat(part("submit")) === "Добавить 50 серверов");
+    server.next.import_server_list = () => { throw { kind: "serverFailed", reason: "notWritten", field: null, detail: "database is locked" }; };
+    await page.click(part("submit"));
+    await until(() => page.count(part("problem")) === 1, "the reason of the failed import");
+    check("list file: the reason of a failure is in sight above a long list", fits(part("problem")) && page.rect(part("problem")).bottom <= page.rect(part("submit")).top && flat(part("problem")).includes("database is locked") && fits(part("submit")), flat(part("problem")));
+    page.close();
+
+    // Пустой список: выгружать нечего, а загрузка стоит рядом с добавлением первого сервера.
+    const empty = await openFrame("noServers", part("open-import"));
+    check("list file: an empty list offers only the import", empty.count(part("menu")) === 0 && empty.text(part("open-import")).includes("Загрузить список из файла"));
+    empty.fake.picked = "/local/list.servmgrbox";
+    empty.fake.listFiles["/local/list.servmgrbox"] = { password: "file password", preview: { fingerprint: "f1", exportedOn: "2026-12-27", added: [one("web")], known: [], refused: [] } };
+    await empty.click(part("open-import"));
+    await empty.fill(part("password"), "file password");
+    await empty.enter(part("password"));
+    await until(() => empty.count(part("preview")) === 1, "the content of the file");
+    await empty.click(part("submit"));
+    await until(() => empty.count(part("imported")) === 1, "the import into the empty list");
+    check("list file: the result stays when the list is not empty any more", empty.count('[data-server="loaded-0"]') === 1 && empty.count(part("dialog")) === 1);
+    empty.close();
+  }
+
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, listFileScenarios, problemsScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

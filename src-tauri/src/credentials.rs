@@ -11,40 +11,29 @@
 
 use crate::credential_failure::{CredentialFailure, CredentialReason};
 use crate::models::{CredentialStatus, SavedSecrets, SecretChange, SecretChanges};
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
-};
-use argon2::{Algorithm, Argon2, Params, Version};
-use rand::{rngs::OsRng, RngCore};
+use crate::sealed_file::{derive_key, new_salt, replace_file, Format, Key, Salt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
-use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
 
-/// Отметка формата, а не приложения: в ней имя Serverbox, на котором основан этот
-/// проект, чтобы его хранилища оставались читаемыми.
-const FILE_MAGIC: &[u8] = b"SERVERBOX-CREDENTIALS";
-const FILE_VERSION: u8 = 1;
-const SALT_LENGTH: usize = 16;
-const NONCE_LENGTH: usize = 12;
-const KEY_LENGTH: usize = 32;
+/// Вид файла. Отметка относится к формату, а не к приложению: в ней имя Serverbox,
+/// на котором основан этот проект, чтобы его хранилища оставались читаемыми.
+const FORMAT: Format = Format {
+    magic: b"SERVERBOX-CREDENTIALS",
+    version: 1,
+    bound: false,
+};
 /// Сколько знаков в мастер-пароле не меньше.
 const MIN_MASTER_PASSWORD_LENGTH: usize = 8;
 /// Как часто сверять срок простоя, если к хранилищу никто не обращается.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Соль, из которой вместе с мастер-паролем получается ключ.
-type Salt = [u8; SALT_LENGTH];
-/// Ключ шифрования; стирается из памяти вместе с последним владельцем.
-type Key = Zeroizing<[u8; KEY_LENGTH]>;
 
 /// Секрет сервера.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,66 +487,24 @@ fn check_new_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Случайная соль для нового мастер-пароля.
-fn new_salt() -> Salt {
-    let mut salt = [0; SALT_LENGTH];
-    OsRng.fill_bytes(&mut salt);
-    salt
-}
-
-/// Ключ шифрования из мастер-пароля. Работает долго нарочно: подбор обходится
-/// дорого.
-fn derive_key(password: &str, salt: &Salt) -> Result<Key, String> {
-    let mut key = Zeroizing::new([0; KEY_LENGTH]);
-    Params::new(64 * 1024, 3, 1, Some(KEY_LENGTH))
-        .and_then(|params| {
-            Argon2::new(Algorithm::Argon2id, Version::V0x13, params).hash_password_into(
-                password.as_bytes(),
-                salt,
-                &mut *key,
-            )
-        })
-        .map_err(|error| format!("Could not derive the credential encryption key: {error}"))?;
-    Ok(key)
-}
-
 /// Читает и расшифровывает файл. Неверный пароль и испорченный файл шифр не
 /// различает.
 fn read_file(path: &Path, password: &str) -> Result<Unlocked, String> {
     let bytes = fs::read(path)
         .map_err(|error| CredentialFailure::new(CredentialReason::NotRead, error).into_error())?;
     let unsupported = || CredentialFailure::new(CredentialReason::Unsupported, "").into_error();
-    let (salt, nonce, ciphertext) = parse_file(&bytes).ok_or_else(unsupported)?;
-    let key = derive_key(password, &salt)?;
-    let plaintext = Zeroizing::new(
-        Aes256Gcm::new_from_slice(&*key)
-            .map_err(|_| "Could not initialize credential encryption".to_string())?
-            .decrypt(Nonce::from_slice(&nonce), ciphertext)
-            .map_err(|_| {
-                "MASTER_PASSWORD_INVALID: The master password is incorrect or the vault is damaged."
-                    .to_string()
-            })?,
-    );
+    let sealed = FORMAT.parse(&bytes).map_err(|_| unsupported())?;
+    let key = derive_key(password, &sealed.salt)?;
+    let plaintext = FORMAT.open(&sealed, &key).ok_or_else(|| {
+        "MASTER_PASSWORD_INVALID: The master password is incorrect or the vault is damaged."
+            .to_string()
+    })?;
     Ok(Unlocked {
         key,
-        salt,
+        salt: sealed.salt,
         // Содержимое подлинное, раз расшифровалось, но приложение его не знает.
         document: serde_json::from_slice(&plaintext).map_err(|_| unsupported())?,
     })
-}
-
-/// Части файла хранилища: соль, nonce и зашифрованное содержимое.
-type VaultParts<'a> = (Salt, [u8; NONCE_LENGTH], &'a [u8]);
-
-/// Разбирает файл хранилища на части, не расшифровывая его. `None`, если файл
-/// короче заголовка, начинается не с отметки формата или записан новой версией.
-fn parse_file(bytes: &[u8]) -> Option<VaultParts<'_>> {
-    let rest = bytes
-        .strip_prefix(FILE_MAGIC)?
-        .strip_prefix(&[FILE_VERSION])?;
-    let (salt, rest) = rest.split_first_chunk()?;
-    let (nonce, ciphertext) = rest.split_first_chunk()?;
-    (!ciphertext.is_empty()).then_some((*salt, *nonce, ciphertext))
 }
 
 /// Шифрует содержимое и заменяет им файл.
@@ -571,53 +518,15 @@ fn write_file(
         |error: String| CredentialFailure::new(CredentialReason::NotWritten, error).into_error();
     let plaintext =
         Zeroizing::new(serde_json::to_vec(document).map_err(|error| failure(error.to_string()))?);
-    let mut nonce = [0; NONCE_LENGTH];
-    OsRng.fill_bytes(&mut nonce);
-    let ciphertext = Aes256Gcm::new_from_slice(&**key)
-        .map_err(|error| failure(error.to_string()))?
-        .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
-        .map_err(|error| failure(error.to_string()))?;
-    let bytes = [
-        FILE_MAGIC,
-        &[FILE_VERSION],
-        salt.as_slice(),
-        &nonce,
-        &ciphertext,
-    ]
-    .concat();
-    replace_file(path, &bytes).map_err(|error| failure(error.to_string()))
-}
-
-/// Заменяет файл целиком: новый пишется рядом и встаёт на место переименованием.
-/// До этого прежний не трогают, поэтому сбой в любой момент оставляет один из двух.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4()));
-    let written = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        // Недописанный файл никому не нужен, а важна здесь первая ошибка.
-        let _ = fs::remove_file(&temporary);
-    }
-    written
+    let bytes = FORMAT.seal(key, salt, &plaintext).map_err(failure)?;
+    replace_file(path, &bytes, |_| Ok(())).map_err(|error| failure(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use uuid::Uuid;
 
     /// Хранилище прежней версии с паролем `correct horse`: у `one` пароль `login`
     /// и пароль sudo `root`, у `two` фраза ключа `phrase`.

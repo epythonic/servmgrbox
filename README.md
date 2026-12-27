@@ -58,7 +58,7 @@ Nothing to install on the servers: SSH is enough.
   <tr>
     <td valign="top">
       <h3>Server state</h3>
-      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected. A bell in the header gathers the problems of all connected servers, whatever is open: disks, memory, load, failed services, containers. What could not be checked is named, not taken for healthy. The server list shows memory, the fullest disk, load and uptime of the connected servers, and the last known values of the others with their time. Every server has a card: who is responsible, where the backups are, what to be careful about. The app remembers what a server has, and the search finds whose site, database or port is where without connecting. One button goes over all servers and updates this.
+      CPU, memory, disks, network and load on one screen that refreshes itself and draws its charts from measurements. Processes and systemd services. Open ports: which addresses each one waits on, the program, service or container behind it, and who is connected. A bell in the header gathers the problems of all connected servers, whatever is open: disks, memory, load, failed services, containers. What could not be checked is named, not taken for healthy. The server list shows memory, the fullest disk, load and uptime of the connected servers, and the last known values of the others with their time. Every server has a card: who is responsible, where the backups are, what to be careful about. The app remembers what a server has, and the search finds whose site, database or port is where without connecting. One button goes over all servers and updates this. The server list moves to another computer as one encrypted file, without the passwords.
     </td>
     <td valign="top">
       <h3>Logs</h3>
@@ -305,6 +305,9 @@ servmgrbox/
 │   │   ├── ssh_config.rs     # ~/.ssh/config by the rules of OpenSSH
 │   │   ├── private_keys.rs   # what the chosen key file is and whether it needs a passphrase
 │   │   ├── credential_failure.rs # the reason the password vault was not opened or changed
+│   │   ├── sealed_file.rs    # a file encrypted with a password: the vault and the server list
+│   │   ├── server_list_file.rs # the server list in a file: export, preview, import
+│   │   ├── server_list_failure.rs # the reason the server list was not exported or imported
 │   │   ├── credentials.rs    # encrypted secrets
 │   │   ├── server_summaries.rs # the last known state of the servers, forgotten together with the address
 │   │   ├── inventory.rs      # the inventory of the servers and the visits that update it: system, sites, containers, services, ports

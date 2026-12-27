@@ -21,6 +21,7 @@ const STEPS: &[Step] = &[
     add_server_card,
     remember_inventory,
     remember_visits,
+    remember_shared_ids,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -261,6 +262,12 @@ fn remember_visits(transaction: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Версия 10: номер, под которым загруженный сервер знают файлы со списком. Пусто у
+/// серверов, заведённых здесь: их файлы знают под собственным номером.
+fn remember_shared_ids(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch("ALTER TABLE servers ADD COLUMN shared_id TEXT;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +425,21 @@ mod tests {
                 "SELECT COUNT(*) FROM servers JOIN server_notes ON server_id = id
                  WHERE group_name = 'acme' AND tags_json = '[\"web\"]' AND notes = 'заметка'
                  AND responsible || hosting || backup_place || backup_checked_on || caution = ''"
+            ),
+            1
+        );
+    }
+
+    /// Прежние серверы остаются на месте и файлам известны под собственным номером.
+    #[test]
+    fn old_servers_have_no_shared_id() {
+        let mut connection = first_release();
+        run(&mut connection, &STEPS[..9]).unwrap();
+        upgrade(&mut connection).unwrap();
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM servers WHERE name = 'alpha' AND shared_id IS NULL"
             ),
             1
         );

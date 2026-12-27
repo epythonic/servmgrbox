@@ -5,7 +5,7 @@ import { i18n } from "../i18n";
 import { describeCredentialError, isWrongPassword } from "./credential-failure";
 import { describeServerError, isServerFailure } from "./server-failure";
 
-const serverReasons: ServerReason[] = ["empty", "badPort", "badHost", "notesTooLong", "jumpCycle", "jumpGone", "gone", "notWritten"];
+const serverReasons: ServerReason[] = ["empty", "badPort", "badHost", "notesTooLong", "tooLong", "badDate", "futureDate", "jumpCycle", "jumpGone", "jumpRefused", "gone", "notWritten"];
 const vaultReasons: CredentialReason[] = ["tooShort", "notConfigured", "unsupported", "notRead", "notWritten", "notDeleted"];
 
 describe("failures of the servers and of the vault", () => {

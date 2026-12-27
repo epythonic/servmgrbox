@@ -1,6 +1,7 @@
 use crate::credentials::{Secret, SecretKind};
 use crate::cron_failure::CronFailure;
 use crate::cron_schedule::{CronKind, CronSummary};
+use crate::server_failure::{ServerField, ServerReason};
 use crate::ssh::ConnectionFailure;
 use crate::ssh_agent::KeyUse;
 use crate::tunnel_failure::TunnelFailure;
@@ -77,6 +78,54 @@ pub struct ServerDeleteResult {
     /// `false` — секреты ещё в зашифрованном файле: хранилище заперто, и сотрёт их
     /// следующее отпирание.
     pub secrets_erased: bool,
+}
+
+/// Сервер из файла со списком. Всё написано не здесь: показывать только текстом.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListServer {
+    pub name: String,
+    pub host: String,
+    /// Как в файле, хоть бы такого порта и не было.
+    pub port: u32,
+    pub username: String,
+}
+
+/// Сервер из файла, который на этом компьютере уже есть.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownListServer {
+    #[serde(flatten)]
+    pub server: ListServer,
+    /// Как он называется здесь.
+    pub name_here: String,
+    /// В файле он описан иначе; загрузка его всё равно не меняет.
+    pub differs: bool,
+}
+
+/// Сервер из файла, который загрузить нельзя.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusedListServer {
+    #[serde(flatten)]
+    pub server: ListServer,
+    pub(crate) reason: ServerReason,
+    pub(crate) field: Option<ServerField>,
+}
+
+/// Что в файле со списком серверов и что с этим сделает загрузка.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerListPreview {
+    /// Отпечаток файла: загрузка сверит, что он всё тот же.
+    pub fingerprint: String,
+    /// День выгрузки, `ГГГГ-ММ-ДД`.
+    pub exported_on: String,
+    /// Новые: их добавит загрузка.
+    pub added: Vec<ListServer>,
+    /// Уже есть: останутся как были.
+    pub known: Vec<KnownListServer>,
+    pub refused: Vec<RefusedListServer>,
 }
 
 /// Что сделать с сохранённым секретом.

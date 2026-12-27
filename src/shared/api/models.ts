@@ -75,7 +75,7 @@ export interface ServerDeleteResult {
 }
 
 /** Почему сервер не сохранён или не удалён. */
-export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "tooLong" | "badDate" | "futureDate" | "jumpCycle" | "jumpGone" | "gone" | "notWritten";
+export type ServerReason = "empty" | "badPort" | "badHost" | "notesTooLong" | "tooLong" | "badDate" | "futureDate" | "jumpCycle" | "jumpGone" | "jumpRefused" | "gone" | "notWritten";
 
 /** Поле формы сервера, к которому относится отказ. */
 export type ServerField = "name" | "host" | "port" | "username" | "keyPath" | "agentKey" | "jumpHost" | "notes" | keyof ServerCard;
@@ -86,6 +86,51 @@ export interface ServerFailure {
   reason: ServerReason;
   field: ServerField | null;
   /** Слова базы без изменений; пусто, если их нет. */
+  detail: string;
+}
+
+/** Сервер из файла со списком. Всё написано не здесь: показывать только текстом. */
+export interface ListServer {
+  name: string;
+  host: string;
+  /** Как в файле, хоть бы такого порта и не было. */
+  port: number;
+  username: string;
+}
+
+/** Сервер из файла, который на этом компьютере уже есть. */
+export interface KnownListServer extends ListServer {
+  /** Как он называется здесь. */
+  nameHere: string;
+  /** В файле он описан иначе; загрузка его всё равно не меняет. */
+  differs: boolean;
+}
+
+/** Сервер из файла, который загрузить нельзя. */
+export interface RefusedListServer extends ListServer {
+  reason: ServerReason;
+  field: ServerField | null;
+}
+
+/** Что в файле со списком серверов и что с этим сделает загрузка. */
+export interface ServerListPreview {
+  /** Отпечаток файла: загрузка сверит, что он всё тот же. */
+  fingerprint: string;
+  /** День выгрузки, `ГГГГ-ММ-ДД`. */
+  exportedOn: string;
+  added: ListServer[];
+  known: KnownListServer[];
+  refused: RefusedListServer[];
+}
+
+/** Почему список серверов не выгружен в файл или не загружен из него. */
+export type ServerListReason = "tooShort" | "notList" | "tooNew" | "tooLarge" | "damaged" | "notOpened" | "changed" | "notRead" | "notWritten";
+
+/** Ошибка бэкенда о файле со списком серверов (`AppError::ServerListFailed`). */
+export interface ServerListFailure {
+  kind: "serverListFailed";
+  reason: ServerListReason;
+  /** Слова системы без изменений; пусто, если их нет. */
   detail: string;
 }
 

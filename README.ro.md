@@ -58,7 +58,7 @@ Pe servere nu trebuie instalat nimic: ajunge SSH.
   <tr>
     <td valign="top">
       <h3>Starea serverului</h3>
-      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat. Clopoțelul din antet adună problemele tuturor serverelor conectate, orice ar fi deschis: discuri, memorie, încărcare, servicii căzute, containere. Ce nu s-a putut verifica este numit, nu considerat sănătos. În lista serverelor se văd memoria, discul cel mai plin, încărcarea și timpul de funcționare al serverelor conectate, iar la celelalte — ultimele valori cunoscute, cu ora lor. Fiecare server are o fișă: cine răspunde, unde sunt copiile de rezervă, la ce să fii atent. Aplicația ține minte ce rulează pe server, iar căutarea găsește fără conectare unde este un site, o bază de date sau un port. Un singur buton parcurge toate serverele și actualizează aceste date.
+      Procesor, memorie, discuri, rețea și încărcare pe un singur ecran, care se actualizează singur și desenează graficele din măsurători. Procese și servicii systemd. Porturi deschise: pe ce adrese așteaptă fiecare, ce program, serviciu sau container este în spatele lui și cine este conectat. Clopoțelul din antet adună problemele tuturor serverelor conectate, orice ar fi deschis: discuri, memorie, încărcare, servicii căzute, containere. Ce nu s-a putut verifica este numit, nu considerat sănătos. În lista serverelor se văd memoria, discul cel mai plin, încărcarea și timpul de funcționare al serverelor conectate, iar la celelalte — ultimele valori cunoscute, cu ora lor. Fiecare server are o fișă: cine răspunde, unde sunt copiile de rezervă, la ce să fii atent. Aplicația ține minte ce rulează pe server, iar căutarea găsește fără conectare unde este un site, o bază de date sau un port. Un singur buton parcurge toate serverele și actualizează aceste date. Lista serverelor se mută pe alt calculator într-un singur fișier criptat, fără parole.
     </td>
     <td valign="top">
       <h3>Loguri</h3>
@@ -305,6 +305,9 @@ servmgrbox/
 │   │   ├── ssh_config.rs     # ~/.ssh/config după regulile OpenSSH
 │   │   ├── private_keys.rs   # ce este fișierul ales drept cheie și dacă are nevoie de frază
 │   │   ├── credential_failure.rs # motivul pentru care seiful de parole nu a fost deschis sau modificat
+│   │   ├── sealed_file.rs    # un fișier criptat cu o parolă: seiful și lista serverelor
+│   │   ├── server_list_file.rs # lista serverelor într-un fișier: export, previzualizare, import
+│   │   ├── server_list_failure.rs # motivul pentru care lista serverelor nu a fost exportată sau importată
 │   │   ├── credentials.rs    # secrete criptate
 │   │   ├── server_summaries.rs # ultima stare cunoscută a serverelor; se uită odată cu adresa
 │   │   ├── inventory.rs      # inventarul serverelor și vizitele care îl actualizează: sistem, site-uri, containere, servicii, porturi

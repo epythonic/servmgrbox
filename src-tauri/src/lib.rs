@@ -62,10 +62,13 @@ mod reboot_need;
 mod remote_write;
 mod saved_commands;
 mod script_output;
+mod sealed_file;
 mod security;
 mod security_failure;
 mod server_failure;
 mod server_files;
+mod server_list_failure;
+mod server_list_file;
 mod server_path;
 mod server_summaries;
 mod servers;
@@ -92,7 +95,7 @@ use log_stream::{LogSessions, LogSignal};
 use models::*;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use terminal::{TerminalSessions, TerminalSignal};
@@ -194,6 +197,8 @@ pub(crate) enum AppError {
     ServerFailed(server_failure::ServerFailure),
     /// Хранилище паролей не открыто или не изменено; причину назначило приложение.
     CredentialFailed(credential_failure::CredentialFailure),
+    /// Список серверов не выгружен или не загружен; причину назначило приложение.
+    ServerListFailed(server_list_failure::ServerListFailure),
 }
 
 #[derive(serde::Deserialize)]
@@ -288,6 +293,9 @@ impl From<String> for AppError {
         }
         if let Some(failure) = credential_failure::CredentialFailure::parse(&value) {
             return AppError::CredentialFailed(failure);
+        }
+        if let Some(failure) = server_list_failure::ServerListFailure::parse(&value) {
+            return AppError::ServerListFailed(failure);
         }
         if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
             if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
@@ -529,6 +537,51 @@ fn delete_server(
     let deleted = servers::delete(&state.store, &server_id)?;
     close_server_activity(&state, &deleted.invalidated_server_ids)?;
     Ok(deleted)
+}
+
+/// Выгружает список серверов в зашифрованный файл; отвечает, сколько их в нём.
+#[tauri::command]
+fn export_server_list(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    password: String,
+) -> Result<usize, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(server_list_file::export(&state.store, &path, &password)?)
+}
+
+/// Отказывает, если это не файл со списком серверов: пароль тогда не спрашивают.
+#[tauri::command]
+fn check_server_list(path: PathBuf) -> Result<(), AppError> {
+    Ok(server_list_file::check_file(&path)?)
+}
+
+/// Показывает, что в файле со списком серверов. Ничего не меняет.
+#[tauri::command]
+fn preview_server_list(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    password: String,
+) -> Result<ServerListPreview, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(server_list_file::preview(&state.store, &path, &password)?)
+}
+
+/// Добавляет новые серверы из показанного файла; отвечает, сколько их.
+#[tauri::command]
+fn import_server_list(
+    state: State<'_, AppState>,
+    path: PathBuf,
+    password: String,
+    fingerprint: String,
+) -> Result<usize, AppError> {
+    let password = Zeroizing::new(password);
+    Ok(server_list_file::import(
+        &state.store,
+        &path,
+        &password,
+        &fingerprint,
+    )?)
 }
 
 /// Закрывает всё, что открыто на этих серверах.
@@ -2575,6 +2628,10 @@ pub fn run() {
             get_server_delete_effect,
             save_server,
             delete_server,
+            export_server_list,
+            check_server_list,
+            preview_server_list,
+            import_server_list,
             cancel_operation,
             disconnect_server,
             connect_server,

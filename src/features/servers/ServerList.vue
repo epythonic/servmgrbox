@@ -8,6 +8,7 @@ import AppButton from "@/shared/ui/AppButton.vue";
 import AppIcon from "@/shared/ui/AppIcon.vue";
 import StatusDot from "@/shared/ui/StatusDot.vue";
 import { groupServers } from "./grouping";
+import ServerListFile from "./ServerListFile.vue";
 import { useServers } from "./store";
 
 const { openIds, find } = defineProps<{
@@ -32,6 +33,8 @@ const groups = computed(() => groupServers(query.value.trim() ? servers.list.fil
       <AppButton variant="quiet" icon="help" class="help" data-shell="list-help" @click="emit('help')">{{ t("help.title") }}</AppButton>
       <slot v-if="servers.list.length" name="actions" />
       <AppButton variant="primary" icon="plus" data-shell="add-server" @click="servers.add()">{{ t("servers.add") }}</AppButton>
+      <!-- Одно и то же место в пустом списке и в полном: окно загрузки остаётся открытым, когда список перестаёт быть пустым. -->
+      <ServerListFile :empty="!servers.list.length" />
     </header>
 
     <div v-if="!servers.list.length" class="empty">

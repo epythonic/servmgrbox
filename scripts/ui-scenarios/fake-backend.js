@@ -52,6 +52,8 @@
     entries: { "/etc": { kind: "directory" } },
     /** Причины, по которым папку нельзя прочитать: путь → код причины. */
     folderFailures: {},
+    /** Файлы со списком серверов: путь → `{ password, preview, reason }`; `reason` — чем плох сам файл. */
+    listFiles: {},
     /** Что вернёт окно «сохранить как»; `null` — пользователь закрыл окно. */
     saveTarget: null,
     /** Службы «сервера»; чего сценарий не задал, то взято у обычной работающей службы. */
@@ -602,6 +604,8 @@
     },
     /** Как `restored`, но на второй сервер входят по ключу. */
     keyLogin: () => { seeds.restored(); Object.assign(fake.servers[1], { authMethod: "privateKey", keyPath: "~/.ssh/work" }); },
+    /** Ни одного сервера. */
+    noServers: () => { seeds.restored(); fake.servers = []; fake.workspace = { tabs: [], activeServerId: null }; },
     /** Список серверов с первого раза не читается. */
     listFails: () => { fake.next.list_servers = () => { throw { kind: "message", message: "Could not read servers: database is locked" }; }; },
     bareContainers: () => { seeds.bare(); fake.workspace = { tabs: [{ serverId: "s1", section: "containers" }], activeServerId: "s1" }; },
@@ -893,6 +897,27 @@
       fake.servers = fake.servers.filter((server) => server.id !== serverId);
       if (!fake.locked) delete fake.secrets[serverId];
       return { invalidatedServerIds, secretsErased: !fake.locked };
+    },
+    export_server_list: ({ path, password }) => {
+      fake.listFiles[path] = { password, preview: null };
+      return fake.servers.length;
+    },
+    check_server_list: ({ path }) => {
+      const reason = fake.listFiles[path]?.reason;
+      if (reason) throw { kind: "serverListFailed", reason, detail: "" };
+      return null;
+    },
+    preview_server_list: ({ path, password }) => {
+      const file = fake.listFiles[path];
+      if (password !== file.password) throw { kind: "serverListFailed", reason: "notOpened", detail: "" };
+      return structuredClone(file.preview);
+    },
+    // Как настоящий бэкенд: файл уже не тот — отказ, а загруженный сервер получает новый номер.
+    import_server_list: ({ path, fingerprint }) => {
+      const { preview } = fake.listFiles[path];
+      if (preview.fingerprint !== fingerprint) throw { kind: "serverListFailed", reason: "changed", detail: "" };
+      fake.servers.push(...preview.added.map((server, place) => ({ id: `loaded-${place}`, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: "", updatedAt: "", ...server })));
+      return preview.added.length;
     },
     get_credential_status: () => fake.vaultStatus(),
     unlock_credentials: ({ masterPassword }) => {

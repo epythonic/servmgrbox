@@ -28,7 +28,7 @@ const NOTES_LIMIT: usize = 100_000;
 const CARD_LIMIT: usize = 500;
 
 /// Отказ базы: в списке осталось то, что было.
-fn not_written(error: rusqlite::Error) -> String {
+pub(crate) fn not_written(error: rusqlite::Error) -> String {
     ServerFailure::new(ServerReason::NotWritten, error).into_error()
 }
 
@@ -42,7 +42,7 @@ fn required(value: &str, field: ServerField) -> Result<String, ServerFailure> {
 
 /// Адрес сервера. Кроме обычных бывают адреса IPv6 с названием сетевой карты
 /// (`fe80::1%en0`): без него к соседу по сети не подключиться.
-fn address(value: &str) -> Result<String, ServerFailure> {
+pub(crate) fn address(value: &str) -> Result<String, ServerFailure> {
     let value = value.trim();
     let is_scoped = value.split_once('%').is_some_and(|(address, scope)| {
         address.parse::<Ipv6Addr>().is_ok()
@@ -123,7 +123,12 @@ fn check_jump(servers: &[ServerProfile], profile: &ServerProfile) -> Result<(), 
 }
 
 /// Сервер, каким он станет после сохранения, или отказ, который называет поле.
-fn check(draft: &ServerDraft, servers: &[ServerProfile]) -> Result<ServerProfile, ServerFailure> {
+/// `today` — самый поздний день, которым могли проверить копии.
+pub(crate) fn check(
+    draft: &ServerDraft,
+    servers: &[ServerProfile],
+    today: NaiveDate,
+) -> Result<ServerProfile, ServerFailure> {
     let existing = servers.iter().find(|server| server.id == draft.id);
     if existing.is_none() && !draft.is_new {
         return Err(ServerFailure::new(ServerReason::Gone, ""));
@@ -180,7 +185,7 @@ fn check(draft: &ServerDraft, servers: &[ServerProfile]) -> Result<ServerProfile
             .filter(|tag| !tag.is_empty())
             .collect(),
         notes: draft.notes.clone(),
-        card: card(&draft.card, Local::now().date_naive())?,
+        card: card(&draft.card, today)?,
         favorite: draft.favorite,
         created_at: existing.map_or_else(|| now.clone(), |server| server.created_at.clone()),
         updated_at: now,
@@ -248,7 +253,8 @@ fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite::Result<()
 /// не меняет; черновик с ошибкой отклоняется так же, как при сохранении.
 pub(crate) fn save_effect(store: &Store, draft: &ServerDraft) -> Result<Vec<String>, String> {
     let servers = store.list_servers()?;
-    let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
+    let next =
+        check(draft, &servers, Local::now().date_naive()).map_err(ServerFailure::into_error)?;
     Ok(affected(draft, &next, &servers))
 }
 
@@ -263,7 +269,8 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(not_written)?;
     let servers = server_list(&transaction)?;
-    let next = check(draft, &servers).map_err(ServerFailure::into_error)?;
+    let next =
+        check(draft, &servers, Local::now().date_naive()).map_err(ServerFailure::into_error)?;
     write(&transaction, &next).map_err(not_written)?;
     forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
     // Данные для входа другие, и прежний отказ сервера о них ничего не говорит.
@@ -292,7 +299,7 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
 
 /// Пишет профиль, карточку и заметки. Время последнего подключения у известного сервера не
 /// трогает: оно могло измениться, пока форма была открыта.
-fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()> {
+pub(crate) fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()> {
     let auth_method = match server.auth_method {
         AuthMethod::Password => "password",
         AuthMethod::PrivateKey => "privateKey",
