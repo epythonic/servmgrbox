@@ -146,12 +146,12 @@ flowchart LR
 
 ## Установка
 
-Готовый установщик для macOS лежит в [выпусках](https://github.com/epythonic/servmgrbox/releases). Для Linux и Windows его собирают из исходников, как сказано ниже. Что меняется от версии к версии, записано в [списке изменений](CHANGELOG.md).
+Готовые файлы лежат в [выпусках](https://github.com/epythonic/servmgrbox/releases): установщик для macOS и пробный `.deb` для Linux, его ставят командой `sudo apt install ./<файл>`. `.rpm`, AppImage и установщик для Windows собирают из исходников, как сказано ниже. Что меняется от версии к версии, записано в [списке изменений](CHANGELOG.md).
 
 | Система | Файл | Что проверено |
 | --- | --- | --- |
 | macOS 13 и новее, Intel и Apple Silicon | `servmgrbox_<версия>_universal.dmg` | Окно и работа с серверами на Apple Silicon; на Intel не запускалось |
-| Linux x86_64 с WebKitGTK 4.1: Debian 12, Ubuntu 22.04 и новее, Fedora | `.deb`, `.rpm`, `.AppImage` | Установка в чистые системы и работа окна на виртуальном экране X11; на настоящем рабочем столе и в Wayland не проверено |
+| Linux x86_64 с WebKitGTK 4.1: Debian 12 и новее, Ubuntu 22.04 и новее, Fedora | `.deb`, `.rpm`, `.AppImage` | Установка в чистые системы и работа окна на виртуальном экране X11; на настоящем рабочем столе и в Wayland не проверено |
 | Windows 10 и 11, x64 | `servmgrbox_<версия>_x64-setup.exe` | Не проверена: окно в Windows ещё не открывали, [список проверки](docs/WINDOWS-CHECK.md) ждёт человека |
 
 Приложение не подписано платными сертификатами, поэтому система предупредит при первом запуске:
@@ -161,7 +161,7 @@ flowchart LR
 
 AppImage берёт из системы графические библиотеки (`libGLESv2`) и FUSE; без FUSE запустите его с ключом `--appimage-extract-and-run`.
 
-Доверяйте файлу, только если доверяете его источнику. Рядом с установщиком лежит `SHA256SUMS`: `shasum -a 256 -c SHA256SUMS` в macOS, `sha256sum -c SHA256SUMS` в Linux, `Get-FileHash` в PowerShell.
+Доверяйте файлу, только если доверяете его источнику. Рядом с установщиком лежит `SHA256SUMS`: `shasum -a 256 --ignore-missing -c SHA256SUMS` в macOS, `sha256sum --ignore-missing -c SHA256SUMS` в Linux, `Get-FileHash` в PowerShell.
 
 Обновления приложение само не ищет. Новая версия ставится поверх прежней, серверы и пароли остаются.
 
