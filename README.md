@@ -67,4 +67,4 @@ The architecture, the test servers, the checks and the installer builds are desc
 
 ## License
 
-[MIT](LICENSE). Based on Serverbox 1.0.7; the license file names the authors of the original code.
+Free to use, change and share, also commercially. The only condition: keep the [license file](LICENSE) (MIT) with its link to this project in every copy.
