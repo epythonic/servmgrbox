@@ -39,7 +39,7 @@ const queue = vi.hoisted(() => ({
 vi.mock("@/shared/api/operations", () => queue);
 /** Терминалы: тест сам говорит, что в них работает. */
 const terminals = vi.hoisted(() => ({
-  startTerminal: vi.fn(() => Promise.resolve({ sessionId: "", serverId: "" })),
+  startTerminal: vi.fn(() => Promise.resolve(null)),
   readTerminalJob: vi.fn<() => Promise<{ state: string; name?: string }>>(() => Promise.resolve({ state: "idle" })),
   closeTerminal: vi.fn(), sendInput: vi.fn(), resizeTerminal: vi.fn(), confirmOutput: vi.fn(), onTerminalOutput: vi.fn(), onTerminalClosed: vi.fn(),
 }));

@@ -73,7 +73,7 @@ describe("operations", () => {
     void runOperation("upload_path", { serverId: "a" }, { subject: "a.txt" });
     void runOperation("upload_path", { serverId: "a" }, { subject: "b.txt" });
     const [running, waiting] = operations.value.active;
-    const progress: TransferProgress = { transferId: running?.id ?? "", direction: "upload", path: "a.txt", completedBytes: 3, totalBytes: 9, completedFiles: 0, totalFiles: 1, done: false };
+    const progress: TransferProgress = { transferId: running?.id ?? "", completedBytes: 3, totalBytes: 9, completedFiles: 0, totalFiles: 1 };
     tauri.listeners.get("transfer-progress")?.({ payload: progress });
     expect(operations.value.active[0]?.amount).toEqual({ completedBytes: 3, totalBytes: 9, completedFiles: 0, totalFiles: 1 });
     expect(operations.value.active[1]).toMatchObject({ id: waiting?.id, state: "queued" });

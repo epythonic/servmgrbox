@@ -32,7 +32,6 @@ pub(crate) use self::failure::{ConnectionFailure, ConnectionStep};
 #[cfg(test)]
 pub(crate) use self::failure::{LoginAttempt, LoginKind};
 pub(crate) use self::host_key::{accept_host_key, replace_host_key};
-pub(crate) use self::login::expand_path;
 pub(crate) use self::operations::{
     cancel_operation, operation_running_since, Cancellation, Operation,
 };

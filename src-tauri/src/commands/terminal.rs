@@ -2,8 +2,7 @@
 
 use crate::app_state::AppState;
 use crate::terminal::{
-    TerminalClosed, TerminalJob, TerminalOutput, TerminalRequest, TerminalResize, TerminalSignal,
-    TerminalStarted,
+    ScreenSize, TerminalClosed, TerminalJob, TerminalOutput, TerminalRequest, TerminalSignal,
 };
 use crate::{terminal, AppError};
 use tauri::{AppHandle, Emitter, State};
@@ -16,7 +15,7 @@ pub(crate) fn start_terminal(
     state: State<'_, AppState>,
     request: TerminalRequest,
     operation_id: Option<String>,
-) -> Result<TerminalStarted, AppError> {
+) -> Result<(), AppError> {
     let session_id = request.session_id.clone();
     terminal::start(
         &state.store,
@@ -60,9 +59,10 @@ pub(crate) fn terminal_input(
 #[tauri::command]
 pub(crate) fn terminal_resize(
     state: State<'_, AppState>,
-    request: TerminalResize,
+    session_id: String,
+    size: ScreenSize,
 ) -> Result<(), AppError> {
-    terminal::resize(&state.terminals, &request)
+    terminal::resize(&state.terminals, &session_id, size)
 }
 
 /// Интерфейс показал столько байт вывода: терминал может читать дальше.
@@ -80,5 +80,5 @@ pub(crate) fn get_terminal_job(state: State<'_, AppState>, session_id: String) -
 /// Закрывает терминал вместе с тем, что в нём работает.
 #[tauri::command]
 pub(crate) fn close_terminal(state: State<'_, AppState>, session_id: String) {
-    terminal::close(&state.terminals, &session_id);
+    state.terminals.close(&session_id);
 }

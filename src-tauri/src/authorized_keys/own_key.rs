@@ -8,8 +8,8 @@
 
 use super::line::{parse_key_line, split_part};
 use crate::authorized_keys::OwnKey;
+use crate::local_path::expand_home;
 use crate::models::{AuthMethod, ServerProfile};
-use crate::ssh::expand_path;
 use crate::ssh_agent::blob_of;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::io::Read;
@@ -99,7 +99,7 @@ pub(super) fn connection_key(profile: &ServerProfile) -> ConnectionKey {
     match (&profile.auth_method, profile.key_path.as_deref()) {
         (AuthMethod::Password, _) => ConnectionKey::None,
         (AuthMethod::PrivateKey, None) => ConnectionKey::Unknown,
-        (AuthMethod::PrivateKey, Some(path)) => key_from(&expand_path(path)),
+        (AuthMethod::PrivateKey, Some(path)) => key_from(&expand_home(path)),
         (AuthMethod::Agent, _) => profile
             .agent_key
             .as_deref()

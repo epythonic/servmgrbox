@@ -37,7 +37,7 @@ describe("logs", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setActivePinia(createPinia());
-    api.startLogStream.mockImplementation(({ sessionId }) => Promise.resolve({ sessionId, origin: { kind: "journal" }, partial: false }));
+    api.startLogStream.mockImplementation(() => Promise.resolve({ origin: { kind: "journal" }, partial: false }));
   });
 
   it("collects lines while paused and shows them all afterwards", async () => {
@@ -91,7 +91,7 @@ describe("logs", () => {
     const sessionId = lastSession();
     store.close("t");
     vi.clearAllMocks();
-    answer({ sessionId, origin: { kind: "journal" }, partial: false });
+    answer({ origin: { kind: "journal" }, partial: false });
     await settle();
     expect(api.closeLogStream).toHaveBeenCalledWith(sessionId);
     expect(store.viewOf("t")).toBeNull();

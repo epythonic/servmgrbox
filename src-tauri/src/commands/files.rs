@@ -147,7 +147,7 @@ pub(crate) fn upload_path(
     remote_path: String,
     overwrite: bool,
     operation_id: Option<String>,
-) -> Result<TransferProgress, AppError> {
+) -> Result<(), AppError> {
     file_transfer::upload_path(
         &state.store,
         &server_id,
@@ -171,12 +171,12 @@ pub(crate) fn download_path(
     local_path: String,
     into_folder: bool,
     operation_id: Option<String>,
-) -> Result<TransferProgress, AppError> {
+) -> Result<(), AppError> {
     file_transfer::download_path(
         &state.store,
         &server_id,
         &remote_path,
-        file_transfer::Destination::new(&local_path, into_folder),
+        &file_transfer::Destination::new(&local_path, into_folder),
         &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
     )

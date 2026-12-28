@@ -138,7 +138,7 @@ pub(crate) struct Agent {
 impl Agent {
     /// Агент по адресу из сервера, а без него — тот же, что у команды `ssh`.
     pub(crate) fn at(path: Option<&str>) -> Result<Self, AgentFailure> {
-        path.map(crate::ssh::expand_path)
+        path.map(crate::local_path::expand_home)
             .or_else(system_address)
             .map(|address| Self { address })
             .ok_or(AgentFailure::NoAddress)

@@ -21,7 +21,8 @@ mod verdict;
 
 pub(crate) use self::models::*;
 use crate::key_failure::{KeyFailure, KeyReason};
-use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote, SFTP_NO_SUCH_FILE};
+use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote};
+use crate::server_files::is_missing;
 use crate::server_path::ServerPath;
 use crate::ssh::{with_client, SshClient};
 use crate::storage::Store;
@@ -168,7 +169,7 @@ fn read_key_file(client: &mut SshClient) -> Result<Option<Vec<u8>>, AppError> {
     };
     let stat = match remote.sftp().stat(&path) {
         Ok(stat) => stat,
-        Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => {
+        Err(error) if is_missing(error.code()) => {
             // Ссылка в никуда — не «файла нет»: создать его по ней нельзя.
             return if remote.is_link(&path)? {
                 Err(refused("The link leads to a missing file"))

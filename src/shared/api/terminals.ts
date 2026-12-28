@@ -7,7 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { TerminalClosed, TerminalJob, TerminalOutput, TerminalStarted } from "./models";
+import type { ScreenSize, TerminalClosed, TerminalJob, TerminalOutput } from "./models";
 import { runOperation } from "./operations";
 
 /** Что открыть. */
@@ -15,14 +15,13 @@ export interface TerminalLaunch {
   /** Идентификатор сеанса, выбранный интерфейсом: вывод приходит раньше ответа. */
   sessionId: string;
   serverId: string;
-  cols: number;
-  rows: number;
+  size: ScreenSize;
   /** Команда вместо оболочки. */
   command: string | null;
 }
 
 /** Открывает терминал. `slot` — место, в котором открывается не больше одного. */
-export function startTerminal(request: TerminalLaunch, slot: string): Promise<TerminalStarted> {
+export function startTerminal(request: TerminalLaunch, slot: string): Promise<null> {
   return runOperation("start_terminal", { request }, { slot, background: true });
 }
 
@@ -32,8 +31,8 @@ export function sendInput(sessionId: string, data: string): Promise<void> {
 }
 
 /** Сообщает программе новый размер экрана. */
-export function resizeTerminal(sessionId: string, cols: number, rows: number): Promise<void> {
-  return invoke("terminal_resize", { request: { sessionId, cols, rows } });
+export function resizeTerminal(sessionId: string, size: ScreenSize): Promise<void> {
+  return invoke("terminal_resize", { sessionId, size });
 }
 
 /** Сообщает, что столько байт вывода показано: без этого сервер перестанет их отдавать. */

@@ -6,8 +6,8 @@ mod models;
 
 pub(crate) use self::models::*;
 use crate::file_failure::{FileFailure, FileReason};
-use crate::remote_write::{is_directory, read_remote_bytes};
-use crate::server_files::{ServerFiles, UNSUPPORTED_NAME};
+use crate::remote_write::read_remote_bytes;
+use crate::server_files::{EntryKind, ServerFiles, UNSUPPORTED_NAME};
 use crate::server_path::ServerPath;
 use crate::ssh::{quote_shell, with_client, with_long_work_client, Cancellation};
 use crate::storage::Store;
@@ -64,7 +64,7 @@ fn delete_remote(
         .map_err(|error| FileFailure::from_error(error, path))?;
     let failed = |error: ssh2::Error| FileFailure::from_sftp(&error, path);
     let stat = sftp.lstat(path).map_err(failed)?;
-    if is_directory(stat.perm) {
+    if EntryKind::of(&stat) == EntryKind::Directory {
         for (child, _) in sftp.read_folder(path).map_err(failed)? {
             delete_remote(sftp, &child, cancellation)?;
         }
@@ -88,7 +88,7 @@ fn check_names(
         .check()
         .map_err(|error| FileFailure::from_error(error, path))?;
     let failed = |error: ssh2::Error| FileFailure::from_sftp(&error, path);
-    if is_directory(sftp.lstat(path).map_err(failed)?.perm) {
+    if EntryKind::of(&sftp.lstat(path).map_err(failed)?) == EntryKind::Directory {
         for (child, _) in sftp.read_folder(path).map_err(failed)? {
             check_names(sftp, &child, cancellation)?;
         }
@@ -102,21 +102,10 @@ const FOLDER_READ_LIMIT: usize = 50_000;
 /// Предел размера `/etc/passwd` и `/etc/group` при чтении имён.
 const NAMES_LIMIT_BYTES: usize = 1024 * 1024;
 
-/// Вид записи по режиму из ответа SFTP. Запись без режима считается файлом:
-/// так её хотя бы можно попробовать открыть.
-fn entry_kind(perm: Option<u32>) -> EntryKind {
-    match perm.map(|value| value & 0o170000) {
-        Some(0o040000) => EntryKind::Directory,
-        Some(0o120000) => EntryKind::Symlink,
-        Some(0o100000) | None => EntryKind::File,
-        Some(_) => EntryKind::Other,
-    }
-}
-
 /// Запись папки по её свойствам. Имена владельцев и цель ссылки добавляются
 /// позже и только записям отдаваемой страницы.
 fn folder_entry(folder: &ServerPath, name: &str, stat: &FileStat) -> FolderEntry {
-    let kind = entry_kind(stat.perm);
+    let kind = EntryKind::of(stat);
     FolderEntry {
         path: folder.join(name).text().into_owned(),
         hidden: name.starts_with('.'),
@@ -242,7 +231,7 @@ fn link_target(sftp: &ServerFiles, path: &ServerPath) -> LinkTarget {
         .map(|target| target.text().into_owned())
         .unwrap_or_default();
     let end = match sftp.stat(path) {
-        Ok(stat) if is_directory(stat.perm) => LinkEnd::Directory,
+        Ok(stat) if EntryKind::of(&stat) == EntryKind::Directory => LinkEnd::Directory,
         Ok(_) => LinkEnd::File,
         Err(_) => LinkEnd::Broken,
     };
@@ -255,7 +244,9 @@ fn listing_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -
     let mut failure = FileFailure::from_sftp(error, path);
     // OpenSSH отвечает на файл вместо папки «нет такого файла».
     if matches!(failure.reason, FileReason::Other | FileReason::NotFound)
-        && sftp.stat(path).is_ok_and(|stat| !is_directory(stat.perm))
+        && sftp
+            .stat(path)
+            .is_ok_and(|stat| EntryKind::of(&stat) != EntryKind::Directory)
     {
         failure.reason = FileReason::NotDirectory;
     }
@@ -621,7 +612,7 @@ pub fn change_access(
                     let stat = sftp
                         .lstat(path)
                         .map_err(|error| FileFailure::from_sftp(&error, path))?;
-                    (entry_kind(stat.perm) != EntryKind::Symlink).then_some(mode)
+                    (EntryKind::of(&stat) != EntryKind::Symlink).then_some(mode)
                 }
                 None => None,
             };

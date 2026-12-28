@@ -4,19 +4,15 @@
 //! проверке, но никогда по тексту сервера. Интерфейс пишет объяснение по коду
 //! на своём языке, а текст сервера показывает рядом как есть.
 
-use crate::server_files::UNSUPPORTED_NAME;
+use crate::server_files::{is_missing, UNSUPPORTED_NAME};
 use crate::server_path::ServerPath;
 use crate::AppError;
 
 use serde::Serialize;
 use ssh2::ErrorCode;
 
-/// Ответ SFTP «нет такого файла».
-const SFTP_NO_SUCH_FILE: i32 = 2;
 /// Ответ SFTP «нет прав».
 const SFTP_PERMISSION_DENIED: i32 = 3;
-/// Ответ SFTP «нет такого пути»: его дают серверы новее третьей версии протокола.
-const SFTP_NO_SUCH_PATH: i32 = 10;
 
 /// Почему действие с файлом не выполнено.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -102,7 +98,7 @@ impl FileFailure {
 /// говорит: «имя занято» и «это не папка» вызывающий выясняет сам.
 fn sftp_reason(code: ErrorCode) -> FileReason {
     match code {
-        ErrorCode::SFTP(SFTP_NO_SUCH_FILE | SFTP_NO_SUCH_PATH) => FileReason::NotFound,
+        code if is_missing(code) => FileReason::NotFound,
         ErrorCode::SFTP(SFTP_PERMISSION_DENIED) => FileReason::PermissionDenied,
         UNSUPPORTED_NAME => FileReason::UnsupportedName,
         _ => FileReason::Other,

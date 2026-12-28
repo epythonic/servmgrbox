@@ -2,13 +2,14 @@
 
 use crate::app_state::AppState;
 use crate::credentials::SavedSecrets;
+use crate::local_path::expand_home;
 use crate::models::{ServerDraft, ServerProfile};
 use crate::private_keys::KeyFileCheck;
 use crate::server_list_file::ServerListPreview;
 use crate::servers::{ServerDeleteResult, ServerSaveResult};
 use crate::ssh_agent::AgentKeys;
 use crate::ssh_config::SshSources;
-use crate::{private_keys, server_list_file, servers, ssh, ssh_agent, ssh_config, AppError};
+use crate::{private_keys, server_list_file, servers, ssh_agent, ssh_config, AppError};
 use std::path::PathBuf;
 use tauri::State;
 use zeroize::Zeroizing;
@@ -22,7 +23,7 @@ pub(crate) fn list_servers(state: State<'_, AppState>) -> Result<Vec<ServerProfi
 /// Ключи и записи `~/.ssh/config` для формы сервера. Только читает.
 #[tauri::command]
 pub(crate) fn read_ssh_sources() -> SshSources {
-    let ssh_dir = ssh::expand_path("~/.ssh");
+    let ssh_dir = expand_home("~/.ssh");
     SshSources {
         keys: private_keys::list(&ssh_dir),
         entries: ssh_config::read(&ssh_dir),
@@ -32,7 +33,7 @@ pub(crate) fn read_ssh_sources() -> SshSources {
 /// Что за файл указан закрытым ключом; содержимое в ответ не попадает.
 #[tauri::command]
 pub(crate) fn inspect_private_key(path: String) -> KeyFileCheck {
-    private_keys::inspect(&ssh::expand_path(&path))
+    private_keys::inspect(&expand_home(&path))
 }
 
 /// Ключи агента по этому адресу, а без него — системного агента. К серверам не

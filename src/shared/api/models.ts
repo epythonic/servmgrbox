@@ -742,16 +742,14 @@ export interface BatchOutcome {
   stopped: FileFailure | null;
 }
 
+/** Ход передачи файлов: сколько передано и сколько всего. */
 export interface TransferProgress {
+  /** Идентификатор операции, к которой относится сообщение. */
   transferId: string;
-  direction: "upload" | "download";
-  path: string;
   completedBytes: number;
   totalBytes: number;
   completedFiles: number;
   totalFiles: number;
-  done: boolean;
-  error?: string;
 }
 
 /** Состояние контейнера. `other` — слово, которого приложение не знает; оно лежит в `stateRaw`. */
@@ -1131,9 +1129,10 @@ export type SocketOwners =
   | { status: "read"; programs: SocketProgram[] }
   | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected"; detail: string };
 
-export interface TerminalStarted {
-  sessionId: string;
-  serverId: string;
+/** Размер экрана терминала, знакомест. */
+export interface ScreenSize {
+  cols: number;
+  rows: number;
 }
 
 /** Вывод терминала. `size` возвращается бэкенду, когда вывод показан. */
@@ -1206,7 +1205,6 @@ export type LogOrigin =
 
 /** Слежение началось. */
 export interface LogStreamStarted {
-  sessionId: string;
   origin: LogOrigin;
   /** Показаны только записи пользователя соединения: остальные ему не видны. */
   partial: boolean;

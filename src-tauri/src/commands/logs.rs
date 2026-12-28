@@ -62,5 +62,5 @@ pub(crate) fn log_stream_shown(state: State<'_, AppState>, session_id: String) {
 /// Заканчивает слежение; на сервере от него ничего не остаётся.
 #[tauri::command]
 pub(crate) fn close_log_stream(state: State<'_, AppState>, session_id: String) {
-    log_stream::close(&state.log_streams, &session_id);
+    state.log_streams.close(&session_id);
 }

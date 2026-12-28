@@ -1,18 +1,8 @@
 //! Типы файлов на сервере: что бэкенд отвечает интерфейсу и что получает от него. Пара к
 //! ним — `models.ts`.
 
+use crate::server_files::EntryKind;
 use serde::{Deserialize, Serialize};
-
-/// Вид записи папки по её собственным свойствам: ссылка остаётся ссылкой.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EntryKind {
-    File,
-    Directory,
-    Symlink,
-    /// Сокет, канал, устройство.
-    Other,
-}
 
 /// Что лежит на том конце символической ссылки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

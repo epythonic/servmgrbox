@@ -12,6 +12,7 @@ use super::visit;
 use crate::agent_login::{self, LoginFailure};
 use crate::credentials::SecretKind;
 use crate::dial::{note_login, Entry};
+use crate::local_path::expand_home;
 use crate::models::{AuthMethod, ServerProfile};
 use crate::ssh_agent::{self, Agent, AgentFailure, Wait};
 use crate::AppError;
@@ -169,7 +170,7 @@ impl<'a> Login<'a> {
                 .map(Self::Password)
                 .ok_or_else(nothing),
             AuthMethod::PrivateKey => {
-                let path = expand_path(profile.key_path.as_deref().ok_or_else(nothing)?);
+                let path = expand_home(profile.key_path.as_deref().ok_or_else(nothing)?);
                 // Файл открывается заранее, чтобы причину назвала система:
                 // libssh2 о ненайденном и о закрытом файле говорит одно и то же.
                 std::fs::File::open(&path).map_err(|error| {
@@ -377,14 +378,6 @@ fn has_words(text: &str, words: &str) -> bool {
     })
 }
 
-/// Путь на этом компьютере, в котором `~/` в начале заменено домашней папкой.
-pub(crate) fn expand_path(value: &str) -> PathBuf {
-    match (value.strip_prefix("~/"), dirs::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => PathBuf::from(value),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,17 +465,4 @@ mod tests {
             "password attempt: denied; keyboard-interactive attempt: no answer"
         );
     }
-
-    /// Домашняя папка подставляется только вместо `~/`.
-    #[test]
-    fn only_a_leading_tilde_means_the_home_folder() {
-        let home = dirs::home_dir().unwrap();
-        assert_eq!(expand_path("~/.ssh/id"), home.join(".ssh/id"));
-        for same in ["/etc/ssh", "~root/.ssh", "a/~/b", "~"] {
-            assert_eq!(expand_path(same), PathBuf::from(same));
-        }
-    }
 }
-
-#[cfg(test)]
-mod live_tests;

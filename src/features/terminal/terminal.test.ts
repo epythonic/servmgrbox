@@ -1,14 +1,14 @@
 /** Проверки терминалов панели: вставка, ввод по порядку, конец, новая оболочка и что оборвёт закрытие. */
 import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { TerminalClosed, TerminalJob, TerminalOutput, TerminalStarted } from "@/shared/api/models";
+import type { TerminalClosed, TerminalJob, TerminalOutput } from "@/shared/api/models";
 import type { TerminalLaunch } from "@/shared/api/terminals";
 import { setLanguage } from "@/shared/i18n";
 import { pasteQuestion } from "./paste";
 import { useTerminals, type TerminalWish } from "./store";
 
 const api = vi.hoisted(() => ({
-  startTerminal: vi.fn<(request: TerminalLaunch) => Promise<TerminalStarted>>(),
+  startTerminal: vi.fn<(request: TerminalLaunch) => Promise<null>>(),
   readTerminalJob: vi.fn<() => Promise<TerminalJob>>(),
   sendInput: vi.fn<(id: string, data: string) => Promise<void>>(),
   resizeTerminal: vi.fn(() => Promise.resolve()),
@@ -53,7 +53,7 @@ describe("terminals", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setActivePinia(createPinia());
-    api.startTerminal.mockImplementation(({ sessionId, serverId }) => Promise.resolve({ sessionId, serverId }));
+    api.startTerminal.mockImplementation(() => Promise.resolve(null));
     api.readTerminalJob.mockResolvedValue({ state: "idle" });
     api.sendInput.mockResolvedValue(undefined);
   });
@@ -120,16 +120,16 @@ describe("terminals", () => {
     const store = useTerminals();
     store.add("t", shell);
     let open: () => void = () => undefined;
-    api.startTerminal.mockImplementationOnce(({ sessionId, serverId }) => new Promise((resolve) => { open = () => { resolve({ sessionId, serverId }); }; }));
+    api.startTerminal.mockImplementationOnce(() => new Promise((resolve) => { open = () => { resolve(null); }; }));
     const opening = store.start("t", 100, 30);
     store.resize("t", 100, 34);
     // Сеанса ещё нет: сообщать размер некому.
     expect(api.resizeTerminal).not.toHaveBeenCalled();
     open();
     await opening;
-    expect(api.resizeTerminal.mock.calls).toEqual([[lastSession(), 100, 34]]);
+    expect(api.resizeTerminal.mock.calls).toEqual([[lastSession(), { cols: 100, rows: 34 }]]);
     store.resize("t", 90, 34);
-    expect(api.resizeTerminal).toHaveBeenLastCalledWith(lastSession(), 90, 34);
+    expect(api.resizeTerminal).toHaveBeenLastCalledWith(lastSession(), { cols: 90, rows: 34 });
   });
 
   it("know what closing would interrupt", async () => {

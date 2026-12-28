@@ -42,6 +42,7 @@ mod journal_access;
 mod kernel_address;
 mod key_failure;
 mod known_hosts;
+mod local_path;
 mod log_failure;
 mod log_stream;
 mod logs;

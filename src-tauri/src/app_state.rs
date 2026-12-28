@@ -1,8 +1,8 @@
 //! Состояние приложения: его данные и открытые сеансы.
 
-use crate::log_stream::{self, LogSessions};
+use crate::log_stream::Followers;
 use crate::storage::{StartupError, Store};
-use crate::terminal::{self, TerminalSessions};
+use crate::terminal::Terminals;
 use crate::{ssh, tunnels};
 use std::path::Path;
 
@@ -10,8 +10,8 @@ use std::path::Path;
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub store: Store,
-    pub terminals: TerminalSessions,
-    pub log_streams: LogSessions,
+    pub terminals: Terminals,
+    pub log_streams: Followers,
 }
 
 /// Ошибка, с которой приложение запустилось; `None`, если данные открылись.
@@ -26,8 +26,8 @@ impl AppState {
         )?;
         Ok(Self {
             store,
-            terminals: TerminalSessions::default(),
-            log_streams: LogSessions::default(),
+            terminals: Terminals::default(),
+            log_streams: Followers::default(),
         })
     }
 
@@ -36,8 +36,8 @@ impl AppState {
     pub(crate) fn close_servers(&self, server_ids: &[String]) {
         for server_id in server_ids {
             tunnels::stop_server(server_id);
-            log_stream::close_server(&self.log_streams, server_id);
-            terminal::close_server(&self.terminals, server_id);
+            self.log_streams.close_server(server_id);
+            self.terminals.close_server(server_id);
             ssh::disconnect_server(server_id);
         }
     }

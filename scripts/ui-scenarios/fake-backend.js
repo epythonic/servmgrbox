@@ -993,7 +993,7 @@
       }
       return { done: paths.length - skipped.length, total: paths.length, skipped, stopped: null };
     },
-    download_path: ({ remotePath }) => ({ transferId: "t2", direction: "download", path: remotePath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true }),
+    download_path: () => null,
     read_remote_file: ({ path }) => { const file = fake.files[path]; return { content: file.content, sha256: file.sha, lineEnding: file.lineEnding }; },
     write_remote_file: ({ path, content, expectedSha256 }) => {
       const current = fake.files[path]?.sha ?? null;
@@ -1244,7 +1244,7 @@
       }
       return { status: "read", autoUpdates: structuredClone(auto), overriddenBy: fake.autoOverride };
     },
-    start_terminal: ({ request }) => ({ sessionId: request.sessionId }),
+    start_terminal: () => null,
     close_terminal: () => null,
     get_terminal_job: ({ sessionId }) => structuredClone(fake.terminalJobs[sessionId] ?? fake.terminalJob),
     // Как настоящий бэкенд: строки приходят событиями, а чего показать нельзя — отказ с причиной.
@@ -1253,7 +1253,7 @@
       const origin = kind === "file" ? { kind: "file", path: log.source.path } : { kind: kind === "container" || kind === "compose" ? "program" : fake.logs.system };
       fake.logs.session = sessionId;
       setTimeout(() => { fake.emit("log-stream-output", { sessionId, text: fake.logs.text, dropped: 0 }); }, 0);
-      return { sessionId, origin, partial: fake.logs.partial && origin.kind === "journal" };
+      return { origin, partial: fake.logs.partial && origin.kind === "journal" };
     },
     close_log_stream: () => null,
     log_stream_shown: () => null,
@@ -1299,7 +1299,7 @@
     upload_path: ({ localPath, remotePath, overwrite }) => {
       const target = `${remotePath === "/" ? "" : remotePath}/${localPath.split(/[\\/]/).pop()}`;
       if (!overwrite && fake.exists(target)) throw { kind: "uploadConflict", message: "1 remote file already exists", paths: [target], count: 1 };
-      return { transferId: "t1", direction: "upload", path: localPath, completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
+      return null;
     },
     list_processes: ({ twice }) => structuredClone({ ...fake.processes, earlierUptimeSeconds: twice ? fake.processes.uptimeSeconds - 0.5 : null }),
     read_process: ({ pid, startedTicks }) => {

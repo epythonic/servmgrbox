@@ -11,10 +11,12 @@ use crate::ssh::with_client;
 use crate::sudo::live_tests::PASSWORD;
 use crate::tunnels::live_tests::{middleman, CUT, SILENT};
 use serde_json::{json, Value};
+use std::sync::Mutex;
+use uuid::Uuid;
 
 /// Открытый журнал и всё, что он сообщил.
 struct Viewer {
-    sessions: LogSessions,
+    sessions: Followers,
     id: String,
     signals: mpsc::Receiver<LogSignal>,
     started: LogStreamStarted,
@@ -26,7 +28,7 @@ struct Viewer {
 impl Viewer {
     /// Открывает журнал; `fields` — поля запроса поверх обычных.
     fn open(store: &Store, server: &str, fields: Value) -> Result<Self, LogReason> {
-        let sessions = LogSessions::default();
+        let sessions = Followers::default();
         let (sender, signals) = mpsc::channel();
         let sender = Mutex::new(sender);
         let request = LogStreamRequest {
@@ -77,7 +79,7 @@ impl Viewer {
 
     /// Закрывает журнал и ждёт конца.
     fn close(&mut self) {
-        close(&self.sessions, &self.id);
+        self.sessions.close(&self.id);
         self.until(5, |viewer| viewer.end.is_some());
         assert_eq!(self.end, Some(SessionEnd::Closed));
     }

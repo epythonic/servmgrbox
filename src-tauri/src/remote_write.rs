@@ -15,7 +15,7 @@
 //! пишут на сервер только через него.
 
 use crate::models::ServerProfile;
-use crate::server_files::ServerFiles;
+use crate::server_files::{is_missing, ServerFiles};
 use crate::server_path::ServerPath;
 use crate::ssh::{script_command, Cancellation, Limits, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
@@ -23,7 +23,7 @@ use crate::sudo::run_root_script_with_data;
 use crate::AppError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use ssh2::{ErrorCode, FileStat};
+use ssh2::FileStat;
 use std::io::{Read, Write};
 use std::time::Duration;
 use uuid::Uuid;
@@ -53,8 +53,6 @@ const REPLACE_SCRIPT: &str = include_str!("scripts/replace_file.sh");
 const STAGE_SCRIPT: &str = include_str!("scripts/stage_upload.sh");
 /// Предел вывода скрипта: он печатает одно слово или один путь.
 const SCRIPT_OUTPUT_LIMIT: usize = 64 * 1024;
-/// Код SFTP «нет такого файла».
-pub(crate) const SFTP_NO_SUCH_FILE: i32 = 2;
 /// Имя загрузки внутри закрытого каталога. Его же ждёт `replace_file.sh`.
 const UPLOAD_NAME: &str = "upload.servmgrbox";
 /// Имя копии прежнего содержимого, которую скрипт оставляет после сбоя.
@@ -172,12 +170,6 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-/// Каталог ли это, судя по правам из ответа SFTP. Без прав в ответе считается,
-/// что не каталог.
-pub(crate) fn is_directory(perm: Option<u32>) -> bool {
-    perm.is_some_and(|value| value & 0o170000 == 0o040000)
 }
 
 /// Читает файл с сервера целиком. Файл больше `limit` байт отклоняется, а не
@@ -441,7 +433,7 @@ pub(crate) fn read_optional(
 ) -> Result<Option<Vec<u8>>, AppError> {
     let sftp = client.sftp()?;
     if let Err(error) = sftp.stat(path) {
-        if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) {
+        if is_missing(error.code()) {
             return Ok(None);
         }
     }
@@ -533,7 +525,7 @@ impl<'a> SshRemote<'a> {
     pub(crate) fn is_link(&mut self, path: &ServerPath) -> Result<bool, AppError> {
         match self.sftp.lstat(path) {
             Ok(stat) => Ok(stat.file_type().is_symlink()),
-            Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => Ok(false),
+            Err(error) if is_missing(error.code()) => Ok(false),
             Err(error) => Err(format!("Could not look up {path}: {error}").into()),
         }
     }
@@ -600,7 +592,7 @@ impl Remote for SshRemote<'_> {
     fn exists(&mut self, path: &ServerPath) -> Result<bool, AppError> {
         match self.sftp.lstat(path) {
             Ok(_) => Ok(true),
-            Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => Ok(false),
+            Err(error) if is_missing(error.code()) => Ok(false),
             Err(error) => Err(format!("Could not look up {path}: {error}").into()),
         }
     }
@@ -1329,15 +1321,6 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-    }
-
-    /// Каталог определяется по типу в правах; без прав это не каталог.
-    #[test]
-    fn a_directory_is_told_by_its_mode() {
-        assert!(is_directory(Some(0o040755)));
-        assert!(!is_directory(Some(0o100644)));
-        assert!(!is_directory(Some(0o120777)));
-        assert!(!is_directory(None));
     }
 }
 

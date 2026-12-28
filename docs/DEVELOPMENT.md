@@ -143,6 +143,7 @@ servmgrbox/
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
 │   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
 │   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
+│   │   ├── local_path.rs     # the home folder in a path of this computer
 │   │   ├── ssh_agent.rs      # talking to ssh-agent: its keys and signatures
 │   │   ├── agent_login.rs    # signing in with a signature of the agent
 │   │   ├── quit_request.rs   # the question before macOS ends the app
@@ -160,7 +161,7 @@ servmgrbox/
 │   │   ├── socket_items.rs   # open ports and connections of the kernel, shared by the ports and the inventory
 │   │   ├── script_output.rs  # splitting the output of a server script into parts
 │   │   ├── file_editor.rs    # file editor: reading and saving text files
-│   │   ├── file_transfer.rs  # uploading and downloading files and folders
+│   │   ├── file_transfer.rs  # uploading and downloading files and folders: both start with a plan of the whole source
 │   │   ├── cron_jobs.rs      # cron jobs: the list, editing the crontab, which files cron skips
 │   │   ├── cron_failure.rs   # the reason reading or changing a crontab was refused
 │   │   ├── cron_schedule.rs  # validating cron schedules, describing them, the next runs
@@ -200,7 +201,7 @@ servmgrbox/
 │   │   ├── security_failure.rs # the reason the automatic updates were not changed
 │   │   ├── disk.rs           # disk usage: measuring a folder, deleted files still held, containers
 │   │   ├── file_systems.rs   # file systems, each told once; shared with the overview
-│   │   ├── long_session.rs   # the own SSH sessions of terminals and logs
+│   │   ├── long_session.rs   # the open terminals and logs: their list, threads and connections
 │   │   ├── terminal.rs       # terminals: input and output, what is running in one
 │   │   ├── terminal_failure.rs # why a terminal did not open
 │   │   ├── log_stream.rs     # following a log

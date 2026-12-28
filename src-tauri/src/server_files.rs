@@ -5,6 +5,7 @@
 //! UTF-8 паникует; здесь первое отклоняется, а второе становится ошибкой.
 
 use crate::server_path::{is_plain_name, ServerPath};
+use serde::Serialize;
 use ssh2::{Error, ErrorCode, File, FileStat, OpenFlags, OpenType, RenameFlags, Sftp};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -14,6 +15,41 @@ use std::path::PathBuf;
 pub(crate) const UNSUPPORTED_NAME: ErrorCode = ErrorCode::Session(-34);
 /// Код, которым libssh2 сообщает о конце каталога (`LIBSSH2_ERROR_FILE`).
 const END_OF_FOLDER: ErrorCode = ErrorCode::Session(-16);
+
+/// Ответ SFTP «нет такого файла».
+const NO_SUCH_FILE: ErrorCode = ErrorCode::SFTP(2);
+/// Ответ SFTP «нет такого пути»: его дают серверы новее третьей версии протокола.
+const NO_SUCH_PATH: ErrorCode = ErrorCode::SFTP(10);
+
+/// Говорит ли код ответа, что по пути ничего нет. Любой другой отказ не значит,
+/// что путь свободен.
+pub(crate) fn is_missing(code: ErrorCode) -> bool {
+    matches!(code, NO_SUCH_FILE | NO_SUCH_PATH)
+}
+
+/// Вид записи по её собственным свойствам: ссылка остаётся ссылкой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    /// Сокет, канал, устройство.
+    Other,
+}
+
+impl EntryKind {
+    /// Вид записи по режиму из ответа SFTP. Запись без режима считается файлом:
+    /// так её хотя бы можно попробовать открыть.
+    pub(crate) fn of(stat: &FileStat) -> Self {
+        match stat.perm.map(|perm| perm & 0o170000) {
+            Some(0o040000) => Self::Directory,
+            Some(0o120000) => Self::Symlink,
+            Some(0o100000) | None => Self::File,
+            Some(_) => Self::Other,
+        }
+    }
+}
 
 /// Канал SFTP одного соединения.
 pub(crate) struct ServerFiles(Sftp);
