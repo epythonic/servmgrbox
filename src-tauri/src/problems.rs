@@ -21,8 +21,9 @@ use crate::package_manager;
 use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{detect_capabilities, SshClient};
-use crate::storage::Store;
 use crate::AppError;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -44,13 +45,8 @@ const UPDATES_PATIENCE: Duration = Duration::from_secs(25);
 const DISK_PATIENCE: u8 = 1;
 
 /// Читает одну часть признаков.
-pub(crate) fn read(
-    store: &Store,
-    server_id: &str,
-    part: ProblemPart,
-    operation_id: Option<&str>,
-) -> Result<ProblemSignals, AppError> {
-    crate::ssh::with_client(store, server_id, operation_id, |client, _| match part {
+pub(crate) fn read(call: &ServerCall, part: ProblemPart) -> Result<ProblemSignals, AppError> {
+    crate::ssh::with_client(call, |client, _| match part {
         ProblemPart::System => system(client).map(ProblemSignals::System),
         ProblemPart::Containers => containers(client).map(ProblemSignals::Containers),
         ProblemPart::Updates => updates(client).map(ProblemSignals::Updates),
@@ -64,8 +60,11 @@ fn system(client: &mut SshClient) -> Result<SystemSignals, AppError> {
         "mark={mark}\n{SIGNALS_SCRIPT}\n{}\nprintf '%s end\\n' \"$mark\"\n",
         file_systems::script(DISK_PATIENCE, false)
     );
-    let output =
-        client.exec_posix_script_bounded_with_timeout(&script, &[], SIGNALS_LIMIT, PATIENCE)?;
+    let output = client.read_script(
+        &script,
+        &[],
+        Limits::of_output(SIGNALS_LIMIT).with_silence(PATIENCE),
+    )?;
     parse_system(&output, &mark)
 }
 
@@ -178,11 +177,10 @@ fn updates(client: &mut SshClient) -> Result<UpdateSignals, AppError> {
         UPDATES_SCRIPT,
     ]
     .join("\n");
-    let output = client.exec_posix_script_bounded_with_timeout(
+    let output = client.read_script(
         &script,
         &[&mark],
-        UPDATES_LIMIT,
-        UPDATES_PATIENCE,
+        Limits::of_output(UPDATES_LIMIT).with_silence(UPDATES_PATIENCE),
     )?;
     parse_updates(&output, &mark)
 }

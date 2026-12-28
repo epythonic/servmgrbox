@@ -12,9 +12,10 @@ use crate::file_systems;
 use crate::file_systems::FileSystemKind;
 use crate::memory_load::{parse_load_averages, MemoryTable};
 use crate::script_output::{new_mark, sections};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::ServerCapabilities;
 use crate::ssh::{command_error, detect_capabilities, with_client};
-use crate::storage::Store;
 use crate::AppError;
 use chrono::Utc;
 use std::collections::HashMap;
@@ -32,13 +33,8 @@ const DISK_PATIENCE: u8 = 1;
 
 /// Подключается к серверу и выясняет, что на нём есть. Ответ запоминается у
 /// соединения, поэтому остальные разделы возможности заново не выясняют.
-pub fn connect(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ServerConnection, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        client.check_cancelled()?;
+pub fn connect(call: &ServerCall) -> Result<ServerConnection, AppError> {
+    with_client(call, |client, profile| {
         let capabilities = detect_capabilities(client)?;
         Ok(ServerConnection {
             server_id: profile.id.clone(),
@@ -52,17 +48,13 @@ pub fn connect(
 /// требует root. Система и архитектура берутся из возможностей, которые
 /// соединение уже знает или выяснит тут же. Код выхода скрипта не важен;
 /// ошибка — только если он не напечатал ни одного раздела.
-pub fn overview(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ServerOverview, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
+pub fn overview(call: &ServerCall) -> Result<ServerOverview, AppError> {
+    with_client(call, |client, profile| {
         let capabilities = detect_capabilities(client)?;
         let mark = new_mark();
         let disks = file_systems::script(DISK_PATIENCE, true);
         let script = format!("mark={mark}\n{SCRIPT}\n{disks}");
-        let output = client.exec_posix_survey(&script, OUTPUT_LIMIT)?;
+        let output = client.survey(&script, Limits::of_output(OUTPUT_LIMIT))?;
         let parts = sections(&output.stdout, &mark);
         if parts.is_empty() {
             return Err(command_error(&output).into());
@@ -458,7 +450,7 @@ mod live_tests {
     fn live_connecting_tells_what_the_server_has() {
         let _turn = firewall_server_turn();
         let (alpine, alpine_id) = fw_server();
-        let connection = super::connect(&alpine.store, &alpine_id, None).unwrap();
+        let connection = super::connect(&ServerCall::new(&alpine.store, &alpine_id)).unwrap();
         assert_eq!(connection.server_id, alpine_id);
         let capabilities = connection.capabilities;
         assert!(
@@ -477,7 +469,7 @@ mod live_tests {
         assert!(!capabilities.systemd);
 
         let (debian, debian_id, _systemd_turn) = systemd_server();
-        let capabilities = super::connect(&debian.store, &debian_id, None)
+        let capabilities = super::connect(&ServerCall::new(&debian.store, &debian_id))
             .unwrap()
             .capabilities;
         assert!(
@@ -500,7 +492,7 @@ mod live_tests {
     fn live_the_overview_is_complete() {
         let _turn = firewall_server_turn();
         let (live, id) = fw_server();
-        let overview = overview(&live.store, &id, None).unwrap();
+        let overview = overview(&ServerCall::new(&live.store, &id)).unwrap();
         let mut root = root_client();
         assert_eq!(overview.server_id, id);
         assert_eq!(overview.hostname, Some(sh(&mut root, "hostname")));
@@ -531,7 +523,7 @@ mod live_tests {
 
         // Счётчики процессора растут от чтения к чтению: по их разнице экран
         // считает загрузку за свой период.
-        let later = super::overview(&live.store, &id, None)
+        let later = super::overview(&ServerCall::new(&live.store, &id))
             .unwrap()
             .cpu
             .ticks
@@ -540,7 +532,7 @@ mod live_tests {
 
         // На Debian с GNU coreutils тот же скрипт даёт те же сведения.
         let (debian, debian_id, _systemd_turn) = systemd_server();
-        let overview = super::overview(&debian.store, &debian_id, None).unwrap();
+        let overview = super::overview(&ServerCall::new(&debian.store, &debian_id)).unwrap();
         assert!(overview.hostname.is_some() && overview.kernel.is_some());
         assert!(
             overview

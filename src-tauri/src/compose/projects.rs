@@ -10,6 +10,7 @@ use crate::container_items::Container;
 use crate::container_items::{json_text, parse_containers, read_items, records, ITEM_LIMIT};
 use crate::container_runtime::find;
 use crate::models::ServerProfile;
+use crate::server_call::ServerCall;
 use crate::ssh::{with_client, ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
@@ -164,15 +165,11 @@ pub(super) fn read_project(
 }
 
 /// Запущенные проекты сервера с состоянием служб и программа Compose.
-pub fn list_projects(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ComposeList, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
+pub fn list_projects(call: &ServerCall) -> Result<ComposeList, AppError> {
+    with_client(call, |client, profile| {
         let runtime = runtime_of(client)?;
-        let (projects, truncated) = read_projects(client, profile, store, &runtime)?;
-        let program = find_program(client, profile, store, &runtime)?;
+        let (projects, truncated) = read_projects(client, profile, &call.store, &runtime)?;
+        let program = find_program(client, profile, &call.store, &runtime)?;
         Ok(ComposeList {
             program: program.map(|program| program.call().to_string()),
             by_name: program.is_some_and(|program| program.works_by_name()),

@@ -12,7 +12,8 @@ use super::host_key::REVOKED;
 use super::operations::{Cancellation, Operation};
 use super::{set_patience, SshClient};
 use crate::models::ServerProfile;
-use crate::storage::Store;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::AppError;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -463,7 +464,7 @@ impl Pooled for SshClient {
         // Без своего срока мёртвая связь, например после сна, держала бы экран
         // столько, сколько терпят обычную команду.
         set_patience(&self.session, PROBE_PATIENCE);
-        let answer = self.exec_bounded_with_timeout(":", 1024, PROBE_PATIENCE);
+        let answer = self.exec_within(":", Limits::of_output(1024).with_silence(PROBE_PATIENCE));
         set_patience(&self.session, COMMAND_TIMEOUT);
         self.clear_cancellation();
         match answer {
@@ -482,12 +483,14 @@ impl Pooled for SshClient {
 }
 
 impl SshClient {
-    /// Выполняет работу операции, отмену которой могут попросить.
+    /// Выполняет работу операции, отмену которой могут попросить. Отменённая до
+    /// начала не начинается вовсе.
     fn perform<T>(
         &mut self,
         cancellation: &Cancellation,
         work: impl FnOnce(&mut Self) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
+        cancellation.check()?;
         self.set_cancellation(cancellation.clone());
         self.take_committed();
         let result = work(self);
@@ -514,77 +517,57 @@ fn settle<T>(
 
 /// Выполняет чтение или короткое действие на соединении экранов.
 pub(crate) fn with_client<T>(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
+    call: &ServerCall,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    with_connection(store, server_id, ConnectionUse::Screens, operation_id, work)
+    with_connection(call, ConnectionUse::Screens, work)
 }
 
 /// Выполняет долгую работу на отдельном соединении сервера: пока она идёт,
 /// экраны того же сервера продолжают читать и действовать. Две долгие команды
 /// одного сервера ждут друг друга.
 pub(crate) fn with_long_work_client<T>(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
+    call: &ServerCall,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    with_connection(
-        store,
-        server_id,
-        ConnectionUse::LongWork,
-        operation_id,
-        work,
-    )
+    with_connection(call, ConnectionUse::LongWork, work)
 }
 
 /// Выполняет команду, которую написал пользователь, на её собственном
 /// соединении: срока у неё нет.
 pub(crate) fn with_command_client<T>(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
+    call: &ServerCall,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    with_connection(
-        store,
-        server_id,
-        ConnectionUse::Commands,
-        operation_id,
-        work,
-    )
+    with_connection(call, ConnectionUse::Commands, work)
 }
 
 /// Выполняет работу операции на соединении сервера для этого назначения.
 /// Отменённая операция отвечает `AppError::CANCELLED`, если не начала замену на
 /// сервере.
 fn with_connection<T>(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     purpose: ConnectionUse,
-    operation_id: Option<&str>,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    let profile = store.get_server(server_id)?;
-    let operation = Operation::begin(operation_id);
+    let profile = call.store.get_server(&call.server_id)?;
+    let operation = Operation::begin(call.operation_id.as_deref());
     let cancellation = operation.cancellation();
     let place = Place {
-        server_id,
+        server_id: &call.server_id,
         purpose,
         profile_key: &profile_key(&profile),
     };
     let result = CONNECTIONS.run(
         place,
         cancellation,
-        || SshClient::connect_with_cancellation(&profile, cancellation, store),
+        || SshClient::connect_with_cancellation(&profile, cancellation, &call.store),
         |client| client.perform(cancellation, |client| work(client, &profile)),
     );
     if result.is_ok() {
         // Время последнего соединения — только подпись в списке серверов: из-за
         // него удавшаяся работа не становится неудачной.
-        let _ = store.mark_connected(server_id);
+        let _ = call.store.mark_connected(&call.server_id);
     }
     result
 }

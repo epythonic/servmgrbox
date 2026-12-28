@@ -141,6 +141,7 @@ servmgrbox/
 │   │   ├── ssh/              # the way to a server, its key, the login, the pool, running commands
 │   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
+│   │   ├── server_call.rs    # whom a section addresses: the server and the operation that waits
 │   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
 │   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
 │   │   ├── local_path.rs     # the home folder in a path of this computer

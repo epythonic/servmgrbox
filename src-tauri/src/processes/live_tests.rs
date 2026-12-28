@@ -5,6 +5,7 @@ use super::*;
 use crate::app_error::Refusal;
 use crate::processes::{ProcessInfo, ProcessState};
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
 use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
 use crate::AppError;
@@ -24,7 +25,7 @@ fn started(client: &mut SshClient, command: &str) -> u32 {
 
 /// Процесс с этим номером таким, каким его видит root.
 fn target(live: &Live, id: &str, pid: u32) -> Target {
-    let list = list(&live.store, id, false, None).unwrap();
+    let list = list(&ServerCall::new(&live.store, id), false).unwrap();
     Target {
         pid,
         started_ticks: at(&list, pid)
@@ -50,7 +51,7 @@ fn live_the_load_is_the_current_one() {
     let busy = started(&mut root, "sh -c 'sleep 6; while :; do :; done'");
     std::thread::sleep(Duration::from_secs(8));
     let (live, id) = fw_server();
-    let list = list(&live.store, &id, true, None).unwrap();
+    let list = list(&ServerCall::new(&live.store, &id), true).unwrap();
     sh(&mut root, &format!("kill {busy}"));
     let process = at(&list, busy).unwrap();
     let ticks = process.cpu_ticks - process.earlier_cpu_ticks.unwrap();
@@ -67,8 +68,8 @@ fn live_the_load_is_the_current_one() {
 #[ignore = "needs the SSH test servers"]
 fn live_the_list_is_whole_and_knows_its_own_way() {
     let check = |live: &Live, id: &str| {
-        let list = list(&live.store, id, false, None).unwrap();
-        let count = with_client(&live.store, id, None, |client, _| {
+        let list = list(&ServerCall::new(&live.store, id), false).unwrap();
+        let count = with_client(&ServerCall::new(&live.store, id), |client, _| {
             client.exec_ok("ls -d /proc/[0-9]* | wc -l")
         })
         .unwrap();
@@ -121,7 +122,7 @@ fn live_a_signal_is_sent_with_the_needed_rights() {
             )
             .unwrap();
             assert_ne!(answer, SignalOutcome::Running, "{user}");
-            let left = list(&watcher.store, &id, false, None).unwrap();
+            let left = list(&ServerCall::new(&watcher.store, &id), false).unwrap();
             assert!(
                 at(&left, pid).is_none_or(|one| one.state == ProcessState::Zombie),
                 "{user}"
@@ -152,7 +153,7 @@ fn live_a_signal_is_refused_when_it_must_not_be_sent() {
     let (live, id) = fw_server();
     let other = started(&mut root, "sleep 300");
     let refused = |target: Target, accepted: bool| {
-        let error = signal(&live.store, &id, target, true, accepted, None).unwrap_err();
+        let error = signal(&ServerCall::new(&live.store, &id), target, true, accepted).unwrap_err();
         reason(&error)
     };
     let taken = Target {
@@ -167,7 +168,7 @@ fn live_a_signal_is_refused_when_it_must_not_be_sent() {
     assert_eq!(refused(missing, true), ProcessReason::Gone);
     let init = target(&live, &id, 1);
     assert_eq!(refused(init, true), ProcessReason::Init);
-    let list = list(&live.store, &id, false, None).unwrap();
+    let list = list(&ServerCall::new(&live.store, &id), false).unwrap();
     let guard = list
         .processes
         .iter()
@@ -197,10 +198,10 @@ fn live_a_deaf_process_is_told_to_be_running() {
     std::thread::sleep(Duration::from_millis(300));
     let deaf = target(&live, &id, deaf);
     let since = Instant::now();
-    let asked = signal(&live.store, &id, deaf, false, false, None).unwrap();
+    let asked = signal(&ServerCall::new(&live.store, &id), deaf, false, false).unwrap();
     assert_eq!(asked, SignalOutcome::Running);
     assert!(since.elapsed() < Duration::from_secs(8));
-    let forced = signal(&live.store, &id, deaf, true, false, None).unwrap();
+    let forced = signal(&ServerCall::new(&live.store, &id), deaf, true, false).unwrap();
     assert_ne!(forced, SignalOutcome::Running);
 }
 
@@ -209,20 +210,25 @@ fn live_a_deaf_process_is_told_to_be_running() {
 #[ignore = "needs the SSH test servers"]
 fn live_a_service_process_names_its_unit() {
     let (live, id, _turn) = systemd_server();
-    let list = list(&live.store, &id, false, None).unwrap();
+    let list = list(&ServerCall::new(&live.store, &id), false).unwrap();
     let journal = list
         .processes
         .iter()
         .find(|one| one.name == "systemd-journald")
         .expect("the name is not cut");
-    let details = read(&live.store, &id, journal.pid, journal.started_ticks, None).unwrap();
+    let details = read(
+        &ServerCall::new(&live.store, &id),
+        journal.pid,
+        journal.started_ticks,
+    )
+    .unwrap();
     let unit = details.unit.unwrap();
     assert_eq!(
         (unit.name.as_str(), unit.user),
         ("systemd-journald.service", false)
     );
     assert!(details.command.unwrap().contains("systemd-journald"));
-    let gone = read(&live.store, &id, journal.pid, 1, None).unwrap_err();
+    let gone = read(&ServerCall::new(&live.store, &id), journal.pid, 1).unwrap_err();
     assert_eq!(reason(&gone), ProcessReason::Gone);
 }
 
@@ -240,7 +246,7 @@ fn live_ending_the_own_connection_is_not_called_a_refusal() {
         "password": "servmgrbox123", "sudoPassword": "servmgrbox123",
     }));
     let id = crate::storage::tests::save(&live.store, &draft).id;
-    let before = list(&live.store, &id, false, None).unwrap();
+    let before = list(&ServerCall::new(&live.store, &id), false).unwrap();
     let guard = before
         .processes
         .iter()
@@ -250,9 +256,9 @@ fn live_ending_the_own_connection_is_not_called_a_refusal() {
         pid: guard.pid,
         started_ticks: guard.started_ticks,
     };
-    let error = signal(&live.store, &id, target, false, true, None).unwrap_err();
+    let error = signal(&ServerCall::new(&live.store, &id), target, false, true).unwrap_err();
     assert_eq!(ProcessFailure::of(&error), None, "{error}");
-    let after = list(&live.store, &id, false, None).unwrap();
+    let after = list(&ServerCall::new(&live.store, &id), false).unwrap();
     assert!(after
         .processes
         .iter()

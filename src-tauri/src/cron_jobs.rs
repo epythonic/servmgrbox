@@ -11,8 +11,9 @@ use crate::app_error::Refusal;
 use crate::cron_failure::{CronFailure, CronReason};
 use crate::cron_schedule::{CronKind, CronTiming};
 use crate::script_output::new_mark;
+use crate::server_call::ServerCall;
 use crate::ssh::with_client;
-use crate::storage::Store;
+use crate::ssh::Limits;
 use crate::AppError;
 use crontab::{apply, check_schedule, job_line, user_jobs, Change};
 use install::{change_user_crontab, read_user_crontab};
@@ -23,12 +24,8 @@ use listing::{parse_listing, LISTING_LIMIT_BYTES, LISTING_SCRIPT};
 ///
 /// Crontab, который сервер не отдал, списку не мешает: причина стоит рядом с
 /// системными задачами. Обрыв связи — ошибка всего чтения.
-pub(crate) fn list(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<CronList, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
+pub(crate) fn list(call: &ServerCall) -> Result<CronList, AppError> {
+    with_client(call, |client, profile| {
         let (crontab, user_failure) = match read_user_crontab(client) {
             Ok(crontab) => (crontab.unwrap_or_default(), None),
             Err(error) => match CronFailure::of(&error) {
@@ -37,10 +34,10 @@ pub(crate) fn list(
             },
         };
         let mark = new_mark();
-        let output = client.exec_posix_script_bounded(
+        let output = client.read_script(
             LISTING_SCRIPT,
             &[&mark, "files"],
-            LISTING_LIMIT_BYTES,
+            Limits::of_output(LISTING_LIMIT_BYTES),
         )?;
         let server = parse_listing(&output, &mark);
         let mut jobs = user_jobs(&crontab)
@@ -100,12 +97,7 @@ fn require_user_job(id: &str) -> Result<(), AppError> {
 /// Меняется только crontab подключённого пользователя. Остальные строки
 /// остаются прежними; если задачу или crontab изменили на сервере, ничего не
 /// записывается, и ответ говорит об этом.
-pub(crate) fn save(
-    store: &Store,
-    server_id: &str,
-    input: &CronJobInput,
-    operation_id: Option<&str>,
-) -> Result<CronWriteResult, AppError> {
+pub(crate) fn save(call: &ServerCall, input: &CronJobInput) -> Result<CronWriteResult, AppError> {
     // Края команды `job_line` обрезает, поэтому и проверяется она без них: при
     // вставке из буфера перевод строки в конце — обычное дело.
     let command = input.command.trim();
@@ -116,10 +108,13 @@ pub(crate) fn save(
         require_user_job(id)?;
     }
     let line = job_line(&input.schedule, &input.command, input.enabled);
-    with_client(store, server_id, operation_id, |client, _| {
+    with_client(call, |client, _| {
         let mark = new_mark();
-        let output =
-            client.exec_posix_script_bounded(LISTING_SCRIPT, &[&mark], LISTING_LIMIT_BYTES)?;
+        let output = client.read_script(
+            LISTING_SCRIPT,
+            &[&mark],
+            Limits::of_output(LISTING_LIMIT_BYTES),
+        )?;
         let kind = parse_listing(&output, &mark).kind;
         change_user_crontab(client, &|current| {
             check_schedule(current, input.id.as_deref(), &input.schedule, kind)?;
@@ -134,14 +129,12 @@ pub(crate) fn save(
 
 /// Удаляет, включает или отключает задачу пользователя.
 pub(crate) fn run_action(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     id: &str,
     action: CronAction,
-    operation_id: Option<&str>,
 ) -> Result<CronWriteResult, AppError> {
     require_user_job(id)?;
-    with_client(store, server_id, operation_id, |client, _| {
+    with_client(call, |client, _| {
         change_user_crontab(client, &|current| {
             let change = match action {
                 CronAction::Delete => Change::Delete { id },
@@ -307,12 +300,14 @@ mod live_tests {
             command: command.to_string(),
             enabled: true,
         };
-        let save = |input: &CronJobInput| super::save(&live.store, &server.id, input, None);
+        let save =
+            |input: &CronJobInput| super::save(&ServerCall::new(&live.store, &server.id), input);
         let refusal =
             |input: &CronJobInput| CronFailure::of(&save(input).unwrap_err()).cloned().unwrap();
-        let act = |id: &str, action| run_action(&live.store, &server.id, id, action, None);
+        let act =
+            |id: &str, action| run_action(&ServerCall::new(&live.store, &server.id), id, action);
         let list = || {
-            list(&live.store, &server.id, None)
+            list(&ServerCall::new(&live.store, &server.id))
                 .unwrap()
                 .jobs
                 .into_iter()
@@ -368,11 +363,14 @@ mod live_tests {
         let live = crate::ssh::live_tests::Live::new();
         let server = live.trusted_server(2224);
         let jobs = || {
-            let mut jobs = list(&live.store, &server.id, None).unwrap().jobs;
+            let mut jobs = list(&ServerCall::new(&live.store, &server.id))
+                .unwrap()
+                .jobs;
             jobs.retain(|job| job.origin == CronOrigin::User);
             jobs
         };
-        let act = |id: &str, action| run_action(&live.store, &server.id, id, action, None);
+        let act =
+            |id: &str, action| run_action(&ServerCall::new(&live.store, &server.id), id, action);
 
         let seen = jobs();
         assert_eq!(seen.len(), 2);
@@ -397,7 +395,7 @@ mod live_tests {
             enabled: true,
         };
         assert_eq!(
-            save(&live.store, &server.id, &edited, None),
+            save(&ServerCall::new(&live.store, &server.id), &edited),
             Ok(CronWriteResult::Done)
         );
         assert_eq!(
@@ -419,7 +417,7 @@ mod live_tests {
         sh(&mut root, "printf '#!/bin/sh\\ncase $1 in -l) echo \"crontab: must be suid\" >&2; exit 1;; esac\\nexec /usr/bin/crontab \"$@\"\\n' > /usr/local/sbin/crontab; chmod 755 /usr/local/sbin/crontab; echo '1 2 * * * root /sys   tem' > /etc/cron.d/sbx-test");
         let live = crate::ssh::live_tests::Live::new();
         let server = live.trusted_server(2224);
-        let seen = list(&live.store, &server.id, None);
+        let seen = list(&ServerCall::new(&live.store, &server.id));
         sh(&mut root, "rm /usr/local/sbin/crontab /etc/cron.d/sbx-test");
         let seen = seen.unwrap();
         let failure = seen.user_failure.unwrap();

@@ -16,6 +16,7 @@ use crate::remote_write::{
     replace_file, sha256_hex, write_failure, Expected, Links, NewFileMode, Remote as _,
     ReplaceOutcome, SshRemote, Verify,
 };
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::AppError;
 
@@ -175,7 +176,8 @@ fn remove_key(
 /// которыми запись не удалась.
 fn explain(client: &mut SshClient, path: &str, size: usize, detail: String) -> AppError {
     let size = size.to_string();
-    let Ok(answer) = client.exec_posix_script_bounded(PROBE_SCRIPT, &[path, &size], PROBE_LIMIT)
+    let Ok(answer) =
+        client.read_script(PROBE_SCRIPT, &[path, &size], Limits::of_output(PROBE_LIMIT))
     else {
         return detail.into();
     };

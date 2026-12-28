@@ -1,37 +1,26 @@
 //! Обновления безопасности.
 
-use crate::app_state::AppState;
 use crate::security::{AutoUpdatesOutcome, OutdatedPrograms, SecurityState};
+use crate::server_call::ServerCall;
 use crate::{security, AppError};
-use tauri::State;
 
 /// Какие исправления безопасности ждут и ставятся ли они сами.
 #[tauri::command]
-pub(crate) fn get_security_state(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<SecurityState, AppError> {
-    security::state(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn get_security_state(call: ServerCall) -> Result<SecurityState, AppError> {
+    security::state(&call)
 }
 
 /// Какие программы работают с файлами, которые уже заменены обновлением.
 #[tauri::command]
-pub(crate) fn get_outdated_programs(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<OutdatedPrograms, AppError> {
-    security::outdated(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn get_outdated_programs(call: ServerCall) -> Result<OutdatedPrograms, AppError> {
+    security::outdated(&call)
 }
 
 /// Включает или выключает автоматические обновления. Нужен root.
 #[tauri::command]
 pub(crate) fn set_auto_updates(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     enabled: bool,
-    operation_id: Option<String>,
 ) -> Result<AutoUpdatesOutcome, AppError> {
-    security::set_auto_updates(&state.store, &server_id, enabled, operation_id.as_deref())
+    security::set_auto_updates(&call, enabled)
 }

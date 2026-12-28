@@ -11,9 +11,10 @@ use crate::models::ServerProfile;
 use crate::process_group::ContainerEngine;
 use crate::process_group::{container_of, unit_of};
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::execute_privileged_posix_script_bounded;
+use crate::sudo::read_root_script;
 use crate::AppError;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -38,11 +39,10 @@ fn whole(output: &str, mark: &str) -> Result<(), AppError> {
 /// Ничего не меняет, root не нужен. `patience` — сколько ждать вывода.
 pub(crate) fn read(client: &mut SshClient, patience: Duration) -> Result<SocketList, AppError> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded_with_timeout(
+    let output = client.read_script(
         &format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}"),
         &[&mark],
-        OUTPUT_LIMIT,
-        patience,
+        Limits::of_output(OUTPUT_LIMIT).with_silence(patience),
     )?;
     whole(&output, &mark)?;
     Ok(list(&output, &mark))
@@ -80,13 +80,13 @@ fn as_root(
     script: &str,
 ) -> Result<(String, String), AppError> {
     let mark = new_mark();
-    let output = execute_privileged_posix_script_bounded(
+    let output = read_root_script(
         client,
         profile,
         store,
         script,
         &[&mark],
-        OUTPUT_LIMIT,
+        Limits::of_output(OUTPUT_LIMIT),
     )?;
     whole(&output, &mark)?;
     Ok((output, mark))

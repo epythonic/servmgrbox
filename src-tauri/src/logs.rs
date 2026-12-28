@@ -14,9 +14,10 @@ use crate::container_runtime;
 use crate::journal_access;
 use crate::log_failure::{LogFailure, LogReason};
 use crate::models::ServerProfile;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, ContainerRuntime, SshClient,
-    COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::sudo::{self, RootAccess};
@@ -197,7 +198,8 @@ fn locate(
         Found::parse(&answer)
             .ok_or_else(|| AppError::from(LogFailure::new(LogReason::NotStarted, &answer)))
     };
-    let found = read(client.exec_posix_script_bounded(&script, arguments, SOURCE_LIMIT_BYTES)?)?;
+    let found =
+        read(client.read_script(&script, arguments, Limits::of_output(SOURCE_LIMIT_BYTES))?)?;
     if !found.is_better_as_root() {
         return Ok((found, None, None));
     }
@@ -205,13 +207,13 @@ fn locate(
         Ok(root) => root,
         Err(gap) => return Ok((found, None, Some(LogFailure::without_root(gap)))),
     };
-    let found = read(sudo::execute_privileged_posix_script_bounded(
+    let found = read(sudo::read_root_script(
         client,
         profile,
         store,
         &script,
         arguments,
-        SOURCE_LIMIT_BYTES,
+        Limits::of_output(SOURCE_LIMIT_BYTES),
     )?)?;
     Ok((found, Some(root), None))
 }
@@ -328,8 +330,7 @@ fn container_state(
             store,
             runtime,
             &command,
-            Some(SOURCE_LIMIT_BYTES),
-            COMMAND_TIMEOUT,
+            Limits::of_output(SOURCE_LIMIT_BYTES),
         )
     };
     let state = ask(format!(
@@ -430,8 +431,7 @@ fn container_file(
         store,
         &runtime,
         &inside("", SOURCE_SCRIPT, &["file", path]),
-        Some(SOURCE_LIMIT_BYTES),
-        COMMAND_TIMEOUT,
+        Limits::of_output(SOURCE_LIMIT_BYTES),
     )?;
     match Found::parse(&answer.stdout) {
         Some(Found::Readable(_)) => {}
@@ -454,25 +454,25 @@ fn container_file(
 
 /// Файлы журналов из `/var/log`, свежие первыми. Читается от root, если он
 /// доступен: иначе закрытые папки не видны. Отказ — папки нет.
-pub fn log_files(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<LogFiles, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        let list = client.exec_posix_script_bounded(FILES_SCRIPT, &[FILE_COUNT], FILES_LIMIT_BYTES);
-        let files = parse_files(&list?);
-        let closed = files.closed_folders || files.files.iter().any(|file| !file.readable);
-        if !closed || sudo::root_gap(client, profile, store)?.is_some() {
-            return Ok(files);
-        }
-        sudo::execute_privileged_posix_script_bounded(
-            client,
-            profile,
-            store,
+pub fn log_files(call: &ServerCall) -> Result<LogFiles, AppError> {
+    with_client(call, |client, profile| {
+        let list = client.read_script(
             FILES_SCRIPT,
             &[FILE_COUNT],
-            FILES_LIMIT_BYTES,
+            Limits::of_output(FILES_LIMIT_BYTES),
+        );
+        let files = parse_files(&list?);
+        let closed = files.closed_folders || files.files.iter().any(|file| !file.readable);
+        if !closed || sudo::root_gap(client, profile, &call.store)?.is_some() {
+            return Ok(files);
+        }
+        sudo::read_root_script(
+            client,
+            profile,
+            &call.store,
+            FILES_SCRIPT,
+            &[FILE_COUNT],
+            Limits::of_output(FILES_LIMIT_BYTES),
         )
         .map(|list| parse_files(&list))
     })

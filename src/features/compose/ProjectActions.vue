@@ -38,7 +38,7 @@ function isOwn(action: ComposeAction): action is ProjectAction {
   <div class="actions" role="toolbar" :aria-label="t('compose.actions.project', { name })" data-compose="actions">
     <AppButton v-for="action in actions.filter(isOwn)" :key="action" :variant="action === 'up' ? 'primary' : 'plain'" :icon="action === 'up' && !started ? 'play' : icons[action]" :disabled="acting" :data-compose-action="action" @click="emit('run', action)">{{ labelOf(action) }}</AppButton>
     <AppButton v-if="started && canLog" icon="logs" data-compose="open-logs" @click="emit('logs')">{{ t("compose.actions.logs") }}</AppButton>
-    <AppButton v-if="started" icon="docker" data-compose="open-containers" @click="emit('containers')">{{ t("compose.actions.containers") }}</AppButton>
+    <AppButton v-if="started" icon="container" data-compose="open-containers" @click="emit('containers')">{{ t("compose.actions.containers") }}</AppButton>
   </div>
 </template>
 

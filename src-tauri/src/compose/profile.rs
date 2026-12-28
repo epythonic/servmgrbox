@@ -6,8 +6,9 @@ use crate::compose::{ComposeChanges, ComposeDefinition, ComposeProfile, ComposeT
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::{compose_command, ComposeProgram};
 use crate::container_runtime;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{with_client, COMMAND_TIMEOUT};
-use crate::storage::Store;
 use crate::AppError;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -23,14 +24,9 @@ const YAML_LIMIT_EVENTS: usize = 250_000;
 /// Сведения о проекте: службы из файлов и что изменит применение. Ничего не
 /// меняет. Проект, файлы которого программа не приняла, — отказ с её
 /// сообщением; его службы остаются видны в списке.
-pub fn read_profile(
-    store: &Store,
-    server_id: &str,
-    target: &ComposeTarget,
-    operation_id: Option<&str>,
-) -> Result<ComposeProfile, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
+pub fn read_profile(call: &ServerCall, target: &ComposeTarget) -> Result<ComposeProfile, AppError> {
+    with_client(call, |client, profile| {
+        let mut session = Session::open(client, profile, &call.store)?;
         let found = session.find(target)?;
         let prepared = session.prepare(&found)?;
         let running = found.running.as_ref();
@@ -105,7 +101,7 @@ fn current_images(
         &session.runtime,
         IMAGES_SCRIPT,
         &arguments,
-        IMAGES_LIMIT_BYTES,
+        Limits::of_output(IMAGES_LIMIT_BYTES),
     )?;
     Ok(names
         .into_iter()

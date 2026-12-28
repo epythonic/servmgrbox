@@ -14,6 +14,8 @@ use crate::container_usage;
 use crate::models::ServerProfile;
 use crate::package_manager;
 use crate::script_output::{new_mark, sections};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{
     command_error, with_long_work_client, ContainerRuntime, ExecOutput, SshClient,
     LONG_COMMAND_TIMEOUT,
@@ -43,13 +45,9 @@ fn script(body: &str) -> String {
 ///
 /// `docker system df` на большом сервере медленный, поэтому чтение идёт по второму
 /// соединению.
-pub(crate) fn sizes(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<CleanupSizes, AppError> {
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let gap = root_gap(client, profile, store)?;
+pub(crate) fn sizes(call: &ServerCall) -> Result<CleanupSizes, AppError> {
+    with_long_work_client(call, |client, profile| {
+        let gap = root_gap(client, profile, &call.store)?;
         let mut found = CleanupSizes {
             gap: None,
             journal_bytes: None,
@@ -67,7 +65,7 @@ pub(crate) fn sizes(
                 let output = run_root_script(
                     client,
                     profile,
-                    store,
+                    &call.store,
                     &script(SIZES_SCRIPT),
                     &[&mark],
                     LONG_COMMAND_TIMEOUT,
@@ -81,7 +79,7 @@ pub(crate) fn sizes(
             // Без root программа не ответит, а ошибка sudo скрыла бы остальное.
             Ok(runtime) if runtime.as_root && rootless => found.containers_closed = true,
             Ok(runtime) => {
-                found.containers = Some(leftovers(client, profile, store, &runtime)?);
+                found.containers = Some(leftovers(client, profile, &call.store, &runtime)?);
             }
             Err(detail) => found.containers_detail = detail,
         }
@@ -142,8 +140,7 @@ fn ask(
         store,
         runtime,
         &format!("{} {words}", runtime.program),
-        Some(CONTAINERS_LIMIT),
-        LONG_COMMAND_TIMEOUT,
+        Limits::of_output(CONTAINERS_LIMIT).with_silence(LONG_COMMAND_TIMEOUT),
     )
 }
 
@@ -174,16 +171,11 @@ fn nameless_images(
 }
 
 /// Выполняет очистку один раз и измеряет, что она освободила.
-pub(crate) fn run(
-    store: &Store,
-    server_id: &str,
-    job: &CleanupJob,
-    operation_id: Option<&str>,
-) -> Result<CleanupOutcome, AppError> {
+pub(crate) fn run(call: &ServerCall, job: &CleanupJob) -> Result<CleanupOutcome, AppError> {
     let (kind, keep) = match job {
         CleanupJob::Containers => {
-            return with_long_work_client(store, server_id, operation_id, |client, profile| {
-                clean_containers(client, profile, store)
+            return with_long_work_client(call, |client, profile| {
+                clean_containers(client, profile, &call.store)
             });
         }
         CleanupJob::Journal { keep_megabytes } if !KEEP_MEGABYTES.contains(keep_megabytes) => {
@@ -192,8 +184,8 @@ pub(crate) fn run(
         CleanupJob::Journal { keep_megabytes } => ("journal", keep_megabytes.to_string()),
         CleanupJob::Packages => ("packages", String::new()),
     };
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        if let Some(gap) = root_gap(client, profile, store)? {
+    with_long_work_client(call, |client, profile| {
+        if let Some(gap) = root_gap(client, profile, &call.store)? {
             return Err(CleanupFailure::from_gap(gap).into());
         }
         client.check_cancelled()?;
@@ -204,7 +196,7 @@ pub(crate) fn run(
         let answer = run_root_script(
             client,
             profile,
-            store,
+            &call.store,
             &script(RUN_SCRIPT),
             &[&mark, kind, &keep],
             LONG_COMMAND_TIMEOUT,

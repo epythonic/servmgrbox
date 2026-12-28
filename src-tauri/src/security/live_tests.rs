@@ -12,6 +12,7 @@ use crate::packages::{PackageChange, PackageOutcome};
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::security::{AutoProblem, OutdatedOwner};
 use crate::security_failure::{SecurityFailure, SecurityReason};
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{docker_server, fw_server, logind_server, systemd_server, Live};
 use crate::sudo::RightsGap;
 
@@ -20,11 +21,13 @@ const CLEAN: &str = "export DEBIAN_FRONTEND=noninteractive; systemctl stop zz-ol
 
 /// Команда от root по соединению приложения.
 fn sh(live: &Live, server: &str, command: &str) -> String {
-    with_client(&live.store, server, None, |client, _| client.exec(command))
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string()
+    with_client(&ServerCall::new(&live.store, server), |client, _| {
+        client.exec(command)
+    })
+    .unwrap()
+    .stdout
+    .trim()
+    .to_string()
 }
 
 /// Исправление под новой версией названо здесь и в «Пакетах», а ставятся только
@@ -34,7 +37,7 @@ fn sh(live: &Live, server: &str, command: &str) -> String {
 fn live_only_fixes_are_found_and_installed() {
     let (live, server, _turn) = systemd_server();
     sh(&live, &server, CLEAN);
-    let read = state(&live.store, &server, None).unwrap();
+    let read = state(&ServerCall::new(&live.store, &server)).unwrap();
     assert_eq!(read.manager, Some(PackageManager::Apt));
     let updates = read.updates.unwrap();
     assert_eq!(updates.answer, SecurityAnswer::Known);
@@ -43,7 +46,7 @@ fn live_only_fixes_are_found_and_installed() {
     // pt-app и pt-lib; servmgrbox-demo мог остаться старым после других тестов.
     assert!(updates.others >= 2);
     assert!(updates.source_changed_at.is_some() && read.now.is_some());
-    let marked: Vec<String> = packages::state(&live.store, &server, None)
+    let marked: Vec<String> = packages::state(&ServerCall::new(&live.store, &server))
         .unwrap()
         .packages
         .into_iter()
@@ -57,14 +60,18 @@ fn live_only_fixes_are_found_and_installed() {
     assert_eq!(marked, ["pt-fix", "pt-only"]);
 
     let change = PackageChange::UpgradeSecurity;
-    let plan = packages::plan(&live.store, &server, &change, None).unwrap();
+    let plan = packages::plan(&ServerCall::new(&live.store, &server), &change).unwrap();
     assert!(plan.upgrades.iter().all(|one| one.security == Some(true)));
-    let outcome = packages::change(&live.store, &server, &change, &plan.lines, None).unwrap();
+    let outcome =
+        packages::change(&ServerCall::new(&live.store, &server), &change, &plan.lines).unwrap();
     assert!(
         matches!(outcome, PackageOutcome::Done { .. }),
         "{outcome:?}"
     );
-    let after = state(&live.store, &server, None).unwrap().updates.unwrap();
+    let after = state(&ServerCall::new(&live.store, &server))
+        .unwrap()
+        .updates
+        .unwrap();
     assert!(after.fixes.is_empty() && after.answer == SecurityAnswer::Known);
     assert!(after.others >= 2);
     assert_eq!(sh(&live, &server, "apt-mark showauto pt-only"), "pt-only");
@@ -78,7 +85,7 @@ fn live_only_fixes_are_found_and_installed() {
 fn live_automatic_updates_are_switched_and_checked() {
     let (live, server, _turn) = systemd_server();
     sh(&live, &server, CLEAN);
-    let set = |enabled| set_auto_updates(&live.store, &server, enabled, None);
+    let set = |enabled| set_auto_updates(&ServerCall::new(&live.store, &server), enabled);
     let refused = SecurityFailure::of(&set(true).unwrap_err())
         .cloned()
         .unwrap();
@@ -99,7 +106,7 @@ fn live_automatic_updates_are_switched_and_checked() {
     assert_eq!(auto_updates.skipped_sources, ["stable-security"]);
     assert_eq!(overridden_by, None);
     sh(&live, &server, "echo 'Unattended-Upgrade::Origins-Pattern { \"label=Test-Security\"; };' > /etc/apt/apt.conf.d/50unattended-upgrades");
-    let read = state(&live.store, &server, None).unwrap();
+    let read = state(&ServerCall::new(&live.store, &server)).unwrap();
     assert_eq!(read.auto_updates.unwrap().problems, []);
     assert_eq!(
         sh(&live, &server, &format!("cat {path}; stat -c %a {path}")),
@@ -147,7 +154,7 @@ fn live_a_service_with_an_old_file_is_named() {
     sh(&live, &server, CLEAN);
     sh(&live, &server, "cp /bin/sleep /usr/local/bin/zz-old; printf '[Service]\\nExecStart=/usr/local/bin/zz-old 600\\n' > /etc/systemd/system/zz-old.service; systemctl daemon-reload; systemctl start zz-old; cp /bin/sleep /usr/local/bin/zz-new; mv /usr/local/bin/zz-new /usr/local/bin/zz-old");
     let named = || {
-        let read = outdated(&live.store, &server, None).unwrap();
+        let read = outdated(&ServerCall::new(&live.store, &server)).unwrap();
         assert!(read.complete && read.gap.is_none(), "{read:?}");
         read.programs.into_iter().find(|one| one.name == "zz-old")
     };
@@ -174,22 +181,22 @@ fn live_without_root_nothing_changes_and_it_is_told() {
         return;
     };
     let plain = live.trusted_server_as(2228, "plain").id;
-    assert!(state(&live.store, &plain, None)
+    assert!(state(&ServerCall::new(&live.store, &plain))
         .unwrap()
         .auto_updates
         .is_some());
-    let error = set_auto_updates(&live.store, &plain, false, None).unwrap_err();
+    let error = set_auto_updates(&ServerCall::new(&live.store, &plain), false).unwrap_err();
     let refused = SecurityFailure::of(&error).unwrap();
     assert_eq!(refused.reason, SecurityReason::NeedsRoot);
     let path = "/etc/apt/apt.conf.d/20auto-upgrades";
     assert_eq!(sh(&live, &root, &format!("ls {path} 2>/dev/null")), "");
-    let read = outdated(&live.store, &plain, None).unwrap();
+    let read = outdated(&ServerCall::new(&live.store, &plain)).unwrap();
     assert!(!read.complete);
     assert_eq!(read.gap.unwrap().reason, RightsGap::NeedsRoot);
 
     // Через sudo без пароля файл появляется и принадлежит root.
     let admin = live.trusted_server_as(2228, "fwadmin").id;
-    set_auto_updates(&live.store, &admin, false, None).unwrap();
+    set_auto_updates(&ServerCall::new(&live.store, &admin), false).unwrap();
     assert_eq!(
         sh(
             &live,
@@ -208,14 +215,14 @@ fn live_alpine_does_not_tell_about_fixes() {
     let _turn = firewall_server_turn();
     let (live, _) = fw_server();
     let user = live.trusted_server_as(2224, "fwpass").id;
-    let read = state(&live.store, &user, None).unwrap();
+    let read = state(&ServerCall::new(&live.store, &user)).unwrap();
     assert_eq!(read.updates.unwrap().answer, SecurityAnswer::Untold);
     assert!(read.auto_updates.is_none());
     // Root найден. Прочитано при этом не всё: контейнеру не дано право SYS_PTRACE, и
     // процессы соединения `fwpass` закрыты даже от root.
-    let read = outdated(&live.store, &user, None).unwrap();
+    let read = outdated(&ServerCall::new(&live.store, &user)).unwrap();
     assert!(read.gap.is_none() && !read.complete, "{read:?}");
-    let error = set_auto_updates(&live.store, &user, true, None).unwrap_err();
+    let error = set_auto_updates(&ServerCall::new(&live.store, &user), true).unwrap_err();
     assert_eq!(
         SecurityFailure::of(&error).unwrap().reason,
         SecurityReason::Unsupported
@@ -232,7 +239,7 @@ fn live_a_container_is_not_a_program_of_the_server() {
     // Имя busybox в начале нужно самому BusyBox: иначе он ищет программу внутри
     // себя.
     sh(&live, &server, "docker run -d --name zz alpine:3 sh -c 'cp /bin/busybox /usr/bin/busybox-in; busybox-in sleep 600 & sleep 1; rm /usr/bin/busybox-in; wait'; cp /bin/busybox /usr/bin/busybox-out; nohup busybox-out sleep 600 >/dev/null 2>&1 & sleep 3; rm /usr/bin/busybox-out");
-    let read = outdated(&live.store, &server, None).unwrap();
+    let read = outdated(&ServerCall::new(&live.store, &server)).unwrap();
     let names: Vec<_> = read.programs.iter().map(|one| one.name.as_str()).collect();
     assert!(names.contains(&"busybox-out"), "{names:?}");
     assert!(!names.contains(&"busybox-in"), "{names:?}");

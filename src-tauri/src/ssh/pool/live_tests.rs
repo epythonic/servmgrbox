@@ -2,6 +2,7 @@
 //! длится их закрытие.
 
 use super::*;
+use crate::server_call::ServerCall;
 use crate::ssh::cancel_operation;
 use crate::ssh::live_tests::{Live, PLAIN};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,12 +25,12 @@ fn live_long_work_has_a_connection_of_its_own() {
     let live = Live::new();
     let server = live.trusted_server(PLAIN);
     let screens = || {
-        with_client(&live.store, &server.id, None, |client, _| {
+        with_client(&ServerCall::new(&live.store, &server.id), |client, _| {
             source_port(client)
         })
     };
     let long_work = || {
-        with_long_work_client(&live.store, &server.id, None, |client, _| {
+        with_long_work_client(&ServerCall::new(&live.store, &server.id), |client, _| {
             source_port(client)
         })
     };
@@ -54,13 +55,13 @@ fn live_a_read_does_not_wait_for_long_work() {
     let server = live.trusted_server(PLAIN);
     std::thread::scope(|scope| {
         let long = scope.spawn(|| {
-            with_long_work_client(&live.store, &server.id, None, |client, _| {
+            with_long_work_client(&ServerCall::new(&live.store, &server.id), |client, _| {
                 client.exec_ok("sleep 3; echo finished")
             })
         });
         std::thread::sleep(Duration::from_millis(500));
         let started = Instant::now();
-        let read = with_client(&live.store, &server.id, None, |client, _| {
+        let read = with_client(&ServerCall::new(&live.store, &server.id), |client, _| {
             client.exec_ok("echo read")
         });
         assert_eq!(read.unwrap().trim(), "read");
@@ -82,7 +83,7 @@ fn live_a_running_command_survives_a_disconnect() {
     let server = live.trusted_server(PLAIN);
     std::thread::scope(|scope| {
         let running = scope.spawn(|| {
-            with_client(&live.store, &server.id, None, |client, _| {
+            with_client(&ServerCall::new(&live.store, &server.id), |client, _| {
                 client.exec_ok("sleep 2; echo finished")
             })
         });
@@ -102,7 +103,7 @@ fn live_screens_that_start_together_share_one_login() {
     let ports: Vec<String> = std::thread::scope(|scope| {
         let reads = [0; 6].map(|_| {
             scope.spawn(|| {
-                with_client(&live.store, &server.id, None, |client, _| {
+                with_client(&ServerCall::new(&live.store, &server.id), |client, _| {
                     source_port(client)
                 })
             })
@@ -122,9 +123,10 @@ fn live_an_abandoned_command_does_not_hold_the_closing() {
     let server = live.trusted_server(PLAIN);
     let operation = "abandoned-command";
     let work = || {
-        with_client(&live.store, &server.id, Some(operation), |client, _| {
-            client.exec_ok("sleep 6")
-        })
+        with_client(
+            &ServerCall::new(&live.store, &server.id).within(operation),
+            |client, _| client.exec_ok("sleep 6"),
+        )
     };
     std::thread::scope(|scope| {
         let running = scope.spawn(work);

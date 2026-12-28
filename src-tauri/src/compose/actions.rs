@@ -13,6 +13,7 @@ use crate::compose::{
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::compose_command;
 use crate::models::ServerProfile;
+use crate::server_call::ServerCall;
 use crate::ssh::{quote_shell, with_long_work_client, ExecOutput, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::AppError;
@@ -32,13 +33,11 @@ const MAX_REPLICAS: u32 = 100;
 /// минутами. Служба, которая сразу завершилась, — не ошибка действия:
 /// интерфейс видит её по состоянию.
 pub fn run_action(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     request: &ComposeActionRequest,
-    operation_id: Option<&str>,
 ) -> Result<ComposeOutcome, AppError> {
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        perform(client, profile, store, request)
+    with_long_work_client(call, |client, profile| {
+        perform(client, profile, &call.store, request)
     })
 }
 

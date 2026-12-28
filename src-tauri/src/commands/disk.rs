@@ -1,46 +1,29 @@
 //! Диски.
 
-use crate::app_state::AppState;
 use crate::disk::{ContainerDiskUsage, MeasureOutcome};
 use crate::file_systems::FileSystem;
+use crate::server_call::ServerCall;
 use crate::{disk, AppError};
-use tauri::State;
 
 /// Файловые системы сервера; каждая названа один раз.
 #[tauri::command]
-pub(crate) fn list_file_systems(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<Vec<FileSystem>, AppError> {
-    disk::list(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn list_file_systems(call: ServerCall) -> Result<Vec<FileSystem>, AppError> {
+    disk::list(&call)
 }
 
 /// Обходит папку сервера и называет самое большое в ней. Идёт минутами; отмена
 /// операции останавливает обход на сервере.
 #[tauri::command]
 pub(crate) fn measure_folder(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     folder: String,
     expected_bytes: u64,
-    operation_id: Option<String>,
 ) -> Result<MeasureOutcome, AppError> {
-    disk::measure(
-        &state.store,
-        &server_id,
-        &folder,
-        expected_bytes,
-        operation_id.as_deref(),
-    )
+    disk::measure(&call, &folder, expected_bytes)
 }
 
 /// Место, занятое образами, контейнерами, томами и кэшем сборки.
 #[tauri::command]
-pub(crate) fn get_container_disk_usage(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<ContainerDiskUsage, AppError> {
-    disk::container_usage(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn get_container_disk_usage(call: ServerCall) -> Result<ContainerDiskUsage, AppError> {
+    disk::container_usage(&call)
 }

@@ -3,6 +3,7 @@
 
 use crate::container_runtime;
 use crate::models::ServerProfile;
+use crate::ssh::Limits;
 use crate::ssh::{command_error, ContainerRuntime, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::AppError;
@@ -40,8 +41,7 @@ pub(crate) fn read(
         store,
         runtime,
         &format!("{} system df --format '{{{{json .}}}}'", runtime.program),
-        Some(LIMIT),
-        LONG_COMMAND_TIMEOUT,
+        Limits::of_output(LIMIT).with_silence(LONG_COMMAND_TIMEOUT),
     )?;
     let kinds = parse(&output.stdout);
     if output.exit_code != 0 || kinds.is_empty() {

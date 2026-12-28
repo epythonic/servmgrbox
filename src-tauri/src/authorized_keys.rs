@@ -22,10 +22,10 @@ mod verdict;
 pub(crate) use self::models::*;
 use crate::key_failure::{KeyFailure, KeyReason};
 use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote};
+use crate::server_call::ServerCall;
 use crate::server_files::is_missing;
 use crate::server_path::ServerPath;
 use crate::ssh::{with_client, SshClient};
-use crate::storage::Store;
 use crate::AppError;
 use access::{read_access, read_settings, Access};
 use line::{find_key, is_blank, key_lines, line_id, KeyLine};
@@ -198,12 +198,10 @@ fn read_key_file(client: &mut SshClient) -> Result<Option<Vec<u8>>, AppError> {
 /// Список ключей подключённого пользователя. Без `settings` о ключах сказано
 /// только то, что от настроек sshd не зависит.
 pub(crate) fn list(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     settings: Option<&SshdSettings>,
-    operation_id: Option<&str>,
 ) -> Result<KeyList, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_client(call, |client, profile| {
         let access = read_access(client)?;
         let file = read_key_file(client)?;
         let rules = Rules {
@@ -215,13 +213,9 @@ pub(crate) fn list(
 }
 
 /// Настройки sshd, какими они действуют для подключённого пользователя.
-pub(crate) fn settings(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<KeySettings, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        read_settings(client, profile, store)
+pub(crate) fn settings(call: &ServerCall) -> Result<KeySettings, AppError> {
+    with_client(call, |client, profile| {
+        read_settings(client, profile, &call.store)
     })
 }
 
@@ -242,30 +236,21 @@ pub(crate) fn inspect(text: &str) -> Result<KeyPreview, AppError> {
 
 /// Добавляет ключ в файл подключённого пользователя. Файл подменяется, только
 /// если не изменился за время правки.
-pub(crate) fn add(
-    store: &Store,
-    server_id: &str,
-    key: &str,
-    operation_id: Option<&str>,
-) -> Result<KeyAddResult, AppError> {
+pub(crate) fn add(call: &ServerCall, key: &str) -> Result<KeyAddResult, AppError> {
     // Негодный ключ не стоит соединения, а закрытый не должен уйти дальше.
     edit::validate_key(key)?;
-    with_client(store, server_id, operation_id, |client, _| {
-        edit::add(client, key)
-    })
+    with_client(call, |client, _| edit::add(client, key))
 }
 
 /// Удаляет ключ. `accepted` — опасности, с которыми пользователь согласился;
 /// если их больше, ничего не пишется, и ответ называет их все.
 pub(crate) fn remove(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     id: &str,
     accepted: &[KeyRisk],
     settings: Option<&SshdSettings>,
-    operation_id: Option<&str>,
 ) -> Result<KeyRemoveResult, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_client(call, |client, profile| {
         edit::remove(client, id, accepted, settings, &connection_key(profile))
     })
 }

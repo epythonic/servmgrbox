@@ -12,6 +12,8 @@ pub(crate) use self::models::*;
 use crate::models::ServerProfile;
 use crate::process_failure::{ProcessFailure, ProcessReason};
 use crate::script_output::new_mark;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{command_error, script_command, with_client, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_or_gap, RootGap};
@@ -46,18 +48,13 @@ fn marked(script: &str, mark: &str) -> String {
 
 /// Все процессы, которые сервер показывает пользователю соединения. С `twice`
 /// счётчики читаются дважды с паузой в полсекунды.
-pub(crate) fn list(
-    store: &Store,
-    server_id: &str,
-    twice: bool,
-    operation_id: Option<&str>,
-) -> Result<ProcessList, AppError> {
-    with_client(store, server_id, operation_id, |client, _| {
+pub(crate) fn list(call: &ServerCall, twice: bool) -> Result<ProcessList, AppError> {
+    with_client(call, |client, _| {
         let mark = new_mark();
-        let output = client.exec_posix_script_bounded(
+        let output = client.read_script(
             &marked(LIST_SCRIPT, &mark),
             &[if twice { "yes" } else { "no" }],
-            LIST_LIMIT,
+            Limits::of_output(LIST_LIMIT),
         )?;
         parse::list(&output, &mark).ok_or_else(|| "The server did not report its processes".into())
     })
@@ -66,13 +63,11 @@ pub(crate) fn list(
 /// Сведения о процессе, которых нет в списке. Root не нужен: чего пользователю
 /// не видно, то приходит пустым.
 pub(crate) fn read(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     pid: u32,
     started_ticks: u64,
-    operation_id: Option<&str>,
 ) -> Result<ProcessDetails, AppError> {
-    with_client(store, server_id, operation_id, |client, _| {
+    with_client(call, |client, _| {
         let mark = new_mark();
         let output = client.exec_with_input(
             &script_command(&[&pid.to_string(), &started_ticks.to_string()]),
@@ -92,15 +87,20 @@ pub(crate) fn read(
 /// Ошибка с `ProcessFailure` значит, что сигнала не было. Обрыв связи исхода не
 /// называет: сигнал мог дойти.
 pub(crate) fn signal(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     target: Target,
     force: bool,
     access_loss_accepted: bool,
-    operation_id: Option<&str>,
 ) -> Result<SignalOutcome, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        send(client, profile, store, target, force, access_loss_accepted)
+    with_client(call, |client, profile| {
+        send(
+            client,
+            profile,
+            &call.store,
+            target,
+            force,
+            access_loss_accepted,
+        )
     })
 }
 

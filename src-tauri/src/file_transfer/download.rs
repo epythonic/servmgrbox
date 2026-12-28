@@ -9,10 +9,10 @@
 use super::{Report, Transfer};
 use crate::file_failure::{FileFailure, FileReason};
 use crate::local_path::expand_home;
+use crate::server_call::ServerCall;
 use crate::server_files::{EntryKind, ServerFiles};
 use crate::server_path::{local_name, ServerPath};
 use crate::ssh::{with_long_work_client, Cancellation};
-use crate::storage::Store;
 use crate::AppError;
 use ssh2::FileStat;
 use std::ffi::OsString;
@@ -240,16 +240,14 @@ fn ensure_vacant(path: &Path) -> Result<(), AppError> {
 /// Существующее назначение не заменяется. При ошибке или отмене всё созданное
 /// на этом компьютере убирается; на сервере ничего не меняется.
 pub(crate) fn download_path(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     source: &str,
     destination: &Destination,
     report: Report<'_>,
-    operation_id: Option<&str>,
 ) -> Result<(), AppError> {
     let source = ServerPath::parse(source)?;
-    let mut transfer = Transfer::new(report, operation_id);
-    let result = with_long_work_client(store, server_id, operation_id, |client, _| {
+    let mut transfer = Transfer::new(report, call.operation_id.as_deref());
+    let result = with_long_work_client(call, |client, _| {
         transfer.cancellation = client.cancellation_token();
         download(&client.sftp()?, &source, destination, &mut transfer)
     });

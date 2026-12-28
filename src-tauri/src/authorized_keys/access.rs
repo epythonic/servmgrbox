@@ -8,9 +8,10 @@ use super::verdict::{parse_banner, Clock, KeyPlace, PathRights, SshServer};
 use crate::authorized_keys::{KeySettings, SettingsGap, SshProgram, SshdSettings};
 use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::sudo::{read_root_script, root_gap, RootGap};
 use crate::AppError;
 use chrono::NaiveDateTime;
 use std::net::IpAddr;
@@ -125,7 +126,7 @@ fn parse_access(output: &str, mark: &str, server: SshServer) -> Access {
 pub(super) fn read_access(client: &mut SshClient) -> Result<Access, AppError> {
     let server = parse_banner(client.server_banner().as_deref());
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(ACCESS_SCRIPT, &[&mark], OUTPUT_LIMIT)?;
+    let output = client.read_script(ACCESS_SCRIPT, &[&mark], Limits::of_output(OUTPUT_LIMIT))?;
     Ok(parse_access(&output, &mark, server))
 }
 
@@ -211,13 +212,13 @@ pub(super) fn read_settings(
     let mark = new_mark();
     let mut arguments = vec![mark.as_str(), access.place.name.as_str()];
     arguments.extend(access.connection.iter().map(String::as_str));
-    let output = execute_privileged_posix_script_bounded(
+    let output = read_root_script(
         client,
         profile,
         store,
         SETTINGS_SCRIPT,
         &arguments,
-        OUTPUT_LIMIT,
+        Limits::of_output(OUTPUT_LIMIT),
     )?;
     let parts = sections(&output, &mark);
     let has_password = match parts.get("password").and_then(|lines| lines.first()) {

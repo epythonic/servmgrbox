@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::app_error::Refusal;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{cancel_in_the_middle, docker_server, logind_server, Live};
 use crate::ssh::with_client;
 use crate::AppError;
@@ -17,7 +18,10 @@ fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> CleanupReason {
 
 /// Выполняет команду от root и возвращает её вывод.
 fn sh(live: &Live, id: &str, command: &str) -> String {
-    with_client(&live.store, id, None, |client, _| client.exec_ok(command)).unwrap()
+    with_client(&ServerCall::new(&live.store, id), |client, _| {
+        client.exec_ok(command)
+    })
+    .unwrap()
 }
 
 /// Настоящий журнал в сотни мегабайт: места стало меньше, файл с последними
@@ -41,7 +45,7 @@ fn live_the_journal_keeps_its_last_records() {
         "journalctl -t sbx -t sbx-fill -n 1 -o cat --no-pager"
     )
     .contains("sbx-last"));
-    let before = sizes(&live.store, &id, None).unwrap();
+    let before = sizes(&ServerCall::new(&live.store, &id)).unwrap();
     assert_eq!(before.gap, None);
     assert!(before.journal_bytes.unwrap() > 200_000_000, "{before:?}");
     assert_eq!(before.manager, "apt");
@@ -49,22 +53,20 @@ fn live_the_journal_keeps_its_last_records() {
     assert_eq!(before.containers, None);
 
     let plain = live.trusted_server_as(2228, "plain").id;
-    let closed = sizes(&live.store, &plain, None).unwrap();
+    let closed = sizes(&ServerCall::new(&live.store, &plain)).unwrap();
     assert_eq!(closed.gap.unwrap().reason, RightsGap::NeedsRoot);
     assert_eq!(closed.journal_bytes, None);
     let job = CleanupJob::Journal {
         keep_megabytes: 100,
     };
     assert_eq!(
-        reason(run(&live.store, &plain, &job, None)),
+        reason(run(&ServerCall::new(&live.store, &plain), &job)),
         CleanupReason::NeedsRoot
     );
     assert_eq!(
         reason(run(
-            &live.store,
-            &id,
-            &CleanupJob::Journal { keep_megabytes: 1 },
-            None
+            &ServerCall::new(&live.store, &id),
+            &CleanupJob::Journal { keep_megabytes: 1 }
         )),
         CleanupReason::BadKeep
     );
@@ -72,7 +74,7 @@ fn live_the_journal_keeps_its_last_records() {
     let CleanupOutcome::Measured {
         before_bytes,
         after_bytes,
-    } = run(&live.store, &id, &job, None).unwrap()
+    } = run(&ServerCall::new(&live.store, &id), &job).unwrap()
     else {
         panic!("the journal was not measured");
     };
@@ -100,7 +102,10 @@ fn live_only_nameless_images_are_removed() {
         &id,
         "docker volume create sbx-kept && docker create --name sbx-stopped alpine:3 true && docker tag alpine:3 sbx-named:1 && for tag in '-t sbx-built:1' ''; do printf 'FROM alpine:3\\nRUN echo \"%s\" > /text\\n' \"$tag\" | docker build -q $tag -; done",
     );
-    let found = sizes(&live.store, &id, None).unwrap().containers.unwrap();
+    let found = sizes(&ServerCall::new(&live.store, &id))
+        .unwrap()
+        .containers
+        .unwrap();
     assert_eq!(found.program, "docker");
     assert_eq!(found.images, Some(1), "{found:?}");
     assert!(found.build_cache.is_some());
@@ -109,7 +114,7 @@ fn live_only_nameless_images_are_removed() {
         images_freed,
         cache_freed,
         problem,
-    } = run(&live.store, &id, &CleanupJob::Containers, None).unwrap()
+    } = run(&ServerCall::new(&live.store, &id), &CleanupJob::Containers).unwrap()
     else {
         panic!("the images were not cleaned");
     };
@@ -134,7 +139,7 @@ fn live_a_closed_docker_does_not_hide_the_rest() {
         return;
     };
     let plain = live.trusted_server_as(2226, "cshuser").id;
-    let found = sizes(&live.store, &plain, None).unwrap();
+    let found = sizes(&ServerCall::new(&live.store, &plain)).unwrap();
     assert_eq!(
         found.gap.as_ref().map(|gap| gap.reason),
         Some(RightsGap::NeedsRoot)
@@ -163,10 +168,8 @@ fn live_a_late_cancellation_does_not_hide_the_outcome() {
         "live-clean-late",
     );
     let outcome = run(
-        &live.store,
-        &id,
+        &ServerCall::new(&live.store, &id).within("live-clean-late"),
         &CleanupJob::Containers,
-        Some("live-clean-late"),
     );
     cancelling.join().unwrap();
     assert!(

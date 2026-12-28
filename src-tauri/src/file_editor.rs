@@ -12,9 +12,9 @@ use crate::remote_write::{
     read_remote_bytes, replace_file, sha256_hex, Expected, Links, NewFileMode, ReplaceOutcome,
     SshRemote, Verify,
 };
+use crate::server_call::ServerCall;
 use crate::server_path::ServerPath;
 use crate::ssh::with_client;
-use crate::storage::Store;
 use crate::AppError;
 use serde::{Deserialize, Serialize};
 
@@ -128,15 +128,9 @@ fn editor_read_failure(error: AppError, path: &ServerPath) -> AppError {
 /// Открывает файл для редактора: текст, контрольная сумма прочитанных байтов
 /// и вид концов строк. Файл, который нельзя сохранить без потерь, не
 /// открывается, и ошибка объясняет почему.
-pub fn read_file(
-    store: &Store,
-    server_id: &str,
-    path: &str,
-    operation_id: Option<&str>,
-) -> Result<RemoteFileContent, AppError> {
+pub fn read_file(call: &ServerCall, path: &str) -> Result<RemoteFileContent, AppError> {
     let path = ServerPath::parse(path)?;
-    with_client(store, server_id, operation_id, |client, _| {
-        client.check_cancelled()?;
+    with_client(call, |client, _| {
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
         // Размер узнаётся до чтения: причину «слишком велик» называет число,
@@ -175,13 +169,11 @@ pub fn read_file(
 /// Исход возвращается значением, а не ошибкой: текст сервера не может выдать
 /// себя за конфликт или успех.
 pub fn write_file(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     path: &str,
     content: &str,
     line_ending: LineEnding,
     expected_sha256: Option<&str>,
-    operation_id: Option<&str>,
 ) -> Result<RemoteWriteResult, AppError> {
     let bytes = encode_text(content, line_ending);
     if bytes.len() > EDITOR_LIMIT_BYTES {
@@ -194,7 +186,7 @@ pub fn write_file(
     };
     let sum = sha256_hex(&bytes);
     let path = ServerPath::parse(path)?;
-    with_client(store, server_id, operation_id, |client, _| {
+    with_client(call, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
         let outcome = replace_file(
@@ -388,7 +380,11 @@ mod live_tests {
         let id = live.trusted_server(2221).id;
         let user = live.trusted_server_as(2221, "cshuser").id;
         let reason = |server: &str, name: &str| {
-            let error = read_file(&live.store, server, &format!("{dir}/{name}"), None).unwrap_err();
+            let error = read_file(
+                &ServerCall::new(&live.store, server),
+                &format!("{dir}/{name}"),
+            )
+            .unwrap_err();
             FileFailure::of(&error)
                 .unwrap_or_else(|| panic!("no reason in {error}"))
                 .reason
@@ -399,7 +395,7 @@ mod live_tests {
         assert_eq!(reason(&id, "big"), FileReason::TooLarge);
         assert_eq!(reason(&id, "gone"), FileReason::NotFound);
         assert_eq!(reason(&user, "secret"), FileReason::PermissionDenied);
-        let fine = read_file(&live.store, &id, &format!("{dir}/fine"), None).unwrap();
+        let fine = read_file(&ServerCall::new(&live.store, &id), &format!("{dir}/fine")).unwrap();
         assert_eq!(fine.content, "ok\n");
     }
 }

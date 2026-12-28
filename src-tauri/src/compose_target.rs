@@ -7,6 +7,7 @@
 use crate::container_items::{json_text, read_items, records};
 use crate::container_runtime;
 use crate::models::ServerProfile;
+use crate::ssh::Limits;
 use crate::ssh::{quote_shell, ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
@@ -70,7 +71,7 @@ pub(crate) fn find_program(
         runtime,
         PROGRAM_SCRIPT,
         &[&runtime.program],
-        PROGRAM_LIMIT_BYTES,
+        Limits::of_output(PROGRAM_LIMIT_BYTES),
     )?;
     Ok(match found.trim() {
         "plugin" => Some(ComposeProgram::Plugin),

@@ -6,9 +6,10 @@
 //! Проверка говорит только об этом: пустит ли он пользователя, она не знает.
 
 use crate::models::ServerProfile;
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::execute_privileged_posix_script_bounded;
+use crate::sudo::read_root_script;
 use crate::AppError;
 use serde::Serialize;
 
@@ -38,8 +39,15 @@ pub(crate) fn check(
     profile: &ServerProfile,
     store: &Store,
 ) -> Result<SshConfigVerdict, AppError> {
-    execute_privileged_posix_script_bounded(client, profile, store, SCRIPT, &[], LIMIT)
-        .map(|answer| verdict(&answer))
+    read_root_script(
+        client,
+        profile,
+        store,
+        SCRIPT,
+        &[],
+        Limits::of_output(LIMIT),
+    )
+    .map(|answer| verdict(&answer))
 }
 
 /// Читает ответ скрипта. Незнакомый ответ — «неизвестно», а не «верны».

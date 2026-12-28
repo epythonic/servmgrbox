@@ -14,6 +14,8 @@ use crate::package_manager;
 use crate::power_failure::{PowerFailure, PowerReason};
 use crate::reboot_need;
 use crate::script_output::{new_mark, over_stdin};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{disconnect_server, with_client, LiveStep, Operation, SshClient};
 use crate::ssh_config_check;
 use crate::ssh_config_check::SshConfigVerdict;
@@ -50,32 +52,24 @@ fn read(client: &mut SshClient) -> Result<PowerState, AppError> {
         STATE_SCRIPT,
     ]
     .join("\n");
-    let output = client.exec_posix_script_bounded(&script, &[&mark], STATE_LIMIT)?;
+    let output = client.read_script(&script, &[&mark], Limits::of_output(STATE_LIMIT))?;
     parse::state(&output, &mark).ok_or_else(|| "The server did not report its power state".into())
 }
 
 /// Что назначено на сервере, кто на нём работает и нужна ли перезагрузка. Root не
 /// нужен.
-pub(crate) fn state(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<PowerState, AppError> {
-    with_client(store, server_id, operation_id, |client, _| read(client))
+pub(crate) fn state(call: &ServerCall) -> Result<PowerState, AppError> {
+    with_client(call, |client, _| read(client))
 }
 
 /// Проверяет, запустится ли сервер SSH после перезагрузки. Ничего не меняет, нужен
 /// root.
-pub(crate) fn forecast(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<AccessForecast, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        root(client, profile, store)?;
+pub(crate) fn forecast(call: &ServerCall) -> Result<AccessForecast, AppError> {
+    with_client(call, |client, profile| {
+        root(client, profile, &call.store)?;
         let state = read(client)?;
         Ok(AccessForecast {
-            config: ssh_config_check::check(client, profile, store)?,
+            config: ssh_config_check::check(client, profile, &call.store)?,
             access_unit: state.access_unit,
             autostart: state.autostart,
         })
@@ -104,23 +98,18 @@ fn risk(config: &SshConfigVerdict, state: &PowerState) -> Option<String> {
 ///
 /// Без согласия `access_loss_accepted` риск для доступа — отказ. После слова
 /// скрипта о начале соединения сервера забываются: они всё равно оборвутся.
-pub(crate) fn change(
-    store: &Store,
-    server_id: &str,
-    request: &PowerRequest,
-    operation_id: Option<&str>,
-) -> Result<PowerOutcome, AppError> {
+pub(crate) fn change(call: &ServerCall, request: &PowerRequest) -> Result<PowerOutcome, AppError> {
     if request
         .minutes
         .is_some_and(|minutes| !DELAY_MINUTES.contains(&minutes))
     {
         return Err(PowerFailure::new(PowerReason::BadDelay, "").into());
     }
-    let outcome = with_client(store, server_id, operation_id, |client, profile| {
-        let access = root(client, profile, store)?;
+    let outcome = with_client(call, |client, profile| {
+        let access = root(client, profile, &call.store)?;
         if !request.access_loss_accepted {
             let state = read(client)?;
-            let config = ssh_config_check::check(client, profile, store)?;
+            let config = ssh_config_check::check(client, profile, &call.store)?;
             if let Some(detail) = risk(&config, &state) {
                 return Err(PowerFailure::new(PowerReason::AccessAtRisk, &detail).into());
             }
@@ -149,7 +138,7 @@ pub(crate) fn change(
         }
     })?;
     if outcome == PowerOutcome::Started {
-        disconnect_server(server_id);
+        disconnect_server(&call.server_id);
     }
     Ok(outcome)
 }
@@ -161,19 +150,14 @@ fn planned(state: &PowerState, request: &PowerRequest) -> bool {
 
 /// Отменяет назначенное, если на сервере всё ещё назначено `plan`, и возвращает
 /// состояние после отмены.
-pub(crate) fn cancel(
-    store: &Store,
-    server_id: &str,
-    plan: &PowerPlan,
-    operation_id: Option<&str>,
-) -> Result<PowerState, AppError> {
+pub(crate) fn cancel(call: &ServerCall, plan: &PowerPlan) -> Result<PowerState, AppError> {
     // Слово вида уходит в скрипт и сравнивается с ответом сервера.
     let fits = |sign: char| sign.is_ascii_lowercase() || sign == '-';
     if plan.word.is_empty() || !plan.word.chars().all(fits) {
         return Err(PowerFailure::new(PowerReason::Changed, "").into());
     }
-    with_client(store, server_id, operation_id, |client, profile| {
-        let access = root(client, profile, store)?;
+    with_client(call, |client, profile| {
+        let access = root(client, profile, &call.store)?;
         client.check_cancelled()?;
         // Снятый план отмена операции не вернёт: его состояние нужно прочитать.
         client.mark_committed();
@@ -290,19 +274,15 @@ fn answer(
 /// Подключается отдельным соединением и читает признак загрузки. Нужно тому, кто
 /// ждёт сервер после перезагрузки: ошибка подключения приходит как есть, и
 /// решает по ней вызывающий.
-pub(crate) fn probe(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<BootSign, AppError> {
-    let profile = store.get_server(server_id)?;
-    let operation = Operation::begin(operation_id);
-    SshClient::connect_with_cancellation(&profile, operation.cancellation(), store).and_then(
+pub(crate) fn probe(call: &ServerCall) -> Result<BootSign, AppError> {
+    let profile = call.store.get_server(&call.server_id)?;
+    let operation = Operation::begin(call.operation_id.as_deref());
+    SshClient::connect_with_cancellation(&profile, operation.cancellation(), &call.store).and_then(
         |mut client| {
-            let answer = client.exec_posix_script_bounded(
+            let answer = client.read_script(
                 &format!("{BOOT_SCRIPT}\nboot_sign"),
                 &[],
-                STATE_LIMIT,
+                Limits::of_output(STATE_LIMIT),
             );
             client.disconnect();
             parse::boot_sign(answer?.lines())

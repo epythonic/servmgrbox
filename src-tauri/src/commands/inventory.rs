@@ -3,6 +3,7 @@
 use crate::app_state::AppState;
 use crate::inventory::{InventoryPart, InventoryRecord, VisitOutcome, VisitPlan, VisitRecord};
 use crate::models::SummaryAddress;
+use crate::server_call::ServerCall;
 use crate::server_summaries::{SavedSummary, ServerSummary};
 use crate::{inventory, server_summaries, AppError};
 use tauri::State;
@@ -53,30 +54,17 @@ pub(crate) fn plan_visits(
 /// задаёт: то, что решает пользователь, возвращается итогом. `open` — в плане сервер
 /// был подключён, и входить на него заново нельзя.
 #[tauri::command]
-pub(crate) fn visit_server(
-    state: State<'_, AppState>,
-    server_id: String,
-    open: bool,
-    operation_id: Option<String>,
-) -> Result<VisitOutcome, AppError> {
-    inventory::visit::visit(&state.store, &server_id, open, operation_id.as_deref())
+pub(crate) fn visit_server(call: ServerCall, open: bool) -> Result<VisitOutcome, AppError> {
+    inventory::visit::visit(&call, open)
 }
 
 /// Читает и запоминает часть описи подключённого сервера. `as_root` ставит только
 /// просьба пользователя. `None` — сервер тем временем сменил адрес или удалён.
 #[tauri::command]
 pub(crate) fn read_inventory_part(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     part: InventoryPart,
     as_root: bool,
-    operation_id: Option<String>,
 ) -> Result<Option<InventoryRecord>, AppError> {
-    inventory::read_part(
-        &state.store,
-        &server_id,
-        part,
-        as_root,
-        operation_id.as_deref(),
-    )
+    inventory::read_part(&call, part, as_root)
 }

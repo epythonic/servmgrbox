@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::long_session::SessionEnd;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::Live;
 use crate::tunnels::live_tests::{middleman, NARROW, PASSES, SILENT};
 use std::sync::Mutex;
@@ -104,9 +105,10 @@ impl Screen {
 
     /// Команда от root по другому соединению.
     fn sh(&self, command: &str) -> String {
-        crate::ssh::with_client(&self.live.store, &self.server, None, |client, _| {
-            client.exec(command)
-        })
+        crate::ssh::with_client(
+            &ServerCall::new(&self.live.store, &self.server),
+            |client, _| client.exec(command),
+        )
         .unwrap()
         .stdout
         .trim()

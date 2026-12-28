@@ -21,8 +21,10 @@ use crate::container_items;
 use crate::container_runtime;
 use crate::models::ServerProfile;
 use crate::script_output::new_mark;
+use crate::server_call::ServerCall;
 use crate::socket_items;
 use crate::socket_items::SocketList;
+use crate::ssh::Limits;
 use crate::ssh::{detect_capabilities, with_client, SshClient};
 use crate::storage::Store;
 use crate::sudo::{self, RootGap};
@@ -49,28 +51,31 @@ const PATIENCE: Duration = Duration::from_secs(10);
 ///
 /// `as_root` ставит только просьба пользователя.
 pub(crate) fn read_part(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     part: InventoryPart,
     as_root: bool,
-    operation_id: Option<&str>,
 ) -> Result<Option<InventoryRecord>, AppError> {
     // Путь запоминается до чтения: сменится он за это время — запись не нужна.
-    let from = records::route(&*store.connection()?, server_id)?;
-    let reading = with_client(
-        store,
-        server_id,
-        operation_id,
-        |client, profile| match read_on(client, profile, store, part, as_root) {
+    let from = records::route(&*call.store.connection()?, &call.server_id)?;
+    let reading = with_client(call, |client, profile| {
+        match read_on(client, profile, &call.store, part, as_root) {
             Err(error) if !error.is_decided() => Ok(Reading::Unread(
                 InventoryGap::Failed,
                 error.to_string().trim().to_string(),
             )),
             answer => answer,
-        },
-    )?;
+        }
+    })?;
     let now = Utc::now().timestamp_millis();
-    records::save(store, server_id, &from, part, as_root, reading, now)
+    records::save(
+        &call.store,
+        &call.server_id,
+        &from,
+        part,
+        as_root,
+        reading,
+        now,
+    )
 }
 
 /// Читает часть описи по взятому соединению.
@@ -109,20 +114,19 @@ fn read_on(
         InventoryPart::Sites => {
             let mark = new_mark();
             let output = if as_root {
-                sudo::execute_privileged_posix_script_bounded(
+                sudo::read_root_script(
                     client,
                     profile,
                     store,
                     SITES_SCRIPT,
                     &[&mark],
-                    SITES_LIMIT_BYTES,
+                    Limits::of_output(SITES_LIMIT_BYTES),
                 )?
             } else {
-                client.exec_posix_script_bounded_with_timeout(
+                client.read_script(
                     SITES_SCRIPT,
                     &[&mark],
-                    SITES_LIMIT_BYTES,
-                    PATIENCE,
+                    Limits::of_output(SITES_LIMIT_BYTES).with_silence(PATIENCE),
                 )?
             };
             let (mut content, mut complete) = sites::parse(&output, &mark)?;

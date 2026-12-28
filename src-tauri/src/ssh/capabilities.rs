@@ -1,6 +1,7 @@
 //! Что есть на сервере из того, от чего зависят разделы приложения.
 
 use super::SshClient;
+use crate::ssh::Limits;
 use crate::AppError;
 use serde::Serialize;
 
@@ -80,7 +81,7 @@ pub(crate) fn detect_capabilities(client: &mut SshClient) -> Result<ServerCapabi
     if let Some(known) = &client.capabilities {
         return Ok(known.clone());
     }
-    let output = client.exec_posix_survey(SCRIPT, OUTPUT_LIMIT)?;
+    let output = client.survey(SCRIPT, Limits::of_output(OUTPUT_LIMIT))?;
     let found = ServerCapabilities::parse(&output.stdout);
     client.capabilities = Some(found.clone());
     Ok(found)

@@ -11,6 +11,7 @@ use crate::packages::{
 };
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::AppError;
 use std::collections::{HashMap, HashSet};
@@ -123,7 +124,7 @@ fn state_script() -> String {
 /// Читает состояние пакетов.
 pub(super) fn state(client: &mut SshClient) -> Result<PackageState, AppError> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(&state_script(), &[&mark], OUTPUT_LIMIT)?;
+    let output = client.read_script(&state_script(), &[&mark], Limits::of_output(OUTPUT_LIMIT))?;
     parse_state(&output, &mark)
 }
 
@@ -204,8 +205,11 @@ pub(super) fn search(client: &mut SshClient, query: &str) -> Result<PackageSearc
         PackageManager::Apt => apt::search_pattern(&longest),
         PackageManager::Apk => longest,
     };
-    let output =
-        client.exec_posix_script_bounded(&script(SEARCH_SCRIPT), &[&pattern], OUTPUT_LIMIT)?;
+    let output = client.read_script(
+        &script(SEARCH_SCRIPT),
+        &[&pattern],
+        Limits::of_output(OUTPUT_LIMIT),
+    )?;
     let found = output.lines().filter_map(|line| match manager {
         PackageManager::Apt => apt::found(line),
         PackageManager::Apk => apk::found(line),
@@ -217,8 +221,11 @@ pub(super) fn search(client: &mut SshClient, query: &str) -> Result<PackageSearc
 pub(super) fn details(client: &mut SshClient, name: &str) -> Result<PackageDetails, AppError> {
     check_name(name)?;
     let manager = manager(client)?;
-    let output =
-        client.exec_posix_script_bounded(&script(DETAILS_SCRIPT), &[name], OUTPUT_LIMIT)?;
+    let output = client.read_script(
+        &script(DETAILS_SCRIPT),
+        &[name],
+        Limits::of_output(OUTPUT_LIMIT),
+    )?;
     match manager {
         PackageManager::Apt => apt::details(&output),
         PackageManager::Apk => apk::details(&output, name),

@@ -12,6 +12,7 @@ use crate::packages::{
     PackageChange, PackagePlan, PackageState, PackageUpgrade, PlannedPackage, StayingPackage,
 };
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::AppError;
 use std::collections::HashSet;
@@ -269,8 +270,11 @@ pub(super) fn build(
     check_state(&state, change)?;
     let mark = new_mark();
     let arguments: Vec<&str> = [mark.as_str(), kind].into_iter().chain(name).collect();
-    let output =
-        client.exec_posix_script_bounded(&script(PLAN_SCRIPT), &arguments, OUTPUT_LIMIT)?;
+    let output = client.read_script(
+        &script(PLAN_SCRIPT),
+        &arguments,
+        Limits::of_output(OUTPUT_LIMIT),
+    )?;
     parse(&output, &mark, &state, change).map_err(AppError::from)
 }
 

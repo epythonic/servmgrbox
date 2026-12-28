@@ -9,6 +9,7 @@ use crate::compose_target::{
     compose_command, find_program, is_project_name, ComposeProgram, ComposeSource,
 };
 use crate::models::ServerProfile;
+use crate::ssh::Limits;
 use crate::ssh::{
     command_error, is_permission_error, quote_shell, script_command, ContainerRuntime, ExecOutput,
     SshClient, COMMAND_TIMEOUT,
@@ -143,8 +144,7 @@ impl<'a> Session<'a> {
             self.store,
             as_root,
             command,
-            Some(OUTPUT_LIMIT_BYTES),
-            idle,
+            Limits::of_output(OUTPUT_LIMIT_BYTES).with_silence(idle),
         )
     }
 

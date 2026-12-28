@@ -13,6 +13,8 @@ use crate::file_systems;
 use crate::file_systems::FileSystem;
 use crate::models::ServerProfile;
 use crate::script_output::{new_mark, over_stdin};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{with_client, with_long_work_client, LiveStep, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_or_gap, RootGap};
@@ -50,16 +52,12 @@ const SMALLEST: u64 = 1024;
 const FINEST_SHARE: u64 = 100_000;
 
 /// Файловые системы сервера. Root не нужен.
-pub(crate) fn list(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<FileSystem>, AppError> {
-    with_client(store, server_id, operation_id, |client, _| {
-        let output = client.exec_posix_script_bounded(
+pub(crate) fn list(call: &ServerCall) -> Result<Vec<FileSystem>, AppError> {
+    with_client(call, |client, _| {
+        let output = client.read_script(
             &file_systems::script(PATIENCE, false),
             &[],
-            LIST_LIMIT,
+            Limits::of_output(LIST_LIMIT),
         )?;
         let found = file_systems::parse(&output.lines().collect::<Vec<_>>());
         if found.is_empty() {
@@ -73,16 +71,14 @@ pub(crate) fn list(
 /// примерно занято: от этого зависит, что считать мелким. Отмена операции
 /// останавливает обход на сервере.
 pub(crate) fn measure(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     folder: &str,
     expected_bytes: u64,
-    operation_id: Option<&str>,
 ) -> Result<MeasureOutcome, AppError> {
     if !folder.starts_with('/') || folder.contains(['\n', '\r', '\0']) {
         return Err("The folder must be an absolute path on one line".into());
     }
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(call, |client, profile| {
         let (mark, spelled) = (new_mark(), spelled(folder));
         let floor = (expected_bytes / 1024 / FINEST_SHARE).max(SMALLEST);
         let work = format!("{folder}\n{spelled}\n{floor}\n{}", WALK_LIMIT.as_secs());
@@ -91,7 +87,7 @@ pub(crate) fn measure(
             gap,
             command,
             input,
-        } = with_best_rights(client, profile, store, command, input)?;
+        } = with_best_rights(client, profile, &call.store, command, input)?;
         let output = follow(client, &command, &input, &mark)?;
         Ok(match parse::measurement(&output, &mark, folder, &spelled) {
             Some(measured) => MeasureOutcome::Measured {

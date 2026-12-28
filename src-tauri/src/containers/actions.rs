@@ -11,6 +11,8 @@ use crate::container_items::{Container, ContainerState};
 use crate::container_runtime;
 use crate::containers::{ContainerAction, ContainerOutcome, ResourceKind};
 use crate::models::ServerProfile;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{
     command_error, quote_shell, with_long_work_client, ContainerRuntime, ExecOutput, SshClient,
     COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
@@ -121,8 +123,7 @@ impl<'a> Session<'a> {
             self.store,
             &self.runtime,
             &command,
-            None,
-            idle,
+            Limits::default().with_silence(idle),
         )
     }
 
@@ -191,15 +192,13 @@ fn is_alive(container: &Container) -> bool {
 /// завершился, — не ошибка: так кончается разовая задача. Интерфейс видит это
 /// по состоянию.
 pub fn run_container_action(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     container: &str,
     action: ContainerAction,
-    operation_id: Option<&str>,
 ) -> Result<ContainerOutcome, AppError> {
     check_name(container)?;
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
+    with_long_work_client(call, |client, profile| {
+        let mut session = Session::open(client, profile, &call.store)?;
         if session.container(container)?.is_none() {
             return Err(ContainerFailure::new(ContainerReason::NotFound, container).into());
         }
@@ -237,16 +236,10 @@ pub fn run_container_action(
 
 /// Удаляет образ, том или сеть. Образ удаляется по `имя:метка`: остальные его
 /// метки остаются. Контейнеры удаляет `run_container_action`.
-pub fn remove_resource(
-    store: &Store,
-    server_id: &str,
-    kind: ResourceKind,
-    name: &str,
-    operation_id: Option<&str>,
-) -> Result<(), AppError> {
+pub fn remove_resource(call: &ServerCall, kind: ResourceKind, name: &str) -> Result<(), AppError> {
     check_existing(kind, name)?;
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
+    with_long_work_client(call, |client, profile| {
+        let mut session = Session::open(client, profile, &call.store)?;
         let output = session.run(&format!("{} rm -- {}", noun(kind), quote_shell(name)))?;
         if output.exit_code == 0 {
             return Ok(());
@@ -266,19 +259,13 @@ pub fn remove_resource(
 
 /// Создаёт том или сеть. Занятое имя проверяется заранее: `volume create` на
 /// него отвечает успехом и ничего не создаёт.
-pub fn create_resource(
-    store: &Store,
-    server_id: &str,
-    kind: ResourceKind,
-    name: &str,
-    operation_id: Option<&str>,
-) -> Result<(), AppError> {
+pub fn create_resource(call: &ServerCall, kind: ResourceKind, name: &str) -> Result<(), AppError> {
     check_name(name)?;
     if !matches!(kind, ResourceKind::Volume | ResourceKind::Network) {
         return Err("Only volumes and networks are created by name".into());
     }
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
+    with_long_work_client(call, |client, profile| {
+        let mut session = Session::open(client, profile, &call.store)?;
         if session.exists(kind, name)? {
             return Err(ContainerFailure::new(ContainerReason::NameTaken, name).into());
         }
@@ -288,15 +275,10 @@ pub fn create_resource(
 }
 
 /// Скачивает образ. На медленном канале команда может молчать минутами.
-pub fn pull_image(
-    store: &Store,
-    server_id: &str,
-    image: &str,
-    operation_id: Option<&str>,
-) -> Result<(), AppError> {
+pub fn pull_image(call: &ServerCall, image: &str) -> Result<(), AppError> {
     check_image(image)?;
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
+    with_long_work_client(call, |client, profile| {
+        let mut session = Session::open(client, profile, &call.store)?;
         let output = session.run(&format!("pull -- {}", quote_shell(image)))?;
         finished(&output, image)
     })

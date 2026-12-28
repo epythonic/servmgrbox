@@ -7,8 +7,9 @@ use crate::container_items::json_text;
 use crate::container_items::Container;
 use crate::container_runtime::{self, run_container_log_command};
 use crate::containers::{ContainerMount, ContainerProfile, ResourceKind};
-use crate::ssh::{command_error, quote_shell, with_client, COMMAND_TIMEOUT};
-use crate::storage::Store;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
+use crate::ssh::{command_error, quote_shell, with_client};
 use crate::AppError;
 use serde_json::Value;
 
@@ -24,15 +25,10 @@ const JOURNAL_SHOWN_BYTES: usize = 1024 * 1024;
 ///
 /// Журнал, который программа не отдаёт (другой драйвер журналов), — не ошибка
 /// сведений: причина лежит рядом с ними.
-pub fn read_container(
-    store: &Store,
-    server_id: &str,
-    container: &str,
-    operation_id: Option<&str>,
-) -> Result<ContainerProfile, AppError> {
+pub fn read_container(call: &ServerCall, container: &str) -> Result<ContainerProfile, AppError> {
     check_name(container)?;
-    with_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
+    with_client(call, |client, profile| {
+        let mut session = Session::open(client, profile, &call.store)?;
         let found = session.container(container)?.ok_or_else(|| {
             AppError::from(ContainerFailure::new(ContainerReason::NotFound, container))
         })?;
@@ -40,18 +36,17 @@ pub fn read_container(
         let description = run_container_log_command(
             session.client,
             profile,
-            store,
+            &call.store,
             &session.runtime,
             &format!("{program} container inspect -- {}", quote_shell(container)),
         )?;
         let journal = container_runtime::run(
             session.client,
             profile,
-            store,
+            &call.store,
             &session.runtime,
             &container_runtime::container_log_command(&program, container, JOURNAL_LINES),
-            Some(JOURNAL_READ_BYTES),
-            COMMAND_TIMEOUT,
+            Limits::of_output(JOURNAL_READ_BYTES),
         )
         .and_then(|output| {
             if output.exit_code == 0 {
@@ -94,14 +89,12 @@ fn last_lines(text: &str, limit: usize) -> Vec<String> {
 /// Полное описание ресурса в том виде, в каком его печатает программа. В нём
 /// видны и значения переменных окружения.
 pub fn inspect_resource(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     kind: ResourceKind,
     name: &str,
-    operation_id: Option<&str>,
 ) -> Result<String, AppError> {
     check_existing(kind, name)?;
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_client(call, |client, profile| {
         let runtime = runtime_of(client)?;
         let command = format!(
             "{} {} inspect -- {}",
@@ -109,7 +102,7 @@ pub fn inspect_resource(
             noun(kind),
             quote_shell(name)
         );
-        run_container_log_command(client, profile, store, &runtime, &command)
+        run_container_log_command(client, profile, &call.store, &runtime, &command)
     })
 }
 

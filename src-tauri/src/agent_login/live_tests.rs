@@ -8,6 +8,7 @@
 use crate::app_error::Refusal;
 use crate::firewall::{FirewallRuleResult, NewFirewallRule, RuleEffect, RuleProtocol};
 use crate::models::{ServerDraft, ServerProfile};
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::Live;
 use crate::ssh::{
     quote_shell, with_client, Cancellation, ConnectionFailure, ConnectionStep, SshClient,
@@ -276,7 +277,8 @@ fn live_a_refusal_of_the_agent_is_not_a_rejected_login() {
     let live = Live::new();
     let profile = server(&live, OLD, &account.name, &agent.line, &agent.fake.path());
     agent.set(REFUSE);
-    let refused = with_client(&live.store, &profile.id, None, |_, _| Ok(())).unwrap_err();
+    let refused =
+        with_client(&ServerCall::new(&live.store, &profile.id), |_, _| Ok(())).unwrap_err();
     assert_eq!(
         ConnectionFailure::of(&refused).unwrap().step,
         ConnectionStep::AgentRefused
@@ -318,9 +320,10 @@ fn live_waiting_for_the_agent_can_be_cancelled() {
     }
     let other = Live::new();
     let neighbour = other.trusted_server(NEW);
-    let answer = with_client(&other.store, &neighbour.id, None, |client, _| {
-        client.exec_ok("echo free")
-    });
+    let answer = with_client(
+        &ServerCall::new(&other.store, &neighbour.id),
+        |client, _| client.exec_ok("echo free"),
+    );
     assert_eq!(answer.unwrap().trim(), "free");
     assert!(!waiting.is_finished());
     cancellation.request();
@@ -398,7 +401,7 @@ fn live_a_firewall_change_needs_the_agent() {
     let live = Live::new();
     let profile = server(&live, FIREWALL, "root", &agent.line, &agent.fake.path());
     let sh = |command: &str| {
-        with_client(&live.store, &profile.id, None, |client, _| {
+        with_client(&ServerCall::new(&live.store, &profile.id), |client, _| {
             client.exec_ok(command)
         })
         .unwrap()
@@ -411,7 +414,7 @@ fn live_a_firewall_change_needs_the_agent() {
             protocol: RuleProtocol::Tcp,
             source: None,
         };
-        crate::firewall::add_rule(&live.store, &profile.id, &rule, false, None)
+        crate::firewall::add_rule(&ServerCall::new(&live.store, &profile.id), &rule, false)
     };
     assert!(change(RuleEffect::Deny, 8081).is_ok());
     let kept = sh("ufw status");

@@ -6,6 +6,7 @@ use crate::app_error::Refusal;
 use crate::container_runtime::live_tests::FakeDocker;
 use crate::logs::{LogOrigin, LogRequest};
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{docker_server, logind_server, systemd_server, Live};
 use crate::ssh::with_client;
 use crate::sudo::live_tests::PASSWORD;
@@ -102,7 +103,7 @@ fn file(path: &str) -> Value {
 
 /// Команда на сервере по другому соединению; её вывод без пробелов по краям.
 fn sh(live: &Live, server: &str, command: &str) -> String {
-    with_client(&live.store, server, None, |client, _| {
+    with_client(&ServerCall::new(&live.store, server), |client, _| {
         client.exec_ok(command)
     })
     .unwrap()
@@ -322,7 +323,8 @@ fn live_a_partial_journal_is_called_partial() {
     // То же в сведениях о службе; без просьбы журнал от root не читается.
     let details = |user: &str, whole: bool| {
         let server = live.trusted_server_as(2228, user).id;
-        crate::services::read_service(&live.store, &server, "ssh.service", whole, None).unwrap()
+        crate::services::read_service(&ServerCall::new(&live.store, &server), "ssh.service", whole)
+            .unwrap()
     };
     let of_sudo = details("fwadmin", true);
     assert!(!of_sudo.journal_partial && !of_sudo.journal.unwrap().is_empty());

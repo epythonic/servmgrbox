@@ -2,6 +2,7 @@
 
 use crate::app_state::AppState;
 use crate::saved_commands::{CommandRun, SavedCommand, SavedCommandInput};
+use crate::server_call::ServerCall;
 use crate::{saved_commands, AppError};
 use tauri::{AppHandle, Emitter, State};
 
@@ -41,19 +42,14 @@ pub(crate) fn get_terminal_command(command: String, as_root: bool) -> Result<Str
 #[tauri::command]
 pub(crate) fn run_saved_command(
     app: AppHandle,
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     command: String,
     as_root: bool,
-    operation_id: Option<String>,
 ) -> Result<CommandRun, AppError> {
     saved_commands::run(
-        &state.store,
-        &server_id,
+        &call,
         &command,
-        as_root,
-        operation_id.as_deref(),
-        // Потерянное событие ничего не портит: итог принесёт весь вывод.
+        as_root, // Потерянное событие ничего не портит: итог принесёт весь вывод.
         &|output| {
             let _ = app.emit("command-output", output);
         },

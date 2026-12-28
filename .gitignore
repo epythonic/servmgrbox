@@ -1,13 +1,11 @@
-node_modules
-dist
-target
-**/.DS_Store
-src-tauri/gen
+# Сборка
+/dist/
+/release/
+/node_modules/
+/src-tauri/gen/
+/src-tauri/target/
+
+# Следы системы и программ
+.DS_Store
 *.log
 __pycache__/
-*.py[cod]
-**/__pycache__
-LOCAL.md
-AGENTS.md
-PROJECT.md
-/release

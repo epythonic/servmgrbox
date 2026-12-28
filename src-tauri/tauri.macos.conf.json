@@ -4,7 +4,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "servmgrbox — control for your servers",
+        "title": "servmgrbox",
         "width": 1200,
         "height": 780,
         "minWidth": 640,

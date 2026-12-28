@@ -5,6 +5,7 @@ mod models;
 
 pub(crate) use self::models::*;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::AppError;
 use std::collections::{HashMap, HashSet};
@@ -33,11 +34,10 @@ pub(crate) fn read(
     let mark = new_mark();
     let mut arguments = vec![mark.as_str()];
     arguments.extend(keep.iter().map(String::as_str));
-    let output = client.exec_posix_script_bounded_with_timeout(
+    let output = client.read_script(
         &format!("{ACCESS_SCRIPT}\n{UNITS_SCRIPT}"),
         &arguments,
-        SERVICE_LIST_LIMIT_BYTES,
-        patience,
+        Limits::of_output(SERVICE_LIST_LIMIT_BYTES).with_silence(patience),
     )?;
     let list = parse_list(&output, &mark);
     // Начало без конца — оборванный список, а не короткий.

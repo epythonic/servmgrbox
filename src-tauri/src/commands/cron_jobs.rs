@@ -1,18 +1,13 @@
 //! Задачи cron.
 
-use crate::app_state::AppState;
 use crate::cron_jobs::{CronAction, CronForecast, CronJobInput, CronList, CronWriteResult};
+use crate::server_call::ServerCall;
 use crate::{cron_jobs, cron_schedule, AppError};
-use tauri::State;
 
 /// Задачи подключённого пользователя и системные задачи.
 #[tauri::command]
-pub(crate) fn list_cron_jobs(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<CronList, AppError> {
-    cron_jobs::list(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn list_cron_jobs(call: ServerCall) -> Result<CronList, AppError> {
+    cron_jobs::list(&call)
 }
 
 /// Ближайшие запуски введённого расписания; к серверу не обращается.
@@ -30,28 +25,18 @@ pub(crate) fn forecast_cron_schedule(
 /// строки crontab не меняются; при расхождении с сервером ничего не пишется.
 #[tauri::command]
 pub(crate) fn save_cron_job(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     input: CronJobInput,
-    operation_id: Option<String>,
 ) -> Result<CronWriteResult, AppError> {
-    cron_jobs::save(&state.store, &server_id, &input, operation_id.as_deref())
+    cron_jobs::save(&call, &input)
 }
 
 /// Включает, отключает или удаляет задачу в личном crontab пользователя.
 #[tauri::command]
 pub(crate) fn run_cron_action(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     id: String,
     action: CronAction,
-    operation_id: Option<String>,
 ) -> Result<CronWriteResult, AppError> {
-    cron_jobs::run_action(
-        &state.store,
-        &server_id,
-        &id,
-        action,
-        operation_id.as_deref(),
-    )
+    cron_jobs::run_action(&call, &id, action)
 }

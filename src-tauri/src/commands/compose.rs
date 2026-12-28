@@ -1,50 +1,37 @@
 //! Проекты Compose.
 
-use crate::app_state::AppState;
 use crate::compose::{
     ComposeActionRequest, ComposeList, ComposeOutcome, ComposeProfile, ComposeSearch, ComposeTarget,
 };
+use crate::server_call::ServerCall;
 use crate::{compose, AppError};
-use tauri::State;
 
 /// Запущенные проекты Compose с состоянием служб.
 #[tauri::command]
-pub(crate) fn list_compose_projects(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<ComposeList, AppError> {
-    compose::projects::list_projects(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn list_compose_projects(call: ServerCall) -> Result<ComposeList, AppError> {
+    compose::projects::list_projects(&call)
 }
 
 /// Файлы Compose на диске сервера.
 #[tauri::command]
-pub(crate) fn find_compose_files(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<ComposeSearch, AppError> {
-    compose::files::find_files(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn find_compose_files(call: ServerCall) -> Result<ComposeSearch, AppError> {
+    compose::files::find_files(&call)
 }
 
 /// Службы из файлов проекта Compose и что изменит их применение.
 #[tauri::command]
 pub(crate) fn read_compose_project(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     target: ComposeTarget,
-    operation_id: Option<String>,
 ) -> Result<ComposeProfile, AppError> {
-    compose::profile::read_profile(&state.store, &server_id, &target, operation_id.as_deref())
+    compose::profile::read_profile(&call, &target)
 }
 
 /// Действие с проектом Compose или его службой; возвращает, чем оно кончилось.
 #[tauri::command]
 pub(crate) fn run_compose_action(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     request: ComposeActionRequest,
-    operation_id: Option<String>,
 ) -> Result<ComposeOutcome, AppError> {
-    compose::actions::run_action(&state.store, &server_id, &request, operation_id.as_deref())
+    compose::actions::run_action(&call, &request)
 }

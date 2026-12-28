@@ -5,9 +5,10 @@ use super::enable::ENABLE_SCRIPT;
 use super::SCRIPT_TIMEOUT;
 use crate::firewall::FirewallGap;
 use crate::models::ServerProfile;
+use crate::ssh::Limits;
 use crate::ssh::{ensure_login_secrets, ExecOutput, SshClient};
 use crate::storage::Store;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, run_root_script, RootGap};
+use crate::sudo::{read_root_script, root_gap, run_root_script, RootGap};
 use crate::AppError;
 use std::time::{Duration, Instant};
 
@@ -161,13 +162,13 @@ impl Host for SshHost<'_> {
     }
 
     fn state(&mut self, arguments: &[&str]) -> Result<String, AppError> {
-        execute_privileged_posix_script_bounded(
+        read_root_script(
             self.client,
             self.profile,
             self.store,
             STATE_SCRIPT,
             arguments,
-            STATE_LIMIT,
+            Limits::of_output(STATE_LIMIT),
         )
     }
 
@@ -499,7 +500,7 @@ pub(crate) mod testing {
 
         fn state(&mut self, arguments: &[&str]) -> Result<String, AppError> {
             self.client
-                .exec_posix_script_bounded(STATE_SCRIPT, arguments, STATE_LIMIT)
+                .read_script(STATE_SCRIPT, arguments, Limits::of_output(STATE_LIMIT))
         }
 
         fn profile_port(&self) -> u16 {

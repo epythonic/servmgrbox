@@ -71,6 +71,7 @@ mod script_output;
 mod sealed_file;
 mod security;
 mod security_failure;
+mod server_call;
 mod server_failure;
 mod server_files;
 mod server_list_failure;
@@ -105,7 +106,6 @@ use tauri::{App, Emitter, Manager};
 /// Открывает окно приложения и работает, пока оно не закрыто.
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| Ok(prepare(app)?))

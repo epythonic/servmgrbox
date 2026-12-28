@@ -5,6 +5,7 @@ use super::*;
 use crate::container_runtime::live_tests::FakeDocker;
 use crate::inventory::VisitOutcome;
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{docker_server, fw_server, systemd_server, Live};
 use crate::ssh::{self, ConnectionStep};
 use crate::AppError;
@@ -23,13 +24,16 @@ const PARTS: [InventoryPart; 5] = [
 
 /// Выполняет команду от пользователя соединения и возвращает её вывод.
 fn sh(live: &Live, id: &str, command: &str) -> String {
-    with_client(&live.store, id, None, |client, _| client.exec_ok(command)).unwrap()
+    with_client(&ServerCall::new(&live.store, id), |client, _| {
+        client.exec_ok(command)
+    })
+    .unwrap()
 }
 
 /// Читает часть описи и возвращает запись.
 fn part(live: &Live, id: &str, part: InventoryPart, as_root: bool) -> InventoryRecord {
     let began = Instant::now();
-    let record = read_part(&live.store, id, part, as_root, None)
+    let record = read_part(&ServerCall::new(&live.store, id), part, as_root)
         .unwrap()
         .unwrap();
     eprintln!("{part:?} took {:?}", began.elapsed());
@@ -221,7 +225,7 @@ fn live_a_visit_leaves_nothing_behind() {
     );
     let behind = server_on(&live, VISITED, "servmgrbox123", Some(&gate.id));
     let began = Instant::now();
-    let outcome = visit::visit(&live.store, &behind, false, None).unwrap();
+    let outcome = visit::visit(&ServerCall::new(&live.store, &behind), false).unwrap();
     eprintln!("a visit through a gate took {:?}", began.elapsed());
     let VisitOutcome::Read { records } = &outcome else {
         panic!("{outcome:?}");
@@ -241,9 +245,9 @@ fn live_a_visit_leaves_nothing_behind() {
         .unwrap();
     assert_eq!(left.split_whitespace().collect::<Vec<_>>(), ["0", "1"]);
 
-    let connected = crate::overview::connect(&live.store, &behind, None);
+    let connected = crate::overview::connect(&ServerCall::new(&live.store, &behind));
     assert!(connected.is_ok(), "{:?}", connected.err());
-    let outcome = visit::visit(&live.store, &behind, false, None).unwrap();
+    let outcome = visit::visit(&ServerCall::new(&live.store, &behind), false).unwrap();
     assert!(matches!(outcome, VisitOutcome::Read { records } if records.len() == PARTS.len()));
     let server = live.store.get_server(&behind).unwrap();
     assert!(ssh::visit::is_open(&server));
@@ -260,7 +264,7 @@ fn live_a_visit_leaves_nothing_behind() {
     );
     std::thread::sleep(Duration::from_millis(800));
     assert!(ssh::visit::is_open(&server), "the cache does not know yet");
-    let outcome = visit::visit(&live.store, &behind, true, None).unwrap();
+    let outcome = visit::visit(&ServerCall::new(&live.store, &behind), true).unwrap();
     assert_eq!(outcome, VisitOutcome::Disconnected);
     assert!(!ssh::visit::is_open(&server));
     let logins = root
@@ -287,14 +291,14 @@ fn live_a_visit_does_not_decide_about_host_keys() {
     live.write(&[]);
     for id in [&gate, &behind] {
         assert_eq!(
-            visit::visit(&live.store, id, false, None).unwrap(),
+            visit::visit(&ServerCall::new(&live.store, id), false).unwrap(),
             question(false)
         );
     }
     let foreign = [live.real_line("[127.0.0.1]:2222", 2221, "ssh-ed25519")];
     live.write(&foreign);
     assert_eq!(
-        visit::visit(&live.store, &gate, false, None).unwrap(),
+        visit::visit(&ServerCall::new(&live.store, &gate), false).unwrap(),
         question(true)
     );
     let path = live.store.known_hosts_path().unwrap();
@@ -333,7 +337,7 @@ fn live_a_rejected_visit_is_not_repeated() {
     let wrong = server_on(&live, PASSWORDS, "wrong", Some(&gate.id));
     let next = server_on(&live, 22, "servmgrbox123", Some(&wrong));
     let unsuitable = server_on(&live, KEYS_ONLY, "servmgrbox123", Some(&gate.id));
-    let visit = |id: &str| visit::visit(&live.store, id, false, None).unwrap();
+    let visit = |id: &str| visit::visit(&ServerCall::new(&live.store, id), false).unwrap();
     let rejected_by = |id: &str| VisitOutcome::RejectedBefore {
         server_id: id.to_string(),
     };
@@ -387,8 +391,12 @@ fn live_a_silent_server_does_not_hold_the_visit() {
     live.write(&[]);
     let id = server_on(&live, port, "servmgrbox123", None);
     let began = Instant::now();
-    let outcome =
-        visit::visit_within(&live.store, &id, false, None, Duration::from_millis(1500)).unwrap();
+    let outcome = visit::visit_within(
+        &ServerCall::new(&live.store, &id),
+        false,
+        Duration::from_millis(1500),
+    )
+    .unwrap();
     assert!(
         matches!(&outcome, VisitOutcome::Failed { failure } if failure.step == ConnectionStep::Timeout),
         "{outcome:?}"
@@ -399,7 +407,10 @@ fn live_a_silent_server_does_not_hold_the_visit() {
         ssh::cancel_operation("live-visit");
     });
     let began = Instant::now();
-    let stopped = visit::visit(&live.store, &id, false, Some("live-visit"));
+    let stopped = visit::visit(
+        &ServerCall::new(&live.store, &id).within("live-visit"),
+        false,
+    );
     assert_eq!(stopped, Err(AppError::CANCELLED));
     assert!(began.elapsed() < Duration::from_secs(3));
     canceller.join().unwrap();
@@ -420,8 +431,12 @@ fn live_a_visit_keeps_what_it_has_read() {
         .unwrap();
     let (live, id) = fw_server();
     let began = Instant::now();
-    let outcome =
-        visit::visit_within(&live.store, &id, false, None, Duration::from_secs(4)).unwrap();
+    let outcome = visit::visit_within(
+        &ServerCall::new(&live.store, &id),
+        false,
+        Duration::from_secs(4),
+    )
+    .unwrap();
     assert!(began.elapsed() < Duration::from_secs(6));
     let VisitOutcome::Read { records } = outcome else {
         panic!("{outcome:?}");
@@ -453,7 +468,7 @@ fn live_a_silent_agent_is_not_a_rejection() {
         "agentKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f k",
     }));
     let id = crate::storage::tests::save(&live.store, &draft).id;
-    let outcome = visit::visit(&live.store, &id, false, None).unwrap();
+    let outcome = visit::visit(&ServerCall::new(&live.store, &id), false).unwrap();
     assert!(
         matches!(&outcome, VisitOutcome::Failed { failure } if failure.step == ConnectionStep::AgentSilent && !failure.counted),
         "{outcome:?}"

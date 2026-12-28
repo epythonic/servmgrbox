@@ -1,29 +1,20 @@
 //! Пользователи и группы.
 
 use crate::accounts::{AccountList, AccountLogins, AccountOutcome, AccountRemovalPlan, NewAccount};
-use crate::app_state::AppState;
+use crate::server_call::ServerCall;
 use crate::{accounts, AppError};
-use tauri::State;
 use zeroize::Zeroizing;
 
 /// Пользователи и группы сервера.
 #[tauri::command]
-pub(crate) fn read_accounts(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<AccountList, AppError> {
-    accounts::list(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn read_accounts(call: ServerCall) -> Result<AccountList, AppError> {
+    accounts::list(&call)
 }
 
 /// Может ли каждый пользователь войти; без root — «неизвестно» с причиной.
 #[tauri::command]
-pub(crate) fn read_account_logins(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<AccountLogins, AppError> {
-    accounts::logins(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn read_account_logins(call: ServerCall) -> Result<AccountLogins, AppError> {
+    accounts::logins(&call)
 }
 
 /// Проверяет поля нового пользователя; к серверу не обращается.
@@ -35,160 +26,97 @@ pub(crate) fn check_new_account(input: NewAccount) -> Result<(), AppError> {
 /// Создаёт пользователя; без пароля — со входом только по ключу.
 #[tauri::command]
 pub(crate) fn create_account(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     input: NewAccount,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    accounts::create(&state.store, &server_id, &input, operation_id.as_deref())
+    accounts::create(&call, &input)
 }
 
 /// Описывает, что удалится вместе с пользователем; ничего не меняет.
 #[tauri::command]
 pub(crate) fn plan_account_removal(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
-    operation_id: Option<String>,
 ) -> Result<AccountRemovalPlan, AppError> {
-    accounts::removal_plan(&state.store, &server_id, &name, operation_id.as_deref())
+    accounts::removal_plan(&call, &name)
 }
 
 /// Удаляет пользователя, если UID и каталог прежние; каталог стирает только с
 /// `erase_home`.
 #[tauri::command]
 pub(crate) fn remove_account(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
     uid: u32,
     home: String,
     erase_home: bool,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    accounts::remove(
-        &state.store,
-        &server_id,
-        &name,
-        uid,
-        &home,
-        erase_home,
-        operation_id.as_deref(),
-    )
+    accounts::remove(&call, &name, uid, &home, erase_home)
 }
 
 /// Закрывает пользователю вход или возвращает его.
 #[tauri::command]
 pub(crate) fn set_account_lock(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
     uid: u32,
     locked: bool,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    accounts::set_lock(
-        &state.store,
-        &server_id,
-        &name,
-        uid,
-        locked,
-        operation_id.as_deref(),
-    )
+    accounts::set_lock(&call, &name, uid, locked)
 }
 
 /// Меняет пароль; пользователю соединения — только с `accept_own_password`.
 #[tauri::command]
 pub(crate) fn set_account_password(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
     uid: u32,
     password: String,
     accept_own_password: bool,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
     let password = Zeroizing::new(password);
-    accounts::set_password(
-        &state.store,
-        &server_id,
-        &name,
-        uid,
-        &password,
-        accept_own_password,
-        operation_id.as_deref(),
-    )
+    accounts::set_password(&call, &name, uid, &password, accept_own_password)
 }
 
 /// Меняет оболочку, если сейчас она `expected`.
 #[tauri::command]
 pub(crate) fn set_account_shell(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
     uid: u32,
     expected: String,
     shell: String,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    accounts::set_shell(
-        &state.store,
-        &server_id,
-        &name,
-        uid,
-        &expected,
-        &shell,
-        operation_id.as_deref(),
-    )
+    accounts::set_shell(&call, &name, uid, &expected, &shell)
 }
 
 /// Заменяет дополнительные группы, если сейчас их ровно `expected`.
 #[tauri::command]
 pub(crate) fn change_account_groups(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
     expected: Vec<String>,
     groups: Vec<String>,
     accept_admin_loss: bool,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    accounts::set_groups(
-        &state.store,
-        &server_id,
-        &name,
-        &expected,
-        &groups,
-        accept_admin_loss,
-        operation_id.as_deref(),
-    )
+    accounts::set_groups(&call, &name, &expected, &groups, accept_admin_loss)
 }
 
 /// Создаёт обычную группу.
 #[tauri::command]
 pub(crate) fn create_account_group(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    accounts::create_group(&state.store, &server_id, &name, operation_id.as_deref())
+    accounts::create_group(&call, &name)
 }
 
 /// Удаляет группу, если её GID прежний.
 #[tauri::command]
 pub(crate) fn delete_account_group(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     name: String,
     gid: u32,
-    operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    accounts::delete_group(
-        &state.store,
-        &server_id,
-        &name,
-        gid,
-        operation_id.as_deref(),
-    )
+    accounts::delete_group(&call, &name, gid)
 }

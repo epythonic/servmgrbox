@@ -4,6 +4,7 @@
 use crate::container_runtime;
 use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::{ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
@@ -133,7 +134,7 @@ pub(crate) fn read_items(
             runtime,
             ITEMS_SCRIPT,
             arguments,
-            ITEMS_LIMIT_BYTES,
+            Limits::of_output(ITEMS_LIMIT_BYTES),
         )
     })
 }
@@ -150,8 +151,7 @@ fn read_without_root(
             client,
             ITEMS_SCRIPT,
             arguments,
-            ITEMS_LIMIT_BYTES,
-            patience,
+            Limits::of_output(ITEMS_LIMIT_BYTES).with_silence(patience),
         )
     })
 }

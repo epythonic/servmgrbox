@@ -32,7 +32,7 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const format = useFormatters();
 
-const icons: Record<LogView["source"]["kind"], IconName> = { system: "logs", service: "services", container: "docker", compose: "stack", file: "file" };
+const icons: Record<LogView["source"]["kind"], IconName> = { system: "logs", service: "services", container: "container", compose: "stack", file: "file" };
 const origin = computed(() => view.started?.origin ?? null);
 const query = computed({ get: () => view.query, set: (value) => { emit("search", value); } });
 const lines = computed({ get: () => view.lines, set: (value) => { emit("change", { lines: value }); } });

@@ -6,6 +6,7 @@ use crate::accounts::{
     AccountGroup, AccountList, AccountProtection, AccountUser, LastLogin, ShellState,
 };
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::AppError;
 use chrono::DateTime;
@@ -188,7 +189,7 @@ fn parse_list(output: &str, mark: &str) -> Option<AccountList> {
 /// Читает список. Ничего не меняет.
 pub(super) fn read(client: &mut SshClient) -> Result<AccountList, AppError> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(LIST_SCRIPT, &[&mark], OUTPUT_LIMIT)?;
+    let output = client.read_script(LIST_SCRIPT, &[&mark], Limits::of_output(OUTPUT_LIMIT))?;
     parse_list(&output, &mark).ok_or_else(|| "The server did not describe its accounts".into())
 }
 

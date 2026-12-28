@@ -26,7 +26,7 @@ pub(crate) use self::capabilities::{detect_capabilities, ServerCapabilities};
 pub(crate) use self::connect::ensure_login_secrets;
 pub(crate) use self::exec::{
     command_error, is_permission_error, is_permission_message, ExecOutput, Limits, LiveStep,
-    RawOutput, COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, LONG_COMMAND_TIMEOUT,
+    RawOutput, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 pub(crate) use self::failure::{ConnectionFailure, ConnectionStep};
 #[cfg(test)]

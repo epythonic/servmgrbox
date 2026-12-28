@@ -11,21 +11,16 @@ mod models;
 
 pub(crate) use self::models::*;
 use crate::container_runtime;
+use crate::server_call::ServerCall;
 use crate::ssh::with_client;
-use crate::storage::Store;
 use crate::AppError;
 
 /// Команда для терминала внутри контейнера и найденная в нём оболочка.
-pub fn container_exec(
-    store: &Store,
-    server_id: &str,
-    container: &str,
-    operation_id: Option<&str>,
-) -> Result<ContainerExec, AppError> {
+pub fn container_exec(call: &ServerCall, container: &str) -> Result<ContainerExec, AppError> {
     actions::check_name(container)?;
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_client(call, |client, profile| {
         let (command, shell) =
-            container_runtime::terminal_command(client, profile, store, container)?;
+            container_runtime::terminal_command(client, profile, &call.store, container)?;
         Ok(ContainerExec {
             command,
             shell: shell.to_string(),
@@ -65,7 +60,10 @@ mod live_tests {
         ] {
             docker.mode(mode);
             let id = live.trusted_server_as(2224, user).id;
-            let failure = refused(create::create_container(&live.store, &id, &draft, None));
+            let failure = refused(create::create_container(
+                &ServerCall::new(&live.store, &id),
+                &draft,
+            ));
             assert_eq!(failure.reason, ContainerReason::Failed);
             assert_eq!(
                 failure.detail, "sh: /data: Permission denied",
@@ -80,7 +78,10 @@ mod live_tests {
         // Служба не отвечает: действие не запускается.
         docker.mode("stopped");
         let id = live.trusted_server_as(2224, "fwshell").id;
-        let failure = refused(create::create_container(&live.store, &id, &draft, None));
+        let failure = refused(create::create_container(
+            &ServerCall::new(&live.store, &id),
+            &draft,
+        ));
         assert_eq!(failure.reason, ContainerReason::Unavailable);
         assert!(
             failure.detail.contains("failed to connect"),
@@ -92,10 +93,12 @@ mod live_tests {
 
     /// Выполняет команду на сервере с Docker и возвращает её вывод.
     fn on(live: &crate::ssh::live_tests::Live, id: &str, command: &str) -> String {
-        with_client(&live.store, id, None, |client, _| client.exec_ok(command))
-            .unwrap()
-            .trim()
-            .to_string()
+        with_client(&ServerCall::new(&live.store, id), |client, _| {
+            client.exec_ok(command)
+        })
+        .unwrap()
+        .trim()
+        .to_string()
     }
 
     /// Причина отказа.
@@ -122,10 +125,10 @@ mod live_tests {
             return;
         };
         let act = |name: &str, action| {
-            actions::run_container_action(&live.store, &id, name, action, None)
+            actions::run_container_action(&ServerCall::new(&live.store, &id), name, action)
         };
         on(&live, &id, "docker run -d --name loop --restart always alpine:3 sh -c 'exit 3'; docker run -d --name slow --stop-timeout 40 alpine:3 sh -c 'trap : TERM; while :; do sleep 1; done'; docker create --name brief alpine:3 sh -c 'exit 7'; docker run -d --name sick --health-cmd 'exit 1' --health-interval 1s --health-retries 1 --label com.docker.compose.project=shop alpine:3 sleep 600; sleep 4");
-        let list = lists::list_containers(&live.store, &id, None).unwrap();
+        let list = lists::list_containers(&ServerCall::new(&live.store, &id)).unwrap();
         assert_eq!((list.runtime.as_str(), list.truncated), ("docker", false));
         let find = |name: &str| list.items.iter().find(|item| item.name == name).unwrap();
         assert_eq!(
@@ -168,7 +171,7 @@ mod live_tests {
             let stop = scope.spawn(|| act("slow", ContainerAction::Stop));
             std::thread::sleep(std::time::Duration::from_secs(2));
             let started = std::time::Instant::now();
-            lists::list_containers(&live.store, &id, None).unwrap();
+            lists::list_containers(&ServerCall::new(&live.store, &id)).unwrap();
             assert!(started.elapsed().as_secs() < 10);
             assert!(!stop.is_finished());
             let slow = present(stop.join().unwrap());
@@ -196,7 +199,7 @@ mod live_tests {
                 ..ContainerDraft::default()
             };
             change(&mut draft);
-            create::create_container(&live.store, &id, &draft, None)
+            create::create_container(&ServerCall::new(&live.store, &id), &draft)
         };
         let echo = present(draft(&|it| {
             it.image = "app:1".to_string();
@@ -207,7 +210,7 @@ mod live_tests {
             (echo.state, echo.exit_code),
             (ContainerState::Exited, Some(0))
         );
-        let read = |name: &str| profile::read_container(&live.store, &id, name, None);
+        let read = |name: &str| profile::read_container(&ServerCall::new(&live.store, &id), name);
         assert_eq!(read("echo").unwrap().journal.unwrap(), ["app --port 80 81"]);
 
         let web = present(draft(&|it| {
@@ -233,11 +236,14 @@ mod live_tests {
             (Some(67_108_864), Some("0.5"))
         );
         assert_eq!(details.mounts[0].source, "data");
-        let whole =
-            profile::inspect_resource(&live.store, &id, ResourceKind::Container, "web", None)
-                .unwrap();
+        let whole = profile::inspect_resource(
+            &ServerCall::new(&live.store, &id),
+            ResourceKind::Container,
+            "web",
+        )
+        .unwrap();
         assert!(whole.contains("hunter2"));
-        let load = lists::read_load(&live.store, &id, None).unwrap();
+        let load = lists::read_load(&ServerCall::new(&live.store, &id)).unwrap();
         assert_eq!(load.len(), 1);
         assert!(web.id.starts_with(&load[0].id) && load[0].memory_usage_bytes.is_some());
 
@@ -268,7 +274,9 @@ mod live_tests {
             it.remove_on_exit = true;
         }));
         assert!(brief.auto_remove);
-        let act = |action| actions::run_container_action(&live.store, &id, "brief", action, None);
+        let act = |action| {
+            actions::run_container_action(&ServerCall::new(&live.store, &id), "brief", action)
+        };
         assert!(
             matches!(act(ContainerAction::Restart), Ok(ContainerOutcome::Present { container }) if container.auto_remove)
         );
@@ -314,7 +322,7 @@ mod live_tests {
             command: "sleep 600".to_string(),
             ..ContainerDraft::default()
         };
-        let created = create::create_container(&live.store, &id, &draft, None);
+        let created = create::create_container(&ServerCall::new(&live.store, &id), &draft);
         let count = on(
             &live,
             &id,
@@ -340,12 +348,16 @@ mod live_tests {
             &id,
             "printf 'FROM alpine:3\nLABEL a=1\n' | docker build -q -t two:1 -t two:2 -",
         );
-        let remove =
-            |kind, name: &str| actions::remove_resource(&live.store, &id, kind, name, None);
-        let create =
-            |kind, name: &str| actions::create_resource(&live.store, &id, kind, name, None);
+        let remove = |kind, name: &str| {
+            actions::remove_resource(&ServerCall::new(&live.store, &id), kind, name)
+        };
+        let create = |kind, name: &str| {
+            actions::create_resource(&ServerCall::new(&live.store, &id), kind, name)
+        };
         remove(ResourceKind::Image, "two:1").unwrap();
-        let images = lists::list_images(&live.store, &id, None).unwrap().items;
+        let images = lists::list_images(&ServerCall::new(&live.store, &id))
+            .unwrap()
+            .items;
         let tags = images
             .iter()
             .filter(|image| image.repository.as_deref() == Some("two"))
@@ -373,7 +385,9 @@ mod live_tests {
             &id,
             "docker run -d --name user -v shop:/data --network shop alpine:3 sleep 600",
         );
-        let volumes = lists::list_volumes(&live.store, &id, None).unwrap().items;
+        let volumes = lists::list_volumes(&ServerCall::new(&live.store, &id))
+            .unwrap()
+            .items;
         assert!(volumes[0].in_use == Some(true) && volumes[0].mountpoint.is_some());
         for kind in [ResourceKind::Volume, ResourceKind::Network] {
             let failure = refused(remove(kind, "shop"));
@@ -381,7 +395,9 @@ mod live_tests {
             assert!(!failure.detail.is_empty());
         }
         on(&live, &id, "docker rm -f user");
-        let volumes = lists::list_volumes(&live.store, &id, None).unwrap().items;
+        let volumes = lists::list_volumes(&ServerCall::new(&live.store, &id))
+            .unwrap()
+            .items;
         assert_eq!(volumes[0].in_use, Some(false));
         for kind in [ResourceKind::Volume, ResourceKind::Network] {
             remove(kind, "shop").unwrap();
@@ -390,15 +406,15 @@ mod live_tests {
                 ContainerReason::NotFound
             );
         }
-        let networks = lists::list_networks(&live.store, &id, None).unwrap().items;
+        let networks = lists::list_networks(&ServerCall::new(&live.store, &id))
+            .unwrap()
+            .items;
         assert_eq!(networks.len(), 3);
         assert!(networks.iter().all(|network| network.builtin));
         // Реестра под этим адресом нет: отказ программы с её сообщением.
         let failure = refused(actions::pull_image(
-            &live.store,
-            &id,
+            &ServerCall::new(&live.store, &id),
             "127.0.0.1:1/none:1",
-            None,
         ));
         assert_eq!(failure.reason, ContainerReason::Failed);
         assert!(!failure.detail.is_empty());
@@ -410,7 +426,8 @@ mod live_tests {
     fn live_a_server_without_containers_says_so() {
         let _turn = firewall_server_turn();
         let (live, id) = fw_server();
-        let failure = refused(lists::list_containers(&live.store, &id, None).map(|_| ()));
+        let failure =
+            refused(lists::list_containers(&ServerCall::new(&live.store, &id)).map(|_| ()));
         assert_eq!(
             (failure.reason, failure.detail.as_str()),
             (ContainerReason::Unavailable, "")

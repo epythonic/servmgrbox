@@ -11,6 +11,7 @@ use crate::known_hosts::fingerprint;
 use crate::known_hosts::tests::{key, line};
 use crate::models::{AuthMethod, ServerProfile};
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::server_call::ServerCall;
 use crate::storage::Store;
 use serde_json::json;
 use ssh2::MethodType;
@@ -65,7 +66,7 @@ pub(crate) fn docker_server() -> Option<(Live, String, std::sync::MutexGuard<'st
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let live = Live::new();
     let server = live.trusted_server(2226);
-    with_client(&live.store, &server.id, None, |client, _| {
+    with_client(&ServerCall::new(&live.store, &server.id), |client, _| {
         client.exec_ok(
             "docker ps -aq | xargs -r docker rm -f; docker volume ls -q | xargs -r docker volume rm; docker network prune -f; docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -v '^alpine:3$' | xargs -r docker image rm; true",
         )
@@ -115,7 +116,7 @@ pub(crate) fn logind_server() -> Option<(Live, String, std::sync::MutexGuard<'st
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let live = Live::new();
     let server = live.trusted_server(2228);
-    with_client(&live.store, &server.id, None, |client, _| {
+    with_client(&ServerCall::new(&live.store, &server.id), |client, _| {
         client.exec_ok("shutdown -c 2>&1; systemctl enable ssh.service 2>&1; rm -f /etc/ssh/sshd_config.d/zz-broken.conf")
     })
     .unwrap();
@@ -464,7 +465,7 @@ fn live_a_failed_connection_names_its_step() {
             "port": REJECTING, "password": "not-the-password",
         })),
     );
-    let error = with_client(&live.store, &wrong.id, None, |_, _| Ok(())).unwrap_err();
+    let error = with_client(&ServerCall::new(&live.store, &wrong.id), |_, _| Ok(())).unwrap_err();
     let rejected = ConnectionFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
     assert_eq!(rejected.step, ConnectionStep::Authentication);
     assert_eq!(rejected.server, "wrong password");

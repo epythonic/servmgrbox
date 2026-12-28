@@ -5,17 +5,14 @@ use crate::log_stream::{
     LogOutput, LogSignal, LogStreamClosed, LogStreamRequest, LogStreamStarted,
 };
 use crate::logs::LogFiles;
+use crate::server_call::ServerCall;
 use crate::{log_stream, logs, AppError};
 use tauri::{AppHandle, Emitter, State};
 
 /// Файлы журналов из `/var/log`, свежие первыми.
 #[tauri::command]
-pub(crate) fn get_log_files(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<LogFiles, AppError> {
-    logs::log_files(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn get_log_files(call: ServerCall) -> Result<LogFiles, AppError> {
+    logs::log_files(&call)
 }
 
 /// Начинает следить за журналом. Строки и конец приходят событиями.

@@ -4,6 +4,7 @@ use crate::app_state::AppState;
 use crate::models::ProblemLevel;
 use crate::overview::ServerOverview;
 use crate::problems::{HiddenProblem, ProblemPart, ProblemSignals};
+use crate::server_call::ServerCall;
 use crate::{overview, problems, AppError};
 use tauri::State;
 
@@ -11,12 +12,10 @@ use tauri::State;
 /// и от root ничего не выполняет.
 #[tauri::command]
 pub(crate) fn read_problem_signals(
-    state: State<'_, AppState>,
-    server_id: String,
+    call: ServerCall,
     part: ProblemPart,
-    operation_id: Option<String>,
 ) -> Result<ProblemSignals, AppError> {
-    problems::read(&state.store, &server_id, part, operation_id.as_deref())
+    problems::read(&call, part)
 }
 
 /// Проблемы, которые пользователь скрыл, на всех серверах.
@@ -40,10 +39,6 @@ pub(crate) fn set_hidden_problem(
 
 /// Обзор сервера одним ответом для экрана «Обзор».
 #[tauri::command]
-pub(crate) fn get_overview(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<ServerOverview, AppError> {
-    overview::overview(&state.store, &server_id, operation_id.as_deref())
+pub(crate) fn get_overview(call: ServerCall) -> Result<ServerOverview, AppError> {
+    overview::overview(&call)
 }

@@ -67,7 +67,7 @@ const facts = computed(() => [
     <div class="line" role="toolbar" :aria-label="t('sockets.details.selected', { port: portTitle(row) })">
       <strong class="name" data-sockets="selected">{{ portTitle(row) }}</strong>
       <AppButton v-if="service && canOpenServices" icon="services" data-sockets="open-service" @click="emit('open', 'services', { kind: 'services', query: service })">{{ t("sockets.details.openService") }}</AppButton>
-      <AppButton v-if="row.container && canOpenContainers" icon="docker" data-sockets="open-container" @click="emit('open', 'containers', { kind: 'containers', query: row.container.id ?? `:${row.port}` })">{{ t("sockets.details.openContainer") }}</AppButton>
+      <AppButton v-if="row.container && canOpenContainers" icon="container" data-sockets="open-container" @click="emit('open', 'containers', { kind: 'containers', query: row.container.id ?? `:${row.port}` })">{{ t("sockets.details.openContainer") }}</AppButton>
       <AppButton v-if="address" icon="tunnel" data-sockets="open-tunnel" @click="emit('open', 'tunnels', { kind: 'tunnel', host: address, port: row.port })">{{ t("sockets.details.openTunnel") }}</AppButton>
       <AppButton variant="quiet" icon="close" :label="t('sockets.details.clear')" data-sockets="clear" @click="emit('clear')" />
     </div>

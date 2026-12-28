@@ -7,9 +7,10 @@
 
 use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::models::ServerProfile;
+use crate::ssh::Limits;
 use crate::ssh::{
     command_error, detect_capabilities, is_permission_error, is_permission_message, quote_shell,
-    ContainerRuntime, ExecOutput, SshClient, COMMAND_TIMEOUT,
+    ContainerRuntime, ExecOutput, SshClient,
 };
 use crate::storage::Store;
 use crate::sudo::{self, RootMethod};
@@ -83,7 +84,10 @@ pub(crate) fn find(client: &mut SshClient) -> Result<Result<ContainerRuntime, St
 fn probe(client: &mut SshClient, program: &str) -> Result<Probe, AppError> {
     // Не `info`: Docker 20.10 пишет в нём об отказе в stdout.
     let command = format!("{program} ps -q >/dev/null");
-    match client.exec_bounded_with_timeout(&command, MAX_PROBE_OUTPUT_BYTES, PROBE_TIMEOUT) {
+    match client.exec_within(
+        &command,
+        Limits::of_output(MAX_PROBE_OUTPUT_BYTES).with_silence(PROBE_TIMEOUT),
+    ) {
         Ok(output) => Ok(classify(&output)),
         Err(error) if error.is_decided() => Err(error),
         Err(error) => Ok(Probe::Broken(error.to_string())),
@@ -125,18 +129,9 @@ pub(crate) fn run(
     store: &Store,
     runtime: &ContainerRuntime,
     command: &str,
-    max_output_bytes: Option<usize>,
-    idle: Duration,
+    limits: Limits,
 ) -> Result<ExecOutput, AppError> {
-    let result = sudo::run_as(
-        client,
-        profile,
-        store,
-        runtime.as_root,
-        command,
-        max_output_bytes,
-        idle,
-    );
+    let result = sudo::run_as(client, profile, store, runtime.as_root, command, limits);
     let denied = match &result {
         Ok(output) => output.exit_code != 0 && is_permission_error(output),
         Err(_) => true,
@@ -147,7 +142,7 @@ pub(crate) fn run(
     result
 }
 
-/// Выполняет читающий POSIX-скрипт с правами среды и возвращает его stdout.
+/// Выполняет читающий скрипт с правами среды и возвращает его stdout.
 pub(crate) fn run_script(
     client: &mut SshClient,
     profile: &ServerProfile,
@@ -155,45 +150,25 @@ pub(crate) fn run_script(
     runtime: &ContainerRuntime,
     script: &str,
     arguments: &[&str],
-    max_output_bytes: usize,
+    limits: Limits,
 ) -> Result<String, AppError> {
     if !runtime.as_root {
-        return run_script_without_root(
-            client,
-            script,
-            arguments,
-            max_output_bytes,
-            COMMAND_TIMEOUT,
-        );
+        return run_script_without_root(client, script, arguments, limits);
     }
-    let result = sudo::execute_privileged_posix_script_bounded(
-        client,
-        profile,
-        store,
-        script,
-        arguments,
-        max_output_bytes,
-    );
+    let result = sudo::read_root_script(client, profile, store, script, arguments, limits);
     forget_if_denied(client, &result);
     result
 }
 
 /// Выполняет читающий скрипт от пользователя соединения, даже если среда требует
-/// root: так читает то, что идёт само, по расписанию. `patience` — сколько ждать
-/// вывода от зависшей программы.
+/// root: так читает то, что идёт само, по расписанию.
 pub(crate) fn run_script_without_root(
     client: &mut SshClient,
     script: &str,
     arguments: &[&str],
-    max_output_bytes: usize,
-    patience: Duration,
+    limits: Limits,
 ) -> Result<String, AppError> {
-    let result = client.exec_posix_script_bounded_with_timeout(
-        script,
-        arguments,
-        max_output_bytes,
-        patience,
-    );
+    let result = client.read_script(script, arguments, limits);
     forget_if_denied(client, &result);
     result
 }
@@ -238,15 +213,7 @@ pub(crate) fn find_shell(
             quote_shell(container),
             quote_shell(shell)
         );
-        run(
-            client,
-            profile,
-            store,
-            runtime,
-            &command,
-            None,
-            COMMAND_TIMEOUT,
-        )
+        run(client, profile, store, runtime, &command, Limits::default())
     })
 }
 
@@ -263,16 +230,8 @@ fn ensure_running(
         runtime.program,
         quote_shell(container)
     );
-    let limit = Some(MAX_PROBE_OUTPUT_BYTES);
-    let state = run(
-        client,
-        profile,
-        store,
-        runtime,
-        &command,
-        limit,
-        COMMAND_TIMEOUT,
-    )?;
+    let limits = Limits::of_output(MAX_PROBE_OUTPUT_BYTES);
+    let state = run(client, profile, store, runtime, &command, limits)?;
     match state.successful()?.trim() {
         "true" => Ok(()),
         _ => Err(ContainerFailure::new(ContainerReason::NotRunning, container).into()),
@@ -335,8 +294,7 @@ pub(crate) fn run_container_log_command(
         store,
         runtime,
         command,
-        Some(MAX_LOG_OUTPUT_BYTES),
-        COMMAND_TIMEOUT,
+        Limits::of_output(MAX_LOG_OUTPUT_BYTES),
     )?;
     let truncated = output.truncated;
     let mut text = output.successful()?;
@@ -560,8 +518,7 @@ denied
             &live.store,
             &runtime,
             "docker stop web",
-            None,
-            COMMAND_TIMEOUT,
+            Limits::default(),
         )
         .unwrap();
         assert_eq!(output.exit_code, 1);

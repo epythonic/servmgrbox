@@ -11,7 +11,7 @@ use crate::credentials::SecretKind;
 use crate::models::ServerProfile;
 use crate::ssh::{
     command_error, quote_all, quote_shell, script_command, ExecOutput, Limits, RawOutput,
-    SshClient, COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, LONG_COMMAND_TIMEOUT,
+    SshClient, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::AppError;
@@ -288,55 +288,40 @@ pub(crate) fn run_as(
     store: &Store,
     as_root: bool,
     command: &str,
-    max_output_bytes: Option<usize>,
-    idle: Duration,
+    limits: Limits,
 ) -> Result<ExecOutput, AppError> {
-    let limits = Limits {
-        output: max_output_bytes.unwrap_or(DEFAULT_OUTPUT_LIMIT),
-        silence: idle,
-        cancellable: true,
-    };
     if as_root {
         execute(client, profile, store, command, None, limits)
     } else {
-        exec(client, command, None, limits)
+        client.exec_within(command, limits)
     }
 }
 
-/// Выполняет команду от root и возвращает её stdout.
-pub(crate) fn execute_privileged(
+/// Выполняет команду от root и возвращает её stdout; ненулевой код — ошибка.
+pub(crate) fn read_as_root(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
     command: &str,
 ) -> Result<String, AppError> {
-    run_as(client, profile, store, true, command, None, COMMAND_TIMEOUT)
-        .and_then(ExecOutput::successful)
+    execute(client, profile, store, command, None, Limits::default())?.successful()
 }
 
-/// Выполняет POSIX-скрипт от root и возвращает его stdout. Вывод сверх
-/// `max_output_bytes` — ошибка.
-pub(crate) fn execute_privileged_posix_script_bounded(
+/// Выполняет скрипт от root и возвращает его stdout. Ненулевой код и вывод сверх
+/// предела — ошибки.
+pub(crate) fn read_root_script(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
     script: &str,
     arguments: &[&str],
-    max_output_bytes: usize,
+    limits: Limits,
 ) -> Result<String, AppError> {
-    let limits = Limits {
-        output: max_output_bytes,
-        ..Limits::default()
-    };
-    let output = execute(
-        client,
-        profile,
-        store,
-        &script_command(arguments),
-        Some(script.as_bytes()),
-        limits,
-    )?;
-    output.whole(max_output_bytes)?.successful()
+    let command = script_command(arguments);
+    let script = Some(script.as_bytes());
+    execute(client, profile, store, &command, script, limits)?
+        .whole(limits.output)?
+        .successful()
 }
 
 /// Выполняет POSIX-скрипт от root до конца, не обращая внимания на отмену:
@@ -351,13 +336,9 @@ pub(crate) fn run_root_script(
     store: &Store,
     script: &str,
     arguments: &[&str],
-    idle: Duration,
+    silence: Duration,
 ) -> Result<ExecOutput, AppError> {
-    let limits = Limits {
-        silence: idle,
-        cancellable: false,
-        ..Limits::default()
-    };
+    let limits = Limits::default().with_silence(silence).to_the_end();
     execute(
         client,
         profile,
@@ -377,13 +358,9 @@ pub(crate) fn run_root_script_with_data(
     script: &str,
     arguments: &[&str],
     data: &[u8],
-    idle: Duration,
+    silence: Duration,
 ) -> Result<ExecOutput, AppError> {
-    let limits = Limits {
-        silence: idle,
-        cancellable: false,
-        ..Limits::default()
-    };
+    let limits = Limits::default().with_silence(silence).to_the_end();
     execute_script_with_data(client, profile, store, script, arguments, data, limits)
 }
 
@@ -398,10 +375,7 @@ pub(crate) fn await_root_script_with_data(
     arguments: &[&str],
     data: &[u8],
 ) -> Result<ExecOutput, AppError> {
-    let limits = Limits {
-        silence: LONG_COMMAND_TIMEOUT,
-        ..Limits::default()
-    };
+    let limits = Limits::default().with_silence(LONG_COMMAND_TIMEOUT);
     execute_script_with_data(client, profile, store, script, arguments, data, limits)
 }
 
@@ -525,6 +499,7 @@ mod tests {
 pub(crate) mod live_tests {
     use super::*;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
+    use crate::ssh::COMMAND_TIMEOUT;
 
     pub(crate) const ADDRESS: &str = "127.0.0.1:2224";
     pub(crate) const PASSWORD: &str = "servmgrbox123";
@@ -563,7 +538,7 @@ pub(crate) mod live_tests {
 
         /// Выполняет команду от root так же, как разделы приложения.
         fn root(&mut self, command: &str) -> Result<String, AppError> {
-            execute_privileged(&mut self.client, &self.profile, &self.store, command)
+            read_as_root(&mut self.client, &self.profile, &self.store, command)
         }
 
         /// Выполняет скрипт от root и возвращает исход.

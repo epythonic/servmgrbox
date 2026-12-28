@@ -55,7 +55,7 @@ pub(crate) fn guarded<R: Runtime>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
@@ -65,7 +65,7 @@ mod tests {
     use tauri::webview::InvokeRequest;
 
     /// Адрес страницы приложения: вызов с другого Tauri отклоняет сам.
-    const PAGE: &str = if cfg!(windows) {
+    pub(crate) const PAGE: &str = if cfg!(windows) {
         "http://tauri.localhost"
     } else {
         "tauri://localhost"

@@ -8,6 +8,7 @@ use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
 use crate::security::{ReleaseSupport, SecurityState};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::AppError;
 use chrono::{Datelike, NaiveDate};
@@ -33,7 +34,7 @@ fn script() -> String {
 /// Читает состояние.
 pub(super) fn read(client: &mut SshClient) -> Result<SecurityState, AppError> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(&script(), &[&mark], OUTPUT_LIMIT)?;
+    let output = client.read_script(&script(), &[&mark], Limits::of_output(OUTPUT_LIMIT))?;
     Ok(parse(&output, &mark))
 }
 

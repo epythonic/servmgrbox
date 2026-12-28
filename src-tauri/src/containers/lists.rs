@@ -10,7 +10,9 @@ use crate::containers::{
     ContainerImage, ContainerLoad, ContainerNetwork, ContainerVolume, ResourceKind, ResourceList,
 };
 use crate::models::ServerProfile;
-use crate::ssh::{with_client, ContainerRuntime, SshClient, COMMAND_TIMEOUT};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
+use crate::ssh::{with_client, ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
 use chrono::DateTime;
@@ -35,15 +37,13 @@ pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, App
 
 /// Читает раздел целиком и разбирает его записи.
 fn list<T>(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     section: &str,
     parse: impl Fn(&HashMap<&str, Vec<&str>>) -> Vec<T>,
-    operation_id: Option<&str>,
 ) -> Result<ResourceList<T>, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_client(call, |client, profile| {
         let runtime = runtime_of(client)?;
-        let answer = read_items(client, profile, store, &runtime, section, "")?;
+        let answer = read_items(client, profile, &call.store, &runtime, section, "")?;
         let parts = answer.parts();
         let mut items = parse(&parts);
         let truncated = items.len() > ITEM_LIMIT || parts.contains_key("cut");
@@ -57,45 +57,23 @@ fn list<T>(
 }
 
 /// Все контейнеры сервера с их состоянием, без нагрузки.
-pub fn list_containers(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<Container>, AppError> {
-    list(
-        store,
-        server_id,
-        "containers",
-        parse_containers,
-        operation_id,
-    )
+pub fn list_containers(call: &ServerCall) -> Result<ResourceList<Container>, AppError> {
+    list(call, "containers", parse_containers)
 }
 
 /// Все образы: запись на каждую метку.
-pub fn list_images(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerImage>, AppError> {
-    list(store, server_id, "images", parse_images, operation_id)
+pub fn list_images(call: &ServerCall) -> Result<ResourceList<ContainerImage>, AppError> {
+    list(call, "images", parse_images)
 }
 
 /// Все тома с отметкой, пользуется ли ими кто-нибудь.
-pub fn list_volumes(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerVolume>, AppError> {
-    list(store, server_id, "volumes", parse_volumes, operation_id)
+pub fn list_volumes(call: &ServerCall) -> Result<ResourceList<ContainerVolume>, AppError> {
+    list(call, "volumes", parse_volumes)
 }
 
 /// Все сети.
-pub fn list_networks(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerNetwork>, AppError> {
-    list(store, server_id, "networks", parse_networks, operation_id)
+pub fn list_networks(call: &ServerCall) -> Result<ResourceList<ContainerNetwork>, AppError> {
+    list(call, "networks", parse_networks)
 }
 
 /// Имена всех ресурсов этого вида: по ним узнают, занято ли имя и есть ли ещё
@@ -144,12 +122,8 @@ pub(super) fn names(
 /// Нагрузка работающих контейнеров. Программа измеряет её около двух секунд,
 /// поэтому она читается отдельно от списка. Если сообщить её программа не
 /// может, список пуст и ошибки нет.
-pub fn read_load(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<ContainerLoad>, AppError> {
-    with_client(store, server_id, operation_id, |client, profile| {
+pub fn read_load(call: &ServerCall) -> Result<Vec<ContainerLoad>, AppError> {
+    with_client(call, |client, profile| {
         let runtime = runtime_of(client)?;
         let command = format!(
             "{} stats --no-stream --format '{{\"ID\":{{{{json .ID}}}},\"CPUPerc\":{{{{json .CPUPerc}}}},\"MemUsage\":{{{{json .MemUsage}}}},\"MemPerc\":{{{{json .MemPerc}}}}}}'",
@@ -158,11 +132,10 @@ pub fn read_load(
         let output = container_runtime::run(
             client,
             profile,
-            store,
+            &call.store,
             &runtime,
             &command,
-            Some(LOAD_LIMIT_BYTES),
-            COMMAND_TIMEOUT,
+            Limits::of_output(LOAD_LIMIT_BYTES),
         )?;
         Ok(if output.exit_code == 0 {
             parse_load(&output.stdout)

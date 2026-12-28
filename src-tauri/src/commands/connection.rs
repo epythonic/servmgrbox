@@ -2,19 +2,16 @@
 
 use crate::app_state::AppState;
 use crate::overview::ServerConnection;
+use crate::server_call::ServerCall;
 use crate::{inventory, overview, ssh, AppError};
 use tauri::State;
 
 /// Подключается к серверу и отвечает, что на нём есть. Удачный вход снимает с сервера
 /// отметку о неудачном: обход снова может его посещать.
 #[tauri::command]
-pub(crate) fn connect_server(
-    state: State<'_, AppState>,
-    server_id: String,
-    operation_id: Option<String>,
-) -> Result<ServerConnection, AppError> {
-    let connection = overview::connect(&state.store, &server_id, operation_id.as_deref())?;
-    inventory::visits::connected(&state.store, &server_id)?;
+pub(crate) fn connect_server(call: ServerCall) -> Result<ServerConnection, AppError> {
+    let connection = overview::connect(&call)?;
+    inventory::visits::connected(&call.store, &call.server_id)?;
     Ok(connection)
 }
 

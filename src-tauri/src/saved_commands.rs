@@ -14,6 +14,7 @@ pub(crate) use self::models::*;
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
 use crate::models::ServerProfile;
 use crate::script_output::{new_mark, over_stdin};
+use crate::server_call::ServerCall;
 use crate::ssh::{quote_shell, with_command_client, LiveStep, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_or_gap, RootGap};
@@ -333,19 +334,17 @@ fn launch_as_root(
 ///
 /// Ошибка значит, что команда не запускалась; всё остальное — исход.
 pub(crate) fn run(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     text: &str,
     as_root: bool,
-    operation_id: Option<&str>,
     on_output: &dyn Fn(CommandOutput),
 ) -> Result<CommandRun, AppError> {
     let text = check_text(text)?;
-    with_command_client(store, server_id, operation_id, |client, profile| {
+    with_command_client(call, |client, profile| {
         let mark = new_mark();
         let (command, input) = over_stdin(SCRIPT, &text, &mark);
         let (command, input) = if as_root {
-            launch_as_root(client, profile, store, &command, &input)?
+            launch_as_root(client, profile, &call.store, &command, &input)?
         } else {
             (command, Zeroizing::new(input))
         };
@@ -358,7 +357,7 @@ pub(crate) fn run(
             channel,
             (&command, &input),
             &mark,
-            operation_id.unwrap_or_default(),
+            call.operation_id.as_deref().unwrap_or_default(),
             on_output,
         );
         run.map_err(|complaint| {

@@ -79,9 +79,9 @@ fn live_output_over_the_limit_is_marked() {
             assert_eq!((raw.stdout.len(), raw.stderr.len()), sizes);
             assert_eq!((raw.exit_code, raw.truncated), (5, true));
         }
-        let whole = client.exec_posix_script_bounded("printf 12345", &[], 5);
+        let whole = client.read_script("printf 12345", &[], Limits::of_output(5));
         assert_eq!(whole.unwrap(), "12345");
-        let over = client.exec_posix_script_bounded("printf 123456", &[], 5);
+        let over = client.read_script("printf 123456", &[], Limits::of_output(5));
         assert!(over.unwrap_err().to_string().contains("5 byte limit"));
     });
 }
@@ -103,10 +103,16 @@ fn live_a_killed_command_is_an_error() {
 fn live_only_silence_ends_the_waiting() {
     on_both(|client| {
         let talking = "for i in 1 2 3 4 5 6; do sleep 0.5; echo $i; done";
-        let said = client.exec_bounded_with_timeout(talking, 1024, Duration::from_secs(2));
+        let said = client.exec_within(
+            talking,
+            Limits::of_output(1024).with_silence(Duration::from_secs(2)),
+        );
         assert_eq!(said.unwrap().stdout, "1\n2\n3\n4\n5\n6\n");
         let since = Instant::now();
-        let silent = client.exec_bounded_with_timeout("sleep 4", 1024, Duration::from_secs(1));
+        let silent = client.exec_within(
+            "sleep 4",
+            Limits::of_output(1024).with_silence(Duration::from_secs(1)),
+        );
         let error = silent.err().unwrap();
         assert!(error.to_string().contains("without output"), "{error}");
         assert!(since.elapsed() < Duration::from_secs(4));

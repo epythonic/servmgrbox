@@ -3,8 +3,8 @@
 use super::actions::{check_image, check_name, invalid, Session};
 use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::containers::{ContainerDraft, ContainerOutcome, RestartPolicy};
+use crate::server_call::ServerCall;
 use crate::ssh::{command_error, quote_shell, with_long_work_client};
-use crate::storage::Store;
 use crate::AppError;
 
 /// Делит строку на слова по правилам кавычек POSIX. Подстановок (`$имя`,
@@ -180,14 +180,12 @@ fn run_arguments(draft: &ContainerDraft) -> Result<String, AppError> {
 /// Возвращает состояние после запуска. Контейнер, который программа создала, но
 /// не запустила (занят порт), лежит в отказе.
 pub fn create_container(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     draft: &ContainerDraft,
-    operation_id: Option<&str>,
 ) -> Result<ContainerOutcome, AppError> {
     let arguments = run_arguments(draft)?;
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let mut session = Session::open(client, profile, store)?;
+    with_long_work_client(call, |client, profile| {
+        let mut session = Session::open(client, profile, &call.store)?;
         if !draft.name.is_empty() && session.container(&draft.name)?.is_some() {
             return Err(ContainerFailure::new(ContainerReason::NameTaken, &draft.name).into());
         }

@@ -20,7 +20,7 @@ pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
 pub(crate) const LONG_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// Сколько байтов каждого потока хранится, если вызывающий не задал своего
 /// предела: ни одна команда не может занять память без ограничения.
-pub(crate) const DEFAULT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+const DEFAULT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 /// Сколько читать за раз.
 const CHUNK: usize = 32 * 1024;
 /// Сколько отдыхать, если от команды ничего не пришло.
@@ -95,6 +95,30 @@ impl Default for Limits {
             output: DEFAULT_OUTPUT_LIMIT,
             silence: COMMAND_TIMEOUT,
             cancellable: true,
+        }
+    }
+}
+
+impl Limits {
+    /// Обычные пределы, но вывода — не больше `bytes`.
+    pub(crate) fn of_output(bytes: usize) -> Self {
+        Self {
+            output: bytes,
+            ..Self::default()
+        }
+    }
+
+    /// Те же пределы, но молчать команда может столько.
+    pub(crate) fn with_silence(self, silence: Duration) -> Self {
+        Self { silence, ..self }
+    }
+
+    /// Те же пределы для шага, который нельзя бросать на середине: отмена
+    /// операции его ожидания не прекращает.
+    pub(crate) fn to_the_end(self) -> Self {
+        Self {
+            cancellable: false,
+            ..self
         }
     }
 }
@@ -389,54 +413,33 @@ impl SshClient {
         self.exec(command)?.successful()
     }
 
-    /// Выполняет команду со своими пределами вывода и молчания.
-    pub(crate) fn exec_bounded_with_timeout(
+    /// Выполняет команду в этих пределах. Вывод сверх предела обрезан, и об этом
+    /// сказано в ответе.
+    pub(crate) fn exec_within(
         &mut self,
         command: &str,
-        max_output_bytes: usize,
-        silence: Duration,
+        limits: Limits,
     ) -> Result<ExecOutput, AppError> {
-        self.exec_raw(command, None, Limits::within(max_output_bytes, silence))
+        self.exec_raw(command, None, limits)
             .map(RawOutput::into_text)
     }
 
-    /// Выполняет POSIX-скрипт и возвращает его stdout. Ненулевой код и вывод сверх
+    /// Выполняет скрипт и возвращает его stdout. Ненулевой код и вывод сверх
     /// предела — ошибки.
-    pub(crate) fn exec_posix_script_bounded(
+    pub(crate) fn read_script(
         &mut self,
         script: &str,
         arguments: &[&str],
-        max_output_bytes: usize,
+        limits: Limits,
     ) -> Result<String, AppError> {
-        self.exec_posix_script_bounded_with_timeout(
-            script,
-            arguments,
-            max_output_bytes,
-            COMMAND_TIMEOUT,
-        )
-    }
-
-    /// То же со своим сроком молчания.
-    pub(crate) fn exec_posix_script_bounded_with_timeout(
-        &mut self,
-        script: &str,
-        arguments: &[&str],
-        max_output_bytes: usize,
-        silence: Duration,
-    ) -> Result<String, AppError> {
-        self.exec_script(script, arguments, max_output_bytes, silence)?
-            .successful()
+        self.exec_script(script, arguments, limits)?.successful()
     }
 
     /// Выполняет скрипт, который собирает сведения и пропускает то, чего
     /// сервер не дал. Возвращает вывод с любым кодом выхода: чего в выводе
     /// нет, решает вызывающий. Ошибка — обрыв, отмена и вывод сверх предела.
-    pub(crate) fn exec_posix_survey(
-        &mut self,
-        script: &str,
-        max_output_bytes: usize,
-    ) -> Result<ExecOutput, AppError> {
-        self.exec_script(script, &[], max_output_bytes, COMMAND_TIMEOUT)
+    pub(crate) fn survey(&mut self, script: &str, limits: Limits) -> Result<ExecOutput, AppError> {
+        self.exec_script(script, &[], limits)
     }
 
     /// Передаёт скрипт оболочке через ввод. Вывод сверх предела — ошибка.
@@ -444,27 +447,11 @@ impl SshClient {
         &mut self,
         script: &str,
         arguments: &[&str],
-        max_output_bytes: usize,
-        silence: Duration,
+        limits: Limits,
     ) -> Result<ExecOutput, AppError> {
-        self.exec_raw(
-            &script_command(arguments),
-            Some(script.as_bytes()),
-            Limits::within(max_output_bytes, silence),
-        )?
-        .into_text()
-        .whole(max_output_bytes)
-    }
-}
-
-impl Limits {
-    /// Свои пределы вывода и молчания; отмена действует.
-    fn within(output: usize, silence: Duration) -> Self {
-        Self {
-            output,
-            silence,
-            ..Self::default()
-        }
+        self.exec_raw(&script_command(arguments), Some(script.as_bytes()), limits)?
+            .into_text()
+            .whole(limits.output)
     }
 }
 

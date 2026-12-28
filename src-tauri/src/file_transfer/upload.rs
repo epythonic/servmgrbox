@@ -15,10 +15,10 @@ use crate::local_path::expand_home;
 use crate::remote_write::{
     replace_file, write_failure, Expected, Links, NewFileMode, SshRemote, Verify,
 };
+use crate::server_call::ServerCall;
 use crate::server_files::{is_missing, EntryKind, ServerFiles};
 use crate::server_path::ServerPath;
 use crate::ssh::{with_long_work_client, Cancellation};
-use crate::storage::Store;
 use crate::AppError;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -316,20 +316,18 @@ impl Conflicts {
 /// записи тоже ничего не меняет на сервере; после начала уже переданные файлы
 /// остаются, и вызывающий обязан перечитать каталог.
 pub(crate) fn upload_path(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     source: &str,
     remote_directory: &str,
     overwrite: bool,
     report: Report<'_>,
-    operation_id: Option<&str>,
 ) -> Result<(), AppError> {
     let remote_root = ServerPath::parse(remote_directory)?;
     let plan = UploadPlan::read(&expand_home(source))?;
-    let mut transfer = Transfer::new(report, operation_id);
+    let mut transfer = Transfer::new(report, call.operation_id.as_deref());
     // Объём известен до соединения, и ждать его, чтобы показать, незачем.
     transfer.begin(plan.sizes());
-    let result = with_long_work_client(store, server_id, operation_id, |client, _| {
+    let result = with_long_work_client(call, |client, _| {
         transfer.cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
         upload(&mut remote, &plan, &remote_root, overwrite, &mut transfer)

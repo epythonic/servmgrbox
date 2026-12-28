@@ -1,18 +1,22 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "main-capability",
-  "description": "Main window capabilities for servmgrbox",
+  "identifier": "main-window",
+  "description": "What the page of the app may ask of the system besides its own commands. Only what it really calls is listed.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-close",
     "core:window:allow-destroy",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-fullscreen",
     "core:window:allow-minimize",
-    "core:window:allow-toggle-maximize",
     "core:window:allow-start-dragging",
+    "core:window:allow-toggle-maximize",
+    "core:webview:allow-internal-toggle-devtools",
     "core:webview:allow-set-webview-zoom",
-    "opener:default",
-    "dialog:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text"
   ]

@@ -19,6 +19,7 @@ use crate::script_output::{new_mark, sections};
 use crate::security::{AutoProblem, AutoUpdates, AutoUpdatesOutcome};
 use crate::security_failure::{SecurityFailure, SecurityReason};
 use crate::server_path::ServerPath;
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::sudo::root_gap;
@@ -147,7 +148,7 @@ pub(super) fn judge(parts: &HashMap<&str, Vec<&str>>) -> AutoUpdates {
 fn read(client: &mut SshClient) -> Result<AutoUpdates, AppError> {
     let mark = new_mark();
     let script = [package_manager::COMMON_SCRIPT, SCRIPT, STATE_SCRIPT].join("\n");
-    let output = client.exec_posix_script_bounded(&script, &[&mark], OUTPUT_LIMIT)?;
+    let output = client.read_script(&script, &[&mark], Limits::of_output(OUTPUT_LIMIT))?;
     let parts = sections(&output, &mark);
     let word = parts
         .get("manager")
@@ -227,7 +228,7 @@ fn overriding(client: &mut SshClient, auto: &AutoUpdates, enabled: bool) -> Opti
         return None;
     };
     let owner = client
-        .exec_posix_script_bounded(OWNER_SCRIPT, &[name], OUTPUT_LIMIT)
+        .read_script(OWNER_SCRIPT, &[name], Limits::of_output(OUTPUT_LIMIT))
         .ok()?;
     owner
         .lines()

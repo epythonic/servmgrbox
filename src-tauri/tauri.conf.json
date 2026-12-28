@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "servmgrbox — control for your servers",
+        "title": "servmgrbox",
         "width": 1200,
         "height": 780,
         "minWidth": 640,
@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'self' data:; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {
@@ -41,7 +41,7 @@
     "publisher": "epythonic",
     "macOS": { "minimumSystemVersion": "13.0" },
     "category": "DeveloperTool",
-    "shortDescription": "Calm control for your SSH servers",
+    "shortDescription": "Linux servers over SSH, without an agent",
     "longDescription": "servmgrbox is an agentless desktop control panel for Linux servers over SSH."
   }
 }

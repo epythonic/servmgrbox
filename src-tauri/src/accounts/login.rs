@@ -5,8 +5,9 @@
 use super::server::Server;
 use crate::accounts::{AccountLogin, AccountLogins, LoginState};
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::sudo::RightsGap;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::sudo::{read_root_script, root_gap, RootGap};
 use crate::AppError;
 use chrono::{Days, NaiveDate};
 
@@ -93,13 +94,13 @@ impl Server<'_> {
     /// Читает состояние входа всех записей. Root уже должен быть доступен.
     fn logins(&mut self) -> Result<Vec<AccountLogin>, AppError> {
         let mark = new_mark();
-        let output = execute_privileged_posix_script_bounded(
+        let output = read_root_script(
             self.client,
             self.profile,
             self.store,
             LOGINS_SCRIPT,
             &[&mark],
-            OUTPUT_LIMIT,
+            Limits::of_output(OUTPUT_LIMIT),
         )?;
         Ok(parse_logins(&output, &mark))
     }

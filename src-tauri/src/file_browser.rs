@@ -7,11 +7,11 @@ mod models;
 pub(crate) use self::models::*;
 use crate::file_failure::{FileFailure, FileReason};
 use crate::remote_write::read_remote_bytes;
+use crate::server_call::ServerCall;
 use crate::server_files::{EntryKind, ServerFiles, UNSUPPORTED_NAME};
 use crate::server_path::ServerPath;
 use crate::ssh::{quote_shell, with_client, with_long_work_client, Cancellation};
-use crate::storage::Store;
-use crate::sudo::execute_privileged;
+use crate::sudo::read_as_root;
 use crate::AppError;
 use ssh2::FileStat;
 use std::cmp::Ordering;
@@ -258,15 +258,9 @@ fn listing_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -
 /// Папка читается целиком на каждую страницу: только так порядок и поиск
 /// охватывают её всю. Ничего на сервере не меняет и не запускает команд:
 /// только SFTP с правами пользователя соединения.
-pub fn list_folder(
-    store: &Store,
-    server_id: &str,
-    request: &FolderRequest,
-    operation_id: Option<&str>,
-) -> Result<FolderPage, AppError> {
+pub fn list_folder(call: &ServerCall, request: &FolderRequest) -> Result<FolderPage, AppError> {
     let path = ServerPath::parse(&request.path)?;
-    with_client(store, server_id, operation_id, |client, _profile| {
-        client.check_cancelled()?;
+    with_client(call, |client, _profile| {
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
         let mut directory = sftp
@@ -364,68 +358,47 @@ fn creation_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) 
     FileFailure::from_sftp(error, path).into()
 }
 
-/// Создаёт папку. Занятое имя — отказ `exists`; то, что под ним лежит, не
-/// меняется. Права новой папки — `755` с учётом umask сервера.
-pub fn create_folder(
-    store: &Store,
-    server_id: &str,
+/// Создаёт запись по свободному пути. Занятое имя — отказ `exists`; то, что под
+/// ним лежит, не меняется.
+fn create(
+    call: &ServerCall,
     path: &str,
-    operation_id: Option<&str>,
+    make: impl FnOnce(&ServerFiles, &ServerPath) -> Result<(), ssh2::Error>,
 ) -> Result<(), AppError> {
     let path = ServerPath::parse(path)?;
     new_entry(&path)?;
-    with_client(store, server_id, operation_id, |client, _profile| {
-        client.check_cancelled()?;
+    with_client(call, |client, _| {
         let sftp = client.sftp()?;
         if is_taken(&sftp, &path) {
             return Err(FileFailure::new(FileReason::Exists, &path).into());
         }
-        sftp.mkdir(&path, 0o755)
-            .map_err(|error| creation_failure(&sftp, &path, &error))
+        make(&sftp, &path).map_err(|error| creation_failure(&sftp, &path, &error))
     })
 }
 
+/// Создаёт папку. Права — `755` с учётом umask сервера.
+pub(crate) fn create_folder(call: &ServerCall, path: &str) -> Result<(), AppError> {
+    create(call, path, |sftp, path| sftp.mkdir(path, 0o755))
+}
+
 /// Создаёт пустой файл. Сервер открывает путь только на создание: файл,
-/// появившийся в последний момент, не открывается и не обрезается. Права
-/// нового файла — `644` с учётом umask сервера.
-pub fn create_file(
-    store: &Store,
-    server_id: &str,
-    path: &str,
-    operation_id: Option<&str>,
-) -> Result<(), AppError> {
-    let path = ServerPath::parse(path)?;
-    new_entry(&path)?;
-    with_client(store, server_id, operation_id, |client, _profile| {
-        client.check_cancelled()?;
-        let sftp = client.sftp()?;
-        if is_taken(&sftp, &path) {
-            return Err(FileFailure::new(FileReason::Exists, &path).into());
-        }
-        sftp.create(&path, 0o644)
-            .map(|_| ())
-            .map_err(|error| creation_failure(&sftp, &path, &error))
-    })
+/// появившийся в последний момент, не открывается и не обрезается. Права — `644`
+/// с учётом umask сервера.
+pub(crate) fn create_file(call: &ServerCall, path: &str) -> Result<(), AppError> {
+    create(call, path, |sftp, path| sftp.create(path, 0o644).map(drop))
 }
 
 /// Меняет имя записи внутри её папки. Занятое имя — отказ `exists`: запрос
 /// уходит без разрешения на замену, и сервер сам не заменит запись, которая
 /// появилась после проверки. Ссылка переименовывается сама, а не её цель.
-pub fn rename_path(
-    store: &Store,
-    server_id: &str,
-    path: &str,
-    new_name: &str,
-    operation_id: Option<&str>,
-) -> Result<(), AppError> {
+pub fn rename_path(call: &ServerCall, path: &str, new_name: &str) -> Result<(), AppError> {
     let path = ServerPath::parse(path)?;
     check_deletable(&path)
         .map_err(|_| AppError::from(FileFailure::new(FileReason::ProtectedPath, &path)))?;
     let folder = path.parent().unwrap_or_else(|| ServerPath::new("/"));
     check_name(new_name, &folder)?;
     let destination = ServerPath::parse(folder.join(new_name).text().as_ref())?;
-    with_client(store, server_id, operation_id, |client, _profile| {
-        client.check_cancelled()?;
+    with_client(call, |client, _profile| {
         let sftp = client.sftp()?;
         sftp.lstat(&path)
             .map_err(|error| AppError::from(FileFailure::from_sftp(&error, &path)))?;
@@ -484,17 +457,11 @@ fn batch_paths(paths: &[String]) -> Result<Vec<ServerPath>, AppError> {
 /// Необратимо. Ссылка удаляется сама, её цель остаётся. Итог говорит, сколько
 /// путей удалено целиком и на каком действие остановилось; папка, на которой
 /// оно остановилось или было отменено, может быть удалена частично.
-pub fn delete_paths(
-    store: &Store,
-    server_id: &str,
-    paths: &[String],
-    operation_id: Option<&str>,
-) -> Result<BatchOutcome, AppError> {
+pub fn delete_paths(call: &ServerCall, paths: &[String]) -> Result<BatchOutcome, AppError> {
     let paths = batch_paths(paths)?;
     // Удаление папки с тысячами файлов идёт долго: вторым соединением, чтобы
     // экраны сервера тем временем читали.
-    with_long_work_client(store, server_id, operation_id, |client, _profile| {
-        client.check_cancelled()?;
+    with_long_work_client(call, |client, _profile| {
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
         // С этого места отмена не отменяет сделанного: вызывающий должен
@@ -556,13 +523,11 @@ fn ownership_command(
 /// в `skipped`. Владелец и группа меняются от root командой `chown -h`: у
 /// ссылки меняется сама ссылка. Не рекурсивно.
 pub fn change_access(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     paths: &[String],
     mode: &str,
     owner: &str,
     group: &str,
-    operation_id: Option<&str>,
 ) -> Result<BatchOutcome, AppError> {
     let paths = batch_paths(paths)?;
     let first = paths.first().cloned().unwrap_or_default();
@@ -587,13 +552,12 @@ pub fn change_access(
     let owner = parse_owner(owner).map_err(|()| invalid_owner(owner))?;
     let group = parse_owner(group).map_err(|()| invalid_owner(group))?;
     let mode_asked = mode.is_some();
-    with_client(store, server_id, operation_id, |client, profile| {
-        client.check_cancelled()?;
+    with_client(call, |client, profile| {
         if owner.is_some() || group.is_some() {
             // Проба, которая ничего не меняет: закрытое хранилище паролей,
             // неверный пароль sudo или отсутствие прав root выясняются до
             // первого изменения и приходят ошибкой, на которую можно ответить.
-            execute_privileged(client, profile, store, "true")?;
+            read_as_root(client, profile, &call.store, "true")?;
         }
         let cancellation = client.cancellation_token();
         // С этого места отмена не отменяет сделанного: вызывающий должен
@@ -629,7 +593,7 @@ pub fn change_access(
                         ),
                         None => command,
                     };
-                    execute_privileged(client, profile, store, &command)
+                    read_as_root(client, profile, &call.store, &command)
                         .map_err(|error| FileFailure::from_error(error, path))?;
                 }
                 (None, Some(mode)) => {
@@ -1074,8 +1038,14 @@ mod live_tests {
         let server = live.trusted_server(2221);
         let chmod = |name: &str, mode: &str| {
             let path = format!("{dir}/{name}");
-            change_access(&live.store, &server.id, &[path], mode, "", "", None)
-                .map(|outcome| assert_eq!((outcome.done, outcome.stopped), (1, None)))
+            change_access(
+                &ServerCall::new(&live.store, &server.id),
+                &[path],
+                mode,
+                "",
+                "",
+            )
+            .map(|outcome| assert_eq!((outcome.done, outcome.stopped), (1, None)))
         };
         let mode_of =
             |client: &mut SshClient, name: &str| sh(client, &format!("stat -c %a '{dir}/{name}'"));
@@ -1115,7 +1085,7 @@ mod live_tests {
     /// Страница папки сервера с остальными полями запроса по умолчанию.
     fn folder(live: &Live, id: &str, path: &str) -> Result<FolderPage, AppError> {
         let request = serde_json::from_value(serde_json::json!({ "path": path, "limit": 100 }));
-        list_folder(&live.store, id, &request.unwrap(), None)
+        list_folder(&ServerCall::new(&live.store, id), &request.unwrap())
     }
 
     /// Ссылки показаны с целью, владелец назван именем, а причина нечитаемой
@@ -1208,9 +1178,10 @@ mod live_tests {
         let live = Live::new();
         let id = live.trusted_server(2221).id;
         let at = |name: &str| format!("{dir}/{name}");
-        let file = |name: &str| create_file(&live.store, &id, &at(name), None);
-        let make = |name: &str| create_folder(&live.store, &id, &at(name), None);
-        let rename = |name: &str, to: &str| rename_path(&live.store, &id, &at(name), to, None);
+        let file = |name: &str| create_file(&ServerCall::new(&live.store, &id), &at(name));
+        let make = |name: &str| create_folder(&ServerCall::new(&live.store, &id), &at(name));
+        let rename =
+            |name: &str, to: &str| rename_path(&ServerCall::new(&live.store, &id), &at(name), to);
 
         for name in ["taken", "real", "link", "broken"] {
             assert_eq!(reason(file(name)), FileReason::Exists, "file {name}");
@@ -1269,11 +1240,17 @@ mod live_tests {
         let user = live.trusted_server_as(2221, "cshuser").id;
         sh(&mut client, &format!("chmod 755 '{dir}'"));
         assert_eq!(
-            reason(create_folder(&live.store, &user, &at("denied"), None)),
+            reason(create_folder(
+                &ServerCall::new(&live.store, &user),
+                &at("denied")
+            )),
             FileReason::PermissionDenied
         );
         assert_eq!(
-            reason(create_file(&live.store, &user, &at("denied"), None)),
+            reason(create_file(
+                &ServerCall::new(&live.store, &user),
+                &at("denied")
+            )),
             FileReason::PermissionDenied
         );
     }
@@ -1298,10 +1275,8 @@ mod live_tests {
             names.iter().map(|name| format!("{dir}/{name}")).collect()
         };
         let outcome = delete_paths(
-            &live.store,
-            &user,
+            &ServerCall::new(&live.store, &user),
             &paths(&["open/a", "open/tree", "locked/c", "open/d"]),
-            None,
         )
         .unwrap();
         assert_eq!((outcome.done, outcome.total), (2, 4));
@@ -1317,18 +1292,21 @@ mod live_tests {
             format!("{dir}/locked: c  {dir}/open: b d")
         );
 
-        let whole = delete_paths(&live.store, &user, &paths(&["open/b", "open/d"]), None).unwrap();
+        let whole = delete_paths(
+            &ServerCall::new(&live.store, &user),
+            &paths(&["open/b", "open/d"]),
+        )
+        .unwrap();
         assert_eq!((whole.done, whole.stopped), (2, None));
-        let gone = delete_paths(&live.store, &user, &paths(&["open/gone"]), None).unwrap();
+        let gone =
+            delete_paths(&ServerCall::new(&live.store, &user), &paths(&["open/gone"])).unwrap();
         assert_eq!(
             gone.stopped.map(|failure| failure.reason),
             Some(FileReason::NotFound)
         );
         assert!(delete_paths(
-            &live.store,
-            &user,
-            &[format!("{dir}/open"), "/".to_string()],
-            None
+            &ServerCall::new(&live.store, &user),
+            &[format!("{dir}/open"), "/".to_string()]
         )
         .is_err());
         assert_eq!(
@@ -1353,8 +1331,12 @@ mod live_tests {
         let id = live.trusted_server(2221).id;
         let paths = ["first", "big", "last"].map(|name| format!("{dir}/{name}"));
         let outcome = std::thread::scope(|scope| {
-            let work =
-                scope.spawn(|| delete_paths(&live.store, &id, &paths, Some("cancel-delete")));
+            let work = scope.spawn(|| {
+                delete_paths(
+                    &ServerCall::new(&live.store, &id).within("cancel-delete"),
+                    &paths,
+                )
+            });
             // Отмена приходит, когда большая папка уже начала пустеть.
             loop {
                 let left = sh(&mut client, &format!("ls '{dir}/big' | wc -l"));
@@ -1399,7 +1381,13 @@ mod live_tests {
             names.iter().map(|name| format!("{dir}/{name}")).collect()
         };
         let change = |names: &[&str], mode: &str, owner: &str, group: &str| {
-            change_access(&live.store, &id, &paths(names), mode, owner, group, None)
+            change_access(
+                &ServerCall::new(&live.store, &id),
+                &paths(names),
+                mode,
+                owner,
+                group,
+            )
         };
         let state = |client: &mut SshClient, name: &str| {
             sh(client, &format!("stat -c '%a %U:%G' '{dir}/{name}'"))

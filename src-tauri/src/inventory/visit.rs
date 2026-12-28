@@ -11,6 +11,7 @@ use crate::app_error::Refusal;
 use crate::credentials::SecretKind;
 use crate::inventory::{InventoryGap, InventoryPart, InventoryRecord, VisitOutcome, VisitPlan};
 use crate::models::{AuthMethod, ServerProfile};
+use crate::server_call::ServerCall;
 use crate::ssh::visit::{self, VisitEnd, VisitWatch};
 use crate::ssh::ConnectionFailure;
 use crate::storage::Store;
@@ -82,44 +83,37 @@ fn look_for_secret(store: &Store, server: &ServerProfile) -> Result<(), AppError
 /// `open` — в плане сервер был открыт. Тогда новый вход не начинается, даже если
 /// соединение пропало: обход считал, что входить не придётся, и ни агента, ни
 /// промежуточный сервер для этого визита не занимал.
-pub(crate) fn visit(
-    store: &Store,
-    server_id: &str,
-    open: bool,
-    operation_id: Option<&str>,
-) -> Result<VisitOutcome, AppError> {
-    visit_within(store, server_id, open, operation_id, VISIT_LIMIT)
+pub(crate) fn visit(call: &ServerCall, open: bool) -> Result<VisitOutcome, AppError> {
+    visit_within(call, open, VISIT_LIMIT)
 }
 
 /// То же с произвольным сроком: тесту не нужна целая минута.
 pub(super) fn visit_within(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     open: bool,
-    operation_id: Option<&str>,
     limit: Duration,
 ) -> Result<VisitOutcome, AppError> {
-    let watch = VisitWatch::start(operation_id, limit);
-    let servers = store.list_servers()?;
-    let way = visits::way(&servers, server_id);
+    let watch = VisitWatch::start(call.operation_id.as_deref(), limit);
+    let servers = call.store.list_servers()?;
+    let way = visits::way(&servers, &call.server_id);
     let Some(profile) = way.first() else {
         return Err("That server no longer exists".into());
     };
     let before = visits::stamp(&way);
     let reader = Reader {
-        store,
+        store: &call.store,
         profile,
         watch: &watch,
-        from: records::route(&*store.connection()?, server_id)?,
+        from: records::route(&*call.store.connection()?, &call.server_id)?,
     };
     let outcome = match reader.over_open_connection()? {
         Some(records) => VisitOutcome::Read { records },
         None if open => VisitOutcome::Disconnected,
-        None => call(&reader, &way)?,
+        None => visit_anew(&reader, &way)?,
     };
     visits::remember(
-        store,
-        server_id,
+        &call.store,
+        &call.server_id,
         &before,
         &outcome,
         Utc::now().timestamp_millis(),
@@ -129,7 +123,7 @@ pub(super) fn visit_within(
 
 /// Подключается сам, читает и отключается. Сервер, который уже отклонил вход, не
 /// тревожит.
-fn call(reader: &Reader<'_>, way: &[&ServerProfile]) -> Result<VisitOutcome, AppError> {
+fn visit_anew(reader: &Reader<'_>, way: &[&ServerProfile]) -> Result<VisitOutcome, AppError> {
     let rejected = visits::rejected(reader.store)?;
     if let Some(by) = way.iter().find(|passed| rejected.contains(&passed.id)) {
         return Ok(VisitOutcome::RejectedBefore {
@@ -289,7 +283,7 @@ mod tests {
         assert!(plan(&store, true).unwrap_err().needs_master_password());
         // Запертое хранилище — итог, а не ошибка, и сервер при этом не тревожат.
         assert_eq!(
-            visit(&store, &inner.id, false, None).unwrap(),
+            visit(&ServerCall::new(&store, &inner.id), false).unwrap(),
             VisitOutcome::VaultLocked
         );
     }

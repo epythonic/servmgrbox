@@ -5,9 +5,10 @@ use crate::models::ServerProfile;
 use crate::process_group::{container_of, unit_of};
 use crate::script_output::{new_mark, sections};
 use crate::security::{OutdatedOwner, OutdatedProgram, OutdatedPrograms};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::sudo::{read_root_script, root_gap, RootGap};
 use crate::sudo::{MeasureGap, RightsGap};
 use crate::AppError;
 use std::collections::BTreeSet;
@@ -40,15 +41,15 @@ pub(super) fn read(
     let gap = root_gap(client, profile, store)?.map(told);
     let mark = new_mark();
     let output = if gap.is_some() {
-        client.exec_posix_script_bounded(SCRIPT, &[&mark], OUTPUT_LIMIT)?
+        client.read_script(SCRIPT, &[&mark], Limits::of_output(OUTPUT_LIMIT))?
     } else {
-        execute_privileged_posix_script_bounded(
+        read_root_script(
             client,
             profile,
             store,
             SCRIPT,
             &[&mark],
-            OUTPUT_LIMIT,
+            Limits::of_output(OUTPUT_LIMIT),
         )?
     };
     Ok(parse(&output, &mark, gap))

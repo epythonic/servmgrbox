@@ -54,7 +54,8 @@ Current state:
 | File | Contents |
 | --- | --- |
 | `lib.rs` | the start of the app: its window, plugins and the list of the commands |
-| `commands.rs`, `commands/` | the Tauri commands, one file per section |
+| `commands.rs`, `commands/` | the Tauri commands, one file per section; how a command gets its `ServerCall` from a request |
+| `server_call.rs` | whom a section addresses (`ServerCall`): the data of the app, the server and the operation that waits; every function that opens a connection takes it |
 | `app_state.rs`, `app_menu.rs` | the data and the open sessions the commands work with, closing everything open on a server; the menu of macOS and the question before quitting |
 | `app_error.rs` | the error of the backend (`AppError`), one type from the connection to the interface: only the app assigns its kind, text becomes nothing but `Message`; `Refusal` finds the refusal of a section in it; `app_error/wire.json` is what the interface receives |
 | `ssh.rs` | an open connection (`SshClient`); the face of the modules in `ssh/`, which are used through it |
@@ -136,7 +137,9 @@ Rules:
 
 - One section is one module named after what it does (`firewall.rs`, `packages.rs`).
 - Code that several sections need goes one layer down (`container_runtime.rs`, `ssh.rs`, `process_group.rs`, `file_systems.rs`), not into another section.
-- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `commands/`. A new one is added to the list in `lib.rs` (a test compares the two). It is declared `#[tauri::command]`, never `async`: an async one would run past `command_guard.rs`, and its panic would leave the interface waiting for ever. A command whose order matters (the input of a terminal) or that touches the menu is named in `IMMEDIATE` of `command_guard.rs`.
+- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `commands/`. A command for a server takes `call: ServerCall` as its first argument (the interface sends `serverId`, the queue adds `operationId`) and passes `&call` on. A new one is added to the list in `lib.rs` (a test compares the two). It is declared `#[tauri::command]`, never `async`: an async one would run past `command_guard.rs`, and its panic would leave the interface waiting for ever. A command whose order matters (the input of a terminal) or that touches the menu is named in `IMMEDIATE` of `command_guard.rs`.
+- A command on a server is given its limits as one value: `Limits::of_output(bytes)`, `.with_silence(duration)`, `.to_the_end()` for a step that must not be left halfway. A script that must succeed runs through `read_script`, as root through `read_root_script`.
+- What the page may ask of the system besides the commands of the app is listed one by one in `capabilities/default.json`: a new call of a Tauri API needs its own line there, never a `:default` set.
 - Layers: command → section module → `container_runtime.rs` → `sudo.rs` / `remote_write.rs` → `ssh.rs`. Section modules do not depend on each other or on Tauri.
 - Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
 - Scripts that run on the server live as separate files in `scripts/` and are included with `include_str!`, not assembled in Rust strings.

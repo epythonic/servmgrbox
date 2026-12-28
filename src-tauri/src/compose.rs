@@ -26,6 +26,7 @@ mod live_tests {
     use crate::compose_failure::{ComposeFailure, ComposeReason};
     use crate::container_runtime::live_tests::FakeDocker;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
+    use crate::server_call::ServerCall;
     use crate::ssh::live_tests::docker_server;
     use crate::ssh::{quote_shell, with_client};
     use crate::sudo::live_tests::{LiveAccount, PASSWORD};
@@ -114,7 +115,7 @@ mod live_tests {
         );
         let live = crate::ssh::live_tests::Live::new();
         let id = live.trusted_server_as(2224, "fwpass").id;
-        let list = projects::list_projects(&live.store, &id, None);
+        let list = projects::list_projects(&ServerCall::new(&live.store, &id));
         sh(&mut docker.root, "rm /usr/bin/podman");
         assert_eq!(list.unwrap().program, None);
         assert!(docker.calls(" compose ").is_empty());
@@ -220,7 +221,7 @@ mod live_tests {
 
         /// Выполняет команду на сервере и возвращает её вывод.
         fn on(&self, command: &str) -> String {
-            with_client(&self.live.store, &self.id, None, |client, _| {
+            with_client(&ServerCall::new(&self.live.store, &self.id), |client, _| {
                 client.exec_ok(command)
             })
             .unwrap()
@@ -239,14 +240,15 @@ mod live_tests {
 
         /// Запущенные проекты.
         fn list(&self) -> Vec<ComposeProject> {
-            projects::list_projects(&self.live.store, &self.id, None)
+            projects::list_projects(&ServerCall::new(&self.live.store, &self.id))
                 .unwrap()
                 .projects
         }
 
         /// Сведения о проекте.
         fn read(&self, target: &ComposeTarget) -> Result<ComposeProfile, ComposeFailure> {
-            profile::read_profile(&self.live.store, &self.id, target, None).map_err(refusal)
+            profile::read_profile(&ServerCall::new(&self.live.store, &self.id), target)
+                .map_err(refusal)
         }
 
         /// Действие с проектом или службой.
@@ -266,14 +268,15 @@ mod live_tests {
                 foretold: true,
             };
             change(&mut request);
-            actions::run_action(&self.live.store, &self.id, &request, None).map_err(refusal)
+            actions::run_action(&ServerCall::new(&self.live.store, &self.id), &request)
+                .map_err(refusal)
         }
     }
 
     impl Drop for Shop {
         /// Убирает папки проекта; контейнеры уберёт следующий тест.
         fn drop(&mut self) {
-            let _ = with_client(&self.live.store, &self.id, None, |client, _| {
+            let _ = with_client(&ServerCall::new(&self.live.store, &self.id), |client, _| {
                 client.exec("rm -rf /srv/sbx-shop /data/sbx-far")
             });
         }
@@ -326,7 +329,7 @@ mod live_tests {
         shop.write("compose.yml", &format!("services:\n{WEB}"));
         shop.write("extra.yml", &format!("services:\n{DB}"));
         shop.write(".env", "COMPOSE_FILE=compose.yml:extra.yml\n");
-        let search = files::find_files(&shop.live.store, &shop.id, None).unwrap();
+        let search = files::find_files(&ServerCall::new(&shop.live.store, &shop.id)).unwrap();
         let folder = search
             .folders
             .iter()
