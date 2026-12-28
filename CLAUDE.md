@@ -53,7 +53,8 @@ Current state:
 
 | File | Contents |
 | --- | --- |
-| `lib.rs` | Tauri commands, `AppError`, the window |
+| `lib.rs` | Tauri commands, the window |
+| `app_error.rs` | the error of the backend (`AppError`), one type from the connection to the interface: only the app assigns its kind, text becomes nothing but `Message`; `Refusal` finds the refusal of a section in it; `app_error/wire.json` is what the interface receives |
 | `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`), command execution, `quote_shell` |
 | `ssh/visit.rs` | the connection of one visit of the sweep: past the cache, without a second attempt, with a watch that closes the socket when the time is over or the user stops |
 | `command_guard.rs`, `crash.rs` | the border around the commands: a command runs off the window thread, and a panic inside it becomes the answer `crashed`; `survive`, which catches a panic of a long session |
@@ -223,8 +224,8 @@ The app runs commands on other people's servers, often as root. A mistake here c
 - `~/.ssh/config` is read by the rules of OpenSSH without running anything: no `ssh -G`, and no `Match` conditions, because `Match exec` runs commands. What was not evaluated marks the entry as `partial`. A test compares the reader with the installed `ssh`.
 - The content of a private key never leaves `private_keys.rs`; its answer advises and never forbids saving.
 - The sudo password is passed only through stdin. Keep secrets in `Zeroizing`; do not write them to logs, errors or events.
-- Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that. A failed connection carries its step as a code (`ConnectionFailure` in `ssh.rs`); where an error is kept as text, take it through `ssh::error_text`.
-- Backend errors are returned as `AppError`, not as a string. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.
+- Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that. A failed connection carries its step as a code (`ConnectionFailure` in `ssh.rs`); where an error is kept as text, take its `to_string()`. Text becomes an error only as `AppError::Message`: no words of a server can turn into a question, a cancellation or a refusal.
+- Backend errors are returned as `AppError`, not as a string, by every function; `Result<_, String>` stays only where the text is the words of a program of the server and not an error (`container_runtime::find`). A refusal of a section is found in an error with `Refusal::of`, never by its text. A change of what the interface receives changes `app_error/wire.json` and `models.ts` together. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.
 
 ## Verification
 

@@ -5,6 +5,7 @@ use crate::migrations::{self, UpgradeError};
 use crate::models::{
     AuthMethod, CredentialStatus, ServerCard, ServerProfile, StartupError, TunnelConfig, TunnelKind,
 };
+use crate::AppError;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -22,10 +23,13 @@ pub struct Store {
 
 impl Store {
     /// Файл с ключами серверов, общий с OpenSSH.
-    pub(crate) fn known_hosts_path(&self) -> Result<&Path, String> {
-        self.known_hosts.as_deref().ok_or_else(|| {
-            "Could not locate your home directory for SSH host verification".to_string()
-        })
+    pub(crate) fn known_hosts_path(&self) -> Result<&Path, AppError> {
+        self.known_hosts
+            .as_deref()
+            .ok_or_else(|| {
+                "Could not locate your home directory for SSH host verification".to_string()
+            })
+            .map_err(AppError::from)
     }
 
     /// То же хранилище с другим файлом ключей: тесты не должны трогать
@@ -66,7 +70,7 @@ impl Store {
         let credentials = CredentialStore::open(credentials_path).map_err(|detail| {
             StartupError::CredentialsUnreadable {
                 path: credentials_path.display().to_string(),
-                detail,
+                detail: detail.to_string(),
             }
         })?;
         Ok(Self {
@@ -79,7 +83,7 @@ impl Store {
     /// Соединение с базой для модулей, у которых есть свои таблицы. Пока оно
     /// занято, остальные обращения к базе ждут: держать его во время работы с
     /// сервером нельзя.
-    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, AppError> {
         Ok(self
             .connection
             .lock()
@@ -95,7 +99,7 @@ impl Store {
 
     /// Открывает хранилище паролей и стирает секреты серверов, удалённых, пока оно
     /// было заперто.
-    pub(crate) fn unlock_credentials(&self, password: &str) -> Result<CredentialStatus, String> {
+    pub(crate) fn unlock_credentials(&self, password: &str) -> Result<CredentialStatus, AppError> {
         let status = self.credentials.unlock(password)?;
         // База занята до конца сверки: сервер, который сейчас сохраняют, иначе
         // показался бы удалённым.
@@ -114,23 +118,22 @@ impl Store {
         &self,
         server_id: &str,
         kind: SecretKind,
-    ) -> Result<Option<Zeroizing<String>>, String> {
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
         self.credentials.get(server_id, kind)
     }
 
     /// Все серверы: избранные впереди, дальше по имени.
-    pub fn list_servers(&self) -> Result<Vec<ServerProfile>, String> {
+    pub(crate) fn list_servers(&self) -> Result<Vec<ServerProfile>, AppError> {
         server_list(&*self.connection()?)
     }
 
     /// Сервер по идентификатору; ошибка, если его уже удалили.
-    pub fn get_server(&self, id: &str) -> Result<ServerProfile, String> {
-        server_by_id(&*self.connection()?, id)?
-            .ok_or_else(|| "That server no longer exists".to_string())
+    pub(crate) fn get_server(&self, id: &str) -> Result<ServerProfile, AppError> {
+        server_by_id(&*self.connection()?, id)?.ok_or_else(|| "That server no longer exists".into())
     }
 
     /// Запоминает время удачного подключения.
-    pub fn mark_connected(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn mark_connected(&self, id: &str) -> Result<(), AppError> {
         let now = Utc::now().to_rfc3339();
         let connection = self.connection()?;
         connection
@@ -143,10 +146,10 @@ impl Store {
     }
 
     /// Команды этого сервера и общие для всех, по имени.
-    pub fn list_saved_commands(
+    pub(crate) fn list_saved_commands(
         &self,
         server_id: &str,
-    ) -> Result<Vec<crate::models::SavedCommand>, String> {
+    ) -> Result<Vec<crate::models::SavedCommand>, AppError> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT id, server_id, name, command, as_root, ask FROM saved_commands WHERE server_id IS NULL OR server_id = ?1 ORDER BY name COLLATE NOCASE"
@@ -163,15 +166,17 @@ impl Store {
                 })
             })
             .map_err(|error| format!("Could not read saved commands: {error}"))?;
-        rows.map(|row| row.map_err(|error| format!("Could not decode saved command: {error}")))
-            .collect()
+        rows.map(|row| {
+            row.map_err(|error| format!("Could not decode saved command: {error}").into())
+        })
+        .collect()
     }
 
     /// Записывает команду; поля уже проверил `saved_commands::check`.
-    pub fn save_saved_command(
+    pub(crate) fn save_saved_command(
         &self,
         input: &crate::models::SavedCommandInput,
-    ) -> Result<crate::models::SavedCommand, String> {
+    ) -> Result<crate::models::SavedCommand, AppError> {
         if let Some(server_id) = input.server_id.as_deref() {
             self.get_server(server_id)?;
         }
@@ -196,7 +201,7 @@ impl Store {
     }
 
     /// Удаляет команду у всех серверов, где она видна.
-    pub fn delete_saved_command(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn delete_saved_command(&self, id: &str) -> Result<(), AppError> {
         let connection = self.connection()?;
         connection
             .execute("DELETE FROM saved_commands WHERE id = ?1", [id])
@@ -205,7 +210,7 @@ impl Store {
     }
 
     /// Сохранённые туннели сервера по имени.
-    pub fn list_tunnels(&self, server_id: &str) -> Result<Vec<TunnelConfig>, String> {
+    pub(crate) fn list_tunnels(&self, server_id: &str) -> Result<Vec<TunnelConfig>, AppError> {
         let connection = self.connection()?;
         let mut statement = connection
             .prepare(&format!(
@@ -215,12 +220,12 @@ impl Store {
         let rows = statement
             .query_map([server_id], tunnel_from)
             .map_err(|error| format!("Could not read tunnels: {error}"))?;
-        rows.map(|row| row.map_err(|error| format!("Could not decode tunnel: {error}")))
+        rows.map(|row| row.map_err(|error| format!("Could not decode tunnel: {error}").into()))
             .collect()
     }
 
     /// Туннель по идентификатору; ошибка, если его уже удалили.
-    pub fn get_tunnel(&self, id: &str) -> Result<TunnelConfig, String> {
+    pub(crate) fn get_tunnel(&self, id: &str) -> Result<TunnelConfig, AppError> {
         let connection = self.connection()?;
         connection
             .query_row(
@@ -230,12 +235,12 @@ impl Store {
             )
             .optional()
             .map_err(|error| format!("Could not read tunnel: {error}"))?
-            .ok_or_else(|| "That tunnel no longer exists".to_string())
+            .ok_or_else(|| "That tunnel no longer exists".into())
     }
 
     /// Записывает туннель, уже проверенный `tunnels::check`. Туннель с тем же
     /// идентификатором заменяется, но к другому серверу не переходит.
-    pub fn save_tunnel(&self, tunnel: &TunnelConfig) -> Result<(), String> {
+    pub(crate) fn save_tunnel(&self, tunnel: &TunnelConfig) -> Result<(), AppError> {
         self.get_server(&tunnel.server_id)?;
         let connection = self.connection()?;
         connection.execute("INSERT INTO tunnels(id,server_id,name,kind,bind_host,bind_port,target_host,target_port) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,bind_host=excluded.bind_host,bind_port=excluded.bind_port,target_host=excluded.target_host,target_port=excluded.target_port", params![tunnel.id,tunnel.server_id,tunnel.name,tunnel.kind.word(),tunnel.bind_host,tunnel.bind_port,tunnel.target_host,tunnel.target_port])
@@ -244,7 +249,7 @@ impl Store {
     }
 
     /// Удаляет туннель; работающий надо остановить раньше.
-    pub fn delete_tunnel(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn delete_tunnel(&self, id: &str) -> Result<(), AppError> {
         let connection = self.connection()?;
         connection
             .execute("DELETE FROM tunnels WHERE id=?1", [id])
@@ -287,7 +292,7 @@ const SERVER_COLUMNS: &str = "id, name, host, username, port, auth_method, key_p
     responsible, hosting, backup_place, backup_checked_on, caution";
 
 /// Все серверы: избранные впереди, дальше по имени.
-pub(crate) fn server_list(connection: &Connection) -> Result<Vec<ServerProfile>, String> {
+pub(crate) fn server_list(connection: &Connection) -> Result<Vec<ServerProfile>, AppError> {
     let failure = |error| format!("Could not read servers: {error}");
     let mut statement = connection
         .prepare(&format!(
@@ -295,14 +300,16 @@ pub(crate) fn server_list(connection: &Connection) -> Result<Vec<ServerProfile>,
         ))
         .map_err(failure)?;
     let rows = statement.query_map([], row_to_server).map_err(failure)?;
-    rows.collect::<Result<_, _>>().map_err(failure)
+    rows.collect::<Result<_, _>>()
+        .map_err(failure)
+        .map_err(AppError::from)
 }
 
 /// Сервер по идентификатору; `None`, если его нет.
 pub(crate) fn server_by_id(
     connection: &Connection,
     id: &str,
-) -> Result<Option<ServerProfile>, String> {
+) -> Result<Option<ServerProfile>, AppError> {
     connection
         .query_row(
             &format!("SELECT {SERVER_COLUMNS} FROM servers WHERE id = ?1"),
@@ -310,7 +317,7 @@ pub(crate) fn server_by_id(
             row_to_server,
         )
         .optional()
-        .map_err(|error| format!("Could not read server: {error}"))
+        .map_err(|error| format!("Could not read server: {error}").into())
 }
 
 /// Сервер из строки с [`SERVER_COLUMNS`].

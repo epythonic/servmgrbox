@@ -19,9 +19,10 @@ use crate::crash::{survive, CRASHED};
 use crate::models::{
     TunnelConfig, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport, TunnelState,
 };
-use crate::ssh::{is_control_error, ConnectionFailure, SshClient, OPERATION_CANCELLED};
+use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
+use crate::AppError;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -88,7 +89,7 @@ enum End {
     Failed(TunnelFailure),
     /// Нужен ответ пользователя: ключ сервера или мастер-пароль. Ошибка с
     /// пометкой уходит в интерфейс, и он задаёт вопрос.
-    Question(String),
+    Question(AppError),
 }
 
 impl From<TunnelFailure> for End {
@@ -99,11 +100,12 @@ impl From<TunnelFailure> for End {
 
 impl End {
     /// Разбирает ошибку подключения.
-    fn question_or_failure(error: String) -> Self {
-        if is_control_error(&error) && ConnectionFailure::parse(&error).is_none() {
-            Self::Question(error)
-        } else {
-            Self::Failed(TunnelFailure::from_connection(&error))
+    fn question_or_failure(error: AppError) -> Self {
+        match error {
+            AppError::ConnectionFailed(_) | AppError::Message { .. } => {
+                Self::Failed(TunnelFailure::from_connection(&error))
+            }
+            question => Self::Question(question),
         }
     }
 }
@@ -139,7 +141,7 @@ struct Progress {
     /// Поток туннеля закончился, порт свободен.
     finished: bool,
     /// Вопрос, без ответа на который запуск не состоялся.
-    question: Option<String>,
+    question: Option<AppError>,
     last_refusal: Option<TunnelRefusal>,
     /// Когда о туннеле сообщали последний раз.
     told_at: Instant,
@@ -274,7 +276,7 @@ impl Shared {
     }
 
     /// Просит остановиться и ждёт, пока порт освободится.
-    fn stop(&self) -> Result<(), String> {
+    fn stop(&self) -> Result<(), AppError> {
         self.wanted.store(false, Ordering::SeqCst);
         if self.wait(STOP_TIMEOUT, |progress| progress.finished) {
             Ok(())
@@ -284,7 +286,7 @@ impl Shared {
                 endpoint(&self.config.bind_host, self.config.bind_port),
                 "",
             )
-            .into_error())
+            .into())
         }
     }
 }
@@ -312,7 +314,7 @@ pub(crate) fn start(
     store: &Store,
     config: TunnelConfig,
     cancelled: Option<&AtomicBool>,
-) -> Result<TunnelReport, String> {
+) -> Result<TunnelReport, AppError> {
     let shared = {
         let _turn = lock(&REPLACING);
         stop(&config.id)?;
@@ -351,7 +353,7 @@ pub(crate) fn start(
     }) {
         if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst)) {
             shared.stop()?;
-            return Err(OPERATION_CANCELLED.to_string());
+            return Err(AppError::CANCELLED);
         }
     }
     let mut progress = lock(&shared.progress);
@@ -363,13 +365,13 @@ pub(crate) fn start(
 
 /// Останавливает туннель и ждёт, пока освободится порт. Его соединения
 /// закрываются вместе с ним. Не запущенный туннель — не ошибка.
-pub fn stop(id: &str) -> Result<(), String> {
+pub fn stop(id: &str) -> Result<(), AppError> {
     let shared = lock(tunnels()).get(id).cloned();
     shared.map_or(Ok(()), |shared| shared.stop())
 }
 
 /// Останавливает туннель, который удаляют, и забывает о нём.
-pub fn forget(id: &str) -> Result<(), String> {
+pub fn forget(id: &str) -> Result<(), AppError> {
     stop(id)?;
     lock(tunnels()).remove(id);
     Ok(())

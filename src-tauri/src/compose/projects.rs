@@ -11,6 +11,7 @@ use crate::models::{ComposeList, ComposeProject, ComposeService, Container, Serv
 use crate::script_output::sections;
 use crate::ssh::{with_client, ContainerRuntime, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -42,9 +43,9 @@ pub(super) struct RunningProject {
 }
 
 /// Среда контейнеров сервера; её отсутствие — отказ `Unavailable`.
-pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, AppError> {
     find(client)?.map_err(|detail| {
-        ComposeFailure::with_detail(ComposeReason::Unavailable, "", detail).into_error()
+        ComposeFailure::with_detail(ComposeReason::Unavailable, "", detail).into()
     })
 }
 
@@ -141,7 +142,7 @@ pub(super) fn read_projects(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<(Vec<RunningProject>, bool), String> {
+) -> Result<(Vec<RunningProject>, bool), AppError> {
     let (output, mark) = read_items(client, profile, store, runtime, "compose", "")?;
     let parts = sections(&output, &mark);
     let truncated =
@@ -156,7 +157,7 @@ pub(super) fn read_project(
     store: &Store,
     runtime: &ContainerRuntime,
     name: &str,
-) -> Result<Option<RunningProject>, String> {
+) -> Result<Option<RunningProject>, AppError> {
     let (projects, _) = read_projects(client, profile, store, runtime)?;
     Ok(projects.into_iter().find(|item| item.project.name == name))
 }
@@ -166,7 +167,7 @@ pub fn list_projects(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ComposeList, String> {
+) -> Result<ComposeList, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = runtime_of(client)?;
         let (projects, truncated) = read_projects(client, profile, store, &runtime)?;

@@ -11,6 +11,7 @@ use crate::container_runtime;
 use crate::models::ContainerExec;
 use crate::ssh::with_client;
 use crate::storage::Store;
+use crate::AppError;
 
 /// Команда для терминала внутри контейнера и найденная в нём оболочка.
 pub fn container_exec(
@@ -18,7 +19,7 @@ pub fn container_exec(
     server_id: &str,
     container: &str,
     operation_id: Option<&str>,
-) -> Result<ContainerExec, String> {
+) -> Result<ContainerExec, AppError> {
     actions::check_name(container)?;
     with_client(store, server_id, operation_id, |client, profile| {
         let (command, shell) =
@@ -35,6 +36,7 @@ pub fn container_exec(
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::container_failure::{ContainerFailure, ContainerReason};
     use crate::container_runtime::live_tests::FakeDocker;
     use crate::models::*;
@@ -95,13 +97,15 @@ mod live_tests {
     }
 
     /// Причина отказа.
-    fn refused<T: std::fmt::Debug>(result: Result<T, String>) -> ContainerFailure {
+    fn refused<T: std::fmt::Debug>(result: Result<T, AppError>) -> ContainerFailure {
         let error = result.unwrap_err();
-        ContainerFailure::parse(&error).unwrap_or_else(|| panic!("{error}"))
+        ContainerFailure::of(&error)
+            .cloned()
+            .unwrap_or_else(|| panic!("{error}"))
     }
 
     /// Контейнер после удавшегося действия.
-    fn present(result: Result<ContainerOutcome, String>) -> Container {
+    fn present(result: Result<ContainerOutcome, AppError>) -> Container {
         match result {
             Ok(ContainerOutcome::Present { container }) => *container,
             other => panic!("{other:?}"),
@@ -273,7 +277,7 @@ mod live_tests {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let gone = act(ContainerAction::Start).unwrap_err();
         assert_eq!(
-            ContainerFailure::parse(&gone).unwrap().reason,
+            ContainerFailure::of(&gone).unwrap().reason,
             ContainerReason::NotFound
         );
 

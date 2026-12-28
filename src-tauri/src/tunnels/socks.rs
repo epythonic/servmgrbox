@@ -1,6 +1,7 @@
 //! Рукопожатие SOCKS5 (RFC 1928): команда CONNECT без аутентификации.
 
 use super::pump::is_not_ready;
+use crate::AppError;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
 use std::time::{Duration, Instant};
@@ -24,14 +25,14 @@ struct Deadline<'a> {
 
 impl Deadline<'_> {
     /// Читает ровно `N` байт.
-    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], AppError> {
         let mut bytes = [0; N];
         self.fill(&mut bytes)?;
         Ok(bytes)
     }
 
     /// Читает столько байт, сколько указано в первом из них.
-    fn counted(&mut self) -> Result<Vec<u8>, String> {
+    fn counted(&mut self) -> Result<Vec<u8>, AppError> {
         let [length] = self.bytes()?;
         let mut bytes = vec![0; length.into()];
         self.fill(&mut bytes)?;
@@ -39,21 +40,21 @@ impl Deadline<'_> {
     }
 
     /// Заполняет буфер или сообщает об истёкшем сроке.
-    fn fill(&mut self, mut buffer: &mut [u8]) -> Result<(), String> {
+    fn fill(&mut self, mut buffer: &mut [u8]) -> Result<(), AppError> {
         while !buffer.is_empty() {
             let left = self.until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("The SOCKS client did not finish its request in time".to_string());
+                return Err("The SOCKS client did not finish its request in time".into());
             }
             self.stream
                 .set_read_timeout(Some(left))
                 .map_err(|error| error.to_string())?;
             match self.stream.read(buffer) {
-                Ok(0) => return Err("The SOCKS client disconnected".to_string()),
+                Ok(0) => return Err("The SOCKS client disconnected".into()),
                 Ok(size) => buffer = &mut buffer[size..],
                 // Истёкший срок чтения проверит следующий проход.
                 Err(error) if is_not_ready(&error) || error.kind() == ErrorKind::TimedOut => {}
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.to_string().into()),
             }
         }
         Ok(())
@@ -83,17 +84,17 @@ pub(super) fn refuse(stream: &mut TcpStream, message: &[u8]) {
 pub(super) fn socks_target(
     stream: &mut TcpStream,
     timeout: Duration,
-) -> Result<(String, u16), String> {
+) -> Result<(String, u16), AppError> {
     let mut input = Deadline {
         stream,
         until: Instant::now() + timeout,
     };
     if input.bytes()? != [5] {
-        return Err("Only SOCKS5 is supported".to_string());
+        return Err("Only SOCKS5 is supported".into());
     }
     if !input.counted()?.contains(&0) {
         refuse(input.stream, &[5, 0xff]);
-        return Err("SOCKS client requires authentication".to_string());
+        return Err("SOCKS client requires authentication".into());
     }
     input
         .stream
@@ -102,7 +103,7 @@ pub(super) fn socks_target(
     let [_, command, _, address_type] = input.bytes()?;
     if command != 1 {
         refuse(input.stream, &socks_message(SOCKS_UNKNOWN_COMMAND));
-        return Err("Only SOCKS CONNECT is supported".to_string());
+        return Err("Only SOCKS CONNECT is supported".into());
     }
     let host = match address_type {
         1 => Ipv4Addr::from(input.bytes::<4>()?).to_string(),
@@ -123,7 +124,7 @@ pub(super) fn socks_target(
         4 => Ipv6Addr::from(input.bytes::<16>()?).to_string(),
         _ => {
             refuse(input.stream, &socks_message(SOCKS_UNKNOWN_ADDRESS_TYPE));
-            return Err("Invalid SOCKS address".to_string());
+            return Err("Invalid SOCKS address".into());
         }
     };
     Ok((host, u16::from_be_bytes(input.bytes()?)))
@@ -157,7 +158,7 @@ mod tests {
 
     /// Проводит рукопожатие с клиентом, который присылает `parts` с паузами.
     /// Возвращает цель и всё, что получил клиент.
-    fn handshake(parts: &'static [&'static [u8]]) -> (Result<(String, u16), String>, Vec<u8>) {
+    fn handshake(parts: &'static [&'static [u8]]) -> (Result<(String, u16), AppError>, Vec<u8>) {
         let (mut client, mut accepted) = pair();
         let server = thread::spawn(move || socks_target(&mut accepted, Duration::from_secs(5)));
         for part in parts {
@@ -233,7 +234,12 @@ mod tests {
             let _ = client.write_all(&[0]);
             thread::sleep(Duration::from_millis(40));
         }
-        assert!(server.join().unwrap().unwrap_err().contains("in time"));
+        assert!(server
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("in time"));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

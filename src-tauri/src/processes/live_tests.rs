@@ -2,10 +2,12 @@
 //! `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::models::{ProcessInfo, ProcessState};
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
 use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
+use crate::AppError;
 use std::time::{Duration, Instant};
 
 /// Процесс списка по номеру.
@@ -32,8 +34,10 @@ fn target(live: &Live, id: &str, pid: u32) -> Target {
 }
 
 /// Причина отказа.
-fn reason(error: &str) -> ProcessReason {
-    ProcessFailure::parse(error).expect(error).reason
+fn reason(error: &AppError) -> ProcessReason {
+    ProcessFailure::of(error)
+        .unwrap_or_else(|| panic!("{error}"))
+        .reason
 }
 
 /// Alpine без настоящего `ps`: нагрузка, память и время работы известны, а
@@ -247,7 +251,7 @@ fn live_ending_the_own_connection_is_not_called_a_refusal() {
         started_ticks: guard.started_ticks,
     };
     let error = signal(&live.store, &id, target, false, true, None).unwrap_err();
-    assert_eq!(ProcessFailure::parse(&error), None, "{error}");
+    assert_eq!(ProcessFailure::of(&error), None, "{error}");
     let after = list(&live.store, &id, false, None).unwrap();
     assert!(after
         .processes

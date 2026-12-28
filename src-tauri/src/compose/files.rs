@@ -5,6 +5,7 @@ use crate::models::{ComposeFolder, ComposeSearch};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::with_long_work_client;
 use crate::storage::Store;
+use crate::AppError;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ pub fn find_files(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ComposeSearch, String> {
+) -> Result<ComposeSearch, AppError> {
     with_long_work_client(store, server_id, operation_id, |client, _| {
         let mark = new_mark();
         let output = client.exec_posix_script_bounded_with_timeout(

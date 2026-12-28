@@ -6,6 +6,7 @@ use super::server::Server;
 use crate::models::{AccountLogin, AccountLogins, LoginState, RightsGap};
 use crate::script_output::{new_mark, sections};
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::AppError;
 use chrono::{Days, NaiveDate};
 
 /// Скрипт состояния; хеши паролей он наружу не отдаёт.
@@ -89,7 +90,7 @@ fn parse_logins(output: &str, mark: &str) -> Vec<AccountLogin> {
 
 impl Server<'_> {
     /// Читает состояние входа всех записей. Root уже должен быть доступен.
-    fn logins(&mut self) -> Result<Vec<AccountLogin>, String> {
+    fn logins(&mut self) -> Result<Vec<AccountLogin>, AppError> {
         let mark = new_mark();
         let output = execute_privileged_posix_script_bounded(
             self.client,
@@ -103,7 +104,7 @@ impl Server<'_> {
     }
 
     /// Состояние одной записи; `None`, если её нет.
-    pub(super) fn login_of(&mut self, name: &str) -> Result<Option<LoginState>, String> {
+    pub(super) fn login_of(&mut self, name: &str) -> Result<Option<LoginState>, AppError> {
         Ok(self
             .logins()?
             .iter()
@@ -114,7 +115,7 @@ impl Server<'_> {
 
 /// Состояние входа для экрана. Недоступность root — не ошибка чтения, а ответ
 /// «неизвестно» с причиной.
-pub(super) fn read(server: &mut Server) -> Result<AccountLogins, String> {
+pub(super) fn read(server: &mut Server) -> Result<AccountLogins, AppError> {
     let unknown = |reason, detail| Ok(AccountLogins::Unknown { reason, detail });
     match root_gap(server.client, server.profile, server.store)? {
         None => Ok(AccountLogins::Read {

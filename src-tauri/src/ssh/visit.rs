@@ -6,6 +6,7 @@
 //! замечает, поэтому сторож визита закрывает само сетевое соединение.
 
 use super::*;
+use crate::AppError;
 use std::net::Shutdown;
 use std::sync::Condvar;
 
@@ -117,7 +118,7 @@ impl VisitWatch {
     }
 
     /// Берёт соединение под надзор. Визит могли прекратить, пока оно открывалось.
-    pub(super) fn hold(&self, socket: &TcpStream) -> Result<(), String> {
+    pub(super) fn hold(&self, socket: &TcpStream) -> Result<(), AppError> {
         let socket = socket
             .try_clone()
             .map_err(|error| format!("Could not watch the connection: {error}"))?;
@@ -154,7 +155,7 @@ pub(crate) fn connect_for_visit(
     profile: &ServerProfile,
     store: &Store,
     watch: &VisitWatch,
-) -> Result<SshClient, String> {
+) -> Result<SshClient, AppError> {
     let mut client = SshClient::connect_profile(
         profile,
         Some(&watch.stop),
@@ -186,12 +187,12 @@ pub(crate) fn is_open(profile: &ServerProfile) -> bool {
 pub(crate) fn with_open_client<T>(
     profile: &ServerProfile,
     watch: &VisitWatch,
-    work: impl FnOnce(&mut SshClient) -> Result<T, String>,
-) -> Option<Result<T, String>> {
+    work: impl FnOnce(&mut SshClient) -> Result<T, AppError>,
+) -> Option<Result<T, AppError>> {
     let shared = open_client(profile)?;
     let mut client = match lock_client(&shared, Some(&watch.stop)) {
         Ok(client) => client,
-        Err(error) if error == OPERATION_CANCELLED => return Some(Err(error)),
+        Err(error) if error.is_cancelled() => return Some(Err(error)),
         Err(_) => return None,
     };
     client.set_cancellation(Some(watch.stop.clone()));
@@ -204,10 +205,7 @@ pub(crate) fn with_open_client<T>(
     let result = if answers {
         Some(work(&mut client))
     } else {
-        watch
-            .ended()
-            .is_some()
-            .then(|| Err(OPERATION_CANCELLED.to_string()))
+        watch.ended().is_some().then(|| Err(AppError::CANCELLED))
     };
     client
         .session
@@ -235,19 +233,16 @@ pub(crate) struct HostKeyQuestion {
 }
 
 /// Читает вопрос о ключе из ошибки подключения; `None` — ошибка о другом.
-pub(crate) fn host_key_question(error: &str) -> Option<HostKeyQuestion> {
-    /// То, что нужно визиту из данных вопроса.
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Payload {
-        server_id: String,
-    }
-    let (payload, changed) = match error.strip_prefix(HOST_KEY_UNKNOWN) {
-        Some(payload) => (payload, false),
-        None => (error.strip_prefix(HOST_KEY_MISMATCH)?, true),
+pub(crate) fn host_key_question(error: &AppError) -> Option<HostKeyQuestion> {
+    let (server_id, changed) = match error {
+        AppError::HostKeyUnknown(key) => (&key.server_id, false),
+        AppError::HostKeyMismatch(key) => (&key.server_id, true),
+        _ => return None,
     };
-    let Payload { server_id } = serde_json::from_str(payload).ok()?;
-    Some(HostKeyQuestion { server_id, changed })
+    Some(HostKeyQuestion {
+        server_id: server_id.clone(),
+        changed,
+    })
 }
 
 /// Сервер принял соединение, но за время визита так и не впустил.
@@ -296,8 +291,8 @@ mod tests {
     /// Вопрос о ключе называет сервер, а чужой текст вопросом не становится.
     #[test]
     fn a_host_key_question_names_its_server() {
-        let unknown = format!("{HOST_KEY_UNKNOWN}{}", json!({ "serverId": "gate" }));
-        let changed = format!("{HOST_KEY_MISMATCH}{}", json!({ "serverId": "gate" }));
+        let unknown = AppError::unknown_key_of("gate");
+        let changed = AppError::changed_key_of("gate");
         for (error, changed) in [(unknown, false), (changed, true)] {
             let server_id = "gate".to_string();
             assert_eq!(
@@ -305,9 +300,7 @@ mod tests {
                 Some(HostKeyQuestion { server_id, changed })
             );
         }
-        assert_eq!(
-            host_key_question("Could not connect: HOST_KEY_UNKNOWN:{}"),
-            None
-        );
+        let said = serde_json::to_string(&AppError::unknown_key_of("gate")).unwrap();
+        assert_eq!(host_key_question(&said.into()), None);
     }
 }

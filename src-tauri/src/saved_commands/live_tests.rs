@@ -2,6 +2,7 @@
 //! `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
 use crate::ssh::{cancel_operation, with_long_work_client};
@@ -36,7 +37,9 @@ fn sudo_user(live: &Live, user: &str, sudo_password: &str) -> String {
 /// Причина, по которой команда не запускалась.
 fn refusal(live: &Live, id: &str, text: &str) -> CommandReason {
     let error = run(&live.store, id, text, true, None, &|_| {}).unwrap_err();
-    CommandFailure::parse(&error).expect(&error).reason
+    CommandFailure::of(&error)
+        .unwrap_or_else(|| panic!("{error}"))
+        .reason
 }
 
 /// Вывод, код, порядок строк, фон и отсутствие ввода — на обеих системах.
@@ -166,7 +169,7 @@ fn live_a_cancelled_command_leaves_no_processes() {
         &|_| {},
     )
     .unwrap_err();
-    assert_eq!(error, crate::ssh::OPERATION_CANCELLED);
+    assert!(error.is_cancelled());
     assert_eq!(
         sh(&mut root, "ls /tmp/live-early 2>/dev/null || echo none").trim(),
         "none"

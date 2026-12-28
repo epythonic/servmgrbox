@@ -13,6 +13,7 @@ use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::sudo::execute_privileged_posix_script_bounded;
+use crate::AppError;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
@@ -25,16 +26,16 @@ const OWNERS_SCRIPT: &str = include_str!("scripts/socket_owners.sh");
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Отказ для ответа без конца: порт без строки выглядел бы закрытым.
-fn whole(output: &str, mark: &str) -> Result<(), String> {
+fn whole(output: &str, mark: &str) -> Result<(), AppError> {
     if sections(output, mark).contains_key("end") {
         return Ok(());
     }
-    Err("The server returned an incomplete list of ports".to_string())
+    Err("The server returned an incomplete list of ports".into())
 }
 
 /// Порты и соединения с программами, которые видны пользователю соединения.
 /// Ничего не меняет, root не нужен. `patience` — сколько ждать вывода.
-pub(crate) fn read(client: &mut SshClient, patience: Duration) -> Result<SocketList, String> {
+pub(crate) fn read(client: &mut SshClient, patience: Duration) -> Result<SocketList, AppError> {
     let mark = new_mark();
     let output = client.exec_posix_script_bounded_with_timeout(
         &format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}"),
@@ -51,7 +52,7 @@ pub(crate) fn read_as_root(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<SocketList, String> {
+) -> Result<SocketList, AppError> {
     let script = format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}");
     let (output, mark) = as_root(client, profile, store, &script)?;
     Ok(list(&output, &mark))
@@ -62,7 +63,7 @@ pub(crate) fn owners_as_root(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<Vec<SocketProgram>, String> {
+) -> Result<Vec<SocketProgram>, AppError> {
     let (output, mark) = as_root(client, profile, store, OWNERS_SCRIPT)?;
     let parts = sections(&output, &mark);
     Ok(programs(
@@ -76,7 +77,7 @@ fn as_root(
     profile: &ServerProfile,
     store: &Store,
     script: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), AppError> {
     let mark = new_mark();
     let output = execute_privileged_posix_script_bounded(
         client,

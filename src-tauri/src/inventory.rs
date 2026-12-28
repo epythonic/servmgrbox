@@ -23,12 +23,11 @@ use crate::models::{
 };
 use crate::script_output::new_mark;
 use crate::socket_items;
-use crate::ssh::{
-    detect_capabilities, is_control_error, sanitize_remote_message, with_client, SshClient,
-};
+use crate::ssh::{detect_capabilities, with_client, SshClient};
 use crate::storage::Store;
 use crate::sudo::{self, RootGap};
 use crate::unit_list;
+use crate::AppError;
 use chrono::Utc;
 use records::Reading;
 use std::time::Duration;
@@ -54,7 +53,7 @@ pub(crate) fn read_part(
     part: InventoryPart,
     as_root: bool,
     operation_id: Option<&str>,
-) -> Result<Option<InventoryRecord>, String> {
+) -> Result<Option<InventoryRecord>, AppError> {
     // Путь запоминается до чтения: сменится он за это время — запись не нужна.
     let from = records::route(&*store.connection()?, server_id)?;
     let reading = with_client(
@@ -62,9 +61,9 @@ pub(crate) fn read_part(
         server_id,
         operation_id,
         |client, profile| match read_on(client, profile, store, part, as_root) {
-            Err(error) if !is_control_error(&error) => Ok(Reading::Unread(
+            Err(error) if !error.is_decided() => Ok(Reading::Unread(
                 InventoryGap::Failed,
-                sanitize_remote_message(error.trim()),
+                error.to_string().trim().to_string(),
             )),
             answer => answer,
         },
@@ -80,7 +79,7 @@ fn read_on(
     store: &Store,
     part: InventoryPart,
     as_root: bool,
-) -> Result<Reading, String> {
+) -> Result<Reading, AppError> {
     if as_root {
         if let Some(gap) = sudo::root_gap(client, profile, store)? {
             let (gap, detail) = match gap {
@@ -88,7 +87,7 @@ fn read_on(
                 RootGap::PasswordMissing => (InventoryGap::PasswordMissing, String::new()),
                 RootGap::PasswordRejected => (InventoryGap::PasswordRejected, String::new()),
             };
-            return Ok(Reading::Unread(gap, sanitize_remote_message(detail.trim())));
+            return Ok(Reading::Unread(gap, detail.trim().to_string()));
         }
     }
     match part {
@@ -155,7 +154,7 @@ fn containers(
     profile: &ServerProfile,
     store: &Store,
     as_root: bool,
-) -> Result<Reading, String> {
+) -> Result<Reading, AppError> {
     let capabilities = detect_capabilities(client)?;
     if !capabilities.docker && !capabilities.podman {
         return Ok(whole(InventoryContent::Containers { items: None }));
@@ -165,12 +164,7 @@ fn containers(
             return Ok(Reading::Unread(InventoryGap::NeedsRoot, String::new()))
         }
         Ok(runtime) => runtime,
-        Err(reasons) => {
-            return Ok(Reading::Unread(
-                InventoryGap::Failed,
-                sanitize_remote_message(&reasons),
-            ))
-        }
+        Err(reasons) => return Ok(Reading::Unread(InventoryGap::Failed, reasons)),
     };
     let (found, mut complete) =
         container_items::labeled_containers(client, profile, store, &runtime, PATIENCE)?;

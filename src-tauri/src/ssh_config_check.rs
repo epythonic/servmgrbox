@@ -6,9 +6,10 @@
 //! Проверка говорит только об этом: пустит ли он пользователя, она не знает.
 
 use crate::models::{ServerProfile, SshConfigVerdict};
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::sudo::execute_privileged_posix_script_bounded;
+use crate::AppError;
 
 /// Скрипт проверки; его же проверяют сценарии в `scripts/access/`.
 const SCRIPT: &str = include_str!("scripts/ssh_config_check.sh");
@@ -22,7 +23,7 @@ pub(crate) fn check(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<SshConfigVerdict, String> {
+) -> Result<SshConfigVerdict, AppError> {
     execute_privileged_posix_script_bounded(client, profile, store, SCRIPT, &[], LIMIT)
         .map(|answer| verdict(&answer))
 }
@@ -33,7 +34,7 @@ fn verdict(answer: &str) -> SshConfigVerdict {
     match lines.next().map(str::trim) {
         Some("valid") => SshConfigVerdict::Valid,
         Some("invalid") => SshConfigVerdict::Invalid {
-            detail: sanitize_remote_message(&lines.take(TOLD_LINES).collect::<Vec<_>>().join("\n")),
+            detail: lines.take(TOLD_LINES).collect::<Vec<_>>().join("\n"),
         },
         _ => SshConfigVerdict::Unknown,
     }

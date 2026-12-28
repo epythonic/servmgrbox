@@ -15,11 +15,11 @@ use crate::long_session::{exit_of, read_ready, Liveness, POLL_INTERVAL};
 use crate::models::{LogStreamRequest, LogStreamStarted, SessionEnd};
 use crate::script_output::{new_mark, over_stdin};
 use crate::ssh::{
-    begin_operation, ensure_not_cancelled, finish_operation, sanitize_remote_message, SshClient,
-    KEEPALIVE_INTERVAL_SECONDS,
+    begin_operation, ensure_not_cancelled, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS,
 };
 use crate::storage::Store;
 use crate::utf8_stream::{take_rest, take_text};
+use crate::AppError;
 use ssh2::{Channel, ExtendedData};
 use std::collections::HashMap;
 use std::io::Write;
@@ -75,7 +75,7 @@ pub fn start(
     request: &LogStreamRequest,
     operation_id: Option<&str>,
     emit: impl Fn(LogSignal) + Send + 'static,
-) -> Result<LogStreamStarted, String> {
+) -> Result<LogStreamStarted, AppError> {
     let operation = begin_operation(operation_id);
     let cancellation = operation.as_ref().map(|operation| operation.cancellation());
     let started = open(store, sessions, request, cancellation.as_ref(), emit);
@@ -90,7 +90,7 @@ fn open(
     request: &LogStreamRequest,
     cancellation: Option<&Arc<AtomicBool>>,
     emit: impl Fn(LogSignal) + Send + 'static,
-) -> Result<LogStreamStarted, String> {
+) -> Result<LogStreamStarted, AppError> {
     let session_id = Uuid::parse_str(&request.session_id)
         .map_err(|_| "Invalid log stream identifier".to_string())?
         .to_string();
@@ -107,7 +107,7 @@ fn open(
         None => (command, Zeroizing::new(input)),
     };
     let mut channel = launch(&mut client, &command, &input)
-        .map_err(|error| LogFailure::new(LogReason::NotStarted, &error).into_error())?;
+        .map_err(|error| LogFailure::new(LogReason::NotStarted, &error.to_string()))?;
     client
         .session_mut()
         .set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
@@ -150,7 +150,7 @@ fn open(
 }
 
 /// Запускает команду; её ввод остаётся открытым.
-fn launch(client: &mut SshClient, command: &str, input: &[u8]) -> Result<Channel, String> {
+fn launch(client: &mut SshClient, command: &str, input: &[u8]) -> Result<Channel, AppError> {
     let mut channel = client.open_channel()?;
     channel
         .exec(command)
@@ -170,8 +170,8 @@ fn await_start(
     channel: &mut Channel,
     mark: &str,
     cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<u8>, String> {
-    let failed = |words: &str| Err(LogFailure::new(LogReason::NotStarted, words).into_error());
+) -> Result<Vec<u8>, AppError> {
+    let failed = |words: &str| Err(LogFailure::new(LogReason::NotStarted, words).into());
     let since = Instant::now();
     let mut bytes = Vec::new();
     loop {
@@ -242,7 +242,7 @@ fn follow(
                 break exit_of(channel);
             }
             if let Err(error) = liveness.check(channel) {
-                break lost(&error);
+                break lost(&error.to_string());
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -257,7 +257,7 @@ fn follow(
 /// Конец из-за потери связи.
 fn lost(detail: &str) -> SessionEnd {
     SessionEnd::Lost {
-        detail: sanitize_remote_message(detail),
+        detail: detail.to_string(),
     }
 }
 

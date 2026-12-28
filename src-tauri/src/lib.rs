@@ -3,6 +3,7 @@
 mod account_failure;
 mod accounts;
 mod agent_login;
+mod app_error;
 mod authorized_keys;
 mod cleanup;
 mod cleanup_failure;
@@ -93,7 +94,6 @@ mod workspace;
 
 use log_stream::{LogSessions, LogSignal};
 use models::*;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -101,258 +101,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use terminal::{TerminalSessions, TerminalSignal};
 use zeroize::Zeroizing;
 
-/// Ошибка, которая уходит в интерфейс через границу Tauri IPC. Управление
-/// потоком (запрос пароля, проверка ключа хоста) выражено типизированным
-/// полем `kind`, а не текстовыми префиксами, которые интерфейсу пришлось бы
-/// вылавливать из строк: вывод сервера не может подделать ни один вариант.
-#[derive(Debug, Clone, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub(crate) enum AppError {
-    Message {
-        message: String,
-    },
-    MasterPasswordRequired {
-        message: String,
-    },
-    MasterPasswordSetupRequired {
-        message: String,
-    },
-    MasterPasswordInvalid {
-        message: String,
-    },
-    HostKeyMismatch {
-        host: String,
-        port: u16,
-        key_type: String,
-        old_fingerprints: Vec<String>,
-        new_fingerprint: String,
-    },
-    HostKeyUnknown {
-        host: String,
-        port: u16,
-        key_type: String,
-        fingerprint: String,
-    },
-    UploadConflict {
-        paths: Vec<String>,
-        count: usize,
-    },
-    /// Внутри команды случилась паника. Что она успела сделать, неизвестно.
-    Crashed {
-        message: &'static str,
-    },
-    /// Операция отменена до того, как что-либо изменила на сервере.
-    Cancelled {
-        message: String,
-    },
-    /// Подключиться не удалось; шаг, на котором подключение прервалось,
-    /// назначен самим приложением. В `Box`, чтобы редкая и крупная причина
-    /// не увеличивала ответ каждой команды.
-    ConnectionFailed(Box<ssh::ConnectionFailure>),
-    /// Отказ в действии с файлом сервера; причину назначило приложение.
-    FileFailed(file_failure::FileFailure),
-    /// Отказ в действии со службой сервера; причину назначило приложение.
-    ServiceFailed(services::ServiceFailure),
-    /// Отказ в действии с контейнером, образом, томом или сетью; причину
-    /// назначило приложение.
-    ContainerFailed(container_failure::ContainerFailure),
-    /// Отказ в действии с проектом Compose; причину назначило приложение.
-    ComposeFailed(compose_failure::ComposeFailure),
-    /// Отказ в чтении или изменении crontab; причину назначило приложение. В
-    /// `Box` по той же причине, что и сбой подключения.
-    CronFailed(Box<cron_failure::CronFailure>),
-    /// Отказ в чтении или изменении SSH-ключей; причину назначило приложение.
-    KeyFailed(Box<key_failure::KeyFailure>),
-    /// Отказ в чтении или изменении файрвола; причину назначило приложение.
-    FirewallFailed(Box<firewall_failure::FirewallFailure>),
-    /// Отказ в чтении или изменении учётной записи или группы; причину
-    /// назначило приложение.
-    AccountFailed(Box<account_failure::AccountFailure>),
-    /// Отказ в чтении или изменении пакетов; причину назначило приложение.
-    PackageFailed(Box<package_failure::PackageFailure>),
-    /// Отказ туннеля; причину назначило приложение.
-    TunnelFailed(Box<tunnel_failure::TunnelFailure>),
-    /// Сохранённая команда не записана или не запускалась; причину назначило
-    /// приложение.
-    CommandFailed(command_failure::CommandFailure),
-    /// Отказ в действии с процессом; причину назначило приложение.
-    ProcessFailed(process_failure::ProcessFailure),
-    /// Отказ в перезагрузке, выключении или их отмене; причину назначило
-    /// приложение.
-    PowerFailed(power_failure::PowerFailure),
-    /// Отказ в очистке; причину назначило приложение.
-    CleanupFailed(cleanup_failure::CleanupFailure),
-    /// Настройка автоматических обновлений не изменена; причину назначило
-    /// приложение.
-    SecurityFailed(security_failure::SecurityFailure),
-    /// Терминал не открыт или не принял ввод; причину назначило приложение.
-    TerminalFailed(terminal_failure::TerminalFailure),
-    /// Журнал не открыт.
-    LogFailed(log_failure::LogFailure),
-    /// Сервер не сохранён или не удалён; причину назначило приложение.
-    ServerFailed(server_failure::ServerFailure),
-    /// Хранилище паролей не открыто или не изменено; причину назначило приложение.
-    CredentialFailed(credential_failure::CredentialFailure),
-    /// Список серверов не выгружен или не загружен; причину назначило приложение.
-    ServerListFailed(server_list_failure::ServerListFailure),
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HostKeyMismatchPayload {
-    host: String,
-    port: u16,
-    key_type: String,
-    #[serde(default)]
-    old_fingerprints: Vec<String>,
-    new_fingerprint: String,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HostKeyUnknownPayload {
-    host: String,
-    port: u16,
-    key_type: String,
-    fingerprint: String,
-}
-
-#[derive(serde::Deserialize)]
-struct UploadConflictPayload {
-    paths: Vec<String>,
-    count: usize,
-}
-
-impl From<String> for AppError {
-    fn from(value: String) -> Self {
-        // Сравнение целиком: текст с сервера, в котором эти слова встречаются
-        // внутри другого сообщения, отменой не считается.
-        if value == ssh::OPERATION_CANCELLED {
-            return AppError::Cancelled { message: value };
-        }
-        if let Some(failure) = ssh::ConnectionFailure::parse(&value) {
-            return AppError::ConnectionFailed(Box::new(failure));
-        }
-        if let Some(failure) = file_failure::FileFailure::parse(&value) {
-            return AppError::FileFailed(failure);
-        }
-        if let Some(failure) = services::ServiceFailure::parse(&value) {
-            return AppError::ServiceFailed(failure);
-        }
-        if let Some(failure) = container_failure::ContainerFailure::parse(&value) {
-            return AppError::ContainerFailed(failure);
-        }
-        if let Some(failure) = compose_failure::ComposeFailure::parse(&value) {
-            return AppError::ComposeFailed(failure);
-        }
-        if let Some(failure) = cron_failure::CronFailure::parse(&value) {
-            return AppError::CronFailed(Box::new(failure));
-        }
-        if let Some(failure) = key_failure::KeyFailure::parse(&value) {
-            return AppError::KeyFailed(Box::new(failure));
-        }
-        if let Some(failure) = firewall_failure::FirewallFailure::parse(&value) {
-            return AppError::FirewallFailed(Box::new(failure));
-        }
-        if let Some(failure) = account_failure::AccountFailure::parse(&value) {
-            return AppError::AccountFailed(Box::new(failure));
-        }
-        if let Some(failure) = package_failure::PackageFailure::parse(&value) {
-            return AppError::PackageFailed(Box::new(failure));
-        }
-        if let Some(failure) = tunnel_failure::TunnelFailure::parse(&value) {
-            return AppError::TunnelFailed(Box::new(failure));
-        }
-        if let Some(failure) = command_failure::CommandFailure::parse(&value) {
-            return AppError::CommandFailed(failure);
-        }
-        if let Some(failure) = process_failure::ProcessFailure::parse(&value) {
-            return AppError::ProcessFailed(failure);
-        }
-        if let Some(failure) = power_failure::PowerFailure::parse(&value) {
-            return AppError::PowerFailed(failure);
-        }
-        if let Some(failure) = cleanup_failure::CleanupFailure::parse(&value) {
-            return AppError::CleanupFailed(failure);
-        }
-        if let Some(failure) = security_failure::SecurityFailure::parse(&value) {
-            return AppError::SecurityFailed(failure);
-        }
-        if let Some(failure) = terminal_failure::TerminalFailure::parse(&value) {
-            return AppError::TerminalFailed(failure);
-        }
-        if let Some(failure) = log_failure::LogFailure::parse(&value) {
-            return AppError::LogFailed(failure);
-        }
-        if let Some(failure) = server_failure::ServerFailure::parse(&value) {
-            return AppError::ServerFailed(failure);
-        }
-        if let Some(failure) = credential_failure::CredentialFailure::parse(&value) {
-            return AppError::CredentialFailed(failure);
-        }
-        if let Some(failure) = server_list_failure::ServerListFailure::parse(&value) {
-            return AppError::ServerListFailed(failure);
-        }
-        if let Some(payload) = value.strip_prefix("HOST_KEY_MISMATCH:") {
-            if let Ok(parsed) = serde_json::from_str::<HostKeyMismatchPayload>(payload) {
-                return AppError::HostKeyMismatch {
-                    host: parsed.host,
-                    port: parsed.port,
-                    key_type: parsed.key_type,
-                    old_fingerprints: parsed.old_fingerprints,
-                    new_fingerprint: parsed.new_fingerprint,
-                };
-            }
-        }
-        if let Some(payload) = value.strip_prefix("HOST_KEY_UNKNOWN:") {
-            if let Ok(parsed) = serde_json::from_str::<HostKeyUnknownPayload>(payload) {
-                return AppError::HostKeyUnknown {
-                    host: parsed.host,
-                    port: parsed.port,
-                    key_type: parsed.key_type,
-                    fingerprint: parsed.fingerprint,
-                };
-            }
-        }
-        if let Some(payload) = value.strip_prefix("UPLOAD_CONFLICT:") {
-            if let Ok(parsed) = serde_json::from_str::<UploadConflictPayload>(payload) {
-                return AppError::UploadConflict {
-                    paths: parsed.paths,
-                    count: parsed.count,
-                };
-            }
-        }
-        /// Строит типизированную ошибку из текста после служебной отметки.
-        type FromMarker = fn(String) -> AppError;
-        const MARKERS: [(&str, FromMarker); 3] = [
-            ("MASTER_PASSWORD_SETUP_REQUIRED:", |message| {
-                AppError::MasterPasswordSetupRequired { message }
-            }),
-            ("MASTER_PASSWORD_REQUIRED:", |message| {
-                AppError::MasterPasswordRequired { message }
-            }),
-            ("MASTER_PASSWORD_INVALID:", |message| {
-                AppError::MasterPasswordInvalid { message }
-            }),
-        ];
-        for (marker, build) in MARKERS {
-            if let Some(rest) = value.strip_prefix(marker) {
-                return build(rest.trim().to_string());
-            }
-        }
-        AppError::Message { message: value }
-    }
-}
-
-impl From<&str> for AppError {
-    fn from(value: &str) -> Self {
-        AppError::from(value.to_string())
-    }
-}
+pub(crate) use app_error::AppError;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -388,25 +137,25 @@ fn get_startup_error(status: State<'_, StartupStatus>) -> Option<StartupError> {
 /// Вкладки, открытые в прошлый раз.
 #[tauri::command]
 fn get_workspace(state: State<'_, AppState>) -> Result<WorkspaceState, AppError> {
-    Ok(workspace::load(&state.store)?)
+    workspace::load(&state.store)
 }
 
 /// Сохраняет открытые вкладки, заменяя прежние.
 #[tauri::command]
 fn save_workspace(state: State<'_, AppState>, workspace: WorkspaceState) -> Result<(), AppError> {
-    Ok(workspace::save(&state.store, &workspace)?)
+    workspace::save(&state.store, &workspace)
 }
 
 /// Настройки вида: язык, тема, масштаб, дерево.
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, AppError> {
-    Ok(workspace::load_settings(&state.store)?)
+    workspace::load_settings(&state.store)
 }
 
 /// Сохраняет настройки вида, заменяя прежние.
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), AppError> {
-    Ok(workspace::save_settings(&state.store, &settings)?)
+    workspace::save_settings(&state.store, &settings)
 }
 
 /// Есть ли хранилище паролей и открыто ли оно.
@@ -422,7 +171,7 @@ fn unlock_credentials(
     master_password: String,
 ) -> Result<CredentialStatus, AppError> {
     let master_password = Zeroizing::new(master_password);
-    Ok(state.store.unlock_credentials(master_password.as_str())?)
+    state.store.unlock_credentials(master_password.as_str())
 }
 
 /// Запирает хранилище паролей; открытые соединения работают дальше.
@@ -447,22 +196,22 @@ fn change_master_password(
 ) -> Result<CredentialStatus, AppError> {
     let current_password = Zeroizing::new(current_password);
     let new_password = Zeroizing::new(new_password);
-    Ok(state
+    state
         .store
         .credentials()
-        .change_master_password(current_password.as_str(), new_password.as_str())?)
+        .change_master_password(current_password.as_str(), new_password.as_str())
 }
 
 /// Удаляет все сохранённые секреты. Подтверждение спрашивает интерфейс.
 #[tauri::command]
 fn reset_credentials(state: State<'_, AppState>) -> Result<CredentialStatus, AppError> {
-    Ok(state.store.credentials().reset()?)
+    state.store.credentials().reset()
 }
 
 /// Сохранённые серверы: избранные впереди, дальше по имени.
 #[tauri::command]
 fn list_servers(state: State<'_, AppState>) -> Result<Vec<ServerProfile>, AppError> {
-    Ok(state.store.list_servers()?)
+    state.store.list_servers()
 }
 
 /// Ключи и записи `~/.ssh/config` для формы сервера. Только читает.
@@ -503,7 +252,7 @@ fn get_server_change_effect(
     state: State<'_, AppState>,
     draft: ServerDraft,
 ) -> Result<Vec<String>, AppError> {
-    Ok(servers::save_effect(&state.store, &draft)?)
+    servers::save_effect(&state.store, &draft)
 }
 
 /// У каких серверов соединения закроет удаление этого. Ничего не меняет.
@@ -512,7 +261,7 @@ fn get_server_delete_effect(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<String>, AppError> {
-    Ok(servers::delete_effect(&state.store, &server_id)?)
+    servers::delete_effect(&state.store, &server_id)
 }
 
 /// Сохраняет сервер вместе с секретами и закрывает соединения, которые относились
@@ -547,13 +296,13 @@ fn export_server_list(
     password: String,
 ) -> Result<usize, AppError> {
     let password = Zeroizing::new(password);
-    Ok(server_list_file::export(&state.store, &path, &password)?)
+    server_list_file::export(&state.store, &path, &password)
 }
 
 /// Отказывает, если это не файл со списком серверов: пароль тогда не спрашивают.
 #[tauri::command]
 fn check_server_list(path: PathBuf) -> Result<(), AppError> {
-    Ok(server_list_file::check_file(&path)?)
+    server_list_file::check_file(&path)
 }
 
 /// Показывает, что в файле со списком серверов. Ничего не меняет.
@@ -564,7 +313,7 @@ fn preview_server_list(
     password: String,
 ) -> Result<ServerListPreview, AppError> {
     let password = Zeroizing::new(password);
-    Ok(server_list_file::preview(&state.store, &path, &password)?)
+    server_list_file::preview(&state.store, &path, &password)
 }
 
 /// Добавляет новые серверы из показанного файла; отвечает, сколько их.
@@ -576,12 +325,7 @@ fn import_server_list(
     fingerprint: String,
 ) -> Result<usize, AppError> {
     let password = Zeroizing::new(password);
-    Ok(server_list_file::import(
-        &state.store,
-        &path,
-        &password,
-        &fingerprint,
-    )?)
+    server_list_file::import(&state.store, &path, &password, &fingerprint)
 }
 
 /// Закрывает всё, что открыто на этих серверах.
@@ -602,11 +346,7 @@ fn list_cron_jobs(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<CronList, AppError> {
-    Ok(cron_jobs::list(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    cron_jobs::list(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Ближайшие запуски введённого расписания; к серверу не обращается.
@@ -617,12 +357,7 @@ fn forecast_cron_schedule(
     clock: Option<String>,
     elapsed: u32,
 ) -> Result<CronForecast, AppError> {
-    Ok(cron_jobs::forecast(
-        &schedule,
-        program,
-        clock.as_deref(),
-        elapsed,
-    )?)
+    cron_jobs::forecast(&schedule, program, clock.as_deref(), elapsed)
 }
 
 /// Добавляет или изменяет задачу в личном crontab пользователя. Остальные
@@ -634,12 +369,7 @@ fn save_cron_job(
     input: CronJobInput,
     operation_id: Option<String>,
 ) -> Result<CronWriteResult, AppError> {
-    Ok(cron_jobs::save(
-        &state.store,
-        &server_id,
-        &input,
-        operation_id.as_deref(),
-    )?)
+    cron_jobs::save(&state.store, &server_id, &input, operation_id.as_deref())
 }
 
 /// Включает, отключает или удаляет задачу в личном crontab пользователя.
@@ -651,13 +381,13 @@ fn run_cron_action(
     action: CronAction,
     operation_id: Option<String>,
 ) -> Result<CronWriteResult, AppError> {
-    Ok(cron_jobs::run_action(
+    cron_jobs::run_action(
         &state.store,
         &server_id,
         &id,
         action,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Установленные пакеты, обновления и занятость менеджера.
@@ -667,11 +397,7 @@ fn read_packages(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<PackageState, AppError> {
-    Ok(packages::state(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    packages::state(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Пакеты репозиториев, в имени которых есть текст запроса.
@@ -682,12 +408,7 @@ fn search_packages(
     query: String,
     operation_id: Option<String>,
 ) -> Result<PackageSearch, AppError> {
-    Ok(packages::search(
-        &state.store,
-        &server_id,
-        &query,
-        operation_id.as_deref(),
-    )?)
+    packages::search(&state.store, &server_id, &query, operation_id.as_deref())
 }
 
 /// Сведения о пакете.
@@ -698,12 +419,7 @@ fn read_package(
     name: String,
     operation_id: Option<String>,
 ) -> Result<PackageDetails, AppError> {
-    Ok(packages::details(
-        &state.store,
-        &server_id,
-        &name,
-        operation_id.as_deref(),
-    )?)
+    packages::details(&state.store, &server_id, &name, operation_id.as_deref())
 }
 
 /// План изменения пакетов для вопроса; ничего не меняет.
@@ -714,12 +430,7 @@ fn plan_package_change(
     change: PackageChange,
     operation_id: Option<String>,
 ) -> Result<PackagePlan, AppError> {
-    Ok(packages::plan(
-        &state.store,
-        &server_id,
-        &change,
-        operation_id.as_deref(),
-    )?)
+    packages::plan(&state.store, &server_id, &change, operation_id.as_deref())
 }
 
 /// Изменяет пакеты, если план сервера состоит из тех же строк, что `lines`.
@@ -731,13 +442,13 @@ fn run_package_change(
     lines: Vec<String>,
     operation_id: Option<String>,
 ) -> Result<PackageOutcome, AppError> {
-    Ok(packages::change(
+    packages::change(
         &state.store,
         &server_id,
         &change,
         &lines,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Исход изменения, которого приложение не дождалось; только читает.
@@ -749,13 +460,13 @@ fn check_package_change(
     plan: PackagePlan,
     operation_id: Option<String>,
 ) -> Result<PackageOutcome, AppError> {
-    Ok(packages::check(
+    packages::check(
         &state.store,
         &server_id,
         &change,
         &plan,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Обновляет на сервере списки репозиториев.
@@ -765,11 +476,7 @@ fn refresh_package_lists(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ListsRefresh, AppError> {
-    Ok(packages::refresh(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    packages::refresh(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Пользователи и группы сервера.
@@ -779,11 +486,7 @@ fn read_accounts(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<AccountList, AppError> {
-    Ok(accounts::list(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    accounts::list(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Может ли каждый пользователь войти; без root — «неизвестно» с причиной.
@@ -793,17 +496,13 @@ fn read_account_logins(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<AccountLogins, AppError> {
-    Ok(accounts::logins(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    accounts::logins(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Проверяет поля нового пользователя; к серверу не обращается.
 #[tauri::command]
 fn check_new_account(input: NewAccount) -> Result<(), AppError> {
-    Ok(accounts::check_new(&input)?)
+    accounts::check_new(&input)
 }
 
 /// Создаёт пользователя; без пароля — со входом только по ключу.
@@ -814,12 +513,7 @@ fn create_account(
     input: NewAccount,
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    Ok(accounts::create(
-        &state.store,
-        &server_id,
-        &input,
-        operation_id.as_deref(),
-    )?)
+    accounts::create(&state.store, &server_id, &input, operation_id.as_deref())
 }
 
 /// Описывает, что удалится вместе с пользователем; ничего не меняет.
@@ -830,12 +524,7 @@ fn plan_account_removal(
     name: String,
     operation_id: Option<String>,
 ) -> Result<AccountRemovalPlan, AppError> {
-    Ok(accounts::removal_plan(
-        &state.store,
-        &server_id,
-        &name,
-        operation_id.as_deref(),
-    )?)
+    accounts::removal_plan(&state.store, &server_id, &name, operation_id.as_deref())
 }
 
 /// Удаляет пользователя, если UID и каталог прежние; каталог стирает только с
@@ -850,7 +539,7 @@ fn remove_account(
     erase_home: bool,
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    Ok(accounts::remove(
+    accounts::remove(
         &state.store,
         &server_id,
         &name,
@@ -858,7 +547,7 @@ fn remove_account(
         &home,
         erase_home,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Закрывает пользователю вход или возвращает его.
@@ -871,14 +560,14 @@ fn set_account_lock(
     locked: bool,
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    Ok(accounts::set_lock(
+    accounts::set_lock(
         &state.store,
         &server_id,
         &name,
         uid,
         locked,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Меняет пароль; пользователю соединения — только с `accept_own_password`.
@@ -893,7 +582,7 @@ fn set_account_password(
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
     let password = Zeroizing::new(password);
-    Ok(accounts::set_password(
+    accounts::set_password(
         &state.store,
         &server_id,
         &name,
@@ -901,7 +590,7 @@ fn set_account_password(
         &password,
         accept_own_password,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Меняет оболочку, если сейчас она `expected`.
@@ -915,7 +604,7 @@ fn set_account_shell(
     shell: String,
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    Ok(accounts::set_shell(
+    accounts::set_shell(
         &state.store,
         &server_id,
         &name,
@@ -923,7 +612,7 @@ fn set_account_shell(
         &expected,
         &shell,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Заменяет дополнительные группы, если сейчас их ровно `expected`.
@@ -937,7 +626,7 @@ fn change_account_groups(
     accept_admin_loss: bool,
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    Ok(accounts::set_groups(
+    accounts::set_groups(
         &state.store,
         &server_id,
         &name,
@@ -945,7 +634,7 @@ fn change_account_groups(
         &groups,
         accept_admin_loss,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Создаёт обычную группу.
@@ -956,12 +645,7 @@ fn create_account_group(
     name: String,
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    Ok(accounts::create_group(
-        &state.store,
-        &server_id,
-        &name,
-        operation_id.as_deref(),
-    )?)
+    accounts::create_group(&state.store, &server_id, &name, operation_id.as_deref())
 }
 
 /// Удаляет группу, если её GID прежний.
@@ -973,13 +657,13 @@ fn delete_account_group(
     gid: u32,
     operation_id: Option<String>,
 ) -> Result<AccountOutcome, AppError> {
-    Ok(accounts::delete_group(
+    accounts::delete_group(
         &state.store,
         &server_id,
         &name,
         gid,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Запущенные проекты Compose с состоянием служб.
@@ -989,11 +673,7 @@ fn list_compose_projects(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ComposeList, AppError> {
-    Ok(compose::projects::list_projects(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    compose::projects::list_projects(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Файлы Compose на диске сервера.
@@ -1003,11 +683,7 @@ fn find_compose_files(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ComposeSearch, AppError> {
-    Ok(compose::files::find_files(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    compose::files::find_files(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Службы из файлов проекта Compose и что изменит их применение.
@@ -1018,12 +694,7 @@ fn read_compose_project(
     target: ComposeTarget,
     operation_id: Option<String>,
 ) -> Result<ComposeProfile, AppError> {
-    Ok(compose::profile::read_profile(
-        &state.store,
-        &server_id,
-        &target,
-        operation_id.as_deref(),
-    )?)
+    compose::profile::read_profile(&state.store, &server_id, &target, operation_id.as_deref())
 }
 
 /// Действие с проектом Compose или его службой; возвращает, чем оно кончилось.
@@ -1034,12 +705,7 @@ fn run_compose_action(
     request: ComposeActionRequest,
     operation_id: Option<String>,
 ) -> Result<ComposeOutcome, AppError> {
-    Ok(compose::actions::run_action(
-        &state.store,
-        &server_id,
-        &request,
-        operation_id.as_deref(),
-    )?)
+    compose::actions::run_action(&state.store, &server_id, &request, operation_id.as_deref())
 }
 
 /// Файрвол сервера, его правила и то, открыт ли порт SSH-соединения. Без
@@ -1050,11 +716,7 @@ fn read_firewall(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<FirewallState, AppError> {
-    Ok(firewall::read(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    firewall::read(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// План включения файрвола: порт SSH и правило, которое будет добавлено.
@@ -1065,18 +727,14 @@ fn firewall_enable_plan(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<FirewallEnablePlan, AppError> {
-    Ok(firewall::enable_plan(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    firewall::enable_plan(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Проверяет правило файрвола до отправки. Местная команда: к серверу не
 /// обращается.
 #[tauri::command]
 fn check_firewall_rule(rule: NewFirewallRule) -> Result<FirewallRuleCheck, AppError> {
-    Ok(firewall::check_rule(&rule)?)
+    firewall::check_rule(&rule)
 }
 
 /// Добавляет правило файрвола для порта. `accept_ssh_risk` — отдельное
@@ -1089,13 +747,13 @@ fn add_firewall_rule(
     accept_ssh_risk: Option<bool>,
     operation_id: Option<String>,
 ) -> Result<FirewallRuleResult, AppError> {
-    Ok(firewall::add_rule(
+    firewall::add_rule(
         &state.store,
         &server_id,
         &rule,
         accept_ssh_risk.unwrap_or(false),
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Удаляет правило файрвола по его тексту. `accept_ssh_risk` — отдельное
@@ -1108,13 +766,13 @@ fn remove_firewall_rule(
     accept_ssh_risk: Option<bool>,
     operation_id: Option<String>,
 ) -> Result<FirewallRuleResult, AppError> {
-    Ok(firewall::remove_rule(
+    firewall::remove_rule(
         &state.store,
         &server_id,
         &id,
         accept_ssh_risk.unwrap_or(false),
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Включает файрвол с откатом по сроку. `expected_ssh_port` — порт из плана,
@@ -1126,12 +784,12 @@ fn enable_firewall(
     expected_ssh_port: Option<u32>,
     operation_id: Option<String>,
 ) -> Result<FirewallActionResult, AppError> {
-    Ok(firewall::enable_now(
+    firewall::enable_now(
         &state.store,
         &server_id,
         expected_ssh_port,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Выключает файрвол: все порты сервера становятся открытыми.
@@ -1141,11 +799,7 @@ fn disable_firewall(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<FirewallActionResult, AppError> {
-    Ok(firewall::disable_now(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    firewall::disable_now(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Ключи подключённого пользователя и то, как их поймёт sshd. `settings` —
@@ -1158,12 +812,12 @@ fn list_authorized_keys(
     settings: Option<SshdSettings>,
     operation_id: Option<String>,
 ) -> Result<KeyList, AppError> {
-    Ok(authorized_keys::list(
+    authorized_keys::list(
         &state.store,
         &server_id,
         settings.as_ref(),
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Настройки sshd для подключённого пользователя. Нужен root; без него ответ —
@@ -1174,17 +828,13 @@ fn read_key_settings(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<KeySettings, AppError> {
-    Ok(authorized_keys::settings(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    authorized_keys::settings(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Разбирает ключ, который пользователь ещё вводит. К серверу не обращается.
 #[tauri::command]
 fn inspect_public_key(text: String) -> Result<KeyPreview, AppError> {
-    Ok(authorized_keys::inspect(&text)?)
+    authorized_keys::inspect(&text)
 }
 
 /// Добавляет ключ в файл подключённого пользователя.
@@ -1195,12 +845,7 @@ fn add_authorized_key(
     key: String,
     operation_id: Option<String>,
 ) -> Result<KeyAddResult, AppError> {
-    Ok(authorized_keys::add(
-        &state.store,
-        &server_id,
-        &key,
-        operation_id.as_deref(),
-    )?)
+    authorized_keys::add(&state.store, &server_id, &key, operation_id.as_deref())
 }
 
 /// Удаляет ключ по идентификатору строки из списка. `accepted` — опасности, с
@@ -1214,14 +859,14 @@ fn remove_authorized_key(
     settings: Option<SshdSettings>,
     operation_id: Option<String>,
 ) -> Result<KeyRemoveResult, AppError> {
-    Ok(authorized_keys::remove(
+    authorized_keys::remove(
         &state.store,
         &server_id,
         &id,
         &accepted,
         settings.as_ref(),
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Какие исправления безопасности ждут и ставятся ли они сами.
@@ -1231,11 +876,7 @@ fn get_security_state(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<SecurityState, AppError> {
-    Ok(security::state(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    security::state(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Часть признаков, по которым видно, что с сервером не так. Идёт по расписанию
@@ -1247,18 +888,13 @@ fn read_problem_signals(
     part: ProblemPart,
     operation_id: Option<String>,
 ) -> Result<ProblemSignals, AppError> {
-    Ok(problems::read(
-        &state.store,
-        &server_id,
-        part,
-        operation_id.as_deref(),
-    )?)
+    problems::read(&state.store, &server_id, part, operation_id.as_deref())
 }
 
 /// Проблемы, которые пользователь скрыл, на всех серверах.
 #[tauri::command]
 fn get_hidden_problems(state: State<'_, AppState>) -> Result<Vec<HiddenProblem>, AppError> {
-    Ok(problems::hidden::list(&state.store)?)
+    problems::hidden::list(&state.store)
 }
 
 /// Скрывает проблему сервера с её уровнем; без уровня — возвращает.
@@ -1269,18 +905,13 @@ fn set_hidden_problem(
     problem: String,
     level: Option<ProblemLevel>,
 ) -> Result<(), AppError> {
-    Ok(problems::hidden::set(
-        &state.store,
-        &server_id,
-        &problem,
-        level,
-    )?)
+    problems::hidden::set(&state.store, &server_id, &problem, level)
 }
 
 /// Последнее известное о состоянии серверов: для списка серверов.
 #[tauri::command]
 fn get_server_summaries(state: State<'_, AppState>) -> Result<Vec<SavedSummary>, AppError> {
-    Ok(server_summaries::list(&state.store)?)
+    server_summaries::list(&state.store)
 }
 
 /// Запоминает сводку сервера, если он всё ещё на том адресе, где её получили.
@@ -1291,32 +922,27 @@ fn save_server_summary(
     address: SummaryAddress,
     summary: ServerSummary,
 ) -> Result<(), AppError> {
-    Ok(server_summaries::save(
-        &state.store,
-        &server_id,
-        &address,
-        &summary,
-    )?)
+    server_summaries::save(&state.store, &server_id, &address, &summary)
 }
 
 /// Опись всех серверов, какой её прочитали в последний раз. К серверам не
 /// обращается.
 #[tauri::command]
 fn get_inventory(state: State<'_, AppState>) -> Result<Vec<InventoryRecord>, AppError> {
-    Ok(inventory::records::list(&state.store)?)
+    inventory::records::list(&state.store)
 }
 
 /// Последние неудачные визиты обхода: они видны рядом с описью и после перезапуска.
 #[tauri::command]
 fn get_server_visits(state: State<'_, AppState>) -> Result<Vec<VisitRecord>, AppError> {
-    Ok(inventory::visits::list(&state.store)?)
+    inventory::visits::list(&state.store)
 }
 
 /// Что известно об обходе заранее. С `secrets` просит отпереть хранилище, если оно
 /// кому-то из серверов нужно; сама ни к кому не подключается.
 #[tauri::command]
 fn plan_visits(state: State<'_, AppState>, secrets: bool) -> Result<Vec<VisitPlan>, AppError> {
-    Ok(inventory::visit::plan(&state.store, secrets)?)
+    inventory::visit::plan(&state.store, secrets)
 }
 
 /// Один визит обхода: подключиться, прочитать опись и отключиться. Вопросов не
@@ -1329,12 +955,7 @@ fn visit_server(
     open: bool,
     operation_id: Option<String>,
 ) -> Result<VisitOutcome, AppError> {
-    Ok(inventory::visit::visit(
-        &state.store,
-        &server_id,
-        open,
-        operation_id.as_deref(),
-    )?)
+    inventory::visit::visit(&state.store, &server_id, open, operation_id.as_deref())
 }
 
 /// Читает и запоминает часть описи подключённого сервера. `as_root` ставит только
@@ -1347,13 +968,13 @@ fn read_inventory_part(
     as_root: bool,
     operation_id: Option<String>,
 ) -> Result<Option<InventoryRecord>, AppError> {
-    Ok(inventory::read_part(
+    inventory::read_part(
         &state.store,
         &server_id,
         part,
         as_root,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Какие программы работают с файлами, которые уже заменены обновлением.
@@ -1363,11 +984,7 @@ fn get_outdated_programs(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<OutdatedPrograms, AppError> {
-    Ok(security::outdated(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    security::outdated(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Включает или выключает автоматические обновления. Нужен root.
@@ -1378,12 +995,7 @@ fn set_auto_updates(
     enabled: bool,
     operation_id: Option<String>,
 ) -> Result<AutoUpdatesOutcome, AppError> {
-    Ok(security::set_auto_updates(
-        &state.store,
-        &server_id,
-        enabled,
-        operation_id.as_deref(),
-    )?)
+    security::set_auto_updates(&state.store, &server_id, enabled, operation_id.as_deref())
 }
 
 /// Что назначено на сервере, что ему помешает и нужна ли перезагрузка.
@@ -1393,11 +1005,7 @@ fn get_power_state(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<PowerState, AppError> {
-    Ok(power::state(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    power::state(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Вернётся ли доступ к серверу после перезагрузки. Ничего не меняет, нужен root.
@@ -1407,11 +1015,7 @@ fn check_access_after_reboot(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<AccessForecast, AppError> {
-    Ok(power::forecast(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    power::forecast(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Назначает или сразу начинает перезагрузку или выключение сервера.
@@ -1422,12 +1026,7 @@ fn change_power(
     request: PowerRequest,
     operation_id: Option<String>,
 ) -> Result<PowerOutcome, AppError> {
-    Ok(power::change(
-        &state.store,
-        &server_id,
-        &request,
-        operation_id.as_deref(),
-    )?)
+    power::change(&state.store, &server_id, &request, operation_id.as_deref())
 }
 
 /// Отменяет назначенное, если на сервере всё ещё назначено `plan`.
@@ -1438,12 +1037,7 @@ fn cancel_power(
     plan: PowerPlan,
     operation_id: Option<String>,
 ) -> Result<PowerState, AppError> {
-    Ok(power::cancel(
-        &state.store,
-        &server_id,
-        &plan,
-        operation_id.as_deref(),
-    )?)
+    power::cancel(&state.store, &server_id, &plan, operation_id.as_deref())
 }
 
 /// Подключается к серверу отдельным соединением и читает признак загрузки.
@@ -1453,11 +1047,7 @@ fn probe_boot(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<BootSign, AppError> {
-    Ok(power::probe(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    power::probe(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Сколько места могут освободить готовые очистки.
@@ -1467,11 +1057,7 @@ fn get_cleanup_sizes(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<CleanupSizes, AppError> {
-    Ok(cleanup::sizes(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    cleanup::sizes(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Выполняет готовую очистку и измеряет, что она освободила.
@@ -1482,12 +1068,7 @@ fn run_cleanup(
     job: CleanupJob,
     operation_id: Option<String>,
 ) -> Result<CleanupOutcome, AppError> {
-    Ok(cleanup::run(
-        &state.store,
-        &server_id,
-        &job,
-        operation_id.as_deref(),
-    )?)
+    cleanup::run(&state.store, &server_id, &job, operation_id.as_deref())
 }
 
 /// Сохранённые команды сервера вместе с общими для всех.
@@ -1496,7 +1077,7 @@ fn get_saved_commands(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<SavedCommand>, AppError> {
-    Ok(state.store.list_saved_commands(&server_id)?)
+    state.store.list_saved_commands(&server_id)
 }
 
 /// Проверяет и сохраняет команду.
@@ -1505,20 +1086,20 @@ fn save_saved_command(
     state: State<'_, AppState>,
     input: SavedCommandInput,
 ) -> Result<SavedCommand, AppError> {
-    let input = saved_commands::check(&input).map_err(AppError::CommandFailed)?;
-    Ok(state.store.save_saved_command(&input)?)
+    let input = saved_commands::check(&input)?;
+    state.store.save_saved_command(&input)
 }
 
 /// Удаляет сохранённую команду. Идущий запуск не прерывается.
 #[tauri::command]
 fn delete_saved_command(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
-    Ok(state.store.delete_saved_command(&id)?)
+    state.store.delete_saved_command(&id)
 }
 
 /// Строка, которой ту же команду запускает терминал.
 #[tauri::command]
 fn get_terminal_command(command: String, as_root: bool) -> Result<String, AppError> {
-    saved_commands::for_terminal(&command, as_root).map_err(AppError::CommandFailed)
+    Ok(saved_commands::for_terminal(&command, as_root)?)
 }
 
 /// Выполняет на сервере текст команды, который видел пользователь, и отвечает,
@@ -1533,7 +1114,7 @@ fn run_saved_command(
     as_root: bool,
     operation_id: Option<String>,
 ) -> Result<CommandRun, AppError> {
-    Ok(saved_commands::run(
+    saved_commands::run(
         &state.store,
         &server_id,
         &command,
@@ -1543,7 +1124,7 @@ fn run_saved_command(
         &|output| {
             let _ = app.emit("command-output", output);
         },
-    )?)
+    )
 }
 
 /// Сохранённые туннели сервера.
@@ -1552,7 +1133,7 @@ fn get_tunnels(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<TunnelConfig>, AppError> {
-    Ok(state.store.list_tunnels(&server_id)?)
+    state.store.list_tunnels(&server_id)
 }
 
 /// Состояния туннелей сервера. Дальше о переменах сообщает событие
@@ -1579,7 +1160,7 @@ fn save_tunnel(state: State<'_, AppState>, input: TunnelInput) -> Result<TunnelC
 #[tauri::command]
 fn delete_tunnel(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
     tunnels::forget(&id)?;
-    Ok(state.store.delete_tunnel(&id)?)
+    state.store.delete_tunnel(&id)
 }
 
 /// Запускает туннель; работающий запускается заново. Отвечает, когда им можно
@@ -1595,13 +1176,13 @@ fn start_tunnel(
     let cancelled = operation.as_ref().map(ssh::OperationHandle::cancellation);
     let result = tunnels::start(&state.store, tunnel, cancelled.as_deref());
     ssh::finish_operation(operation);
-    Ok(result?)
+    result
 }
 
 /// Останавливает туннель; отвечает, когда порт свободен.
 #[tauri::command]
 fn stop_tunnel(id: String) -> Result<(), AppError> {
-    Ok(tunnels::stop(&id)?)
+    tunnels::stop(&id)
 }
 
 #[tauri::command]
@@ -1623,13 +1204,13 @@ fn replace_host_key(
     expected_port: u16,
     expected_fingerprint: String,
 ) -> Result<(), AppError> {
-    Ok(ssh::replace_host_key(
+    ssh::replace_host_key(
         &state.store,
         &server_id,
         &expected_host,
         expected_port,
         &expected_fingerprint,
-    )?)
+    )
 }
 
 #[tauri::command]
@@ -1640,13 +1221,13 @@ fn accept_host_key(
     expected_port: u16,
     expected_fingerprint: String,
 ) -> Result<(), AppError> {
-    Ok(ssh::accept_host_key(
+    ssh::accept_host_key(
         &state.store,
         &server_id,
         &expected_host,
         expected_port,
         &expected_fingerprint,
-    )?)
+    )
 }
 
 /// Обзор сервера одним ответом для экрана «Обзор».
@@ -1656,11 +1237,7 @@ fn get_overview(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ServerOverview, AppError> {
-    Ok(overview::overview(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    overview::overview(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Файловые системы сервера; каждая названа один раз.
@@ -1670,11 +1247,7 @@ fn list_file_systems(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<Vec<FileSystem>, AppError> {
-    Ok(disk::list(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    disk::list(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Обходит папку сервера и называет самое большое в ней. Идёт минутами; отмена
@@ -1687,13 +1260,13 @@ fn measure_folder(
     expected_bytes: u64,
     operation_id: Option<String>,
 ) -> Result<MeasureOutcome, AppError> {
-    Ok(disk::measure(
+    disk::measure(
         &state.store,
         &server_id,
         &folder,
         expected_bytes,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Место, занятое образами, контейнерами, томами и кэшем сборки.
@@ -1703,11 +1276,7 @@ fn get_container_disk_usage(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<ContainerDiskUsage, AppError> {
-    Ok(disk::container_usage(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    disk::container_usage(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Все процессы сервера. С `twice` счётчики процессора читаются дважды с паузой
@@ -1719,12 +1288,7 @@ fn list_processes(
     twice: bool,
     operation_id: Option<String>,
 ) -> Result<ProcessList, AppError> {
-    Ok(processes::list(
-        &state.store,
-        &server_id,
-        twice,
-        operation_id.as_deref(),
-    )?)
+    processes::list(&state.store, &server_id, twice, operation_id.as_deref())
 }
 
 /// Команда, папка и служба одного процесса.
@@ -1736,13 +1300,13 @@ fn read_process(
     started_ticks: u64,
     operation_id: Option<String>,
 ) -> Result<ProcessDetails, AppError> {
-    Ok(processes::read(
+    processes::read(
         &state.store,
         &server_id,
         pid,
         started_ticks,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Завершает процесс: просьбой TERM или, с `force`, силой KILL. Отвечает, чем
@@ -1757,14 +1321,14 @@ fn signal_process(
     access_loss_accepted: bool,
     operation_id: Option<String>,
 ) -> Result<SignalOutcome, AppError> {
-    Ok(processes::signal(
+    processes::signal(
         &state.store,
         &server_id,
         processes::Target { pid, started_ticks },
         force,
         access_loss_accepted,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Все службы systemd сервера с состоянием автозапуска, упавшие первыми.
@@ -1776,12 +1340,7 @@ fn list_services(
     keep: Vec<String>,
     operation_id: Option<String>,
 ) -> Result<ServiceList, AppError> {
-    Ok(services::list_services(
-        &state.store,
-        &server_id,
-        &keep,
-        operation_id.as_deref(),
-    )?)
+    services::list_services(&state.store, &server_id, &keep, operation_id.as_deref())
 }
 
 /// Сведения об одной службе и последние строки её журнала. `whole_journal` — при
@@ -1794,13 +1353,13 @@ fn read_service(
     whole_journal: bool,
     operation_id: Option<String>,
 ) -> Result<ServiceProfile, AppError> {
-    Ok(services::read_service(
+    services::read_service(
         &state.store,
         &server_id,
         &service,
         whole_journal,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Действие со службой от root. Возвращает её состояние после действия;
@@ -1815,14 +1374,14 @@ fn run_service_action(
     access_loss_accepted: bool,
     operation_id: Option<String>,
 ) -> Result<ServiceProfile, AppError> {
-    Ok(services::run_service_action(
+    services::run_service_action(
         &state.store,
         &server_id,
         &service,
         action,
         access_loss_accepted,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Все контейнеры сервера с их состоянием.
@@ -1833,11 +1392,7 @@ fn list_containers(
     operation_id: Option<String>,
 ) -> Result<ResourceList<Container>, AppError> {
     let operation_id = operation_id.as_deref();
-    Ok(containers::lists::list_containers(
-        &state.store,
-        &server_id,
-        operation_id,
-    )?)
+    containers::lists::list_containers(&state.store, &server_id, operation_id)
 }
 
 /// Нагрузка работающих контейнеров.
@@ -1848,11 +1403,7 @@ fn read_container_load(
     operation_id: Option<String>,
 ) -> Result<Vec<ContainerLoad>, AppError> {
     let operation_id = operation_id.as_deref();
-    Ok(containers::lists::read_load(
-        &state.store,
-        &server_id,
-        operation_id,
-    )?)
+    containers::lists::read_load(&state.store, &server_id, operation_id)
 }
 
 /// Все образы сервера.
@@ -1863,11 +1414,7 @@ fn list_images(
     operation_id: Option<String>,
 ) -> Result<ResourceList<ContainerImage>, AppError> {
     let operation_id = operation_id.as_deref();
-    Ok(containers::lists::list_images(
-        &state.store,
-        &server_id,
-        operation_id,
-    )?)
+    containers::lists::list_images(&state.store, &server_id, operation_id)
 }
 
 /// Все тома сервера.
@@ -1878,11 +1425,7 @@ fn list_volumes(
     operation_id: Option<String>,
 ) -> Result<ResourceList<ContainerVolume>, AppError> {
     let operation_id = operation_id.as_deref();
-    Ok(containers::lists::list_volumes(
-        &state.store,
-        &server_id,
-        operation_id,
-    )?)
+    containers::lists::list_volumes(&state.store, &server_id, operation_id)
 }
 
 /// Все сети контейнеров.
@@ -1893,11 +1436,7 @@ fn list_networks(
     operation_id: Option<String>,
 ) -> Result<ResourceList<ContainerNetwork>, AppError> {
     let operation_id = operation_id.as_deref();
-    Ok(containers::lists::list_networks(
-        &state.store,
-        &server_id,
-        operation_id,
-    )?)
+    containers::lists::list_networks(&state.store, &server_id, operation_id)
 }
 
 /// Сведения о контейнере и последние строки его журнала.
@@ -1908,12 +1447,12 @@ fn read_container(
     container: String,
     operation_id: Option<String>,
 ) -> Result<ContainerProfile, AppError> {
-    Ok(containers::profile::read_container(
+    containers::profile::read_container(
         &state.store,
         &server_id,
         &container,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Полное описание ресурса, со значениями переменных окружения.
@@ -1925,13 +1464,13 @@ fn inspect_resource(
     name: String,
     operation_id: Option<String>,
 ) -> Result<String, AppError> {
-    Ok(containers::profile::inspect_resource(
+    containers::profile::inspect_resource(
         &state.store,
         &server_id,
         kind,
         &name,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Действие с контейнером; возвращает, чем оно кончилось.
@@ -1943,13 +1482,13 @@ fn run_container_action(
     action: ContainerAction,
     operation_id: Option<String>,
 ) -> Result<ContainerOutcome, AppError> {
-    Ok(containers::actions::run_container_action(
+    containers::actions::run_container_action(
         &state.store,
         &server_id,
         &container,
         action,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Создаёт и запускает контейнер; возвращает его состояние.
@@ -1960,12 +1499,7 @@ fn create_container(
     draft: ContainerDraft,
     operation_id: Option<String>,
 ) -> Result<ContainerOutcome, AppError> {
-    Ok(containers::create::create_container(
-        &state.store,
-        &server_id,
-        &draft,
-        operation_id.as_deref(),
-    )?)
+    containers::create::create_container(&state.store, &server_id, &draft, operation_id.as_deref())
 }
 
 /// Скачивает образ.
@@ -1976,12 +1510,7 @@ fn pull_image(
     image: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(containers::actions::pull_image(
-        &state.store,
-        &server_id,
-        &image,
-        operation_id.as_deref(),
-    )?)
+    containers::actions::pull_image(&state.store, &server_id, &image, operation_id.as_deref())
 }
 
 /// Создаёт том или сеть.
@@ -1993,13 +1522,13 @@ fn create_container_resource(
     name: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(containers::actions::create_resource(
+    containers::actions::create_resource(
         &state.store,
         &server_id,
         kind,
         &name,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Удаляет образ, том или сеть.
@@ -2011,13 +1540,13 @@ fn remove_container_resource(
     name: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(containers::actions::remove_resource(
+    containers::actions::remove_resource(
         &state.store,
         &server_id,
         kind,
         &name,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Готовит терминал внутри контейнера: ищет в нём оболочку. Ничего не меняет.
@@ -2028,12 +1557,12 @@ fn container_exec(
     container: String,
     operation_id: Option<String>,
 ) -> Result<ContainerExec, AppError> {
-    Ok(containers::container_exec(
+    containers::container_exec(
         &state.store,
         &server_id,
         &container,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Файлы журналов из `/var/log`, свежие первыми.
@@ -2043,11 +1572,7 @@ fn get_log_files(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<LogFiles, AppError> {
-    Ok(logs::log_files(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    logs::log_files(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Начинает следить за журналом. Строки и конец приходят событиями.
@@ -2059,13 +1584,13 @@ fn start_log_stream(
     operation_id: Option<String>,
 ) -> Result<LogStreamStarted, AppError> {
     let session_id = request.session_id.clone();
-    Ok(log_stream::start(
+    log_stream::start(
         &state.store,
         &state.log_streams,
         &request,
         operation_id.as_deref(),
         move |signal| emit_log(&app, &session_id, signal),
-    )?)
+    )
 }
 
 /// Передаёт строки или конец слежения интерфейсу.
@@ -2104,11 +1629,7 @@ fn read_sockets(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<SocketList, AppError> {
-    Ok(sockets::list(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    sockets::list(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Программы открытых портов, прочитанные от root; без него — «неизвестно» с
@@ -2119,11 +1640,7 @@ fn read_socket_owners(
     server_id: String,
     operation_id: Option<String>,
 ) -> Result<SocketOwners, AppError> {
-    Ok(sockets::owners(
-        &state.store,
-        &server_id,
-        operation_id.as_deref(),
-    )?)
+    sockets::owners(&state.store, &server_id, operation_id.as_deref())
 }
 
 /// Открывает текстовый файл сервера в редакторе: текст с LF, вид переводов
@@ -2135,12 +1652,7 @@ fn read_remote_file(
     path: String,
     operation_id: Option<String>,
 ) -> Result<RemoteFileContent, AppError> {
-    Ok(file_editor::read_file(
-        &state.store,
-        &server_id,
-        &path,
-        operation_id.as_deref(),
-    )?)
+    file_editor::read_file(&state.store, &server_id, &path, operation_id.as_deref())
 }
 
 /// Сохраняет файл из редактора. `expected_sha256` — версия, которую читал
@@ -2156,7 +1668,7 @@ fn write_remote_file(
     expected_sha256: Option<String>,
     operation_id: Option<String>,
 ) -> Result<RemoteWriteResult, AppError> {
-    Ok(file_editor::write_file(
+    file_editor::write_file(
         &state.store,
         &server_id,
         &path,
@@ -2164,7 +1676,7 @@ fn write_remote_file(
         line_ending,
         expected_sha256.as_deref(),
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Страница папки сервера в запрошенном порядке, со счётом по всей папке.
@@ -2175,12 +1687,7 @@ fn list_remote_folder(
     request: FolderRequest,
     operation_id: Option<String>,
 ) -> Result<FolderPage, AppError> {
-    Ok(file_browser::list_folder(
-        &state.store,
-        &server_id,
-        &request,
-        operation_id.as_deref(),
-    )?)
+    file_browser::list_folder(&state.store, &server_id, &request, operation_id.as_deref())
 }
 
 /// Создаёт папку; занятое имя — отказ, существующее не меняется.
@@ -2191,12 +1698,7 @@ fn create_remote_folder(
     path: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(file_browser::create_folder(
-        &state.store,
-        &server_id,
-        &path,
-        operation_id.as_deref(),
-    )?)
+    file_browser::create_folder(&state.store, &server_id, &path, operation_id.as_deref())
 }
 
 /// Создаёт пустой файл; занятое имя — отказ, существующее не меняется.
@@ -2207,12 +1709,7 @@ fn create_remote_file(
     path: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(file_browser::create_file(
-        &state.store,
-        &server_id,
-        &path,
-        operation_id.as_deref(),
-    )?)
+    file_browser::create_file(&state.store, &server_id, &path, operation_id.as_deref())
 }
 
 /// Меняет имя записи внутри её папки; занятое имя — отказ.
@@ -2224,13 +1721,13 @@ fn rename_remote_path(
     new_name: String,
     operation_id: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(file_browser::rename_path(
+    file_browser::rename_path(
         &state.store,
         &server_id,
         &path,
         &new_name,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Удаляет файлы и папки с содержимым. Необратимо; итог говорит, сколько
@@ -2242,12 +1739,7 @@ fn delete_remote_paths(
     paths: Vec<String>,
     operation_id: Option<String>,
 ) -> Result<BatchOutcome, AppError> {
-    Ok(file_browser::delete_paths(
-        &state.store,
-        &server_id,
-        &paths,
-        operation_id.as_deref(),
-    )?)
+    file_browser::delete_paths(&state.store, &server_id, &paths, operation_id.as_deref())
 }
 
 /// Меняет права, владельца и группу записей; пустое значение — «не менять».
@@ -2262,7 +1754,7 @@ fn change_remote_access(
     group: String,
     operation_id: Option<String>,
 ) -> Result<BatchOutcome, AppError> {
-    Ok(file_browser::change_access(
+    file_browser::change_access(
         &state.store,
         &server_id,
         &paths,
@@ -2270,7 +1762,7 @@ fn change_remote_access(
         &owner,
         &group,
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Отправляет интерфейсу сообщение о ходе передачи файлов. Сбой отправки не
@@ -2292,7 +1784,7 @@ fn upload_path(
     overwrite: bool,
     operation_id: Option<String>,
 ) -> Result<TransferProgress, AppError> {
-    Ok(file_transfer::upload_path(
+    file_transfer::upload_path(
         &state.store,
         &server_id,
         &local_path,
@@ -2300,7 +1792,7 @@ fn upload_path(
         overwrite,
         &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 /// Скачивает файл или папку с сервера: `into_folder` значит, что `local_path` —
@@ -2316,19 +1808,19 @@ fn download_path(
     into_folder: bool,
     operation_id: Option<String>,
 ) -> Result<TransferProgress, AppError> {
-    Ok(file_transfer::download_path(
+    file_transfer::download_path(
         &state.store,
         &server_id,
         &remote_path,
         file_transfer::Destination::new(&local_path, into_folder),
         &|progress| emit_transfer_progress(&app, progress),
         operation_id.as_deref(),
-    )?)
+    )
 }
 
 #[tauri::command]
 fn cancel_operation(operation_id: String) -> Result<(), AppError> {
-    Ok(ssh::cancel_operation(&operation_id)?)
+    ssh::cancel_operation(&operation_id)
 }
 
 #[tauri::command]
@@ -2338,7 +1830,7 @@ fn disconnect_server(state: State<'_, AppState>, server_id: String) -> Result<()
     tunnels::stop_server(&server_id);
     log_stream::close_server(&state.log_streams, &server_id);
     terminal::close_server(&state.terminals, &server_id);
-    Ok(ssh::disconnect_server(&server_id)?)
+    ssh::disconnect_server(&server_id)
 }
 
 /// Открывает терминал. Его вывод и конец приходят событиями `terminal-output` и
@@ -2351,13 +1843,13 @@ fn start_terminal(
     operation_id: Option<String>,
 ) -> Result<TerminalStarted, AppError> {
     let session_id = request.session_id.clone();
-    Ok(terminal::start(
+    terminal::start(
         &state.store,
         &state.terminals,
         &request,
         operation_id.as_deref(),
         move |signal| emit_terminal(&app, &session_id, signal),
-    )?)
+    )
 }
 
 /// Передаёт интерфейсу вывод или конец терминала.
@@ -2386,13 +1878,13 @@ fn terminal_input(
     session_id: String,
     data: String,
 ) -> Result<(), AppError> {
-    Ok(terminal::input(&state.terminals, &session_id, data)?)
+    terminal::input(&state.terminals, &session_id, data)
 }
 
 /// Сообщает программе в терминале новый размер экрана.
 #[tauri::command]
 fn terminal_resize(state: State<'_, AppState>, request: TerminalResize) -> Result<(), AppError> {
-    Ok(terminal::resize(&state.terminals, &request)?)
+    terminal::resize(&state.terminals, &request)
 }
 
 /// Интерфейс показал столько байт вывода: терминал может читать дальше.
@@ -2755,199 +2247,4 @@ pub fn run() {
         ]))
         .run(tauri::generate_context!())
         .expect("error while running servmgrbox application");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Отказ в действии с файлом доходит до интерфейса вариантом с причиной,
-    /// а пометка в середине чужого текста остаётся обычной ошибкой.
-    #[test]
-    fn a_file_failure_reaches_the_interface_with_its_reason() {
-        use file_failure::{FileFailure, FileReason};
-        let failure = FileFailure::new(
-            FileReason::Exists,
-            &server_path::ServerPath::new("/srv/a b"),
-        );
-        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
-        assert_eq!(sent["kind"], "fileFailed");
-        assert_eq!(sent["reason"], "exists");
-        assert_eq!(sent["path"], "/srv/a b");
-        let inside = format!(
-            "ls: FILE_FAILED:{}",
-            r#"{"reason":"exists","path":"/","detail":""}"#
-        );
-        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
-    }
-
-    /// Отказ в действии со службой доходит до интерфейса причиной, а не текстом.
-    #[test]
-    fn a_service_failure_reaches_the_interface_with_its_reason() {
-        use services::{ServiceFailure, ServiceReason};
-        let failure = ServiceFailure::new(ServiceReason::AccessUnit, "ssh.service");
-        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
-        assert_eq!(sent["kind"], "serviceFailed");
-        assert_eq!(sent["reason"], "accessUnit");
-        assert_eq!(sent["unit"], "ssh.service");
-        let inside = format!(
-            "systemctl: SERVICE_FAILED:{}",
-            r#"{"reason":"notFound","unit":"x.service","detail":"","profile":null}"#
-        );
-        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
-    }
-
-    /// Отказ в действии с контейнером доходит до интерфейса причиной, а не
-    /// текстом.
-    #[test]
-    fn a_container_failure_reaches_the_interface_with_its_reason() {
-        use container_failure::{ContainerFailure, ContainerReason};
-        let failure = ContainerFailure::new(ContainerReason::NameTaken, "web");
-        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
-        assert_eq!(sent["kind"], "containerFailed");
-        assert_eq!(sent["reason"], "nameTaken");
-        assert_eq!(sent["target"], "web");
-        let inside = format!(
-            "docker: CONTAINER_FAILED:{}",
-            r#"{"reason":"notFound","target":"x","detail":"","container":null}"#
-        );
-        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
-    }
-
-    /// Отказ в действии с проектом Compose доходит до интерфейса причиной.
-    #[test]
-    fn a_compose_failure_reaches_the_interface_with_its_reason() {
-        use compose_failure::{ComposeFailure, ComposeReason};
-        let failure = ComposeFailure::new(ComposeReason::Changed, "shop");
-        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
-        assert_eq!(sent["kind"], "composeFailed");
-        assert_eq!(sent["reason"], "changed");
-        assert_eq!(sent["target"], "shop");
-        let inside = "build: COMPOSE_FAILED:{}".to_string();
-        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
-    }
-
-    /// Отказ файрвола приходит интерфейсу с причиной и ответом сервера.
-    #[test]
-    fn a_firewall_refusal_is_typed() {
-        use firewall_failure::{FirewallFailure, FirewallReason};
-        let failure = FirewallFailure::about(FirewallReason::Rejected, "8080", "ERROR: Bad port");
-        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
-        assert_eq!(
-            sent,
-            serde_json::json!({
-                "kind": "firewallFailed",
-                "reason": "rejected",
-                "target": "8080",
-                "detail": "ERROR: Bad port"
-            })
-        );
-        let inside = "ufw: FIREWALL_FAILED:{}".to_string();
-        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
-    }
-
-    /// Отказ в действии с учётной записью приходит с причиной и целью.
-    #[test]
-    fn an_account_refusal_is_typed() {
-        use account_failure::{AccountFailure, AccountReason};
-        let failure = AccountFailure::about(AccountReason::PrimaryGroup, "ann,bob", "");
-        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
-        assert_eq!(
-            sent,
-            serde_json::json!({
-                "kind": "accountFailed",
-                "reason": "primaryGroup",
-                "target": "ann,bob",
-                "detail": ""
-            })
-        );
-        let inside = "useradd: ACCOUNT_FAILED:{}".to_string();
-        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
-    }
-
-    /// Отказ менять пакеты приходит с причиной и именами.
-    #[test]
-    fn a_package_refusal_is_typed() {
-        use package_failure::{PackageFailure, PackageReason};
-        let failure = PackageFailure::of(PackageReason::Protected, "openssh-server");
-        let sent = serde_json::to_value(AppError::from(failure.into_error())).unwrap();
-        assert_eq!(
-            sent,
-            serde_json::json!({
-                "kind": "packageFailed",
-                "reason": "protected",
-                "names": ["openssh-server"],
-                "detail": ""
-            })
-        );
-        let inside = "E: PACKAGE_FAILED:{}".to_string();
-        assert!(matches!(AppError::from(inside), AppError::Message { .. }));
-    }
-
-    /// Отказ cron приходит интерфейсу с причиной, полем и советом.
-    #[test]
-    fn a_cron_refusal_is_typed() {
-        use cron_schedule::{CronKind, CronTiming};
-        let error = CronTiming::parse("5/15 * * * *", CronKind::Debian).unwrap_err();
-        let error = cron_failure::CronFailure::from(error).into_error();
-        let sent = serde_json::to_value(AppError::from(error)).unwrap();
-        assert_eq!(
-            sent,
-            serde_json::json!({
-                "kind": "cronFailed",
-                "reason": "field",
-                "target": "5/15",
-                "detail": "",
-                "field": "minute",
-                "hint": { "kind": "stepNeedsRange", "suggestion": "5-59/15" }
-            })
-        );
-    }
-
-    /// Отменой считается только сообщение, целиком равное служебному тексту
-    /// отмены. Текст, где те же слова пришли с сервера внутри другой ошибки,
-    /// остаётся обычной ошибкой и будет показан пользователю.
-    #[test]
-    fn only_the_exact_cancellation_message_becomes_the_cancelled_kind() {
-        assert!(matches!(
-            AppError::from(ssh::OPERATION_CANCELLED.to_string()),
-            AppError::Cancelled { .. }
-        ));
-        for text in [
-            "The server said: Operation cancelled",
-            "Operation cancelled by quota daemon",
-            "operation cancelled",
-        ] {
-            assert!(
-                matches!(AppError::from(text.to_string()), AppError::Message { .. }),
-                "{text}"
-            );
-        }
-    }
-
-    /// Сбой подключения доходит до интерфейса отдельным видом ошибки со своим
-    /// шагом; пометка не в начале текста и испорченная пометка — обычный текст.
-    #[test]
-    fn a_failed_connection_reaches_the_interface_with_its_step() {
-        let payload = serde_json::json!({
-            "step": "authentication", "server": "gate", "host": "10.0.0.1", "port": 22,
-            "detail": "HOST_KEY_UNKNOWN:{}", "target": "web", "message": "rejected",
-        });
-        let sent =
-            serde_json::to_value(AppError::from(format!("CONNECTION_FAILED:{payload}"))).unwrap();
-        assert_eq!(sent["kind"], "connectionFailed");
-        for (field, value) in payload.as_object().unwrap() {
-            assert_eq!(&sent[field], value, "{field}");
-        }
-        for text in [
-            format!("The server said: CONNECTION_FAILED:{payload}"),
-            "CONNECTION_FAILED:{\"step\":\"invented\"}".to_string(),
-            "CONNECTION_FAILED:".to_string(),
-        ] {
-            assert!(
-                matches!(AppError::from(text.clone()), AppError::Message { .. }),
-                "{text}"
-            );
-        }
-    }
 }

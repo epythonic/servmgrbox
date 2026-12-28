@@ -6,6 +6,7 @@ use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::Live;
 use crate::ssh::ConnectionStep;
 use crate::sudo::live_tests::root_client;
+use crate::AppError;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::Command;
@@ -15,7 +16,7 @@ struct Running {
     config: TunnelConfig,
     live: Live,
     /// Ответ на запуск.
-    started: Result<TunnelReport, String>,
+    started: Result<TunnelReport, AppError>,
 }
 
 impl Running {
@@ -568,11 +569,10 @@ fn live_a_tunnel_that_cannot_work_says_why() {
         free_port(),
         22,
     );
-    assert!(tunnel
-        .started
-        .as_ref()
-        .unwrap_err()
-        .starts_with("HOST_KEY_UNKNOWN:"));
+    assert!(matches!(
+        tunnel.started.as_ref().unwrap_err(),
+        AppError::HostKeyUnknown(_)
+    ));
     assert_eq!(tunnel.state(), TunnelState::Stopped);
 
     // Порт этого компьютера занят.

@@ -4,6 +4,7 @@
 //! Серверы и запуск описаны в `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::models::{
     AutoProblem, OutdatedOwner, PackageChange, PackageManager, PackageOutcome, RightsGap,
     SecurityAnswer,
@@ -77,7 +78,9 @@ fn live_automatic_updates_are_switched_and_checked() {
     let (live, server, _turn) = systemd_server();
     sh(&live, &server, CLEAN);
     let set = |enabled| set_auto_updates(&live.store, &server, enabled, None);
-    let refused = SecurityFailure::parse(&set(true).unwrap_err()).unwrap();
+    let refused = SecurityFailure::of(&set(true).unwrap_err())
+        .cloned()
+        .unwrap();
     assert_eq!(refused.reason, SecurityReason::ProgramMissing);
     let path = "/etc/apt/apt.conf.d/20auto-upgrades";
     assert_eq!(sh(&live, &server, &format!("ls {path} 2>/dev/null")), "");
@@ -175,7 +178,7 @@ fn live_without_root_nothing_changes_and_it_is_told() {
         .auto_updates
         .is_some());
     let error = set_auto_updates(&live.store, &plain, false, None).unwrap_err();
-    let refused = SecurityFailure::parse(&error).unwrap();
+    let refused = SecurityFailure::of(&error).unwrap();
     assert_eq!(refused.reason, SecurityReason::NeedsRoot);
     let path = "/etc/apt/apt.conf.d/20auto-upgrades";
     assert_eq!(sh(&live, &root, &format!("ls {path} 2>/dev/null")), "");
@@ -213,7 +216,7 @@ fn live_alpine_does_not_tell_about_fixes() {
     assert!(read.gap.is_none() && !read.complete, "{read:?}");
     let error = set_auto_updates(&live.store, &user, true, None).unwrap_err();
     assert_eq!(
-        SecurityFailure::parse(&error).unwrap().reason,
+        SecurityFailure::of(&error).unwrap().reason,
         SecurityReason::Unsupported
     );
 }

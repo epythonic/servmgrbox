@@ -10,7 +10,8 @@ use crate::models::{
     SshPort, SshPortSource, UnlistedPorts,
 };
 use crate::script_output::{new_mark, sections};
-use crate::ssh::{command_error, quote_shell, sanitize_remote_message};
+use crate::ssh::{command_error, quote_shell};
+use crate::AppError;
 use std::collections::HashMap;
 
 /// Что на сервере видно без прав root: какие файрволы установлены и строка
@@ -130,7 +131,7 @@ pub(super) fn reading(output: &str, mark: &str, surface: &Surface) -> Reading {
             .iter()
             .find_map(|name| parts.get(name));
         if let Some(failed) = failed {
-            return Reading::Failed(sanitize_remote_message(&failed.join("\n")));
+            return Reading::Failed(failed.join("\n"));
         }
     }
     let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
@@ -158,7 +159,7 @@ pub(super) fn reading(output: &str, mark: &str, surface: &Surface) -> Reading {
         }
         (other, Some(facts)) => {
             if let Some(failed) = parts.get("firewalld-failed") {
-                return Reading::Failed(sanitize_remote_message(&failed.join("\n")));
+                return Reading::Failed(failed.join("\n"));
             }
             let permanent = zone(lines("firewalld-permanent"));
             let runtime = parts.get("firewalld-runtime").map(|lines| zone(lines));
@@ -194,10 +195,10 @@ pub(super) fn reading(output: &str, mark: &str, surface: &Surface) -> Reading {
 /// Смотрит, какие файрволы установлены и на какой порт пришло соединение.
 /// Команда обёрнута в `sh -c`: оболочка входа пользователя может не
 /// понимать синтаксис POSIX.
-pub(super) fn look(host: &mut dyn Host) -> Result<Surface, String> {
+pub(super) fn look(host: &mut dyn Host) -> Result<Surface, AppError> {
     let output = host.exec(&format!("sh -c {}", quote_shell(LOOK)))?;
     if output.exit_code != 0 {
-        return Err(command_error(&output));
+        return Err(command_error(&output).into());
     }
     Ok(surface(&output.stdout, host.profile_port()))
 }
@@ -211,12 +212,12 @@ fn rollback_pending(output: &str, mark: &str) -> bool {
 
 /// Читает состояние файрвола. Без прав root оно неизвестно: об этом и
 /// сказано, файрвол не назван выключенным. На сервере ничего не меняет.
-pub(super) fn read(host: &mut dyn Host) -> Result<FirewallState, String> {
+pub(super) fn read(host: &mut dyn Host) -> Result<FirewallState, AppError> {
     observe(host).map(|(state, _)| state)
 }
 
 /// Как `read`, и ждёт ли на сервере откат прошлого изменения.
-fn observe(host: &mut dyn Host) -> Result<(FirewallState, bool), String> {
+fn observe(host: &mut dyn Host) -> Result<(FirewallState, bool), AppError> {
     let surface = look(host)?;
     if surface.installed.is_empty() {
         return Ok((FirewallState::Absent, false));
@@ -251,30 +252,28 @@ fn observe(host: &mut dyn Host) -> Result<(FirewallState, bool), String> {
 /// отказ с причиной: действовать вслепую нельзя. Отказ и тогда, когда сервер
 /// ещё может отменить прошлое изменение: откат вернул бы правила, записанные
 /// до него, и стёр бы новое.
-pub(super) fn current(host: &mut dyn Host) -> Result<Firewall, String> {
+pub(super) fn current(host: &mut dyn Host) -> Result<Firewall, AppError> {
     let (state, pending) = observe(host)?;
     if pending {
-        return Err(FirewallFailure::new(FirewallReason::RollbackPending).into_error());
+        return Err(FirewallFailure::new(FirewallReason::RollbackPending).into());
     }
     known(state)
 }
 
 /// Файрвол сервера, даже если прошлое изменение ещё может быть отменено: для
 /// чтения после изменения и для выключения.
-pub(super) fn latest(host: &mut dyn Host) -> Result<Firewall, String> {
+pub(super) fn latest(host: &mut dyn Host) -> Result<Firewall, AppError> {
     known(read(host)?)
 }
 
 /// Прочитанный файрвол или отказ с причиной, по которой его нет.
-fn known(state: FirewallState) -> Result<Firewall, String> {
+fn known(state: FirewallState) -> Result<Firewall, AppError> {
     match state {
         FirewallState::Read { firewall } => Ok(*firewall),
         FirewallState::Unknown { reason, detail, .. } => {
-            Err(FirewallFailure::from_gap(reason, &detail).into_error())
+            Err(FirewallFailure::from_gap(reason, &detail).into())
         }
-        FirewallState::Absent => {
-            Err(FirewallFailure::new(FirewallReason::NotInstalled).into_error())
-        }
+        FirewallState::Absent => Err(FirewallFailure::new(FirewallReason::NotInstalled).into()),
     }
 }
 
@@ -557,7 +556,10 @@ mod tests {
             root_error: Some("connection lost"),
             ..Fake::ufw()
         };
-        assert_eq!(read(&mut broken).unwrap_err(), "connection lost");
+        assert_eq!(
+            read(&mut broken).unwrap_err(),
+            AppError::from("connection lost")
+        );
     }
 
     /// Сбой `ufw status` — это «неизвестно», а не «выключен». Если при этом

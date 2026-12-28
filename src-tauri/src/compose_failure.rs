@@ -6,11 +6,10 @@
 //! сообщение программы показывает рядом как есть.
 
 use crate::models::{ComposeChanges, ComposeProject};
-use crate::ssh::COMPOSE_FAILED;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему действие не выполнено или сведения не прочитаны.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ComposeReason {
     /// Проекта или службы больше нет.
@@ -36,7 +35,7 @@ pub(crate) enum ComposeReason {
 }
 
 /// Отказ в действии с проектом.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ComposeFailure {
     pub reason: ComposeReason,
@@ -68,18 +67,5 @@ impl ComposeFailure {
             detail,
             ..Self::new(reason, target)
         }
-    }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду. Всё
-    /// остальное лежит внутри JSON и сменить причину не может.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк и чисел всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{COMPOSE_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(COMPOSE_FAILED)?).ok()
     }
 }

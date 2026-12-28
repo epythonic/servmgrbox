@@ -7,14 +7,16 @@
 
 use super::records::{self, Reading};
 use super::{read_on, visits};
+use crate::app_error::Refusal;
 use crate::credentials::SecretKind;
 use crate::models::{
     AuthMethod, InventoryGap, InventoryPart, InventoryRecord, ServerProfile, VisitOutcome,
     VisitPlan,
 };
 use crate::ssh::visit::{self, VisitEnd, VisitWatch};
-use crate::ssh::{error_text, sanitize_remote_message, ConnectionFailure, OPERATION_CANCELLED};
+use crate::ssh::ConnectionFailure;
 use crate::storage::Store;
+use crate::AppError;
 use chrono::Utc;
 use std::time::Duration;
 
@@ -31,13 +33,10 @@ const PARTS: [InventoryPart; 5] = [
     InventoryPart::Ports,
 ];
 
-/// Начало ошибок о мастер-пароле.
-const VAULT_MARKER: &str = "MASTER_PASSWORD_";
-
 /// Что известно об обходе заранее, по серверу. Ничего не подключает. С `secrets`
 /// проверяет, что секреты для входа доступны: ошибка — просьба отпереть хранилище,
 /// и возникает она, только если они кому-то нужны.
-pub(crate) fn plan(store: &Store, secrets: bool) -> Result<Vec<VisitPlan>, String> {
+pub(crate) fn plan(store: &Store, secrets: bool) -> Result<Vec<VisitPlan>, AppError> {
     let servers = store.list_servers()?;
     let rejected = visits::rejected(store)?;
     servers
@@ -70,7 +69,7 @@ pub(crate) fn plan(store: &Store, secrets: bool) -> Result<Vec<VisitPlan>, Strin
 
 /// Доступен ли секрет, с которым входят на сервер. Нет секрета — не ошибка: о нём
 /// скажет сам визит.
-fn look_for_secret(store: &Store, server: &ServerProfile) -> Result<(), String> {
+fn look_for_secret(store: &Store, server: &ServerProfile) -> Result<(), AppError> {
     let kind = match server.auth_method {
         AuthMethod::Password => SecretKind::Password,
         AuthMethod::PrivateKey => SecretKind::KeyPassphrase,
@@ -90,7 +89,7 @@ pub(crate) fn visit(
     server_id: &str,
     open: bool,
     operation_id: Option<&str>,
-) -> Result<VisitOutcome, String> {
+) -> Result<VisitOutcome, AppError> {
     visit_within(store, server_id, open, operation_id, VISIT_LIMIT)
 }
 
@@ -101,12 +100,12 @@ pub(super) fn visit_within(
     open: bool,
     operation_id: Option<&str>,
     limit: Duration,
-) -> Result<VisitOutcome, String> {
+) -> Result<VisitOutcome, AppError> {
     let watch = VisitWatch::start(operation_id, limit);
     let servers = store.list_servers()?;
     let way = visits::way(&servers, server_id);
     let Some(profile) = way.first() else {
-        return Err("That server no longer exists".to_string());
+        return Err("That server no longer exists".into());
     };
     let before = visits::stamp(&way);
     let reader = Reader {
@@ -132,7 +131,7 @@ pub(super) fn visit_within(
 
 /// Подключается сам, читает и отключается. Сервер, который уже отклонил вход, не
 /// тревожит.
-fn call(reader: &Reader<'_>, way: &[&ServerProfile]) -> Result<VisitOutcome, String> {
+fn call(reader: &Reader<'_>, way: &[&ServerProfile]) -> Result<VisitOutcome, AppError> {
     let rejected = visits::rejected(reader.store)?;
     if let Some(by) = way.iter().find(|passed| rejected.contains(&passed.id)) {
         return Ok(VisitOutcome::RejectedBefore {
@@ -165,14 +164,14 @@ fn call(reader: &Reader<'_>, way: &[&ServerProfile]) -> Result<VisitOutcome, Str
 }
 
 /// Итог визита, который не дошёл до чтения.
-fn failed(reader: &Reader<'_>, error: String) -> Result<VisitOutcome, String> {
-    let failure = ConnectionFailure::parse(&error);
+fn failed(reader: &Reader<'_>, error: AppError) -> Result<VisitOutcome, AppError> {
+    let failure = ConnectionFailure::of(&error).cloned();
     // Отказ, который сервер засчитал, важнее остановки и срока: о нём нужно помнить.
     if let Some(failure) = failure.clone().filter(|failure| failure.counted) {
         return Ok(VisitOutcome::Failed { failure });
     }
     match reader.watch.ended() {
-        Some(VisitEnd::Cancelled) => return Err(OPERATION_CANCELLED.to_string()),
+        Some(VisitEnd::Cancelled) => return Err(AppError::CANCELLED),
         Some(VisitEnd::Expired) => {
             let failure = visit::too_slow(reader.profile);
             return Ok(VisitOutcome::Failed { failure });
@@ -185,13 +184,13 @@ fn failed(reader: &Reader<'_>, error: String) -> Result<VisitOutcome, String> {
             changed: question.changed,
         });
     }
-    if error.starts_with(VAULT_MARKER) {
+    if error.needs_master_password() {
         return Ok(VisitOutcome::VaultLocked);
     }
     Ok(match failure {
         Some(failure) => VisitOutcome::Failed { failure },
         None => VisitOutcome::Broken {
-            detail: sanitize_remote_message(error.trim()),
+            detail: error.to_string().trim().to_string(),
         },
     })
 }
@@ -207,7 +206,7 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     /// Читает по соединению, которое открыл пользователь. `None` — его нет.
-    fn over_open_connection(&self) -> Result<Option<Vec<InventoryRecord>>, String> {
+    fn over_open_connection(&self) -> Result<Option<Vec<InventoryRecord>>, AppError> {
         self.read_all(|part| {
             visit::with_open_client(self.profile, self.watch, |client| {
                 read_on(client, self.profile, self.store, part, false)
@@ -220,24 +219,22 @@ impl Reader<'_> {
     /// ответ всего чтения.
     fn read_all(
         &self,
-        mut read: impl FnMut(InventoryPart) -> Option<Result<Reading, String>>,
-    ) -> Result<Option<Vec<InventoryRecord>>, String> {
+        mut read: impl FnMut(InventoryPart) -> Option<Result<Reading, AppError>>,
+    ) -> Result<Option<Vec<InventoryRecord>>, AppError> {
         let mut records = Vec::new();
         for (index, part) in PARTS.into_iter().enumerate() {
             let unread = |detail: &str| Reading::Unread(InventoryGap::Failed, detail.to_string());
             let answer = match self.watch.ended() {
-                Some(_) => Some(Err(OPERATION_CANCELLED.to_string())),
+                Some(_) => Some(Err(AppError::CANCELLED)),
                 None => read(part),
             };
             let reading = match (answer, self.watch.ended()) {
-                (_, Some(VisitEnd::Cancelled)) => return Err(OPERATION_CANCELLED.to_string()),
+                (_, Some(VisitEnd::Cancelled)) => return Err(AppError::CANCELLED),
                 (None, None) if index == 0 => return Ok(None),
                 (Some(Ok(reading)), _) => reading,
                 (_, Some(VisitEnd::Expired)) => unread("The visit ran out of time"),
                 (None, None) => unread("The connection is lost"),
-                (Some(Err(error)), None) => {
-                    unread(&sanitize_remote_message(error_text(&error).trim()))
-                }
+                (Some(Err(error)), None) => unread(error.to_string().trim()),
             };
             let now = Utc::now().timestamp_millis();
             records.extend(records::save(
@@ -291,7 +288,7 @@ mod tests {
             .unwrap();
         assert_eq!(of_inner.way, [inner.id.clone(), gate.id.clone()]);
         assert!(of_inner.agent);
-        assert!(plan(&store, true).unwrap_err().starts_with(VAULT_MARKER));
+        assert!(plan(&store, true).unwrap_err().needs_master_password());
         // Запертое хранилище — итог, а не ошибка, и сервер при этом не тревожат.
         assert_eq!(
             visit(&store, &inner.id, false, None).unwrap(),

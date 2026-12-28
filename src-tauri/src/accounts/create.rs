@@ -4,15 +4,16 @@ use super::change::{check_group_names, check_password, send_password};
 use super::check_new_name;
 use super::server::{unverified, Change, Server};
 use crate::account_failure::{AccountFailure, AccountReason};
+use crate::app_error::Refusal;
 use crate::models::{AccountOutcome, NewAccount, NewAccountPart};
-use crate::ssh::{error_text, sanitize_remote_message};
+use crate::AppError;
 
 /// Скрипт создания; тот же файл проверяют сценарии в `scripts/accounts/`.
 const CREATE_SCRIPT: &str = include_str!("../scripts/account_create.sh");
 
 /// Проверяет то, что видно без сервера: имя, каталог, оболочку и пароль.
 /// Причина отказа говорит, о каком поле речь.
-pub(super) fn check(input: &NewAccount) -> Result<(), String> {
+pub(super) fn check(input: &NewAccount) -> Result<(), AppError> {
     check_new_name(&input.name)?;
     let bad_path = |path: &str| {
         !path.is_empty()
@@ -29,7 +30,7 @@ pub(super) fn check(input: &NewAccount) -> Result<(), String> {
         (&input.shell, AccountReason::BadShell),
     ] {
         if bad_path(path) {
-            return Err(AccountFailure::about(reason, path.as_str(), "").into_error());
+            return Err(AccountFailure::about(reason, path.as_str(), "").into());
         }
     }
     check_group_names(&input.groups)?;
@@ -54,7 +55,7 @@ fn parse_created(stdout: &str) -> Option<(u32, Vec<NewAccountPart>)> {
 /// Создаёт пользователя и, если задан, ставит ему пароль. Отказ значит, что
 /// пользователя на сервере нет; всё, что не вышло после создания, называет
 /// `CreatedPartly`.
-pub(super) fn create(server: &mut Server, input: &NewAccount) -> Result<AccountOutcome, String> {
+pub(super) fn create(server: &mut Server, input: &NewAccount) -> Result<AccountOutcome, AppError> {
     check(input)?;
     let access = if input.password.is_some() {
         "password"
@@ -69,19 +70,19 @@ pub(super) fn create(server: &mut Server, input: &NewAccount) -> Result<AccountO
         Change::Lost(reason) => return Ok(unverified(&reason)),
     };
     let Some((uid, mut missing)) = parse_created(&output.stdout) else {
-        return Ok(unverified("The server did not report the UID"));
+        return Ok(unverified(&"The server did not report the UID".into()));
     };
-    let mut detail = sanitize_remote_message(output.stderr.trim());
+    let mut detail = output.stderr.trim().to_string();
     if let Some(password) = input.password.as_deref() {
         let refusal = match send_password(server, &input.name, uid, password) {
             Ok(Change::Made(_)) => None,
-            Ok(Change::Lost(reason)) => Some(error_text(&reason)),
+            Ok(Change::Lost(reason)) => Some(reason.to_string()),
             Err(error) => {
-                Some(match AccountFailure::parse(&error) {
+                Some(match AccountFailure::of(&error) {
                     // Без ответа программы остаётся назвать её саму.
-                    Some(failure) if failure.detail.is_empty() => failure.target,
-                    Some(failure) => failure.detail,
-                    None => error,
+                    Some(failure) if failure.detail.is_empty() => failure.target.clone(),
+                    Some(failure) => failure.detail.clone(),
+                    None => error.to_string(),
                 })
             }
         };

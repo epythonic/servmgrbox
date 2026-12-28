@@ -9,6 +9,7 @@ use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::AppError;
 use std::collections::BTreeSet;
 
 /// Скрипт поиска; тот же файл проверяют сценарии в `scripts/access/`.
@@ -35,7 +36,7 @@ pub(super) fn read(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<OutdatedPrograms, String> {
+) -> Result<OutdatedPrograms, AppError> {
     let gap = root_gap(client, profile, store)?.map(told);
     let mark = new_mark();
     let output = if gap.is_some() {

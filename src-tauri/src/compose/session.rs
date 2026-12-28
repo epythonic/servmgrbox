@@ -14,6 +14,7 @@ use crate::ssh::{
 };
 use crate::storage::Store;
 use crate::sudo::run_as;
+use crate::AppError;
 use std::time::Duration;
 
 /// Скрипт, который выясняет, видны ли файлы проекта; его проверяют и сценарии
@@ -117,7 +118,7 @@ impl<'a> Session<'a> {
         client: &'a mut SshClient,
         profile: &'a ServerProfile,
         store: &'a Store,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AppError> {
         let runtime = runtime_of(client)?;
         Ok(Self {
             client,
@@ -133,7 +134,7 @@ impl<'a> Session<'a> {
         as_root: bool,
         command: &str,
         idle: Duration,
-    ) -> Result<ExecOutput, String> {
+    ) -> Result<ExecOutput, AppError> {
         self.client.check_cancelled()?;
         run_as(
             self.client,
@@ -147,13 +148,16 @@ impl<'a> Session<'a> {
     }
 
     /// Запущенный проект с этим именем.
-    pub(super) fn project(&mut self, name: &str) -> Result<Option<RunningProject>, String> {
+    pub(super) fn project(&mut self, name: &str) -> Result<Option<RunningProject>, AppError> {
         read_project(self.client, self.profile, self.store, &self.runtime, name)
     }
 
     /// Запущенный проект из этой папки. Так узнаётся проект, который только что
     /// запустили по файлу: имя ему дала программа.
-    pub(super) fn project_in(&mut self, directory: &str) -> Result<Option<RunningProject>, String> {
+    pub(super) fn project_in(
+        &mut self,
+        directory: &str,
+    ) -> Result<Option<RunningProject>, AppError> {
         let (projects, _) = read_projects(self.client, self.profile, self.store, &self.runtime)?;
         Ok(projects
             .into_iter()
@@ -162,14 +166,14 @@ impl<'a> Session<'a> {
 
     /// Находит проект по ссылке из интерфейса. Файлы запущенного берутся из
     /// меток, а не из ссылки: после показа его могли запустить иначе.
-    pub(super) fn find(&mut self, target: &ComposeTarget) -> Result<Found, String> {
+    pub(super) fn find(&mut self, target: &ComposeTarget) -> Result<Found, AppError> {
         match target {
             ComposeTarget::Known { name } => {
                 if !is_project_name(name) {
-                    return Err(ComposeFailure::new(ComposeReason::InvalidInput, name).into_error());
+                    return Err(ComposeFailure::new(ComposeReason::InvalidInput, name).into());
                 }
                 let running = self.project(name)?.ok_or_else(|| {
-                    ComposeFailure::new(ComposeReason::NotFound, name).into_error()
+                    AppError::from(ComposeFailure::new(ComposeReason::NotFound, name))
                 })?;
                 Ok(Found {
                     source: running.source.clone(),
@@ -179,11 +183,11 @@ impl<'a> Session<'a> {
             }
             ComposeTarget::File { path } => {
                 let source = ComposeSource::from_file(path).map_err(|_| {
-                    ComposeFailure::new(ComposeReason::InvalidInput, path).into_error()
+                    AppError::from(ComposeFailure::new(ComposeReason::InvalidInput, path))
                 })?;
                 if let Some(owner) = self.project_in(&source.directory)? {
                     let name = &owner.project.name;
-                    return Err(ComposeFailure::new(ComposeReason::Occupied, name).into_error());
+                    return Err(ComposeFailure::new(ComposeReason::Occupied, name).into());
                 }
                 Ok(Found {
                     source: Some(source),
@@ -195,13 +199,13 @@ impl<'a> Session<'a> {
     }
 
     /// Программа Compose с этими правами; её отсутствие — отказ `NoCompose`.
-    fn program(&mut self, as_root: bool) -> Result<ComposeProgram, String> {
+    fn program(&mut self, as_root: bool) -> Result<ComposeProgram, AppError> {
         let runtime = ContainerRuntime {
             as_root,
             ..self.runtime.clone()
         };
         find_program(self.client, self.profile, self.store, &runtime)?
-            .ok_or_else(|| ComposeFailure::new(ComposeReason::NoCompose, "").into_error())
+            .ok_or_else(|| ComposeFailure::new(ComposeReason::NoCompose, "").into())
     }
 
     /// Выясняет, нужен ли для проекта root, и проверяет его файлы.
@@ -210,13 +214,16 @@ impl<'a> Session<'a> {
     /// читает `env_file`, `.env` и включённые файлы, поэтому дальше
     /// спрашивается она. Если проба не удалась не из-за прав, действие
     /// запускать нельзя.
-    pub(super) fn prepare(&mut self, found: &Found) -> Result<Prepared, String> {
+    pub(super) fn prepare(&mut self, found: &Found) -> Result<Prepared, AppError> {
         let source = found.source.clone().ok_or_else(|| {
             let name = found
                 .running
                 .as_ref()
                 .map(|item| item.project.name.as_str());
-            ComposeFailure::new(ComposeReason::NoFile, name.unwrap_or_default()).into_error()
+            AppError::from(ComposeFailure::new(
+                ComposeReason::NoFile,
+                name.unwrap_or_default(),
+            ))
         })?;
         let mut as_root = self.runtime.as_root || self.files_are_closed(&source, found)?;
         loop {
@@ -247,7 +254,7 @@ impl<'a> Session<'a> {
                     name,
                     program_message(&output),
                 )
-                .into_error());
+                .into());
             }
             as_root = true;
         }
@@ -261,7 +268,7 @@ impl<'a> Session<'a> {
         as_root: bool,
         source: &ComposeSource,
         config: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), AppError> {
         let name = match parse_config(config).and_then(|(name, _)| name) {
             Some(name) => name,
             // docker-compose и podman-compose имени не печатают: они берут его
@@ -277,14 +284,18 @@ impl<'a> Session<'a> {
             }
         };
         match self.project(&name)? {
-            Some(_) => Err(ComposeFailure::new(ComposeReason::Occupied, &name).into_error()),
+            Some(_) => Err(ComposeFailure::new(ComposeReason::Occupied, &name).into()),
             None => Ok(()),
         }
     }
 
     /// Закрыт ли для пользователя хоть один файл проекта. Отсутствие файла —
     /// отказ `NoFile`; root для этого вывода не нужен.
-    fn files_are_closed(&mut self, source: &ComposeSource, found: &Found) -> Result<bool, String> {
+    fn files_are_closed(
+        &mut self,
+        source: &ComposeSource,
+        found: &Found,
+    ) -> Result<bool, AppError> {
         let named = source.files.iter().chain(&source.environment_files);
         let mut files = named.map(String::as_str).collect::<Vec<_>>();
         files.extend(found.path.as_deref().filter(|_| source.files.is_empty()));
@@ -296,16 +307,16 @@ impl<'a> Session<'a> {
             0 => Ok(false),
             PROBE_CLOSED_FILE => Ok(true),
             PROBE_NO_FILE => {
-                Err(ComposeFailure::new(ComposeReason::NoFile, output.stdout.trim()).into_error())
+                Err(ComposeFailure::new(ComposeReason::NoFile, output.stdout.trim()).into())
             }
-            _ => Err(command_error(&output)),
+            _ => Err(command_error(&output).into()),
         }
     }
 
     /// Как назвать запущенный проект одним именем, без файлов. Так его можно
     /// остановить, запустить и удалить, даже если файл испорчен или исчез.
     /// `None` — программа этого не умеет.
-    pub(super) fn by_name(&mut self, name: &str) -> Result<Option<Call>, String> {
+    pub(super) fn by_name(&mut self, name: &str) -> Result<Option<Call>, AppError> {
         let as_root = self.runtime.as_root;
         let program = self.program(as_root)?;
         Ok(program.works_by_name().then(|| Call {

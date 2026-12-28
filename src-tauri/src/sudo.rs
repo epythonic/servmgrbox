@@ -10,10 +10,11 @@
 use crate::credentials::SecretKind;
 use crate::models::ServerProfile;
 use crate::ssh::{
-    command_error, is_control_error, posix_script_command, quote_shell, validate_script_output,
-    ExecOutput, SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
+    command_error, posix_script_command, quote_shell, validate_script_output, ExecOutput,
+    SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
+use crate::AppError;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -23,9 +24,9 @@ use zeroize::Zeroizing;
 const PROBE: &str = r#"if [ "$(id -u)" = 0 ]; then echo root; elif sudo -n sh -c : >/dev/null 2>&1; then echo sudo; else echo password; fi"#;
 
 /// Отказ, когда sudo просит пароль, а в подключении его нет.
-pub(crate) const PASSWORD_MISSING: &str = "This action needs sudo. Add a sudo password to the server connection, or use the terminal to authenticate interactively.";
+const PASSWORD_MISSING: &str = "This action needs sudo. Add a sudo password to the server connection, or use the terminal to authenticate interactively.";
 /// Отказ, когда sudo не принял сохранённый пароль.
-pub(crate) const PASSWORD_REJECTED: &str =
+const PASSWORD_REJECTED: &str =
     "The stored sudo password was rejected. Update it in the server connection settings.";
 
 /// Как пользователь соединения получает root.
@@ -98,7 +99,7 @@ fn exec(
     command: &str,
     input: Option<&[u8]>,
     limits: Limits,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let raw = client.exec_raw(
         command,
         input,
@@ -125,7 +126,7 @@ fn parse_method(stdout: &str) -> Option<RootMethod> {
 }
 
 /// Выясняет, как получить root. Пароль не нужен и не отправляется.
-fn method(client: &mut SshClient, cancellable: bool) -> Result<RootMethod, String> {
+fn method(client: &mut SshClient, cancellable: bool) -> Result<RootMethod, AppError> {
     let limits = Limits {
         output: None,
         idle: COMMAND_TIMEOUT,
@@ -137,12 +138,12 @@ fn method(client: &mut SshClient, cancellable: bool) -> Result<RootMethod, Strin
         None,
         limits,
     )?;
-    parse_method(&output.stdout).ok_or_else(|| command_error(&output))
+    parse_method(&output.stdout).ok_or_else(|| command_error(&output).into())
 }
 
 /// То же для вызывающих, которым пароль sudo не подходит: терминал контейнера
 /// не может ввести его за пользователя.
-pub(crate) fn root_method(client: &mut SshClient) -> Result<RootMethod, String> {
+pub(crate) fn root_method(client: &mut SshClient) -> Result<RootMethod, AppError> {
     method(client, true)
 }
 
@@ -179,7 +180,7 @@ fn access(
     profile: &ServerProfile,
     store: &Store,
     cancellable: bool,
-) -> Result<RootAccess, String> {
+) -> Result<RootAccess, AppError> {
     match method(client, cancellable)? {
         RootMethod::AlreadyRoot => return Ok(RootAccess::AlreadyRoot),
         RootMethod::Passwordless => return Ok(RootAccess::Passwordless),
@@ -203,7 +204,7 @@ fn access(
     if checked.exit_code == 0 {
         Ok(RootAccess::Password(password))
     } else {
-        Err(password_refusal(&checked))
+        Err(password_refusal(&checked).into())
     }
 }
 
@@ -213,7 +214,7 @@ pub(crate) fn root_access(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<RootAccess, String> {
+) -> Result<RootAccess, AppError> {
     access(client, profile, store, true)
 }
 
@@ -234,7 +235,7 @@ pub(crate) fn root_gap(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<Option<RootGap>, String> {
+) -> Result<Option<RootGap>, AppError> {
     if root_method(client)? != RootMethod::NeedsPassword {
         return Ok(None);
     }
@@ -247,14 +248,27 @@ pub(crate) fn root_or_gap(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<Result<RootAccess, RootGap>, String> {
+) -> Result<Result<RootAccess, RootGap>, AppError> {
     match root_access(client, profile, store) {
         Ok(access) => Ok(Ok(access)),
-        Err(error) if is_control_error(&error) => Err(error),
+        Err(error) => gap_of(error).map(Err),
+    }
+}
+
+/// Причина, по которой root недоступен, из ошибки `root_access`. Сбой связи и
+/// вопросы приложения (мастер-пароль, отмена) причиной не становятся и
+/// возвращаются ошибкой.
+pub(crate) fn gap_of(error: AppError) -> Result<RootGap, AppError> {
+    match error {
         // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-        Err(error) if error == PASSWORD_MISSING => Ok(Err(RootGap::PasswordMissing)),
-        Err(error) if error == PASSWORD_REJECTED => Ok(Err(RootGap::PasswordRejected)),
-        Err(error) => Ok(Err(RootGap::NeedsRoot(error))),
+        AppError::Message { message } if message == PASSWORD_MISSING => {
+            Ok(RootGap::PasswordMissing)
+        }
+        AppError::Message { message } if message == PASSWORD_REJECTED => {
+            Ok(RootGap::PasswordRejected)
+        }
+        AppError::Message { message } => Ok(RootGap::NeedsRoot(message)),
+        decided => Err(decided),
     }
 }
 
@@ -266,7 +280,7 @@ fn execute(
     command: &str,
     payload: Option<&[u8]>,
     limits: Limits,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let access = access(client, profile, store, limits.cancellable)?;
     let (command, input) = access.wrap(command, payload);
     exec(
@@ -287,7 +301,7 @@ pub(crate) fn run_as(
     command: &str,
     max_output_bytes: Option<usize>,
     idle: Duration,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let limits = Limits {
         output: max_output_bytes.map(|limit| limit.saturating_add(1)),
         idle,
@@ -301,11 +315,11 @@ pub(crate) fn run_as(
 }
 
 /// Возвращает stdout успешной команды, иначе — её ошибку.
-fn successful(output: ExecOutput) -> Result<String, String> {
+fn successful(output: ExecOutput) -> Result<String, AppError> {
     if output.exit_code == 0 {
         Ok(output.stdout)
     } else {
-        Err(command_error(&output))
+        Err(command_error(&output).into())
     }
 }
 
@@ -315,7 +329,7 @@ pub(crate) fn execute_privileged(
     profile: &ServerProfile,
     store: &Store,
     command: &str,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     run_as(client, profile, store, true, command, None, COMMAND_TIMEOUT).and_then(successful)
 }
 
@@ -333,7 +347,7 @@ pub(crate) fn execute_privileged_posix_script_bounded(
     script: &str,
     arguments: &[&str],
     max_output_bytes: usize,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let limits = Limits {
         output: Some(max_output_bytes.saturating_add(1)),
         idle: COMMAND_TIMEOUT,
@@ -363,7 +377,7 @@ pub(crate) fn run_root_script(
     script: &str,
     arguments: &[&str],
     idle: Duration,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let limits = Limits {
         output: None,
         idle,
@@ -389,7 +403,7 @@ pub(crate) fn run_root_script_with_data(
     arguments: &[&str],
     data: &[u8],
     idle: Duration,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let limits = Limits {
         output: None,
         idle,
@@ -408,7 +422,7 @@ pub(crate) fn await_root_script_with_data(
     script: &str,
     arguments: &[&str],
     data: &[u8],
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let limits = Limits {
         output: None,
         idle: LONG_COMMAND_TIMEOUT,
@@ -431,7 +445,7 @@ fn execute_script_with_data(
     arguments: &[&str],
     data: &[u8],
     limits: Limits,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let loader = format!(
         "script=$(dd bs=1 count={} 2>/dev/null); eval \"$script\"",
         script.len()
@@ -561,12 +575,12 @@ pub(crate) mod live_tests {
         }
 
         /// Выполняет команду от root так же, как разделы приложения.
-        fn root(&mut self, command: &str) -> Result<String, String> {
+        fn root(&mut self, command: &str) -> Result<String, AppError> {
             execute_privileged(&mut self.client, &self.profile, &self.store, command)
         }
 
         /// Выполняет скрипт от root и возвращает исход.
-        fn script(&mut self, script: &str) -> Result<ExecOutput, String> {
+        fn script(&mut self, script: &str) -> Result<ExecOutput, AppError> {
             run_root_script(
                 &mut self.client,
                 &self.profile,
@@ -604,7 +618,7 @@ pub(crate) mod live_tests {
             let error = live
                 .root(&format!("echo '{text}' >&2; exit 1"))
                 .unwrap_err();
-            assert_eq!(error, text, "{user}");
+            assert_eq!(error, text.into(), "{user}");
             let ran = live.script(&format!("echo '{text}' >&2; exit 1")).unwrap();
             assert_eq!((ran.exit_code, ran.stderr.trim()), (1, text), "{user}");
             assert_eq!(live.root("id -u").unwrap().trim(), "0", "{user}");
@@ -677,6 +691,7 @@ pub(crate) mod live_tests {
         let error = live
             .script("touch /tmp/sudo-ran\ntrue\ntrue\ntrue\n")
             .err()
+            .map(|error| error.to_string())
             .unwrap_or_default();
         assert!(error.contains("was rejected"), "{error:?}");
         let log = sh(&mut root, "tr -d '\\n' < /var/log/sudo.log");

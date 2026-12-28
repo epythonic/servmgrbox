@@ -5,6 +5,7 @@ use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::models::*;
 use crate::ssh::{command_error, quote_shell, with_long_work_client};
 use crate::storage::Store;
+use crate::AppError;
 
 /// Делит строку на слова по правилам кавычек POSIX. Подстановок (`$имя`,
 /// обратных кавычек, масок) нет: такие знаки остаются как есть. `None` —
@@ -104,7 +105,7 @@ fn is_memory(value: &str) -> bool {
 /// Собирает аргументы `run`. Недопустимое значение — отказ `InvalidInput`, в
 /// котором оно названо. Всё, что ввёл пользователь, экранировано, а образ
 /// стоит после `--`.
-fn run_arguments(draft: &ContainerDraft) -> Result<String, String> {
+fn run_arguments(draft: &ContainerDraft) -> Result<String, AppError> {
     check_image(&draft.image)?;
     let mut arguments = String::from("run -d");
     let mut add = |flag: &str, value: &str| {
@@ -183,14 +184,12 @@ pub fn create_container(
     server_id: &str,
     draft: &ContainerDraft,
     operation_id: Option<&str>,
-) -> Result<ContainerOutcome, String> {
+) -> Result<ContainerOutcome, AppError> {
     let arguments = run_arguments(draft)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
         if !draft.name.is_empty() && session.container(&draft.name)?.is_some() {
-            return Err(
-                ContainerFailure::new(ContainerReason::NameTaken, &draft.name).into_error(),
-            );
+            return Err(ContainerFailure::new(ContainerReason::NameTaken, &draft.name).into());
         }
         let output = session.run(&arguments)?;
         // Идентификатор печатается последней строкой, в том числе когда
@@ -216,13 +215,14 @@ pub fn create_container(
             container: left.map(Box::new),
             ..ContainerFailure::new(ContainerReason::Failed, &draft.image)
         }
-        .into_error())
+        .into())
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Слова команды делятся как в оболочке, но без подстановок.
     #[test]
@@ -359,7 +359,9 @@ mod tests {
                 ..ContainerDraft::default()
             };
             change(&mut draft);
-            ContainerFailure::parse(&run_arguments(&draft).unwrap_err()).unwrap()
+            ContainerFailure::of(&run_arguments(&draft).unwrap_err())
+                .cloned()
+                .unwrap()
         };
         for (failure, target) in [
             (

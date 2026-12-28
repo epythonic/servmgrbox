@@ -10,6 +10,7 @@ use crate::memory_load::{parse_load_averages, parse_memory, parse_swap};
 use crate::models::*;
 use crate::ssh::{command_error, detect_capabilities, with_client};
 use crate::storage::Store;
+use crate::AppError;
 use chrono::Utc;
 use std::collections::HashMap;
 
@@ -29,7 +30,7 @@ pub fn connect(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ServerConnection, String> {
+) -> Result<ServerConnection, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         client.check_cancelled()?;
         let capabilities = detect_capabilities(client)?;
@@ -49,7 +50,7 @@ pub fn overview(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ServerOverview, String> {
+) -> Result<ServerOverview, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let capabilities = detect_capabilities(client)?;
         let script = format!(
@@ -58,7 +59,7 @@ pub fn overview(
         );
         let output = client.exec_posix_survey(&script, MAX_OVERVIEW_OUTPUT_BYTES)?;
         if !output.stdout.contains(OVERVIEW_SECTION_MARKER) {
-            return Err(command_error(&output));
+            return Err(command_error(&output).into());
         }
         Ok(parse_overview(&profile.id, &capabilities, &output.stdout))
     })

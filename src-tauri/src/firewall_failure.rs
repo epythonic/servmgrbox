@@ -6,11 +6,10 @@
 //! показывает рядом как есть.
 
 use crate::models::FirewallGap;
-use crate::ssh::{sanitize_remote_message, FIREWALL_FAILED};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему действие с файрволом не выполнено.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum FirewallReason {
     /// На сервере нет ни UFW, ни firewalld.
@@ -48,7 +47,7 @@ pub(crate) enum FirewallReason {
 }
 
 /// Отказ в действии с файрволом.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FirewallFailure {
     pub reason: FirewallReason,
@@ -73,7 +72,7 @@ impl FirewallFailure {
         Self {
             reason,
             target: target.into(),
-            detail: sanitize_remote_message(detail.trim()),
+            detail: detail.trim().to_string(),
         }
     }
 
@@ -87,43 +86,28 @@ impl FirewallFailure {
         };
         Self::about(reason, "", detail)
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду. Всё
-    /// остальное лежит внутри JSON и сменить причину не может.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{FIREWALL_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(FIREWALL_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
-    /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
+    /// Слова сервера становятся подробностью, а отказ находится в ошибке
+    /// целиком; текст отказом не считается.
     #[test]
-    fn a_failure_survives_the_trip_and_other_text_is_not_one() {
+    fn a_failure_keeps_the_words_of_the_server() {
         let failure = FirewallFailure::about(
             FirewallReason::Rejected,
             "deny 22/tcp",
-            " FIREWALL_FAILED:{\"reason\":\"notInstalled\"} ERROR: Bad port\n",
+            " {\"reason\":\"notInstalled\"} ERROR: Bad port\n",
         );
         assert_eq!(
             failure.detail,
             "{\"reason\":\"notInstalled\"} ERROR: Bad port"
         );
-        assert_eq!(
-            FirewallFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(FirewallFailure::parse("ERROR: Bad port"), None);
-        assert_eq!(FirewallFailure::parse("FIREWALL_FAILED:nonsense"), None);
+        assert_eq!(FirewallFailure::of(&failure.clone().into()), Some(&failure));
+        assert_eq!(FirewallFailure::of(&failure.detail.clone().into()), None);
     }
 
     /// Каждая причина неизвестного состояния становится своей причиной отказа.

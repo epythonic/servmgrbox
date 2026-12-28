@@ -29,6 +29,7 @@ use crate::models::{
 };
 use crate::ssh::{with_client, with_long_work_client};
 use crate::storage::Store;
+use crate::AppError;
 use enable::{enable, plan};
 use host::SshHost;
 use std::time::Duration;
@@ -74,7 +75,7 @@ pub fn read(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<FirewallState, String> {
+) -> Result<FirewallState, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         state::read(&mut SshHost {
             client,
@@ -87,10 +88,10 @@ pub fn read(
 /// Проверяет правило до отправки: порт и источник. К серверу не обращается.
 /// Отвечает тем, как источник запишет файрвол, или отказом `badPort` либо
 /// `badSource`.
-pub fn check_rule(rule: &NewFirewallRule) -> Result<FirewallRuleCheck, String> {
+pub fn check_rule(rule: &NewFirewallRule) -> Result<FirewallRuleCheck, AppError> {
     change::Wanted::parse(rule)
         .map(|wanted| wanted.check())
-        .map_err(FirewallFailure::into_error)
+        .map_err(AppError::from)
 }
 
 /// Добавляет правило для порта. Нужен root.
@@ -105,7 +106,7 @@ pub fn add_rule(
     rule: &NewFirewallRule,
     accept_ssh_risk: bool,
     operation_id: Option<&str>,
-) -> Result<FirewallRuleResult, String> {
+) -> Result<FirewallRuleResult, AppError> {
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         change::add(
             &mut SshHost {
@@ -132,7 +133,7 @@ pub fn remove_rule(
     id: &str,
     accept_ssh_risk: bool,
     operation_id: Option<&str>,
-) -> Result<FirewallRuleResult, String> {
+) -> Result<FirewallRuleResult, AppError> {
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         change::remove(
             &mut SshHost {
@@ -157,13 +158,13 @@ pub fn enable_now(
     server_id: &str,
     expected_ssh_port: Option<u32>,
     operation_id: Option<&str>,
-) -> Result<FirewallActionResult, String> {
+) -> Result<FirewallActionResult, AppError> {
     let expected = match expected_ssh_port {
         Some(port) => Some(
             u16::try_from(port)
                 .ok()
                 .filter(|port| *port != 0)
-                .ok_or_else(|| FirewallFailure::new(FirewallReason::BadPort).into_error())?,
+                .ok_or_else(|| AppError::from(FirewallFailure::new(FirewallReason::BadPort)))?,
         ),
         None => None,
     };
@@ -185,7 +186,7 @@ pub fn disable_now(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<FirewallActionResult, String> {
+) -> Result<FirewallActionResult, AppError> {
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         enable::disable(&mut SshHost {
             client,
@@ -201,7 +202,7 @@ pub fn enable_plan(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<FirewallEnablePlan, String> {
+) -> Result<FirewallEnablePlan, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         plan(&mut SshHost {
             client,
@@ -215,6 +216,7 @@ pub fn enable_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::firewall::host::testing::{LiveHost, LIVE_ADDRESS};
     use crate::models::{
         Firewall, FirewallGap, RuleAction, RuleEffect, RuleProtocol, RuleScope, ServerProfile,
@@ -356,7 +358,7 @@ mod tests {
         assert!(
             locked
                 .as_ref()
-                .is_err_and(|error| error.starts_with("MASTER_PASSWORD_REQUIRED:")),
+                .is_err_and(|error| matches!(error, AppError::MasterPasswordRequired { .. })),
             "{locked:?}"
         );
         assert!(!rules.contains("8082"), "{rules}");
@@ -663,7 +665,9 @@ mod tests {
         // Правила уже нет: это отказ, а не успех.
         let error = remove_rule(store, &root, "allow 22/tcp", true, None).unwrap_err();
         assert_eq!(
-            FirewallFailure::parse(&error).expect(&error).reason,
+            FirewallFailure::of(&error)
+                .unwrap_or_else(|| panic!("{error}"))
+                .reason,
             FirewallReason::Changed
         );
         // Удаление запрета и запрет через sudo с паролем и без.
@@ -1031,7 +1035,7 @@ mod tests {
         assert!(
             refused
                 .err()
-                .is_some_and(|error| error.contains("sudo password was rejected")),
+                .is_some_and(|error| error.to_string().contains("sudo password was rejected")),
             "a wrong sudo password is reported"
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -2,13 +2,15 @@
 //! `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::ssh::live_tests::{cancel_in_the_middle, docker_server, logind_server, Live};
 use crate::ssh::with_client;
+use crate::AppError;
 
 /// Причина отказа.
-fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> CleanupReason {
+fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> CleanupReason {
     let error = result.unwrap_err();
-    CleanupFailure::parse(&error)
+    CleanupFailure::of(&error)
         .unwrap_or_else(|| panic!("not a refusal: {error}"))
         .reason
 }

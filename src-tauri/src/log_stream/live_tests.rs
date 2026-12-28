@@ -2,6 +2,7 @@
 //! Docker. Серверы и запуск описаны в `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::container_runtime::live_tests::FakeDocker;
 use crate::models::{LogOrigin, LogRequest};
 use crate::remote_write::live_tests::firewall_server_turn;
@@ -37,7 +38,7 @@ impl Viewer {
             // Тест мог уже закончиться.
             let _ = sender.lock().unwrap().send(signal);
         })
-        .map_err(|error| match LogFailure::parse(&error) {
+        .map_err(|error| match LogFailure::of(&error) {
             Some(failure) => failure.reason,
             None => panic!("{error}"),
         })?;

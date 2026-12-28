@@ -8,6 +8,7 @@ use crate::container_runtime;
 use crate::models::{ComposeChanges, ComposeDefinition, ComposeProfile, ComposeTarget};
 use crate::ssh::{with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
+use crate::AppError;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 
@@ -27,7 +28,7 @@ pub fn read_profile(
     server_id: &str,
     target: &ComposeTarget,
     operation_id: Option<&str>,
-) -> Result<ComposeProfile, String> {
+) -> Result<ComposeProfile, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
         let found = session.find(target)?;
@@ -47,7 +48,7 @@ pub fn read_profile(
 /// Службы из итоговой конфигурации и имя проекта в ней.
 pub(super) fn definitions(
     prepared: &Prepared,
-) -> Result<(Option<String>, Vec<ComposeDefinition>), String> {
+) -> Result<(Option<String>, Vec<ComposeDefinition>), AppError> {
     parse_config(&prepared.config).ok_or_else(|| {
         let source = &prepared.call.source;
         ComposeFailure::with_detail(
@@ -55,7 +56,7 @@ pub(super) fn definitions(
             source.name.as_ref().unwrap_or(&source.directory),
             "The configuration of the project could not be read".to_string(),
         )
-        .into_error()
+        .into()
     })
 }
 
@@ -65,7 +66,7 @@ pub(super) fn changes(
     prepared: &Prepared,
     services: &[ComposeDefinition],
     replicas: &[Replica],
-) -> Result<ComposeChanges, String> {
+) -> Result<ComposeChanges, AppError> {
     let call = &prepared.call;
     // podman-compose хеш служб не печатает.
     let hashes = if call.program == ComposeProgram::Podman {
@@ -85,7 +86,7 @@ pub(super) fn changes(
 fn current_images(
     session: &mut Session<'_>,
     replicas: &[Replica],
-) -> Result<HashMap<String, String>, String> {
+) -> Result<HashMap<String, String>, AppError> {
     let names = replicas
         .iter()
         .map(|item| item.image_name.as_str())

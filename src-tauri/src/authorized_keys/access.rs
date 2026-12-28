@@ -10,6 +10,7 @@ use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::AppError;
 use chrono::NaiveDateTime;
 use std::net::IpAddr;
 
@@ -120,7 +121,7 @@ fn parse_access(output: &str, mark: &str, server: SshServer) -> Access {
 }
 
 /// Спрашивает у сервера всё, от чего зависят вердикты, кроме настроек sshd.
-pub(super) fn read_access(client: &mut SshClient) -> Result<Access, String> {
+pub(super) fn read_access(client: &mut SshClient) -> Result<Access, AppError> {
     let server = parse_banner(client.server_banner().as_deref());
     let mark = new_mark();
     let output = client.exec_posix_script_bounded(ACCESS_SCRIPT, &[&mark], OUTPUT_LIMIT)?;
@@ -190,7 +191,7 @@ pub(super) fn read_settings(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<KeySettings, String> {
+) -> Result<KeySettings, AppError> {
     let unknown = |reason, detail| Ok(KeySettings::Unknown { reason, detail });
     let access = read_access(client)?;
     if access.server.program != SshProgram::OpenSsh {
@@ -233,10 +234,7 @@ pub(super) fn read_settings(
                 .get("failed")
                 .map(|lines| lines.join("\n"))
                 .unwrap_or_default();
-            unknown(
-                SettingsGap::Failed,
-                crate::ssh::sanitize_remote_message(&detail),
-            )
+            unknown(SettingsGap::Failed, detail)
         }
     }
 }

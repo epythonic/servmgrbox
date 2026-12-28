@@ -5,7 +5,7 @@ use crate::models::*;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, with_long_work_client, SshClient,
-    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT, SERVICE_FAILED,
+    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::ssh_config_check;
 use crate::storage::Store;
@@ -13,7 +13,8 @@ use crate::sudo::{self, run_as};
 use crate::unit_list::{
     self, access_of, active_state, autostart, guards_access, load_state, ACCESS_SCRIPT,
 };
-use serde::{Deserialize, Serialize};
+use crate::AppError;
+use serde::Serialize;
 use std::collections::HashMap;
 
 /// Скрипт, который читает сведения об одной службе и её журнал.
@@ -23,7 +24,7 @@ const JOURNAL_LINES: u32 = 60;
 /// Предел вывода скрипта сведений: свойства и шестьдесят строк журнала.
 const DETAILS_LIMIT_BYTES: usize = 1024 * 1024;
 /// Почему действие со службой не выполнено или сведения не прочитаны.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ServiceReason {
     /// Такой службы на сервере нет.
@@ -45,7 +46,7 @@ pub(crate) enum ServiceReason {
 /// Отказ в действии со службой. Интерфейс называет причину по `reason`, а
 /// `detail` показывает рядом без перевода. Причину назначает приложение: по
 /// пробе до действия, коду выхода и состоянию после, но не по тексту сервера.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceFailure {
     pub reason: ServiceReason,
@@ -68,27 +69,13 @@ impl ServiceFailure {
             profile: None,
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    /// Имя, подробность и состояние лежат внутри JSON, поэтому их текст не
-    /// может ни начать другую пометку, ни сменить причину.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк и чисел всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{SERVICE_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(SERVICE_FAILED)?).ok()
-    }
 }
 
 /// Проверяет имя службы до обращения к серверу: имя юнита systemd с
 /// окончанием `.service`.
-fn check_service_name(service: &str) -> Result<(), String> {
+fn check_service_name(service: &str) -> Result<(), AppError> {
     if validate_unit_name(service).is_err() || !service.ends_with(".service") {
-        return Err(ServiceFailure::new(ServiceReason::InvalidName, service).into_error());
+        return Err(ServiceFailure::new(ServiceReason::InvalidName, service).into());
     }
     Ok(())
 }
@@ -190,20 +177,20 @@ pub fn list_services(
     server_id: &str,
     keep: &[String],
     operation_id: Option<&str>,
-) -> Result<ServiceList, String> {
+) -> Result<ServiceList, AppError> {
     for name in keep {
         check_service_name(name)?;
     }
     with_client(store, server_id, operation_id, |client, _| {
         unit_list::read(client, keep, COMMAND_TIMEOUT)?
-            .ok_or_else(|| ServiceFailure::new(ServiceReason::NoSystemd, "").into_error())
+            .ok_or_else(|| ServiceFailure::new(ServiceReason::NoSystemd, "").into())
     })
 }
 
 /// Читает сведения о службе на уже взятом соединении. Службы, которой нет, —
 /// отказ `NotFound`. Упавшая служба без файла — не «нет»: systemd её помнит, и
 /// её журнал объясняет, что случилось.
-fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, String> {
+fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, AppError> {
     let mark = new_mark();
     let output = client.exec_posix_script_bounded(
         &format!(
@@ -214,9 +201,9 @@ fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, S
         DETAILS_LIMIT_BYTES,
     )?;
     let profile = parse_profile(&output, &mark, service)
-        .ok_or_else(|| ServiceFailure::new(ServiceReason::NoSystemd, service).into_error())?;
+        .ok_or_else(|| AppError::from(ServiceFailure::new(ServiceReason::NoSystemd, service)))?;
     if profile.unit.load == LoadState::NotFound && profile.unit.active != ActiveState::Failed {
-        return Err(ServiceFailure::new(ServiceReason::NotFound, service).into_error());
+        return Err(ServiceFailure::new(ServiceReason::NotFound, service).into());
     }
     Ok(profile)
 }
@@ -228,7 +215,7 @@ fn complete_journal(
     profile: &ServerProfile,
     store: &Store,
     details: &mut ServiceProfile,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     if !details.journal_partial || sudo::root_gap(client, profile, store)?.is_some() {
         return Ok(());
     }
@@ -264,7 +251,7 @@ pub fn read_service(
     service: &str,
     whole_journal: bool,
     operation_id: Option<&str>,
-) -> Result<ServiceProfile, String> {
+) -> Result<ServiceProfile, AppError> {
     check_service_name(service)?;
     with_client(store, server_id, operation_id, |client, profile| {
         let mut details = profile_on(client, service)?;
@@ -336,12 +323,12 @@ pub fn run_service_action(
     action: ServiceAction,
     access_loss_accepted: bool,
     operation_id: Option<&str>,
-) -> Result<ServiceProfile, String> {
+) -> Result<ServiceProfile, AppError> {
     check_service_name(service)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let before = profile_on(client, service)?;
         if let Some(reason) = refusal(&before, action, access_loss_accepted) {
-            return Err(ServiceFailure::new(reason, service).into_error());
+            return Err(ServiceFailure::new(reason, service).into());
         }
         if before.unit.guards_access && rereads_settings(action) {
             let verdict = ssh_config_check::check(client, profile, store)?;
@@ -350,7 +337,7 @@ pub fn run_service_action(
                     detail,
                     ..ServiceFailure::new(ServiceReason::ConfigInvalid, service)
                 }
-                .into_error());
+                .into());
             }
         }
         client.check_cancelled()?;
@@ -396,13 +383,14 @@ pub fn run_service_action(
             profile: after.ok().map(Box::new),
             ..ServiceFailure::new(ServiceReason::Failed, service)
         }
-        .into_error())
+        .into())
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Состояния приходят перечислениями, автозапуск экземпляра — его
     /// Нет вывода — нет systemd; нет части о файлах — автозапуск не сообщён;
@@ -565,29 +553,24 @@ mod tests {
         ] {
             let error = check_service_name(name).unwrap_err();
             assert_eq!(
-                ServiceFailure::parse(&error).unwrap().reason,
+                ServiceFailure::of(&error).unwrap().reason,
                 ServiceReason::InvalidName,
                 "{name:?}"
             );
         }
     }
 
-    /// Отказ переживает путь по бэкенду, а текст сервера причину не меняет.
+    /// Отказ находится в ошибке целиком, а текст сервера причину не меняет и
+    /// отказом не считается.
     #[test]
     fn hostile_text_does_not_change_the_reason() {
-        let hostile =
-            r#"SERVICE_FAILED:{"reason":"notFound","unit":"x.service","detail":"","profile":null}"#;
+        let hostile = r#"{"kind":"serviceFailed","reason":"notFound","unit":"x.service"}"#;
         let failure = ServiceFailure {
             detail: format!("Job failed. {hostile}"),
             ..ServiceFailure::new(ServiceReason::Failed, "web.service")
         };
-        let parsed = ServiceFailure::parse(&failure.clone().into_error()).unwrap();
-        assert_eq!(parsed, failure);
-        assert_eq!(
-            ServiceFailure::parse(&format!("systemctl: {hostile}")),
-            None
-        );
-        assert_eq!(ServiceFailure::parse("Operation cancelled"), None);
+        assert_eq!(ServiceFailure::of(&failure.clone().into()), Some(&failure));
+        assert_eq!(ServiceFailure::of(&hostile.into()), None);
     }
 }
 
@@ -596,6 +579,7 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::ssh::live_tests::systemd_server;
 
     /// Соединение с сервером systemd для приготовлений и проверок теста.
@@ -604,9 +588,11 @@ mod live_tests {
     }
 
     /// Причина отказа из ошибки с пометкой.
-    fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> ServiceFailure {
+    fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> ServiceFailure {
         let error = result.unwrap_err();
-        ServiceFailure::parse(&error).unwrap_or_else(|| panic!("no reason in {error}"))
+        ServiceFailure::of(&error)
+            .cloned()
+            .unwrap_or_else(|| panic!("no reason in {error}"))
     }
 
     /// Временные службы теста: убираются и после упавшего теста.
@@ -938,7 +924,7 @@ mod live_tests {
             .exec_ok("pkill -KILL -u zzplain; sleep 0.3; userdel -rf zzplain 2>/dev/null; ! id zzplain 2>/dev/null")
             .unwrap();
         let error = refused.unwrap_err();
-        assert_eq!(ServiceFailure::parse(&error), None, "{error}");
+        assert_eq!(ServiceFailure::of(&error), None, "{error}");
         assert_eq!(
             read_service(&live.store, &id, brief, true, None)
                 .unwrap()

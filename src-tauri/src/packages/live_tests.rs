@@ -4,10 +4,12 @@
 //! описаны в `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::models::{PackageManager, PackageWork};
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::ssh::cancel_operation;
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
-use crate::ssh::{cancel_operation, OPERATION_CANCELLED};
+use crate::AppError;
 use std::sync::MutexGuard;
 use std::time::Duration;
 
@@ -85,12 +87,12 @@ impl Stand {
     }
 
     /// План изменения.
-    fn plan(&self, change: &PackageChange) -> Result<PackagePlan, String> {
+    fn plan(&self, change: &PackageChange) -> Result<PackagePlan, AppError> {
         plan(&self.live.store, &self.user, change, None)
     }
 
     /// План и согласие с ним.
-    fn agree(&self, change: &PackageChange) -> Result<PackageOutcome, String> {
+    fn agree(&self, change: &PackageChange) -> Result<PackageOutcome, AppError> {
         let plan = self.plan(change)?;
         self.run(change, &plan, None)
     }
@@ -101,7 +103,7 @@ impl Stand {
         what: &PackageChange,
         plan: &PackagePlan,
         operation: Option<&str>,
-    ) -> Result<PackageOutcome, String> {
+    ) -> Result<PackageOutcome, AppError> {
         change(&self.live.store, &self.user, what, &plan.lines, operation)
     }
 
@@ -143,10 +145,10 @@ fn remove(name: &str) -> PackageChange {
 }
 
 /// Причина и имена отказа; тест падает, если отказа нет.
-fn refusal<T: std::fmt::Debug>(result: Result<T, String>) -> (PackageReason, Vec<String>) {
+fn refusal<T: std::fmt::Debug>(result: Result<T, AppError>) -> (PackageReason, Vec<String>) {
     let error = result.unwrap_err();
-    let failure = PackageFailure::parse(&error).expect(&error);
-    (failure.reason, failure.names)
+    let failure = PackageFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
+    (failure.reason, failure.names.clone())
 }
 
 /// Имена пакетов плана.
@@ -359,7 +361,7 @@ fn live_a_cancelled_change_is_told_honestly() {
         cancel_operation(&name("early")).unwrap();
         assert_eq!(
             stand.run(&slow, &plan, Some(&name("early"))),
-            Err(OPERATION_CANCELLED.to_string())
+            Err(AppError::CANCELLED)
         );
         assert_eq!(stand.version("pt-slow"), None);
 
@@ -397,7 +399,7 @@ fn live_a_change_cancelled_at_the_very_start_is_followed() {
             let present = stand.version("pt-c++").is_some();
             match result {
                 Err(error) => {
-                    assert_eq!(error, OPERATION_CANCELLED);
+                    assert!(error.is_cancelled());
                     assert!(!present, "step {step}");
                 }
                 Ok(PackageOutcome::Done { .. }) => assert!(present, "step {step}"),

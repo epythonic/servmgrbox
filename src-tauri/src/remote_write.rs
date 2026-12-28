@@ -17,12 +17,10 @@
 use crate::models::{ServerProfile, WriteRefusal};
 use crate::server_files::ServerFiles;
 use crate::server_path::ServerPath;
-use crate::ssh::{
-    ensure_not_cancelled, error_text, is_control_error, posix_script_command,
-    sanitize_remote_message, SshClient, LONG_COMMAND_TIMEOUT,
-};
+use crate::ssh::{ensure_not_cancelled, posix_script_command, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::sudo::run_root_script_with_data;
+use crate::AppError;
 use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, FileStat};
 use std::io::{Read, Write};
@@ -117,16 +115,16 @@ pub(crate) enum ReplaceOutcome {
 /// через SSH и SFTP, тесты — в памяти.
 pub(crate) trait Remote {
     /// Ошибка, если пользователь отменил операцию.
-    fn check_cancelled(&self) -> Result<(), String>;
+    fn check_cancelled(&self) -> Result<(), AppError>;
     /// Существует ли путь; символическая ссылка считается существующей.
-    fn exists(&mut self, path: &ServerPath) -> Result<bool, String>;
+    fn exists(&mut self, path: &ServerPath) -> Result<bool, AppError>;
     /// Настоящий путь файла после раскрытия символических ссылок.
-    fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, String>;
+    fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, AppError>;
     /// Домашний каталог подключённого пользователя.
-    fn home(&mut self) -> Result<ServerPath, String>;
+    fn home(&mut self) -> Result<ServerPath, AppError>;
     /// Создаёт каталог, доступный только владельцу. Ошибка, если путь уже
     /// занят.
-    fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), String>;
+    fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), AppError>;
     /// Получился ли каталог закрытым. На файловых системах, где права задаёт
     /// монтирование (vfat, CIFS), каталог нельзя закрыть от других.
     fn is_private_dir(&mut self, path: &ServerPath) -> bool;
@@ -134,19 +132,19 @@ pub(crate) trait Remote {
     fn remove_dir(&mut self, path: &ServerPath);
     /// Создаёт новый файл, доступный только владельцу. Ошибка, если файл
     /// уже существует: чужой файл с таким именем не будет перезаписан.
-    fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, String>;
+    fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, AppError>;
     /// Удаляет файл, если он есть. Используется для уборки временных файлов.
     fn remove(&mut self, path: &ServerPath);
     /// Маска прав (umask) подключённого пользователя на сервере.
-    fn umask(&mut self) -> Result<u32, String>;
+    fn umask(&mut self) -> Result<u32, AppError>;
     /// Выставляет права доступа.
-    fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), String>;
+    fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), AppError>;
     /// Отмечает, что дальше начинается замена, которую нельзя отменить: с этого
     /// места вызывающий обязан получить настоящий результат, а не «отменено».
     fn begin_commit(&mut self);
     /// Выполняет скрипт замены до конца, не обращая внимания на отмену.
     /// Возвращает код выхода, stdout и stderr.
-    fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String>;
+    fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), AppError>;
 }
 
 /// Сумма SHA-256 в виде строчной шестнадцатеричной строки, как её печатает
@@ -171,7 +169,7 @@ pub(crate) fn read_remote_bytes(
     path: &ServerPath,
     limit: usize,
     cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, AppError> {
     let mut file = sftp
         .open(path)
         .map_err(|error| format!("Could not open {path}: {error}"))?;
@@ -187,11 +185,7 @@ pub(crate) fn read_remote_bytes(
         }
         bytes.extend_from_slice(&buffer[..size]);
         if bytes.len() > limit {
-            return Err(format!(
-                "{} is larger than {} MB",
-                path,
-                limit / (1024 * 1024)
-            ));
+            return Err(format!("{} is larger than {} MB", path, limit / (1024 * 1024)).into());
         }
     }
     Ok(bytes)
@@ -225,16 +219,16 @@ pub(crate) fn replace_file(
     expected: &Expected,
     new_file_mode: NewFileMode,
     links: Links,
-    fill: &mut dyn FnMut(&mut dyn Write) -> Result<Verify, String>,
-) -> Result<ReplaceOutcome, String> {
+    fill: &mut dyn FnMut(&mut dyn Write) -> Result<Verify, AppError>,
+) -> Result<ReplaceOutcome, AppError> {
     remote.check_cancelled()?;
     if target.file_name().is_none() {
-        return Err("Choose a file to write".to_string());
+        return Err("Choose a file to write".into());
     }
     // Скрипт переходит в каталог загрузки и видит цель оттуда: относительный
     // путь указал бы на файл внутри этого каталога, а не на настоящий.
     if !target.is_absolute() {
-        return Err(format!("{} is not an absolute path on the server", target));
+        return Err(format!("{} is not an absolute path on the server", target).into());
     }
     let exists = remote.exists(target)?;
     match (expected, exists) {
@@ -260,10 +254,7 @@ pub(crate) fn replace_file(
             // Файловая система не даёт закрыть каталог от других (vfat,
             // CIFS): держать в нём загрузку нельзя.
             remote.remove_dir(&beside);
-            Err(format!(
-                "A private upload directory cannot be made next to {}",
-                real
-            ))
+            Err(format!("A private upload directory cannot be made next to {}", real).into())
         }
     });
     let (dir, mode) = match created_beside {
@@ -343,7 +334,9 @@ pub(crate) fn replace_file(
     ]);
     let outcome = match result {
         Ok((status, stdout, stderr)) => interpret(status, &stdout, &stderr),
-        Err(error) => ReplaceOutcome::Unknown { message: error },
+        Err(error) => ReplaceOutcome::Unknown {
+            message: error.to_string(),
+        },
     };
     Ok(match outcome {
         // Скрипт убирает за собой сам. Повтор отсюда нужен на случай, когда
@@ -372,7 +365,7 @@ pub(crate) fn replace_file(
 pub(crate) fn interpret(status: i32, stdout: &str, stderr: &str) -> ReplaceOutcome {
     let stdout = stdout.trim();
     let said = |fallback: &str| {
-        let message = sanitize_remote_message(stderr.trim());
+        let message = stderr.trim().to_string();
         if message.is_empty() {
             fallback.to_string()
         } else {
@@ -402,10 +395,10 @@ pub(crate) fn interpret(status: i32, stdout: &str, stderr: &str) -> ReplaceOutco
             message: said("Could not save a backup copy before writing"),
         },
         (14, backup) if !backup.is_empty() => ReplaceOutcome::Restored {
-            backup: sanitize_remote_message(backup),
+            backup: backup.to_string(),
         },
         (15, backup) if !backup.is_empty() => ReplaceOutcome::Damaged {
-            backup: sanitize_remote_message(backup),
+            backup: backup.to_string(),
         },
         (16, _) => ReplaceOutcome::Refused {
             reason: WriteRefusal::NotWritten,
@@ -427,7 +420,7 @@ pub(crate) fn read_optional(
     client: &SshClient,
     path: &ServerPath,
     limit: usize,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, AppError> {
     let sftp = client.sftp()?;
     if let Err(error) = sftp.stat(path) {
         if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) {
@@ -452,7 +445,7 @@ pub(crate) fn replace_as_root(
     target: &ServerPath,
     expected: &Expected,
     contents: &[u8],
-) -> Result<ReplaceOutcome, String> {
+) -> Result<ReplaceOutcome, AppError> {
     let expect = match expected {
         Expected::Any => "any",
         Expected::Sha256(sum) => sum,
@@ -470,9 +463,9 @@ pub(crate) fn replace_as_root(
     );
     match answer {
         Ok(output) => Ok(interpret(output.exit_code, &output.stdout, &output.stderr)),
-        Err(error) if is_control_error(&error) => Err(error),
+        Err(error) if error.is_decided() => Err(error),
         Err(error) => Ok(ReplaceOutcome::Unknown {
-            message: error_text(&error),
+            message: error.to_string(),
         }),
     }
 }
@@ -512,18 +505,18 @@ pub(crate) struct SshRemote<'a> {
 
 impl<'a> SshRemote<'a> {
     /// Открывает подсистему SFTP на уже установленном соединении.
-    pub(crate) fn new(client: &'a mut SshClient) -> Result<Self, String> {
+    pub(crate) fn new(client: &'a mut SshClient) -> Result<Self, AppError> {
         let sftp = client.sftp()?;
         Ok(Self { client, sftp })
     }
 
     /// Является ли путь символической ссылкой. Пути, которого нет, ссылкой
     /// не считается.
-    pub(crate) fn is_link(&mut self, path: &ServerPath) -> Result<bool, String> {
+    pub(crate) fn is_link(&mut self, path: &ServerPath) -> Result<bool, AppError> {
         match self.sftp.lstat(path) {
             Ok(stat) => Ok(stat.file_type().is_symlink()),
             Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => Ok(false),
-            Err(error) => Err(format!("Could not look up {path}: {error}")),
+            Err(error) => Err(format!("Could not look up {path}: {error}").into()),
         }
     }
 
@@ -539,7 +532,7 @@ impl<'a> SshRemote<'a> {
         &mut self,
         script: &str,
         arguments: &[&str],
-    ) -> Result<(i32, String, String), String> {
+    ) -> Result<(i32, String, String), AppError> {
         self.run_script_within(script, arguments, LONG_COMMAND_TIMEOUT)
     }
 
@@ -551,7 +544,7 @@ impl<'a> SshRemote<'a> {
         script: &str,
         arguments: &[&str],
         idle_timeout: Duration,
-    ) -> Result<(i32, String, String), String> {
+    ) -> Result<(i32, String, String), AppError> {
         let command = posix_script_command("env LC_ALL=C sh -s", arguments);
         let output = self.client.exec_raw(
             &command,
@@ -580,37 +573,37 @@ fn script_timeout(upload_size: u64) -> Duration {
 }
 
 impl Remote for SshRemote<'_> {
-    fn check_cancelled(&self) -> Result<(), String> {
+    fn check_cancelled(&self) -> Result<(), AppError> {
         self.client.check_cancelled()
     }
 
-    fn exists(&mut self, path: &ServerPath) -> Result<bool, String> {
+    fn exists(&mut self, path: &ServerPath) -> Result<bool, AppError> {
         match self.sftp.lstat(path) {
             Ok(_) => Ok(true),
             Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => Ok(false),
-            Err(error) => Err(format!("Could not look up {path}: {error}")),
+            Err(error) => Err(format!("Could not look up {path}: {error}").into()),
         }
     }
 
-    fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, String> {
+    fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, AppError> {
         self.sftp
             .realpath(path)
-            .map_err(|error| format!("Could not resolve {path}: {error}"))
+            .map_err(|error| format!("Could not resolve {path}: {error}").into())
     }
 
-    fn home(&mut self) -> Result<ServerPath, String> {
+    fn home(&mut self) -> Result<ServerPath, AppError> {
         self.sftp
             .realpath(&ServerPath::new("."))
-            .map_err(|error| format!("Could not find the home directory: {error}"))
+            .map_err(|error| format!("Could not find the home directory: {error}").into())
     }
 
-    fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), String> {
+    fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), AppError> {
         // Права задаются только при создании. Менять их потом по пути
         // нельзя: владелец родительского каталога мог бы подставить ссылку.
         // Бит setgid и группу каталог наследует от родителя сам.
         self.sftp
             .mkdir(path, 0o700)
-            .map_err(|error| format!("Could not write next to {path}: {error}"))
+            .map_err(|error| format!("Could not write next to {path}: {error}").into())
     }
 
     fn is_private_dir(&mut self, path: &ServerPath) -> bool {
@@ -625,7 +618,7 @@ impl Remote for SshRemote<'_> {
         let _ = self.sftp.rmdir(path);
     }
 
-    fn umask(&mut self) -> Result<u32, String> {
+    fn umask(&mut self) -> Result<u32, AppError> {
         self.client.umask()
     }
 
@@ -633,18 +626,18 @@ impl Remote for SshRemote<'_> {
         self.client.mark_committed();
     }
 
-    fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, String> {
+    fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, AppError> {
         self.sftp
             .create(path, 0o600)
             .map(|file| Box::new(file) as Box<dyn Write>)
-            .map_err(|error| format!("Could not write next to {path}: {error}"))
+            .map_err(|error| format!("Could not write next to {path}: {error}").into())
     }
 
     fn remove(&mut self, path: &ServerPath) {
         let _ = self.sftp.unlink(path);
     }
 
-    fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), String> {
+    fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), AppError> {
         self.sftp
             .setstat(
                 path,
@@ -657,10 +650,10 @@ impl Remote for SshRemote<'_> {
                     mtime: None,
                 },
             )
-            .map_err(|error| format!("Could not set permissions on {path}: {error}"))
+            .map_err(|error| format!("Could not set permissions on {path}: {error}").into())
     }
 
-    fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String> {
+    fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), AppError> {
         // Второй аргумент скрипта — каталог загрузки. Размер нужен только для
         // срока ожидания; если его не узнать, действует обычный срок.
         let size = arguments
@@ -694,7 +687,7 @@ mod tests {
         /// Каталоги на файловой системе, где права задаёт монтирование.
         unprotectable_dirs: Vec<ServerPath>,
         upload_refused: bool,
-        script: Option<Result<(i32, String, String), String>>,
+        script: Option<Result<(i32, String, String), AppError>>,
     }
 
     /// Файл подставного сервера: пишет в общую таблицу файлов.
@@ -755,18 +748,18 @@ mod tests {
     }
 
     impl Remote for Fake {
-        fn check_cancelled(&self) -> Result<(), String> {
+        fn check_cancelled(&self) -> Result<(), AppError> {
             if *self.cancelled.borrow() {
-                Err("Operation cancelled".to_string())
+                Err(AppError::CANCELLED)
             } else {
                 Ok(())
             }
         }
-        fn exists(&mut self, path: &ServerPath) -> Result<bool, String> {
+        fn exists(&mut self, path: &ServerPath) -> Result<bool, AppError> {
             self.calls.push(format!("exists {}", path));
             Ok(self.files.borrow().contains_key(path))
         }
-        fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, String> {
+        fn realpath(&mut self, path: &ServerPath) -> Result<ServerPath, AppError> {
             self.calls.push(format!("realpath {}", path));
             Ok(if path == &ServerPath::new("/etc/link") {
                 ServerPath::new("/srv/real/conf")
@@ -774,18 +767,18 @@ mod tests {
                 path.clone()
             })
         }
-        fn home(&mut self) -> Result<ServerPath, String> {
+        fn home(&mut self) -> Result<ServerPath, AppError> {
             self.calls.push("home".to_string());
             Ok(ServerPath::new("/home/deploy"))
         }
-        fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), String> {
+        fn create_private_dir(&mut self, path: &ServerPath) -> Result<(), AppError> {
             self.calls.push(format!("mkdir {}", path));
             if self
                 .unwritable_dirs
                 .iter()
                 .any(|dir| path.parent().as_ref() == Some(dir))
             {
-                return Err("Permission denied".to_string());
+                return Err("Permission denied".into());
             }
             self.dirs.push(path.clone());
             Ok(())
@@ -808,17 +801,17 @@ mod tests {
                 self.dirs.retain(|dir| dir != path);
             }
         }
-        fn umask(&mut self) -> Result<u32, String> {
+        fn umask(&mut self) -> Result<u32, AppError> {
             self.calls.push("umask".to_string());
             Ok(self.umask)
         }
         fn begin_commit(&mut self) {
             self.calls.push("commit".to_string());
         }
-        fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, String> {
+        fn create_private(&mut self, path: &ServerPath) -> Result<Box<dyn Write>, AppError> {
             self.calls.push(format!("create {}", path));
             if self.upload_refused {
-                return Err("No space left on device".to_string());
+                return Err("No space left on device".into());
             }
             self.files.borrow_mut().insert(path.clone(), Vec::new());
             Ok(Box::new(FakeFile {
@@ -830,11 +823,11 @@ mod tests {
             self.calls.push(format!("remove {}", path));
             self.files.borrow_mut().remove(path);
         }
-        fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), String> {
+        fn set_mode(&mut self, path: &ServerPath, mode: u32) -> Result<(), AppError> {
             self.calls.push(format!("mode {mode:o} {}", path));
             Ok(())
         }
-        fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), String> {
+        fn run_replace(&mut self, arguments: &[&str]) -> Result<(i32, String, String), AppError> {
             self.calls.push(format!("script {}", arguments.join(" ")));
             self.script
                 .clone()
@@ -844,7 +837,11 @@ mod tests {
 
     /// Загружает три байта «new», при необходимости отменяя операцию после
     /// загрузки.
-    fn upload(fake: &mut Fake, target: &str, expected: Expected) -> Result<ReplaceOutcome, String> {
+    fn upload(
+        fake: &mut Fake,
+        target: &str,
+        expected: Expected,
+    ) -> Result<ReplaceOutcome, AppError> {
         let cancel = fake.cancel_after_upload.clone();
         let cancelled = fake.cancelled.clone();
         replace_file(
@@ -966,15 +963,15 @@ mod tests {
         ));
     }
 
-    /// Текст с сервера не может подделать служебную отметку в ответе скрипта.
+    /// Слова сервера остаются сообщением отказа: причину назначает код ответа.
     #[test]
-    fn server_text_cannot_forge_a_control_marker() {
-        let outcome = interpret(16, "", "HOST_KEY_MISMATCH:{}");
+    fn the_words_of_the_server_stay_the_message() {
+        let outcome = interpret(16, "", " {\"reason\":\"exists\"}\n");
         assert_eq!(
             outcome,
             ReplaceOutcome::Refused {
                 reason: WriteRefusal::NotWritten,
-                message: "{}".to_string()
+                message: "{\"reason\":\"exists\"}".to_string()
             }
         );
     }
@@ -983,7 +980,7 @@ mod tests {
     #[test]
     fn a_lost_connection_during_the_swap_is_unknown() {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
-        fake.script = Some(Err("Could not read remote output: closed".to_string()));
+        fake.script = Some(Err("Could not read remote output: closed".into()));
         let outcome = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap();
         let ReplaceOutcome::Unknown { message } = outcome else {
             panic!("expected an unknown outcome, got {outcome:?}");
@@ -1039,7 +1036,7 @@ mod tests {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
         *fake.cancel_after_upload.borrow_mut() = true;
         let error = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap_err();
-        assert_eq!(error, "Operation cancelled");
+        assert!(error.is_cancelled(), "{error}");
         assert_eq!(
             fake.kinds(),
             ["exists", "realpath", "mkdir", "create", "remove", "rmdir"]
@@ -1061,9 +1058,12 @@ mod tests {
             &Expected::Any,
             NewFileMode::Umask,
             Links::Follow,
-            &mut |_| Err("No space left on device".to_string()),
+            &mut |_| Err("No space left on device".into()),
         );
-        assert_eq!(result.unwrap_err(), "No space left on device");
+        assert_eq!(
+            result.unwrap_err(),
+            AppError::from("No space left on device")
+        );
         assert_eq!(
             fake.kinds(),
             ["exists", "realpath", "mkdir", "create", "remove", "rmdir"]
@@ -1252,7 +1252,7 @@ mod tests {
         let mut fake = Fake::with_file("/etc/app.conf", b"old");
         fake.upload_refused = true;
         let error = upload(&mut fake, "/etc/app.conf", Expected::Any).unwrap_err();
-        assert_eq!(error, "No space left on device");
+        assert_eq!(error, AppError::from("No space left on device"));
         assert_eq!(fake.staging_files(), 0);
     }
 
@@ -1295,7 +1295,10 @@ mod tests {
             &mut |_| Ok(Verify::Size(0)),
         )
         .unwrap_err();
-        assert!(error.contains("not an absolute path"), "{error}");
+        assert!(
+            error.to_string().contains("not an absolute path"),
+            "{error}"
+        );
         assert!(remote.calls.is_empty(), "{:?}", remote.calls);
     }
 
@@ -1401,7 +1404,7 @@ pub(crate) mod live_tests {
         overwrite: bool,
         chunks: &[&[u8]],
         cancel_after: Option<usize>,
-    ) -> Result<ReplaceOutcome, String> {
+    ) -> Result<ReplaceOutcome, AppError> {
         let expected = if overwrite {
             Expected::Any
         } else {
@@ -1418,7 +1421,7 @@ pub(crate) mod live_tests {
                 let mut sent = 0u64;
                 for (index, chunk) in chunks.iter().enumerate() {
                     if cancel_after == Some(index) {
-                        return Err("Operation cancelled".to_string());
+                        return Err(AppError::CANCELLED);
                     }
                     writer.write_all(chunk).map_err(|error| error.to_string())?;
                     sent += chunk.len() as u64;
@@ -1627,7 +1630,7 @@ pub(crate) mod live_tests {
             &[b"TW", b"O\n"],
             Some(1),
         );
-        assert_eq!(cancelled, Err("Operation cancelled".to_string()));
+        assert_eq!(cancelled, Err(AppError::CANCELLED));
         assert_eq!(get(&mut client, &format!("{dir}/a.txt")), b"ONE\n");
         assert_eq!(get(&mut client, &format!("{dir}/b.txt")), b"two\n");
         assert_eq!(get(&mut client, &format!("{dir}/c.txt")), b"three\n");

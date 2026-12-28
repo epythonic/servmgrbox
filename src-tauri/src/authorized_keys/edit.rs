@@ -15,7 +15,8 @@ use crate::remote_write::{
     replace_file, sha256_hex, write_failure, Expected, Links, NewFileMode, Remote as _,
     ReplaceOutcome, SshRemote, Verify,
 };
-use crate::ssh::{is_control_error, SshClient};
+use crate::ssh::SshClient;
+use crate::AppError;
 
 /// Предел длины строки добавляемого ключа.
 const KEY_LINE_LIMIT: usize = 20_000;
@@ -169,23 +170,20 @@ fn remove_key(
 
 /// Называет причину, по которой файл не записан и остался прежним. Сервер
 /// отвечает на разные беды одинаково, поэтому место и права проверяет
-/// отдельный запрос. Если не ответил и он, пропала связь: ошибка остаётся как
-/// есть.
-fn explain(client: &mut SshClient, path: &str, size: usize, detail: String) -> String {
-    if is_control_error(&detail) {
-        return detail;
-    }
+/// отдельный запрос. Если не ответил и он, пропала связь: остаются слова, с
+/// которыми запись не удалась.
+fn explain(client: &mut SshClient, path: &str, size: usize, detail: String) -> AppError {
     let size = size.to_string();
     let Ok(answer) = client.exec_posix_script_bounded(PROBE_SCRIPT, &[path, &size], PROBE_LIMIT)
     else {
-        return detail;
+        return detail.into();
     };
     let reason = match answer.trim() {
         "full" => KeyReason::NoSpace,
         "closed" => KeyReason::ReadOnly,
         _ => KeyReason::NotWritten,
     };
-    KeyFailure::at(reason, path, &detail).into_error()
+    KeyFailure::at(reason, path, &detail).into()
 }
 
 /// Подменяет файл ключей. `existing` — содержимое, из которого получено новое:
@@ -197,7 +195,7 @@ fn write_keys(
     client: &mut SshClient,
     existing: Option<&[u8]>,
     updated: &[u8],
-) -> Result<bool, String> {
+) -> Result<bool, AppError> {
     let mut remote = SshRemote::new(client)?;
     let (ssh_directory, path) = key_file(&mut remote)?;
     let shown = path.text().into_owned();
@@ -233,9 +231,8 @@ fn write_keys(
     };
     let outcome = write();
     drop(remote);
-    let failed = |reason, target: &str, detail: &str| {
-        Err(KeyFailure::at(reason, target, detail).into_error())
-    };
+    let failed =
+        |reason, target: &str, detail: &str| Err(KeyFailure::at(reason, target, detail).into());
     match outcome {
         Ok(ReplaceOutcome::Written { .. }) => Ok(true),
         // Кто-то другой изменил файл между чтением и подменой.
@@ -255,13 +252,15 @@ fn write_keys(
             };
             Err(explain(client, &shown, updated.len(), detail))
         }
-        Err(error) => Err(explain(client, &shown, updated.len(), error)),
+        Err(AppError::Message { message }) => Err(explain(client, &shown, updated.len(), message)),
+        // Отмена и вопросы приложения остаются собой.
+        Err(decided) => Err(decided),
     }
 }
 
 /// Добавляет ключ на уже открытом соединении.
-pub(super) fn add(client: &mut SshClient, text: &str) -> Result<KeyAddResult, String> {
-    let (line, key) = validate_key(text).map_err(KeyFailure::into_error)?;
+pub(super) fn add(client: &mut SshClient, text: &str) -> Result<KeyAddResult, AppError> {
+    let (line, key) = validate_key(text)?;
     let existing = read_key_file(client)?;
     match add_key(existing.as_deref().unwrap_or_default(), &line, &key.blob) {
         Err(AlreadyPresent { id }) => Ok(KeyAddResult::AlreadyPresent { id }),
@@ -283,7 +282,7 @@ pub(super) fn remove(
     accepted: &[KeyRisk],
     settings: Option<&SshdSettings>,
     own: &ConnectionKey,
-) -> Result<KeyRemoveResult, String> {
+) -> Result<KeyRemoveResult, AppError> {
     let access = super::access::read_access(client)?;
     let rules = Rules {
         access: &access,
@@ -460,7 +459,8 @@ mod tests {
         ] {
             let failure = validate_key(text).unwrap_err();
             assert_eq!(failure, KeyFailure::new(KeyReason::PrivateKey));
-            assert!(!failure.into_error().contains("c2VjcmV0"));
+            let sent = serde_json::to_string(&AppError::from(failure)).unwrap();
+            assert!(!sent.contains("c2VjcmV0"), "{sent}");
         }
     }
 

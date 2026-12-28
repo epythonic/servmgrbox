@@ -23,12 +23,13 @@ use crate::models::{
 use crate::package_failure::{PackageFailure, PackageReason};
 use crate::ssh::{with_client, with_long_work_client};
 use crate::storage::Store;
+use crate::AppError;
 use change::Server;
 
 /// Проверяет имя пакета. Оно начинается с буквы или цифры, поэтому параметром
 /// не станет; архитектура допускается через двоеточие. Знаки «+» и «-» на конце
 /// APT понял бы как действие, если такого пакета нет: это видно в плане.
-fn check_name(name: &str) -> Result<(), String> {
+fn check_name(name: &str) -> Result<(), AppError> {
     let (package, architecture) = name.split_once(':').unwrap_or((name, "all"));
     let fits = package.starts_with(|first: char| first.is_ascii_alphanumeric())
         && package
@@ -41,7 +42,7 @@ fn check_name(name: &str) -> Result<(), String> {
     if fits {
         return Ok(());
     }
-    Err(PackageFailure::of(PackageReason::BadName, name).into_error())
+    Err(PackageFailure::named(PackageReason::BadName, name).into())
 }
 
 /// Слово изменения для скриптов и имя пакета, если изменение об одном пакете.
@@ -62,7 +63,7 @@ pub fn state(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<PackageState, String> {
+) -> Result<PackageState, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         read::state(client)
     })
@@ -74,7 +75,7 @@ pub fn search(
     server_id: &str,
     query: &str,
     operation_id: Option<&str>,
-) -> Result<PackageSearch, String> {
+) -> Result<PackageSearch, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         read::search(client, query)
     })
@@ -86,7 +87,7 @@ pub fn details(
     server_id: &str,
     name: &str,
     operation_id: Option<&str>,
-) -> Result<PackageDetails, String> {
+) -> Result<PackageDetails, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         read::details(client, name)
     })
@@ -98,7 +99,7 @@ pub fn plan(
     server_id: &str,
     change: &PackageChange,
     operation_id: Option<&str>,
-) -> Result<PackagePlan, String> {
+) -> Result<PackagePlan, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         plan::build(client, change)
     })
@@ -112,7 +113,7 @@ pub fn change(
     change: &PackageChange,
     shown: &[String],
     operation_id: Option<&str>,
-) -> Result<PackageOutcome, String> {
+) -> Result<PackageOutcome, AppError> {
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut server = Server {
             client,
@@ -130,7 +131,7 @@ pub fn check(
     change: &PackageChange,
     plan: &PackagePlan,
     operation_id: Option<&str>,
-) -> Result<PackageOutcome, String> {
+) -> Result<PackageOutcome, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         change::check(client, change, plan)
     })
@@ -141,7 +142,7 @@ pub fn refresh(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ListsRefresh, String> {
+) -> Result<ListsRefresh, AppError> {
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         change::refresh(&mut Server {
             client,

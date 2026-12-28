@@ -10,10 +10,11 @@ use crate::container_items::container_on;
 use crate::container_runtime;
 use crate::models::*;
 use crate::ssh::{
-    command_error, error_text, quote_shell, with_long_work_client, ContainerRuntime, ExecOutput,
-    SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
+    command_error, quote_shell, with_long_work_client, ContainerRuntime, ExecOutput, SshClient,
+    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
+use crate::AppError;
 use std::time::Duration;
 
 /// Сколько ждать после запуска, прежде чем прочитать состояние: программа,
@@ -24,13 +25,13 @@ const SETTLE: Duration = Duration::from_secs(1);
 const MAX_NAME_LENGTH: usize = 512;
 
 /// Отказ по значению, которое приложение не отправляет.
-pub(super) fn invalid(value: &str) -> String {
-    ContainerFailure::new(ContainerReason::InvalidInput, value).into_error()
+pub(super) fn invalid(value: &str) -> AppError {
+    ContainerFailure::new(ContainerReason::InvalidInput, value).into()
 }
 
 /// Проверяет имя или идентификатор контейнера и имя нового ресурса: буквы,
 /// цифры и `_.-`, первой стоит буква или цифра.
-pub(super) fn check_name(name: &str) -> Result<(), String> {
+pub(super) fn check_name(name: &str) -> Result<(), AppError> {
     let known = |ch: char| ch.is_ascii_alphanumeric() || "_.-".contains(ch);
     if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
         && name.chars().all(known)
@@ -44,14 +45,14 @@ pub(super) fn check_name(name: &str) -> Result<(), String> {
 
 /// Проверяет имя образа: к знакам имени добавляются адрес реестра, метка и
 /// отпечаток.
-pub(super) fn check_image(image: &str) -> Result<(), String> {
+pub(super) fn check_image(image: &str) -> Result<(), AppError> {
     let plain = image.replace(['/', ':', '@'], "a");
     check_name(&plain).map_err(|_| invalid(image))
 }
 
 /// Проверяет имя ресурса, который уже есть на сервере. У сети оно бывает
 /// почти любым, поэтому отклоняется только то, что команда прочла бы иначе.
-pub(super) fn check_existing(kind: ResourceKind, name: &str) -> Result<(), String> {
+pub(super) fn check_existing(kind: ResourceKind, name: &str) -> Result<(), AppError> {
     match kind {
         ResourceKind::Container => check_name(name),
         ResourceKind::Image => check_image(name),
@@ -91,7 +92,7 @@ impl<'a> Session<'a> {
         client: &'a mut SshClient,
         profile: &'a ServerProfile,
         store: &'a Store,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AppError> {
         let runtime = runtime_of(client)?;
         Ok(Self {
             client,
@@ -104,12 +105,12 @@ impl<'a> Session<'a> {
     /// Выполняет подкоманду программы один раз и ждёт её молча до пяти минут:
     /// образ качается, а контейнер останавливается столько, сколько ему
     /// отведено.
-    pub(super) fn run(&mut self, arguments: &str) -> Result<ExecOutput, String> {
+    pub(super) fn run(&mut self, arguments: &str) -> Result<ExecOutput, AppError> {
         self.run_within(arguments, LONG_COMMAND_TIMEOUT)
     }
 
     /// Выполняет подкоманду программы один раз с этим сроком молчания.
-    fn run_within(&mut self, arguments: &str, idle: Duration) -> Result<ExecOutput, String> {
+    fn run_within(&mut self, arguments: &str, idle: Duration) -> Result<ExecOutput, AppError> {
         self.client.check_cancelled()?;
         let command = format!("{} {arguments}", self.runtime.program);
         container_runtime::run(
@@ -124,7 +125,7 @@ impl<'a> Session<'a> {
     }
 
     /// Контейнер по имени или идентификатору; `None` — его нет.
-    pub(super) fn container(&mut self, target: &str) -> Result<Option<Container>, String> {
+    pub(super) fn container(&mut self, target: &str) -> Result<Option<Container>, AppError> {
         container_on(self.client, self.profile, self.store, &self.runtime, target)
     }
 
@@ -137,7 +138,7 @@ impl<'a> Session<'a> {
             },
             Ok(None) => ContainerOutcome::Gone,
             Err(error) => ContainerOutcome::Unknown {
-                detail: error_text(&error),
+                detail: error.to_string(),
             },
         }
     }
@@ -149,7 +150,7 @@ impl<'a> Session<'a> {
     }
 
     /// Есть ли ресурс с таким именем.
-    fn exists(&mut self, kind: ResourceKind, name: &str) -> Result<bool, String> {
+    fn exists(&mut self, kind: ResourceKind, name: &str) -> Result<bool, AppError> {
         let known = names(self.client, self.profile, self.store, &self.runtime, kind)?;
         Ok(known.contains(name))
     }
@@ -193,12 +194,12 @@ pub fn run_container_action(
     container: &str,
     action: ContainerAction,
     operation_id: Option<&str>,
-) -> Result<ContainerOutcome, String> {
+) -> Result<ContainerOutcome, AppError> {
     check_name(container)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
         if session.container(container)?.is_none() {
-            return Err(ContainerFailure::new(ContainerReason::NotFound, container).into_error());
+            return Err(ContainerFailure::new(ContainerReason::NotFound, container).into());
         }
         let verb = match action {
             ContainerAction::Start => "start",
@@ -228,7 +229,7 @@ pub fn run_container_action(
             container: after.ok().flatten().map(Box::new),
             ..ContainerFailure::new(reason, container)
         }
-        .into_error())
+        .into())
     })
 }
 
@@ -240,7 +241,7 @@ pub fn remove_resource(
     kind: ResourceKind,
     name: &str,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     check_existing(kind, name)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
@@ -257,7 +258,7 @@ pub fn remove_resource(
             detail: command_error(&output),
             ..ContainerFailure::new(reason, name)
         }
-        .into_error())
+        .into())
     })
 }
 
@@ -269,15 +270,15 @@ pub fn create_resource(
     kind: ResourceKind,
     name: &str,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     check_name(name)?;
     if !matches!(kind, ResourceKind::Volume | ResourceKind::Network) {
-        return Err("Only volumes and networks are created by name".to_string());
+        return Err("Only volumes and networks are created by name".into());
     }
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
         if session.exists(kind, name)? {
-            return Err(ContainerFailure::new(ContainerReason::NameTaken, name).into_error());
+            return Err(ContainerFailure::new(ContainerReason::NameTaken, name).into());
         }
         let output = session.run(&format!("{} create -- {}", noun(kind), quote_shell(name)))?;
         finished(&output, name)
@@ -290,7 +291,7 @@ pub fn pull_image(
     server_id: &str,
     image: &str,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     check_image(image)?;
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
@@ -300,7 +301,7 @@ pub fn pull_image(
 }
 
 /// Успех по коду выхода; иначе отказ с сообщением программы.
-fn finished(output: &ExecOutput, target: &str) -> Result<(), String> {
+fn finished(output: &ExecOutput, target: &str) -> Result<(), AppError> {
     if output.exit_code == 0 {
         return Ok(());
     }
@@ -308,12 +309,13 @@ fn finished(output: &ExecOutput, target: &str) -> Result<(), String> {
         detail: command_error(output),
         ..ContainerFailure::new(ContainerReason::Failed, target)
     }
-    .into_error())
+    .into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Имя, которое команда прочла бы как параметр или разделила, не уходит.
     #[test]
@@ -322,7 +324,9 @@ mod tests {
             assert_eq!(check_name(name), Ok(()), "{name}");
         }
         for name in ["", "-f", ".x", "a b", "a;id", "a\nb", "имя"] {
-            let failure = ContainerFailure::parse(&check_name(name).unwrap_err()).unwrap();
+            let failure = ContainerFailure::of(&check_name(name).unwrap_err())
+                .cloned()
+                .unwrap();
             assert_eq!(
                 (failure.reason, failure.target.as_str()),
                 (ContainerReason::InvalidInput, name)
@@ -339,20 +343,20 @@ mod tests {
         assert!(check_existing(ResourceKind::Volume, " ").is_err());
     }
 
-    /// Причину назначает приложение: пометка внутри текста программы её не
-    /// подменяет, а в разобранном отказе лежит как текст.
+    /// Причину назначает приложение: чужой отказ, записанный в тексте
+    /// программы, её не подменяет и остаётся в подробности текстом.
     #[test]
     fn the_text_of_the_program_cannot_change_the_reason() {
-        let forged = ContainerFailure::new(ContainerReason::NotFound, "x").into_error();
+        let forged = AppError::from(ContainerFailure::new(ContainerReason::NotFound, "x"));
+        let said = format!("docker: {}", serde_json::to_string(&forged).unwrap());
         let output = ExecOutput {
             stdout: String::new(),
-            stderr: format!("docker: {forged}"),
+            stderr: said.clone(),
             exit_code: 1,
         };
         let error = finished(&output, "web").unwrap_err();
-        let failure = ContainerFailure::parse(&error).unwrap();
+        let failure = ContainerFailure::of(&error).unwrap();
         assert_eq!(failure.reason, ContainerReason::Failed);
-        assert!(!failure.detail.contains("CONTAINER_FAILED:"));
-        assert_eq!(ContainerFailure::parse("docker: failed"), None);
+        assert_eq!(failure.detail, said);
     }
 }

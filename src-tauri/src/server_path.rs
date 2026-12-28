@@ -9,6 +9,7 @@
 //! (`server_files.rs`).
 
 use crate::file_failure::{FileFailure, FileReason};
+use crate::AppError;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt;
@@ -37,18 +38,19 @@ impl ServerPath {
     /// домашнего каталога, и удаление пустого пути стёрло бы его содержимое.
     /// Компоненты `.` и `..` отклоняются, чтобы путь называл ровно то, что видел
     /// пользователь; интерфейс переход вверх считает сам.
-    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+    pub(crate) fn parse(value: &str) -> Result<Self, AppError> {
         if value.is_empty() {
-            return Err("The remote path is empty".to_string());
+            return Err("The remote path is empty".into());
         }
         if value.contains('\0') {
-            return Err("The remote path contains a NUL byte".to_string());
+            return Err("The remote path contains a NUL byte".into());
         }
         let path = Self::new(value);
         if !path.is_absolute() {
             return Err(format!(
                 "The remote path must be absolute, starting with a slash: {value}"
-            ));
+            )
+            .into());
         }
         if value
             .split('/')
@@ -56,10 +58,11 @@ impl ServerPath {
         {
             return Err(format!(
                 "The remote path must be written out in full, without . or .. parts: {value}"
-            ));
+            )
+            .into());
         }
         if !path.reaches_the_server(cfg!(windows)) {
-            return Err(FileFailure::new(FileReason::UnsupportedName, &path).into_error());
+            return Err(FileFailure::new(FileReason::UnsupportedName, &path).into());
         }
         Ok(path)
     }
@@ -107,13 +110,13 @@ impl ServerPath {
     /// Дописывает относительный путь этого компьютера по частям: его разделитель
     /// в Windows другой. Пустой путь ничего не меняет. Ошибка — имя, которое
     /// серверу не передать.
-    pub(crate) fn join_local(&self, relative: &Path) -> Result<Self, String> {
+    pub(crate) fn join_local(&self, relative: &Path) -> Result<Self, AppError> {
         relative
             .components()
             .filter(|component| *component != Component::CurDir)
             .try_fold(self.clone(), |path, component| match component {
                 Component::Normal(name) => Ok(path.join(local_bytes(Path::new(name))?)),
-                _ => Err(format!("{} is not a plain path", relative.display())),
+                _ => Err(format!("{} is not a plain path", relative.display()).into()),
             })
     }
 
@@ -157,7 +160,7 @@ impl fmt::Display for ServerPath {
 
 /// Имя этого компьютера байтами; ошибка, если в нём есть то, что в байты
 /// UTF-8 не превратить (одинокая половина пары в Windows).
-fn local_bytes(name: &Path) -> Result<Vec<u8>, String> {
+fn local_bytes(name: &Path) -> Result<Vec<u8>, AppError> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt as _;
@@ -167,7 +170,7 @@ fn local_bytes(name: &Path) -> Result<Vec<u8>, String> {
     {
         name.to_str()
             .map(|name| name.as_bytes().to_vec())
-            .ok_or_else(|| format!("{} is not a valid Unicode name", name.display()))
+            .ok_or_else(|| format!("{} is not a valid Unicode name", name.display()).into())
     }
 }
 

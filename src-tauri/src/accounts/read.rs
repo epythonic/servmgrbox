@@ -7,6 +7,7 @@ use crate::models::{
 };
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
+use crate::AppError;
 use chrono::DateTime;
 use std::collections::{HashMap, HashSet};
 
@@ -185,10 +186,10 @@ fn parse_list(output: &str, mark: &str) -> Option<AccountList> {
 }
 
 /// Читает список. Ничего не меняет.
-pub(super) fn read(client: &mut SshClient) -> Result<AccountList, String> {
+pub(super) fn read(client: &mut SshClient) -> Result<AccountList, AppError> {
     let mark = new_mark();
     let output = client.exec_posix_script_bounded(LIST_SCRIPT, &[&mark], OUTPUT_LIMIT)?;
-    parse_list(&output, &mark).ok_or_else(|| "The server did not describe its accounts".to_string())
+    parse_list(&output, &mark).ok_or_else(|| "The server did not describe its accounts".into())
 }
 
 #[cfg(test)]

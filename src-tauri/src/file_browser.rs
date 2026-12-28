@@ -10,6 +10,7 @@ use crate::server_path::ServerPath;
 use crate::ssh::{ensure_not_cancelled, quote_shell, with_client, with_long_work_client};
 use crate::storage::Store;
 use crate::sudo::execute_privileged;
+use crate::AppError;
 use ssh2::FileStat;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -19,14 +20,14 @@ use std::sync::{atomic::AtomicBool, Arc};
 const MAX_PAGE_SIZE: usize = 5_000;
 
 /// Читает права в восьмеричной записи: `644`, `0755`, `000`.
-fn parse_mode(text: &str) -> Result<u32, String> {
+fn parse_mode(text: &str) -> Result<u32, AppError> {
     let text = text.trim();
     // `from_str_radix` принимает и знак `+`.
     let is_octal = text.bytes().all(|byte| matches!(byte, b'0'..=b'7'));
     u32::from_str_radix(text, 8)
         .ok()
         .filter(|mode| is_octal && *mode <= 0o7777)
-        .ok_or_else(|| "Permission mode must be octal, such as 644 or 755".to_string())
+        .ok_or_else(|| "Permission mode must be octal, such as 644 or 755".into())
 }
 
 /// Проверяет, что путь можно отдавать на удаление. Проверка стоит в бэкенде,
@@ -36,15 +37,12 @@ fn parse_mode(text: &str) -> Result<u32, String> {
 /// Отклоняется корень `/` и путь с косой чертой в конце. С такой чертой
 /// `lstat` проходит сквозь символическую ссылку, и вместо ссылки стёрлось бы
 /// содержимое каталога, на который она ведёт.
-fn check_deletable(path: &ServerPath) -> Result<(), String> {
+fn check_deletable(path: &ServerPath) -> Result<(), AppError> {
     if path.file_name().is_none() {
-        return Err("The root folder of the server cannot be deleted".to_string());
+        return Err("The root folder of the server cannot be deleted".into());
     }
     if path.text().ends_with('/') {
-        return Err(format!(
-            "The path to delete must not end with a slash: {}",
-            path
-        ));
+        return Err(format!("The path to delete must not end with a slash: {}", path).into());
     }
     Ok(())
 }
@@ -252,7 +250,7 @@ fn link_target(sftp: &ServerFiles, path: &ServerPath) -> LinkTarget {
 
 /// Отказ в чтении папки. Ответ сервера уточняется: если путь есть и это не
 /// папка, причина так и названа.
-fn listing_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -> String {
+fn listing_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -> AppError {
     let mut failure = FileFailure::from_sftp(error, path);
     // OpenSSH отвечает на файл вместо папки «нет такого файла».
     if matches!(failure.reason, FileReason::Other | FileReason::NotFound)
@@ -260,7 +258,7 @@ fn listing_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -
     {
         failure.reason = FileReason::NotDirectory;
     }
-    failure.into_error()
+    failure.into()
 }
 
 /// Страница папки в запрошенном порядке со счётом по всей папке.
@@ -273,7 +271,7 @@ pub fn list_folder(
     server_id: &str,
     request: &FolderRequest,
     operation_id: Option<&str>,
-) -> Result<FolderPage, String> {
+) -> Result<FolderPage, AppError> {
     let path = ServerPath::parse(&request.path)?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
@@ -293,7 +291,7 @@ pub fn list_folder(
                     unnamed += 1;
                     continue;
                 }
-                Err(error) => return Err(FileFailure::from_sftp(&error, &path).into_error()),
+                Err(error) => return Err(FileFailure::from_sftp(&error, &path).into()),
             };
             if entries.len() == FOLDER_READ_LIMIT {
                 truncated = true;
@@ -367,11 +365,11 @@ fn is_taken(sftp: &ServerFiles, path: &ServerPath) -> bool {
 
 /// Отказ в создании или переименовании. Сервер отвечает на занятое имя общим
 /// отказом, поэтому занятость проверяется здесь ещё раз, уже после неудачи.
-fn creation_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -> String {
+fn creation_failure(sftp: &ServerFiles, path: &ServerPath, error: &ssh2::Error) -> AppError {
     if is_taken(sftp, path) {
-        return FileFailure::new(FileReason::Exists, path).into_error();
+        return FileFailure::new(FileReason::Exists, path).into();
     }
-    FileFailure::from_sftp(error, path).into_error()
+    FileFailure::from_sftp(error, path).into()
 }
 
 /// Создаёт папку. Занятое имя — отказ `exists`; то, что под ним лежит, не
@@ -381,14 +379,14 @@ pub fn create_folder(
     server_id: &str,
     path: &str,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let path = ServerPath::parse(path)?;
-    new_entry(&path).map_err(FileFailure::into_error)?;
+    new_entry(&path)?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let sftp = client.sftp()?;
         if is_taken(&sftp, &path) {
-            return Err(FileFailure::new(FileReason::Exists, &path).into_error());
+            return Err(FileFailure::new(FileReason::Exists, &path).into());
         }
         sftp.mkdir(&path, 0o755)
             .map_err(|error| creation_failure(&sftp, &path, &error))
@@ -403,14 +401,14 @@ pub fn create_file(
     server_id: &str,
     path: &str,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let path = ServerPath::parse(path)?;
-    new_entry(&path).map_err(FileFailure::into_error)?;
+    new_entry(&path)?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let sftp = client.sftp()?;
         if is_taken(&sftp, &path) {
-            return Err(FileFailure::new(FileReason::Exists, &path).into_error());
+            return Err(FileFailure::new(FileReason::Exists, &path).into());
         }
         sftp.create(&path, 0o644)
             .map(|_| ())
@@ -427,23 +425,23 @@ pub fn rename_path(
     path: &str,
     new_name: &str,
     operation_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let path = ServerPath::parse(path)?;
     check_deletable(&path)
-        .map_err(|_| FileFailure::new(FileReason::ProtectedPath, &path).into_error())?;
+        .map_err(|_| AppError::from(FileFailure::new(FileReason::ProtectedPath, &path)))?;
     let folder = path.parent().unwrap_or_else(|| ServerPath::new("/"));
-    check_name(new_name, &folder).map_err(FileFailure::into_error)?;
+    check_name(new_name, &folder)?;
     let destination = ServerPath::parse(folder.join(new_name).text().as_ref())?;
     with_client(store, server_id, operation_id, |client, _profile| {
         client.check_cancelled()?;
         let sftp = client.sftp()?;
         sftp.lstat(&path)
-            .map_err(|error| FileFailure::from_sftp(&error, &path).into_error())?;
+            .map_err(|error| AppError::from(FileFailure::from_sftp(&error, &path)))?;
         if path.file_name() == Some(new_name.as_bytes()) {
             return Ok(());
         }
         if is_taken(&sftp, &destination) {
-            return Err(FileFailure::new(FileReason::Exists, &destination).into_error());
+            return Err(FileFailure::new(FileReason::Exists, &destination).into());
         }
         sftp.rename(&path, &destination)
             .map_err(|error| creation_failure(&sftp, &destination, &error))
@@ -477,13 +475,13 @@ fn batch(
 
 /// Проверяет пути действия над несколькими записями: каждый записан целиком,
 /// и ни один не корень и не кончается косой чертой.
-fn batch_paths(paths: &[String]) -> Result<Vec<ServerPath>, String> {
+fn batch_paths(paths: &[String]) -> Result<Vec<ServerPath>, AppError> {
     paths
         .iter()
         .map(|path| {
             let path = ServerPath::parse(path)?;
             check_deletable(&path)
-                .map_err(|_| FileFailure::new(FileReason::ProtectedPath, &path).into_error())?;
+                .map_err(|_| AppError::from(FileFailure::new(FileReason::ProtectedPath, &path)))?;
             Ok(path)
         })
         .collect()
@@ -499,7 +497,7 @@ pub fn delete_paths(
     server_id: &str,
     paths: &[String],
     operation_id: Option<&str>,
-) -> Result<BatchOutcome, String> {
+) -> Result<BatchOutcome, AppError> {
     let paths = batch_paths(paths)?;
     // Удаление папки с тысячами файлов идёт долго: вторым соединением, чтобы
     // экраны сервера тем временем читали.
@@ -573,18 +571,27 @@ pub fn change_access(
     owner: &str,
     group: &str,
     operation_id: Option<&str>,
-) -> Result<BatchOutcome, String> {
+) -> Result<BatchOutcome, AppError> {
     let paths = batch_paths(paths)?;
     let first = paths.first().cloned().unwrap_or_default();
     let mode = if mode.trim().is_empty() {
         None
     } else {
         Some(parse_mode(mode).map_err(|_| {
-            FileFailure::with_detail(FileReason::InvalidMode, &first, mode).into_error()
+            AppError::from(FileFailure::with_detail(
+                FileReason::InvalidMode,
+                &first,
+                mode,
+            ))
         })?)
     };
-    let invalid_owner =
-        |text: &str| FileFailure::with_detail(FileReason::InvalidOwner, &first, text).into_error();
+    let invalid_owner = |text: &str| {
+        AppError::from(FileFailure::with_detail(
+            FileReason::InvalidOwner,
+            &first,
+            text,
+        ))
+    };
     let owner = parse_owner(owner).map_err(|()| invalid_owner(owner))?;
     let group = parse_owner(group).map_err(|()| invalid_owner(group))?;
     let mode_asked = mode.is_some();
@@ -985,6 +992,7 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::remote_write::live_tests::{connect, sh, workspace};
     use crate::ssh::live_tests::Live;
     use crate::ssh::SshClient;
@@ -1104,15 +1112,15 @@ mod live_tests {
     }
 
     /// Причина отказа из ошибки с пометкой.
-    fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> FileReason {
+    fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> FileReason {
         let error = result.unwrap_err();
-        FileFailure::parse(&error)
+        FileFailure::of(&error)
             .unwrap_or_else(|| panic!("no reason in {error}"))
             .reason
     }
 
     /// Страница папки сервера с остальными полями запроса по умолчанию.
-    fn folder(live: &Live, id: &str, path: &str) -> Result<FolderPage, String> {
+    fn folder(live: &Live, id: &str, path: &str) -> Result<FolderPage, AppError> {
         let request = serde_json::from_value(serde_json::json!({ "path": path, "limit": 100 }));
         list_folder(&live.store, id, &request.unwrap(), None)
     }

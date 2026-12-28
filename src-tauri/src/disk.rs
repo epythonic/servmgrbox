@@ -13,11 +13,10 @@ use crate::models::{
     DiskMeasurement, FileSystem, MeasureGap, MeasureOutcome, RightsGap, ServerProfile,
 };
 use crate::script_output::{new_mark, over_stdin};
-use crate::ssh::{
-    is_control_error, with_client, with_long_work_client, LiveStep, SshClient, OPERATION_CANCELLED,
-};
+use crate::ssh::{with_client, with_long_work_client, LiveStep, SshClient};
 use crate::storage::Store;
-use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
+use crate::sudo::{root_or_gap, RootGap};
+use crate::AppError;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -53,7 +52,7 @@ pub(crate) fn list(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<Vec<FileSystem>, String> {
+) -> Result<Vec<FileSystem>, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         let output = client.exec_posix_script_bounded(
             &file_systems::script(PATIENCE, false),
@@ -62,7 +61,7 @@ pub(crate) fn list(
         )?;
         let found = file_systems::parse(&output.lines().collect::<Vec<_>>());
         if found.is_empty() {
-            return Err("The server did not report its file systems".to_string());
+            return Err("The server did not report its file systems".into());
         }
         Ok(found)
     })
@@ -77,9 +76,9 @@ pub(crate) fn measure(
     folder: &str,
     expected_bytes: u64,
     operation_id: Option<&str>,
-) -> Result<MeasureOutcome, String> {
+) -> Result<MeasureOutcome, AppError> {
     if !folder.starts_with('/') || folder.contains(['\n', '\r', '\0']) {
-        return Err("The folder must be an absolute path on one line".to_string());
+        return Err("The folder must be an absolute path on one line".into());
     }
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         let (mark, spelled) = (new_mark(), spelled(folder));
@@ -129,8 +128,8 @@ fn with_best_rights(
     store: &Store,
     command: String,
     input: Vec<u8>,
-) -> Result<Launch, String> {
-    let (reason, detail) = match root_access(client, profile, store) {
+) -> Result<Launch, AppError> {
+    let (reason, detail) = match root_or_gap(client, profile, store)? {
         Ok(access) => {
             let (command, input) = access.wrap(&command, Some(&input));
             return Ok(Launch {
@@ -139,10 +138,9 @@ fn with_best_rights(
                 input: input.unwrap_or_default(),
             });
         }
-        Err(error) if is_control_error(&error) => return Err(error),
-        Err(error) if error == PASSWORD_MISSING => (RightsGap::PasswordMissing, String::new()),
-        Err(error) if error == PASSWORD_REJECTED => (RightsGap::PasswordRejected, String::new()),
-        Err(error) => (RightsGap::NeedsRoot, error),
+        Err(RootGap::PasswordMissing) => (RightsGap::PasswordMissing, String::new()),
+        Err(RootGap::PasswordRejected) => (RightsGap::PasswordRejected, String::new()),
+        Err(RootGap::NeedsRoot(words)) => (RightsGap::NeedsRoot, words),
     };
     Ok(Launch {
         gap: Some(MeasureGap { reason, detail }),
@@ -158,7 +156,7 @@ fn follow(
     command: &str,
     input: &[u8],
     mark: &str,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let cancelled = client.cancellation_token();
     let is_cancelled = || {
         cancelled
@@ -193,20 +191,20 @@ fn follow(
         LiveStep::Wait
     })?;
     if is_cancelled() {
-        return Err(OPERATION_CANCELLED.to_string());
+        return Err(AppError::CANCELLED);
     }
     if output.ends_with(end.as_bytes()) {
         return Ok(String::from_utf8_lossy(&output).into_owned());
     }
     let complaint = String::from_utf8_lossy(&complaint);
     Err(if output.len() > MEASURE_LIMIT {
-        "The answer of the server is too large".to_string()
+        "The answer of the server is too large".into()
     } else if late {
-        "The server did not finish measuring in time".to_string()
+        "The server did not finish measuring in time".into()
     } else if complaint.trim().is_empty() {
-        "The server ended the measuring without an answer".to_string()
+        "The server ended the measuring without an answer".into()
     } else {
-        complaint.trim().to_string()
+        complaint.trim().to_string().into()
     })
 }
 

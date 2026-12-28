@@ -6,6 +6,7 @@ use crate::models::{Container, ContainerHealth, ContainerState, ServerProfile};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{ContainerRuntime, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -31,7 +32,7 @@ pub(crate) fn read_items(
     runtime: &ContainerRuntime,
     section: &str,
     only: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), AppError> {
     let mark = new_mark();
     let limit = (ITEM_LIMIT + 1).to_string();
     let room = STATES_LIMIT_BYTES.to_string();
@@ -45,7 +46,7 @@ pub(crate) fn read_items(
         ITEMS_LIMIT_BYTES,
     )?;
     if !sections(&output, &mark).contains_key("end") {
-        return Err("The container runtime returned an incomplete resource response".to_string());
+        return Err("The container runtime returned an incomplete resource response".into());
     }
     Ok((output, mark))
 }
@@ -56,7 +57,7 @@ pub(crate) fn containers_without_root(
     client: &mut SshClient,
     runtime: &ContainerRuntime,
     patience: Duration,
-) -> Result<(Vec<Container>, bool), String> {
+) -> Result<(Vec<Container>, bool), AppError> {
     let (output, mark) = read_without_root(client, runtime, "containers", patience)?;
     let parts = sections(&output, &mark);
     Ok((parse_containers(&parts), is_whole(&parts)))
@@ -70,7 +71,7 @@ pub(crate) fn labeled_containers(
     store: &Store,
     runtime: &ContainerRuntime,
     patience: Duration,
-) -> Result<(Vec<(Container, Value)>, bool), String> {
+) -> Result<(Vec<(Container, Value)>, bool), AppError> {
     let (output, mark) = if runtime.as_root {
         read_items(client, profile, store, runtime, "labeled", "")?
     } else {
@@ -103,7 +104,7 @@ fn read_without_root(
     runtime: &ContainerRuntime,
     section: &str,
     patience: Duration,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), AppError> {
     let mark = new_mark();
     let limit = (ITEM_LIMIT + 1).to_string();
     let room = STATES_LIMIT_BYTES.to_string();
@@ -115,7 +116,7 @@ fn read_without_root(
         patience,
     )?;
     if !sections(&output, &mark).contains_key("end") {
-        return Err("The container runtime returned an incomplete resource response".to_string());
+        return Err("The container runtime returned an incomplete resource response".into());
     }
     Ok((output, mark))
 }
@@ -127,7 +128,7 @@ pub(crate) fn container_on(
     store: &Store,
     runtime: &ContainerRuntime,
     target: &str,
-) -> Result<Option<Container>, String> {
+) -> Result<Option<Container>, AppError> {
     let (output, mark) = read_items(client, profile, store, runtime, "containers", target)?;
     Ok(parse_containers(&sections(&output, &mark))
         .into_iter()

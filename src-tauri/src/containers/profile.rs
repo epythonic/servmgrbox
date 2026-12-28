@@ -6,8 +6,9 @@ use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::container_items::json_text;
 use crate::container_runtime::{self, run_container_log_command};
 use crate::models::*;
-use crate::ssh::{command_error, error_text, quote_shell, with_client, COMMAND_TIMEOUT};
+use crate::ssh::{command_error, quote_shell, with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
+use crate::AppError;
 use serde_json::Value;
 
 /// Сколько последних строк журнала показывают сведения.
@@ -27,12 +28,12 @@ pub fn read_container(
     server_id: &str,
     container: &str,
     operation_id: Option<&str>,
-) -> Result<ContainerProfile, String> {
+) -> Result<ContainerProfile, AppError> {
     check_name(container)?;
     with_client(store, server_id, operation_id, |client, profile| {
         let mut session = Session::open(client, profile, store)?;
         let found = session.container(container)?.ok_or_else(|| {
-            ContainerFailure::new(ContainerReason::NotFound, container).into_error()
+            AppError::from(ContainerFailure::new(ContainerReason::NotFound, container))
         })?;
         let program = session.runtime.program.clone();
         let description = run_container_log_command(
@@ -55,18 +56,18 @@ pub fn read_container(
             if output.exit_code == 0 {
                 Ok(output.stdout)
             } else {
-                Err(command_error(&output))
+                Err(command_error(&output).into())
             }
         });
         session.client.check_cancelled()?;
         let mut result = parse_profile(found, &description).ok_or_else(|| {
             let detail = "The description of the container could not be read".to_string();
             let failure = ContainerFailure::new(ContainerReason::Failed, container);
-            ContainerFailure { detail, ..failure }.into_error()
+            AppError::from(ContainerFailure { detail, ..failure })
         })?;
         match journal {
             Ok(text) => result.journal = Some(last_lines(&text, JOURNAL_SHOWN_BYTES)),
-            Err(error) => result.journal_error = Some(error_text(&error)),
+            Err(error) => result.journal_error = Some(error.to_string()),
         }
         Ok(result)
     })
@@ -97,7 +98,7 @@ pub fn inspect_resource(
     kind: ResourceKind,
     name: &str,
     operation_id: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     check_existing(kind, name)?;
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = runtime_of(client)?;

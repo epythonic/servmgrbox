@@ -3,6 +3,7 @@
 
 use crate::models::{InventoryContent, InventorySite, WebServer};
 use crate::script_output::sections;
+use crate::AppError;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -21,10 +22,10 @@ fn site_name(text: &str) -> Option<String> {
 
 /// Имена сайтов из ответа скрипта; второе значение — прочитано ли всё. Ответ
 /// без конца — ошибка: пропавшее имя выглядело бы снятым сайтом.
-pub(super) fn parse(output: &str, mark: &str) -> Result<(InventoryContent, bool), String> {
+pub(super) fn parse(output: &str, mark: &str) -> Result<(InventoryContent, bool), AppError> {
     let parts = sections(output, mark);
     if !parts.contains_key("end") {
-        return Err("The server returned an incomplete list of sites".to_string());
+        return Err("The server returned an incomplete list of sites".into());
     }
     let mut items = Vec::new();
     let mut servers = Vec::new();

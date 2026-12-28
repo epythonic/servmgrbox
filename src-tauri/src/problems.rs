@@ -21,8 +21,9 @@ use crate::package_manager;
 use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
-use crate::ssh::{detect_capabilities, is_control_error, sanitize_remote_message, SshClient};
+use crate::ssh::{detect_capabilities, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ pub(crate) fn read(
     server_id: &str,
     part: ProblemPart,
     operation_id: Option<&str>,
-) -> Result<ProblemSignals, String> {
+) -> Result<ProblemSignals, AppError> {
     crate::ssh::with_client(store, server_id, operation_id, |client, _| match part {
         ProblemPart::System => system(client).map(ProblemSignals::System),
         ProblemPart::Containers => containers(client).map(ProblemSignals::Containers),
@@ -57,7 +58,7 @@ pub(crate) fn read(
 }
 
 /// Память, нагрузка, диски и упавшие службы.
-fn system(client: &mut SshClient) -> Result<SystemSignals, String> {
+fn system(client: &mut SshClient) -> Result<SystemSignals, AppError> {
     let mark = new_mark();
     let script = format!(
         "mark={mark}\n{SIGNALS_SCRIPT}\n{}\nprintf '%s end\\n' \"$mark\"\n",
@@ -70,10 +71,10 @@ fn system(client: &mut SshClient) -> Result<SystemSignals, String> {
 
 /// Разбирает ответ. Оборванный — ошибка: без конца списка дисков нельзя сказать,
 /// что с остальными всё в порядке.
-fn parse_system(output: &str, mark: &str) -> Result<SystemSignals, String> {
+fn parse_system(output: &str, mark: &str) -> Result<SystemSignals, AppError> {
     let parts = sections(output, mark);
     if !parts.contains_key("end") {
-        return Err("The server returned an incomplete answer".to_string());
+        return Err("The server returned an incomplete answer".into());
     }
     let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
     let first = |name: &str| lines(name).first().copied().unwrap_or_default();
@@ -105,7 +106,7 @@ fn parse_uptime(line: &str) -> Option<u64> {
 fn failed_services(parts: &HashMap<&str, Vec<&str>>) -> FailedServices {
     if let Some(answer) = parts.get("services-unread") {
         return FailedServices::Unread {
-            detail: sanitize_remote_message(answer.join("\n").trim()),
+            detail: answer.join("\n").trim().to_string(),
         };
     }
     let Some(lines) = parts.get("services") else {
@@ -127,13 +128,13 @@ fn failed_services(parts: &HashMap<&str, Vec<&str>>) -> FailedServices {
 
 /// Контейнеры, с которыми что-то не так. Отказ программы — это ответ «не
 /// проверено», а отмена и вопросы о соединении остаются ошибками.
-fn containers(client: &mut SshClient) -> Result<ContainerSignals, String> {
+fn containers(client: &mut SshClient) -> Result<ContainerSignals, AppError> {
     let capabilities = detect_capabilities(client)?;
     if !capabilities.docker && !capabilities.podman {
         return Ok(ContainerSignals::Absent);
     }
     let failed = |detail: &str| ContainerSignals::Failed {
-        detail: sanitize_remote_message(detail),
+        detail: detail.to_string(),
     };
     let runtime = match container_runtime::find(client)? {
         Ok(runtime) if runtime.as_root => return Ok(ContainerSignals::NeedsRoot),
@@ -162,13 +163,13 @@ fn containers(client: &mut SshClient) -> Result<ContainerSignals, String> {
                 .collect(),
             complete,
         }),
-        Err(error) if is_control_error(&error) => Err(error),
-        Err(error) => Ok(failed(&error)),
+        Err(error) if error.is_decided() => Err(error),
+        Err(error) => Ok(failed(&error.to_string())),
     }
 }
 
 /// Исправления безопасности и перезагрузка.
-fn updates(client: &mut SshClient) -> Result<UpdateSignals, String> {
+fn updates(client: &mut SshClient) -> Result<UpdateSignals, AppError> {
     let mark = new_mark();
     let script = [
         package_manager::COMMON_SCRIPT,
@@ -187,10 +188,10 @@ fn updates(client: &mut SshClient) -> Result<UpdateSignals, String> {
 }
 
 /// Разбирает ответ о пакетах и перезагрузке.
-fn parse_updates(output: &str, mark: &str) -> Result<UpdateSignals, String> {
+fn parse_updates(output: &str, mark: &str) -> Result<UpdateSignals, AppError> {
     let parts = sections(output, mark);
     if !parts.contains_key("end") {
-        return Err("The server returned an incomplete answer".to_string());
+        return Err("The server returned an incomplete answer".into());
     }
     let first = |name: &str| {
         parts

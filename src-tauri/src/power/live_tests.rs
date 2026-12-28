@@ -2,16 +2,18 @@
 //! запуск описаны в `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::models::PowerKind;
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::live_tests::{
     cancel_in_the_middle, fw_server, logind_server, systemd_server, Live,
 };
+use crate::AppError;
 
 /// Причина отказа.
-fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> PowerReason {
+fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> PowerReason {
     let error = result.unwrap_err();
-    PowerFailure::parse(&error)
+    PowerFailure::of(&error)
         .unwrap_or_else(|| panic!("not a refusal: {error}"))
         .reason
 }

@@ -17,12 +17,14 @@ use super::host::Host;
 use super::rules::{is_shadowed, ssh_access, words, Network};
 use super::state::{current, latest};
 use super::Provider;
+use crate::app_error::Refusal;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::models::{
     Firewall, FirewallRule, FirewallRuleCheck, FirewallRuleResult, NewFirewallRule, RuleAction,
     RuleDirection, RuleEffect, RuleProtocol, RuleScope, SshAccess,
 };
 use crate::ssh::{quote_shell, ExecOutput};
+use crate::AppError;
 
 /// Правило, которое просит поставить пользователь, после проверки.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,14 +179,14 @@ enum Applied {
 }
 
 /// Отказ с причиной в виде ошибки бэкенда.
-fn refuse<T>(failure: FirewallFailure) -> Result<T, String> {
-    Err(failure.into_error())
+fn refuse<T>(failure: FirewallFailure) -> Result<T, AppError> {
+    Err(failure.into())
 }
 
 /// Имя зоны firewalld из прочитанного состояния. Оно пришло с сервера и
 /// уходит в команду, поэтому пропускаются только знаки, из которых имена зон
 /// состоят.
-fn zone_of(firewall: &Firewall) -> Result<String, String> {
+fn zone_of(firewall: &Firewall) -> Result<String, AppError> {
     let name = firewall
         .zone
         .as_ref()
@@ -222,7 +224,7 @@ fn firewalld_command(program: &str, zone: &str, verb: &str, kind: &str, value: &
 }
 
 /// Отказ с ответом команды, которая ничего не изменила.
-fn refuse_output<T>(reason: FirewallReason, output: &ExecOutput) -> Result<T, String> {
+fn refuse_output<T>(reason: FirewallReason, output: &ExecOutput) -> Result<T, AppError> {
     refuse(FirewallFailure::about(
         reason,
         "",
@@ -256,7 +258,7 @@ fn script_refusal(output: &ExecOutput) -> Option<FirewallReason> {
 
 /// Выполняет шаг напрямую, без проверки соединением: изменение доступ не
 /// сужает или файрвол выключен.
-fn run_plainly(host: &mut dyn Host, enabled: bool, step: &Step) -> Result<Applied, String> {
+fn run_plainly(host: &mut dyn Host, enabled: bool, step: &Step) -> Result<Applied, AppError> {
     match step {
         Step::Ufw(commands) => {
             host.begin_commit();
@@ -313,12 +315,10 @@ fn run_plainly(host: &mut dyn Host, enabled: bool, step: &Step) -> Result<Applie
                 match output {
                     Ok(output) if output.exit_code == 0 => {}
                     Ok(output) if applied => {
-                        return Ok(Applied::RuntimeOnly(crate::ssh::sanitize_remote_message(
-                            output.stderr.trim(),
-                        )));
+                        return Ok(Applied::RuntimeOnly(output.stderr.trim().to_string()));
                     }
                     Err(error) if applied => {
-                        return Ok(Applied::RuntimeOnly(crate::ssh::error_text(&error)));
+                        return Ok(Applied::RuntimeOnly(error.to_string()));
                     }
                     Ok(output) => return refuse_output(FirewallReason::Rejected, &output),
                     Err(error) => return Err(error),
@@ -338,7 +338,7 @@ fn run_guarded(
     step: &Step,
     limited: bool,
     landed: &dyn Fn(&Firewall) -> bool,
-) -> Result<Applied, String> {
+) -> Result<Applied, AppError> {
     let (arguments, later) = match step {
         Step::Ufw(commands) => (ufw_arguments(commands, ROLLBACK_SECONDS), None),
         Step::Firewalld {
@@ -371,7 +371,7 @@ fn run_guarded(
         Ok(output) => output,
         // Связь оборвалась, пока скрипт работал. Изменилось ли правило,
         // неизвестно; если изменилось, откат взведён.
-        Err(error) => return Ok(Applied::Unverified(crate::ssh::error_text(&error))),
+        Err(error) => return Ok(Applied::Unverified(error.to_string())),
     };
     if let Some(reason) = script_refusal(&output) {
         return refuse(FirewallFailure::about(reason, "", &output.stderr));
@@ -408,11 +408,9 @@ fn run_guarded(
         match host.run(&command) {
             Ok(output) if output.exit_code == 0 => {}
             Ok(output) => {
-                return Ok(Applied::RuntimeOnly(crate::ssh::sanitize_remote_message(
-                    output.stderr.trim(),
-                )));
+                return Ok(Applied::RuntimeOnly(output.stderr.trim().to_string()));
             }
-            Err(error) => return Ok(Applied::RuntimeOnly(crate::ssh::error_text(&error))),
+            Err(error) => return Ok(Applied::RuntimeOnly(error.to_string())),
         }
     }
     Ok(Applied::Done)
@@ -426,7 +424,7 @@ fn apply(
     step: &Step,
     narrows: bool,
     landed: &dyn Fn(&Firewall) -> bool,
-) -> Result<Applied, String> {
+) -> Result<Applied, AppError> {
     let live = match step {
         Step::Ufw(_) => true,
         Step::Firewalld { runtime, .. } => *runtime,
@@ -438,10 +436,10 @@ fn apply(
 }
 
 /// Ответ, когда изменение сделано, а правила после него не прочитались.
-fn unread(error: &str) -> FirewallRuleResult {
-    let detail = match FirewallFailure::parse(error) {
-        Some(failure) => failure.detail,
-        None => crate::ssh::error_text(error),
+fn unread(error: &AppError) -> FirewallRuleResult {
+    let detail = match FirewallFailure::of(error) {
+        Some(failure) => failure.detail.clone(),
+        None => error.to_string(),
     };
     FirewallRuleResult::Unread { detail }
 }
@@ -467,8 +465,8 @@ pub(super) fn add(
     host: &mut dyn Host,
     rule: &NewFirewallRule,
     accept_ssh_risk: bool,
-) -> Result<FirewallRuleResult, String> {
-    let wanted = Wanted::parse(rule).map_err(FirewallFailure::into_error)?;
+) -> Result<FirewallRuleResult, AppError> {
+    let wanted = Wanted::parse(rule)?;
     let firewall = current(host)?;
     if let Some(existing) = acting(&firewall).into_iter().find(|rule| wanted.is(rule)) {
         return Ok(FirewallRuleResult::AlreadyPresent {
@@ -581,7 +579,7 @@ pub(super) fn remove(
     host: &mut dyn Host,
     id: &str,
     accept_ssh_risk: bool,
-) -> Result<FirewallRuleResult, String> {
+) -> Result<FirewallRuleResult, AppError> {
     let firewall = current(host)?;
     let Some(rule) = firewall.rules.iter().find(|rule| rule.id == id) else {
         return refuse(FirewallFailure::about(FirewallReason::Changed, id, ""));
@@ -823,7 +821,10 @@ mod tests {
         host.locked = true;
         let deny = rule(RuleEffect::Deny, 8080, RuleProtocol::Tcp, None);
         let error = add(&mut host, &deny, true).unwrap_err();
-        assert!(error.starts_with("MASTER_PASSWORD_REQUIRED:"), "{error}");
+        assert!(
+            matches!(error, AppError::MasterPasswordRequired { .. }),
+            "{error}"
+        );
         assert!(host.calls_of("script").is_empty() && host.calls_of("run").is_empty());
         assert!(!host.committed);
 
@@ -1050,7 +1051,7 @@ mod tests {
         );
         // Связь оборвалась, пока скрипт работал.
         let mut host = server("ufw", &[ufw_state(true, &["ufw allow 2222/tcp"])]);
-        host.scripts.push_back(Err("Connection lost".to_string()));
+        host.scripts.push_back(Err("Connection lost".into()));
         assert!(matches!(
             add(&mut host, &deny(2222), true).unwrap(),
             FirewallRuleResult::Unverified { .. }
@@ -1454,7 +1455,7 @@ mod tests {
         let lost = |host: &mut Fake| {
             host.scripts
                 .push_back(Ok(output(0, &format!("armed {DIR}\n"), "")));
-            host.fresh.push_back(Err("connection lost".to_string()));
+            host.fresh.push_back(Err("connection lost".into()));
             host.fresh.push_back(Ok(output(10, "expired\n", "")));
         };
         let mut host = server("ufw", &[before.clone(), with_rule]);

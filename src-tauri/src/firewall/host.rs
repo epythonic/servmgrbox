@@ -7,6 +7,7 @@ use crate::models::{FirewallGap, ServerProfile};
 use crate::ssh::{ensure_login_secrets, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, run_root_script, RootGap};
+use crate::AppError;
 use std::time::{Duration, Instant};
 
 /// Скрипт, который читает состояние файрвола; тот же файл проверяют сценарии
@@ -20,32 +21,32 @@ const STATE_LIMIT: usize = 512 * 1024;
 /// включения проверялись на подставном сервере.
 pub(crate) trait Host {
     /// Выполняет команду от имени подключённого пользователя.
-    fn exec(&mut self, command: &str) -> Result<ExecOutput, String>;
+    fn exec(&mut self, command: &str) -> Result<ExecOutput, AppError>;
     /// Выполняет от root команду, которая меняет файрвол, и возвращает её
     /// вывод и код как есть: по ним вызывающий отличает отказ файрвола от
     /// сбоя связи. Доводится до конца: отмена операции её не прерывает,
     /// иначе интерфейс сообщил бы «ничего не изменено» о команде, которая
     /// уже сработала.
-    fn run(&mut self, command: &str) -> Result<ExecOutput, String>;
+    fn run(&mut self, command: &str) -> Result<ExecOutput, AppError>;
     /// Запускает скрипт изменения от root по текущему соединению. Скрипт
     /// доводится до конца, отмена операции его не прерывает.
-    fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String>;
+    fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, AppError>;
     /// Можно ли будет войти на сервер заново. Спрашивают до взвода отката:
     /// при запертом хранилище паролей проверка не удалась бы уже после изменения.
-    fn ensure_can_enter(&mut self) -> Result<(), String>;
+    fn ensure_can_enter(&mut self) -> Result<(), AppError>;
     /// Открывает новое SSH-соединение со случайного порта, входит и закрывает
     /// его, ничего не выполняя. Ошибка, если войти не вышло.
-    fn enter_anew(&mut self) -> Result<(), String>;
+    fn enter_anew(&mut self) -> Result<(), AppError>;
     /// Открывает ещё одно такое соединение и подтверждает по нему изменение с
     /// каталогом отката `dir`. Ошибка, если соединение не открылось.
-    fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String>;
+    fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, AppError>;
     /// Почему команды от root недоступны; `None`, если доступны. Ничего не
     /// выполняет от root и не считается сбоем: так узнаётся, что состояние
     /// файрвола неизвестно.
-    fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String>;
+    fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, AppError>;
     /// Запускает от root скрипт состояния. Он только читает; отмена
     /// операции его прерывает.
-    fn state(&mut self, arguments: &[&str]) -> Result<String, String>;
+    fn state(&mut self, arguments: &[&str]) -> Result<String, AppError>;
     /// Порт из профиля сервера: запасной ответ на вопрос о порте SSH.
     fn profile_port(&self) -> u16;
     /// Отмечает, что дальше идёт изменение, исход которого надо сообщить
@@ -76,7 +77,7 @@ fn confirm_through(
     profile: &ServerProfile,
     store: &Store,
     dir: &str,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     // Запись понимает и csh. Сервер, который портов не назвал, проверить их
     // не сможет; на само подтверждение это не влияет.
     let connection = fresh.exec("echo $SSH_CONNECTION")?;
@@ -103,11 +104,11 @@ pub(super) struct SshHost<'a> {
 }
 
 impl Host for SshHost<'_> {
-    fn exec(&mut self, command: &str) -> Result<ExecOutput, String> {
+    fn exec(&mut self, command: &str) -> Result<ExecOutput, AppError> {
         self.client.exec(command)
     }
 
-    fn run(&mut self, command: &str) -> Result<ExecOutput, String> {
+    fn run(&mut self, command: &str) -> Result<ExecOutput, AppError> {
         run_root_script(
             self.client,
             self.profile,
@@ -118,7 +119,7 @@ impl Host for SshHost<'_> {
         )
     }
 
-    fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
+    fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, AppError> {
         run_root_script(
             self.client,
             self.profile,
@@ -129,17 +130,17 @@ impl Host for SshHost<'_> {
         )
     }
 
-    fn ensure_can_enter(&mut self) -> Result<(), String> {
+    fn ensure_can_enter(&mut self) -> Result<(), AppError> {
         ensure_login_secrets(self.profile, self.store)
     }
 
-    fn enter_anew(&mut self) -> Result<(), String> {
+    fn enter_anew(&mut self) -> Result<(), AppError> {
         let fresh = self.client.connect_again(self.profile, self.store)?;
         let _ = fresh.disconnect();
         Ok(())
     }
 
-    fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String> {
+    fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, AppError> {
         // Соединение не берётся из кэша: проверяется именно то, что сервер
         // принимает новые подключения после включения файрвола.
         let mut fresh = self.client.connect_again(self.profile, self.store)?;
@@ -148,7 +149,7 @@ impl Host for SshHost<'_> {
         output
     }
 
-    fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {
+    fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, AppError> {
         Ok(
             root_gap(self.client, self.profile, self.store)?.map(|gap| match gap {
                 RootGap::NeedsRoot(detail) => (FirewallGap::NeedsRoot, detail),
@@ -158,7 +159,7 @@ impl Host for SshHost<'_> {
         )
     }
 
-    fn state(&mut self, arguments: &[&str]) -> Result<String, String> {
+    fn state(&mut self, arguments: &[&str]) -> Result<String, AppError> {
         execute_privileged_posix_script_bounded(
             self.client,
             self.profile,
@@ -209,6 +210,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use crate::app_error::Refusal;
     use std::collections::VecDeque;
 
     /// Подставной сервер: отвечает заготовленным выводом и записывает, что у
@@ -220,12 +222,12 @@ pub(crate) mod testing {
         pub(crate) ssh_connection: &'static str,
         pub(crate) show_added: &'static str,
         /// Ответы скрипта по текущему соединению, по порядку.
-        pub(crate) scripts: VecDeque<Result<ExecOutput, String>>,
+        pub(crate) scripts: VecDeque<Result<ExecOutput, AppError>>,
         /// Чем кончаются первые соединения попыток, по порядку; без заготовки
         /// они проходят.
-        pub(crate) entries: VecDeque<Result<(), String>>,
+        pub(crate) entries: VecDeque<Result<(), AppError>>,
         /// Ответы скрипта по новому соединению, по порядку.
-        pub(crate) fresh: VecDeque<Result<ExecOutput, String>>,
+        pub(crate) fresh: VecDeque<Result<ExecOutput, AppError>>,
         /// Ошибка, которой отвечает любая команда от root.
         pub(crate) root_error: Option<&'static str>,
         /// Почему root недоступен.
@@ -238,7 +240,7 @@ pub(crate) mod testing {
         /// не удалось.
         pub(crate) states: VecDeque<String>,
         /// Ответы на команды от root, по порядку; без заготовки — успех.
-        pub(crate) runs: VecDeque<Result<ExecOutput, String>>,
+        pub(crate) runs: VecDeque<Result<ExecOutput, AppError>>,
         pub(crate) committed: bool,
         /// Хранилище паролей заперто: войти заново нечем.
         pub(crate) locked: bool,
@@ -250,10 +252,12 @@ pub(crate) mod testing {
 
     /// Отказ, которым закончилось действие; тест падает на любой другой ошибке.
     pub(crate) fn refusal<T: std::fmt::Debug>(
-        result: Result<T, String>,
+        result: Result<T, AppError>,
     ) -> crate::firewall_failure::FirewallFailure {
         let error = result.expect_err("the action was expected to be refused");
-        crate::firewall_failure::FirewallFailure::parse(&error).expect(&error)
+        crate::firewall_failure::FirewallFailure::of(&error)
+            .cloned()
+            .unwrap_or_else(|| panic!("{error}"))
     }
 
     /// Вывод команды с заданным кодом выхода.
@@ -304,7 +308,7 @@ pub(crate) mod testing {
     }
 
     impl Host for Fake {
-        fn exec(&mut self, command: &str) -> Result<ExecOutput, String> {
+        fn exec(&mut self, command: &str) -> Result<ExecOutput, AppError> {
             self.calls.push(format!("exec {command}"));
             if command.contains("connection $SSH_CONNECTION") {
                 let look = format!("{}\nconnection {}\n", self.provider, self.ssh_connection);
@@ -313,53 +317,53 @@ pub(crate) mod testing {
             Ok(output(0, self.provider, ""))
         }
 
-        fn run(&mut self, command: &str) -> Result<ExecOutput, String> {
+        fn run(&mut self, command: &str) -> Result<ExecOutput, AppError> {
             self.calls.push(format!("run {command}"));
             if let Some(error) = self.root_error {
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
             self.runs
                 .pop_front()
                 .unwrap_or_else(|| Ok(output(0, "", "")))
         }
 
-        fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
+        fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, AppError> {
             self.calls.push(format!("script {}", arguments.join(" ")));
             self.scripts
                 .pop_front()
-                .unwrap_or_else(|| Err("no answer prepared".to_string()))
+                .unwrap_or_else(|| Err("no answer prepared".into()))
         }
 
-        fn ensure_can_enter(&mut self) -> Result<(), String> {
+        fn ensure_can_enter(&mut self) -> Result<(), AppError> {
             match self.locked {
-                true => Err("MASTER_PASSWORD_REQUIRED: locked".to_string()),
+                true => Err(AppError::VAULT_LOCKED),
                 false => Ok(()),
             }
         }
 
-        fn enter_anew(&mut self) -> Result<(), String> {
+        fn enter_anew(&mut self) -> Result<(), AppError> {
             self.calls.push("enter".to_string());
             self.entries.pop_front().unwrap_or(Ok(()))
         }
 
-        fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String> {
+        fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, AppError> {
             self.calls.push(format!("fresh confirm {dir}"));
             self.spent += self.slow;
             self.fresh
                 .pop_front()
-                .unwrap_or_else(|| Err("connection refused".to_string()))
+                .unwrap_or_else(|| Err("connection refused".into()))
         }
 
-        fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {
+        fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, AppError> {
             self.calls.push("gap".to_string());
             Ok(self.gap.clone())
         }
 
-        fn state(&mut self, arguments: &[&str]) -> Result<String, String> {
+        fn state(&mut self, arguments: &[&str]) -> Result<String, AppError> {
             self.calls
                 .push(format!("state {}", arguments[1..].join(" ")));
             if let Some(error) = self.root_error {
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
             let text = if self.states.len() > 1 {
                 self.states.pop_front().unwrap_or_default()
@@ -371,7 +375,7 @@ pub(crate) mod testing {
                 self.state.clone()
             };
             if text == "BROKEN" {
-                return Err("connection lost".to_string());
+                return Err("connection lost".into());
             }
             Ok(text.replace("MARK", arguments[0]))
         }
@@ -443,11 +447,11 @@ pub(crate) mod testing {
     }
 
     impl Host for LiveHost {
-        fn exec(&mut self, command: &str) -> Result<ExecOutput, String> {
+        fn exec(&mut self, command: &str) -> Result<ExecOutput, AppError> {
             self.client.exec(command)
         }
 
-        fn run(&mut self, command: &str) -> Result<ExecOutput, String> {
+        fn run(&mut self, command: &str) -> Result<ExecOutput, AppError> {
             run_root_script(
                 &mut self.client,
                 &self.profile,
@@ -458,7 +462,7 @@ pub(crate) mod testing {
             )
         }
 
-        fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, String> {
+        fn script(&mut self, arguments: &[&str]) -> Result<ExecOutput, AppError> {
             run_root_script(
                 &mut self.client,
                 &self.profile,
@@ -469,29 +473,29 @@ pub(crate) mod testing {
             )
         }
 
-        fn ensure_can_enter(&mut self) -> Result<(), String> {
+        fn ensure_can_enter(&mut self) -> Result<(), AppError> {
             Ok(())
         }
 
-        fn enter_anew(&mut self) -> Result<(), String> {
+        fn enter_anew(&mut self) -> Result<(), AppError> {
             SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123").map(|_| ())
         }
 
-        fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, String> {
+        fn confirm_anew(&mut self, dir: &str) -> Result<ExecOutput, AppError> {
             let mut fresh = SshClient::connect_for_tests(LIVE_ADDRESS, "root", "servmgrbox123")?;
             let output = confirm_through(&mut fresh, &self.profile, &self.store, dir);
             if self.lost > 0 {
                 self.lost -= 1;
-                return Err("connection lost".to_string());
+                return Err("connection lost".into());
             }
             output
         }
 
-        fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, String> {
+        fn root_gap(&mut self) -> Result<Option<(FirewallGap, String)>, AppError> {
             Ok(None)
         }
 
-        fn state(&mut self, arguments: &[&str]) -> Result<String, String> {
+        fn state(&mut self, arguments: &[&str]) -> Result<String, AppError> {
             self.client
                 .exec_posix_script_bounded(STATE_SCRIPT, arguments, STATE_LIMIT)
         }

@@ -7,6 +7,7 @@ use crate::models::VisitOutcome;
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::live_tests::{docker_server, fw_server, systemd_server, Live};
 use crate::ssh::{self, ConnectionStep};
+use crate::AppError;
 use serde_json::json;
 use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
@@ -399,7 +400,7 @@ fn live_a_silent_server_does_not_hold_the_visit() {
     });
     let began = Instant::now();
     let stopped = visit::visit(&live.store, &id, false, Some("live-visit"));
-    assert_eq!(stopped, Err(ssh::OPERATION_CANCELLED.to_string()));
+    assert_eq!(stopped, Err(AppError::CANCELLED));
     assert!(began.elapsed() < Duration::from_secs(3));
     canceller.join().unwrap();
     assert!(visits::rejected(&live.store).unwrap().is_empty());

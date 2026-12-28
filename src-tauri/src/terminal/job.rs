@@ -5,7 +5,7 @@
 
 use crate::long_session::{asks_to_wait, io_asks_to_wait, read_ready, POLL_INTERVAL};
 use crate::models::TerminalJob;
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::ssh::SshClient;
 use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ fn parse(output: &str) -> TerminalJob {
     match word {
         "idle" => TerminalJob::Idle,
         "running" => {
-            let name = sanitize_remote_message(name.trim());
+            let name = name.trim().to_string();
             TerminalJob::Running {
                 name: (!name.is_empty()).then_some(name),
             }

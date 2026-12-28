@@ -7,10 +7,11 @@
 
 use crate::models::{ProblemLevel, SavedSummary, ServerSummary, SummaryAddress, SummaryDisk};
 use crate::storage::Store;
+use crate::AppError;
 use rusqlite::{params, Connection};
 
 /// Сводки всех серверов, у которых они есть.
-pub(crate) fn list(store: &Store) -> Result<Vec<SavedSummary>, String> {
+pub(crate) fn list(store: &Store) -> Result<Vec<SavedSummary>, AppError> {
     let connection = store.connection()?;
     let mut statement = connection
         .prepare(
@@ -42,7 +43,7 @@ pub(crate) fn list(store: &Store) -> Result<Vec<SavedSummary>, String> {
         })
         .and_then(Iterator::collect)
         .map_err(not_read);
-    rows
+    rows.map_err(AppError::from)
 }
 
 /// Почему сводки не прочитаны.
@@ -57,7 +58,7 @@ pub(crate) fn save(
     server_id: &str,
     address: &SummaryAddress,
     summary: &ServerSummary,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     store
         .connection()?
         .execute(
@@ -82,7 +83,7 @@ pub(crate) fn save(
             ],
         )
         .map(|_| ())
-        .map_err(|error| format!("Could not save the server summary: {error}"))
+        .map_err(|error| format!("Could not save the server summary: {error}").into())
 }
 
 /// Забывает сводки этих серверов. Вызывается в транзакции, которая меняет адрес.

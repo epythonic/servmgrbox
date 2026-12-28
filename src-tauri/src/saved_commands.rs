@@ -8,10 +8,11 @@
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
 use crate::models::{CommandOutcome, CommandOutput, CommandRun, SavedCommandInput, ServerProfile};
 use crate::script_output::{new_mark, over_stdin};
-use crate::ssh::{is_control_error, quote_shell, with_command_client, LiveStep, SshClient};
+use crate::ssh::{quote_shell, with_command_client, LiveStep, SshClient};
 use crate::storage::Store;
-use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
+use crate::sudo::{root_or_gap, RootGap};
 use crate::utf8_stream::{take_rest, take_text};
+use crate::AppError;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -306,20 +307,11 @@ fn launch_as_root(
     store: &Store,
     command: &str,
     input: &[u8],
-) -> Result<(String, Zeroizing<Vec<u8>>), String> {
-    let access = root_access(client, profile, store).map_err(|error| {
-        if is_control_error(&error) {
-            return error;
-        }
-        // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-        let failure = if error == PASSWORD_MISSING {
-            CommandFailure::new(CommandReason::PasswordMissing, "")
-        } else if error == PASSWORD_REJECTED {
-            CommandFailure::new(CommandReason::PasswordRejected, "")
-        } else {
-            CommandFailure::new(CommandReason::NeedsRoot, &error)
-        };
-        failure.into_error()
+) -> Result<(String, Zeroizing<Vec<u8>>), AppError> {
+    let access = root_or_gap(client, profile, store)?.map_err(|gap| match gap {
+        RootGap::PasswordMissing => CommandFailure::new(CommandReason::PasswordMissing, ""),
+        RootGap::PasswordRejected => CommandFailure::new(CommandReason::PasswordRejected, ""),
+        RootGap::NeedsRoot(words) => CommandFailure::new(CommandReason::NeedsRoot, &words),
     })?;
     let (command, input) = access.wrap(command, Some(input));
     Ok((command, input.unwrap_or_default()))
@@ -336,8 +328,8 @@ pub(crate) fn run(
     as_root: bool,
     operation_id: Option<&str>,
     on_output: &dyn Fn(CommandOutput),
-) -> Result<CommandRun, String> {
-    let text = check_text(text).map_err(CommandFailure::into_error)?;
+) -> Result<CommandRun, AppError> {
+    let text = check_text(text)?;
     with_command_client(store, server_id, operation_id, |client, profile| {
         let mark = new_mark();
         let (command, input) = over_stdin(SCRIPT, &text, &mark);
@@ -366,7 +358,7 @@ pub(crate) fn run(
             } else {
                 CommandReason::NotStarted
             };
-            CommandFailure::new(reason, &complaint.unwrap_or_default()).into_error()
+            CommandFailure::new(reason, &complaint.unwrap_or_default()).into()
         })
     })
 }

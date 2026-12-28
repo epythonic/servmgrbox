@@ -2,11 +2,10 @@
 //! списку серверов на этом компьютере: отказы хранилища паролей и подключения
 //! описаны в `credential_failure.rs` и `ssh.rs`.
 
-use crate::ssh::SERVER_FAILED;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему сервера нет или он прежний.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ServerReason {
     /// Поле формы пустое.
@@ -37,7 +36,7 @@ pub(crate) enum ServerReason {
 }
 
 /// Поле формы, к которому относится отказ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ServerField {
     Name,
@@ -56,7 +55,7 @@ pub(crate) enum ServerField {
 }
 
 /// Отказ сохранить или удалить сервер.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServerFailure {
     pub reason: ServerReason,
@@ -84,32 +83,17 @@ impl ServerFailure {
             detail: detail.to_string(),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{SERVER_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(SERVER_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
     #[test]
     fn a_failure_survives_the_trip_and_other_text_is_not_one() {
         let failure = ServerFailure::field(ServerReason::BadPort, ServerField::Port);
-        assert_eq!(
-            ServerFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(ServerFailure::parse("bad port"), None);
+        assert_eq!(ServerFailure::of(&failure.clone().into()), Some(&failure));
     }
 }

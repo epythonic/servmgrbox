@@ -10,7 +10,8 @@ use super::pump::{abandon, SSH_WOULD_BLOCK};
 use super::{may_retry, End};
 use crate::crash::{survive, CRASHED};
 use crate::models::TunnelRefusalReason;
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::ssh::SshClient;
+use crate::AppError;
 use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -117,7 +118,7 @@ pub(super) struct Link {
 
 impl Link {
     /// Берёт соединение, вход на котором выполнен, и начинает за ним следить.
-    pub(super) fn new(mut client: SshClient) -> Result<Arc<Self>, String> {
+    pub(super) fn new(mut client: SshClient) -> Result<Arc<Self>, AppError> {
         client.set_nonblocking()?;
         let link = Arc::new(Self {
             session: client.session_mut().clone(),
@@ -164,7 +165,7 @@ impl Link {
 
     /// Закрывает сеанс, который потерян: соединения по нему уже не пойдут.
     pub(super) fn lose(&self, detail: &str) {
-        lock(&self.lost).get_or_insert_with(|| sanitize_remote_message(detail));
+        lock(&self.lost).get_or_insert_with(|| detail.to_string());
         self.alive.store(false, Ordering::SeqCst);
     }
 
@@ -363,7 +364,7 @@ pub(super) struct Pool {
 
 impl Pool {
     /// Начинает с одного сеанса.
-    pub(super) fn new(client: SshClient) -> Result<Self, String> {
+    pub(super) fn new(client: SshClient) -> Result<Self, AppError> {
         Ok(Self {
             links: Mutex::new(vec![Link::new(client)?]),
             growing: AtomicBool::new(false),
@@ -407,7 +408,7 @@ impl Pool {
         self: &Arc<Self>,
         host: &str,
         port: u16,
-        connect: impl Fn() -> Result<SshClient, String> + Clone + Send + 'static,
+        connect: impl Fn() -> Result<SshClient, AppError> + Clone + Send + 'static,
     ) -> Opened {
         let until = Instant::now() + OPEN_TIMEOUT;
         let mut waiting_since = Instant::now();
@@ -442,7 +443,7 @@ impl Pool {
     /// после неудачных попыток закрывают адрес на время.
     fn grow(
         self: &Arc<Self>,
-        connect: impl FnOnce() -> Result<SshClient, String> + Send + 'static,
+        connect: impl FnOnce() -> Result<SshClient, AppError> + Send + 'static,
     ) {
         let due = lock(&self.grow_after).is_some_and(|after| after <= Instant::now());
         if !due || self.growing.swap(true, Ordering::SeqCst) {
@@ -472,8 +473,8 @@ impl Pool {
 
 /// Пробовать ли дополнительный вход ещё раз после этой ошибки. Запертое
 /// хранилище не отказ сервера: его отопрут, и туннель снова сможет расти.
-fn may_grow_again(error: String) -> bool {
-    error.starts_with("MASTER_PASSWORD_REQUIRED:")
+fn may_grow_again(error: AppError) -> bool {
+    matches!(error, AppError::MasterPasswordRequired { .. })
         || matches!(End::question_or_failure(error), End::Failed(failure) if may_retry(&failure))
 }
 
@@ -484,10 +485,8 @@ mod tests {
     /// Хранилище отопрут, а отклонённый вход и вопрос о ключе повтор не исправит.
     #[test]
     fn a_locked_vault_does_not_end_the_growth() {
-        assert!(may_grow_again(
-            "MASTER_PASSWORD_REQUIRED: Unlock the credential vault".to_string()
-        ));
-        assert!(!may_grow_again("HOST_KEY_UNKNOWN:{}".to_string()));
+        assert!(may_grow_again(AppError::VAULT_LOCKED));
+        assert!(!may_grow_again(AppError::unknown_key_of("web")));
     }
 
     /// Срок проверки растёт с отправленным, но не бесконечно.

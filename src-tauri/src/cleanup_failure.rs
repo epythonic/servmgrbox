@@ -4,12 +4,11 @@
 //! по тексту программ сервера. Очистка, которая ничего не освободила, — не отказ,
 //! а исход (`models::CleanupOutcome`).
 
-use crate::ssh::{sanitize_remote_message, CLEANUP_FAILED};
 use crate::sudo::RootGap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему очистки не было.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CleanupReason {
     /// Работает менеджер пакетов; его имя в `detail`.
@@ -31,7 +30,7 @@ pub(crate) enum CleanupReason {
 }
 
 /// Отказ в очистке.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CleanupFailure {
     pub reason: CleanupReason,
@@ -44,7 +43,7 @@ impl CleanupFailure {
     pub(crate) fn new(reason: CleanupReason, detail: &str) -> Self {
         Self {
             reason,
-            detail: sanitize_remote_message(detail.trim()),
+            detail: detail.trim().to_string(),
         }
     }
 
@@ -56,34 +55,19 @@ impl CleanupFailure {
             RootGap::PasswordRejected => Self::new(CleanupReason::PasswordRejected, ""),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{CLEANUP_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(CLEANUP_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
     #[test]
     fn a_failure_survives_the_trip_and_other_text_is_not_one() {
         let failure = CleanupFailure::new(CleanupReason::Busy, " apt-get\n");
         assert_eq!(failure.detail, "apt-get");
-        assert_eq!(
-            CleanupFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(CleanupFailure::parse("E: no"), None);
+        assert_eq!(CleanupFailure::of(&failure.clone().into()), Some(&failure));
         assert_eq!(
             CleanupFailure::from_gap(RootGap::PasswordRejected).reason,
             CleanupReason::PasswordRejected

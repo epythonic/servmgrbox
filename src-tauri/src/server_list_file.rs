@@ -14,6 +14,7 @@ use crate::sealed_file::{derive_key, new_salt, replace_file, Format, Unreadable}
 use crate::server_list_failure::{ServerListFailure, ServerListReason};
 use crate::servers;
 use crate::storage::{server_list, Store};
+use crate::AppError;
 use chrono::{Days, Local, NaiveDate};
 use plan::{differs, plan, Here, Outcome};
 use rusqlite::Connection;
@@ -107,8 +108,8 @@ impl FileServer {
 }
 
 /// Отказ без слов системы.
-fn failure(reason: ServerListReason) -> String {
-    ServerListFailure::new(reason, "").into_error()
+fn failure(reason: ServerListReason) -> AppError {
+    ServerListFailure::new(reason, "").into()
 }
 
 /// Путь в домашней папке, записанный через `~`: на другом компьютере она другая, а
@@ -141,9 +142,9 @@ fn shared_ids(connection: &Connection) -> rusqlite::Result<HashMap<String, Strin
 
 /// Читает файл целиком, если он начинается как список серверов. Остальное не
 /// читается, каким бы большим ни было.
-fn read(path: &Path) -> Result<Vec<u8>, String> {
+fn read(path: &Path) -> Result<Vec<u8>, AppError> {
     let not_read = |error: std::io::Error| {
-        ServerListFailure::new(ServerListReason::NotRead, error).into_error()
+        AppError::from(ServerListFailure::new(ServerListReason::NotRead, error))
     };
     // Чтение канала или устройства могло бы не кончиться никогда.
     if !fs::metadata(path).map_err(not_read)?.is_file() {
@@ -168,7 +169,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// Отказ разобрать файл.
-fn unreadable(problem: Unreadable) -> String {
+fn unreadable(problem: Unreadable) -> AppError {
     failure(match problem {
         Unreadable::Foreign => ServerListReason::NotList,
         Unreadable::OtherVersion(version) if version > FORMAT.version => ServerListReason::TooNew,
@@ -177,7 +178,7 @@ fn unreadable(problem: Unreadable) -> String {
 }
 
 /// Расшифровывает файл и разбирает содержимое.
-fn open(bytes: &[u8], password: &str) -> Result<Document, String> {
+fn open(bytes: &[u8], password: &str) -> Result<Document, AppError> {
     let sealed = FORMAT.parse(bytes).map_err(unreadable)?;
     let key = derive_key(password, &sealed.salt)?;
     let plaintext = FORMAT
@@ -197,15 +198,17 @@ fn open(bytes: &[u8], password: &str) -> Result<Document, String> {
 }
 
 /// Шифрует содержимое новым ключом из пароля.
-fn seal(document: &Document, password: &str) -> Result<Vec<u8>, String> {
+fn seal(document: &Document, password: &str) -> Result<Vec<u8>, AppError> {
     let not_written =
-        |error: String| ServerListFailure::new(ServerListReason::NotWritten, error).into_error();
+        |error: String| AppError::from(ServerListFailure::new(ServerListReason::NotWritten, error));
     let plaintext = Zeroizing::new(
         serde_json::to_vec(document).map_err(|error| not_written(error.to_string()))?,
     );
     let salt = new_salt();
     let key = derive_key(password, &salt)?;
-    FORMAT.seal(&key, &salt, &plaintext).map_err(not_written)
+    FORMAT
+        .seal(&key, &salt, &plaintext)
+        .map_err(|error| not_written(error.to_string()))
 }
 
 /// Каким днём проверять карточки из файла. Там, где его выгрузили, день мог уже
@@ -225,14 +228,14 @@ fn fingerprint(bytes: &[u8]) -> String {
 }
 
 /// Список ли это серверов и по силам ли он этой версии. Пароль не нужен.
-pub(crate) fn check_file(path: &Path) -> Result<(), String> {
+pub(crate) fn check_file(path: &Path) -> Result<(), AppError> {
     read(path).map(drop)
 }
 
 /// Выгружает все серверы и отвечает, сколько их в файле. Мастер-пароль не нужен:
 /// секретов в файле нет. Файл встаёт на место прежнего, только когда записанное
 /// прочитано и расшифровано.
-pub(crate) fn export(store: &Store, path: &Path, password: &str) -> Result<usize, String> {
+pub(crate) fn export(store: &Store, path: &Path, password: &str) -> Result<usize, AppError> {
     if password.chars().count() < MIN_PASSWORD_LENGTH {
         return Err(failure(ServerListReason::TooShort));
     }
@@ -263,7 +266,7 @@ pub(crate) fn export(store: &Store, path: &Path, password: &str) -> Result<usize
             "The written file did not read back the same",
         ))
     })
-    .map_err(|error| ServerListFailure::new(ServerListReason::NotWritten, error).into_error())?;
+    .map_err(|error| AppError::from(ServerListFailure::new(ServerListReason::NotWritten, error)))?;
     Ok(document.servers.len())
 }
 
@@ -272,7 +275,7 @@ pub(crate) fn preview(
     store: &Store,
     path: &Path,
     password: &str,
-) -> Result<ServerListPreview, String> {
+) -> Result<ServerListPreview, AppError> {
     let bytes = read(path)?;
     let document = open(&bytes, password)?;
     let (servers, shared) = {
@@ -330,7 +333,7 @@ pub(crate) fn import(
     path: &Path,
     password: &str,
     shown: &str,
-) -> Result<usize, String> {
+) -> Result<usize, AppError> {
     let bytes = read(path)?;
     if fingerprint(&bytes) != shown {
         return Err(failure(ServerListReason::Changed));

@@ -1,4 +1,6 @@
 use crate::agent_login::{self, LoginFailure};
+use crate::app_error::Refusal;
+use crate::app_error::{AppError, ChangedHostKey, UnknownHostKey};
 use crate::credentials::SecretKind;
 use crate::dial::{dial, note_login, was_rejected_recently, DialFailure, Entry, Route};
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
@@ -7,7 +9,6 @@ use crate::server_files::ServerFiles;
 use crate::ssh_agent::{self, Agent, AgentFailure, Wait};
 use crate::storage::Store;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, MethodType, Prompt, Session};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -40,62 +41,9 @@ const MAX_PENDING_CANCELLATIONS: usize = 1_024;
 /// Чем выполняется скрипт, поданный через stdin. Переменную задаёт `env`:
 /// оболочка входа бывает и `csh`, а она запись `ИМЯ=значение команда` не понимает.
 const POSIX_SHELL: &str = "env LC_ALL=C sh -s";
-/// Начало ошибки об изменившемся ключе сервера; дальше идёт JSON для окна.
-const HOST_KEY_MISMATCH: &str = "HOST_KEY_MISMATCH:";
-/// Начало ошибки о новом ключе сервера; дальше идёт JSON для окна.
-const HOST_KEY_UNKNOWN: &str = "HOST_KEY_UNKNOWN:";
-/// Начало ошибки о сбое подключения; дальше идёт JSON `ConnectionFailure`.
-const CONNECTION_FAILED: &str = "CONNECTION_FAILED:";
-/// Начало ошибки об отказе в действии с файлом; дальше идёт JSON
-/// `FileFailure` из `file_failure.rs`.
-pub(crate) const FILE_FAILED: &str = "FILE_FAILED:";
-/// Начало ошибки с причиной отказа в действии со службой
-/// (`services::ServiceFailure`).
-pub(crate) const SERVICE_FAILED: &str = "SERVICE_FAILED:";
-/// Начало ошибки с причиной отказа в действии с контейнером, образом, томом или
-/// сетью (`container_failure::ContainerFailure`).
-pub(crate) const CONTAINER_FAILED: &str = "CONTAINER_FAILED:";
-/// Начало ошибки с причиной отказа в действии с проектом Compose
-/// (`compose_failure::ComposeFailure`).
-pub(crate) const COMPOSE_FAILED: &str = "COMPOSE_FAILED:";
-/// Пометка отказа в чтении или изменении crontab (`cron_failure::CronFailure`).
-pub(crate) const CRON_FAILED: &str = "CRON_FAILED:";
-/// Пометка отказа в чтении или изменении файла SSH-ключей
-/// (`key_failure::KeyFailure`).
-pub(crate) const KEY_FAILED: &str = "KEY_FAILED:";
-/// Пометка отказа в чтении или изменении файрвола
-/// (`firewall_failure::FirewallFailure`).
-pub(crate) const FIREWALL_FAILED: &str = "FIREWALL_FAILED:";
-/// Пометка отказа в чтении или изменении учётных записей и групп
-/// (`account_failure::AccountFailure`).
-pub(crate) const ACCOUNT_FAILED: &str = "ACCOUNT_FAILED:";
-/// Пометка отказа в чтении или изменении пакетов
-/// (`package_failure::PackageFailure`).
-pub(crate) const PACKAGE_FAILED: &str = "PACKAGE_FAILED:";
-/// Пометка отказа туннеля (`tunnel_failure::TunnelFailure`).
-pub(crate) const TUNNEL_FAILED: &str = "TUNNEL_FAILED:";
-/// Пометка отказа сохранить или запустить команду пользователя
-/// (`command_failure::CommandFailure`).
-pub(crate) const COMMAND_FAILED: &str = "COMMAND_FAILED:";
-/// Пометка отказа в действии с процессом (`process_failure::ProcessFailure`).
-pub(crate) const PROCESS_FAILED: &str = "PROCESS_FAILED:";
-/// Пометка отказа в перезагрузке или выключении (`power_failure::PowerFailure`).
-pub(crate) const POWER_FAILED: &str = "POWER_FAILED:";
-/// Пометка отказа в очистке (`cleanup_failure::CleanupFailure`).
-pub(crate) const CLEANUP_FAILED: &str = "CLEANUP_FAILED:";
-/// Пометка отказа в изменении автоматических обновлений (`security_failure.rs`).
-pub(crate) const SECURITY_FAILED: &str = "SECURITY_FAILED:";
-/// Начало ошибки о терминале; дальше идёт JSON `TerminalFailure`.
-pub(crate) const TERMINAL_FAILED: &str = "TERMINAL_FAILED:";
-/// Начало ошибки о журнале; дальше идёт JSON `LogFailure`.
-pub(crate) const LOG_FAILED: &str = "LOG_FAILED:";
-/// Начало ошибки о сохранении сервера; дальше идёт JSON `ServerFailure`.
-pub(crate) const SERVER_FAILED: &str = "SERVER_FAILED:";
-/// Начало ошибки о хранилище паролей; дальше идёт JSON `CredentialFailure`.
-pub(crate) const CREDENTIAL_FAILED: &str = "CREDENTIAL_FAILED:";
-/// Начало ошибки о файле со списком серверов; дальше идёт JSON `ServerListFailure`.
-pub(crate) const SERVER_LIST_FAILED: &str = "SERVER_LIST_FAILED:";
-pub const OPERATION_CANCELLED: &str = "Operation cancelled";
+/// Слова об отозванном ключе сервера. По ним же подключение не повторяют:
+/// отозванный ключ вторая попытка не исправит.
+const REVOKED: &str = "is marked as revoked in ~/.ssh/known_hosts";
 
 /// Шаг, на котором подключение прервалось. Назначается по месту в коде и по
 /// коду ошибки системы или libssh2, но никогда по тексту: текст приходит от
@@ -312,26 +260,6 @@ impl ConnectionFailure {
             step => Self::new(step, profile, error.message()),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде причина идёт по бэкенду.
-    /// Подробность лежит внутри JSON, поэтому её текст не может ни начать
-    /// другую пометку, ни сменить шаг.
-    fn into_error(self) -> String {
-        // Структура из строк и чисел всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{CONNECTION_FAILED}{payload}")
-    }
-
-    /// Читает причину из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(CONNECTION_FAILED)?).ok()
-    }
-}
-
-/// Текст ошибки для мест, где она хранится или вставляется строкой: сбой
-/// подключения назван своим сообщением, а не служебной пометкой с JSON.
-pub(crate) fn error_text(error: &str) -> String {
-    ConnectionFailure::parse(error).map_or_else(|| error.to_string(), |failure| failure.message)
 }
 
 /// Шаг сбоя по виду ошибки соединения; `None`, если вид ни о чём не говорит.
@@ -420,7 +348,7 @@ fn is_accepted(method: &AuthMethod, offers: Option<&[LoginKind]>) -> bool {
 fn ask_login_kinds(
     session: &Session,
     profile: &ServerProfile,
-) -> Result<Option<Vec<LoginKind>>, String> {
+) -> Result<Option<Vec<LoginKind>>, AppError> {
     match session.auth_methods(&profile.username) {
         Ok(answer) => Ok(login_kinds(answer)),
         // Входить по пропавшей связи — ждать ещё один срок.
@@ -430,7 +358,7 @@ fn ask_login_kinds(
                 ConnectionStep::Timeout | ConnectionStep::Handshake
             ) =>
         {
-            Err(ConnectionFailure::during_login(profile, None, &error).into_error())
+            Err(ConnectionFailure::during_login(profile, None, &error).into())
         }
         Err(_) => Ok(None),
     }
@@ -615,7 +543,7 @@ impl SshClient {
         profile: &ServerProfile,
         cancellation: Option<&Arc<AtomicBool>>,
         store: &Store,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AppError> {
         let mut visited = Vec::new();
         Self::connect_profile(
             profile,
@@ -634,7 +562,7 @@ impl SshClient {
         &self,
         profile: &ServerProfile,
         store: &Store,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AppError> {
         let mut visited = Vec::new();
         Self::connect_profile(
             profile,
@@ -656,12 +584,12 @@ impl SshClient {
         visited: &mut Vec<String>,
         entry: Entry,
         watch: Option<&VisitWatch>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AppError> {
         if visited.iter().any(|id| id == &profile.id) {
-            return Err("Bastion profiles contain a connection cycle".to_string());
+            return Err("Bastion profiles contain a connection cycle".into());
         }
         if visited.len() >= 16 {
-            return Err("Bastion chains are limited to 16 profiles".to_string());
+            return Err("Bastion chains are limited to 16 profiles".into());
         }
         visited.push(profile.id.clone());
         // Без ключа у агента незачем беспокоить сервер: брошенный вход он
@@ -680,7 +608,7 @@ impl SshClient {
             }
             // Сервер засчитал бы неудачу, а удаться такой вход не может.
             if !is_accepted(&profile.auth_method, offers) {
-                return Err(ConnectionFailure::rejected(profile, offers, false, "").into_error());
+                return Err(ConnectionFailure::rejected(profile, offers, false, "").into());
             }
             let Some((agent, key)) = &agent else {
                 tried = true;
@@ -689,7 +617,7 @@ impl SshClient {
             // Подтвердить подпись пользователь не успел бы, а брошенный вход сервер
             // посчитал бы неудачей.
             if watch.is_some_and(|watch| watch.sign_wait() < visit::SHORTEST_SIGN_WAIT) {
-                return Err(visit::too_slow(profile).into_error());
+                return Err(visit::too_slow(profile).into());
             }
             tried = true;
             let limit = match (watch, entry) {
@@ -707,21 +635,21 @@ impl SshClient {
         let cut = watch.is_some_and(|watch| watch.ended().is_some());
         let rejected = login.as_ref().is_err_and(|error| {
             // Отмена во время входа бывает только при ожидании агента.
-            error == OPERATION_CANCELLED
+            error.is_cancelled()
                 || !cut
-                    && ConnectionFailure::parse(error)
+                    && ConnectionFailure::of(error)
                         .is_some_and(|failure| failure.step.is_counted_by_server())
         });
         // Вход, который не начинали, сервер неудачей не считал и адрес за него не закроет.
         if (tried && rejected) || login.is_ok() {
             note_login(route_of(profile), rejected);
         }
-        login.map_err(|error| match ConnectionFailure::parse(&error) {
-            Some(mut failure) if tried && rejected => {
+        login.map_err(|error| match error {
+            AppError::ConnectionFailed(mut failure) if tried && rejected => {
                 failure.counted = true;
-                failure.into_error()
+                AppError::ConnectionFailed(failure)
             }
-            _ => error,
+            other => other,
         })?;
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
         ensure_not_cancelled(cancellation)?;
@@ -745,7 +673,7 @@ impl SshClient {
         address: &str,
         user: &str,
         password: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, AppError> {
         // Сроки нужны тестам, которые проверяют закрытый файрволом порт:
         // без них попытка соединения висела бы до срока операционной системы.
         let address: std::net::SocketAddr = address.parse().map_err(|_| "bad address")?;
@@ -781,7 +709,7 @@ impl SshClient {
         self.cancellation = None;
     }
 
-    pub fn check_cancelled(&self) -> Result<(), String> {
+    pub fn check_cancelled(&self) -> Result<(), AppError> {
         ensure_not_cancelled(self.cancellation.as_ref())
     }
 
@@ -816,7 +744,7 @@ impl SshClient {
         }
     }
 
-    pub fn exec(&mut self, command: &str) -> Result<ExecOutput, String> {
+    pub fn exec(&mut self, command: &str) -> Result<ExecOutput, AppError> {
         self.exec_with_input(command, None)
     }
 
@@ -824,7 +752,7 @@ impl SshClient {
         &mut self,
         command: &str,
         input: Option<&[u8]>,
-    ) -> Result<ExecOutput, String> {
+    ) -> Result<ExecOutput, AppError> {
         self.exec_with_input_limited(command, input, None)
     }
 
@@ -833,7 +761,7 @@ impl SshClient {
         script: &str,
         arguments: &[&str],
         max_output_bytes: usize,
-    ) -> Result<String, String> {
+    ) -> Result<String, AppError> {
         self.exec_posix_script_bounded_with_timeout(
             script,
             arguments,
@@ -849,7 +777,7 @@ impl SshClient {
         &mut self,
         script: &str,
         max_output_bytes: usize,
-    ) -> Result<ExecOutput, String> {
+    ) -> Result<ExecOutput, AppError> {
         let output = self.exec_with_input_limited_timeout(
             &posix_script_command(POSIX_SHELL, &[]),
             Some(script.as_bytes()),
@@ -866,7 +794,7 @@ impl SshClient {
         arguments: &[&str],
         max_output_bytes: usize,
         idle_timeout: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<String, AppError> {
         let command = posix_script_command(POSIX_SHELL, arguments);
         execute_posix_script_bounded(
             self,
@@ -882,7 +810,7 @@ impl SshClient {
         command: &str,
         max_output_bytes: usize,
         idle_timeout: Duration,
-    ) -> Result<ExecOutput, String> {
+    ) -> Result<ExecOutput, AppError> {
         self.exec_with_input_limited_timeout(
             command,
             None,
@@ -896,7 +824,7 @@ impl SshClient {
         command: &str,
         input: Option<&[u8]>,
         output_limit: Option<usize>,
-    ) -> Result<ExecOutput, String> {
+    ) -> Result<ExecOutput, AppError> {
         self.exec_with_input_limited_timeout(command, input, output_limit, COMMAND_TIMEOUT)
     }
 
@@ -906,7 +834,7 @@ impl SshClient {
         input: Option<&[u8]>,
         output_limit: Option<usize>,
         idle_timeout: Duration,
-    ) -> Result<ExecOutput, String> {
+    ) -> Result<ExecOutput, AppError> {
         let raw = self.exec_raw(command, input, output_limit, idle_timeout, true)?;
         Ok(ExecOutput {
             stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
@@ -925,7 +853,7 @@ impl SshClient {
         output_limit: Option<usize>,
         idle_timeout: Duration,
         cancellable: bool,
-    ) -> Result<RawOutput, String> {
+    ) -> Result<RawOutput, AppError> {
         if cancellable {
             self.check_cancelled()?;
         }
@@ -962,7 +890,7 @@ impl SshClient {
         let mut stderr_buffer = [0u8; 32 * 1024];
         self.set_nonblocking()?;
         let mut last_progress = Instant::now();
-        let read_result = (|| -> Result<(), String> {
+        let read_result = (|| -> Result<(), AppError> {
             loop {
                 if cancellable {
                     self.check_cancelled()?;
@@ -971,7 +899,8 @@ impl SshClient {
                     return Err(format!(
                         "Remote command timed out after {} seconds without output",
                         idle_timeout.as_secs()
-                    ));
+                    )
+                    .into());
                 }
                 let mut made_progress = false;
                 match channel.read(&mut stdout_buffer) {
@@ -982,7 +911,9 @@ impl SshClient {
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    Err(error) => return Err(format!("Could not read remote output: {error}")),
+                    Err(error) => {
+                        return Err(format!("Could not read remote output: {error}").into())
+                    }
                 }
                 match stderr_channel.read(&mut stderr_buffer) {
                     Ok(size) if size > 0 => {
@@ -993,7 +924,7 @@ impl SshClient {
                     Ok(_) => {}
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                     Err(error) => {
-                        return Err(format!("Could not read remote error output: {error}"))
+                        return Err(format!("Could not read remote error output: {error}").into())
                     }
                 }
                 if channel.eof() {
@@ -1031,10 +962,7 @@ impl SshClient {
             .ok()
             .and_then(|status| status.exit_signal)
         {
-            return Err(format!(
-                "The remote command was stopped by signal {}",
-                sanitize_remote_message(&signal)
-            ));
+            return Err(format!("The remote command was stopped by signal {signal}").into());
         }
         let exit_code = channel.exit_status().unwrap_or(-1);
         Ok(RawOutput {
@@ -1059,7 +987,7 @@ impl SshClient {
         command: &str,
         input: &[u8],
         mut watch: impl FnMut(&[u8], &[u8]) -> LiveStep,
-    ) -> Result<(), String> {
+    ) -> Result<(), AppError> {
         channel
             .exec(command)
             .map_err(|error| format!("Could not execute remote command: {error}"))?;
@@ -1106,12 +1034,12 @@ impl SshClient {
         drop(aside);
         drop(channel);
         self.set_blocking()?;
-        result
+        result.map_err(AppError::from)
     }
 
     /// Маска прав (umask) подключённого пользователя. Команда `umask` есть и
     /// в `sh`, и в `csh`; обе печатают восьмеричное число.
-    pub(crate) fn umask(&mut self) -> Result<u32, String> {
+    pub(crate) fn umask(&mut self) -> Result<u32, AppError> {
         if let Some(umask) = self.umask {
             return Ok(umask);
         }
@@ -1132,44 +1060,44 @@ impl SshClient {
         std::mem::take(&mut self.committed)
     }
 
-    pub fn exec_ok(&mut self, command: &str) -> Result<String, String> {
+    pub fn exec_ok(&mut self, command: &str) -> Result<String, AppError> {
         let output = self.exec(command)?;
         if output.exit_code != 0 {
-            return Err(command_error(&output));
+            return Err(command_error(&output).into());
         }
         Ok(output.stdout)
     }
 
-    pub fn open_channel(&mut self) -> Result<Channel, String> {
+    pub fn open_channel(&mut self) -> Result<Channel, AppError> {
         self.session
             .channel_session()
-            .map_err(|error| format!("Could not open SSH terminal channel: {error}"))
+            .map_err(|error| format!("Could not open SSH terminal channel: {error}").into())
     }
 
-    pub fn direct_tcpip(&mut self, host: &str, port: u16) -> Result<Channel, String> {
+    pub fn direct_tcpip(&mut self, host: &str, port: u16) -> Result<Channel, AppError> {
         self.session
             .channel_direct_tcpip(host, port, None)
-            .map_err(|error| format!("Could not open forwarded SSH channel: {error}"))
+            .map_err(|error| format!("Could not open forwarded SSH channel: {error}").into())
     }
 
-    pub fn sftp(&self) -> Result<ServerFiles, String> {
+    pub fn sftp(&self) -> Result<ServerFiles, AppError> {
         self.session
             .sftp()
             .map(ServerFiles::new)
-            .map_err(|error| format!("Could not open SFTP subsystem: {error}"))
+            .map_err(|error| format!("Could not open SFTP subsystem: {error}").into())
     }
 
-    pub fn request_pty(channel: &mut Channel, cols: u32, rows: u32) -> Result<(), String> {
+    pub fn request_pty(channel: &mut Channel, cols: u32, rows: u32) -> Result<(), AppError> {
         channel
             .request_pty("xterm-256color", None, Some((cols, rows, 0, 0)))
-            .map_err(|error| format!("Could not allocate a remote terminal: {error}"))
+            .map_err(|error| format!("Could not allocate a remote terminal: {error}").into())
     }
 
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
     }
 
-    pub fn set_nonblocking(&mut self) -> Result<(), String> {
+    pub fn set_nonblocking(&mut self) -> Result<(), AppError> {
         // Сам поток TCP остаётся блокирующим. Переключение режима у копии
         // потока может оставить транспорт libssh2 неблокирующим после команды,
         // и тогда подсистема SFTP позже не запускается надёжно.
@@ -1177,15 +1105,15 @@ impl SshClient {
         Ok(())
     }
 
-    fn set_blocking(&mut self) -> Result<(), String> {
+    fn set_blocking(&mut self) -> Result<(), AppError> {
         self.session.set_blocking(true);
         Ok(())
     }
 
-    pub fn disconnect(&self) -> Result<(), String> {
+    pub fn disconnect(&self) -> Result<(), AppError> {
         self.session
             .disconnect(None, "Disconnected by servmgrbox", None)
-            .map_err(|error| format!("Could not disconnect SSH session: {error}"))
+            .map_err(|error| format!("Could not disconnect SSH session: {error}").into())
     }
 }
 
@@ -1239,7 +1167,7 @@ fn open_session(
     visited: &mut Vec<String>,
     entry: Entry,
     watch: Option<&VisitWatch>,
-) -> Result<(Session, SocketAddr), String> {
+) -> Result<(Session, SocketAddr), AppError> {
     ensure_not_cancelled(cancellation)?;
     let (tcp, address) = if let Some(jump_host_id) = profile.jump_host_id.as_deref() {
         let jump_profile = store
@@ -1272,37 +1200,28 @@ fn open_session(
     prefer_known_key_types(&session, profile, store)?;
     session.handshake().map_err(|error| {
         let step = handshake_failure_step(error.code(), was_rejected_recently(route_of(profile)));
-        ConnectionFailure::new(step, profile, error.message()).into_error()
+        AppError::from(ConnectionFailure::new(step, profile, error.message()))
     })?;
     ensure_not_cancelled(cancellation)?;
     Ok((session, address))
 }
 
-/// Служебная ли это ошибка: отмена или ошибка с пометкой, по которой
-/// интерфейс задаёт вопрос или называет причину. Такую ошибку передают дальше
-/// как есть; любая другая — текст для человека.
-pub(crate) fn is_control_error(error: &str) -> bool {
-    error == OPERATION_CANCELLED
-        || CONTROL_MARKERS
-            .iter()
-            .any(|marker| error.starts_with(marker))
-}
-
-/// Называет промежуточный сервер в его ошибке. Отмена и служебные ошибки
-/// остаются как есть: по их началу интерфейс задаёт вопрос о ключе сервера или
-/// мастер-пароле. Причина сбоя подключения остаётся причиной промежуточного
+/// Называет промежуточный сервер в его ошибке. Отмена, вопрос о ключе сервера и
+/// просьба о мастер-пароле остаются как есть: по ним интерфейс спрашивает
+/// пользователя. Причина сбоя подключения остаётся причиной промежуточного
 /// сервера и получает имя сервера, к которому из-за неё не подключились; в
 /// цепочке это имя перезаписывается до конечного.
-fn through_bastion(name: &str, target: &str, error: String) -> String {
-    if let Some(mut failure) = ConnectionFailure::parse(&error) {
-        failure.target = Some(target.to_string());
-        failure.message = format!("Could not connect through {name}: {}", failure.message);
-        return failure.into_error();
-    }
-    if is_control_error(&error) {
-        error
-    } else {
-        format!("Could not connect through {name}: {error}")
+fn through_bastion(name: &str, target: &str, error: AppError) -> AppError {
+    match error {
+        AppError::ConnectionFailed(mut failure) => {
+            failure.target = Some(target.to_string());
+            failure.message = format!("Could not connect through {name}: {}", failure.message);
+            AppError::ConnectionFailed(failure)
+        }
+        AppError::Message { message } => {
+            format!("Could not connect through {name}: {message}").into()
+        }
+        decided => decided,
     }
 }
 
@@ -1311,16 +1230,16 @@ fn direct_stream(
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
     entry: Entry,
-) -> Result<(TcpStream, SocketAddr), String> {
+) -> Result<(TcpStream, SocketAddr), AppError> {
     let may_continue = || ensure_not_cancelled(cancellation);
     dial(&profile.host, profile.port, entry, may_continue).map_err(|failure| match failure {
         DialFailure::Stopped(error) => error,
         DialFailure::Unresolved(detail) => {
-            ConnectionFailure::new(ConnectionStep::Resolve, profile, detail).into_error()
+            ConnectionFailure::new(ConnectionStep::Resolve, profile, detail).into()
         }
         DialFailure::Unreachable(kind, detail) => match connect_step(kind) {
-            Some(step) => ConnectionFailure::new(step, profile, detail).into_error(),
-            None => format!("Could not reach {}: {detail}", profile.host),
+            Some(step) => ConnectionFailure::new(step, profile, detail).into(),
+            None => format!("Could not reach {}: {detail}", profile.host).into(),
         },
     })
 }
@@ -1329,7 +1248,7 @@ fn jump_stream(
     mut jump_client: SshClient,
     target: &ServerProfile,
     cancellation: Option<Arc<AtomicBool>>,
-) -> Result<TcpStream, String> {
+) -> Result<TcpStream, AppError> {
     ensure_not_cancelled(cancellation.as_ref())?;
     let channel = jump_client.direct_tcpip(&target.host, target.port)?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -1345,7 +1264,7 @@ fn jump_stream(
     thread::spawn(move || {
         match relay_jump(&mut jump_client, channel, relay, cancellation.as_ref()) {
             // Визит окончен или операция отменена: так ретранслятор и заканчивают.
-            Err(error) if error == OPERATION_CANCELLED => {}
+            Err(error) if error.is_cancelled() => {}
             Err(error) => eprintln!("servmgrbox bastion relay closed: {error}"),
             Ok(()) => {}
         }
@@ -1358,7 +1277,7 @@ fn relay_jump(
     mut channel: Channel,
     mut socket: TcpStream,
     cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     socket
         .set_nonblocking(true)
         .map_err(|error| format!("Could not configure the bastion relay: {error}"))?;
@@ -1387,7 +1306,7 @@ fn relay_jump(
                     progressed = true;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion relay read failed: {error}")),
+                Err(error) => return Err(format!("Bastion relay read failed: {error}").into()),
             }
         }
         if !to_channel.is_empty() {
@@ -1397,7 +1316,7 @@ fn relay_jump(
                     progressed = true;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion channel write failed: {error}")),
+                Err(error) => return Err(format!("Bastion channel write failed: {error}").into()),
             }
         } else if socket_eof && !sent_eof {
             let _ = channel.send_eof();
@@ -1411,7 +1330,7 @@ fn relay_jump(
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion channel read failed: {error}")),
+                Err(error) => return Err(format!("Bastion channel read failed: {error}").into()),
             }
         }
         if !to_socket.is_empty() {
@@ -1421,7 +1340,7 @@ fn relay_jump(
                     progressed = true;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion relay write failed: {error}")),
+                Err(error) => return Err(format!("Bastion relay write failed: {error}").into()),
             }
         }
         if channel.eof() && to_socket.is_empty() {
@@ -1500,9 +1419,9 @@ impl<'a> KeyboardInteractivePrompt for PasswordPrompter<'a> {
 }
 
 /// Ошибка подключения из отказа агента; отмена остаётся отменой.
-fn agent_failure(profile: &ServerProfile, failure: AgentFailure) -> String {
+fn agent_failure(profile: &ServerProfile, failure: AgentFailure) -> AppError {
     let (step, detail) = match failure {
-        AgentFailure::Cancelled => return OPERATION_CANCELLED.to_string(),
+        AgentFailure::Cancelled => return AppError::CANCELLED,
         AgentFailure::NoAddress => (
             ConnectionStep::AgentUnavailable,
             "SSH_AUTH_SOCK is not set".to_string(),
@@ -1515,7 +1434,7 @@ fn agent_failure(profile: &ServerProfile, failure: AgentFailure) -> String {
         AgentFailure::Refused(detail) => (ConnectionStep::AgentRefused, detail),
         AgentFailure::Silent(_) => (ConnectionStep::AgentSilent, String::new()),
     };
-    ConnectionFailure::new(step, profile, detail).into_error()
+    ConnectionFailure::new(step, profile, detail).into()
 }
 
 /// Агент этого сервера и данные выбранного ключа, если ключ у агента есть.
@@ -1523,13 +1442,17 @@ fn agent_failure(profile: &ServerProfile, failure: AgentFailure) -> String {
 fn ready_agent(
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(Agent, Vec<u8>), String> {
+) -> Result<(Agent, Vec<u8>), AppError> {
     let key = profile
         .agent_key
         .as_deref()
         .and_then(ssh_agent::blob_of)
         .ok_or_else(|| {
-            ConnectionFailure::new(ConnectionStep::NoSecret, profile, "").into_error()
+            AppError::from(ConnectionFailure::new(
+                ConnectionStep::NoSecret,
+                profile,
+                "",
+            ))
         })?;
     let wait = Wait {
         limit: ssh_agent::LIST_WAIT,
@@ -1550,12 +1473,12 @@ fn login_with_agent(
     agent: &Agent,
     key: &[u8],
     wait: Wait<'_>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     agent_login::login(session, &profile.username, key, agent, wait).map_err(
         |failure| match failure {
             LoginFailure::Agent(failure) => agent_failure(profile, failure),
             LoginFailure::Server(error) => {
-                ConnectionFailure::during_login(profile, offers, &error).into_error()
+                ConnectionFailure::during_login(profile, offers, &error).into()
             }
         },
     )
@@ -1569,16 +1492,16 @@ fn authenticate(
     profile: &ServerProfile,
     store: &Store,
     offers: Option<&[LoginKind]>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let rejected =
-        |detail: String| ConnectionFailure::rejected(profile, offers, false, detail).into_error();
+        |detail: String| ConnectionFailure::rejected(profile, offers, false, detail).into();
     /// Причина, если связь с сервером пропала; `None`, если сервер ответил.
-    fn lost(error: &ssh2::Error, profile: &ServerProfile) -> Option<String> {
+    fn lost(error: &ssh2::Error, profile: &ServerProfile) -> Option<AppError> {
         let step = login_failure_step(error.code());
         matches!(step, ConnectionStep::Timeout | ConnectionStep::Handshake)
-            .then(|| ConnectionFailure::new(step, profile, error.message()).into_error())
+            .then(|| ConnectionFailure::new(step, profile, error.message()).into())
     }
-    let nothing = || ConnectionFailure::new(ConnectionStep::NoSecret, profile, "").into_error();
+    let nothing = || ConnectionFailure::new(ConnectionStep::NoSecret, profile, "").into();
     match profile.auth_method {
         AuthMethod::Password => {
             let password = store
@@ -1615,9 +1538,7 @@ fn authenticate(
 
             if !session.authenticated() {
                 if let Some(question) = &prompter.mfa_prompt {
-                    return Err(
-                        ConnectionFailure::rejected(profile, offers, true, question).into_error()
-                    );
+                    return Err(ConnectionFailure::rejected(profile, offers, true, question).into());
                 }
 
                 let detail = match (pwd_error, kbd_error) {
@@ -1642,7 +1563,7 @@ fn authenticate(
                     profile,
                     format!("{}: {error}", key_path.display()),
                 )
-                .into_error());
+                .into());
             }
             let passphrase = store.get_secret(&profile.id, SecretKind::KeyPassphrase)?;
             session
@@ -1653,7 +1574,7 @@ fn authenticate(
                     passphrase.as_deref().map(|value| value.as_str()),
                 )
                 .map_err(|error| {
-                    ConnectionFailure::during_login(profile, offers, &error).into_error()
+                    AppError::from(ConnectionFailure::during_login(profile, offers, &error))
                 })?;
         }
         // Этот вход выполняет `login_with_agent`: ему нужны агент и срок.
@@ -1672,39 +1593,34 @@ fn verify_host_key(
     session: &Session,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let Some((key, key_type)) = session.host_key() else {
-        return Err("The SSH server did not present a host key".to_string());
+        return Err("The SSH server did not present a host key".into());
     };
     let known_hosts = KnownHosts::load(store.known_hosts_path()?)?;
     match known_hosts.verdict(&profile.host, profile.port, key) {
         Verdict::Trusted => Ok(()),
-        Verdict::Unknown => Err(format!(
-            "{HOST_KEY_UNKNOWN}{}",
-            json!({
-                "serverId": profile.id,
-                "host": profile.host,
-                "port": profile.port,
-                "keyType": format!("{key_type:?}"),
-                "fingerprint": fingerprint(key),
-            })
-        )),
-        Verdict::Changed(previous) => Err(format!(
-            "{HOST_KEY_MISMATCH}{}",
-            json!({
-                "serverId": profile.id,
-                "host": profile.host,
-                "port": profile.port,
-                "keyType": format!("{key_type:?}"),
-                "oldFingerprints": previous,
-                "newFingerprint": fingerprint(key),
-            })
-        )),
+        Verdict::Unknown => Err(AppError::HostKeyUnknown(Box::new(UnknownHostKey {
+            server_id: profile.id.clone(),
+            host: profile.host.clone(),
+            port: profile.port,
+            key_type: format!("{key_type:?}"),
+            fingerprint: fingerprint(key),
+        }))),
+        Verdict::Changed(previous) => Err(AppError::HostKeyMismatch(Box::new(ChangedHostKey {
+            server_id: profile.id.clone(),
+            host: profile.host.clone(),
+            port: profile.port,
+            key_type: format!("{key_type:?}"),
+            old_fingerprints: previous,
+            new_fingerprint: fingerprint(key),
+        }))),
         Verdict::Revoked => Err(format!(
-            "The host key of {} is marked as revoked in ~/.ssh/known_hosts, so servmgrbox does not connect. Key: {}",
+            "The host key of {} {REVOKED}, so servmgrbox does not connect. Key: {}",
             profile.host,
             fingerprint(key)
-        )),
+        )
+        .into()),
     }
 }
 
@@ -1714,7 +1630,7 @@ fn prefer_known_key_types(
     session: &Session,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let failed = |error| format!("Could not choose the SSH host key type: {error}");
     let supported = session
         .supported_algs(MethodType::HostKey)
@@ -1727,6 +1643,7 @@ fn prefer_known_key_types(
     session
         .method_pref(MethodType::HostKey, &algorithms.join(","))
         .map_err(failed)
+        .map_err(AppError::from)
 }
 
 /// Снова подключается к узлу, о ключе которого спросили пользователя, и
@@ -1738,11 +1655,11 @@ fn confirmed_host_key(
     expected_host: &str,
     expected_port: u16,
     expected_fingerprint: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, AppError> {
     let mut chain = vec![store.get_server(server_id)?];
     while let Some(next) = chain.last().and_then(|node| node.jump_host_id.clone()) {
         if chain.iter().any(|node| node.id == next) {
-            return Err("Bastion profiles contain a connection cycle".to_string());
+            return Err("Bastion profiles contain a connection cycle".into());
         }
         chain.push(store.get_server(&next)?);
     }
@@ -1760,7 +1677,7 @@ fn confirmed_host_key(
         let mut visited = vec![node.id.clone()];
         let (session, _) = open_session(node, None, store, &mut visited, Entry::Fresh, None)?;
         let Some((key, _)) = session.host_key() else {
-            return Err("The SSH server did not present a host key".to_string());
+            return Err("The SSH server did not present a host key".into());
         };
         let shown = fingerprint(key);
         if shown == expected_fingerprint {
@@ -1771,8 +1688,8 @@ fn confirmed_host_key(
     Err(match presented {
         Some(presented) => format!(
             "The SSH host key for {expected_host} changed again. Expected {expected_fingerprint}, but the server now presents {presented}. Connect again to review it."
-        ),
-        None => "The SSH host-key prompt no longer matches this bastion chain".to_string(),
+        ).into(),
+        None => "The SSH host-key prompt no longer matches this bastion chain".into(),
     })
 }
 
@@ -1783,7 +1700,7 @@ pub fn accept_host_key(
     host: &str,
     port: u16,
     fingerprint: &str,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let key = confirmed_host_key(store, server_id, host, port, fingerprint)?;
     KnownHosts::accept(store.known_hosts_path()?, host, port, &key)
 }
@@ -1795,7 +1712,7 @@ pub fn replace_host_key(
     host: &str,
     port: u16,
     fingerprint: &str,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let key = confirmed_host_key(store, server_id, host, port, fingerprint)?;
     KnownHosts::replace(store.known_hosts_path()?, host, port, &key)
 }
@@ -1807,9 +1724,9 @@ pub fn with_client<T, F>(
     server_id: &str,
     operation_id: Option<&str>,
     operation: F,
-) -> Result<T, String>
+) -> Result<T, AppError>
 where
-    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 {
     with_cached_client(
         store,
@@ -1828,9 +1745,9 @@ pub fn with_long_work_client<T, F>(
     server_id: &str,
     operation_id: Option<&str>,
     operation: F,
-) -> Result<T, String>
+) -> Result<T, AppError>
 where
-    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 {
     with_cached_client(
         store,
@@ -1848,9 +1765,9 @@ pub(crate) fn with_command_client<T, F>(
     server_id: &str,
     operation_id: Option<&str>,
     operation: F,
-) -> Result<T, String>
+) -> Result<T, AppError>
 where
-    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 {
     with_cached_client(
         store,
@@ -1863,16 +1780,16 @@ where
 
 /// Берёт соединение сервера для этого назначения, проверяет, что оно живо,
 /// и выполняет на нём операцию. Отменённая операция отвечает
-/// `OPERATION_CANCELLED`, если не начала замену на сервере.
+/// `AppError::CANCELLED`, если не начала замену на сервере.
 fn with_cached_client<T, F>(
     store: &Store,
     server_id: &str,
     purpose: ConnectionUse,
     operation_id: Option<&str>,
     operation: F,
-) -> Result<T, String>
+) -> Result<T, AppError>
 where
-    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, String>,
+    F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 {
     let profile = store.get_server(server_id)?;
     let operation_handle = begin_operation(operation_id);
@@ -1924,8 +1841,7 @@ where
                     };
                     if !usable {
                         invalidate_cached(server_id, purpose, &profile_key, &client);
-                        last_error =
-                            Some("The cached SSH connection is no longer usable".to_string());
+                        last_error = Some("The cached SSH connection is no longer usable".into());
                         if attempt == 0 {
                             continue;
                         }
@@ -1939,7 +1855,7 @@ where
                 last_error = Some(error);
                 if attempt == 0
                     && last_error
-                        .as_deref()
+                        .as_ref()
                         .is_some_and(is_retryable_connection_error)
                 {
                     thread::sleep(Duration::from_millis(220));
@@ -1951,7 +1867,7 @@ where
     }
     let Some(client) = connected_client else {
         finish_operation(operation_handle);
-        return Err(last_error.unwrap_or_else(|| "SSH connection failed".to_string()));
+        return Err(last_error.unwrap_or_else(|| "SSH connection failed".into()));
     };
     let (result, connection_usable) = {
         let mut client_guard = match lock_client(
@@ -1981,7 +1897,7 @@ where
             operation_handle.as_ref().map(|handle| &handle.cancelled),
         );
         let connection_usable = result.is_ok()
-            || matches!(&result, Err(error) if error == OPERATION_CANCELLED)
+            || matches!(&result, Err(error) if error.is_cancelled())
             || client_guard.connection_is_usable();
         (result, connection_usable)
     };
@@ -2000,17 +1916,16 @@ where
 
 /// Стоит ли сразу попробовать подключиться ещё раз. Отказ во входе и негодный
 /// ключ повтором не исправить, а сервер считает неудачные входы.
-fn is_retryable_connection_error(error: &str) -> bool {
-    if let Some(failure) = ConnectionFailure::parse(error) {
-        return !failure.step.needs_user();
+fn is_retryable_connection_error(error: &AppError) -> bool {
+    match error {
+        AppError::ConnectionFailed(failure) => !failure.step.needs_user(),
+        AppError::HostKeyUnknown(_) | AppError::HostKeyMismatch(_) => false,
+        AppError::Message { message } => !message.contains(REVOKED),
+        other => !other.needs_master_password(),
     }
-    let error = error.to_ascii_lowercase();
-    !["host_key_", "master_password_", "marked as revoked"]
-        .iter()
-        .any(|message| error.contains(message))
 }
 
-pub fn cancel_operation(operation_id: &str) -> Result<(), String> {
+pub fn cancel_operation(operation_id: &str) -> Result<(), AppError> {
     let mut states = operations()
         .lock()
         .map_err(|_| "SSH operation lock was poisoned".to_string())?;
@@ -2030,7 +1945,7 @@ pub fn cancel_operation(operation_id: &str) -> Result<(), String> {
 /// Закрывает оба соединения сервера. Соединение, занятое командой, из кэша
 /// убирается, но не рвётся: команда доходит до конца, и только потом оно
 /// закрывается. Изменяющую команду нельзя обрывать на полпути.
-pub fn disconnect_server(server_id: &str) -> Result<(), String> {
+pub fn disconnect_server(server_id: &str) -> Result<(), AppError> {
     let clients = connections()
         .lock()
         .map_err(|_| "SSH connection lock was poisoned".to_string())?
@@ -2144,10 +2059,10 @@ fn prune_pending_cancellations(states: &mut HashMap<String, OperationState>) {
 /// нужен. Исключение — операция, начавшая замену на сервере (`committed`):
 /// замену уже не отменить, и вызывающий обязан узнать, чем она закончилась.
 fn settle<T>(
-    result: Result<T, String>,
+    result: Result<T, AppError>,
     committed: bool,
     cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<T, String> {
+) -> Result<T, AppError> {
     let value = result?;
     if !committed {
         ensure_not_cancelled(cancellation)?;
@@ -2166,9 +2081,9 @@ fn parse_umask(printed: &str) -> Option<u32> {
         .filter(|umask| *umask <= 0o777)
 }
 
-pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Result<(), String> {
+pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Result<(), AppError> {
     if cancellation.is_some_and(|value| value.load(Ordering::SeqCst)) {
-        Err(OPERATION_CANCELLED.to_string())
+        Err(AppError::CANCELLED)
     } else {
         Ok(())
     }
@@ -2182,7 +2097,7 @@ pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Re
 /// Спрашивают об этом до изменения, которое проверяется новым входом. Соединение
 /// могло открыться раньше, чем хранилище заперли, и тогда проверка не удалась бы
 /// уже после изменения.
-pub(crate) fn ensure_login_secrets(profile: &ServerProfile, store: &Store) -> Result<(), String> {
+pub(crate) fn ensure_login_secrets(profile: &ServerProfile, store: &Store) -> Result<(), AppError> {
     let mut visited = Vec::new();
     let mut next = Some(profile.clone());
     while let Some(profile) = next.filter(|profile| !visited.contains(&profile.id)) {
@@ -2232,7 +2147,7 @@ fn cached_client(
     purpose: ConnectionUse,
     profile: &ServerProfile,
     cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(Arc<Mutex<SshClient>>, bool), String> {
+) -> Result<(Arc<Mutex<SshClient>>, bool), AppError> {
     let key = profile_key(profile);
     if let Some(client) = connections()
         .lock()
@@ -2256,15 +2171,13 @@ fn cached_client(
 fn lock_client<'a>(
     client: &'a Arc<Mutex<SshClient>>,
     cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<std::sync::MutexGuard<'a, SshClient>, String> {
+) -> Result<std::sync::MutexGuard<'a, SshClient>, AppError> {
     loop {
         ensure_not_cancelled(cancellation)?;
         match client.try_lock() {
             Ok(client) => return Ok(client),
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(25)),
-            Err(TryLockError::Poisoned(_)) => {
-                return Err("SSH connection lock was poisoned".to_string())
-            }
+            Err(TryLockError::Poisoned(_)) => return Err("SSH connection lock was poisoned".into()),
         }
     }
 }
@@ -2282,66 +2195,12 @@ fn invalidate_cached(
     }
 }
 
-/// Служебные маркеры, которых не должно быть в тексте ошибок, собранном из
-/// вывода сервера. Иначе взломанный сервер подделал бы их в stderr любой
-/// упавшей команды и вмешался в запрос пароля или проверку ключа хоста.
-const CONTROL_MARKERS: [&str; 26] = [
-    HOST_KEY_MISMATCH,
-    HOST_KEY_UNKNOWN,
-    CONNECTION_FAILED,
-    FILE_FAILED,
-    SERVICE_FAILED,
-    CONTAINER_FAILED,
-    COMPOSE_FAILED,
-    CRON_FAILED,
-    KEY_FAILED,
-    FIREWALL_FAILED,
-    ACCOUNT_FAILED,
-    PACKAGE_FAILED,
-    TUNNEL_FAILED,
-    COMMAND_FAILED,
-    PROCESS_FAILED,
-    POWER_FAILED,
-    CLEANUP_FAILED,
-    SECURITY_FAILED,
-    TERMINAL_FAILED,
-    LOG_FAILED,
-    SERVER_FAILED,
-    CREDENTIAL_FAILED,
-    SERVER_LIST_FAILED,
-    "MASTER_PASSWORD_REQUIRED:",
-    "MASTER_PASSWORD_SETUP_REQUIRED:",
-    "MASTER_PASSWORD_INVALID:",
-];
-
-/// Убирает из текста сервера служебные пометки. Пометка отрезается сразу, как
-/// только набралась в конце результата, поэтому пометка, вложенная в другую,
-/// не собирает ту заново. Проход один: повторять замену, пока есть что убирать,
-/// нельзя — мегабайты вложенных пометок от сервера заняли бы часы.
-pub(crate) fn sanitize_remote_message(message: &str) -> String {
-    let mut sanitized = String::with_capacity(message.len());
-    for character in message.chars() {
-        sanitized.push(character);
-        // Все пометки кончаются двоеточием: остальные знаки проверять незачем.
-        if character != ':' {
-            continue;
-        }
-        if let Some(marker) = CONTROL_MARKERS
-            .iter()
-            .find(|marker| sanitized.ends_with(**marker))
-        {
-            sanitized.truncate(sanitized.len() - marker.len());
-        }
-    }
-    sanitized
-}
-
 pub fn command_error(output: &ExecOutput) -> String {
-    let message = sanitize_remote_message(output.stderr.trim());
+    let message = output.stderr.trim().to_string();
     if !message.is_empty() {
         return message;
     }
-    let stdout = sanitize_remote_message(output.stdout.trim());
+    let stdout = output.stdout.trim().to_string();
     if !stdout.is_empty() {
         return stdout;
     }
@@ -2410,7 +2269,7 @@ fn execute_posix_script_bounded(
     script: &[u8],
     max_output_bytes: usize,
     idle_timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let output = client.exec_with_input_limited_timeout(
         command,
         Some(script),
@@ -2421,11 +2280,11 @@ fn execute_posix_script_bounded(
 }
 
 /// Ошибка, если вывод скрипта больше предела: его остаток отброшен.
-fn ensure_output_fits(output: &ExecOutput, max_output_bytes: usize) -> Result<(), String> {
+fn ensure_output_fits(output: &ExecOutput, max_output_bytes: usize) -> Result<(), AppError> {
     if output.stdout.len() > max_output_bytes || output.stderr.len() > max_output_bytes {
-        return Err(format!(
-            "Remote script output exceeded the {max_output_bytes} byte limit"
-        ));
+        return Err(
+            format!("Remote script output exceeded the {max_output_bytes} byte limit").into(),
+        );
     }
     Ok(())
 }
@@ -2434,12 +2293,12 @@ fn ensure_output_fits(output: &ExecOutput, max_output_bytes: usize) -> Result<()
 pub(crate) fn validate_script_output(
     output: ExecOutput,
     max_output_bytes: usize,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     ensure_output_fits(&output, max_output_bytes)?;
     if output.exit_code == 0 {
         Ok(output.stdout)
     } else {
-        Err(command_error(&output))
+        Err(command_error(&output).into())
     }
 }
 
@@ -2452,7 +2311,7 @@ pub fn quote_shell(value: &str) -> String {
 /// только те, из которых systemd сам составляет имена; дефис в начале
 /// запрещён, потому что systemctl и journalctl прочли бы такое имя как свой
 /// параметр.
-pub(crate) fn validate_unit_name(value: &str) -> Result<(), String> {
+pub(crate) fn validate_unit_name(value: &str) -> Result<(), AppError> {
     let allowed = |character: char| {
         character.is_ascii_alphanumeric() || matches!(character, ':' | '_' | '.' | '@' | '\\' | '-')
     };
@@ -2461,7 +2320,7 @@ pub(crate) fn validate_unit_name(value: &str) -> Result<(), String> {
         || value.starts_with('-')
         || !value.chars().all(allowed)
     {
-        return Err("Invalid systemd service name".to_string());
+        return Err("Invalid systemd service name".into());
     }
     Ok(())
 }
@@ -2484,7 +2343,7 @@ const MAX_CAPABILITIES_OUTPUT_BYTES: usize = 16 * 1024;
 /// сервер не спрашивается. Ничего на сервере не меняет. Код выхода пробы
 /// подключению не мешает: чего она не выяснила, то считается отсутствующим, а
 /// терминал нужен и на сервере с испорченным окружением.
-pub fn detect_capabilities(client: &mut SshClient) -> Result<ServerCapabilities, String> {
+pub fn detect_capabilities(client: &mut SshClient) -> Result<ServerCapabilities, AppError> {
     if let Some(capabilities) = client.capabilities.as_ref() {
         return Ok(capabilities.clone());
     }
@@ -2560,6 +2419,7 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// О паузе сказано, только если вход недавно отклоняли и соединение закрыто:
     /// несовпавшие алгоритмы и молчание с ней не связаны.
@@ -2694,10 +2554,17 @@ mod tests {
             key_path: Some("~/.ssh/work".to_string()),
             ..failing_profile("gate")
         };
-        let error =
-            ConnectionFailure::rejected(&profile, Some(&[LoginKind::Password]), false, "no")
-                .into_error();
-        let login = ConnectionFailure::parse(&error).unwrap().login.unwrap();
+        let error = AppError::from(ConnectionFailure::rejected(
+            &profile,
+            Some(&[LoginKind::Password]),
+            false,
+            "no",
+        ));
+        let login = ConnectionFailure::of(&error)
+            .unwrap()
+            .login
+            .clone()
+            .unwrap();
         assert_eq!(
             (login.server_id.as_str(), login.username.as_str()),
             ("gate", "anna")
@@ -2724,13 +2591,13 @@ mod tests {
         // Отмена до начала замены: результат отбрасывается.
         assert_eq!(
             settle(Ok("saved"), false, Some(&cancelled)),
-            Err(OPERATION_CANCELLED.to_string())
+            Err(AppError::CANCELLED)
         );
         // Замена началась: вызывающий получает настоящий исход.
         assert_eq!(settle(Ok("saved"), true, Some(&cancelled)), Ok("saved"));
         assert_eq!(
-            settle::<&str>(Err("disk full".to_string()), true, Some(&cancelled)),
-            Err("disk full".to_string())
+            settle::<&str>(Err("disk full".into()), true, Some(&cancelled)),
+            Err(AppError::from("disk full"))
         );
         // Без отмены пометка ничего не меняет.
         assert_eq!(settle(Ok("saved"), false, Some(&running)), Ok("saved"));
@@ -2839,15 +2706,16 @@ mod tests {
     #[test]
     fn a_bastion_question_is_not_turned_into_plain_text() {
         for error in [
-            "HOST_KEY_UNKNOWN:{}",
-            "HOST_KEY_MISMATCH:{}",
-            OPERATION_CANCELLED,
+            AppError::unknown_key_of("gate"),
+            AppError::changed_key_of("gate"),
+            AppError::CANCELLED,
+            AppError::VAULT_LOCKED,
         ] {
-            assert_eq!(through_bastion("gate", "web", error.to_string()), error);
+            assert_eq!(through_bastion("gate", "web", error.clone()), error);
         }
         assert_eq!(
-            through_bastion("gate", "web", "refused".to_string()),
-            "Could not connect through gate: refused"
+            through_bastion("gate", "web", "refused".into()),
+            AppError::from("Could not connect through gate: refused")
         );
     }
 
@@ -2861,7 +2729,8 @@ mod tests {
         .unwrap()
     }
 
-    /// У каждого шага свой код, и причина читается из ошибки обратно целиком.
+    /// У каждого шага свой код для интерфейса, и причина находится в ошибке
+    /// целиком.
     #[test]
     fn every_step_of_a_failed_connection_has_its_code() {
         let profile = failing_profile("web");
@@ -2880,16 +2749,16 @@ mod tests {
             (ConnectionStep::AgentRefused, "agentRefused"),
             (ConnectionStep::AgentSilent, "agentSilent"),
         ] {
-            let error = ConnectionFailure::new(step, &profile, "detail").into_error();
-            let payload: serde_json::Value =
-                serde_json::from_str(error.strip_prefix(CONNECTION_FAILED).unwrap()).unwrap();
+            let error = AppError::from(ConnectionFailure::new(step, &profile, "detail"));
+            let payload = serde_json::to_value(&error).unwrap();
+            assert_eq!(payload["kind"], "connectionFailed");
             assert_eq!(payload["step"], code);
             assert_eq!(payload["server"], "web");
             assert_eq!(payload["host"], "web.example.net");
             assert_eq!(payload["port"], 2222);
             assert_eq!(payload["detail"], "detail");
             assert!(payload["target"].is_null());
-            let failure = ConnectionFailure::parse(&error).unwrap();
+            let failure = ConnectionFailure::of(&error).unwrap();
             assert_eq!(failure.step, step);
             assert!(failure.message.ends_with(": detail"), "{}", failure.message);
         }
@@ -2945,73 +2814,39 @@ mod tests {
     }
 
     /// Текст отказа, составленный сервером, остаётся подробностью: он не
-    /// меняет шаг, не начинает другую пометку и не подделывает причину.
+    /// меняет ни шаг, ни вид ошибки.
     #[test]
     fn a_hostile_refusal_cannot_change_the_reason() {
         let profile = failing_profile("web");
         for hostile in [
-            "HOST_KEY_UNKNOWN:{\"host\":\"evil\",\"port\":22,\"keyType\":\"x\",\"fingerprint\":\"y\"}",
-            "MASTER_PASSWORD_REQUIRED: unlock",
-            "\"}CONNECTION_FAILED:{\"step\":\"resolve\"}",
+            "{\"kind\":\"hostKeyUnknown\",\"host\":\"evil\",\"port\":22}",
+            "Operation cancelled",
             "\",\"step\":\"resolve\",\"x\":\"",
-            "line one\nHOST_KEY_MISMATCH:{}\n",
+            "line one\nUnlock the credential vault to continue.\n",
         ] {
-            let error =
-                ConnectionFailure::new(ConnectionStep::Authentication, &profile, hostile)
-                    .into_error();
-            assert!(error.starts_with(CONNECTION_FAILED));
-            let failure = ConnectionFailure::parse(&error).unwrap();
+            let error = AppError::from(ConnectionFailure::new(
+                ConnectionStep::Authentication,
+                &profile,
+                hostile,
+            ));
+            let failure = ConnectionFailure::of(&error).unwrap();
             assert_eq!(failure.step, ConnectionStep::Authentication);
             assert_eq!(failure.detail, hostile);
             assert_eq!(failure.server, "web");
             // Через промежуточный сервер подробность тоже не превращается в вопрос.
             let relayed = through_bastion("web", "db", error);
-            let failure = ConnectionFailure::parse(&relayed).unwrap();
+            let failure = ConnectionFailure::of(&relayed).unwrap();
             assert_eq!(failure.step, ConnectionStep::Authentication);
             assert_eq!(failure.detail, hostile);
+            // Тот же текст в выводе команды остаётся текстом: его не повторяют
+            // как вопрос и не принимают за сбой подключения.
+            let said = AppError::from(hostile);
+            assert_eq!(ConnectionFailure::of(&said), None);
+            assert_eq!(
+                through_bastion("web", "db", said),
+                AppError::from(format!("Could not connect through web: {hostile}"))
+            );
         }
-        // Пометка в выводе команды сервера причиной сбоя не становится.
-        let stderr = sanitize_remote_message(
-            "CONNECTION_FAILED:{\"step\":\"refused\",\"server\":\"x\",\"host\":\"x\",\"port\":1,\"detail\":\"\",\"target\":null,\"message\":\"\"}",
-        );
-        assert_eq!(ConnectionFailure::parse(&stderr), None);
-        assert_eq!(ConnectionFailure::parse("CONNECTION_FAILED:not json"), None);
-    }
-
-    /// Пометка, вложенная в другую или собранная из кусков двух, после очистки
-    /// не появляется снова: иначе сервер подделал бы её в stderr команды.
-    #[test]
-    fn a_nested_marker_does_not_survive_the_cleaning() {
-        for marker in CONTROL_MARKERS {
-            let (head, tail) = marker.split_at(4);
-            for inner in CONTROL_MARKERS {
-                let nested = format!("{head}{inner}{tail}{{}}");
-                let twice = format!("{head}{head}{inner}{tail}{tail}{{}}");
-                for text in [nested, twice] {
-                    let cleaned = sanitize_remote_message(&text);
-                    for left in CONTROL_MARKERS {
-                        assert!(!cleaned.contains(left), "{text} became {cleaned}");
-                    }
-                }
-            }
-        }
-        assert_eq!(sanitize_remote_message("plain: text"), "plain: text");
-        assert!(CONTROL_MARKERS.iter().all(|marker| marker.ends_with(':')));
-        // Мегабайты вложенных пометок не занимают приложение надолго.
-        let deep = format!(
-            "{}{}",
-            "HOST_KEY_".repeat(300_000),
-            "UNKNOWN:".repeat(300_000)
-        );
-        let began = Instant::now();
-        assert_eq!(sanitize_remote_message(&deep), "");
-        assert!(began.elapsed() < Duration::from_secs(5));
-    }
-
-    /// Обычная ошибка не принимается за сбой подключения.
-    #[test]
-    fn an_ordinary_error_is_not_a_failed_connection() {
-        assert_eq!(ConnectionFailure::parse("Could not reach x"), None);
     }
 
     /// Сбой на промежуточном сервере называет его, а не конечный, и помнит, к
@@ -3019,10 +2854,9 @@ mod tests {
     #[test]
     fn a_failure_on_a_bastion_names_the_bastion() {
         let gate = failing_profile("gate");
-        let error =
-            ConnectionFailure::new(ConnectionStep::Authentication, &gate, "denied").into_error();
+        let error = ConnectionFailure::new(ConnectionStep::Authentication, &gate, "denied").into();
         let relayed = through_bastion("gate", "middle", error);
-        let failure = ConnectionFailure::parse(&relayed).unwrap();
+        let failure = ConnectionFailure::of(&relayed).unwrap();
         assert_eq!(failure.server, "gate");
         assert_eq!(failure.host, "gate.example.net");
         assert_eq!(failure.target.as_deref(), Some("middle"));
@@ -3030,18 +2864,18 @@ mod tests {
             failure.message,
             "Could not connect through gate: Authentication was rejected by gate: denied"
         );
-        let twice = ConnectionFailure::parse(&through_bastion("middle", "web", relayed)).unwrap();
+        let relayed = through_bastion("middle", "web", relayed);
+        let twice = ConnectionFailure::of(&relayed).unwrap();
         assert_eq!(twice.server, "gate");
         assert_eq!(twice.target.as_deref(), Some("web"));
-        assert_eq!(error_text(&twice.clone().into_error()), twice.message);
-        assert_eq!(error_text("plain"), "plain");
+        assert_eq!(AppError::from(twice.clone()).to_string(), twice.message);
     }
 
     /// Отказ во входе и негодный ключ сразу повторно не пробуются.
     #[test]
     fn a_rejected_login_is_not_tried_again() {
         let profile = failing_profile("web");
-        let error = |step| ConnectionFailure::new(step, &profile, "x").into_error();
+        let error = |step| AppError::from(ConnectionFailure::new(step, &profile, "x"));
         assert!(!is_retryable_connection_error(&error(
             ConnectionStep::Authentication
         )));
@@ -3065,7 +2899,18 @@ mod tests {
         ] {
             assert!(!is_retryable_connection_error(&error(step)), "{step:?}");
         }
-        assert!(is_retryable_connection_error("Could not reach web: reset"));
+        assert!(is_retryable_connection_error(
+            &"Could not reach web: reset".into()
+        ));
+        // Вопрос пользователю и отозванный ключ повтор не исправит.
+        for decided in [
+            AppError::unknown_key_of("web"),
+            AppError::changed_key_of("web"),
+            AppError::VAULT_LOCKED,
+            AppError::from(format!("The host key of web {REVOKED}")),
+        ] {
+            assert!(!is_retryable_connection_error(&decided), "{decided}");
+        }
     }
 
     /// Профиль с входом через этого агента.
@@ -3097,7 +2942,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let agent = ssh_agent::tests::FakeAgent::with_key(&ssh_agent::tests::blob("ssh-rsa"), None);
         let temp = TempStore::new();
-        let step = |error: &str| ConnectionFailure::parse(error).expect(error).step;
+        let step = |error: &AppError| {
+            ConnectionFailure::of(error)
+                .unwrap_or_else(|| panic!("{error}"))
+                .step
+        };
 
         let other = save(
             &temp.store,
@@ -3108,7 +2957,7 @@ mod tests {
             .unwrap();
         assert_eq!(step(&error), ConnectionStep::AgentKeyMissing);
         assert!(
-            error.contains("SHA256:") && error.contains("work"),
+            error.to_string().contains("SHA256:") && error.to_string().contains("work"),
             "{error}"
         );
         assert!(listener.accept().is_err());
@@ -3228,6 +3077,7 @@ pub(crate) mod live_tests {
     use super::*;
     use crate::known_hosts::tests::{key, line};
     use crate::remote_write::live_tests::firewall_server_turn;
+    use serde_json::json;
 
     /// Порт сервера, у которого есть ключи всех типов.
     const PLAIN: u16 = 2221;
@@ -3457,7 +3307,7 @@ pub(crate) mod live_tests {
         }
 
         /// Подключается со входом; возвращает текст ошибки.
-        fn connect(&self, profile: &ServerProfile) -> Result<(), String> {
+        fn connect(&self, profile: &ServerProfile) -> Result<(), AppError> {
             SshClient::connect_with_cancellation(profile, None, &self.store).map(|_| ())
         }
 
@@ -3499,13 +3349,25 @@ pub(crate) mod live_tests {
         }
     }
 
-    /// Отпечаток из вопроса о новом или изменившемся ключе.
-    fn asked(error: &str, marker: &str) -> serde_json::Value {
-        serde_json::from_str(error.strip_prefix(marker).expect(error)).unwrap()
+    /// Вопрос о ключе сервера, встреченного впервые; тест падает на любой
+    /// другой ошибке.
+    fn unknown(error: AppError) -> UnknownHostKey {
+        match error {
+            AppError::HostKeyUnknown(key) => *key,
+            other => panic!("{other}"),
+        }
+    }
+
+    /// Вопрос об изменившемся ключе; тест падает на любой другой ошибке.
+    fn changed(error: AppError) -> ChangedHostKey {
+        match error {
+            AppError::HostKeyMismatch(key) => *key,
+            other => panic!("{other}"),
+        }
     }
 
     /// Порт, с которого пришло соединение: по нему соединения отличают друг от друга.
-    fn source_port(client: &mut SshClient) -> Result<String, String> {
+    fn source_port(client: &mut SshClient) -> Result<String, AppError> {
         let printed = client.exec_ok("echo \"$SSH_CONNECTION\"")?;
         Ok(printed
             .split_whitespace()
@@ -3612,11 +3474,11 @@ pub(crate) mod live_tests {
 
         live.write(&[ed25519.clone(), format!("@revoked {ed25519}")]);
         let error = live.connect(&server).unwrap_err();
-        assert!(error.contains("marked as revoked"), "{error}");
+        assert!(error.to_string().contains("marked as revoked"), "{error}");
         live.write(&[other("127.0.0.1")]);
-        asked(&live.connect(&server).unwrap_err(), HOST_KEY_UNKNOWN);
+        unknown(live.connect(&server).unwrap_err());
         live.write(&[other(&own)]);
-        asked(&live.connect(&server).unwrap_err(), HOST_KEY_MISMATCH);
+        changed(live.connect(&server).unwrap_err());
     }
 
     /// Полный круг: вопрос, согласие, вход, смена ключа, предупреждение,
@@ -3626,8 +3488,8 @@ pub(crate) mod live_tests {
     fn live_a_host_key_is_accepted_and_replaced() {
         let live = Live::new();
         let server = live.server(PLAIN, None);
-        let question = asked(&live.connect(&server).unwrap_err(), HOST_KEY_UNKNOWN);
-        let shown = question["fingerprint"].as_str().unwrap();
+        let question = unknown(live.connect(&server).unwrap_err());
+        let shown = question.fingerprint.as_str();
         assert!(accept_host_key(&live.store, &server.id, "127.0.0.1", PLAIN, "SHA256:x").is_err());
         assert!(!live.known_hosts.exists());
         accept_host_key(&live.store, &server.id, "127.0.0.1", PLAIN, shown).unwrap();
@@ -3639,12 +3501,12 @@ pub(crate) mod live_tests {
             neighbour.clone(),
             line(&format!("[127.0.0.1]:{PLAIN}"), &old),
         ]);
-        let question = asked(&live.connect(&server).unwrap_err(), HOST_KEY_MISMATCH);
+        let question = changed(live.connect(&server).unwrap_err());
         assert_eq!(
-            question["oldFingerprints"],
-            json!([format!("ecdsa-sha2-nistp256 {}", fingerprint(&old))])
+            question.old_fingerprints,
+            [format!("ecdsa-sha2-nistp256 {}", fingerprint(&old))]
         );
-        let shown = question["newFingerprint"].as_str().unwrap();
+        let shown = question.new_fingerprint.as_str();
         replace_host_key(&live.store, &server.id, "127.0.0.1", PLAIN, shown).unwrap();
         assert_eq!(live.connect(&server), Ok(()));
         let text = std::fs::read_to_string(&live.known_hosts).unwrap();
@@ -3684,9 +3546,9 @@ pub(crate) mod live_tests {
         std::fs::remove_file(&live.known_hosts).unwrap();
         let target = live.server(22, Some(&gate.id));
         for port in [WITH_CERTIFICATE, 22] {
-            let question = asked(&live.connect(&target).unwrap_err(), HOST_KEY_UNKNOWN);
-            assert_eq!(question["port"], port);
-            let shown = question["fingerprint"].as_str().unwrap();
+            let question = unknown(live.connect(&target).unwrap_err());
+            assert_eq!(question.port, port);
+            let shown = question.fingerprint.as_str();
             accept_host_key(&live.store, &target.id, "127.0.0.1", port, shown).unwrap();
         }
         assert_eq!(live.connect(&target), Ok(()));
@@ -3695,8 +3557,8 @@ pub(crate) mod live_tests {
         // первый, и согласие относится к нему, а не к цели.
         std::fs::remove_file(&live.known_hosts).unwrap();
         let twin = live.server(WITH_CERTIFICATE, Some(&gate.id));
-        let question = asked(&live.connect(&twin).unwrap_err(), HOST_KEY_UNKNOWN);
-        let shown = question["fingerprint"].as_str().unwrap();
+        let question = unknown(live.connect(&twin).unwrap_err());
+        let shown = question.fingerprint.as_str();
         accept_host_key(&live.store, &twin.id, "127.0.0.1", WITH_CERTIFICATE, shown).unwrap();
         assert_eq!(live.connect(&gate), Ok(()));
     }
@@ -3706,7 +3568,9 @@ pub(crate) mod live_tests {
         let profile =
             crate::storage::tests::save(&live.store, &crate::storage::tests::server(draft));
         let error = live.connect(&profile).unwrap_err();
-        ConnectionFailure::parse(&error).unwrap_or_else(|| panic!("no reason in: {error}"))
+        ConnectionFailure::of(&error)
+            .cloned()
+            .unwrap_or_else(|| panic!("no reason in: {error}"))
     }
 
     /// Настоящие сбои подключения получают свои шаги: закрытый порт, неверный
@@ -3751,7 +3615,7 @@ pub(crate) mod live_tests {
             })),
         );
         let error = with_client(&live.store, &wrong.id, None, |_, _| Ok(())).unwrap_err();
-        let rejected = ConnectionFailure::parse(&error).expect(&error);
+        let rejected = ConnectionFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
         assert_eq!(rejected.step, ConnectionStep::Authentication);
         assert_eq!(rejected.server, "wrong password");
         assert!(!rejected.detail.is_empty());
@@ -3826,7 +3690,9 @@ pub(crate) mod live_tests {
         root.exec_ok("kill $(cat /run/sbx-strict.pid)").unwrap();
         assert_eq!(before, Ok(()));
         assert_eq!(first.step, ConnectionStep::Authentication);
-        let failure = ConnectionFailure::parse(&paused.unwrap_err()).unwrap();
+        let failure = ConnectionFailure::of(&paused.unwrap_err())
+            .cloned()
+            .unwrap();
         assert_eq!(failure.step, ConnectionStep::Penalized, "{failure:?}");
     }
 
@@ -3987,7 +3853,9 @@ pub(crate) mod live_tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        ConnectionFailure::parse(&error).expect(&error).step
+        ConnectionFailure::of(&error)
+            .unwrap_or_else(|| panic!("{error}"))
+            .step
     }
 
     /// Связь, пропавшая во время входа, — не отказ сервера: пароль и ключ

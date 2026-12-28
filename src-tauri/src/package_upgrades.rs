@@ -8,7 +8,6 @@
 //! `apt-cache policy`.
 
 use crate::models::{PackageManager, SecurityAnswer, SecurityUpdates, WaitingFix};
-use crate::ssh::sanitize_remote_message;
 use std::collections::{HashMap, HashSet};
 
 /// Чтение обновлений; стоит после `package_common.sh`. Его проверяют сценарии в
@@ -165,7 +164,7 @@ pub(crate) fn read(parts: &HashMap<&str, Vec<&str>>, manager: PackageManager) ->
     Upgrades {
         list,
         read,
-        detail: sanitize_remote_message(detail.trim()),
+        detail: detail.trim().to_string(),
         lists_updated_at: lines("lists").first().and_then(|time| time.parse().ok()),
         held: lines("held").iter().map(ToString::to_string).collect(),
     }

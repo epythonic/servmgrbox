@@ -6,8 +6,9 @@
 
 use crate::server_files::UNSUPPORTED_NAME;
 use crate::server_path::ServerPath;
-use crate::ssh::{FILE_FAILED, OPERATION_CANCELLED};
-use serde::{Deserialize, Serialize};
+use crate::AppError;
+
+use serde::Serialize;
 use ssh2::ErrorCode;
 
 /// Ответ SFTP «нет такого файла».
@@ -18,7 +19,7 @@ const SFTP_PERMISSION_DENIED: i32 = 3;
 const SFTP_NO_SUCH_PATH: i32 = 10;
 
 /// Почему действие с файлом не выполнено.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum FileReason {
     NotFound,
@@ -48,7 +49,7 @@ pub(crate) enum FileReason {
 
 /// Отказ в действии с файлом. Интерфейс называет причину по `reason`, а
 /// `detail` показывает рядом без перевода.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FileFailure {
     pub reason: FileReason,
@@ -86,27 +87,14 @@ impl FileFailure {
         Self::with_detail(sftp_reason(error.code()), path, error.message())
     }
 
-    /// Отказ из строковой ошибки нижних слоёв. Отмена остаётся отменой,
-    /// готовый отказ — собой, всё остальное становится причиной без кода.
-    pub(crate) fn from_error(error: String, path: &ServerPath) -> Self {
-        if error == OPERATION_CANCELLED {
-            return Self::new(FileReason::Cancelled, path);
+    /// Отказ из ошибки нижних слоёв. Отмена остаётся отменой, готовый отказ —
+    /// собой, всё остальное становится причиной без кода.
+    pub(crate) fn from_error(error: AppError, path: &ServerPath) -> Self {
+        match error {
+            AppError::Cancelled { .. } => Self::new(FileReason::Cancelled, path),
+            AppError::FileFailed(failure) => *failure,
+            other => Self::with_detail(FileReason::Other, path, other),
         }
-        Self::parse(&error).unwrap_or_else(|| Self::with_detail(FileReason::Other, path, error))
-    }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    /// Подробность и путь лежат внутри JSON, поэтому их текст не может ни
-    /// начать другую пометку, ни сменить причину.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{FILE_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(FILE_FAILED)?).ok()
     }
 }
 
@@ -124,6 +112,7 @@ fn sftp_reason(code: ErrorCode) -> FileReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Причина зависит только от кода ответа.
     #[test]
@@ -144,20 +133,17 @@ mod tests {
     /// причину не меняют.
     #[test]
     fn hostile_text_does_not_change_the_reason() {
-        let hostile = "FILE_FAILED:{\"reason\":\"exists\",\"path\":\"/x\",\"detail\":\"\"}";
+        let hostile = "{\"kind\":\"fileFailed\",\"reason\":\"exists\",\"path\":\"/x\"}";
         let failure = FileFailure::with_detail(
             FileReason::PermissionDenied,
             &ServerPath::new(&format!("/srv/{hostile}")),
             hostile,
         );
-        let parsed = FileFailure::parse(&failure.clone().into_error()).unwrap();
-        assert_eq!(parsed, failure);
-        assert_eq!(parsed.reason, FileReason::PermissionDenied);
-        // Пометка в середине чужой ошибки отказом не считается.
-        assert_eq!(
-            FileFailure::parse(&format!("Could not list: {hostile}")),
-            None
-        );
+        let error = AppError::from(failure.clone());
+        assert_eq!(FileFailure::of(&error), Some(&failure));
+        assert_eq!(failure.reason, FileReason::PermissionDenied);
+        // Тот же текст сам по себе отказом не считается.
+        assert_eq!(FileFailure::of(&hostile.into()), None);
     }
 
     /// Отмена и готовый отказ не превращаются в причину без кода.
@@ -165,15 +151,12 @@ mod tests {
     fn lower_layer_errors_keep_their_meaning() {
         let path = &ServerPath::new("/srv/a");
         assert_eq!(
-            FileFailure::from_error(OPERATION_CANCELLED.to_string(), path).reason,
+            FileFailure::from_error(AppError::CANCELLED, path).reason,
             FileReason::Cancelled
         );
         let ready = FileFailure::new(FileReason::Exists, &ServerPath::new("/srv/b"));
-        assert_eq!(
-            FileFailure::from_error(ready.clone().into_error(), path),
-            ready
-        );
-        let other = FileFailure::from_error("disk on fire".to_string(), path);
+        assert_eq!(FileFailure::from_error(ready.clone().into(), path), ready);
+        let other = FileFailure::from_error("disk on fire".into(), path);
         assert_eq!(
             (other.reason, other.detail.as_str()),
             (FileReason::Other, "disk on fire")

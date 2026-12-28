@@ -6,6 +6,7 @@
 //! задаётся вопрос, на который он обязан ответить.
 
 use crate::models::SessionEnd;
+use crate::AppError;
 use ssh2::{Channel, ErrorCode};
 use std::io::{ErrorKind, Read};
 use std::thread;
@@ -110,7 +111,7 @@ impl Liveness {
     /// запущена: менять что-либо поздно, и сервер отказывает. Отказ — тоже
     /// ответ. Другого запроса с ответом, который ничего не меняет и не занимает
     /// ещё один канал, libssh2 не умеет.
-    pub(crate) fn check(&mut self, channel: &mut Channel) -> Result<(), String> {
+    pub(crate) fn check(&mut self, channel: &mut Channel) -> Result<(), AppError> {
         let asked_at = match self.asked_at {
             Some(asked_at) => asked_at,
             None if self.heard_at.elapsed() < QUIET_LIMIT => return Ok(()),
@@ -121,7 +122,7 @@ impl Liveness {
                 if asked_at.elapsed() < ANSWER_LIMIT {
                     return Ok(());
                 }
-                Err("The server stopped answering".to_string())
+                Err("The server stopped answering".into())
             }
             // Канал отказал в переменной: сервер на месте.
             Ok(()) => {
@@ -132,7 +133,7 @@ impl Liveness {
                 self.answered();
                 Ok(())
             }
-            Err(error) => Err(error.message().to_string()),
+            Err(error) => Err(error.message().to_string().into()),
         }
     }
 

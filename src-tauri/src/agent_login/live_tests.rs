@@ -5,14 +5,14 @@
 //! Входы, которые должны сорваться, идут на Debian: его OpenSSH ещё не закрывает
 //! адрес за неудачи (`PerSourcePenalties`), а Alpine закрывает.
 
+use crate::app_error::Refusal;
 use crate::models::{FirewallRuleResult, NewFirewallRule, RuleEffect, RuleProtocol};
 use crate::models::{ServerDraft, ServerProfile};
 use crate::ssh::live_tests::Live;
-use crate::ssh::{
-    quote_shell, with_client, ConnectionFailure, ConnectionStep, SshClient, OPERATION_CANCELLED,
-};
+use crate::ssh::{quote_shell, with_client, ConnectionFailure, ConnectionStep, SshClient};
 use crate::ssh_agent::tests::{list_answer, signature_answer, FakeAgent};
 use crate::ssh_agent::{public_line, put, take, AgentKey};
+use crate::AppError;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::json;
 use std::path::PathBuf;
@@ -226,8 +226,8 @@ fn failed(live: &Live, profile: &ServerProfile) -> (ConnectionStep, String) {
     let error = SshClient::connect_with_cancellation(profile, None, &live.store)
         .err()
         .expect("the login was expected to fail");
-    let failure = ConnectionFailure::parse(&error).expect(&error);
-    (failure.step, failure.detail)
+    let failure = ConnectionFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
+    (failure.step, failure.detail.clone())
 }
 
 /// Настоящий агент подписывает вход каждым видом ключа, а хранилище паролей при
@@ -267,7 +267,7 @@ fn live_a_refusal_of_the_agent_is_not_a_rejected_login() {
     agent.set(REFUSE);
     let refused = with_client(&live.store, &profile.id, None, |_, _| Ok(())).unwrap_err();
     assert_eq!(
-        ConnectionFailure::parse(&refused).unwrap().step,
+        ConnectionFailure::of(&refused).unwrap().step,
         ConnectionStep::AgentRefused
     );
     assert_eq!(agent.fake.signatures_asked(), 1);
@@ -314,10 +314,7 @@ fn live_waiting_for_the_agent_can_be_cancelled() {
     assert!(!waiting.is_finished());
     token.store(true, Ordering::Relaxed);
     let cancelled = Instant::now();
-    assert_eq!(
-        waiting.join().unwrap(),
-        Err(OPERATION_CANCELLED.to_string())
-    );
+    assert_eq!(waiting.join().unwrap(), Err(AppError::CANCELLED));
     assert!(cancelled.elapsed() < Duration::from_secs(2));
 }
 
@@ -334,7 +331,7 @@ fn live_a_check_waits_less_for_the_agent() {
     let started = Instant::now();
     let error = open.connect_again(&profile, &live.store).err().unwrap();
     assert_eq!(
-        ConnectionFailure::parse(&error).unwrap().step,
+        ConnectionFailure::of(&error).unwrap().step,
         ConnectionStep::AgentSilent
     );
     let waited = started.elapsed();
@@ -371,7 +368,7 @@ fn live_a_jump_host_is_entered_with_the_agent() {
     let error = SshClient::connect_with_cancellation(&inner, None, &live.store)
         .err()
         .unwrap();
-    let failure = ConnectionFailure::parse(&error).unwrap();
+    let failure = ConnectionFailure::of(&error).unwrap();
     assert_eq!(failure.step, ConnectionStep::AgentKeyMissing);
     assert_eq!(failure.server, gate.name);
     assert_eq!(failure.target.as_deref(), Some("inner"));
@@ -410,7 +407,9 @@ fn live_a_firewall_change_needs_the_agent() {
     agent.set(LOCKED);
     let locked = change(RuleEffect::Deny, 8082).unwrap_err();
     assert_eq!(
-        ConnectionFailure::parse(&locked).expect(&locked).step,
+        ConnectionFailure::of(&locked)
+            .unwrap_or_else(|| panic!("{locked}"))
+            .step,
         ConnectionStep::AgentKeyMissing
     );
     agent.set(REFUSE);

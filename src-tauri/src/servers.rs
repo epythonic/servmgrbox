@@ -16,6 +16,7 @@ use crate::server_summaries;
 use crate::ssh;
 use crate::ssh_agent;
 use crate::storage::{server_by_id, server_list, Store};
+use crate::AppError;
 use chrono::{Local, NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
@@ -28,8 +29,8 @@ const NOTES_LIMIT: usize = 100_000;
 const CARD_LIMIT: usize = 500;
 
 /// Отказ базы: в списке осталось то, что было.
-pub(crate) fn not_written(error: rusqlite::Error) -> String {
-    ServerFailure::new(ServerReason::NotWritten, error).into_error()
+pub(crate) fn not_written(error: rusqlite::Error) -> AppError {
+    ServerFailure::new(ServerReason::NotWritten, error).into()
 }
 
 /// Текст поля без пробелов по краям; пустой — отказ.
@@ -251,33 +252,31 @@ fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite::Result<()
 
 /// Какие серверы останутся без соединений, если сохранить этот черновик. Ничего
 /// не меняет; черновик с ошибкой отклоняется так же, как при сохранении.
-pub(crate) fn save_effect(store: &Store, draft: &ServerDraft) -> Result<Vec<String>, String> {
+pub(crate) fn save_effect(store: &Store, draft: &ServerDraft) -> Result<Vec<String>, AppError> {
     let servers = store.list_servers()?;
-    let next =
-        check(draft, &servers, Local::now().date_naive()).map_err(ServerFailure::into_error)?;
+    let next = check(draft, &servers, Local::now().date_naive())?;
     Ok(affected(draft, &next, &servers))
 }
 
 /// Какие серверы останутся без соединений, если удалить этот.
-pub(crate) fn delete_effect(store: &Store, server_id: &str) -> Result<Vec<String>, String> {
+pub(crate) fn delete_effect(store: &Store, server_id: &str) -> Result<Vec<String>, AppError> {
     Ok(routed_through(&store.list_servers()?, server_id))
 }
 
 /// Сохраняет сервер вместе с секретами или не меняет ничего. Повтор нового
 /// сервера с тем же идентификатором второго не создаёт.
-pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResult, String> {
+pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResult, AppError> {
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(not_written)?;
     let servers = server_list(&transaction)?;
-    let next =
-        check(draft, &servers, Local::now().date_naive()).map_err(ServerFailure::into_error)?;
+    let next = check(draft, &servers, Local::now().date_naive())?;
     write(&transaction, &next).map_err(not_written)?;
     forget(&transaction, &moved(&next, &servers)).map_err(not_written)?;
     // Данные для входа другие, и прежний отказ сервера о них ничего не говорит.
     let invalidated_server_ids = affected(draft, &next, &servers);
     visits::forget(&transaction, &invalidated_server_ids).map_err(not_written)?;
     let server = server_by_id(&transaction, &next.id)?
-        .ok_or_else(|| ServerFailure::new(ServerReason::Gone, "").into_error())?;
+        .ok_or_else(|| AppError::from(ServerFailure::new(ServerReason::Gone, "")))?;
 
     let source = match &draft.secrets_from {
         Some(source) if draft.is_new => source,
@@ -366,7 +365,7 @@ pub(crate) fn write(connection: &Connection, server: &ServerProfile) -> rusqlite
 /// Удаляет сервер. Мастер-пароль не нужен: при запертом хранилище секреты сотрёт
 /// следующее отпирание. Те, кто ходил через этот сервер, станут подключаться
 /// напрямую, и собранное о них больше не верно.
-pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResult, String> {
+pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResult, AppError> {
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(not_written)?;
     let invalidated_server_ids = routed_through(&server_list(&transaction)?, server_id);
@@ -385,13 +384,14 @@ pub(crate) fn delete(store: &Store, server_id: &str) -> Result<ServerDeleteResul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::credentials::SecretKind;
     use crate::storage::tests::{draft, server, TempStore};
     use serde_json::json;
 
     /// Поле и причина отказа.
-    fn refusal(error: &str) -> Option<(ServerReason, Option<ServerField>)> {
-        ServerFailure::parse(error).map(|failure| (failure.reason, failure.field))
+    fn refusal(error: &AppError) -> Option<(ServerReason, Option<ServerField>)> {
+        ServerFailure::of(error).map(|failure| (failure.reason, failure.field))
     }
 
     /// Каждое негодное поле названо, а в базу ничего не попадает.
@@ -577,14 +577,15 @@ mod tests {
         let draft = server(json!({
             "name": "web", "host": "web", "username": "root", "port": 22, "password": "login",
         }));
-        assert!(save(&temp.store, &draft)
-            .unwrap_err()
-            .starts_with("MASTER_PASSWORD_SETUP_REQUIRED:"));
+        assert_eq!(
+            save(&temp.store, &draft).unwrap_err(),
+            AppError::VAULT_MISSING
+        );
         temp.store.unlock_credentials("correct horse").unwrap();
         // На месте файла хранилища папка: переименовать на неё новый файл нельзя.
         let vault = temp.vault_path();
         std::fs::create_dir(&vault).unwrap();
-        assert!(crate::credential_failure::CredentialFailure::parse(
+        assert!(crate::credential_failure::CredentialFailure::of(
             &save(&temp.store, &draft).unwrap_err()
         )
         .is_some());

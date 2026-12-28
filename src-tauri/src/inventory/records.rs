@@ -9,6 +9,7 @@ use crate::models::{
     SummaryAddress,
 };
 use crate::storage::Store;
+use crate::AppError;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 /// Итог чтения одной части.
@@ -66,10 +67,10 @@ fn word_to<T: serde::de::DeserializeOwned>(word: &str) -> Option<T> {
 }
 
 /// Слово для базы: то же, под которым код знает интерфейс.
-fn word_of(code: impl serde::Serialize) -> Result<String, String> {
+fn word_of(code: impl serde::Serialize) -> Result<String, AppError> {
     match serde_json::to_value(code) {
         Ok(serde_json::Value::String(word)) => Ok(word),
-        _ => Err("Could not name a part of the inventory".to_string()),
+        _ => Err("Could not name a part of the inventory".into()),
     }
 }
 
@@ -79,7 +80,7 @@ fn broken(error: rusqlite::Error) -> String {
 }
 
 /// Опись всех серверов, у которых она есть.
-pub(crate) fn list(store: &Store) -> Result<Vec<InventoryRecord>, String> {
+pub(crate) fn list(store: &Store) -> Result<Vec<InventoryRecord>, AppError> {
     let connection = store.connection()?;
     let mut statement = connection
         .prepare(&format!(
@@ -90,7 +91,7 @@ pub(crate) fn list(store: &Store) -> Result<Vec<InventoryRecord>, String> {
         .query_map([], from_row)
         .and_then(|rows| rows.filter_map(Result::transpose).collect())
         .map_err(broken);
-    rows
+    rows.map_err(AppError::from)
 }
 
 /// Путь к серверу: его адрес и адреса промежуточных серверов по порядку. Сменился
@@ -99,7 +100,7 @@ pub(crate) fn list(store: &Store) -> Result<Vec<InventoryRecord>, String> {
 pub(super) fn route(
     connection: &Connection,
     server_id: &str,
-) -> Result<Vec<SummaryAddress>, String> {
+) -> Result<Vec<SummaryAddress>, AppError> {
     let mut route: Vec<SummaryAddress> = Vec::new();
     let mut next = Some(server_id.to_string());
     // Кольцо из промежуточных серверов не сохраняется, но и не должно нас завесить.
@@ -164,7 +165,7 @@ pub(super) fn save(
     as_root: bool,
     reading: Reading,
     now: i64,
-) -> Result<Option<InventoryRecord>, String> {
+) -> Result<Option<InventoryRecord>, AppError> {
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(broken)?;
     if from.is_empty() || route(&transaction, server_id)? != from {

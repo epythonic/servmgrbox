@@ -4,9 +4,11 @@
 use super::host::Host;
 use super::state::{current, latest};
 use super::Provider;
+use crate::app_error::Refusal;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::models::{Firewall, FirewallActionResult, FirewallEnablePlan, RuleAction};
-use crate::ssh::{error_text, ConnectionFailure, ExecOutput};
+use crate::ssh::{ConnectionFailure, ExecOutput};
+use crate::AppError;
 use std::time::{Duration, Instant};
 
 /// Скрипт включения с откатом; тот же файл проверяют сценарии в
@@ -48,7 +50,7 @@ pub(super) fn valid_rollback_dir(path: &str) -> bool {
 
 /// Строит план включения: порт SSH и правило, которого не хватает. На
 /// сервере ничего не меняет.
-pub(super) fn plan(host: &mut dyn Host) -> Result<(Provider, FirewallEnablePlan), String> {
+pub(super) fn plan(host: &mut dyn Host) -> Result<(Provider, FirewallEnablePlan), AppError> {
     let (firewall, plan) = prepare(host)?;
     Ok((firewall.provider, plan))
 }
@@ -62,7 +64,7 @@ pub(super) fn limits_ssh(firewall: &Firewall) -> bool {
 }
 
 /// Читает состояние и строит по нему план включения.
-fn prepare(host: &mut dyn Host) -> Result<(Firewall, FirewallEnablePlan), String> {
+fn prepare(host: &mut dyn Host) -> Result<(Firewall, FirewallEnablePlan), AppError> {
     // Состояние читается тем же путём, что и для экрана: правило для порта
     // SSH в плане и в списке — одно и то же. Если его не прочитать,
     // включение не начинается: иначе пришлось бы добавлять правило вслепую.
@@ -87,7 +89,7 @@ fn prepare(host: &mut dyn Host) -> Result<(Firewall, FirewallEnablePlan), String
 pub(super) fn enable(
     host: &mut dyn Host,
     expected_ssh_port: Option<u16>,
-) -> Result<FirewallActionResult, String> {
+) -> Result<FirewallActionResult, AppError> {
     // План строится заново: между показом и подтверждением правила и само
     // соединение могли измениться.
     let (firewall, plan) = prepare(host)?;
@@ -98,7 +100,7 @@ pub(super) fn enable(
             plan.ssh_port.to_string(),
             &format!("the plan named port {expected}"),
         )
-        .into_error());
+        .into());
     }
     host.ensure_can_enter()?;
     let port = plan.ssh_port.to_string();
@@ -111,7 +113,7 @@ pub(super) fn enable(
         // неизвестно; если включился, откат взведён.
         Err(error) => {
             return Ok(FirewallActionResult::Unverified {
-                reason: error,
+                reason: error.to_string(),
                 rollback_seconds: ROLLBACK_SECONDS,
             });
         }
@@ -146,13 +148,11 @@ pub(super) fn enable(
                 rollback_seconds: ROLLBACK_SECONDS,
             }),
         },
-        12 | 16 => {
-            Err(FirewallFailure::about(FirewallReason::Rejected, "", &output.stderr).into_error())
-        }
+        12 | 16 => Err(FirewallFailure::about(FirewallReason::Rejected, "", &output.stderr).into()),
         // Так завершаются sudo и оболочка, когда скрипт не запустился; сам
         // скрипт этих кодов не возвращает.
         1 | 126 | 127 => {
-            Err(FirewallFailure::about(FirewallReason::NotStarted, "", &output.stderr).into_error())
+            Err(FirewallFailure::about(FirewallReason::NotStarted, "", &output.stderr).into())
         }
         status => Ok(FirewallActionResult::Unverified {
             reason: format!("The enabling script stopped with status {status}"),
@@ -164,7 +164,7 @@ pub(super) fn enable(
 /// Выключает файрвол сейчас и при загрузке. Доступ по SSH от этого не
 /// страдает, поэтому отката нет; состояние перед командой читается, чтобы
 /// знать, какой файрвол выключать.
-pub(super) fn disable(host: &mut dyn Host) -> Result<FirewallActionResult, String> {
+pub(super) fn disable(host: &mut dyn Host) -> Result<FirewallActionResult, AppError> {
     let firewall = latest(host)?;
     host.begin_commit();
     let output = host.run(firewall.provider.disable_command())?;
@@ -174,7 +174,7 @@ pub(super) fn disable(host: &mut dyn Host) -> Result<FirewallActionResult, Strin
             "",
             &format!("{}\n{}", output.stderr, output.stdout),
         )
-        .into_error());
+        .into());
     }
     Ok(FirewallActionResult::Done)
 }
@@ -197,7 +197,7 @@ pub(super) enum Verdict {
 /// Подтверждает изменение новым соединением. Если сервер помнил такое и до
 /// изменения (код 14), оно ничего не доказывает, и сразу открывается другое:
 /// использованную запись ядро уже забыло.
-fn confirm(host: &mut dyn Host, dir: &str, started: Instant) -> Result<ExecOutput, String> {
+fn confirm(host: &mut dyn Host, dir: &str, started: Instant) -> Result<ExecOutput, AppError> {
     let mut output = host.confirm_anew(dir)?;
     for _ in 1..KNOWN_TRIES {
         let late = host.now().duration_since(started) >= VERIFY_BUDGET;
@@ -257,9 +257,9 @@ pub(super) fn verify(host: &mut dyn Host, dir: &str, limited: bool) -> Verdict {
             }
             // Причина уходит в отчёт текстом, без пометки сбоя подключения.
             Err(error) => {
-                reason = error_text(&error);
+                reason = error.to_string();
                 // Агента, который не подписал, второй раз не спрашивают.
-                if ConnectionFailure::parse(&error).is_some_and(|failure| failure.step.is_agent()) {
+                if ConnectionFailure::of(&error).is_some_and(|failure| failure.step.is_agent()) {
                     break;
                 }
             }
@@ -281,11 +281,12 @@ mod tests {
     use super::*;
     use crate::firewall::host::testing::{output, refusal, Fake};
     use crate::models::{FirewallGap, SshPortSource};
+    use crate::ssh::ConnectionStep;
 
     const DIR: &str = "/run/servmgrbox-firewall-Ab12Cd";
 
     /// Ответ скрипта «включён, откат взведён».
-    fn armed() -> Result<ExecOutput, String> {
+    fn armed() -> Result<ExecOutput, AppError> {
         Ok(output(0, &format!("armed {DIR}\n"), ""))
     }
 
@@ -449,21 +450,31 @@ mod tests {
     /// Агент не подписал вход: откат сразу, второй раз его не спрашивают.
     #[test]
     fn an_agent_that_did_not_sign_is_not_asked_again() {
-        for step in ["agentRefused", "agentSilent", "agentUnavailable"] {
+        for step in [
+            ConnectionStep::AgentRefused,
+            ConnectionStep::AgentSilent,
+            ConnectionStep::AgentUnavailable,
+        ] {
             let mut host = Fake::ufw();
             host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
-            host.entries.push_back(Err(format!(
-                "CONNECTION_FAILED:{}",
-                serde_json::json!({
-                    "step": step, "server": "web", "host": "web", "port": 22,
-                    "detail": "", "target": null, "message": "no signature",
-                })
-            )));
+            let unsigned = ConnectionFailure {
+                step,
+                server_id: "web".to_string(),
+                server: "web".to_string(),
+                host: "web".to_string(),
+                port: 22,
+                detail: String::new(),
+                target: None,
+                message: "no signature".to_string(),
+                login: None,
+                counted: false,
+            };
+            host.entries.push_back(Err(unsigned.into()));
             assert_eq!(
                 verify(&mut host, DIR, false),
                 Verdict::RolledBack("no signature".to_string())
             );
-            assert_eq!(host.calls_of("enter").len(), 1, "{step}");
+            assert_eq!(host.calls_of("enter").len(), 1, "{step:?}");
         }
     }
 
@@ -472,7 +483,7 @@ mod tests {
     fn a_later_attempt_can_still_confirm() {
         let mut host = Fake::ufw();
         host.scripts.push_back(armed());
-        host.fresh.push_back(Err("timed out".to_string()));
+        host.fresh.push_back(Err("timed out".into()));
         host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
         assert_eq!(enable(&mut host, None).unwrap(), FirewallActionResult::Done);
         assert_eq!(host.calls_of("script").len(), 1);
@@ -500,7 +511,7 @@ mod tests {
     #[test]
     fn an_attempt_starts_over_when_the_first_connection_fails() {
         let mut host = Fake::ufw();
-        host.entries.push_back(Err("timed out".to_string()));
+        host.entries.push_back(Err("timed out".into()));
         host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
         assert_eq!(verify(&mut host, DIR, false), Verdict::Kept);
         let confirm = format!("fresh confirm {DIR}");
@@ -520,7 +531,7 @@ mod tests {
 
         // После узнанных соединений порт оказался закрыт.
         let mut host = Fake::ufw();
-        host.fresh = [known(), Err("timed out".to_string())].into();
+        host.fresh = [known(), Err("timed out".into())].into();
         host.slow = Duration::from_secs(16);
         host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
         assert_eq!(
@@ -546,7 +557,7 @@ mod tests {
         let mut host = Fake::ufw();
         host.show_added = "Added user rules:\nufw limit 2222/tcp\n";
         host.scripts.push_back(armed());
-        host.fresh.push_back(Err("connection refused".to_string()));
+        host.fresh.push_back(Err("connection refused".into()));
         host.fresh.push_back(Ok(output(0, "confirmed\n", "")));
         assert_eq!(enable(&mut host, None).unwrap(), FirewallActionResult::Done);
         assert_eq!(host.calls_of("pause"), ["pause 31"]);
@@ -566,7 +577,7 @@ mod tests {
     fn enabling_is_unverified_when_the_server_cannot_be_reached_at_all() {
         let mut host = Fake::ufw();
         host.scripts.push_back(armed());
-        host.scripts.push_back(Err("connection lost".to_string()));
+        host.scripts.push_back(Err("connection lost".into()));
         let result = enable(&mut host, None).unwrap();
         assert_eq!(
             result,
@@ -630,7 +641,7 @@ mod tests {
             Ok(output(3, "", "unexpected")),
         ] {
             let mut host = Fake::ufw();
-            host.scripts.push_back(answer);
+            host.scripts.push_back(answer.map_err(AppError::from));
             let result = enable(&mut host, None).unwrap();
             assert!(
                 matches!(result, FirewallActionResult::Unverified { .. }),
@@ -672,7 +683,7 @@ mod tests {
     fn a_silent_server_is_not_asked_past_the_deadline() {
         let mut host = Fake::ufw();
         host.slow = Duration::from_secs(31);
-        host.fresh.push_back(Err("timed out".to_string()));
+        host.fresh.push_back(Err("timed out".into()));
         host.scripts.push_back(Ok(output(0, "rolled-back\n", "")));
         assert_eq!(
             verify(&mut host, DIR, false),
@@ -690,7 +701,7 @@ mod tests {
         ] {
             let mut host = Fake::ufw();
             if let Some(error) = before {
-                host.fresh.push_back(Err(error.to_string()));
+                host.fresh.push_back(Err(error.to_string().into()));
             }
             host.fresh.push_back(Ok(output(10, "", "")));
             assert_eq!(
@@ -728,7 +739,7 @@ mod tests {
             let mut host = Fake::ufw();
             host.states = [OFF.to_string(), after.to_string()].into();
             host.scripts.push_back(armed());
-            host.fresh.push_back(Err("connection lost".to_string()));
+            host.fresh.push_back(Err("connection lost".into()));
             host.fresh.push_back(Ok(output(10, "expired\n", "")));
             assert_eq!(enable(&mut host, None).unwrap(), wanted);
 
@@ -737,7 +748,7 @@ mod tests {
             host.states = [OFF.to_string(), after.to_string()].into();
             host.slow = Duration::from_secs(31);
             host.scripts.push_back(armed());
-            host.fresh.push_back(Err("connection lost".to_string()));
+            host.fresh.push_back(Err("connection lost".into()));
             host.scripts.push_back(Ok(output(11, "gone\n", "")));
             assert_eq!(enable(&mut host, None).unwrap(), wanted);
         }

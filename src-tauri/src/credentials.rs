@@ -12,6 +12,7 @@
 use crate::credential_failure::{CredentialFailure, CredentialReason};
 use crate::models::{CredentialStatus, SavedSecrets, SecretChange, SecretChanges};
 use crate::sealed_file::{derive_key, new_salt, replace_file, Format, Key, Salt};
+use crate::AppError;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -193,18 +194,17 @@ impl CredentialState {
 
     /// Ошибка, с которой ворота вопросов попросят мастер-пароль или предложат
     /// придумать его.
-    fn locked(&self) -> String {
+    fn locked(&self) -> AppError {
         if self.path.exists() {
-            "MASTER_PASSWORD_REQUIRED: Unlock the credential vault to continue.".to_string()
+            AppError::VAULT_LOCKED
         } else {
-            "MASTER_PASSWORD_SETUP_REQUIRED: Create a master password to protect saved credentials."
-                .to_string()
+            AppError::VAULT_MISSING
         }
     }
 
     /// Записывает изменённое содержимое; в памяти оно меняется только вместе с
     /// файлом.
-    fn change(&mut self, change: impl FnOnce(&mut CredentialDocument)) -> Result<(), String> {
+    fn change(&mut self, change: impl FnOnce(&mut CredentialDocument)) -> Result<(), AppError> {
         let Some(unlocked) = self.unlocked.as_mut() else {
             return Err(self.locked());
         };
@@ -226,7 +226,7 @@ impl CredentialState {
 
 impl CredentialStore {
     /// Хранилище по этому пути. Файла может ещё не быть, и он не читается.
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn open(path: &Path) -> Result<Self, AppError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("Could not create credential vault directory: {error}"))?;
@@ -294,7 +294,7 @@ impl CredentialStore {
 
     /// Открывает хранилище, а если его ещё нет, назначает мастер-пароль будущему:
     /// файл появится с первым секретом.
-    pub fn unlock(&self, password: &str) -> Result<CredentialStatus, String> {
+    pub fn unlock(&self, password: &str) -> Result<CredentialStatus, AppError> {
         let mut state = self.state();
         state.unlocked = Some(if state.path.exists() {
             read_file(&state.path, password)?
@@ -340,7 +340,7 @@ impl CredentialStore {
         &self,
         server_id: &str,
         kind: SecretKind,
-    ) -> Result<Option<Zeroizing<String>>, String> {
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
         let state = self.state();
         let Some(unlocked) = &state.unlocked else {
             return if state.path.exists() {
@@ -385,7 +385,7 @@ impl CredentialStore {
         server_id: &str,
         source: &str,
         changes: &SecretChanges,
-    ) -> Result<Option<Undo>, String> {
+    ) -> Result<Option<Undo>, AppError> {
         let mut state = self.state();
         let sets = changes
             .each()
@@ -419,7 +419,7 @@ impl CredentialStore {
     }
 
     /// Возвращает секреты, какими они были до [`Self::change`].
-    pub(crate) fn undo(&self, undo: Undo) -> Result<(), String> {
+    pub(crate) fn undo(&self, undo: Undo) -> Result<(), AppError> {
         self.state()
             .change(|document| document.put(&undo.server_id, undo.previous))
     }
@@ -443,11 +443,11 @@ impl CredentialStore {
         &self,
         current: &str,
         new: &str,
-    ) -> Result<CredentialStatus, String> {
+    ) -> Result<CredentialStatus, AppError> {
         check_new_password(new)?;
         let mut state = self.state();
         if !state.path.exists() {
-            return Err(CredentialFailure::new(CredentialReason::NotConfigured, "").into_error());
+            return Err(CredentialFailure::new(CredentialReason::NotConfigured, "").into());
         }
         let Unlocked { document, .. } = read_file(&state.path, current)?;
         let salt = new_salt();
@@ -465,11 +465,11 @@ impl CredentialStore {
     /// Удаляет хранилище со всеми секретами. Мастер-пароль не нужен: файл и так
     /// может удалить любой, кто сидит за этим компьютером, а забывший пароль
     /// остался бы без выхода.
-    pub(crate) fn reset(&self) -> Result<CredentialStatus, String> {
+    pub(crate) fn reset(&self) -> Result<CredentialStatus, AppError> {
         let mut state = self.state();
         match fs::remove_file(&state.path) {
             Err(error) if error.kind() != ErrorKind::NotFound => {
-                Err(CredentialFailure::new(CredentialReason::NotDeleted, error).into_error())
+                Err(CredentialFailure::new(CredentialReason::NotDeleted, error).into())
             }
             _ => {
                 state.unlocked = None;
@@ -480,25 +480,25 @@ impl CredentialStore {
 }
 
 /// Годится ли новый мастер-пароль.
-fn check_new_password(password: &str) -> Result<(), String> {
+fn check_new_password(password: &str) -> Result<(), AppError> {
     if password.chars().count() < MIN_MASTER_PASSWORD_LENGTH {
-        return Err(CredentialFailure::new(CredentialReason::TooShort, "").into_error());
+        return Err(CredentialFailure::new(CredentialReason::TooShort, "").into());
     }
     Ok(())
 }
 
 /// Читает и расшифровывает файл. Неверный пароль и испорченный файл шифр не
 /// различает.
-fn read_file(path: &Path, password: &str) -> Result<Unlocked, String> {
-    let bytes = fs::read(path)
-        .map_err(|error| CredentialFailure::new(CredentialReason::NotRead, error).into_error())?;
-    let unsupported = || CredentialFailure::new(CredentialReason::Unsupported, "").into_error();
+fn read_file(path: &Path, password: &str) -> Result<Unlocked, AppError> {
+    let bytes = fs::read(path).map_err(|error| {
+        AppError::from(CredentialFailure::new(CredentialReason::NotRead, error))
+    })?;
+    let unsupported = || AppError::from(CredentialFailure::new(CredentialReason::Unsupported, ""));
     let sealed = FORMAT.parse(&bytes).map_err(|_| unsupported())?;
     let key = derive_key(password, &sealed.salt)?;
-    let plaintext = FORMAT.open(&sealed, &key).ok_or_else(|| {
-        "MASTER_PASSWORD_INVALID: The master password is incorrect or the vault is damaged."
-            .to_string()
-    })?;
+    let plaintext = FORMAT
+        .open(&sealed, &key)
+        .ok_or(AppError::VAULT_PASSWORD_REJECTED)?;
     Ok(Unlocked {
         key,
         salt: sealed.salt,
@@ -513,18 +513,21 @@ fn write_file(
     key: &Key,
     salt: &Salt,
     document: &CredentialDocument,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let failure =
-        |error: String| CredentialFailure::new(CredentialReason::NotWritten, error).into_error();
+        |error: String| AppError::from(CredentialFailure::new(CredentialReason::NotWritten, error));
     let plaintext =
         Zeroizing::new(serde_json::to_vec(document).map_err(|error| failure(error.to_string()))?);
-    let bytes = FORMAT.seal(key, salt, &plaintext).map_err(failure)?;
+    let bytes = FORMAT
+        .seal(key, salt, &plaintext)
+        .map_err(|error| failure(error.to_string()))?;
     replace_file(path, &bytes, |_| Ok(())).map_err(|error| failure(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use uuid::Uuid;
 
@@ -587,8 +590,8 @@ mod tests {
     }
 
     /// Причина отказа; у просьбы о мастер-пароле её нет.
-    fn reason(error: String) -> Option<CredentialReason> {
-        CredentialFailure::parse(&error).map(|failure| failure.reason)
+    fn reason(error: AppError) -> Option<CredentialReason> {
+        CredentialFailure::of(&error).map(|failure| failure.reason)
     }
 
     /// Файл прежней версии открывается тем же паролем, а чужой пароль и чужой
@@ -598,7 +601,7 @@ mod tests {
         let vault = Vault::old();
         assert!(vault.store.saved("one").is_none());
         let error = vault.store.unlock("wrong horse").unwrap_err();
-        assert!(error.starts_with("MASTER_PASSWORD_INVALID:"));
+        assert!(matches!(error, AppError::MasterPasswordInvalid { .. }));
         assert!(!vault.store.status().unlocked);
         vault.store.unlock("correct horse").unwrap();
         assert_eq!(
@@ -636,7 +639,10 @@ mod tests {
         assert!(!vault.store.saved("new").unwrap().password);
         changes.password = set("login");
         let error = vault.store.change("new", "new", &changes).err().unwrap();
-        assert!(error.starts_with("MASTER_PASSWORD_SETUP_REQUIRED:"));
+        assert!(matches!(
+            error,
+            AppError::MasterPasswordSetupRequired { .. }
+        ));
         assert_eq!(
             reason(vault.store.unlock("short").unwrap_err()),
             Some(CredentialReason::TooShort)
@@ -716,9 +722,10 @@ mod tests {
     fn the_master_password_is_changed_and_reset() {
         let vault = Vault::old();
         let change = |current, new| vault.store.change_master_password(current, new);
-        assert!(change("wrong horse", "new password")
-            .unwrap_err()
-            .starts_with("MASTER_PASSWORD_INVALID:"));
+        assert_eq!(
+            change("wrong horse", "new password").unwrap_err(),
+            AppError::VAULT_PASSWORD_REJECTED
+        );
         assert_eq!(
             reason(change("correct horse", "short").unwrap_err()),
             Some(CredentialReason::TooShort)

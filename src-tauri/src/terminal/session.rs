@@ -5,8 +5,9 @@ use crate::long_session::{
     asks_to_wait, exit_of, io_asks_to_wait, read_ready, Liveness, POLL_INTERVAL,
 };
 use crate::models::{SessionEnd, TerminalJob};
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::ssh::SshClient;
 use crate::utf8_stream::{take_rest, take_text};
+use crate::AppError;
 use ssh2::Channel;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -100,7 +101,7 @@ impl Wire {
                 Ok(moved) => moved,
                 Err(detail) => {
                     break SessionEnd::Lost {
-                        detail: sanitize_remote_message(&detail),
+                        detail: detail.to_string(),
                     }
                 }
             };
@@ -144,7 +145,7 @@ impl Wire {
 
     /// Один проход: отправить своё, прочитать чужое. Возвращает, было ли что
     /// делать; ошибка — связь потеряна.
-    fn step(&mut self, bytes: &mut Vec<u8>) -> Result<bool, String> {
+    fn step(&mut self, bytes: &mut Vec<u8>) -> Result<bool, AppError> {
         let mut moved = false;
         // Пока отправка или вопрос не закончены, другой запрос начинать нельзя.
         if !self.liveness.is_asking() {
@@ -177,7 +178,7 @@ impl Wire {
 
     /// Сообщает серверу последний размер экрана. Незаконченное сообщение сначала
     /// дошлёт, а размер, который пришёл за это время, уйдёт следующим.
-    fn resize(&mut self) -> Result<(), String> {
+    fn resize(&mut self) -> Result<(), AppError> {
         let (cols, rows) = match (self.unfinished, self.size) {
             (Some(Unfinished::Resize(cols, rows)), _) | (_, Some((cols, rows))) => (cols, rows),
             _ => return Ok(()),
@@ -192,20 +193,20 @@ impl Wire {
             Err(error) if asks_to_wait(&error) => {
                 self.unfinished = Some(Unfinished::Resize(cols, rows));
             }
-            Err(error) => return Err(error.message().to_string()),
+            Err(error) => return Err(error.message().to_string().into()),
         }
         Ok(())
     }
 
     /// Отправляет следующую часть ввода.
-    fn write(&mut self) -> Result<bool, String> {
+    fn write(&mut self) -> Result<bool, AppError> {
         let Some((data, sent)) = self.input.front_mut() else {
             return Ok(false);
         };
         match self.channel.write(&data[*sent..]) {
             Ok(0) => self.unfinished = Some(Unfinished::Write),
             Err(error) if io_asks_to_wait(&error) => self.unfinished = Some(Unfinished::Write),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error.to_string().into()),
             Ok(size) => {
                 self.unfinished = None;
                 *sent += size;

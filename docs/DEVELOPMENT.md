@@ -132,7 +132,8 @@ servmgrbox/
 │   └── styles/               # themes and base styles
 ├── src-tauri/
 │   ├── src/
-│   │   ├── lib.rs            # Tauri commands, errors, window
+│   │   ├── lib.rs            # Tauri commands, window
+│   │   ├── app_error.rs      # the error type of the backend; its kind is set by the app, never read from text
 │   │   ├── ssh.rs            # connections, checking the host key, running commands
 │   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins

@@ -11,11 +11,10 @@ mod session;
 
 use crate::crash::{survive, CRASHED};
 use crate::models::{SessionEnd, TerminalJob, TerminalRequest, TerminalResize, TerminalStarted};
-use crate::ssh::{
-    begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS, OPERATION_CANCELLED,
-};
+use crate::ssh::{begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
 use crate::terminal_failure::{TerminalFailure, TerminalReason};
+use crate::AppError;
 pub(crate) use session::TerminalSignal;
 use session::{Order, Wire};
 use ssh2::{Channel, ExtendedData};
@@ -49,26 +48,32 @@ pub struct TerminalSession {
 pub type TerminalSessions = Arc<Mutex<HashMap<String, TerminalSession>>>;
 
 /// Терминал с этим идентификатором. Отказ — он уже закончился.
-fn find(sessions: &TerminalSessions, session_id: &str) -> Result<TerminalSession, String> {
+fn find(sessions: &TerminalSessions, session_id: &str) -> Result<TerminalSession, AppError> {
     sessions
         .lock()
         .map_err(|_| "Terminal session lock was poisoned".to_string())?
         .get(session_id)
         .cloned()
-        .ok_or_else(|| TerminalFailure::new(TerminalReason::Gone, "").into_error())
+        .ok_or_else(|| TerminalFailure::new(TerminalReason::Gone, "").into())
 }
 
 /// Просит у сервера терминал и запускает в нём оболочку или команду.
-fn open_channel(client: &mut SshClient, request: &TerminalRequest) -> Result<Channel, String> {
-    let refused = |error: String| TerminalFailure::new(TerminalReason::Refused, &error);
-    let failed = |error: ssh2::Error| {
-        TerminalFailure::new(TerminalReason::NotStarted, error.message()).into_error()
+fn open_channel(client: &mut SshClient, request: &TerminalRequest) -> Result<Channel, AppError> {
+    let refused = |error: AppError| {
+        AppError::from(TerminalFailure::new(
+            TerminalReason::Refused,
+            &error.to_string(),
+        ))
     };
-    let mut channel = client
-        .open_channel()
-        .map_err(|error| refused(error).into_error())?;
+    let failed = |error: ssh2::Error| {
+        AppError::from(TerminalFailure::new(
+            TerminalReason::NotStarted,
+            error.message(),
+        ))
+    };
+    let mut channel = client.open_channel().map_err(refused)?;
     SshClient::request_pty(&mut channel, request.cols.max(20), request.rows.max(5))
-        .map_err(|error| refused(error).into_error())?;
+        .map_err(refused)?;
     match command_of(request) {
         Some(command) => channel.exec(command).map_err(failed)?,
         None => channel.shell().map_err(failed)?,
@@ -95,7 +100,7 @@ pub fn start(
     request: &TerminalRequest,
     operation_id: Option<&str>,
     emit: impl Fn(TerminalSignal) + Send + 'static,
-) -> Result<TerminalStarted, String> {
+) -> Result<TerminalStarted, AppError> {
     let operation = begin_operation(operation_id);
     let cancellation = operation.as_ref().map(|operation| operation.cancellation());
     let started = open(store, sessions, request, cancellation.as_ref(), emit);
@@ -110,7 +115,7 @@ fn open(
     request: &TerminalRequest,
     cancellation: Option<&Arc<AtomicBool>>,
     emit: impl Fn(TerminalSignal) + Send + 'static,
-) -> Result<TerminalStarted, String> {
+) -> Result<TerminalStarted, AppError> {
     let session_id = Uuid::parse_str(&request.session_id)
         .map_err(|_| "Invalid terminal session identifier".to_string())?
         .to_string();
@@ -122,7 +127,7 @@ fn open(
         .set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
     client.set_nonblocking()?;
     if cancellation.is_some_and(|token| token.load(Ordering::SeqCst)) {
-        return Err(OPERATION_CANCELLED.to_string());
+        return Err(AppError::CANCELLED);
     }
     let (sender, receiver) = mpsc::channel();
     let session = TerminalSession {
@@ -160,24 +165,24 @@ fn open(
 }
 
 /// Отправляет ввод программе.
-pub fn input(sessions: &TerminalSessions, session_id: &str, data: String) -> Result<(), String> {
+pub fn input(sessions: &TerminalSessions, session_id: &str, data: String) -> Result<(), AppError> {
     let session = find(sessions, session_id)?;
     let data = data.into_bytes();
     let length = data.len();
     reserve_input(&session.pending_input, length)
-        .map_err(|()| TerminalFailure::new(TerminalReason::InputFull, "").into_error())?;
+        .map_err(|()| AppError::from(TerminalFailure::new(TerminalReason::InputFull, "")))?;
     session.sender.send(Order::Input(data)).map_err(|_| {
         session.pending_input.fetch_sub(length, Ordering::Relaxed);
-        TerminalFailure::new(TerminalReason::Gone, "").into_error()
+        TerminalFailure::new(TerminalReason::Gone, "").into()
     })
 }
 
 /// Сообщает программе новый размер экрана.
-pub fn resize(sessions: &TerminalSessions, request: &TerminalResize) -> Result<(), String> {
+pub fn resize(sessions: &TerminalSessions, request: &TerminalResize) -> Result<(), AppError> {
     find(sessions, &request.session_id)?
         .sender
         .send(Order::Resize(request.cols, request.rows))
-        .map_err(|_| TerminalFailure::new(TerminalReason::Gone, "").into_error())
+        .map_err(|_| TerminalFailure::new(TerminalReason::Gone, "").into())
 }
 
 /// Интерфейс показал столько байт вывода: можно читать дальше. О закрытом
@@ -253,6 +258,7 @@ fn change(counter: &AtomicUsize, next: impl Fn(usize) -> Option<usize>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Изменения счётчика из разных потоков не теряются.
     #[test]
@@ -287,7 +293,7 @@ mod tests {
         assert_eq!(job(&sessions, "x"), TerminalJob::Idle);
         let error = input(&sessions, "x", "ls".to_string()).unwrap_err();
         assert_eq!(
-            TerminalFailure::parse(&error).unwrap().reason,
+            TerminalFailure::of(&error).unwrap().reason,
             TerminalReason::Gone
         );
         seen(&sessions, "x", 5);

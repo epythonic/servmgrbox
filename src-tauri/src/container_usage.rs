@@ -5,6 +5,7 @@ use crate::container_runtime;
 use crate::models::{ContainerUsageKind, ServerProfile};
 use crate::ssh::{command_error, ContainerRuntime, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
+use crate::AppError;
 use serde_json::Value;
 
 /// Предел ответа: несколько строк.
@@ -17,7 +18,7 @@ pub(crate) fn read(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<Result<Vec<ContainerUsageKind>, String>, String> {
+) -> Result<Result<Vec<ContainerUsageKind>, String>, AppError> {
     let output = container_runtime::run(
         client,
         profile,

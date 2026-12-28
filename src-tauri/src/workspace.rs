@@ -8,6 +8,7 @@
 use crate::models::{AppSettings, WorkspaceState, WorkspaceTab};
 use crate::ssh;
 use crate::storage::Store;
+use crate::AppError;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
@@ -34,7 +35,7 @@ const ACTIVE_SERVER: &str = "activeServerId";
 
 /// Вкладки по порядку и активная вкладка. Если активного сервера уже нет,
 /// активной вкладки тоже нет.
-pub fn load(store: &Store) -> Result<WorkspaceState, String> {
+pub fn load(store: &Store) -> Result<WorkspaceState, AppError> {
     let connection = store.connection()?;
     let mut statement = connection
         .prepare("SELECT server_id, section FROM workspace_tabs ORDER BY position")
@@ -58,9 +59,9 @@ pub fn load(store: &Store) -> Result<WorkspaceState, String> {
 
 /// Заменяет сохранённые вкладки целиком. Сервер, которого уже нет, и вторая
 /// вкладка того же сервера пропускаются.
-pub fn save(store: &Store, state: &WorkspaceState) -> Result<(), String> {
+pub fn save(store: &Store, state: &WorkspaceState) -> Result<(), AppError> {
     if state.tabs.len() > MAX_TABS {
-        return Err("Too many workspace tabs".to_string());
+        return Err("Too many workspace tabs".into());
     }
     for tab in &state.tabs {
         require_identifier(&tab.section)?;
@@ -80,11 +81,14 @@ pub fn save(store: &Store, state: &WorkspaceState) -> Result<(), String> {
             .map_err(write_error)?;
     }
     put_setting(&transaction, ACTIVE_SERVER, state.active_server_id.as_ref())?;
-    transaction.commit().map_err(write_error)
+    transaction
+        .commit()
+        .map_err(write_error)
+        .map_err(AppError::from)
 }
 
 /// Настройки приложения. То, что не сохранялось или не читается, — `None`.
-pub fn load_settings(store: &Store) -> Result<AppSettings, String> {
+pub fn load_settings(store: &Store) -> Result<AppSettings, AppError> {
     let connection = store.connection()?;
     Ok(AppSettings {
         language: setting(&connection, "language")?,
@@ -117,28 +121,28 @@ pub fn watch_vault(store: &Store) {
 }
 
 /// Заменяет настройки целиком; `None` стирает сохранённое значение.
-pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), String> {
+pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), AppError> {
     if settings
         .scale
         .is_some_and(|scale| !SCALE_RANGE.contains(&scale))
     {
-        return Err("Interface scale is out of range".to_string());
+        return Err("Interface scale is out of range".into());
     }
     if settings
         .dock_height
         .is_some_and(|height| !DOCK_RANGE.contains(&height))
     {
-        return Err("Dock height is out of range".to_string());
+        return Err("Dock height is out of range".into());
     }
     if settings
         .vault_lock_minutes
         .is_some_and(|minutes| !VAULT_LOCK_MINUTES.contains(&minutes))
     {
-        return Err("Unknown vault lock delay".to_string());
+        return Err("Unknown vault lock delay".into());
     }
     if let Some(groups) = &settings.expanded_groups {
         if groups.len() > MAX_GROUPS {
-            return Err("Too many expanded groups".to_string());
+            return Err("Too many expanded groups".into());
         }
         for group in groups {
             require_identifier(group)?;
@@ -172,7 +176,7 @@ pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), String
 
 /// Одно значение из `app_settings`. Значение, которого эта версия не
 /// понимает, равносильно отсутствующему: его могла записать другая версия.
-fn setting<T: DeserializeOwned>(connection: &Connection, key: &str) -> Result<Option<T>, String> {
+fn setting<T: DeserializeOwned>(connection: &Connection, key: &str) -> Result<Option<T>, AppError> {
     let value: Option<String> = connection
         .query_row(
             "SELECT value FROM app_settings WHERE key = ?1",
@@ -189,7 +193,7 @@ fn put_setting<T: Serialize>(
     connection: &Connection,
     key: &str,
     value: Option<&T>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let Some(value) = value else {
         connection
             .execute("DELETE FROM app_settings WHERE key = ?1", [key])
@@ -209,7 +213,7 @@ fn put_setting<T: Serialize>(
 
 /// Имена разделов и групп придумывает интерфейс; здесь проверяется только их
 /// форма, чтобы в базу не попал произвольный текст.
-fn require_identifier(value: &str) -> Result<(), String> {
+fn require_identifier(value: &str) -> Result<(), AppError> {
     let valid = (1..=40).contains(&value.len())
         && value
             .bytes()
@@ -217,7 +221,7 @@ fn require_identifier(value: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err("Unexpected section name".to_string())
+        Err("Unexpected section name".into())
     }
 }
 

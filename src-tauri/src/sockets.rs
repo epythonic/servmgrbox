@@ -11,6 +11,7 @@ use crate::socket_items;
 use crate::ssh::{with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::sudo::{root_gap, RootGap};
+use crate::AppError;
 
 /// Открытые порты и соединения вместе с программами, которые видны
 /// пользователю соединения.
@@ -18,7 +19,7 @@ pub fn list(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<SocketList, String> {
+) -> Result<SocketList, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         socket_items::read(client, COMMAND_TIMEOUT)
     })
@@ -30,7 +31,7 @@ pub fn owners(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<SocketOwners, String> {
+) -> Result<SocketOwners, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let unknown = |reason, detail| Ok(SocketOwners::Unknown { reason, detail });
         match root_gap(client, profile, store)? {

@@ -13,6 +13,7 @@ use crate::ssh::{
 };
 use crate::storage::Store;
 use crate::sudo::{self, RootMethod};
+use crate::AppError;
 use std::time::Duration;
 
 const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
@@ -44,12 +45,12 @@ fn classify(output: &ExecOutput) -> Probe {
 }
 
 /// Находит среду контейнеров или возвращает текст ошибки, что её нет.
-pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, AppError> {
     find(client)?.map_err(|reasons| {
         if reasons.is_empty() {
-            "Docker or Podman is not installed on this server".to_string()
+            "Docker or Podman is not installed on this server".into()
         } else {
-            format!("No usable container runtime is available. {reasons}")
+            format!("No usable container runtime is available. {reasons}").into()
         }
     })
 }
@@ -59,7 +60,7 @@ pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, String>
 /// Среда, доступная пользователю напрямую, предпочитается той, что требует
 /// root, даже если та стоит первой. Внутренняя ошибка — среды нет или она не
 /// отвечает: в ней ответы программ, а пустая строка значит, что программ нет.
-pub(crate) fn find(client: &mut SshClient) -> Result<Result<ContainerRuntime, String>, String> {
+pub(crate) fn find(client: &mut SshClient) -> Result<Result<ContainerRuntime, String>, AppError> {
     if let Some(runtime) = client.container_runtime() {
         return Ok(Ok(runtime.clone()));
     }
@@ -80,7 +81,7 @@ pub(crate) fn find(client: &mut SshClient) -> Result<Result<ContainerRuntime, St
             PROBE_TIMEOUT,
         ) {
             Ok(output) => classify(&output),
-            Err(error) => Probe::Broken(error),
+            Err(error) => Probe::Broken(error.to_string()),
         };
         let runtime = |as_root| ContainerRuntime {
             program: program.to_string(),
@@ -117,7 +118,7 @@ pub(crate) fn run(
     command: &str,
     max_output_bytes: Option<usize>,
     idle: Duration,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     let result = sudo::run_as(
         client,
         profile,
@@ -146,7 +147,7 @@ pub(crate) fn run_script(
     script: &str,
     arguments: &[&str],
     max_output_bytes: usize,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let result = if runtime.as_root {
         sudo::execute_privileged_posix_script_bounded(
             client,
@@ -161,7 +162,7 @@ pub(crate) fn run_script(
     };
     if result
         .as_ref()
-        .is_err_and(|error| is_permission_message(error))
+        .is_err_and(|error| is_permission_message(&error.to_string()))
     {
         client.remember_container_runtime(None);
     }
@@ -177,7 +178,7 @@ pub(crate) fn run_script_without_root(
     arguments: &[&str],
     max_output_bytes: usize,
     patience: Duration,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let result = client.exec_posix_script_bounded_with_timeout(
         script,
         arguments,
@@ -186,7 +187,7 @@ pub(crate) fn run_script_without_root(
     );
     if result
         .as_ref()
-        .is_err_and(|error| is_permission_message(error))
+        .is_err_and(|error| is_permission_message(&error.to_string()))
     {
         client.remember_container_runtime(None);
     }
@@ -196,14 +197,14 @@ pub(crate) fn run_script_without_root(
 /// Ищет оболочку в контейнере. `probe` запускает в нём `ОБОЛОЧКА -c exit`;
 /// коды 126 и 127 значат, что такой оболочки нет. `None` — нет ни одной.
 fn first_shell(
-    mut probe: impl FnMut(&str) -> Result<ExecOutput, String>,
-) -> Result<Option<&'static str>, String> {
+    mut probe: impl FnMut(&str) -> Result<ExecOutput, AppError>,
+) -> Result<Option<&'static str>, AppError> {
     for shell in SHELLS {
         let output = probe(shell)?;
         match output.exit_code {
             0 => return Ok(Some(shell)),
             126 | 127 => {}
-            _ => return Err(command_error(&output)),
+            _ => return Err(command_error(&output).into()),
         }
     }
     Ok(None)
@@ -216,7 +217,7 @@ pub(crate) fn find_shell(
     store: &Store,
     runtime: &ContainerRuntime,
     container: &str,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<&'static str>, AppError> {
     first_shell(|shell| {
         let command = format!(
             "{} exec {} {} -c exit",
@@ -244,16 +245,14 @@ pub(crate) fn terminal_command(
     profile: &ServerProfile,
     store: &Store,
     container: &str,
-) -> Result<(String, &'static str), String> {
+) -> Result<(String, &'static str), AppError> {
     let runtime = detect(client)?;
     let through_sudo = runtime.as_root
         && match sudo::root_method(client)? {
             RootMethod::AlreadyRoot => false,
             RootMethod::Passwordless => true,
             RootMethod::NeedsPassword => {
-                return Err(
-                    ContainerFailure::new(ContainerReason::SudoPassword, container).into_error(),
-                )
+                return Err(ContainerFailure::new(ContainerReason::SudoPassword, container).into())
             }
         };
     let inspect = format!(
@@ -272,13 +271,14 @@ pub(crate) fn terminal_command(
         COMMAND_TIMEOUT,
     )?;
     if state.exit_code != 0 {
-        return Err(command_error(&state));
+        return Err(command_error(&state).into());
     }
     if state.stdout.trim() != "true" {
-        return Err(ContainerFailure::new(ContainerReason::NotRunning, container).into_error());
+        return Err(ContainerFailure::new(ContainerReason::NotRunning, container).into());
     }
-    let shell = find_shell(client, profile, store, &runtime, container)?
-        .ok_or_else(|| ContainerFailure::new(ContainerReason::NoShell, container).into_error())?;
+    let shell = find_shell(client, profile, store, &runtime, container)?.ok_or_else(|| {
+        AppError::from(ContainerFailure::new(ContainerReason::NoShell, container))
+    })?;
     let command = format!(
         "exec {} exec -it {} {}",
         runtime.program,
@@ -303,7 +303,7 @@ pub(crate) fn run_container_log_command(
     store: &Store,
     runtime: &ContainerRuntime,
     command: &str,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let output = run(
         client,
         profile,
@@ -316,7 +316,7 @@ pub(crate) fn run_container_log_command(
     if output.exit_code == 0 {
         Ok(bounded_output(output.stdout))
     } else {
-        Err(command_error(&output))
+        Err(command_error(&output).into())
     }
 }
 
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(first_shell(|_| Ok(output(127, ""))), Ok(None));
         assert_eq!(
             first_shell(|_| Ok(output(1, "no such container"))),
-            Err("no such container".to_string())
+            Err(AppError::from("no such container"))
         );
     }
 }
@@ -383,6 +383,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod live_tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
     use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};
 
@@ -519,7 +520,7 @@ denied
         let mut live = LiveAccount::connect("fwpass", PASSWORD);
         let error =
             terminal_command(&mut live.client, &live.profile, &live.store, "web").unwrap_err();
-        let failure = ContainerFailure::parse(&error).unwrap();
+        let failure = ContainerFailure::of(&error).unwrap();
         assert_eq!(failure.reason, ContainerReason::SudoPassword);
     }
 }

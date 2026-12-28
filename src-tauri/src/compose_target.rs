@@ -10,6 +10,7 @@ use crate::models::ServerProfile;
 use crate::script_output::sections;
 use crate::ssh::{quote_shell, ContainerRuntime, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -62,7 +63,7 @@ pub(crate) fn find_program(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<Option<ComposeProgram>, String> {
+) -> Result<Option<ComposeProgram>, AppError> {
     let found = container_runtime::run_script(
         client,
         profile,
@@ -160,10 +161,10 @@ impl ComposeSource {
 
     /// Незапущенный проект по его файлу. Стандартное имя программа найдёт в
     /// папке сама, и тогда же прочтёт дополнительный файл.
-    pub(crate) fn from_file(path: &str) -> Result<Self, String> {
+    pub(crate) fn from_file(path: &str) -> Result<Self, AppError> {
         let parts = path.rsplit_once('/').filter(|_| is_path(path));
         let Some((directory, file)) = parts.filter(|(_, file)| !file.is_empty()) else {
-            return Err("Choose a valid Compose file".to_string());
+            return Err("Choose a valid Compose file".into());
         };
         Ok(Self {
             name: None,
@@ -223,7 +224,7 @@ pub(crate) fn running_sources(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<Vec<ComposeSource>, String> {
+) -> Result<Vec<ComposeSource>, AppError> {
     let (output, mark) = read_items(client, profile, store, runtime, "compose", "")?;
     Ok(newest_sources(&records(
         &sections(&output, &mark),

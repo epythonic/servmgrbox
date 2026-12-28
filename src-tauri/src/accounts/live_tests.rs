@@ -10,8 +10,9 @@ use crate::models::{
 };
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{firewalld_server, fw_server, Live};
-use crate::ssh::{cancel_operation, SshClient, OPERATION_CANCELLED};
+use crate::ssh::{cancel_operation, SshClient};
 use crate::sudo::live_tests::{root_client, LiveAccount, ADDRESS, PASSWORD};
+use crate::AppError;
 use std::time::Duration;
 
 /// Тестовый сервер: хранилище, профиль root и порт.
@@ -59,7 +60,7 @@ impl Stand {
         name: &str,
         password: Option<&str>,
         groups: &[&str],
-    ) -> Result<AccountOutcome, String> {
+    ) -> Result<AccountOutcome, AppError> {
         let input = NewAccount {
             name: name.to_string(),
             home: String::new(),
@@ -283,7 +284,7 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
         assert!(
             locked
                 .as_ref()
-                .is_err_and(|error| error.starts_with("MASTER_PASSWORD_REQUIRED:")),
+                .is_err_and(|error| matches!(error, AppError::MasterPasswordRequired { .. })),
             "{locked:?}"
         );
         assert_eq!(stand.groups("boss"), ["doors"]);
@@ -481,7 +482,7 @@ fn live_a_cancelled_change_says_what_the_server_has() {
                     finished += 1;
                 }
                 Err(error) => {
-                    assert_eq!(error, OPERATION_CANCELLED);
+                    assert!(error.is_cancelled());
                     assert_eq!(stand.groups("boss"), before);
                 }
             }
@@ -525,7 +526,13 @@ fn live_a_killed_script_has_an_unknown_outcome() {
     let _turn = firewall_server_turn();
     let mut live = LiveAccount::connect("fwadmin", PASSWORD);
     for script in ["kill -KILL $$", "kill -TERM $$"] {
-        let error = live.client.exec(script).err().unwrap_or_default();
+        let error = live
+            .client
+            .exec(script)
+            .err()
+            .map(|error| error.to_string())
+            .map(|error| error.to_string())
+            .unwrap_or_default();
         assert!(error.contains("signal"), "{script}: {error:?}");
     }
 }

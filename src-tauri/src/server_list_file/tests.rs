@@ -1,10 +1,12 @@
 //! Проверки файла со списком серверов: формат, выгрузка, сверка и загрузка.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::credentials::SecretKind;
 use crate::models::ServerDraft;
 use crate::server_failure::{ServerField, ServerReason};
 use crate::storage::tests::{draft, save, server, TempStore};
+use crate::AppError;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -63,12 +65,12 @@ fn listed(id: &str, fields: Value) -> FileServer {
 }
 
 /// Причина отказа файла.
-fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> Option<ServerListReason> {
-    ServerListFailure::parse(&result.unwrap_err()).map(|failure| failure.reason)
+fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> Option<ServerListReason> {
+    ServerListFailure::of(&result.unwrap_err()).map(|failure| failure.reason)
 }
 
 /// Показывает файл и сразу загружает его.
-fn load(store: &Store, path: &Path) -> Result<usize, String> {
+fn load(store: &Store, path: &Path) -> Result<usize, AppError> {
     let shown = preview(store, path, PASSWORD)?.fingerprint;
     import(store, path, PASSWORD, &shown)
 }
@@ -422,7 +424,7 @@ fn all_or_nothing() {
         .unwrap();
     let path = folder.list(vec![listed("web", json!({})), listed("db", json!({}))]);
     let error = load(&temp.store, &path).unwrap_err();
-    let failure = crate::server_failure::ServerFailure::parse(&error).unwrap();
+    let failure = crate::server_failure::ServerFailure::of(&error).unwrap();
     assert_eq!(failure.reason, ServerReason::NotWritten);
     assert!(failure.detail.contains("a test refusal"));
     assert!(temp.store.list_servers().unwrap().is_empty());

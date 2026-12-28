@@ -22,8 +22,9 @@ use crate::remote_write::{
 };
 use crate::server_files::ServerFiles;
 use crate::server_path::{local_name, ServerPath};
-use crate::ssh::{ensure_not_cancelled, with_long_work_client, OPERATION_CANCELLED};
+use crate::ssh::{ensure_not_cancelled, with_long_work_client};
 use crate::storage::Store;
+use crate::AppError;
 use ssh2::ErrorCode;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -120,7 +121,7 @@ impl<'a> Transfer<'a> {
     /// Сообщает об итоге и возвращает его: последнее сообщение при успехе,
     /// текст ошибки при неудаче. Сообщение об итоге уходит в обоих случаях,
     /// чтобы интерфейс убрал строку передачи.
-    fn finish(self, result: Result<(), String>) -> Result<TransferProgress, String> {
+    fn finish(self, result: Result<(), AppError>) -> Result<TransferProgress, AppError> {
         match result {
             Ok(()) => {
                 let done = self.snapshot(&self.label, true, None);
@@ -128,7 +129,7 @@ impl<'a> Transfer<'a> {
                 Ok(done)
             }
             Err(error) => {
-                (self.report)(&self.snapshot(&self.label, true, Some(error.clone())));
+                (self.report)(&self.snapshot(&self.label, true, Some(error.to_string())));
                 Err(error)
             }
         }
@@ -171,13 +172,13 @@ impl UploadPlan {
     /// Читает источник загрузки. Ошибка означает, что на сервер ничего не
     /// отправлено: источника нет, у него нет имени, либо в папке есть то, что
     /// загрузить нельзя (см. `local_tree`).
-    fn read(source: &Path) -> Result<Self, String> {
+    fn read(source: &Path) -> Result<Self, AppError> {
         let metadata = match fs::metadata(source) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err("The local upload source does not exist".to_string());
+                return Err("The local upload source does not exist".into());
             }
-            Err(error) => return Err(format!("Could not inspect upload source: {error}")),
+            Err(error) => return Err(format!("Could not inspect upload source: {error}").into()),
         };
         // Имя проверяется до обхода папки: без имени её пришлось бы высыпать
         // в каталог назначения, а обходить корень диска ради отказа незачем.
@@ -186,9 +187,9 @@ impl UploadPlan {
                 format!(
                     "{} has no name of its own (it is the root of a disk or ends with ..), so it cannot be uploaded as a folder. Choose the folder by its own path.",
                     source.display()
-                )
+                ).into()
             } else {
-                "Choose a local file to upload".to_string()
+                "Choose a local file to upload".into()
             });
         };
         let content = if metadata.is_dir() {
@@ -198,7 +199,7 @@ impl UploadPlan {
                 size: metadata.len(),
             }
         } else {
-            return Err(not_a_regular_file(source));
+            return Err(not_a_regular_file(source).into());
         };
         Ok(Self {
             source: source.to_path_buf(),
@@ -239,7 +240,7 @@ fn not_a_regular_file(path: &Path) -> String {
 /// пропустить такую запись значило бы сообщить об успехе неполной загрузки, а
 /// наткнуться на неё посередине — оставить на сервере половину папки. Ссылка
 /// на обычный файл загружается как файл.
-fn local_tree(source: &Path) -> Result<LocalTree, String> {
+fn local_tree(source: &Path) -> Result<LocalTree, AppError> {
     let mut tree = LocalTree::default();
     for entry in WalkDir::new(source).sort_by_file_name() {
         let entry = entry.map_err(|error| {
@@ -284,14 +285,14 @@ fn local_tree(source: &Path) -> Result<LocalTree, String> {
                 return Err(format!(
                     "{} is a link to a folder. Folder uploads do not follow such links, so nothing was uploaded.",
                     path.display()
-                ));
+                ).into());
             }
             if !target.is_file() {
-                return Err(not_a_regular_file(path));
+                return Err(not_a_regular_file(path).into());
             }
             target.len()
         } else {
-            return Err(not_a_regular_file(path));
+            return Err(not_a_regular_file(path).into());
         };
         tree.files.push(LocalFile {
             relative: relative.to_path_buf(),
@@ -314,7 +315,7 @@ enum Slot {
 /// Смотрит на путь через `lstat`. «Нет такого пути» определяется по коду
 /// SFTP, а не по тексту ошибки; любая другая ошибка возвращается как есть:
 /// по ней нельзя решить, что путь свободен.
-fn slot(sftp: &ServerFiles, path: &ServerPath) -> Result<Slot, String> {
+fn slot(sftp: &ServerFiles, path: &ServerPath) -> Result<Slot, AppError> {
     match sftp.lstat(path) {
         Ok(stat) => Ok(match stat.perm.map(|perm| perm & 0o170000) {
             Some(0o040000) => Slot::Directory,
@@ -329,7 +330,7 @@ fn slot(sftp: &ServerFiles, path: &ServerPath) -> Result<Slot, String> {
         {
             Ok(Slot::Missing)
         }
-        Err(error) => Err(format!("Could not inspect {path}: {error}")),
+        Err(error) => Err(format!("Could not inspect {path}: {error}").into()),
     }
 }
 
@@ -371,7 +372,7 @@ fn existing_directories(
     top: &ServerPath,
     tree: &LocalTree,
     cancellation: Cancellation<'_>,
-) -> Result<HashSet<PathBuf>, String> {
+) -> Result<HashSet<PathBuf>, AppError> {
     let mut existing = HashSet::new();
     let candidates =
         std::iter::once(Path::new("")).chain(tree.directories.iter().map(PathBuf::as_path));
@@ -389,8 +390,8 @@ fn existing_directories(
             Slot::Directory => {
                 existing.insert(relative.to_path_buf());
             }
-            Slot::Link => return Err(linked_directory(&path)),
-            Slot::Other => return Err(occupied_directory(&path)),
+            Slot::Link => return Err(linked_directory(&path).into()),
+            Slot::Other => return Err(occupied_directory(&path).into()),
         }
     }
     Ok(existing)
@@ -413,7 +414,7 @@ impl Conflicts {
         sftp: &ServerFiles,
         source: &Path,
         destination: &ServerPath,
-    ) -> Result<(), String> {
+    ) -> Result<(), AppError> {
         match slot(sftp, destination)? {
             Slot::Missing => Ok(()),
             Slot::Other => {
@@ -423,23 +424,26 @@ impl Conflicts {
                 }
                 Ok(())
             }
-            Slot::Link => Err(linked_file(destination)),
+            Slot::Link => Err(linked_file(destination).into()),
             Slot::Directory => Err(format!(
                 "{} is a folder on the server, so the file {} cannot be uploaded in its place.",
                 destination,
                 source.display()
-            )),
+            )
+            .into()),
         }
     }
 
-    /// Превращает найденные совпадения в ошибку `UPLOAD_CONFLICT`, по которой
-    /// интерфейс задаёт вопрос о замене.
-    fn into_result(self) -> Result<(), String> {
+    /// Превращает найденные совпадения в ошибку, по которой интерфейс задаёт
+    /// вопрос о замене.
+    fn into_result(self) -> Result<(), AppError> {
         if self.count == 0 {
             return Ok(());
         }
-        let payload = serde_json::json!({ "paths": self.paths, "count": self.count });
-        Err(format!("UPLOAD_CONFLICT:{payload}"))
+        Err(AppError::UploadConflict {
+            paths: self.paths,
+            count: self.count,
+        })
     }
 }
 
@@ -464,7 +468,7 @@ fn resolve_local_path(value: &str) -> PathBuf {
 /// Загружает локальный файл или папку в каталог `remote_directory` сервера.
 ///
 /// Папка ложится в подкаталог со своим именем. Без `overwrite` существующие
-/// файлы не заменяются: возвращается ошибка `UPLOAD_CONFLICT:` со списком
+/// файлы не заменяются: возвращается ошибка `UploadConflict` со списком
 /// путей, и на сервер ничего не пишется. Отказ по любой проверке до начала
 /// записи тоже ничего не меняет на сервере; после начала уже переданные файлы
 /// остаются, и вызывающий обязан перечитать каталог.
@@ -476,7 +480,7 @@ pub fn upload_path(
     overwrite: bool,
     report: Report<'_>,
     operation_id: Option<&str>,
-) -> Result<TransferProgress, String> {
+) -> Result<TransferProgress, AppError> {
     let remote_root = ServerPath::parse(remote_directory)?;
     let plan = UploadPlan::read(&resolve_local_path(local_path))?;
     let mut transfer = Transfer::new("upload", local_path, report, operation_id);
@@ -509,7 +513,7 @@ fn upload(
     overwrite: bool,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let destination = remote_root.join_local(Path::new(&plan.name))?;
     match &plan.content {
         Content::File { .. } => {
@@ -577,8 +581,8 @@ fn upload_folder(
     overwrite: bool,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
-) -> Result<(), String> {
-    let mut write = || -> Result<(), String> {
+) -> Result<(), AppError> {
+    let mut write = || -> Result<(), AppError> {
         ensure_remote_directory(remote.sftp(), top, Links::Refuse)?;
         for directory in &tree.directories {
             ensure_not_cancelled(cancellation)?;
@@ -597,12 +601,12 @@ fn upload_folder(
         Ok(())
     };
     write().map_err(|error| {
-        if error == OPERATION_CANCELLED {
+        if error.is_cancelled() {
             error
         } else {
             format!(
                 "{error} The upload stopped part-way: whatever was uploaded before this stays on the server."
-            )
+            ).into()
         }
     })
 }
@@ -621,15 +625,15 @@ fn upload_file(
     overwrite: bool,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     ensure_not_cancelled(cancellation)?;
     let mut input = File::open(source)
         .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
     if destination.file_name().is_none() {
-        return Err("Choose a remote file destination".to_string());
+        return Err("Choose a remote file destination".into());
     }
     if remote.is_link(destination)? {
-        return Err(linked_file(destination));
+        return Err(linked_file(destination).into());
     }
     let expected = if overwrite {
         Expected::Any
@@ -665,7 +669,7 @@ fn upload_file(
         },
     )?;
     if let Some(error) = write_failure(destination, &outcome) {
-        return Err(error);
+        return Err(error.into());
     }
     transfer.file_done();
     Ok(())
@@ -685,25 +689,23 @@ fn ensure_remote_directory(
     sftp: &ServerFiles,
     path: &ServerPath,
     links: Links,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let Err(mkdir_error) = sftp.mkdir(path, 0o755) else {
         return Ok(());
     };
     match links {
         Links::Follow => match sftp.stat(path) {
             Ok(stat) if is_directory(stat.perm) => Ok(()),
-            Ok(_) => Err(occupied_directory(path)),
-            Err(_) => Err(format!(
-                "Could not create remote folder {path}: {mkdir_error}"
-            )),
+            Ok(_) => Err(occupied_directory(path).into()),
+            Err(_) => Err(format!("Could not create remote folder {path}: {mkdir_error}").into()),
         },
         Links::Refuse => match slot(sftp, path) {
             Ok(Slot::Directory) => Ok(()),
-            Ok(Slot::Link) => Err(linked_directory(path)),
-            Ok(Slot::Other) => Err(occupied_directory(path)),
-            Ok(Slot::Missing) | Err(_) => Err(format!(
-                "Could not create remote folder {path}: {mkdir_error}"
-            )),
+            Ok(Slot::Link) => Err(linked_directory(path).into()),
+            Ok(Slot::Other) => Err(occupied_directory(path).into()),
+            Ok(Slot::Missing) | Err(_) => {
+                Err(format!("Could not create remote folder {path}: {mkdir_error}").into())
+            }
         },
     }
 }
@@ -737,7 +739,7 @@ impl Destination {
 
     /// Путь скачанного файла. Имя с сервера становится местным только через
     /// `local_file_name`: в Windows `a:b` ушло бы внутрь файла `a`.
-    fn file(&self, source: &ServerPath) -> Result<PathBuf, String> {
+    fn file(&self, source: &ServerPath) -> Result<PathBuf, AppError> {
         match self {
             Self::Exactly(path) => Ok(path.clone()),
             Self::Into(folder) => {
@@ -760,7 +762,7 @@ pub fn download_path(
     destination: Destination,
     report: Report<'_>,
     operation_id: Option<&str>,
-) -> Result<TransferProgress, String> {
+) -> Result<TransferProgress, AppError> {
     let remote_source = ServerPath::parse(remote_source)?;
     let mut transfer = Transfer::new("download", &remote_source.text(), report, operation_id);
     let result = with_long_work_client(store, server_id, operation_id, |client, _| {
@@ -810,7 +812,7 @@ fn download(
     target: &Destination,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let mut staging = Staging::default();
     let result = download_staged(
         sftp,
@@ -834,7 +836,7 @@ fn download_staged(
     transfer: &mut Transfer<'_>,
     staging: &mut Staging,
     cancellation: Cancellation<'_>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     ensure_not_cancelled(cancellation)?;
     let stat = sftp
         .stat(remote_source)
@@ -853,7 +855,8 @@ fn download_staged(
             return Err(format!(
                 "The download destination already exists: {}",
                 destination.display()
-            ));
+            )
+            .into());
         }
         ensure_local_directory(local_target, &mut staging.created_directories)?;
         let directory = local_target.join(format!(".servmgrbox-download-{}", transfer.id));
@@ -862,14 +865,15 @@ fn download_staged(
         staging.directory = Some(directory.clone());
         download_directory(sftp, remote_source, &directory, transfer, cancellation)?;
         fs::rename(&directory, &destination)
-            .map_err(|error| format!("Could not finish download: {error}"))
+            .map_err(|error| format!("Could not finish download: {error}").into())
     } else {
         let local_target = target.file(remote_source)?;
         if local_target.exists() {
             return Err(format!(
                 "The download destination already exists: {}",
                 local_target.display()
-            ));
+            )
+            .into());
         }
         let parent = local_target
             .parent()
@@ -880,13 +884,13 @@ fn download_staged(
         staging.file = Some(file.clone());
         download_file(sftp, remote_source, &file, transfer, cancellation)?;
         fs::rename(&file, &local_target)
-            .map_err(|error| format!("Could not finish download: {error}"))
+            .map_err(|error| format!("Could not finish download: {error}").into())
     }
 }
 
 /// Создаёт недостающие локальные каталоги на пути к `path` и записывает
 /// созданные в `created`, чтобы убрать их при неудаче.
-fn ensure_local_directory(path: &Path, created: &mut Vec<PathBuf>) -> Result<(), String> {
+fn ensure_local_directory(path: &Path, created: &mut Vec<PathBuf>) -> Result<(), AppError> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
@@ -896,10 +900,9 @@ fn ensure_local_directory(path: &Path, created: &mut Vec<PathBuf>) -> Result<(),
         match fs::metadata(current) {
             Ok(metadata) if metadata.is_dir() => break,
             Ok(_) => {
-                return Err(format!(
-                    "The download parent is not a folder: {}",
-                    current.display()
-                ));
+                return Err(
+                    format!("The download parent is not a folder: {}", current.display()).into(),
+                );
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(current.to_path_buf());
@@ -911,7 +914,8 @@ fn ensure_local_directory(path: &Path, created: &mut Vec<PathBuf>) -> Result<(),
                 return Err(format!(
                     "Could not inspect download directory {}: {error}",
                     current.display()
-                ));
+                )
+                .into());
             }
         }
     }
@@ -929,7 +933,7 @@ fn remote_totals(
     path: &ServerPath,
     is_dir: bool,
     cancellation: Cancellation<'_>,
-) -> Result<(u64, u64), String> {
+) -> Result<(u64, u64), AppError> {
     ensure_not_cancelled(cancellation)?;
     if !is_dir {
         return Ok((
@@ -943,7 +947,7 @@ fn remote_totals(
     let mut total = (0, 0);
     for (child, stat) in sftp
         .read_folder(path)
-        .map_err(|error| FileFailure::from_sftp(&error, path).into_error())?
+        .map_err(|error| AppError::from(FileFailure::from_sftp(&error, path)))?
     {
         ensure_not_cancelled(cancellation)?;
         let child_totals = remote_totals(sftp, &child, is_directory(stat.perm), cancellation)?;
@@ -960,11 +964,11 @@ fn download_directory(
     local_root: &Path,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     ensure_not_cancelled(cancellation)?;
     for (remote, stat) in sftp
         .read_folder(source)
-        .map_err(|error| FileFailure::from_sftp(&error, source).into_error())?
+        .map_err(|error| AppError::from(FileFailure::from_sftp(&error, source)))?
     {
         ensure_not_cancelled(cancellation)?;
         let name = remote.file_name().unwrap_or_default();
@@ -982,8 +986,8 @@ fn download_directory(
 
 /// Имя скачанной записи на этом компьютере. Отказ, если система такого имени не
 /// создаст: переименовать молча значило бы отдать не то, что просили.
-fn local_file_name(name: &[u8], path: &ServerPath) -> Result<OsString, String> {
-    local_name(name).ok_or_else(|| FileFailure::new(FileReason::UnsupportedName, path).into_error())
+fn local_file_name(name: &[u8], path: &ServerPath) -> Result<OsString, AppError> {
+    local_name(name).ok_or_else(|| FileFailure::new(FileReason::UnsupportedName, path).into())
 }
 
 /// Скачивает один файл в новый локальный файл. Существующий файл не
@@ -994,7 +998,7 @@ fn download_file(
     destination: &Path,
     transfer: &mut Transfer<'_>,
     cancellation: Cancellation<'_>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     ensure_not_cancelled(cancellation)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
@@ -1130,10 +1134,15 @@ mod tests {
         std::os::unix::fs::symlink(scratch.join("elsewhere"), scratch.join("site/linked")).unwrap();
         let error = local_tree(&scratch.join("site")).unwrap_err();
         assert!(
-            error.contains("site/linked is a link to a folder"),
+            error
+                .to_string()
+                .contains("site/linked is a link to a folder"),
             "{error}"
         );
-        assert!(error.contains("nothing was uploaded"), "{error}");
+        assert!(
+            error.to_string().contains("nothing was uploaded"),
+            "{error}"
+        );
     }
 
     /// Ссылка в никуда тоже отклоняет загрузку: содержимого у неё нет.
@@ -1145,7 +1154,9 @@ mod tests {
         std::os::unix::fs::symlink(scratch.join("missing"), scratch.join("site/gone")).unwrap();
         let error = local_tree(&scratch.join("site")).unwrap_err();
         assert!(
-            error.contains("site/gone is a link that could not be followed"),
+            error
+                .to_string()
+                .contains("site/gone is a link that could not be followed"),
             "{error}"
         );
     }
@@ -1159,7 +1170,9 @@ mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(scratch.join("s/sock")).unwrap();
         let error = local_tree(&scratch.join("s")).unwrap_err();
         assert!(
-            error.contains("s/sock is not a regular file or a folder"),
+            error
+                .to_string()
+                .contains("s/sock is not a regular file or a folder"),
             "{error}"
         );
     }
@@ -1181,8 +1194,11 @@ mod tests {
             return;
         }
         let error = result.unwrap_err();
-        assert!(error.contains("site/locked"), "{error}");
-        assert!(error.contains("Nothing was uploaded"), "{error}");
+        assert!(error.to_string().contains("site/locked"), "{error}");
+        assert!(
+            error.to_string().contains("Nothing was uploaded"),
+            "{error}"
+        );
     }
 
     /// Папка получает на сервере своё имя, а план знает объём передачи.
@@ -1230,10 +1246,14 @@ mod tests {
         let scratch = Scratch::new();
         scratch.file("site/index.html", "hello");
         let error = UploadPlan::read(&scratch.join("site/..")).unwrap_err();
-        assert!(error.contains("has no name of its own"), "{error}");
+        assert!(
+            error.to_string().contains("has no name of its own"),
+            "{error}"
+        );
         #[cfg(unix)]
         assert!(UploadPlan::read(Path::new("/"))
             .unwrap_err()
+            .to_string()
             .contains("has no name of its own"));
     }
 
@@ -1243,7 +1263,7 @@ mod tests {
         let scratch = Scratch::new();
         assert_eq!(
             UploadPlan::read(&scratch.join("nothing")),
-            Err("The local upload source does not exist".to_string())
+            Err(AppError::from("The local upload source does not exist"))
         );
     }
 
@@ -1272,11 +1292,13 @@ mod tests {
             paths: vec!["/srv/site/index.html".to_string()],
             count: 7,
         };
-        let error = conflicts.into_result().unwrap_err();
-        let payload: serde_json::Value =
-            serde_json::from_str(error.strip_prefix("UPLOAD_CONFLICT:").unwrap()).unwrap();
-        assert_eq!(payload["count"], 7);
-        assert_eq!(payload["paths"][0], "/srv/site/index.html");
+        assert_eq!(
+            conflicts.into_result().unwrap_err(),
+            AppError::UploadConflict {
+                paths: vec!["/srv/site/index.html".to_string()],
+                count: 7,
+            }
+        );
     }
 
     /// Сообщения передачи несут идентификатор операции: по нему интерфейс
@@ -1334,8 +1356,8 @@ mod tests {
         let report = |progress: &TransferProgress| seen.borrow_mut().push(progress.clone());
         let transfer = Transfer::new("download", "/srv/a", &report, None);
         assert_eq!(
-            transfer.finish(Err("boom".to_string())).unwrap_err(),
-            "boom"
+            transfer.finish(Err("boom".into())).unwrap_err(),
+            AppError::from("boom")
         );
         let seen = seen.into_inner();
         assert_eq!(seen.len(), 1);
@@ -1362,7 +1384,7 @@ mod live_tests {
         source: &Path,
         remote_root: &str,
         overwrite: bool,
-    ) -> (Result<(), String>, TransferProgress) {
+    ) -> (Result<(), AppError>, TransferProgress) {
         let seen = RefCell::new(Vec::new());
         let report = |progress: &TransferProgress| seen.borrow_mut().push(progress.clone());
         let plan = UploadPlan::read(source).unwrap();
@@ -1438,11 +1460,13 @@ mod live_tests {
 
         let (refused, _) = send(&mut client, &scratch.join("site"), &dir, false);
 
-        let error = refused.unwrap_err();
-        let payload: serde_json::Value =
-            serde_json::from_str(error.strip_prefix("UPLOAD_CONFLICT:").unwrap()).unwrap();
-        assert_eq!(payload["count"], 1);
-        assert_eq!(payload["paths"][0], format!("{dir}/site/index.html"));
+        assert_eq!(
+            refused.unwrap_err(),
+            AppError::UploadConflict {
+                paths: vec![format!("{dir}/site/index.html")],
+                count: 1,
+            }
+        );
         assert_eq!(
             sh(&mut client, &format!("cat '{dir}/site/index.html'")),
             "old"
@@ -1492,7 +1516,7 @@ mod live_tests {
             let (result, _) = send(&mut client, &scratch.join("site"), &dir, overwrite);
             let error = result.unwrap_err();
             assert!(
-                error.contains(&format!(
+                error.to_string().contains(&format!(
                     "{dir}/site/uploads is a symbolic link on the server"
                 )),
                 "{error}"
@@ -1522,7 +1546,9 @@ mod live_tests {
 
         let error = result.unwrap_err();
         assert!(
-            error.contains(&format!("{dir}/site is a symbolic link on the server")),
+            error
+                .to_string()
+                .contains(&format!("{dir}/site is a symbolic link on the server")),
             "{error}"
         );
         assert_eq!(listing(&mut client, &dir), "l ./site\nd ./storage");
@@ -1542,7 +1568,7 @@ mod live_tests {
 
         let error = result.unwrap_err();
         assert!(
-            error.contains(&format!(
+            error.to_string().contains(&format!(
                 "{dir}/site already exists on the server and is not a folder"
             )),
             "{error}"
@@ -1586,10 +1612,12 @@ mod live_tests {
 
         let error = result.unwrap_err();
         assert!(
-            error.contains("is a symbolic link on the server"),
+            error
+                .to_string()
+                .contains("is a symbolic link on the server"),
             "{error}"
         );
-        assert!(error.contains("stays on the server"), "{error}");
+        assert!(error.to_string().contains("stays on the server"), "{error}");
         assert_eq!(
             listing(&mut client, &dir),
             "d ./site\nl ./site/uploads\nd ./storage"
@@ -1638,7 +1666,10 @@ mod live_tests {
 
         fs::write(&file, "second").unwrap();
         let conflict = send(&mut client, &file, &dir, false).0.unwrap_err();
-        assert!(conflict.starts_with("UPLOAD_CONFLICT:"), "{conflict}");
+        assert!(
+            matches!(conflict, AppError::UploadConflict { .. }),
+            "{conflict}"
+        );
         assert_eq!(sh(&mut client, &format!("cat '{dir}/notes .txt'")), "first");
 
         assert_eq!(send(&mut client, &file, &dir, true).0, Ok(()));
@@ -1650,7 +1681,10 @@ mod live_tests {
         sh(&mut client, &format!("mkdir '{dir}/taken'"));
         let taken = scratch.file("taken", "x");
         let error = send(&mut client, &taken, &dir, false).0.unwrap_err();
-        assert!(error.contains("is a folder on the server"), "{error}");
+        assert!(
+            error.to_string().contains("is a folder on the server"),
+            "{error}"
+        );
     }
 
     /// Скачивает `source` так же, как команда `download_path`, на уже открытом
@@ -1659,7 +1693,7 @@ mod live_tests {
         client: &mut SshClient,
         source: &str,
         target: Destination,
-    ) -> Result<TransferProgress, String> {
+    ) -> Result<TransferProgress, AppError> {
         let report = |_: &TransferProgress| {};
         let mut transfer = Transfer::new("download", source, &report, None);
         let sftp = client.sftp().unwrap();
@@ -1778,7 +1812,7 @@ mod live_tests {
         )
         .unwrap_err();
 
-        assert!(refused.contains("already exists"), "{refused}");
+        assert!(refused.to_string().contains("already exists"), "{refused}");
         assert_eq!(fs::read_to_string(&existing).unwrap(), "mine");
 
         // Отмена приходит после первой переданной части: к этому времени
@@ -1799,7 +1833,7 @@ mod live_tests {
             Some(&cancelled),
         );
 
-        assert_eq!(result, Err(OPERATION_CANCELLED.to_string()));
+        assert_eq!(result, Err(AppError::CANCELLED));
         assert_eq!(local_names(&scratch.join("")), ["mine.txt"]);
     }
 }

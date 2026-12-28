@@ -8,6 +8,7 @@
 //! заново.
 
 use super::allowed;
+use crate::app_error::Refusal;
 use crate::models::{AutoProblem, AutoUpdates, AutoUpdatesOutcome, PackageManager, ServerProfile};
 use crate::package_manager;
 use crate::remote_write::{
@@ -16,9 +17,10 @@ use crate::remote_write::{
 use crate::script_output::{new_mark, sections};
 use crate::security_failure::{SecurityFailure, SecurityReason};
 use crate::server_path::ServerPath;
-use crate::ssh::{error_text, SshClient};
+use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::sudo::root_gap;
+use crate::AppError;
 use std::collections::HashMap;
 
 /// Чтение настроек и расписания; стоит перед скриптом с функцией `part`. Скрипты
@@ -140,7 +142,7 @@ pub(super) fn judge(parts: &HashMap<&str, Vec<&str>>) -> AutoUpdates {
 }
 
 /// Читает состояние отдельно от остального. Отказ, если на сервере не APT.
-fn read(client: &mut SshClient) -> Result<AutoUpdates, String> {
+fn read(client: &mut SshClient) -> Result<AutoUpdates, AppError> {
     let mark = new_mark();
     let script = [package_manager::COMMON_SCRIPT, SCRIPT, STATE_SCRIPT].join("\n");
     let output = client.exec_posix_script_bounded(&script, &[&mark], OUTPUT_LIMIT)?;
@@ -151,7 +153,7 @@ fn read(client: &mut SshClient) -> Result<AutoUpdates, String> {
         .copied()
         .unwrap_or_default();
     if package_manager::supported(word) != Some(PackageManager::Apt) {
-        return Err(SecurityFailure::new(SecurityReason::Unsupported, word).into_error());
+        return Err(SecurityFailure::new(SecurityReason::Unsupported, word).into());
     }
     Ok(judge(&parts))
 }
@@ -239,10 +241,10 @@ pub(super) fn set(
     profile: &ServerProfile,
     store: &Store,
     enabled: bool,
-) -> Result<AutoUpdatesOutcome, String> {
-    let refuse = |reason, detail: &str| Err(SecurityFailure::new(reason, detail).into_error());
+) -> Result<AutoUpdatesOutcome, AppError> {
+    let refuse = |reason, detail: &str| Err(SecurityFailure::new(reason, detail).into());
     if let Some(gap) = root_gap(client, profile, store)? {
-        return Err(SecurityFailure::from_gap(gap).into_error());
+        return Err(SecurityFailure::from_gap(gap).into());
     }
     let before = read(client)?;
     if enabled && !before.installed {
@@ -294,8 +296,10 @@ pub(super) fn set(
             overridden_by: overriding(client, &auto_updates, enabled),
             auto_updates,
         }),
+        // Показывают слова сервера, а не название причины.
         Err(error) => Ok(AutoUpdatesOutcome::Unknown {
-            detail: error_text(&error),
+            detail: SecurityFailure::of(&error)
+                .map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
         }),
     }
 }

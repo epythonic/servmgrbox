@@ -5,6 +5,7 @@ mod install;
 mod listing;
 mod system_files;
 
+use crate::app_error::Refusal;
 use crate::cron_failure::{CronFailure, CronReason};
 use crate::cron_schedule::{CronKind, CronTiming};
 use crate::models::{
@@ -13,6 +14,7 @@ use crate::models::{
 use crate::script_output::new_mark;
 use crate::ssh::with_client;
 use crate::storage::Store;
+use crate::AppError;
 use crontab::{apply, check_schedule, job_line, user_jobs, Change};
 use install::{change_user_crontab, read_user_crontab};
 use listing::{parse_listing, LISTING_LIMIT_BYTES, LISTING_SCRIPT};
@@ -26,12 +28,12 @@ pub(crate) fn list(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<CronList, String> {
+) -> Result<CronList, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let (crontab, user_failure) = match read_user_crontab(client) {
             Ok(crontab) => (crontab.unwrap_or_default(), None),
-            Err(error) => match CronFailure::parse(&error) {
-                Some(failure) => (Vec::new(), Some(failure)),
+            Err(error) => match CronFailure::of(&error) {
+                Some(failure) => (Vec::new(), Some(failure.clone())),
                 None => return Err(error),
             },
         };
@@ -79,18 +81,18 @@ pub(crate) fn forecast(
     program: CronKind,
     clock: Option<&str>,
     elapsed: u32,
-) -> Result<CronForecast, String> {
+) -> Result<CronForecast, AppError> {
     let timing = CronTiming::parse(schedule, program)
-        .map_err(|error| CronFailure::from(error).into_error())?;
+        .map_err(|error| AppError::from(CronFailure::from(error)))?;
     Ok(listing::forecast(&timing, clock, elapsed))
 }
 
 /// Задачу из системного файла здесь не меняют.
-fn require_user_job(id: &str) -> Result<(), String> {
+fn require_user_job(id: &str) -> Result<(), AppError> {
     if id.starts_with("user:") {
         Ok(())
     } else {
-        Err(CronFailure::new(CronReason::ReadOnly).into_error())
+        Err(CronFailure::new(CronReason::ReadOnly).into())
     }
 }
 
@@ -104,12 +106,12 @@ pub(crate) fn save(
     server_id: &str,
     input: &CronJobInput,
     operation_id: Option<&str>,
-) -> Result<CronWriteResult, String> {
+) -> Result<CronWriteResult, AppError> {
     // Края команды `job_line` обрезает, поэтому и проверяется она без них: при
     // вставке из буфера перевод строки в конце — обычное дело.
     let command = input.command.trim();
     if command.is_empty() || command.contains(['\n', '\r', '\0']) {
-        return Err(CronFailure::new(CronReason::Command).into_error());
+        return Err(CronFailure::new(CronReason::Command).into());
     }
     if let Some(id) = &input.id {
         require_user_job(id)?;
@@ -138,7 +140,7 @@ pub(crate) fn run_action(
     id: &str,
     action: CronAction,
     operation_id: Option<&str>,
-) -> Result<CronWriteResult, String> {
+) -> Result<CronWriteResult, AppError> {
     require_user_job(id)?;
     with_client(store, server_id, operation_id, |client, _| {
         change_user_crontab(client, &|current| {
@@ -308,7 +310,8 @@ mod live_tests {
             enabled: true,
         };
         let save = |input: &CronJobInput| super::save(&live.store, &server.id, input, None);
-        let refusal = |input: &CronJobInput| CronFailure::parse(&save(input).unwrap_err()).unwrap();
+        let refusal =
+            |input: &CronJobInput| CronFailure::of(&save(input).unwrap_err()).cloned().unwrap();
         let act = |id: &str, action| run_action(&live.store, &server.id, id, action, None);
         let list = || {
             list(&live.store, &server.id, None)

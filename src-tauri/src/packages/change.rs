@@ -15,12 +15,10 @@ use crate::models::{
 };
 use crate::package_failure::{PackageFailure, PackageReason};
 use crate::script_output::{new_mark, sections};
-use crate::ssh::{
-    command_error, ensure_not_cancelled, error_text, sanitize_remote_message, SshClient,
-    OPERATION_CANCELLED,
-};
+use crate::ssh::{command_error, ensure_not_cancelled, SshClient};
 use crate::storage::Store;
 use crate::sudo::{await_root_script_with_data, root_gap};
+use crate::AppError;
 use std::time::Duration;
 
 /// Скрипты изменения; те же файлы проверяют сценарии в `scripts/packages/`.
@@ -46,15 +44,15 @@ pub(super) struct Server<'a> {
 
 impl Server<'_> {
     /// Отказывает, если root недоступен. Ничего не меняет.
-    fn require_root(&mut self) -> Result<(), String> {
+    fn require_root(&mut self) -> Result<(), AppError> {
         match root_gap(self.client, self.profile, self.store)? {
-            Some(gap) => Err(PackageFailure::from_gap(gap).into_error()),
+            Some(gap) => Err(PackageFailure::from_gap(gap).into()),
             None => Ok(()),
         }
     }
 
     /// Запускает скрипт от root; отмена прекращает ожидание, но не скрипт.
-    fn run(&mut self, body: &str, arguments: &[&str], data: &str) -> Result<Answer, String> {
+    fn run(&mut self, body: &str, arguments: &[&str], data: &str) -> Result<Answer, AppError> {
         let output = await_root_script_with_data(
             self.client,
             self.profile,
@@ -92,7 +90,7 @@ fn told(output: &str) -> String {
         })
         .filter(|line| !line.trim().is_empty())
         .collect();
-    sanitize_remote_message(&lines[lines.len().saturating_sub(TOLD_LINES)..].join("\n"))
+    lines[lines.len().saturating_sub(TOLD_LINES)..].join("\n")
 }
 
 /// Что из плана не сделано: имена пакетов, которых нет, которые остались на
@@ -159,7 +157,7 @@ fn judge(
 }
 
 /// Подключается заново после потерянного ответа.
-fn reconnect(server: &Server) -> Result<SshClient, String> {
+fn reconnect(server: &Server) -> Result<SshClient, AppError> {
     let mut attempt = 1;
     loop {
         match SshClient::connect_with_cancellation(server.profile, None, server.store) {
@@ -177,10 +175,10 @@ fn settle(
     server: &Server,
     plan: &PackagePlan,
     change: &PackageChange,
-    reason: &str,
+    reason: &AppError,
 ) -> PackageOutcome {
-    let unknown = |error: &str| PackageOutcome::Unknown {
-        detail: error_text(error),
+    let unknown = |error: &AppError| PackageOutcome::Unknown {
+        detail: error.to_string(),
     };
     let mut fresh = match reconnect(server) {
         Ok(client) => client,
@@ -196,10 +194,10 @@ fn settle(
             break PackageOutcome::Continues;
         }
         // «Отменено» — слово приложения, а не сервера: показывать его незачем.
-        let detail = if reason == OPERATION_CANCELLED {
+        let detail = if reason.is_cancelled() {
             String::new()
         } else {
-            error_text(reason)
+            reason.to_string()
         };
         let outcome = judge(plan, change, &state, detail, None);
         if matches!(outcome, PackageOutcome::Done { .. }) {
@@ -225,14 +223,12 @@ pub(super) fn run(
     server: &mut Server,
     change: &PackageChange,
     shown: &[String],
-) -> Result<PackageOutcome, String> {
+) -> Result<PackageOutcome, AppError> {
     server.require_root()?;
     let plan = plan::build(server.client, change)?;
     let (kind, name) = change_words(change);
     if plan.lines != shown {
-        return Err(
-            PackageFailure::of(PackageReason::Changed, name.unwrap_or_default()).into_error(),
-        );
+        return Err(PackageFailure::named(PackageReason::Changed, name.unwrap_or_default()).into());
     }
     ensure_not_cancelled(server.client.cancellation_token().as_ref())?;
     // Дальше ответ «отменено» был бы неправдой: менеджер уже не остановить.
@@ -246,7 +242,7 @@ pub(super) fn run(
         Err(reason) => return Ok(settle(server, &plan, change, &reason)),
     };
     if answer.refused {
-        return Err(PackageFailure::from_script(&answer.output).into_error());
+        return Err(PackageFailure::from_script(&answer.output).into());
     }
     let stdout = &answer.output.stdout;
     let parts = sections(stdout, &mark);
@@ -272,7 +268,7 @@ pub(super) fn run(
         // Замок держит уже не наша работа: она закончилась, раз есть ответ.
         Ok(state) => Ok(judge(&plan, change, &state, detail, new_settings)),
         Err(error) => Ok(PackageOutcome::Unknown {
-            detail: error_text(&error),
+            detail: error.to_string(),
         }),
     }
 }
@@ -282,7 +278,7 @@ pub(super) fn check(
     client: &mut SshClient,
     change: &PackageChange,
     plan: &PackagePlan,
-) -> Result<PackageOutcome, String> {
+) -> Result<PackageOutcome, AppError> {
     Ok(settled(plan, change, &state(client)?))
 }
 
@@ -302,17 +298,17 @@ fn settled(plan: &PackagePlan, change: &PackageChange, state: &PackageState) -> 
 }
 
 /// Обновляет списки репозиториев. Пакеты не меняются.
-pub(super) fn refresh(server: &mut Server) -> Result<ListsRefresh, String> {
+pub(super) fn refresh(server: &mut Server) -> Result<ListsRefresh, AppError> {
     server.require_root()?;
     // Чужой и отсутствующий менеджер должен быть назван, а не принят за сбой.
     let work = state(server.client)?.work;
     if let PackageWork::Busy { program } = work {
         let names = program.into_iter().collect();
-        return Err(PackageFailure::about(PackageReason::Busy, names, "").into_error());
+        return Err(PackageFailure::about(PackageReason::Busy, names, "").into());
     }
     let answer = server.run(REFRESH_SCRIPT, &[], "")?;
     if answer.refused {
-        return Err(PackageFailure::from_script(&answer.output).into_error());
+        return Err(PackageFailure::from_script(&answer.output).into());
     }
     let detail = if answer.complete {
         String::new()

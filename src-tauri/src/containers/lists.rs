@@ -9,6 +9,7 @@ use crate::models::*;
 use crate::script_output::sections;
 use crate::ssh::{with_client, ContainerRuntime, SshClient, COMMAND_TIMEOUT};
 use crate::storage::Store;
+use crate::AppError;
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -19,13 +20,13 @@ const LOAD_LIMIT_BYTES: usize = 1024 * 1024;
 const BUILTIN_NETWORKS: [&str; 4] = ["bridge", "host", "none", "podman"];
 
 /// Среда контейнеров сервера; её отсутствие — отказ `Unavailable`.
-pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, AppError> {
     find(client)?.map_err(|detail| {
         ContainerFailure {
             detail,
             ..ContainerFailure::new(ContainerReason::Unavailable, "")
         }
-        .into_error()
+        .into()
     })
 }
 
@@ -36,7 +37,7 @@ fn list<T>(
     section: &str,
     parse: impl Fn(&HashMap<&str, Vec<&str>>) -> Vec<T>,
     operation_id: Option<&str>,
-) -> Result<ResourceList<T>, String> {
+) -> Result<ResourceList<T>, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = runtime_of(client)?;
         let (output, mark) = read_items(client, profile, store, &runtime, section, "")?;
@@ -57,7 +58,7 @@ pub fn list_containers(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ResourceList<Container>, String> {
+) -> Result<ResourceList<Container>, AppError> {
     list(
         store,
         server_id,
@@ -72,7 +73,7 @@ pub fn list_images(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerImage>, String> {
+) -> Result<ResourceList<ContainerImage>, AppError> {
     list(store, server_id, "images", parse_images, operation_id)
 }
 
@@ -81,7 +82,7 @@ pub fn list_volumes(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerVolume>, String> {
+) -> Result<ResourceList<ContainerVolume>, AppError> {
     list(store, server_id, "volumes", parse_volumes, operation_id)
 }
 
@@ -90,7 +91,7 @@ pub fn list_networks(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerNetwork>, String> {
+) -> Result<ResourceList<ContainerNetwork>, AppError> {
     list(store, server_id, "networks", parse_networks, operation_id)
 }
 
@@ -102,7 +103,7 @@ pub(super) fn names(
     store: &Store,
     runtime: &ContainerRuntime,
     kind: ResourceKind,
-) -> Result<HashSet<String>, String> {
+) -> Result<HashSet<String>, AppError> {
     let section = match kind {
         ResourceKind::Container => "containers",
         ResourceKind::Image => "images",
@@ -144,7 +145,7 @@ pub fn read_load(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<Vec<ContainerLoad>, String> {
+) -> Result<Vec<ContainerLoad>, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = runtime_of(client)?;
         let command = format!(

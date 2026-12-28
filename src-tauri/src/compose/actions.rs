@@ -6,16 +6,16 @@
 use super::profile::{changes, definitions};
 use super::projects::RunningProject;
 use super::session::{program_message, Call, Found, Prepared, Session};
+use crate::app_error::Refusal;
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::compose_command;
 use crate::models::{
     ComposeAction, ComposeActionRequest, ComposeChanges, ComposeOutcome, ComposeTarget,
     ServerProfile,
 };
-use crate::ssh::{
-    error_text, quote_shell, with_long_work_client, ExecOutput, SshClient, LONG_COMMAND_TIMEOUT,
-};
+use crate::ssh::{quote_shell, with_long_work_client, ExecOutput, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
+use crate::AppError;
 use std::time::Duration;
 
 /// Сколько ждать после запуска, прежде чем прочитать состояние: служба, которой
@@ -36,7 +36,7 @@ pub fn run_action(
     server_id: &str,
     request: &ComposeActionRequest,
     operation_id: Option<&str>,
-) -> Result<ComposeOutcome, String> {
+) -> Result<ComposeOutcome, AppError> {
     with_long_work_client(store, server_id, operation_id, |client, profile| {
         perform(client, profile, store, request)
     })
@@ -48,7 +48,7 @@ pub(super) fn perform(
     profile: &ServerProfile,
     store: &Store,
     request: &ComposeActionRequest,
-) -> Result<ComposeOutcome, String> {
+) -> Result<ComposeOutcome, AppError> {
     let plan = plan(request)?;
     let mut session = Session::open(client, profile, store)?;
     let found = session.find(&request.target)?;
@@ -78,8 +78,8 @@ enum Plan {
 }
 
 /// Отказ по значению, которое приложение не отправляет.
-fn invalid(value: &str) -> String {
-    ComposeFailure::new(ComposeReason::InvalidInput, value).into_error()
+fn invalid(value: &str) -> AppError {
+    ComposeFailure::new(ComposeReason::InvalidInput, value).into()
 }
 
 /// Годится ли имя службы: буквы, цифры и `_.-`, первой стоит буква или цифра.
@@ -91,7 +91,7 @@ fn is_service(name: &str) -> bool {
 }
 
 /// Проверяет просьбу и решает, чем её выполнить.
-fn plan(request: &ComposeActionRequest) -> Result<Plan, String> {
+fn plan(request: &ComposeActionRequest) -> Result<Plan, AppError> {
     let project = |arguments: &str| {
         Ok(Plan::Project {
             arguments: arguments.to_string(),
@@ -147,14 +147,14 @@ fn container_command(
     found: &Found,
     verb: &str,
     service: &str,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let replicas = found.running.iter().flat_map(|item| &item.replicas);
     let ids = replicas
         .filter(|item| item.service == service)
         .map(|item| quote_shell(&item.container.id))
         .collect::<Vec<_>>();
     if ids.is_empty() {
-        return Err(ComposeFailure::new(ComposeReason::NotFound, service).into_error());
+        return Err(ComposeFailure::new(ComposeReason::NotFound, service).into());
     }
     Ok(format!(
         "{} {verb} -- {}",
@@ -170,7 +170,7 @@ fn choose_call(
     session: &mut Session<'_>,
     request: &ComposeActionRequest,
     found: &Found,
-) -> Result<Call, String> {
+) -> Result<Call, AppError> {
     let prepared = match session.prepare(found) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -208,7 +208,7 @@ fn check_consent(
     request: &ComposeActionRequest,
     found: &Found,
     prepared: &Prepared,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let replicas = found
         .running
         .as_ref()
@@ -226,7 +226,7 @@ fn check_consent(
         changes: Some(Box::new(changes)),
         ..ComposeFailure::new(ComposeReason::Changed, &name)
     }
-    .into_error())
+    .into())
 }
 
 /// Относится ли согласие к этим изменениям. Показанный список нельзя сверить,
@@ -258,7 +258,7 @@ fn finish(
     session: &mut Session<'_>,
     request: &ComposeActionRequest,
     output: &ExecOutput,
-) -> Result<ComposeOutcome, String> {
+) -> Result<ComposeOutcome, AppError> {
     let done = output.exit_code == 0;
     if done
         && !matches!(
@@ -275,8 +275,10 @@ fn finish(
                 project: Box::new(running.project),
             },
             Ok(None) => ComposeOutcome::Gone,
+            // Показывают слова сервера, а не название причины.
             Err(error) => ComposeOutcome::Unknown {
-                detail: error_text(&error),
+                detail: ComposeFailure::of(&error)
+                    .map_or_else(|| error.to_string(), |failure| failure.detail.clone()),
             },
         });
     }
@@ -291,14 +293,14 @@ fn finish(
             .map(|running| Box::new(running.project)),
         ..ComposeFailure::with_detail(ComposeReason::Failed, target, program_message(output))
     }
-    .into_error())
+    .into())
 }
 
 /// Проект после действия: запущенный — по имени, новый — по папке.
 fn read_after(
     session: &mut Session<'_>,
     target: &ComposeTarget,
-) -> Result<Option<RunningProject>, String> {
+) -> Result<Option<RunningProject>, AppError> {
     match target {
         ComposeTarget::Known { name } => session.project(name),
         ComposeTarget::File { path } => {
@@ -313,6 +315,7 @@ fn read_after(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Просьба о действии с проектом `shop`.
     fn request(action: ComposeAction, service: Option<&str>) -> ComposeActionRequest {
@@ -379,7 +382,7 @@ mod tests {
             request(ComposeAction::Stop, Some("")),
         ] {
             let error = plan(&wrong).unwrap_err();
-            let failure = ComposeFailure::parse(&error).unwrap();
+            let failure = ComposeFailure::of(&error).unwrap();
             assert_eq!(failure.reason, ComposeReason::InvalidInput);
         }
     }
@@ -416,12 +419,12 @@ mod tests {
         assert!(!is_agreed(&unknown, &up));
     }
 
-    /// Причина стоит в конце сообщения и не теряется, а чужая пометка внутри
-    /// него причину отказа не подменяет.
+    /// Причина стоит в конце сообщения и не теряется, а слова программы
+    /// причину отказа не подменяют.
     #[test]
     fn the_end_of_a_long_message_is_kept() {
         let mut stderr = "step\n".repeat(200);
-        stderr.push_str("COMPOSE_FAILED:{\"reason\":\"notFound\"} failed to solve");
+        stderr.push_str("{\"reason\":\"notFound\"} failed to solve");
         let text = program_message(&ExecOutput {
             stdout: String::new(),
             stderr,
@@ -429,8 +432,12 @@ mod tests {
         });
         assert_eq!(text.lines().count(), 40);
         assert!(text.ends_with("failed to solve"), "{text}");
-        let error = ComposeFailure::with_detail(ComposeReason::Failed, "shop", text).into_error();
-        let failure = ComposeFailure::parse(&error).unwrap();
+        let error = AppError::from(ComposeFailure::with_detail(
+            ComposeReason::Failed,
+            "shop",
+            text,
+        ));
+        let failure = ComposeFailure::of(&error).unwrap();
         assert_eq!(failure.reason, ComposeReason::Failed);
     }
 }

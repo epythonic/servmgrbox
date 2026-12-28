@@ -7,7 +7,8 @@ use super::server::{unverified, ActiveUser, Change, Server};
 use super::{check_known_name, check_new_name};
 use crate::account_failure::{AccountFailure, AccountReason};
 use crate::models::{AccountOutcome, LoginState};
-use crate::ssh::{ensure_login_secrets, sanitize_remote_message};
+use crate::ssh::ensure_login_secrets;
+use crate::AppError;
 use zeroize::Zeroizing;
 
 /// Скрипт изменения одной записи или группы; тот же файл проверяют сценарии в
@@ -20,13 +21,13 @@ const GROUPS_SCRIPT: &str = include_str!("../scripts/account_groups.sh");
 const ADMIN_GROUPS: [&str; 3] = ["sudo", "wheel", "admin"];
 
 /// Отказ с этой причиной.
-fn refuse<T>(reason: AccountReason, target: &str) -> Result<T, String> {
-    Err(AccountFailure::about(reason, target, "").into_error())
+fn refuse<T>(reason: AccountReason, target: &str) -> Result<T, AppError> {
+    Err(AccountFailure::about(reason, target, "").into())
 }
 
 /// Отказывает в удалении и блокировке записи с UID 0 и пользователя
 /// соединения, под каким бы именем они ни были записаны.
-pub(super) fn refuse_protected(name: &str, uid: u32, active: &ActiveUser) -> Result<(), String> {
+pub(super) fn refuse_protected(name: &str, uid: u32, active: &ActiveUser) -> Result<(), AppError> {
     if uid == 0 {
         return refuse(AccountReason::IsRoot, name);
     }
@@ -37,7 +38,7 @@ pub(super) fn refuse_protected(name: &str, uid: u32, active: &ActiveUser) -> Res
 }
 
 /// Проверяет, что пароль можно передать через stdin одной строкой.
-pub(super) fn check_password(password: &str) -> Result<(), String> {
+pub(super) fn check_password(password: &str) -> Result<(), AppError> {
     if password.is_empty() || password.contains(['\n', '\r', '\0']) {
         return refuse(AccountReason::BadPassword, "");
     }
@@ -48,8 +49,8 @@ pub(super) fn check_password(password: &str) -> Result<(), String> {
 fn login_outcome(
     mode: &str,
     name: &str,
-    found: Result<Option<LoginState>, String>,
-) -> Result<AccountOutcome, String> {
+    found: Result<Option<LoginState>, AppError>,
+) -> Result<AccountOutcome, AppError> {
     use LoginState::{Expired, KeyOnly, Locked, Open, Unknown};
     let state = match found {
         Ok(Some(state)) => state,
@@ -72,7 +73,7 @@ pub(super) fn set_lock(
     name: &str,
     uid: u32,
     lock: bool,
-) -> Result<AccountOutcome, String> {
+) -> Result<AccountOutcome, AppError> {
     check_known_name(name)?;
     if lock {
         refuse_protected(name, uid, &server.active()?)?;
@@ -94,7 +95,7 @@ pub(super) fn send_password(
     name: &str,
     uid: u32,
     password: &str,
-) -> Result<Change, String> {
+) -> Result<Change, AppError> {
     let line = Zeroizing::new(format!("{name}:{password}\n"));
     server.change_with_data(
         CHANGE_SCRIPT,
@@ -112,7 +113,7 @@ pub(super) fn set_password(
     uid: u32,
     password: &str,
     accept_own: bool,
-) -> Result<AccountOutcome, String> {
+) -> Result<AccountOutcome, AppError> {
     check_known_name(name)?;
     check_password(password)?;
     let own = server.active()?.is(name, uid);
@@ -144,7 +145,7 @@ pub(super) fn set_shell(
     uid: u32,
     expected: &str,
     shell: &str,
-) -> Result<AccountOutcome, String> {
+) -> Result<AccountOutcome, AppError> {
     check_known_name(name)?;
     if !shell.starts_with('/') || shell.contains([':', '\n']) {
         return refuse(AccountReason::BadShell, shell);
@@ -207,7 +208,7 @@ fn removed(before: &[String], after: &[String]) -> Vec<String> {
 
 /// Проверяет имена групп: в скрипт они идут через запятую. Необычные имена с
 /// сервера (`machines$`, `domain users`) допустимы.
-pub(super) fn check_group_names(groups: &[String]) -> Result<(), String> {
+pub(super) fn check_group_names(groups: &[String]) -> Result<(), AppError> {
     groups.iter().try_for_each(|group| check_known_name(group))
 }
 
@@ -223,7 +224,7 @@ pub(super) fn set_groups(
     expected: &[String],
     wanted: &[String],
     accept_loss: bool,
-) -> Result<AccountOutcome, String> {
+) -> Result<AccountOutcome, AppError> {
     check_known_name(name)?;
     check_group_names(expected)?;
     check_group_names(wanted)?;
@@ -247,7 +248,7 @@ pub(super) fn set_groups(
         (wanted.to_vec(), AccountOutcome::Done)
     } else {
         let groups = split_groups(&output.stdout);
-        let detail = sanitize_remote_message(output.stderr.trim());
+        let detail = output.stderr.trim().to_string();
         (
             groups.clone(),
             AccountOutcome::PartlyChanged { groups, detail },
@@ -263,7 +264,7 @@ pub(super) fn set_groups(
         removed(expected, &now),
         || match change(server, &now, expected)? {
             Change::Made(output) if output.exit_code == 0 => Ok(()),
-            Change::Made(output) => Err(output.stderr.trim().to_string()),
+            Change::Made(output) => Err(output.stderr.trim().to_string().into()),
             Change::Lost(reason) => Err(reason),
         },
     );
@@ -284,7 +285,7 @@ fn run_plain(
     server: &mut Server,
     arguments: &[&str],
     name: &str,
-) -> Result<AccountOutcome, String> {
+) -> Result<AccountOutcome, AppError> {
     server.begin()?;
     Ok(match server.change(CHANGE_SCRIPT, arguments, name)? {
         Change::Made(_) => AccountOutcome::Done,
@@ -293,7 +294,7 @@ fn run_plain(
 }
 
 /// Создаёт обычную, не системную группу.
-pub(super) fn create_group(server: &mut Server, name: &str) -> Result<AccountOutcome, String> {
+pub(super) fn create_group(server: &mut Server, name: &str) -> Result<AccountOutcome, AppError> {
     check_new_name(name)?;
     run_plain(server, &["create-group", name], name)
 }
@@ -301,7 +302,7 @@ pub(super) fn create_group(server: &mut Server, name: &str) -> Result<AccountOut
 /// Отказывает в удалении группы, в которой состоит пользователь соединения: от
 /// неё могут зависеть его вход (`AllowGroups`) и права sudo, а вернуть группу
 /// было бы уже некому. Выйти из группы можно: это проверяет новое соединение.
-fn check_group_deletion(name: &str, active: &ActiveUser) -> Result<(), String> {
+fn check_group_deletion(name: &str, active: &ActiveUser) -> Result<(), AppError> {
     if active.groups.iter().any(|group| group == name) {
         return refuse(AccountReason::OwnGroup, name);
     }
@@ -314,7 +315,7 @@ pub(super) fn delete_group(
     server: &mut Server,
     name: &str,
     gid: u32,
-) -> Result<AccountOutcome, String> {
+) -> Result<AccountOutcome, AppError> {
     check_known_name(name)?;
     check_group_deletion(name, &server.active()?)?;
     run_plain(server, &["delete-group", name, &gid.to_string()], name)
@@ -353,7 +354,7 @@ mod tests {
             assert_eq!(reason_of(refused), AccountReason::NotApplied, "{mode}");
         }
         assert!(matches!(
-            login_outcome("lock", "bob", Err("gone".to_string())),
+            login_outcome("lock", "bob", Err("gone".into())),
             Ok(AccountOutcome::Unverified { .. })
         ));
     }

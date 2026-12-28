@@ -2,6 +2,7 @@
 //! `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::models::DiskEntry;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
@@ -113,7 +114,7 @@ fn live_a_server_without_containers_says_so() {
     let (live, id) = fw_server();
     let error = container_usage(&live.store, &id, None).unwrap_err();
     assert_eq!(
-        ContainerFailure::parse(&error).unwrap().reason,
+        ContainerFailure::of(&error).unwrap().reason,
         ContainerReason::Unavailable
     );
 }
@@ -248,7 +249,7 @@ fn live_a_cancelled_walk_is_stopped_on_the_server() {
             assert!(!walk.is_finished(), "{user}");
             cancel_operation(operation).unwrap();
             let error = walk.join().unwrap().unwrap_err();
-            assert_eq!(error, OPERATION_CANCELLED, "{user}");
+            assert!(error.is_cancelled(), "{user}");
         });
         assert_eq!(slow.running(), 0, "{user}");
     }

@@ -3,11 +3,10 @@
 //! Негодный сервер внутри файла — не отказ: он назван в показе, а остальные можно
 //! загрузить. Пароля от файла в отказе не бывает.
 
-use crate::ssh::SERVER_LIST_FAILED;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему с файлом не вышло.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ServerListReason {
     /// Пароль для нового файла короче восьми знаков.
@@ -31,7 +30,7 @@ pub(crate) enum ServerListReason {
 }
 
 /// Отказ выгрузить или загрузить список.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServerListFailure {
     pub reason: ServerListReason,
@@ -47,32 +46,20 @@ impl ServerListFailure {
             detail: detail.to_string(),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{SERVER_LIST_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(SERVER_LIST_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
     #[test]
     fn a_failure_survives_the_trip_and_other_text_is_not_one() {
         let failure = ServerListFailure::new(ServerListReason::NotWritten, "no space left");
         assert_eq!(
-            ServerListFailure::parse(&failure.clone().into_error()),
-            Some(failure)
+            ServerListFailure::of(&failure.clone().into()),
+            Some(&failure)
         );
-        assert_eq!(ServerListFailure::parse("no space left"), None);
     }
 }

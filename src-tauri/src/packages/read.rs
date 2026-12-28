@@ -12,6 +12,7 @@ use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
+use crate::AppError;
 use std::collections::{HashMap, HashSet};
 
 /// Скрипты раздела; те же файлы проверяют сценарии в `scripts/packages/`.
@@ -43,16 +44,15 @@ pub(super) struct Installed {
 }
 
 /// Менеджер по слову скрипта. Чужой и отсутствующий — отказ `Unsupported`.
-pub(super) fn manager_of(word: &str) -> Result<PackageManager, String> {
+pub(super) fn manager_of(word: &str) -> Result<PackageManager, AppError> {
     package_manager::supported(word).ok_or_else(|| {
         let names = Some(word.to_string()).filter(|name| !name.is_empty());
-        PackageFailure::about(PackageReason::Unsupported, names.into_iter().collect(), "")
-            .into_error()
+        PackageFailure::about(PackageReason::Unsupported, names.into_iter().collect(), "").into()
     })
 }
 
 /// Собирает состояние из ответа скрипта.
-fn parse_state(output: &str, mark: &str) -> Result<PackageState, String> {
+fn parse_state(output: &str, mark: &str) -> Result<PackageState, AppError> {
     let parts = sections(output, mark);
     let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
     let first = |name: &str| lines(name).first().copied().unwrap_or_default();
@@ -121,14 +121,14 @@ fn state_script() -> String {
 }
 
 /// Читает состояние пакетов.
-pub(super) fn state(client: &mut SshClient) -> Result<PackageState, String> {
+pub(super) fn state(client: &mut SshClient) -> Result<PackageState, AppError> {
     let mark = new_mark();
     let output = client.exec_posix_script_bounded(&state_script(), &[&mark], OUTPUT_LIMIT)?;
     parse_state(&output, &mark)
 }
 
 /// Узнаёт менеджер по возможностям сервера, не читая пакеты.
-fn manager(client: &mut SshClient) -> Result<PackageManager, String> {
+fn manager(client: &mut SshClient) -> Result<PackageManager, AppError> {
     let known = crate::ssh::detect_capabilities(client)?.package_manager;
     manager_of(match known.as_deref().unwrap_or_default() {
         "apt-get" => "apt",
@@ -186,7 +186,7 @@ fn pick<'a>(found: impl Iterator<Item = (&'a str, &'a str)>, words: &[String]) -
 }
 
 /// Ищет пакеты в репозиториях по имени.
-pub(super) fn search(client: &mut SshClient, query: &str) -> Result<PackageSearch, String> {
+pub(super) fn search(client: &mut SshClient, query: &str) -> Result<PackageSearch, AppError> {
     let manager = manager(client)?;
     let Some(words) = words_of(query) else {
         return Ok(PackageSearch {
@@ -214,7 +214,7 @@ pub(super) fn search(client: &mut SshClient, query: &str) -> Result<PackageSearc
 }
 
 /// Читает сведения о пакете.
-pub(super) fn details(client: &mut SshClient, name: &str) -> Result<PackageDetails, String> {
+pub(super) fn details(client: &mut SshClient, name: &str) -> Result<PackageDetails, AppError> {
     check_name(name)?;
     let manager = manager(client)?;
     let output =
@@ -223,12 +223,13 @@ pub(super) fn details(client: &mut SshClient, name: &str) -> Result<PackageDetai
         PackageManager::Apt => apt::details(&output),
         PackageManager::Apk => apk::details(&output, name),
     }
-    .ok_or_else(|| PackageFailure::of(PackageReason::NotFound, name).into_error())
+    .ok_or_else(|| PackageFailure::named(PackageReason::NotFound, name).into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::models::RebootNeed;
 
     /// Ответ скрипта на Debian: чужая архитектура, удержанный пакет, остатки
@@ -315,7 +316,7 @@ mod tests {
     fn another_manager_is_named() {
         let refused = |word: &str| {
             let error = parse_state(&format!("M manager\n{word}\n"), "M").unwrap_err();
-            PackageFailure::parse(&error).unwrap()
+            PackageFailure::of(&error).cloned().unwrap()
         };
         assert_eq!(refused("dnf").reason, PackageReason::Unsupported);
         assert_eq!(refused("dnf").names, ["dnf"]);

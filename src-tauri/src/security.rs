@@ -14,13 +14,14 @@ mod state;
 use crate::models::{AutoUpdatesOutcome, OutdatedPrograms, SecurityState};
 use crate::ssh::with_client;
 use crate::storage::Store;
+use crate::AppError;
 
 /// Читает состояние защиты. Ничего не меняет, root не нужен.
 pub(crate) fn state(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<SecurityState, String> {
+) -> Result<SecurityState, AppError> {
     with_client(store, server_id, operation_id, |client, _| {
         state::read(client)
     })
@@ -33,7 +34,7 @@ pub(crate) fn outdated(
     store: &Store,
     server_id: &str,
     operation_id: Option<&str>,
-) -> Result<OutdatedPrograms, String> {
+) -> Result<OutdatedPrograms, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         outdated::read(client, profile, store)
     })
@@ -45,7 +46,7 @@ pub(crate) fn set_auto_updates(
     server_id: &str,
     enabled: bool,
     operation_id: Option<&str>,
-) -> Result<AutoUpdatesOutcome, String> {
+) -> Result<AutoUpdatesOutcome, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         auto::set(client, profile, store, enabled)
     })

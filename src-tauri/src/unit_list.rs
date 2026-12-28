@@ -4,6 +4,7 @@
 use crate::models::{ActiveState, Autostart, LoadState, ServiceList, ServiceUnit};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
+use crate::AppError;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ pub(crate) fn read(
     client: &mut SshClient,
     keep: &[String],
     patience: Duration,
-) -> Result<Option<ServiceList>, String> {
+) -> Result<Option<ServiceList>, AppError> {
     let mark = new_mark();
     let mut arguments = vec![mark.as_str()];
     arguments.extend(keep.iter().map(String::as_str));
@@ -39,7 +40,7 @@ pub(crate) fn read(
     let list = parse_list(&output, &mark);
     // Начало без конца — оборванный список, а не короткий.
     if list.is_some() && !sections(&output, &mark).contains_key("end") {
-        return Err("The server returned an incomplete list of services".to_string());
+        return Err("The server returned an incomplete list of services".into());
     }
     Ok(list)
 }

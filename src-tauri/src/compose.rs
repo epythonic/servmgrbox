@@ -16,6 +16,7 @@ mod session;
 #[cfg(test)]
 mod live_tests {
     use super::{actions, files, profile, projects};
+    use crate::app_error::Refusal;
     use crate::compose_failure::{ComposeFailure, ComposeReason};
     use crate::container_runtime::live_tests::FakeDocker;
     use crate::models::*;
@@ -23,6 +24,7 @@ mod live_tests {
     use crate::ssh::live_tests::docker_server;
     use crate::ssh::{quote_shell, with_client};
     use crate::sudo::live_tests::{LiveAccount, PASSWORD};
+    use crate::AppError;
 
     const FILE: &str = "/tmp/fake-docker/compose.yml";
 
@@ -273,8 +275,10 @@ mod live_tests {
     }
 
     /// Отказ с кодом.
-    fn refusal(error: String) -> ComposeFailure {
-        ComposeFailure::parse(&error).unwrap_or_else(|| panic!("{error}"))
+    fn refusal(error: AppError) -> ComposeFailure {
+        ComposeFailure::of(&error)
+            .cloned()
+            .unwrap_or_else(|| panic!("{error}"))
     }
 
     /// Запущенный проект с этим именем.

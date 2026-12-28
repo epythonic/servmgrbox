@@ -1,6 +1,7 @@
 //! Передача данных между каналом SSH и сокетом в обе стороны.
 
 use super::sessions::Link;
+use crate::AppError;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,7 +77,7 @@ pub(super) fn pump(
     mut channel: ssh2::Channel,
     mut socket: TcpStream,
     link: &Link,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     socket
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
@@ -124,7 +125,7 @@ fn exchange(
     socket: &mut TcpStream,
     to_ssh: &mut Flow,
     link: &Link,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let mut chunk = [0u8; 32 * 1024];
     let mut to_socket = Flow::default();
     let mut last_progress = Instant::now();
@@ -138,7 +139,7 @@ fn exchange(
                     progressed = true;
                 }
                 Err(error) if is_not_ready(&error) => {}
-                Err(error) => return Err(format!("Tunnel socket read failed: {error}")),
+                Err(error) => return Err(format!("Tunnel socket read failed: {error}").into()),
             }
         }
         let sent = to_ssh
@@ -152,7 +153,7 @@ fn exchange(
             match channel.send_eof() {
                 Ok(()) => to_ssh.finished = true,
                 Err(error) if error.code() == SSH_WOULD_BLOCK => {}
-                Err(error) => return Err(format!("Tunnel SSH write failed: {error}")),
+                Err(error) => return Err(format!("Tunnel SSH write failed: {error}").into()),
             }
         }
         if to_socket.wants_more() {
@@ -165,7 +166,7 @@ fn exchange(
                     progressed = true;
                 }
                 Err(error) if is_not_ready(&error) => {}
-                Err(error) => return Err(format!("Tunnel SSH read failed: {error}")),
+                Err(error) => return Err(format!("Tunnel SSH read failed: {error}").into()),
             }
         }
         progressed |= to_socket

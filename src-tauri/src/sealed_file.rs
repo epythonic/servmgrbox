@@ -3,6 +3,7 @@
 //! Устройство одно: отметка вида файла, версия, соль, одноразовое число и
 //! зашифрованное содержимое. Файл всегда появляется на своём месте целиком.
 
+use crate::AppError;
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -107,7 +108,12 @@ impl Format {
     }
 
     /// Шифрует содержимое и отвечает целым файлом.
-    pub(crate) fn seal(&self, key: &Key, salt: &Salt, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn seal(
+        &self,
+        key: &Key,
+        salt: &Salt,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, AppError> {
         let mut nonce = [0; NONCE_LENGTH];
         OsRng.fill_bytes(&mut nonce);
         let payload = Payload {
@@ -140,7 +146,7 @@ pub(crate) fn new_salt() -> Salt {
 }
 
 /// Ключ шифрования из пароля. Работает долго нарочно: подбор обходится дорого.
-pub(crate) fn derive_key(password: &str, salt: &Salt) -> Result<Key, String> {
+pub(crate) fn derive_key(password: &str, salt: &Salt) -> Result<Key, AppError> {
     let mut key = Zeroizing::new([0; KEY_LENGTH]);
     Params::new(64 * 1024, 3, 1, Some(KEY_LENGTH))
         .and_then(|params| {

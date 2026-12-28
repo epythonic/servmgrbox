@@ -13,6 +13,7 @@ use crate::models::{
 use crate::package_failure::{PackageFailure, PackageReason};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
+use crate::AppError;
 use std::collections::HashSet;
 
 /// Скрипт плана; тот же файл проверяют сценарии в `scripts/packages/`.
@@ -79,10 +80,10 @@ fn check_state(state: &PackageState, change: &PackageChange) -> Result<(), Packa
         return Ok(());
     };
     let Some(package) = state.packages.iter().find(|package| package.name == *name) else {
-        return Err(PackageFailure::of(PackageReason::NotFound, name));
+        return Err(PackageFailure::named(PackageReason::NotFound, name));
     };
     if package.held && matches!(change, PackageChange::Upgrade { .. }) {
-        return Err(PackageFailure::of(PackageReason::Held, name));
+        return Err(PackageFailure::named(PackageReason::Held, name));
     }
     Ok(())
 }
@@ -151,10 +152,10 @@ fn parse(
     match change {
         PackageChange::Install { name } if !has(&plan.installs, name) => {
             if state.packages.iter().any(|package| package.name == *name) {
-                return Err(PackageFailure::of(PackageReason::Changed, name));
+                return Err(PackageFailure::named(PackageReason::Changed, name));
             }
             if !parts.contains_key("known") {
-                return Err(PackageFailure::of(PackageReason::NotFound, name));
+                return Err(PackageFailure::named(PackageReason::NotFound, name));
             }
             return Err(rejected());
         }
@@ -256,18 +257,21 @@ fn parse(
 }
 
 /// Строит план изменения. Ничего не меняет, root не нужен.
-pub(super) fn build(client: &mut SshClient, change: &PackageChange) -> Result<PackagePlan, String> {
+pub(super) fn build(
+    client: &mut SshClient,
+    change: &PackageChange,
+) -> Result<PackagePlan, AppError> {
     let (kind, name) = change_words(change);
     if let Some(name) = name {
         check_name(name)?;
     }
     let state = state(client)?;
-    check_state(&state, change).map_err(PackageFailure::into_error)?;
+    check_state(&state, change)?;
     let mark = new_mark();
     let arguments: Vec<&str> = [mark.as_str(), kind].into_iter().chain(name).collect();
     let output =
         client.exec_posix_script_bounded(&script(PLAN_SCRIPT), &arguments, OUTPUT_LIMIT)?;
-    parse(&output, &mark, &state, change).map_err(PackageFailure::into_error)
+    parse(&output, &mark, &state, change).map_err(AppError::from)
 }
 
 #[cfg(test)]
