@@ -146,12 +146,12 @@ Pentru salvarea fișierelor, pe server sunt necesare `sha256sum` și `stat`: amb
 
 ## Instalare
 
-Încă nu există versiuni publicate: programul de instalare se construiește din surse, așa cum este descris mai jos. Ce se schimbă de la o versiune la alta este scris în [lista modificărilor](CHANGELOG.md) (în rusă).
+Fișierele gata făcute se află la [versiunile publicate](https://github.com/epythonic/servmgrbox/releases): programul de instalare pentru macOS și un `.deb` de probă pentru Linux, care se instalează cu `sudo apt install ./<fișier>`. Fișierul `.rpm`, AppImage și programul de instalare pentru Windows se construiesc din surse, așa cum este descris mai jos. Ce se schimbă de la o versiune la alta este scris în [lista modificărilor](CHANGELOG.md) (în rusă).
 
 | Sistem | Fișier | Ce s-a verificat |
 | --- | --- | --- |
 | macOS 13 sau mai nou, Intel și Apple Silicon | `servmgrbox_<versiune>_universal.dmg` | Fereastra și lucrul cu serverele pe Apple Silicon; pe Intel nu a fost pornit |
-| Linux x86_64 cu WebKitGTK 4.1: Debian 12, Ubuntu 22.04 sau mai nou, Fedora | `.deb`, `.rpm`, `.AppImage` | Instalarea pe sisteme curate și fereastra pe un ecran virtual X11; neverificat pe un desktop real și pe Wayland |
+| Linux x86_64 cu WebKitGTK 4.1: Debian 12 sau mai nou, Ubuntu 22.04 sau mai nou, Fedora | `.deb`, `.rpm`, `.AppImage` | Instalarea pe sisteme curate și fereastra pe un ecran virtual X11; neverificat pe un desktop real și pe Wayland |
 | Windows 10 și 11, x64 | `servmgrbox_<versiune>_x64-setup.exe` | Neverificat: nimeni nu a deschis încă fereastra pe Windows, [lista de verificare](docs/WINDOWS-CHECK.md) (în rusă) așteaptă un om |
 
 Aplicația nu este semnată cu certificate plătite, de aceea sistemul avertizează la prima pornire:
@@ -161,7 +161,7 @@ Aplicația nu este semnată cu certificate plătite, de aceea sistemul avertizea
 
 AppImage ia din sistem bibliotecile grafice (`libGLESv2`) și FUSE; fără FUSE porniți-l cu `--appimage-extract-and-run`.
 
-Aveți încredere în fișier doar dacă aveți încredere în sursa lui. Lângă programul de instalare se află `SHA256SUMS`: `shasum -a 256 -c SHA256SUMS` pe macOS, `sha256sum -c SHA256SUMS` pe Linux, `Get-FileHash` în PowerShell.
+Aveți încredere în fișier doar dacă aveți încredere în sursa lui. Lângă programul de instalare se află `SHA256SUMS`: `shasum -a 256 --ignore-missing -c SHA256SUMS` pe macOS, `sha256sum --ignore-missing -c SHA256SUMS` pe Linux, `Get-FileHash` în PowerShell.
 
 Aplicația nu caută singură actualizări. Versiunea nouă se instalează peste cea veche, iar serverele și parolele rămân.
 

@@ -146,12 +146,12 @@ Saving files needs `sha256sum` and `stat` on the server: both come with GNU core
 
 ## Installation
 
-There are no releases yet: the installer is built from the sources, as described below. What changes between versions is in the [changelog](CHANGELOG.md) (in Russian).
+Ready files are in the [releases](https://github.com/epythonic/servmgrbox/releases): the installer for macOS and a trial `.deb` for Linux, installed with `sudo apt install ./<file>`. The `.rpm`, the AppImage and the installer for Windows are built from the sources, as described below. What changes between versions is in the [changelog](CHANGELOG.md) (in Russian).
 
 | System | File | What was checked |
 | --- | --- | --- |
 | macOS 13 or newer, Intel and Apple Silicon | `servmgrbox_<version>_universal.dmg` | The window and work with servers on Apple Silicon; never started on Intel |
-| Linux x86_64 with WebKitGTK 4.1: Debian 12, Ubuntu 22.04 or newer, Fedora | `.deb`, `.rpm`, `.AppImage` | Installation on clean systems and the window on a virtual X11 screen; not checked on a real desktop or on Wayland |
+| Linux x86_64 with WebKitGTK 4.1: Debian 12 or newer, Ubuntu 22.04 or newer, Fedora | `.deb`, `.rpm`, `.AppImage` | Installation on clean systems and the window on a virtual X11 screen; not checked on a real desktop or on Wayland |
 | Windows 10 and 11, x64 | `servmgrbox_<version>_x64-setup.exe` | Not checked: nobody has opened the window on Windows yet, the [checklist](docs/WINDOWS-CHECK.md) (in Russian) is waiting |
 
 The app is not signed with paid certificates, so the system warns at the first start:
@@ -161,7 +161,7 @@ The app is not signed with paid certificates, so the system warns at the first s
 
 The AppImage takes the graphics libraries (`libGLESv2`) and FUSE from the system; without FUSE start it with `--appimage-extract-and-run`.
 
-Trust the file only if you trust where it came from. `SHA256SUMS` lies next to the installer: `shasum -a 256 -c SHA256SUMS` on macOS, `sha256sum -c SHA256SUMS` on Linux, `Get-FileHash` in PowerShell.
+Trust the file only if you trust where it came from. `SHA256SUMS` lies next to the installer: `shasum -a 256 --ignore-missing -c SHA256SUMS` on macOS, `sha256sum --ignore-missing -c SHA256SUMS` on Linux, `Get-FileHash` in PowerShell.
 
 The app does not look for updates. A new version is installed over the old one, and the servers and passwords stay.
 
