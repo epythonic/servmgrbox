@@ -36,7 +36,12 @@ DOCKERFILE
 
 # run NAME MANAGER: сценарии менеджера на одном образе
 run() {
-  docker run --rm --network none \
+  local disks=()
+  # Файл блокировки APT на своём временном диске получает малый номер: сценарий
+  # чужого замка находит файл с таким же номером сразу. На диске системы номера
+  # доходят до миллионов, и подбор не укладывался в отведённое время.
+  [ "$2" = apt ] && disks=(--tmpfs /var/cache/apt/archives:mode=755)
+  docker run --rm --network none ${disks[@]+"${disks[@]}"} \
     -v "$root/src-tauri/src/scripts:/scripts:ro" \
     -v "$root/scripts/packages:/scenarios:ro" \
     "servmgrbox-test-packages-$1:$version" sh "/scenarios/$2-scenarios.sh" >"$logs/$1" 2>&1
