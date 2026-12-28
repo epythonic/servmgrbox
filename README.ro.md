@@ -50,7 +50,7 @@ Descărcați fișierul de la [versiunile publicate](https://github.com/epythonic
 - **macOS:** aplicația nu este semnată cu un certificat Apple, de aceea sistemul oprește prima pornire. Deschideți System Settings → Privacy & Security și apăsați „Open Anyway”.
 - **Linux:** rulați `sudo apt install ./servmgrbox_<versiune>_amd64.deb` în dosarul cu fișierul.
 
-Nu există program de instalare pentru Windows: nimeni nu a deschis încă aplicația acolo. Aplicația nu caută singură actualizări; versiunea nouă se instalează peste cea veche, iar serverele și parolele rămân. Ce se schimbă de la o versiune la alta este scris în [lista modificărilor](CHANGELOG.md) (în rusă).
+Nu există program de instalare pentru Windows: nimeni nu a deschis încă aplicația acolo. Aplicația nu caută singură actualizări; versiunea nouă se instalează peste cea veche, iar serverele și parolele rămân. Ce se schimbă de la o versiune la alta este scris în [lista modificărilor](CHANGELOG.md) (în engleză).
 
 ## Construire din surse
 
@@ -63,7 +63,7 @@ npm install
 npm run tauri dev
 ```
 
-Arhitectura, serverele de test, verificările și construirea programelor de instalare sunt descrise în [ghidul de dezvoltare](docs/DEVELOPMENT.md), iar erorile cunoscute și planurile în [raportul de audit](docs/AUDIT.md) (ambele în rusă).
+Arhitectura, serverele de test, verificările și construirea programelor de instalare sunt descrise în [ghidul de dezvoltare](docs/DEVELOPMENT.md) (în engleză).
 
 ## Licență
 

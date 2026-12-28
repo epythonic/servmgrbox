@@ -1,69 +1,71 @@
-# Разработка servmgrbox
+# Developing servmgrbox
 
-Как устроено приложение, почему так решено, как его собрать и проверить. Что оно умеет и как его поставить, сказано в [README](../README.ru.md), известные ошибки и план работ — в [аудите](AUDIT.md).
+How the app works, why it was made this way, how to build and check it. What it does and how to install it is in the [README](../README.md).
 
-## Как устроено
+The working documents of the project are in Russian: the comments in the code, the [audit report](AUDIT.md) with the known bugs and the work plan, and the specifications in `openspec/`.
 
-### Архитектура
+## How it works
+
+### Architecture
 
 ```mermaid
 flowchart LR
-    U([Окно приложения<br/>Vue 3, TypeScript, xterm.js]) -->|команды Tauri| B[Бэкенд на Rust]
-    B -->|события: терминал, логи, передача файлов| U
-    B --> D[(SQLite<br/>профили, туннели, команды)]
-    B --> V[(Файл секретов<br/>Argon2id, AES-256-GCM)]
+    U([App window<br/>Vue 3, TypeScript, xterm.js]) -->|Tauri commands| B[Rust backend]
+    B -->|events: terminal, logs, transfers| U
+    B --> D[(SQLite<br/>profiles, tunnels, commands)]
+    B --> V[(Secrets file<br/>Argon2id, AES-256-GCM)]
     B --> K[(~/.ssh/known_hosts)]
-    B -->|SSH и SFTP| S([Linux-сервер])
-    B -->|SSH| J[Промежуточный сервер] -->|SSH| S
+    B -->|SSH and SFTP| S([Linux server])
+    B -->|SSH| J[Bastion host] -->|SSH| S
 ```
 
-Интерфейс не обращается к сети и файлам сам: всё идёт через команды бэкенда. Обычные запросы к серверу идут по одному общему соединению, а терминалы, живые логи и туннели открывают свои. Долгая работа — передача файлов, операции с пакетами, Compose, загрузка образов, быстрые команды — идёт по второму соединению и экраны не задерживает. У сохранённых команд соединение третье: срока у них нет.
+The interface never touches the network or files itself: everything goes through backend commands. Ordinary requests to a server share one connection, while terminals, live logs and tunnels open their own. Long work — file transfers, package operations, Compose, image pulls, quick commands — runs over a second connection and does not hold up the screens. Saved commands have a third one: they may run for as long as they like.
 
-У каждой команды к серверу своя операция. Чтение, которое больше не нужно, отменяется само; действия и передачи файлов встают в очередь своего сервера и не отменяются, когда вы уходите с экрана. Список операций показывает, что идёт, что ждёт и чем закончилось, а закрытие вкладки или окна при идущей работе сначала задаёт вопрос.
+Every command sent to a server is an operation of its own. A read that is no longer needed is cancelled automatically; actions and file transfers wait in their server's queue and are not cancelled when you leave the screen. The list of operations shows what is running, what is waiting and how each one ended, and closing a tab or the window while work is running asks first.
 
-### Подключение и права
+### Connection and privileges
 
 ```mermaid
 flowchart LR
-    C([Подключение]) --> H{Ключ сервера<br/>в known_hosts?}
-    H -->|совпал| A[Вход по паролю, ключу<br/>или через ssh-agent]
-    H -->|новый или другой| Q[Показать отпечаток<br/>и спросить]
-    Q -->|принят| A
-    A --> P[Определить возможности<br/>сервера]
-    P --> R{Нужен root?}
-    R -->|нет| X([Выполнить команду])
-    R -->|да| Z[root, sudo без пароля<br/>или сохранённый пароль sudo]
+    C([Connect]) --> H{Host key<br/>in known_hosts?}
+    H -->|matches| A[Sign in with a password,<br/>a key or ssh-agent]
+    H -->|new or different| Q[Show the fingerprint<br/>and ask]
+    Q -->|accepted| A
+    A --> P[Detect what<br/>the server has]
+    P --> R{Root needed?}
+    R -->|no| X([Run the command])
+    R -->|yes| Z[root, passwordless sudo<br/>or the saved sudo password]
     Z --> X
 ```
 
-Нужен ли root, приложение выясняет до действия, поэтому команда, которая что-то меняет, запускается один раз. Пароль sudo сначала проверяется отдельной командой; он передаётся через stdin и не виден в списке процессов сервера. Аргументы команд экранируются, а размер ответа ограничен.
+The app finds out whether it needs root before it acts, so a command that changes something runs only once. The sudo password is first checked by a separate command; it goes over stdin, so it never shows in the server's process list. Command arguments are quoted, and the size of a reply is limited.
 
-Чтобы сохранять файлы, на сервере нужны `sha256sum` и `stat`: они есть в GNU coreutils и в BusyBox. Оболочка входа пользователя может быть любой, в том числе csh. Для ключей и cron дополнительные программы не нужны.
+Saving files needs `sha256sum` and `stat` on the server: both come with GNU coreutils and with BusyBox. The user's login shell can be anything, csh included. Keys and cron need no extra programs.
 
-## Решения
+## Decisions
 
-| Решение | Почему | Цена |
+| Decision | Why | Trade-off |
 | --- | --- | --- |
-| Без агента на сервере | Нечего ставить, обновлять и защищать: хватает доступа по SSH | Данные берутся из вывода команд, а он отличается между дистрибутивами |
-| Tauri 2 и Rust | Лёгкое приложение на системном webview; SSH и секреты остаются в Rust | Webview у macOS, Windows и Linux разные, интерфейс надо проверять на каждой |
-| Весь интерфейс — компоненты Vue 3, а каждый текст лежит в словаре | Правка одного экрана не ломает другой, русский и английский одинаково полны | Новый текст приходится писать сразу на двух языках |
-| Своё SSH-соединение через libssh2 | Одинаково работает на всех системах, не зависит от установленного `ssh` | Для входа через ssh-agent одна функция libssh2 вызывается напрямую, и это один из двух модулей проекта с `unsafe`; второй задаёт вопрос перед тем, как macOS завершит приложение. `~/.ssh/config` читается по правилам OpenSSH, но условия `Match` не вычисляются, и форма об этом говорит |
-| Общий с OpenSSH `known_hosts` | Уже известным серверам не нужно доверять заново | Ошибка в записи затронет и обычный `ssh` |
-| Секреты в своём зашифрованном файле | Работает одинаково везде, файл бесполезен без мастер-пароля | Забытый мастер-пароль восстановить нельзя: остаётся удалить все сохранённые пароли, и для этого он не нужен |
+| No agent on the server | Nothing to install, update or secure: SSH access is enough | Data comes from command output, which differs between distributions |
+| Tauri 2 and Rust | A light app on the system webview; SSH and secrets stay in Rust | macOS, Windows and Linux have different webviews, so the interface needs checking on each |
+| The whole interface is Vue 3 components, and every text lives in a dictionary | A change on one screen does not break another, and Russian and English stay equally complete | A new text has to be written in both languages at once |
+| Its own SSH connection through libssh2 | Works the same on every system, whether or not `ssh` is installed | One function of libssh2 is called directly to sign in with ssh-agent, which takes one of the two `unsafe` modules of the project; the other asks the question before macOS ends the app. `~/.ssh/config` is read by the rules of OpenSSH, but `Match` conditions are not evaluated, and the form says so |
+| `known_hosts` shared with OpenSSH | Servers you already know need no new approval | A mistake in that file affects plain `ssh` too |
+| Secrets in an encrypted file of its own | Works the same everywhere, and the file is useless without the master password | A forgotten master password cannot be recovered: only deleting all saved passwords is left, and it does not need that password |
 
-## Стек
+## Tech stack
 
-| Слой | Технологии |
+| Layer | Technologies |
 | --- | --- |
-| Приложение | Tauri 2 |
-| Бэкенд | Rust 1.89+, `ssh2` (libssh2) |
-| Интерфейс | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, обычный CSS |
-| Хранение | SQLite (`rusqlite`), файл секретов: Argon2id и AES-256-GCM |
-| Проверка | `tsc`, `cargo check`, `cargo test`, контейнеры Alpine и Debian в Docker |
+| Application | Tauri 2 |
+| Backend | Rust 1.89+, `ssh2` (libssh2) |
+| Interface | Vue 3.5, Pinia, vue-i18n, TypeScript 6.0, Vite 8, xterm.js, plain CSS |
+| Storage | SQLite (`rusqlite`), secrets file: Argon2id and AES-256-GCM |
+| Checks | `tsc`, `cargo check`, `cargo test`, Alpine and Debian containers in Docker |
 
-## Сборка и тестовые серверы
+## Building and test servers
 
-Нужны Node.js, Rust 1.89 или новее и [системные зависимости Tauri 2](https://v2.tauri.app/start/prerequisites/).
+You need Node.js, Rust 1.89 or newer and the [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 git clone git@github.com:epythonic/servmgrbox.git
@@ -72,151 +74,151 @@ npm install
 npm run tauri dev
 ```
 
-Первый запуск собирает все зависимости Rust и занимает несколько минут.
+The first run builds every Rust dependency and takes a few minutes.
 
-Для проб есть три одноразовых сервера Alpine в Docker:
+To try things out, there are three disposable Alpine servers in Docker:
 
 ```bash
 ./scripts/alpine-ssh-test-servers.sh up
 ```
 
-Добавьте в приложении хост `localhost`, порт `2221`, `2222` или `2223`, пользователя `root` и пароль `servmgrbox123`. Убрать серверы: та же команда с `down`.
+In the app, add the host `localhost` with port `2221`, `2222` or `2223`, user `root` and password `servmgrbox123`. The same command with `down` removes the servers.
 
-Сервер с настоящим Docker внутри запускается отдельно, потому что ему нужен контейнер с полными правами (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, порт `2226`, пользователь и пароль те же. Команда `up` поднимает и сервер с UFW (порт `2224`), и сервер с systemd и firewalld (порт `2227`), и сервер, который можно перезагружать (порт `2228`).
+A server with a real Docker inside is started separately, because it needs a container with full rights (`--privileged`): `./scripts/alpine-ssh-test-servers.sh up-docker`, port `2226`, the same user and password. `up` also starts a server with UFW (port `2224`), one with systemd and firewalld (port `2227`), and one that can be rebooted (port `2228`).
 
-Установщики собирают скрипты, результат ложится в `release/`:
-
-```bash
-./scripts/release/build-macos.sh    # macOS, нужны обе цели Rust: aarch64- и x86_64-apple-darwin
-./scripts/release/build-linux.sh    # Linux, в Docker на любой системе
-```
-
-Установщик Windows собирает задание `release-windows.yml` в GitHub Actions; оно запускается только вручную.
-
-AppImage берёт из системы графические библиотеки (`libGLESv2`) и FUSE; без FUSE его запускают с ключом `--appimage-extract-and-run`.
-
-## Проверки
+Scripts build the installers and put them into `release/`:
 
 ```bash
-npm run check                                            # линтер, тесты и сборка интерфейса, проверка Rust
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # линтер Rust, как в CI
-cargo test --manifest-path src-tauri/Cargo.toml          # модульные тесты Rust
-cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # тесты на тестовых SSH-серверах
-./scripts/test-remote-writes.sh                          # скрипты записи на сервер, в Docker
-./scripts/test-firewall.sh                               # скрипты файрвола и действие правил, в Docker
-./scripts/test-accounts.sh                               # скрипты пользователей и настоящие входы, в Docker
-./scripts/test-access.sh                                 # скрипты, которые заранее проверяют права, в Docker
-./scripts/test-commands.sh                               # скрипт, который запускает сохранённые команды, в Docker
-./scripts/test-packages.sh                               # скрипты пакетов с настоящими APT и apk, в Docker
+./scripts/release/build-macos.sh    # macOS, needs both Rust targets: aarch64- and x86_64-apple-darwin
+./scripts/release/build-linux.sh    # Linux, in Docker on any system
 ```
 
-Автотесты пока покрывают только часть кода. `test-remote-writes.sh` запускает скрипты, которые заменяют файлы на сервере, в одноразовых контейнерах Alpine и Debian; первый запуск скачивает образы. Тестам с `--ignored live` нужны тестовые серверы: `./scripts/alpine-ssh-test-servers.sh up`; без `up-docker` тесты контейнеров пропускаются и сообщают об этом.
+The Windows installer is built by the `release-windows.yml` job in GitHub Actions, which starts only by hand.
 
-Каркас, диалоги и сообщения интерфейса проверяются в браузере с подставным бэкендом: запустите `npm run dev` и откройте <http://127.0.0.1:1420/scripts/ui-scenarios/>. Итог появится в углу страницы. Адрес с `#cron` или именем другого раздела выполнит только его сценарии, а `#shared` — сценарии каркаса; в разных вкладках они идут одновременно. Функции без окна проверяет `npm test`, границы между слоями — `npm run lint`. Остальное проверяйте на тестовых серверах.
+The AppImage takes the graphics libraries (`libGLESv2`) and FUSE from the system; without FUSE it is started with `--appimage-extract-and-run`.
 
-Профили и секреты лежат в папке данных приложения, на macOS это `~/Library/Application Support/io.github.epythonic.servmgrbox`. Данные оригинального Serverbox лежат в другой папке, приложения друг другу не мешают.
+## Checks
 
-Логотипы лежат в `docs/brand/`, иконки приложения в `src-tauri/icons/`, логотип внутри окна в `src/app-icon.svg`.
+```bash
+npm run check                                            # interface lint, tests and build, Rust check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings   # Rust linter, as in CI
+cargo test --manifest-path src-tauri/Cargo.toml          # Rust unit tests
+cargo test --manifest-path src-tauri/Cargo.toml -- --ignored live   # tests against the SSH test servers
+./scripts/test-remote-writes.sh                          # server-side write scripts, in Docker
+./scripts/test-firewall.sh                               # the firewall scripts and the effect of rules, in Docker
+./scripts/test-accounts.sh                               # the account scripts and real logins, in Docker
+./scripts/test-access.sh                                 # the scripts that check rights beforehand, in Docker
+./scripts/test-commands.sh                               # the script that runs saved commands, in Docker
+./scripts/test-packages.sh                               # the package scripts with real APT and apk, in Docker
+```
 
-## Структура
+Automated tests cover only part of the code so far. `test-remote-writes.sh` runs the scripts that replace files on a server in throwaway Alpine and Debian containers; the first run downloads the images. The `--ignored live` tests need the test servers: `./scripts/alpine-ssh-test-servers.sh up`; without `up-docker` the container tests are skipped and say so.
+
+The shell, the dialogs and the messages of the interface are checked in a browser against a fake backend: run `npm run dev` and open <http://127.0.0.1:1420/scripts/ui-scenarios/>. The result appears in the corner of the page. An address with `#cron` or the name of another section runs only its scenarios, and `#shared` runs those of the shell; in separate tabs they run at the same time. `npm test` checks the functions that need no window, and `npm run lint` checks the borders between the layers. Try everything else on the test servers.
+
+Profiles and secrets live in the app's data folder, on macOS `~/Library/Application Support/io.github.epythonic.servmgrbox`. The original Serverbox keeps its data in another folder, so the two apps do not affect each other.
+
+Logos are in `docs/brand/`, the app icons in `src-tauri/icons/`, and the logo shown inside the window is `src/app-icon.svg`.
+
+## Project structure
 
 ```text
 servmgrbox/
-├── src/                      # интерфейс
-│   ├── main.ts               # точка входа
-│   ├── app/                  # каркас: шапка, вкладки серверов, дерево разделов, нижняя панель, палитра, строка операций
-│   ├── features/             # разделы: обзор, файлы, службы, контейнеры, терминал, журналы, список и форма серверов, хранилище паролей, настройки, справка
-│   ├── shared/               # команды бэкенда и типы ответов, сеансы серверов, очередь операций, общие компоненты, функции, словари ru и en
-│   └── styles/               # темы и базовые стили
+├── src/                      # interface
+│   ├── main.ts               # entry point
+│   ├── app/                  # shell: header, server tabs, section tree, bottom panel, palette, operation bar
+│   ├── features/             # sections: overview, files, services, containers, terminal, logs, server list and form, password vault, settings, help
+│   ├── shared/               # backend commands and reply types, server sessions, the queue of operations, shared components, functions, ru and en dictionaries
+│   └── styles/               # themes and base styles
 ├── src-tauri/
 │   ├── src/
-│   │   ├── lib.rs            # команды Tauri, ошибки, окно
-│   │   ├── ssh.rs            # соединения, проверка ключа сервера, выполнение команд
-│   │   ├── command_guard.rs  # граница вокруг команд: паника становится ответом
-│   │   ├── dial.rs           # адреса сервера по очереди, порт этого компьютера, память об отклонённых входах
-│   │   ├── server_path.rs    # путь на сервере: одинаков, на какой бы системе ни работало приложение
-│   │   ├── server_files.rs   # SFTP: единственное место, где путь сервера уходит в библиотеку
-│   │   ├── ssh_agent.rs      # разговор с ssh-agent: его ключи и подписи
-│   │   ├── agent_login.rs    # вход на сервер подписью агента
-│   │   ├── quit_request.rs   # вопрос перед тем, как macOS завершит приложение
-│   │   ├── known_hosts.rs    # общий с OpenSSH файл ключей серверов
-│   │   ├── sudo.rs           # запуск команд от root, проверка пароля sudo
-│   │   ├── container_runtime.rs  # Docker или Podman и нужные им права
-│   │   ├── remote_write.rs   # безопасная замена файлов на сервере
-│   │   ├── scripts/          # скрипты POSIX sh, которые выполняются на сервере
-│   │   ├── file_failure.rs   # причина отказа в действии с файлом
-│   │   ├── container_failure.rs  # причина отказа в действии с контейнером
-│   │   ├── container_items.rs # чтение и разбор контейнеров, общие для контейнеров и Compose
-│   │   ├── compose_target.rs # из чего собран проект Compose и какой программой он управляется
-│   │   ├── compose_failure.rs # причина отказа в действии с проектом Compose
-│   │   ├── unit_list.rs      # список служб systemd, общий для служб и описи
-│   │   ├── socket_items.rs   # открытые порты и соединения ядра, общие для портов и описи
-│   │   ├── script_output.rs  # деление вывода серверного скрипта на части
-│   │   ├── file_editor.rs    # редактор файлов: чтение и сохранение текста
-│   │   ├── file_transfer.rs  # загрузка и скачивание файлов и папок
-│   │   ├── cron_jobs.rs      # задачи cron: список, правка crontab, какие файлы cron пропустит
-│   │   ├── cron_failure.rs   # причина отказа в чтении или изменении crontab
-│   │   ├── cron_schedule.rs  # проверка расписаний cron, их описание и ближайшие запуски
-│   │   ├── authorized_keys.rs # SSH-ключи: список, пустит ли ключ, добавление и удаление
-│   │   ├── key_failure.rs    # причина отказа в чтении или изменении SSH-ключей
-│   │   ├── overview.rs       # подключение и обзор
-│   │   ├── problems.rs       # факты для центра проблем: диски, память, нагрузка, службы, контейнеры, исправления
-│   │   ├── memory_load.rs    # память и нагрузка; общее для обзора и центра проблем
-│   │   ├── processes.rs      # процессы: текущая нагрузка из /proc, сведения, завершение
-│   │   ├── process_failure.rs # причина, по которой процесс не получил сигнала
-│   │   ├── process_group.rs  # чей процесс: служба systemd или контейнер
-│   │   ├── services.rs       # службы systemd
-│   │   ├── packages.rs       # пакеты APT и apk: список, план, изменение по плану и его исход
-│   │   ├── package_failure.rs # причина отказа в действии с пакетами
-│   │   ├── package_upgrades.rs # что можно обновить и какие обновления закрывают уязвимости; общее с обновлениями безопасности
-│   │   ├── tunnel_failure.rs # причина, по которой туннелем нельзя пользоваться
-│   │   ├── saved_commands.rs # сохранённые команды: запуск, вывод по ходу, остановка, исход
-│   │   ├── command_failure.rs # причина, по которой команда не сохранена или не запускалась
-│   │   ├── utf8_stream.rs    # текст из байт, которые приходят порциями
-│   │   ├── kernel_address.rs # адреса в том виде, в каком их пишет ядро Linux
-│   │   ├── containers.rs     # контейнеры, образы, тома и сети Docker и Podman
-│   │   ├── logs.rs           # откуда и какой командой читать журнал, файлы журналов
-│   │   ├── journal_access.rs # полон ли журнал systemd для пользователя соединения; общее со службами
-│   │   ├── log_failure.rs    # причина, по которой журнал не показан
-│   │   ├── sockets.rs        # открытые порты, чьи они, и соединения — из /proc/net
-│   │   ├── file_browser.rs   # список файлов и действия с ними
-│   │   ├── firewall.rs       # файрвол: состояние, правила, изменения с откатом
-│   │   ├── firewall_failure.rs # причина отказа в чтении или изменении файрвола
-│   │   ├── accounts.rs       # пользователи и группы: кто может войти, создание, изменения, своя запись
-│   │   ├── account_failure.rs # причина отказа в чтении или изменении пользователей
-│   │   ├── compose.rs        # проекты Docker Compose
-│   │   ├── power.rs          # перезагрузка и выключение: план, доступ после них, признак новой загрузки
-│   │   ├── cleanup.rs        # готовые очистки: журнал, файлы пакетов, остатки образов
-│   │   ├── reboot_need.rs    # нужна ли перезагрузка и почему; общее с пакетами
-│   │   ├── ssh_config_check.rs # запустится ли sshd со своими настройками; общее со службами
-│   │   ├── security.rs       # обновления безопасности: что ждёт установки, автообновления, программы со старыми файлами
-│   │   ├── security_failure.rs # причина, по которой автообновления не изменены
-│   │   ├── disk.rs           # место на диске: измерение папки, удалённые открытые файлы, контейнеры
-│   │   ├── file_systems.rs   # файловые системы, каждая названа один раз; общие с обзором
-│   │   ├── long_session.rs   # свои сеансы SSH терминалов и журналов
-│   │   ├── terminal.rs       # терминалы: ввод и вывод, что работает в терминале
-│   │   ├── terminal_failure.rs # причина, по которой терминал не открылся
-│   │   ├── log_stream.rs     # слежение за журналом
-│   │   ├── tunnels.rs        # туннели и SOCKS5: общие сеансы SSH, состояние, восстановление связи
-│   │   ├── servers.rs        # сохранённые серверы: запись, копия, удаление, какие соединения закроет изменение
-│   │   ├── server_failure.rs # причина, по которой сервер не сохранён
-│   │   ├── ssh_config.rs     # ~/.ssh/config по правилам OpenSSH
-│   │   ├── private_keys.rs   # что за файл выбран ключом и нужна ли фраза
-│   │   ├── credential_failure.rs # причина, по которой хранилище паролей не открыто или не изменено
-│   │   ├── sealed_file.rs    # файл, зашифрованный паролем: хранилище и список серверов
-│   │   ├── server_list_file.rs # список серверов в файле: выгрузка, показ, загрузка
-│   │   ├── server_list_failure.rs # причина, по которой список серверов не выгружен или не загружен
-│   │   ├── credentials.rs    # зашифрованные секреты
-│   │   ├── server_summaries.rs # последнее известное о состоянии серверов; забывается вместе с адресом
-│   │   ├── inventory.rs      # опись серверов и обход: система, сайты, контейнеры, службы, порты
-│   │   ├── migrations.rs     # обновление схемы базы по шагам
-│   │   ├── workspace.rs      # открытые вкладки и настройки вида
+│   │   ├── lib.rs            # Tauri commands, errors, window
+│   │   ├── ssh.rs            # connections, checking the host key, running commands
+│   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
+│   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
+│   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
+│   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
+│   │   ├── ssh_agent.rs      # talking to ssh-agent: its keys and signatures
+│   │   ├── agent_login.rs    # signing in with a signature of the agent
+│   │   ├── quit_request.rs   # the question before macOS ends the app
+│   │   ├── known_hosts.rs    # the host key file shared with OpenSSH
+│   │   ├── sudo.rs           # running commands as root, checking the sudo password
+│   │   ├── container_runtime.rs  # Docker or Podman and the rights they need
+│   │   ├── remote_write.rs   # safe replacement of files on a server
+│   │   ├── scripts/          # POSIX sh scripts that run on the server
+│   │   ├── file_failure.rs   # the reason an action on a file was refused
+│   │   ├── container_failure.rs  # the reason an action on a container was refused
+│   │   ├── container_items.rs # reading and parsing containers, shared by containers and Compose
+│   │   ├── compose_target.rs # what a Compose project is made of and which program runs it
+│   │   ├── compose_failure.rs # the reason an action on a Compose project was refused
+│   │   ├── unit_list.rs      # the list of systemd services, shared by the services and the inventory
+│   │   ├── socket_items.rs   # open ports and connections of the kernel, shared by the ports and the inventory
+│   │   ├── script_output.rs  # splitting the output of a server script into parts
+│   │   ├── file_editor.rs    # file editor: reading and saving text files
+│   │   ├── file_transfer.rs  # uploading and downloading files and folders
+│   │   ├── cron_jobs.rs      # cron jobs: the list, editing the crontab, which files cron skips
+│   │   ├── cron_failure.rs   # the reason reading or changing a crontab was refused
+│   │   ├── cron_schedule.rs  # validating cron schedules, describing them, the next runs
+│   │   ├── authorized_keys.rs # SSH keys: the list, whether a key is accepted, adding and removing
+│   │   ├── key_failure.rs    # the reason reading or changing the SSH keys was refused
+│   │   ├── overview.rs       # connecting and the overview
+│   │   ├── problems.rs       # the facts for the problem center: disks, memory, load, services, containers, fixes
+│   │   ├── memory_load.rs    # memory and load; shared by the overview and the problem center
+│   │   ├── processes.rs      # processes: their current load from /proc, details, ending one
+│   │   ├── process_failure.rs # the reason a process got no signal
+│   │   ├── process_group.rs  # whose process it is: a systemd unit or a container
+│   │   ├── services.rs       # systemd services
+│   │   ├── packages.rs       # APT and apk packages: the list, the plan, a change by the plan, its outcome
+│   │   ├── package_failure.rs # the reason an action on packages was refused
+│   │   ├── package_upgrades.rs # what can be updated and which updates fix vulnerabilities; shared with the security updates
+│   │   ├── tunnel_failure.rs # the reason a tunnel cannot be used
+│   │   ├── saved_commands.rs # saved commands: a run, its live output, a stop, the outcome
+│   │   ├── command_failure.rs # the reason a command was not saved or not run
+│   │   ├── utf8_stream.rs    # text from bytes that come in portions
+│   │   ├── kernel_address.rs # addresses as the Linux kernel writes them
+│   │   ├── containers.rs     # Docker and Podman containers, images, volumes, networks
+│   │   ├── logs.rs           # where a log is read from and by which command, the log files
+│   │   ├── journal_access.rs # whether the user of the connection sees the whole systemd journal; shared with services
+│   │   ├── log_failure.rs    # why a log is not shown
+│   │   ├── sockets.rs        # open ports, whose they are, and connections, from /proc/net
+│   │   ├── file_browser.rs   # the file list and actions on files
+│   │   ├── firewall.rs       # firewall: the state, rules, changes with a rollback
+│   │   ├── firewall_failure.rs # the reason reading or changing the firewall was refused
+│   │   ├── accounts.rs       # users and groups: who can log in, creation, changes, the own account
+│   │   ├── account_failure.rs # the reason reading or changing the accounts was refused
+│   │   ├── compose.rs        # Docker Compose projects
+│   │   ├── power.rs          # reboot and shutdown: the plan, the access after it, the sign of a new boot
+│   │   ├── cleanup.rs        # ready cleanups: the journal, package files, leftovers of images
+│   │   ├── reboot_need.rs    # whether a reboot is needed and why; shared with the packages
+│   │   ├── ssh_config_check.rs # whether sshd will start with its settings; shared with the services
+│   │   ├── security.rs       # security updates: waiting fixes, automatic updates, programs with old files
+│   │   ├── security_failure.rs # the reason the automatic updates were not changed
+│   │   ├── disk.rs           # disk usage: measuring a folder, deleted files still held, containers
+│   │   ├── file_systems.rs   # file systems, each told once; shared with the overview
+│   │   ├── long_session.rs   # the own SSH sessions of terminals and logs
+│   │   ├── terminal.rs       # terminals: input and output, what is running in one
+│   │   ├── terminal_failure.rs # why a terminal did not open
+│   │   ├── log_stream.rs     # following a log
+│   │   ├── tunnels.rs        # tunnels and SOCKS5: shared SSH sessions, state, reconnecting
+│   │   ├── servers.rs        # saved servers: saving, copying, deleting, which connections a change closes
+│   │   ├── server_failure.rs # the reason a server was not saved
+│   │   ├── ssh_config.rs     # ~/.ssh/config by the rules of OpenSSH
+│   │   ├── private_keys.rs   # what the chosen key file is and whether it needs a passphrase
+│   │   ├── credential_failure.rs # the reason the password vault was not opened or changed
+│   │   ├── sealed_file.rs    # a file encrypted with a password: the vault and the server list
+│   │   ├── server_list_file.rs # the server list in a file: export, preview, import
+│   │   ├── server_list_failure.rs # the reason the server list was not exported or imported
+│   │   ├── credentials.rs    # encrypted secrets
+│   │   ├── server_summaries.rs # the last known state of the servers, forgotten together with the address
+│   │   ├── inventory.rs      # the inventory of the servers and the visits that update it: system, sites, containers, services, ports
+│   │   ├── migrations.rs     # database schema upgrades, step by step
+│   │   ├── workspace.rs      # open tabs and appearance settings
 │   │   ├── storage.rs        # SQLite
-│   │   └── models.rs         # модели данных
-│   └── icons/                # иконки приложения
-├── scripts/                  # тестовые SSH-серверы, проверка скриптов записи в Docker, сценарии интерфейса, сборка установщиков (`release/`)
+│   │   └── models.rs         # data models
+│   └── icons/                # app icons
+├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios, installer builds (`release/`)
 └── docs/
-    ├── AUDIT.md              # найденные ошибки и план работ
-    ├── brand/                # логотипы, знак, картинки для ссылок
-    └── readme/               # баннеры README на трёх языках
+    ├── AUDIT.md              # known bugs and the work plan (in Russian)
+    ├── brand/                # logos, mark, social preview images
+    └── readme/               # README banners in three languages
 ```

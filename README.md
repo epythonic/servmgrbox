@@ -50,7 +50,7 @@ Download the file from the [releases](https://github.com/epythonic/servmgrbox/re
 - **macOS:** the app is not signed with an Apple certificate, so the system stops the first start. Open System Settings → Privacy & Security and press “Open Anyway”.
 - **Linux:** run `sudo apt install ./servmgrbox_<version>_amd64.deb` in the folder with the file.
 
-There is no installer for Windows: nobody has opened the app there yet. The app does not look for updates; a new version is installed over the old one, and the servers and passwords stay. What changes between versions is in the [changelog](CHANGELOG.md) (in Russian).
+There is no installer for Windows: nobody has opened the app there yet. The app does not look for updates; a new version is installed over the old one, and the servers and passwords stay. What changes between versions is in the [changelog](CHANGELOG.md).
 
 ## Build from source
 
@@ -63,7 +63,7 @@ npm install
 npm run tauri dev
 ```
 
-The architecture, the test servers, the checks and the installer builds are described in the [development guide](docs/DEVELOPMENT.md), the known bugs and plans in the [audit report](docs/AUDIT.md) (both in Russian).
+The architecture, the test servers, the checks and the installer builds are described in the [development guide](docs/DEVELOPMENT.md).
 
 ## License
 
