@@ -12,7 +12,7 @@ mod live_tests;
 use crate::container_items;
 use crate::container_runtime;
 use crate::file_systems;
-use crate::memory_load::{parse_load_averages, parse_memory};
+use crate::memory_load::{parse_load_averages, MemoryTable};
 use crate::models::{
     ContainerHealth, ContainerSignals, ContainerState, ContainerTrouble, FailedServices,
     FileSystemKind, ProblemPart, ProblemSignals, SystemSignals, TroubledContainer, UpdateSignals,
@@ -79,7 +79,7 @@ fn parse_system(output: &str, mark: &str) -> Result<SystemSignals, AppError> {
     let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
     let first = |name: &str| lines(name).first().copied().unwrap_or_default();
     Ok(SystemSignals {
-        memory: parse_memory(&lines("memory").join("\n")),
+        memory: MemoryTable::read(lines("memory")).memory(),
         load: parse_load_averages(first("load")).map(|averages| averages[1]),
         cores: first("cores")
             .trim()

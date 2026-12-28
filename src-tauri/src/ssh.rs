@@ -2250,16 +2250,17 @@ pub(crate) fn is_permission_message(message: &str) -> bool {
     .any(|pattern| message.contains(pattern))
 }
 
+/// Аргументы для оболочки одной строкой: каждый в кавычках.
+pub(crate) fn quote_all(arguments: &[&str]) -> String {
+    let quoted: Vec<String> = arguments.iter().map(|text| quote_shell(text)).collect();
+    quoted.join(" ")
+}
+
+/// Команда, которая передаст скрипту из ввода его аргументы.
 pub(crate) fn posix_script_command(command: &str, arguments: &[&str]) -> String {
-    let arguments = arguments
-        .iter()
-        .map(|argument| quote_shell(argument))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if arguments.is_empty() {
-        command.to_string()
-    } else {
-        format!("{command} -- {arguments}")
+    match arguments {
+        [] => command.to_string(),
+        _ => format!("{command} -- {}", quote_all(arguments)),
     }
 }
 

@@ -10,16 +10,16 @@ bad() { printf '  FAIL  %s: %s\n' "$1" "$2"; failed=1; }
 # expect NAME WANTED ACTUAL: сравнить ожидаемое с полученным
 expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "wanted [$2], got [$3]"; fi; }
 # part NAME: раздел обзора
-part() { awk -v name="$1" '/^__SERVMGRBOX_OVERVIEW_V1__/ { on = ($0 == "__SERVMGRBOX_OVERVIEW_V1__" name); next } on' /tmp/overview; }
+part() { awk -v name="$1" '$1 == "MARK" { on = ($2 == name); next } on' /tmp/overview; }
 # value SECTION KEY: значение строки «ключ, табуляция, значение»
 value() { part "$1" | awk -F '\t' -v key="$2" '$1 == key { print $2; exit }'; }
 
 echo "1. the overview"
 # Диски дописывает приложение; сам file_systems.sh проверяют disk-scenarios.sh
-{ cat $O; echo patience=1; echo disks_only=yes; cat /scripts/file_systems.sh; } | sh -s >/tmp/overview 2>/tmp/err
+{ echo mark=MARK; cat $O; echo patience=1; echo disks_only=yes; cat /scripts/file_systems.sh; } | sh -s >/tmp/overview 2>/tmp/err
 expect "nothing in stderr" "" "$(cat /tmp/err)"
 expect "every section" "profile memory uptime network cpu disks" \
-  "$(sed -n 's/^__SERVMGRBOX_OVERVIEW_V1__//p' /tmp/overview | paste -s -d ' ' -)"
+  "$(sed -n 's/^MARK //p' /tmp/overview | paste -s -d ' ' -)"
 expect "hostname" "$(hostname)" "$(value profile hostname)"
 expect "kernel" "$(uname -r)" "$(value profile kernel)"
 expect "no placeholder" 0 "$(part profile | grep -ci 'unknown')"

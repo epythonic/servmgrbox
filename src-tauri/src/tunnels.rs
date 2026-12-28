@@ -8,16 +8,19 @@
 mod check;
 mod local;
 mod pump;
+mod records;
 mod remote;
 mod sessions;
 mod socks;
 
 pub use self::check::check;
+pub(crate) use self::records::{get, list};
 
 use self::sessions::lock;
 use crate::crash::{survive, CRASHED};
 use crate::models::{
-    TunnelConfig, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport, TunnelState,
+    TunnelConfig, TunnelInput, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport,
+    TunnelState,
 };
 use crate::ssh::SshClient;
 use crate::storage::Store;
@@ -368,6 +371,20 @@ pub(crate) fn start(
 pub fn stop(id: &str) -> Result<(), AppError> {
     let shared = lock(tunnels()).get(id).cloned();
     shared.map_or(Ok(()), |shared| shared.stop())
+}
+
+/// Проверяет поля формы и сохраняет туннель. Работающий продолжает работать с
+/// прежними настройками, пока его не запустят снова.
+pub(crate) fn save(store: &Store, input: &TunnelInput) -> Result<TunnelConfig, AppError> {
+    let tunnel = check(input)?;
+    records::write(store, &tunnel)?;
+    Ok(tunnel)
+}
+
+/// Останавливает туннель и удаляет его.
+pub(crate) fn delete(store: &Store, id: &str) -> Result<(), AppError> {
+    forget(id)?;
+    records::erase(store, id)
 }
 
 /// Останавливает туннель, который удаляют, и забывает о нём.

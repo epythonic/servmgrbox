@@ -7,7 +7,6 @@
 use crate::container_items::{json_text, read_items, records};
 use crate::container_runtime;
 use crate::models::ServerProfile;
-use crate::script_output::sections;
 use crate::ssh::{quote_shell, ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
@@ -225,11 +224,8 @@ pub(crate) fn running_sources(
     store: &Store,
     runtime: &ContainerRuntime,
 ) -> Result<Vec<ComposeSource>, AppError> {
-    let (output, mark) = read_items(client, profile, store, runtime, "compose", "")?;
-    Ok(newest_sources(&records(
-        &sections(&output, &mark),
-        "states",
-    )))
+    let answer = read_items(client, profile, store, runtime, "compose", "")?;
+    Ok(newest_sources(&records(&answer.parts(), "states")))
 }
 
 /// Источник каждого проекта из записей о контейнерах.

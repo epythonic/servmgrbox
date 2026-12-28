@@ -5,8 +5,14 @@
 //! и называет исход словами с меткой запуска. Запускается команда не больше
 //! одного раза: после потери связи исход неизвестен, и повтора нет.
 
+mod records;
+
+pub(crate) use self::records::{delete, list};
+
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
-use crate::models::{CommandOutcome, CommandOutput, CommandRun, SavedCommandInput, ServerProfile};
+use crate::models::{
+    CommandOutcome, CommandOutput, CommandRun, SavedCommand, SavedCommandInput, ServerProfile,
+};
 use crate::script_output::{new_mark, over_stdin};
 use crate::ssh::{quote_shell, with_command_client, LiveStep, SshClient};
 use crate::storage::Store;
@@ -37,8 +43,13 @@ const STOP_PATIENCE: Duration = Duration::from_secs(20);
 /// Сколько хранить того, что сервер сказал помимо команды.
 const COMPLAINT_LIMIT: usize = 4 * 1024;
 
+/// Проверяет поля формы и сохраняет команду.
+pub(crate) fn save(store: &Store, input: &SavedCommandInput) -> Result<SavedCommand, AppError> {
+    records::write(store, check(input)?)
+}
+
 /// Проверяет поля формы и приводит их к виду, в котором они хранятся.
-pub(crate) fn check(input: &SavedCommandInput) -> Result<SavedCommandInput, CommandFailure> {
+fn check(input: &SavedCommandInput) -> Result<SavedCommandInput, CommandFailure> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err(CommandFailure::field(

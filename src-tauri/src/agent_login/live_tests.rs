@@ -18,7 +18,7 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Alpine с новым OpenSSH: входы, которые должны удаться.
@@ -172,11 +172,16 @@ struct Account {
     name: String,
 }
 
+/// Очередь на изменение учётных записей: `adduser` и `deluser` из BusyBox
+/// переписывают `/etc/passwd` без замка и, запущенные вместе, теряют чужие строки.
+static CHANGING: Mutex<()> = Mutex::new(());
+
 impl Account {
     /// Создаёт запись с этими строками в `authorized_keys`.
     fn new(port: u16, lines: &[String]) -> Self {
         let name = format!("sbxa{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let keys = quote_shell(&lines.join("\n"));
+        let _turn = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
         root(port)
             .exec_ok(&format!(
                 "(adduser -D {name} 2>/dev/null || useradd -m -s /bin/sh {name}) && echo {name}:{PASSWORD} | chpasswd 2>/dev/null && mkdir -p /home/{name}/.ssh && printf '%s\\n' {keys} > /home/{name}/.ssh/authorized_keys && chown -R {name} /home/{name}/.ssh && chmod 700 /home/{name}/.ssh"
@@ -189,6 +194,7 @@ impl Account {
 impl Drop for Account {
     fn drop(&mut self) {
         let name = &self.name;
+        let _turn = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = root(self.port).exec(&format!(
             "pkill -KILL -u {name}; sleep 0.2; deluser --remove-home {name} 2>/dev/null || userdel -r {name}"
         ));

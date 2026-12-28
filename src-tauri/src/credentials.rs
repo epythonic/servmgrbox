@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Вид файла. Отметка относится к формату, а не к приложению: она не меняется,
 /// чтобы уже созданные хранилища оставались читаемыми.
@@ -46,13 +46,7 @@ pub(crate) enum SecretKind {
 
 /// Секрет открытым текстом; стирается из памяти, когда больше не нужен.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Secret(String);
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
+pub struct Secret(Zeroizing<String>);
 
 impl std::ops::Deref for Secret {
     type Target = str;
@@ -101,6 +95,17 @@ struct IdleLock {
     /// Идёт ли работа, начатая не позже этого времени. Ей секрет может
     /// понадобиться ещё раз, поэтому запирание её дожидается.
     working_since: fn(SystemTime) -> bool,
+}
+
+impl IdleLock {
+    /// Простой не запирает хранилище, пока срок не назначен.
+    fn off() -> Self {
+        Self {
+            limit: None,
+            last_used: SystemTime::now(),
+            working_since: |_| false,
+        }
+    }
 }
 
 /// Файл и то, что из него сейчас в памяти.
@@ -227,20 +232,16 @@ impl CredentialState {
 impl CredentialStore {
     /// Хранилище по этому пути. Файла может ещё не быть, и он не читается.
     pub fn open(path: &Path) -> Result<Self, AppError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("Could not create credential vault directory: {error}"))?;
-        }
+        path.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .map_err(|error| format!("Could not create credential vault directory: {error}"))?;
+        let state = CredentialState {
+            path: path.to_path_buf(),
+            unlocked: None,
+            idle: IdleLock::off(),
+        };
         Ok(Self {
-            inner: Arc::new(Mutex::new(CredentialState {
-                path: path.to_path_buf(),
-                unlocked: None,
-                idle: IdleLock {
-                    limit: None,
-                    last_used: SystemTime::now(),
-                    working_since: |_| false,
-                },
-            })),
+            inner: Arc::new(Mutex::new(state)),
         })
     }
 
@@ -354,7 +355,7 @@ impl CredentialStore {
             .servers
             .get(server_id)
             .and_then(|credentials| credentials.get(kind))
-            .map(|secret| Zeroizing::new(secret.to_string())))
+            .map(|secret| secret.0.clone()))
     }
 
     /// Какие секреты сервера сохранены; `None`, если хранилище заперто и узнать
@@ -586,7 +587,7 @@ mod tests {
 
     /// Выбор «записать» для одного секрета.
     fn set(value: &str) -> SecretChange {
-        SecretChange::Set(Secret(value.to_string()))
+        SecretChange::Set(Secret(Zeroizing::new(value.to_string())))
     }
 
     /// Причина отказа; у просьбы о мастер-пароле её нет.

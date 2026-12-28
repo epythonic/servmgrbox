@@ -299,11 +299,6 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
 /// Пишет профиль, карточку и заметки. Время последнего подключения у известного сервера не
 /// трогает: оно могло измениться, пока форма была открыта.
 pub(crate) fn write(connection: &Connection, server: &ServerProfile) -> rusqlite::Result<()> {
-    let auth_method = match server.auth_method {
-        AuthMethod::Password => "password",
-        AuthMethod::PrivateKey => "privateKey",
-        AuthMethod::Agent => "agent",
-    };
     connection.execute(
         "INSERT INTO servers
             (id, name, host, username, port, auth_method, key_path, group_name,
@@ -337,7 +332,7 @@ pub(crate) fn write(connection: &Connection, server: &ServerProfile) -> rusqlite
             server.host,
             server.username,
             server.port,
-            auth_method,
+            server.auth_method.word(),
             server.key_path,
             server.group_name,
             serde_json::json!(server.tags).to_string(),

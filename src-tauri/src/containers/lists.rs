@@ -6,7 +6,6 @@ use crate::container_items::{
 };
 use crate::container_runtime::{self, find};
 use crate::models::*;
-use crate::script_output::sections;
 use crate::ssh::{with_client, ContainerRuntime, SshClient, COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::AppError;
@@ -40,8 +39,8 @@ fn list<T>(
 ) -> Result<ResourceList<T>, AppError> {
     with_client(store, server_id, operation_id, |client, profile| {
         let runtime = runtime_of(client)?;
-        let (output, mark) = read_items(client, profile, store, &runtime, section, "")?;
-        let parts = sections(&output, &mark);
+        let answer = read_items(client, profile, store, &runtime, section, "")?;
+        let parts = answer.parts();
         let mut items = parse(&parts);
         let truncated = items.len() > ITEM_LIMIT || parts.contains_key("cut");
         items.truncate(ITEM_LIMIT);
@@ -110,8 +109,8 @@ pub(super) fn names(
         ResourceKind::Volume => "volumes",
         ResourceKind::Network => "networks",
     };
-    let (output, mark) = read_items(client, profile, store, runtime, section, "")?;
-    let parts = sections(&output, &mark);
+    let answer = read_items(client, profile, store, runtime, section, "")?;
+    let parts = answer.parts();
     Ok(match kind {
         ResourceKind::Container => parse_containers(&parts)
             .into_iter()
@@ -186,7 +185,7 @@ fn parse_images(parts: &HashMap<&str, Vec<&str>>) -> Vec<ContainerImage> {
             id: json_text(item, "ID"),
             repository: reported(item, "Repository"),
             tag: reported(item, "Tag"),
-            size_bytes: parse_human_size(&json_text(item, "Size")),
+            size_bytes: parse_size(&json_text(item, "Size")),
             created_at: listed_moment(&json_text(item, "CreatedAt")),
         })
         .collect()
@@ -256,45 +255,38 @@ pub(super) fn parse_percent(value: &str) -> Option<f64> {
 
 /// Два размера из записи вида `1.2MB / 3GB`.
 pub(super) fn parse_pair_sizes(value: &str) -> (Option<u64>, Option<u64>) {
-    let values: Vec<Option<u64>> = value.split('/').take(2).map(parse_human_size).collect();
-    (
-        values.first().copied().flatten(),
-        values.get(1).copied().flatten(),
-    )
+    let (first, second) = value.split_once('/').unwrap_or((value, ""));
+    (parse_size(first), parse_size(second))
 }
 
-/// Размер в байтах из записи с двоичной или десятичной приставкой.
-fn parse_human_size(value: &str) -> Option<u64> {
-    let value = value.trim().replace(' ', "");
-    let lower = value.to_ascii_lowercase();
-    let suffixes = [
-        ("tib", 1024_f64.powi(4)),
-        ("tb", 1000_f64.powi(4)),
-        ("gib", 1024_f64.powi(3)),
-        ("gb", 1000_f64.powi(3)),
-        ("mib", 1024_f64.powi(2)),
-        ("mb", 1000_f64.powi(2)),
-        ("kib", 1024_f64),
-        ("kb", 1000_f64),
-        ("b", 1_f64),
-    ];
-    let (number, multiplier) = suffixes
+/// Размер в байтах из записи программы: число и единица, у Podman через пробел.
+/// `KiB` считается по 1024, `kB` — по 1000. `None`, если это не размер.
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let end = text
+        .find(|sign: char| !sign.is_ascii_digit() && sign != '.')
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(end);
+    let unit = unit.trim_start().to_ascii_lowercase();
+    let prefix = match unit.as_str() {
+        "" => "",
+        _ => unit.strip_suffix('b')?,
+    };
+    let (prefix, step) = match prefix.strip_suffix('i') {
+        Some(prefix) => (prefix, 1024_f64),
+        None => (prefix, 1000_f64),
+    };
+    let power = ["", "k", "m", "g", "t", "p"]
         .iter()
-        .find_map(|(suffix, multiplier)| {
-            lower
-                .strip_suffix(suffix)
-                .map(|number| (number, *multiplier))
-        })
-        .unwrap_or((lower.as_str(), 1_f64));
-    number
-        .parse::<f64>()
-        .ok()
-        .map(|number| (number * multiplier) as u64)
+        .position(|known| *known == prefix)?;
+    let bytes = number.parse::<f64>().ok()? * step.powi(power as i32);
+    Some(bytes as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script_output::sections;
 
     /// Безымянный образ, размер и время в записях Docker и Podman.
     #[test]
@@ -370,10 +362,20 @@ mod tests {
             ("2KiB", 2048),
             ("1 MB", 1_000_000),
             ("1GiB", 1_073_741_824),
+            // Так пишут Docker (без пробела) и Podman (с пробелом).
+            ("13.6MB", 13_600_000),
+            ("1.85 MB", 1_850_000),
+            ("999kB", 999_000),
+            ("7.2 GB", 7_200_000_000),
+            ("1.25TB", 1_250_000_000_000),
+            ("2TiB", 2_199_023_255_552),
+            (" 512MiB ", 536_870_912),
         ] {
-            assert_eq!(parse_human_size(text), Some(bytes), "{text}");
+            assert_eq!(parse_size(text), Some(bytes), "{text}");
         }
-        assert_eq!(parse_human_size("--"), None);
+        for text in ["--", "", "MB", "N/A", "1.2.3MB", "5 potatoes"] {
+            assert_eq!(parse_size(text), None, "{text}");
+        }
         assert_eq!(parse_pair_sizes("1kB / --"), (Some(1000), None));
         assert_eq!(parse_pair_sizes(""), (None, None));
     }

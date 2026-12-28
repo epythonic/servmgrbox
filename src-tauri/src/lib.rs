@@ -1077,7 +1077,7 @@ fn get_saved_commands(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<SavedCommand>, AppError> {
-    state.store.list_saved_commands(&server_id)
+    saved_commands::list(&state.store, &server_id)
 }
 
 /// Проверяет и сохраняет команду.
@@ -1086,14 +1086,13 @@ fn save_saved_command(
     state: State<'_, AppState>,
     input: SavedCommandInput,
 ) -> Result<SavedCommand, AppError> {
-    let input = saved_commands::check(&input)?;
-    state.store.save_saved_command(&input)
+    saved_commands::save(&state.store, &input)
 }
 
 /// Удаляет сохранённую команду. Идущий запуск не прерывается.
 #[tauri::command]
 fn delete_saved_command(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
-    state.store.delete_saved_command(&id)
+    saved_commands::delete(&state.store, &id)
 }
 
 /// Строка, которой ту же команду запускает терминал.
@@ -1133,7 +1132,7 @@ fn get_tunnels(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<TunnelConfig>, AppError> {
-    state.store.list_tunnels(&server_id)
+    tunnels::list(&state.store, &server_id)
 }
 
 /// Состояния туннелей сервера. Дальше о переменах сообщает событие
@@ -1143,24 +1142,20 @@ fn get_tunnel_states(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<TunnelReport>, AppError> {
-    Ok(tunnels::states(&state.store.list_tunnels(&server_id)?))
+    Ok(tunnels::states(&tunnels::list(&state.store, &server_id)?))
 }
 
 /// Проверяет и сохраняет туннель. Работающий продолжает работать с прежними
 /// настройками, пока его не запустят снова.
 #[tauri::command]
 fn save_tunnel(state: State<'_, AppState>, input: TunnelInput) -> Result<TunnelConfig, AppError> {
-    let tunnel =
-        tunnels::check(&input).map_err(|failure| AppError::TunnelFailed(Box::new(failure)))?;
-    state.store.save_tunnel(&tunnel)?;
-    Ok(tunnel)
+    tunnels::save(&state.store, &input)
 }
 
 /// Останавливает туннель и удаляет его.
 #[tauri::command]
 fn delete_tunnel(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
-    tunnels::forget(&id)?;
-    state.store.delete_tunnel(&id)
+    tunnels::delete(&state.store, &id)
 }
 
 /// Запускает туннель; работающий запускается заново. Отвечает, когда им можно
@@ -1171,7 +1166,7 @@ fn start_tunnel(
     id: String,
     operation_id: Option<String>,
 ) -> Result<TunnelReport, AppError> {
-    let tunnel = state.store.get_tunnel(&id)?;
+    let tunnel = tunnels::get(&state.store, &id)?;
     let operation = ssh::begin_operation(operation_id.as_deref());
     let cancelled = operation.as_ref().map(ssh::OperationHandle::cancellation);
     let result = tunnels::start(&state.store, tunnel, cancelled.as_deref());

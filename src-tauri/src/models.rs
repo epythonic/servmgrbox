@@ -18,6 +18,24 @@ pub enum AuthMethod {
     Agent,
 }
 
+impl AuthMethod {
+    /// Слово, которым способ записан в базе.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::PrivateKey => "privateKey",
+            Self::Agent => "agent",
+        }
+    }
+
+    /// Способ по слову из базы; `None`, если слово незнакомо.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Password, Self::PrivateKey, Self::Agent]
+            .into_iter()
+            .find(|method| method.word() == word)
+    }
+}
+
 /// Карточка сервера: то, что о нём знает только владелец. Пустая строка — не
 /// указано. Хранится без шифрования, паролям здесь не место.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

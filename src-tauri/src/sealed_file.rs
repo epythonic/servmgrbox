@@ -170,26 +170,25 @@ pub(crate) fn replace_file(
 ) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4()));
-    let written = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        check(&temporary)?;
-        fs::rename(&temporary, path)
-    })();
+    let written = write_private(&temporary, bytes)
+        .and_then(|()| check(&temporary))
+        .and_then(|()| fs::rename(&temporary, path));
     if written.is_err() {
         // Недописанный файл никому не нужен, а важна здесь первая ошибка.
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// Создаёт файл, который прочтёт только его владелец, и ждёт, пока он окажется
+/// на диске: иначе после сбоя питания на месте прежнего файла остался бы пустой.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]

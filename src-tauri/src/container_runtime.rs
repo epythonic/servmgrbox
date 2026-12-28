@@ -57,52 +57,61 @@ pub(crate) fn detect(client: &mut SshClient) -> Result<ContainerRuntime, AppErro
 
 /// Находит среду контейнеров и права для неё. Ответ помнит соединение.
 ///
-/// Среда, доступная пользователю напрямую, предпочитается той, что требует
-/// root, даже если та стоит первой. Внутренняя ошибка — среды нет или она не
-/// отвечает: в ней ответы программ, а пустая строка значит, что программ нет.
+/// Внутренняя ошибка — среды нет или она не отвечает: в ней ответы программ, а
+/// пустая строка значит, что программ нет.
 pub(crate) fn find(client: &mut SshClient) -> Result<Result<ContainerRuntime, String>, AppError> {
-    if let Some(runtime) = client.container_runtime() {
-        return Ok(Ok(runtime.clone()));
+    if let Some(known) = client.container_runtime() {
+        return Ok(Ok(known.clone()));
     }
     let capabilities = detect_capabilities(client)?;
-    let mut needs_root = None;
-    let mut diagnostics = Vec::new();
-    for (program, available) in [
+    let installed = [
         ("docker", capabilities.docker),
         ("podman", capabilities.podman),
-    ] {
-        if !available {
-            continue;
-        }
-        let probe = match client.exec_bounded_with_timeout(
-            // Не `info`: Docker 20.10 пишет в нём об отказе в stdout.
-            &format!("{program} ps -q >/dev/null"),
-            MAX_PROBE_OUTPUT_BYTES,
-            PROBE_TIMEOUT,
-        ) {
-            Ok(output) => classify(&output),
-            Err(error) => Probe::Broken(error.to_string()),
-        };
-        let runtime = |as_root| ContainerRuntime {
-            program: program.to_string(),
-            as_root,
-        };
-        match probe {
-            Probe::Usable => {
-                client.remember_container_runtime(Some(runtime(false)));
-                return Ok(Ok(runtime(false)));
-            }
-            Probe::NeedsRoot => {
-                needs_root.get_or_insert(runtime(true));
-            }
-            Probe::Broken(reason) => diagnostics.push(format!("{program}: {reason}")),
-        }
-    }
-    if let Some(runtime) = needs_root {
+    ]
+    .into_iter()
+    .filter_map(|(program, present)| present.then_some(program));
+    let found = choose(installed, |program| probe(client, program))?;
+    if let Ok(runtime) = &found {
         client.remember_container_runtime(Some(runtime.clone()));
-        return Ok(Ok(runtime));
     }
-    Ok(Err(diagnostics.join("; ")))
+    Ok(found)
+}
+
+/// Спрашивает программу, пустит ли она пользователя соединения. Ничего не меняет.
+/// Программа, которая не ответила в срок, считается неисправной, а отмена и
+/// вопросы приложения остаются ошибками.
+fn probe(client: &mut SshClient, program: &str) -> Result<Probe, AppError> {
+    // Не `info`: Docker 20.10 пишет в нём об отказе в stdout.
+    let command = format!("{program} ps -q >/dev/null");
+    match client.exec_bounded_with_timeout(&command, MAX_PROBE_OUTPUT_BYTES, PROBE_TIMEOUT) {
+        Ok(output) => Ok(classify(&output)),
+        Err(error) if error.is_decided() => Err(error),
+        Err(error) => Ok(Probe::Broken(error.to_string())),
+    }
+}
+
+/// Выбирает среду. Доступная пользователю напрямую предпочитается той, что
+/// требует root, даже если та стоит первой: root без нужды не берут.
+fn choose(
+    programs: impl Iterator<Item = &'static str>,
+    mut probe: impl FnMut(&str) -> Result<Probe, AppError>,
+) -> Result<Result<ContainerRuntime, String>, AppError> {
+    let runtime = |program: &str, as_root| ContainerRuntime {
+        program: program.to_string(),
+        as_root,
+    };
+    let mut closed = None;
+    let mut complaints = Vec::new();
+    for program in programs {
+        match probe(program)? {
+            Probe::Usable => return Ok(Ok(runtime(program, false))),
+            Probe::NeedsRoot => closed = closed.or(Some(program)),
+            Probe::Broken(reason) => complaints.push(format!("{program}: {reason}")),
+        }
+    }
+    Ok(closed
+        .map(|program| runtime(program, true))
+        .ok_or_else(|| complaints.join("; ")))
 }
 
 /// Выполняет команду среды один раз с найденными правами. Код выхода не
@@ -148,24 +157,24 @@ pub(crate) fn run_script(
     arguments: &[&str],
     max_output_bytes: usize,
 ) -> Result<String, AppError> {
-    let result = if runtime.as_root {
-        sudo::execute_privileged_posix_script_bounded(
+    if !runtime.as_root {
+        return run_script_without_root(
             client,
-            profile,
-            store,
             script,
             arguments,
             max_output_bytes,
-        )
-    } else {
-        client.exec_posix_script_bounded(script, arguments, max_output_bytes)
-    };
-    if result
-        .as_ref()
-        .is_err_and(|error| is_permission_message(&error.to_string()))
-    {
-        client.remember_container_runtime(None);
+            COMMAND_TIMEOUT,
+        );
     }
+    let result = sudo::execute_privileged_posix_script_bounded(
+        client,
+        profile,
+        store,
+        script,
+        arguments,
+        max_output_bytes,
+    );
+    forget_if_denied(client, &result);
     result
 }
 
@@ -185,13 +194,17 @@ pub(crate) fn run_script_without_root(
         max_output_bytes,
         patience,
     );
-    if result
-        .as_ref()
-        .is_err_and(|error| is_permission_message(&error.to_string()))
-    {
+    forget_if_denied(client, &result);
+    result
+}
+
+/// После отказа в правах забывает найденную среду: права могли измениться, и
+/// следующее чтение проверит их заново.
+fn forget_if_denied(client: &mut SshClient, result: &Result<String, AppError>) {
+    let denied = |error: &AppError| is_permission_message(&error.to_string());
+    if result.as_ref().is_err_and(denied) {
         client.remember_container_runtime(None);
     }
-    result
 }
 
 /// Ищет оболочку в контейнере. `probe` запускает в нём `ОБОЛОЧКА -c exit`;
@@ -237,6 +250,35 @@ pub(crate) fn find_shell(
     })
 }
 
+/// Проверяет, что контейнер работает: в остановленном терминал не открыть.
+fn ensure_running(
+    client: &mut SshClient,
+    profile: &ServerProfile,
+    store: &Store,
+    runtime: &ContainerRuntime,
+    container: &str,
+) -> Result<(), AppError> {
+    let command = format!(
+        "{} inspect --format '{{{{.State.Running}}}}' {}",
+        runtime.program,
+        quote_shell(container)
+    );
+    let limit = Some(MAX_PROBE_OUTPUT_BYTES);
+    let state = run(
+        client,
+        profile,
+        store,
+        runtime,
+        &command,
+        limit,
+        COMMAND_TIMEOUT,
+    )?;
+    match sudo::successful(state)?.trim() {
+        "true" => Ok(()),
+        _ => Err(ContainerFailure::new(ContainerReason::NotRunning, container).into()),
+    }
+}
+
 /// Готовит команду терминала в запущенном контейнере; возвращает её и
 /// найденную оболочку. Терминал не может ввести пароль sudo за пользователя,
 /// поэтому нужен прямой доступ или sudo без пароля.
@@ -255,27 +297,7 @@ pub(crate) fn terminal_command(
                 return Err(ContainerFailure::new(ContainerReason::SudoPassword, container).into())
             }
         };
-    let inspect = format!(
-        "{} inspect --format {} {}",
-        runtime.program,
-        quote_shell("{{.State.Running}}"),
-        quote_shell(container)
-    );
-    let state = run(
-        client,
-        profile,
-        store,
-        &runtime,
-        &inspect,
-        Some(MAX_PROBE_OUTPUT_BYTES),
-        COMMAND_TIMEOUT,
-    )?;
-    if state.exit_code != 0 {
-        return Err(command_error(&state).into());
-    }
-    if state.stdout.trim() != "true" {
-        return Err(ContainerFailure::new(ContainerReason::NotRunning, container).into());
-    }
+    ensure_running(client, profile, store, &runtime, container)?;
     let shell = find_shell(client, profile, store, &runtime, container)?.ok_or_else(|| {
         AppError::from(ContainerFailure::new(ContainerReason::NoShell, container))
     })?;
@@ -313,11 +335,7 @@ pub(crate) fn run_container_log_command(
         Some(MAX_LOG_OUTPUT_BYTES),
         COMMAND_TIMEOUT,
     )?;
-    if output.exit_code == 0 {
-        Ok(bounded_output(output.stdout))
-    } else {
-        Err(command_error(&output).into())
-    }
+    sudo::successful(output).map(bounded_output)
 }
 
 /// Команда, которая читает последние строки журнала контейнера.
@@ -354,6 +372,46 @@ mod tests {
         assert_eq!(
             classify(&output(1, stopped)),
             Probe::Broken(stopped.to_string())
+        );
+    }
+
+    /// Доступная без root программа выбирается, даже если стоит второй; закрытая —
+    /// когда другой нет; причины неисправных собираются вместе.
+    #[test]
+    fn a_program_open_to_the_user_is_preferred() {
+        let pick = |docker: Probe, podman: Probe| {
+            let mut answers = [docker, podman].into_iter();
+            choose(["docker", "podman"].into_iter(), |_| {
+                Ok(answers.next().unwrap())
+            })
+            .unwrap()
+            .map(|runtime| (runtime.program, runtime.as_root))
+        };
+        let broken = |text: &str| Probe::Broken(text.to_string());
+        assert_eq!(
+            pick(Probe::NeedsRoot, Probe::Usable),
+            Ok(("podman".to_string(), false))
+        );
+        assert_eq!(
+            pick(Probe::NeedsRoot, Probe::NeedsRoot),
+            Ok(("docker".to_string(), true))
+        );
+        assert_eq!(
+            pick(broken("stopped"), Probe::NeedsRoot),
+            Ok(("podman".to_string(), true))
+        );
+        assert_eq!(
+            pick(broken("stopped"), broken("no space")),
+            Err("docker: stopped; podman: no space".to_string())
+        );
+        assert_eq!(
+            choose(std::iter::empty(), |_| Ok(Probe::Usable)),
+            Ok(Err(String::new()))
+        );
+        // Отмена поиска не превращается в «среда не отвечает».
+        assert_eq!(
+            choose(["docker"].into_iter(), |_| Err(AppError::CANCELLED)),
+            Err(AppError::CANCELLED)
         );
     }
 

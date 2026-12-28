@@ -8,7 +8,6 @@ use crate::compose_target::{find_program, newest_sources, ComposeSource};
 use crate::container_items::{json_text, parse_containers, read_items, records, ITEM_LIMIT};
 use crate::container_runtime::find;
 use crate::models::{ComposeList, ComposeProject, ComposeService, Container, ServerProfile};
-use crate::script_output::sections;
 use crate::ssh::{with_client, ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
@@ -143,8 +142,8 @@ pub(super) fn read_projects(
     store: &Store,
     runtime: &ContainerRuntime,
 ) -> Result<(Vec<RunningProject>, bool), AppError> {
-    let (output, mark) = read_items(client, profile, store, runtime, "compose", "")?;
-    let parts = sections(&output, &mark);
+    let answer = read_items(client, profile, store, runtime, "compose", "")?;
+    let parts = answer.parts();
     let truncated =
         parts.contains_key("cut") || parts.get("items").is_some_and(|i| i.len() > ITEM_LIMIT);
     Ok((parse_projects(&parts), truncated))
@@ -185,6 +184,7 @@ pub fn list_projects(
 pub(super) mod tests {
     use super::*;
     use crate::models::ContainerState;
+    use crate::script_output::sections;
     use serde_json::json;
 
     /// Записи скрипта о контейнерах: имя, метки и состояние каждого.

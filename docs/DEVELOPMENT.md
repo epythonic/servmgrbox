@@ -214,7 +214,7 @@ servmgrbox/
 │   │   ├── inventory.rs      # the inventory of the servers and the visits that update it: system, sites, containers, services, ports
 │   │   ├── migrations.rs     # database schema upgrades, step by step
 │   │   ├── workspace.rs      # open tabs and appearance settings
-│   │   ├── storage.rs        # SQLite
+│   │   ├── storage.rs        # SQLite and the servers in it; other tables belong to the records.rs of their sections
 │   │   └── models.rs         # data models
 │   └── icons/                # app icons
 ├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios, installer builds (`release/`)

@@ -64,7 +64,7 @@ Current state:
 | `ssh_agent.rs`, `agent_login.rs` | the protocol of ssh-agent (its keys, a signature, the time limits) and the login with its signature; the second is one of the two modules where `unsafe` is allowed |
 | `quit_request.rs` | the request of macOS to quit (the Dock, logging out, shutting down): it is answered after the question in the window, which is told whether the user or the system ends the app; the other module where `unsafe` is allowed |
 | `known_hosts.rs` | the `known_hosts` file shared with OpenSSH: parsing, verdict, editing |
-| `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
+| `sudo.rs` | running commands as root: choosing the method, checking the sudo password, the reason root is not available (`RootGap`, never told by its text) |
 | `container_runtime.rs` | Docker or Podman and the rights they need |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
 | `file_failure.rs` | the reason an action on a file was refused (`FileFailure`), shared by the files section and the editor |
@@ -105,9 +105,9 @@ Current state:
 | `problems.rs` (with `problems/`: the problems the user has hidden) | the facts for the problem center: memory, load, disks, failed services, troubled containers, fixes and the reboot, in three parts; what of it is a problem is decided by the interface |
 | `power.rs` (with `power/`: reading the state and the words of logind) | rebooting and shutting down: the plan, whether the access will come back, the change, the sign of a new boot |
 | `cleanup.rs` | ready cleanups: the systemd journal, downloaded package files, nameless images and the build cache |
-| `saved_commands.rs` | saved commands: the check of the fields, a run through `scripts/command_run.sh`, the live output, the stop, the outcome |
+| `saved_commands.rs` (with `saved_commands/records.rs`: their table) | saved commands: the check of the fields, a run through `scripts/command_run.sh`, the live output, the stop, the outcome |
 | `cron_schedule.rs` | cron schedules: validation, a description for display and the next runs |
-| `terminal.rs` (with `terminal/`: the thread of a session, what is running in it), `log_stream.rs` (following a log; what to run is decided by `logs.rs`), `tunnels.rs` (with `tunnels/`: the check of the fields, accepting on this computer and on the server, the shared SSH sessions, passing the data, the SOCKS5 handshake) | long-lived sessions |
+| `terminal.rs` (with `terminal/`: the thread of a session, what is running in it), `log_stream.rs` (following a log; what to run is decided by `logs.rs`), `tunnels.rs` (with `tunnels/`: the check of the fields, their table, accepting on this computer and on the server, the shared SSH sessions, passing the data, the SOCKS5 handshake) | long-lived sessions |
 | `servers.rs`, `server_failure.rs` | saved servers: saving a server with its secrets as a whole, a copy, deleting, which connections a change closes; the reason one was not saved (`ServerFailure`) |
 | `server_summaries.rs` | the last known state of every server for the server list; forgotten by `servers.rs` together with the address |
 | `sealed_file.rs` | a file encrypted with a key made from a password, and replacing a file as a whole; shared by `credentials.rs` and `server_list_file.rs` |
@@ -116,7 +116,7 @@ Current state:
 | `ssh_config.rs`, `private_keys.rs` | what the server form reads from `~/.ssh`: the entries of the config by the rules of OpenSSH, and what a key file is |
 | `host_name.rs`, `wildcard.rs` | whether a text looks like an address, shared by the servers and the tunnels; the OpenSSH patterns, shared by `known_hosts.rs`, `ssh_config.rs` and `security/` |
 | `credentials.rs`, `credential_failure.rs` | the password vault and the reason it was not opened or changed (`CredentialFailure`) |
-| `storage.rs`, `migrations.rs`, `models.rs` | SQLite, schema upgrades, models |
+| `storage.rs`, `migrations.rs`, `models.rs` | the database and reading the servers from it, schema upgrades, models; a section with a table of its own keeps its queries in its `records.rs`, and rows are read by the names of the columns |
 | `workspace.rs` | open tabs and appearance settings |
 
 Rules:
