@@ -5,7 +5,8 @@
 //! новыми данными для входа. Она лежит в базе, поэтому и перезапуск не даёт права
 //! на новую серию неудач, за которую сервер закрыл бы адрес.
 
-use crate::models::{ServerProfile, VisitOutcome, VisitRecord};
+use crate::inventory::{VisitOutcome, VisitRecord};
+use crate::models::ServerProfile;
 use crate::storage::{server_list, Store};
 use crate::AppError;
 use rusqlite::{params, Connection};
@@ -174,7 +175,8 @@ pub(crate) fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AuthMethod, SecretChange, ServerDraft};
+    use crate::credentials::SecretChange;
+    use crate::models::{AuthMethod, ServerDraft};
     use crate::ssh::ConnectionFailure;
     use crate::storage::tests::{draft, save as save_server, TempStore};
     use serde_json::json;

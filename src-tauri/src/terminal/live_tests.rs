@@ -2,7 +2,7 @@
 //! (`sbx-debian-systemd`). Серверы и запуск описаны в `remote_write::live_tests`.
 
 use super::*;
-use crate::models::SessionEnd;
+use crate::long_session::SessionEnd;
 use crate::ssh::live_tests::Live;
 use crate::tunnels::live_tests::{middleman, NARROW, PASSES, SILENT};
 use std::time::Instant;

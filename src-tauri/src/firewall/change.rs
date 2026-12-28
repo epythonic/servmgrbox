@@ -18,11 +18,11 @@ use super::rules::{is_shadowed, ssh_access, words, Network};
 use super::state::{current, latest};
 use super::Provider;
 use crate::app_error::Refusal;
-use crate::firewall_failure::{FirewallFailure, FirewallReason};
-use crate::models::{
+use crate::firewall::{
     Firewall, FirewallRule, FirewallRuleCheck, FirewallRuleResult, NewFirewallRule, RuleAction,
     RuleDirection, RuleEffect, RuleProtocol, RuleScope, SshAccess,
 };
+use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::ssh::{quote_shell, ExecOutput};
 use crate::AppError;
 
@@ -1402,7 +1402,7 @@ mod tests {
         );
         let mut plain = Fake {
             gap: Some((
-                crate::models::FirewallGap::NeedsRoot,
+                crate::firewall::FirewallGap::NeedsRoot,
                 "not in sudoers".to_string(),
             )),
             ..Fake::ufw()

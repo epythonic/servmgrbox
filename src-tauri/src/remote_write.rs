@@ -14,19 +14,38 @@
 //! Это общий слой: разделы приложения (редактор, загрузка, SSH-ключи, cron)
 //! пишут на сервер только через него.
 
-use crate::models::{ServerProfile, WriteRefusal};
+use crate::models::ServerProfile;
 use crate::server_files::ServerFiles;
 use crate::server_path::ServerPath;
 use crate::ssh::{ensure_not_cancelled, posix_script_command, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::sudo::run_root_script_with_data;
 use crate::AppError;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, FileStat};
 use std::io::{Read, Write};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Почему запись отклонена до того, как файл был затронут. Назначается по
+/// коду выхода скрипта записи, а не по его тексту.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WriteRefusal {
+    /// На сервере нет программы, без которой запись небезопасна.
+    MissingProgram,
+    /// Новое содержимое не дошло до сервера целиком.
+    UploadIncomplete,
+    /// Перед записью в тот же файл не удалось сохранить его копию.
+    BackupFailed,
+    /// Файл нельзя записать: нет прав, особые права не сохранить, цель не
+    /// обычный файл. Что именно, объясняет сообщение скрипта.
+    NotWritten,
+    /// Оболочка сервера не выполнила скрипт записи.
+    ScriptRejected,
+}
 
 /// Скрипт замены файла. Тот же файл запускают сценарии в `scripts/remote-writes/`.
 const REPLACE_SCRIPT: &str = include_str!("scripts/replace_file.sh");

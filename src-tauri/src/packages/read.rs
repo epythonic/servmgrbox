@@ -2,13 +2,13 @@
 //! пакете.
 
 use super::{apk, apt, check_name};
-use crate::models::{
-    FoundPackage, Package, PackageDetails, PackageManager, PackageSearch, PackageState,
-    PackageUpgrade, PackageWork,
-};
 use crate::package_failure::{PackageFailure, PackageReason};
 use crate::package_manager;
+use crate::package_manager::{PackageManager, PackageWork};
 use crate::package_upgrades;
+use crate::packages::{
+    FoundPackage, Package, PackageDetails, PackageSearch, PackageState, PackageUpgrade,
+};
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
@@ -230,7 +230,7 @@ pub(super) fn details(client: &mut SshClient, name: &str) -> Result<PackageDetai
 mod tests {
     use super::*;
     use crate::app_error::Refusal;
-    use crate::models::RebootNeed;
+    use crate::reboot_need::RebootNeed;
 
     /// Ответ скрипта на Debian: чужая архитектура, удержанный пакет, остатки
     /// настроек и сломанный пакет.

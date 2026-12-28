@@ -3,8 +3,9 @@
 
 use super::SCRIPT_TIMEOUT;
 use crate::account_failure::AccountFailure;
+use crate::accounts::AccountOutcome;
 use crate::app_error::Refusal;
-use crate::models::{AccountOutcome, ServerProfile};
+use crate::models::ServerProfile;
 use crate::ssh::{ensure_not_cancelled, quote_shell, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_gap, run_root_script, run_root_script_with_data};

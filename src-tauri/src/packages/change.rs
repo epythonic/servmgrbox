@@ -9,11 +9,10 @@
 
 use super::read::{script, state};
 use super::{change_words, plan};
-use crate::models::{
-    ListsRefresh, PackageChange, PackageOutcome, PackagePlan, PackageState, PackageWork,
-    ServerProfile,
-};
+use crate::models::ServerProfile;
 use crate::package_failure::{PackageFailure, PackageReason};
+use crate::package_manager::PackageWork;
+use crate::packages::{ListsRefresh, PackageChange, PackageOutcome, PackagePlan, PackageState};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{command_error, ensure_not_cancelled, SshClient};
 use crate::storage::Store;
@@ -330,7 +329,8 @@ pub(super) fn refresh(server: &mut Server) -> Result<ListsRefresh, AppError> {
 mod tests {
     use super::super::testing::{package, state_with};
     use super::*;
-    use crate::models::{PackageManager, PlannedPackage};
+    use crate::package_manager::PackageManager;
+    use crate::packages::PlannedPackage;
 
     /// Пакет плана.
     fn planned(name: &str, from: Option<&str>, to: Option<&str>) -> PlannedPackage {

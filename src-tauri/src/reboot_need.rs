@@ -4,9 +4,46 @@
 //! программа. Поэтому «не нужна» говорится, только если это сказал сам сервер, а
 //! без признаков ответ — «неизвестно».
 
-use crate::models::{RebootNeed, RebootReason};
+use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+
+/// Нужна ли серверу перезагрузка. `running` — версия работающего ядра; пусто,
+/// если сервер её не назвал.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RebootNeed {
+    Needed {
+        running: String,
+        reason: RebootReason,
+    },
+    /// Так сказал сам сервер.
+    NotNeeded { running: String },
+    /// Признаков нет, но и узнать наверняка нечем.
+    Unknown { running: String },
+}
+
+/// Почему серверу нужна перезагрузка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RebootReason {
+    /// Сервер отметил это сам; `packages` — кто попросил, если известно.
+    Flag { packages: Vec<String> },
+    /// Установлено ядро того же вида новее работающего.
+    NewerKernel { installed: String },
+    /// Файлов работающего ядра больше нет: на его месте другое.
+    KernelRemoved,
+    /// Так ответила программа `needs-restarting`.
+    Tool,
+}
 
 /// Функция `reboot_need`, которая печатает признаки. Стоит перед скриптом, у
 /// которого есть функция `part`; её проверяют сценарии в `scripts/access/`.

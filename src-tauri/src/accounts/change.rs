@@ -6,7 +6,7 @@ use super::read::is_closed_shell;
 use super::server::{unverified, ActiveUser, Change, Server};
 use super::{check_known_name, check_new_name};
 use crate::account_failure::{AccountFailure, AccountReason};
-use crate::models::{AccountOutcome, LoginState};
+use crate::accounts::{AccountOutcome, LoginState};
 use crate::ssh::ensure_login_secrets;
 use crate::AppError;
 use zeroize::Zeroizing;

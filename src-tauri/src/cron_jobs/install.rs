@@ -5,7 +5,7 @@
 
 use super::crontab::EditError;
 use crate::cron_failure::{CronFailure, CronReason};
-use crate::models::CronWriteResult;
+use crate::cron_jobs::CronWriteResult;
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
 use crate::server_path::ServerPath;
 use crate::ssh::{RawOutput, SshClient, COMMAND_TIMEOUT};

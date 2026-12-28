@@ -8,10 +8,11 @@ mod allowed;
 mod auto;
 #[cfg(test)]
 mod live_tests;
+mod models;
 mod outdated;
 mod state;
 
-use crate::models::{AutoUpdatesOutcome, OutdatedPrograms, SecurityState};
+pub(crate) use self::models::*;
 use crate::ssh::with_client;
 use crate::storage::Store;
 use crate::AppError;

@@ -4,10 +4,10 @@
 //! Часть заменяется целиком. Сведения остаются, пока сервер на прежнем адресе: за
 //! новым может быть другая машина. Вместе с сервером строки удаляет сама база.
 
-use crate::models::{
+use crate::inventory::{
     InventoryContent, InventoryFailure, InventoryGap, InventoryPart, InventoryRecord,
-    SummaryAddress,
 };
+use crate::models::SummaryAddress;
 use crate::storage::Store;
 use crate::AppError;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -266,7 +266,9 @@ pub(crate) fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{InventoryPort, InventorySite, ServerProfile, SocketProtocol, WebServer};
+    use crate::inventory::{InventoryPort, InventorySite, WebServer};
+    use crate::models::ServerProfile;
+    use crate::socket_items::SocketProtocol;
     use crate::storage::tests::{draft, save as save_server, TempStore};
 
     /// Прочитанная целиком система с этим названием.

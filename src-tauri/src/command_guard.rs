@@ -147,11 +147,16 @@ mod tests {
     /// немедленных нарушила бы порядок ввода.
     #[test]
     fn every_command_goes_through_the_guard() {
-        let source = include_str!("lib.rs");
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+        let source: String = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect();
         assert!(!source.contains("tauri::command(async)"));
-        assert!(!source.contains("\nasync fn "));
+        assert!(!source.contains("async fn "));
         for command in IMMEDIATE {
-            assert!(source.contains(&format!("\nfn {command}(")), "{command}");
+            let declared = format!("\npub(crate) fn {command}(");
+            assert!(source.contains(&declared), "{command}");
         }
     }
 }

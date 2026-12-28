@@ -2,8 +2,28 @@
 //!
 //! Перезагрузка и очистка посреди чужой установки оставили бы систему
 //! недоустановленной, поэтому о занятости спрашивают не только «Пакеты».
+use serde::Serialize;
 
-use crate::models::{PackageManager, PackageWork};
+/// Менеджер пакетов, с которым умеет работать приложение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackageManager {
+    Apt,
+    Apk,
+}
+
+/// Работает ли сейчас с пакетами какая-нибудь программа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum PackageWork {
+    Idle,
+    /// Работает; имя программы известно не всегда.
+    Busy {
+        program: Option<String>,
+    },
+    /// Сервер не показывает, кто держит замки.
+    Unknown,
+}
 
 /// Общая часть скриптов: какой менеджер на сервере, занят ли он и прервана ли
 /// его работа. Стоит перед каждым скриптом, которому это нужно.

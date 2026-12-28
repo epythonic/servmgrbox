@@ -1,9 +1,8 @@
 //! Разбор ответа обхода: `scripts/disk_measure.sh` и `scripts/disk_held_files.sh`.
 
+use crate::disk::{DiskEntry, DiskEntryKind, DiskMeasurement, HeldFile, HeldProcess, UnnamedEntry};
+use crate::file_systems::FileSystemKind;
 use crate::file_systems::{kind_of, rank, unescape};
-use crate::models::{
-    DiskEntry, DiskEntryKind, DiskMeasurement, FileSystemKind, HeldFile, HeldProcess, UnnamedEntry,
-};
 use crate::script_output::sections;
 use std::collections::HashMap;
 

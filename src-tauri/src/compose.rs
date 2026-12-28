@@ -6,9 +6,11 @@
 
 pub mod actions;
 pub mod files;
+mod models;
 pub mod profile;
 pub mod projects;
 mod session;
+pub(crate) use self::models::*;
 
 /// Сквозные тесты Compose: на `sbx-alpine-fw` с подставным Docker и на
 /// `sbx-docker` с настоящим; серверы и запуск описаны в
@@ -17,9 +19,12 @@ mod session;
 mod live_tests {
     use super::{actions, files, profile, projects};
     use crate::app_error::Refusal;
+    use crate::compose::{
+        ComposeAction, ComposeActionRequest, ComposeChanges, ComposeOutcome, ComposeProfile,
+        ComposeProject, ComposeTarget,
+    };
     use crate::compose_failure::{ComposeFailure, ComposeReason};
     use crate::container_runtime::live_tests::FakeDocker;
-    use crate::models::*;
     use crate::remote_write::live_tests::{firewall_server_turn, sh};
     use crate::ssh::live_tests::docker_server;
     use crate::ssh::{quote_shell, with_client};

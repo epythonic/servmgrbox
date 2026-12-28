@@ -6,12 +6,23 @@
 //! они читаются отдельно и только когда нужны: каждый sudo остаётся в журнале
 //! сервера.
 
-use crate::models::{RightsGap, SocketList, SocketOwners};
 use crate::socket_items;
+use crate::socket_items::SocketList;
+use crate::socket_items::SocketProgram;
 use crate::ssh::{with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
+use crate::sudo::RightsGap;
 use crate::sudo::{root_gap, RootGap};
 use crate::AppError;
+use serde::Serialize;
+
+/// Программы открытых портов, прочитанные от root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum SocketOwners {
+    Read { programs: Vec<SocketProgram> },
+    Unknown { reason: RightsGap, detail: String },
+}
 
 /// Открытые порты и соединения вместе с программами, которые видны
 /// пользователю соединения.
@@ -55,8 +66,9 @@ pub fn owners(
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::models::{ContainerEngine, ListenScope, Listener, SocketProtocol};
+    use crate::process_group::ContainerEngine;
     use crate::remote_write::live_tests::firewall_server_turn;
+    use crate::socket_items::{ListenScope, Listener, SocketProtocol};
     use crate::ssh::live_tests::{docker_server, fw_server, systemd_server};
 
     /// Открытый порт по номеру и адресу.

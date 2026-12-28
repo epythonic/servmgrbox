@@ -5,14 +5,15 @@
 
 use super::*;
 use crate::app_error::Refusal;
-use crate::models::{
-    AutoProblem, OutdatedOwner, PackageChange, PackageManager, PackageOutcome, RightsGap,
-    SecurityAnswer,
-};
+use crate::package_manager::PackageManager;
+use crate::package_upgrades::SecurityAnswer;
 use crate::packages;
+use crate::packages::{PackageChange, PackageOutcome};
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::security::{AutoProblem, OutdatedOwner};
 use crate::security_failure::{SecurityFailure, SecurityReason};
 use crate::ssh::live_tests::{docker_server, fw_server, logind_server, systemd_server, Live};
+use crate::sudo::RightsGap;
 
 /// Ставит старые версии и убирает то, что оставили тесты.
 const CLEAN: &str = "export DEBIAN_FRONTEND=noninteractive; systemctl stop zz-old; rm -f /etc/systemd/system/zz-old.service /usr/local/bin/zz-old /usr/bin/unattended-upgrade /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/50unattended-upgrades /etc/apt/apt.conf.d/99local; systemctl daemon-reload; apt-mark unhold $(dpkg-query -W -f='${Package} ' 'pt-*'); dpkg --force-all -P $(dpkg-query -W -f='${Package} ' 'pt-*'); apt-get update; apt-get install -y --allow-downgrades pt-fix=1.0 pt-only=1.0 pt-app=1.0 pt-lib=1.0; apt-mark auto pt-only; true";

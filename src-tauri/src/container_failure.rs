@@ -5,7 +5,7 @@
 //! Интерфейс пишет объяснение по коду на своём языке, а сообщение Docker или
 //! Podman показывает рядом как есть.
 
-use crate::models::Container;
+use crate::container_items::Container;
 use serde::Serialize;
 
 /// Почему действие не выполнено или сведения не прочитаны.

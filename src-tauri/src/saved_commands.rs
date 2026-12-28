@@ -5,14 +5,14 @@
 //! и называет исход словами с меткой запуска. Запускается команда не больше
 //! одного раза: после потери связи исход неизвестен, и повтора нет.
 
+mod models;
 mod records;
 
 pub(crate) use self::records::{delete, list};
 
+pub(crate) use self::models::*;
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
-use crate::models::{
-    CommandOutcome, CommandOutput, CommandRun, SavedCommand, SavedCommandInput, ServerProfile,
-};
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, over_stdin};
 use crate::ssh::{quote_shell, with_command_client, LiveStep, SshClient};
 use crate::storage::Store;

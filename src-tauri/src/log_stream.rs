@@ -11,8 +11,9 @@ mod live_tests;
 use crate::crash::{survive, CRASHED};
 use crate::log_failure::{LogFailure, LogReason};
 use crate::logs;
+use crate::logs::{LogOrigin, LogRequest};
+use crate::long_session::SessionEnd;
 use crate::long_session::{exit_of, read_ready, Liveness, POLL_INTERVAL};
-use crate::models::{LogStreamRequest, LogStreamStarted, SessionEnd};
 use crate::script_output::{new_mark, over_stdin};
 use crate::ssh::{
     begin_operation, ensure_not_cancelled, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS,
@@ -20,6 +21,7 @@ use crate::ssh::{
 use crate::storage::Store;
 use crate::utf8_stream::{take_rest, take_text};
 use crate::AppError;
+use serde::{Deserialize, Serialize};
 use ssh2::{Channel, ExtendedData};
 use std::collections::HashMap;
 use std::io::Write;
@@ -29,6 +31,43 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+/// Просьба следить за журналом.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogStreamRequest {
+    pub session_id: String,
+    pub server_id: String,
+    pub log: LogRequest,
+}
+
+/// Слежение началось.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogStreamStarted {
+    pub session_id: String,
+    pub origin: LogOrigin,
+    /// Показаны только записи пользователя соединения: остальные ему не видны.
+    pub partial: bool,
+}
+
+/// Новые строки журнала. Следующие придут, когда интерфейс покажет эти.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogOutput {
+    pub session_id: String,
+    pub text: String,
+    /// Сколько строк перед этими отброшено: их было больше предела.
+    pub dropped: u64,
+}
+
+/// Событие о конце слежения.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogStreamClosed {
+    pub session_id: String,
+    pub end: SessionEnd,
+}
 
 /// Скрипт, который ведёт чтение и завершает его вместе со связью.
 const FOLLOW_SCRIPT: &str = include_str!("scripts/log_follow.sh");

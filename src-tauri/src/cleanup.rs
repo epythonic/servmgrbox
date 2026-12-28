@@ -5,13 +5,13 @@
 //! раз; результат — занятое, измеренное снова, или слова самой программы
 //! контейнеров. Контейнеры, тома, сети и образы с именами не удаляются никогда.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::cleanup_failure::{CleanupFailure, CleanupReason};
 use crate::container_runtime::{self, find};
 use crate::container_usage;
-use crate::models::{
-    CleanupJob, CleanupOutcome, CleanupSizes, ContainerLeftovers, MeasureGap, RightsGap,
-    ServerProfile,
-};
+use crate::models::ServerProfile;
 use crate::package_manager;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{
@@ -20,6 +20,7 @@ use crate::ssh::{
 };
 use crate::storage::Store;
 use crate::sudo::{root_gap, run_root_script, RootGap};
+use crate::sudo::{MeasureGap, RightsGap};
 use crate::AppError;
 
 /// Скрипты очистки; те же файлы проверяют сценарии в `scripts/packages/`.

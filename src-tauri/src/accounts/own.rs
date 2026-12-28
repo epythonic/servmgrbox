@@ -6,8 +6,8 @@
 //! него, если новое соединение не прошло.
 
 use super::server::{unverified, Server};
+use crate::accounts::AccountOutcome;
 use crate::app_error::Refusal;
-use crate::models::AccountOutcome;
 use crate::ssh::ConnectionFailure;
 use crate::sudo::root_gap;
 use crate::AppError;

@@ -5,7 +5,7 @@ use super::check_known_name;
 use super::server::{unverified, Change, Server};
 use super::SCRIPT_TIMEOUT;
 use crate::account_failure::AccountFailure;
-use crate::models::{AccountOutcome, AccountRemovalPlan, HomeObstacle};
+use crate::accounts::{AccountOutcome, AccountRemovalPlan, HomeObstacle};
 use crate::ssh::ExecOutput;
 use crate::sudo::{root_gap, run_root_script};
 use crate::AppError;

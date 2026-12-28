@@ -10,11 +10,12 @@ mod live_tests;
 mod session;
 
 use crate::crash::{survive, CRASHED};
-use crate::models::{SessionEnd, TerminalJob, TerminalRequest, TerminalResize, TerminalStarted};
+use crate::long_session::SessionEnd;
 use crate::ssh::{begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
 use crate::terminal_failure::{TerminalFailure, TerminalReason};
 use crate::AppError;
+use serde::{Deserialize, Serialize};
 pub(crate) use session::TerminalSignal;
 use session::{Order, Wire};
 use ssh2::{Channel, ExtendedData};
@@ -24,6 +25,64 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Просьба открыть терминал.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRequest {
+    pub session_id: String,
+    pub server_id: String,
+    pub cols: u32,
+    pub rows: u32,
+    /// Команда вместо оболочки.
+    pub command: Option<String>,
+}
+
+/// Терминал открыт.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalStarted {
+    pub session_id: String,
+    pub server_id: String,
+}
+
+/// Новый размер экрана терминала, знакомест.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalResize {
+    pub session_id: String,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// Вывод терминала. `size` интерфейс возвращает, когда показал его.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutput {
+    pub session_id: String,
+    pub data: String,
+    pub size: usize,
+}
+
+/// Событие о конце терминала.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalClosed {
+    pub session_id: String,
+    pub end: SessionEnd,
+}
+
+/// Что сейчас работает в терминале.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum TerminalJob {
+    /// Ждёт только оболочка: закрытие ничего не оборвёт.
+    Idle,
+    /// Работает программа; имени нет, если сервер его не назвал.
+    Running { name: Option<String> },
+    /// Узнать не удалось.
+    Unknown,
+}
 
 /// Сколько ввода может ждать программу, которая его не читает.
 const MAX_PENDING_INPUT_BYTES: usize = 1024 * 1024;

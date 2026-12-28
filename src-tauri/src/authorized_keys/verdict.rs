@@ -7,7 +7,7 @@
 
 use super::line::KeyLine;
 use super::options::{Expiry, KeyOptions};
-use crate::models::{KeyObstacle, KeyVerdict, SshProgram, SshdSettings};
+use crate::authorized_keys::{KeyObstacle, KeyVerdict, SshProgram, SshdSettings};
 use chrono::NaiveDateTime;
 use std::net::IpAddr;
 

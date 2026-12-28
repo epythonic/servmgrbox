@@ -14,7 +14,46 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::known_hosts::{fingerprint, key_algorithm};
-use crate::models::{AgentKeyChoice, AgentKeys, AgentState};
+use serde::Serialize;
+
+/// Что ответил агент на вопрос о ключах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentState {
+    Listed,
+    /// Система адреса агента не назвала.
+    NoAddress,
+    /// По адресу никто не отвечает или отвечает не агент.
+    Unavailable,
+    /// Агент молчал до конца срока.
+    Silent,
+}
+
+/// Ключ агента для выбора в форме.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeyChoice {
+    /// Открытый ключ строкой: она и сохраняется в сервере.
+    pub public_key: String,
+    pub name: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub usage: KeyUse,
+}
+
+/// Ключи агента или причина, по которой их не видно.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeys {
+    pub state: AgentState,
+    /// К кому обращались; `None`, если адреса нет.
+    pub address: Option<String>,
+    /// Слова системы; пусто, если их нет.
+    pub detail: String,
+    pub keys: Vec<AgentKeyChoice>,
+    /// Ключ, о котором спросила форма: её сохранённого у агента может и не быть.
+    pub known: Option<AgentKeyChoice>,
+}
 
 /// Сколько ждать список ключей: обычно агент отвечает сразу.
 pub(crate) const LIST_WAIT: Duration = Duration::from_secs(10);

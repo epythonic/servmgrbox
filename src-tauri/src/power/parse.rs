@@ -1,11 +1,11 @@
 //! Разбор того, что сервер говорит о перезагрузке: ответ `power_state.sh` и
 //! строки logind.
 
-use crate::models::{
+use crate::package_manager;
+use crate::power::{
     AccessAutostart, BootSign, PlanReading, PowerKind, PowerPlan, PowerState, ShutdownHolder,
     SignedIn,
 };
-use crate::package_manager;
 use crate::reboot_need;
 use crate::script_output::sections;
 
@@ -224,7 +224,8 @@ pub(super) fn state(output: &str, mark: &str) -> Option<PowerState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PackageWork, RebootNeed};
+    use crate::package_manager::PackageWork;
+    use crate::reboot_need::RebootNeed;
 
     /// Ответы взяты с systemd 252 и 257.
     #[test]

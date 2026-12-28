@@ -5,9 +5,11 @@
 //! процессора — среднее за всю жизнь процесса. Процесс узнаётся по номеру и
 //! времени запуска, поэтому сигнал не достанется тому, кто занял его номер.
 
+mod models;
 mod parse;
 
-use crate::models::{ProcessDetails, ProcessList, ServerProfile, SignalOutcome};
+pub(crate) use self::models::*;
+use crate::models::ServerProfile;
 use crate::process_failure::{ProcessFailure, ProcessReason};
 use crate::script_output::new_mark;
 use crate::ssh::{command_error, posix_script_command, with_client, ExecOutput, SshClient};

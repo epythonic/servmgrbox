@@ -7,8 +7,10 @@ pub mod create;
 pub mod lists;
 pub mod profile;
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::container_runtime;
-use crate::models::ContainerExec;
 use crate::ssh::with_client;
 use crate::storage::Store;
 use crate::AppError;
@@ -38,8 +40,8 @@ mod live_tests {
     use super::*;
     use crate::app_error::Refusal;
     use crate::container_failure::{ContainerFailure, ContainerReason};
+    use crate::container_items::{Container, ContainerHealth, ContainerState};
     use crate::container_runtime::live_tests::FakeDocker;
-    use crate::models::*;
     use crate::remote_write::live_tests::firewall_server_turn;
     use crate::ssh::live_tests::{docker_server, fw_server};
 

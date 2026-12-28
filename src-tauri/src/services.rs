@@ -1,21 +1,63 @@
 //! Раздел «Службы»: службы systemd.
 
 use crate::journal_access;
-use crate::models::*;
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, with_long_work_client, SshClient,
     COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::ssh_config_check;
+use crate::ssh_config_check::SshConfigVerdict;
 use crate::storage::Store;
 use crate::sudo::{self, run_as};
 use crate::unit_list::{
     self, access_of, active_state, autostart, guards_access, load_state, ACCESS_SCRIPT,
 };
+use crate::unit_list::{ActiveState, Autostart, LoadState, ServiceList, ServiceUnit};
 use crate::AppError;
+use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
+
+/// Сведения об одной службе. Чего сервер не сообщил, того в записи нет: у
+/// остановленной службы нет ни процесса, ни памяти.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceProfile {
+    pub unit: ServiceUnit,
+    /// С какого времени служба в нынешнем состоянии, секунды с начала эпохи.
+    pub since: Option<i64>,
+    pub main_pid: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub tasks: Option<u64>,
+    /// Команда запуска, как её записал systemd.
+    pub command: Option<String>,
+    pub unit_file: Option<String>,
+    /// Итог последнего запуска словом systemd (`success`, `exit-code`…).
+    pub result: Option<String>,
+    /// Код выхода главного процесса последнего запуска.
+    pub exit_status: Option<i32>,
+    /// Умеет ли служба перечитывать настройки без перезапуска.
+    pub can_reload: bool,
+    /// Последние строки журнала службы; `None`, если на сервере нет
+    /// `journalctl`.
+    pub journal: Option<Vec<String>>,
+    /// В `journal` только записи пользователя соединения: остальные ему не видны.
+    pub journal_partial: bool,
+}
+
+/// Действие со службой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+    Reload,
+    Enable,
+    Disable,
+}
 
 /// Скрипт, который читает сведения об одной службе и её журнал.
 const DETAILS_SCRIPT: &str = include_str!("scripts/service_details.sh");

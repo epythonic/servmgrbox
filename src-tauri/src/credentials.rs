@@ -10,7 +10,6 @@
 //! компьютера просроченный секрет не достанется никому.
 
 use crate::credential_failure::{CredentialFailure, CredentialReason};
-use crate::models::{CredentialStatus, SavedSecrets, SecretChange, SecretChanges};
 use crate::sealed_file::{derive_key, new_salt, replace_file, Format, Key, Salt};
 use crate::AppError;
 use serde::{Deserialize, Serialize};
@@ -23,6 +22,55 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 use zeroize::Zeroizing;
+
+/// Что сделать с сохранённым секретом.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum SecretChange {
+    #[default]
+    Keep,
+    Set(Secret),
+    Clear,
+}
+
+/// Выбор по каждому секрету сервера. Прежние значения интерфейсу не отдаются,
+/// поэтому «оставить» — отдельный ответ, а не пустая строка.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SecretChanges {
+    pub password: SecretChange,
+    pub key_passphrase: SecretChange,
+    pub sudo_password: SecretChange,
+}
+
+impl SecretChanges {
+    /// Выбор вместе с видом секрета.
+    pub(crate) fn each(&self) -> [(SecretKind, &SecretChange); 3] {
+        [
+            (SecretKind::Password, &self.password),
+            (SecretKind::KeyPassphrase, &self.key_passphrase),
+            (SecretKind::SudoPassword, &self.sudo_password),
+        ]
+    }
+}
+
+/// Какие секреты сервера сохранены.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSecrets {
+    pub password: bool,
+    pub key_passphrase: bool,
+    pub sudo_password: bool,
+}
+
+/// Состояние хранилища паролей.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialStatus {
+    /// Файл хранилища есть; до первого секрета его не бывает.
+    pub configured: bool,
+    pub unlocked: bool,
+}
 
 /// Вид файла. Отметка относится к формату, а не к приложению: она не меняется,
 /// чтобы уже созданные хранилища оставались читаемыми.

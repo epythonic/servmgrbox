@@ -4,11 +4,11 @@
 
 use super::host::Host;
 use super::rules::{app_ports, firewalld_rules, opens, service_ports, ssh_access, ufw_rule, zone};
-use crate::firewall_failure::{FirewallFailure, FirewallReason};
-use crate::models::{
+use crate::firewall::{
     Firewall, FirewallGap, FirewallProvider, FirewallRule, FirewallState, FirewallZone, RuleScope,
     SshPort, SshPortSource, UnlistedPorts,
 };
+use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{command_error, quote_shell};
 use crate::AppError;
@@ -279,7 +279,7 @@ fn known(state: FirewallState) -> Result<Firewall, AppError> {
 
 /// Вывод о порте SSH из ответа скрипта: для тестов.
 #[cfg(test)]
-fn firewall_access(output: &str, port: u16) -> crate::models::SshAccess {
+fn firewall_access(output: &str, port: u16) -> crate::firewall::SshAccess {
     let surface = Surface {
         installed: vec![],
         ssh_port: port,
@@ -296,7 +296,7 @@ fn firewall_access(output: &str, port: u16) -> crate::models::SshAccess {
 mod tests {
     use super::*;
     use crate::firewall::host::testing::Fake;
-    use crate::models::{RuleAction, SshAccess};
+    use crate::firewall::{RuleAction, SshAccess};
 
     /// Ответ скрипта состояния на сервере с UFW: выключен, три правила.
     const UFW: &str = "motd\nMARK ufw\nversion 0.36.2\nactive no\nincoming deny\nMARK ufw-rules\nufw allow SSH\nufw allow from 10.0.0.0/8 to any port 5432 proto tcp\nufw deny 8080\nMARK ufw-apps\n[SSH]\ntitle=SSH server\nports=22/tcp\n";

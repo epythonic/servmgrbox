@@ -1,11 +1,12 @@
 //! Поток одного терминала: ввод, вывод, размер, проверка связи и конец.
 
 use super::job;
+use crate::long_session::SessionEnd;
 use crate::long_session::{
     asks_to_wait, exit_of, io_asks_to_wait, read_ready, Liveness, POLL_INTERVAL,
 };
-use crate::models::{SessionEnd, TerminalJob};
 use crate::ssh::SshClient;
+use crate::terminal::TerminalJob;
 use crate::utf8_stream::{take_rest, take_text};
 use crate::AppError;
 use ssh2::Channel;

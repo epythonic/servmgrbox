@@ -9,12 +9,14 @@
 
 use super::allowed;
 use crate::app_error::Refusal;
-use crate::models::{AutoProblem, AutoUpdates, AutoUpdatesOutcome, PackageManager, ServerProfile};
+use crate::models::ServerProfile;
 use crate::package_manager;
+use crate::package_manager::PackageManager;
 use crate::remote_write::{
     read_optional, replace_as_root, sha256_hex, write_failure, Expected, ReplaceOutcome,
 };
 use crate::script_output::{new_mark, sections};
+use crate::security::{AutoProblem, AutoUpdates, AutoUpdatesOutcome};
 use crate::security_failure::{SecurityFailure, SecurityReason};
 use crate::server_path::ServerPath;
 use crate::ssh::SshClient;

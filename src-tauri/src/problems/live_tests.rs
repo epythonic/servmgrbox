@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::container_runtime::live_tests::FakeDocker;
-use crate::models::{RebootNeed, SecurityAnswer};
+use crate::package_upgrades::SecurityAnswer;
+use crate::reboot_need::RebootNeed;
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::live_tests::{docker_server, fw_server, systemd_server, Live};
 use crate::ssh::with_client;

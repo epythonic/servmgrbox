@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::container_runtime::live_tests::FakeDocker;
-use crate::models::VisitOutcome;
+use crate::inventory::VisitOutcome;
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::live_tests::{docker_server, fw_server, systemd_server, Live};
 use crate::ssh::{self, ConnectionStep};
@@ -174,7 +174,7 @@ fn live_containers_are_kept_without_their_secrets() {
         (base.image.as_str(), base.project.as_deref()),
         ("alpine:3", Some("shop"))
     );
-    assert_eq!(base.state, crate::models::ContainerState::Running);
+    assert_eq!(base.state, crate::container_items::ContainerState::Running);
     assert_eq!(base.sites, ["shop.example"]);
     assert_eq!(of("zz-idle").project, None);
     sh(&live, &id, "docker rm -f zz-db zz-idle");

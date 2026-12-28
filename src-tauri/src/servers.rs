@@ -5,12 +5,10 @@
 //! завершается только после записи хранилища паролей. Соединения модуль не
 //! закрывает, а называет серверы, у которых их надо закрыть.
 
+use crate::credentials::SecretChange;
 use crate::host_name::{self, HostProblem};
 use crate::inventory::{records, visits};
-use crate::models::{
-    AuthMethod, SecretChange, ServerCard, ServerDeleteResult, ServerDraft, ServerProfile,
-    ServerSaveResult, SummaryAddress,
-};
+use crate::models::{AuthMethod, ServerCard, ServerDraft, ServerProfile, SummaryAddress};
 use crate::server_failure::{ServerFailure, ServerField, ServerReason};
 use crate::server_summaries;
 use crate::ssh;
@@ -19,8 +17,28 @@ use crate::storage::{server_by_id, server_list, Store};
 use crate::AppError;
 use chrono::{Local, NaiveDate, Utc};
 use rusqlite::{params, Connection};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
+
+/// Сохранённый сервер и серверы, соединения которых закрыты: они относились к
+/// прежним настройкам.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSaveResult {
+    pub server: ServerProfile,
+    pub invalidated_server_ids: Vec<String>,
+}
+
+/// Итог удаления сервера.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDeleteResult {
+    pub invalidated_server_ids: Vec<String>,
+    /// `false` — секреты ещё в зашифрованном файле: хранилище заперто, и сотрёт их
+    /// следующее отпирание.
+    pub secrets_erased: bool,
+}
 
 /// Самые длинные заметки, в байтах.
 const NOTES_LIMIT: usize = 100_000;

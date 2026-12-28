@@ -5,7 +5,7 @@
 //! сборка образа. Интерфейс пишет объяснение по коду на своём языке, а
 //! сообщение программы показывает рядом как есть.
 
-use crate::models::{ComposeChanges, ComposeProject};
+use crate::compose::{ComposeChanges, ComposeProject};
 use serde::Serialize;
 
 /// Почему действие не выполнено или сведения не прочитаны.

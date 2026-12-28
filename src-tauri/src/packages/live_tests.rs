@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::app_error::Refusal;
-use crate::models::{PackageManager, PackageWork};
+use crate::package_manager::{PackageManager, PackageWork};
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::cancel_operation;
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
@@ -152,7 +152,7 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, AppError>) -> (PackageReason, V
 }
 
 /// Имена пакетов плана.
-fn names(packages: &[crate::models::PlannedPackage]) -> Vec<&str> {
+fn names(packages: &[crate::packages::PlannedPackage]) -> Vec<&str> {
     packages
         .iter()
         .map(|package| package.name.as_str())

@@ -16,13 +16,14 @@ mod create;
 #[cfg(test)]
 mod live_tests;
 mod login;
+mod models;
 mod own;
 mod read;
 mod remove;
 mod server;
 
+pub(crate) use self::models::*;
 use crate::account_failure::{AccountFailure, AccountReason};
-use crate::models::{AccountList, AccountLogins, AccountOutcome, AccountRemovalPlan, NewAccount};
 use crate::ssh::{with_client, with_long_work_client};
 use crate::storage::Store;
 use crate::AppError;

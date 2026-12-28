@@ -14,15 +14,13 @@
 mod access;
 mod edit;
 mod line;
+mod models;
 mod options;
 mod own_key;
 mod verdict;
 
+pub(crate) use self::models::*;
 use crate::key_failure::{KeyFailure, KeyReason};
-use crate::models::{
-    AuthorizedKey, KeyAddResult, KeyExpiry, KeyLimits, KeyList, KeyPreview, KeyRemoveResult,
-    KeyRisk, KeySettings, KeyVerdict, SshdSettings,
-};
 use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote, SFTP_NO_SUCH_FILE};
 use crate::server_path::ServerPath;
 use crate::ssh::{with_client, SshClient};
@@ -282,7 +280,6 @@ mod tests {
     use super::verdict::parse_banner;
     use super::*;
     use crate::app_error::Refusal;
-    use crate::models::{OwnKey, SshProgram};
     use chrono::NaiveDate;
 
     /// Обычный сервер OpenSSH в полдень 24.12.2026, права на файл в порядке.
@@ -392,7 +389,6 @@ mod live_tests {
     use super::line::tests::{EC, EC_PRINT, ED, ED_PRINT, NEW, RSA, RSA_PRINT};
     use super::*;
     use crate::app_error::Refusal;
-    use crate::models::{KeyObstacle, OwnKey, SettingsGap, SshProgram};
 
     /// Два теста, одновременно создающие пользователей на одном сервере,
     /// могут получить один uid, поэтому они идут по очереди.

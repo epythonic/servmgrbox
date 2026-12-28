@@ -4,7 +4,7 @@ use crate::app_error::{AppError, ChangedHostKey, UnknownHostKey};
 use crate::credentials::SecretKind;
 use crate::dial::{dial, note_login, was_rejected_recently, DialFailure, Entry, Route};
 use crate::known_hosts::{fingerprint, KnownHosts, Verdict};
-use crate::models::{AuthMethod, ServerCapabilities, ServerProfile};
+use crate::models::{AuthMethod, ServerProfile};
 use crate::server_files::ServerFiles;
 use crate::ssh_agent::{self, Agent, AgentFailure, Wait};
 use crate::storage::Store;
@@ -21,6 +21,25 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use visit::VisitWatch;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCapabilities {
+    pub distro: Option<String>,
+    pub package_manager: Option<String>,
+    pub init_system: Option<String>,
+    pub systemd: bool,
+    pub docker: bool,
+    pub podman: bool,
+    pub sudo: bool,
+    pub journalctl: bool,
+    pub logread: bool,
+    pub cron: bool,
+    /// Архитектура по `uname -m`; `None`, если сервер её не назвал.
+    pub architecture: Option<String>,
+    pub coreutils_variant: String,
+    pub root: bool,
+}
 
 pub(crate) mod visit;
 

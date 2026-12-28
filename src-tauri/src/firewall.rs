@@ -19,14 +19,12 @@
 mod change;
 mod enable;
 mod host;
+mod models;
 mod rules;
 mod state;
 
+pub(crate) use self::models::*;
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
-use crate::models::{
-    FirewallActionResult, FirewallEnablePlan, FirewallRuleCheck, FirewallRuleResult, FirewallState,
-    NewFirewallRule,
-};
 use crate::ssh::{with_client, with_long_work_client};
 use crate::storage::Store;
 use crate::AppError;
@@ -39,7 +37,7 @@ use std::time::Duration;
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Поддерживаемый файрвол: под этим именем его знает весь модуль.
-pub(crate) use crate::models::FirewallProvider as Provider;
+pub(crate) use self::models::FirewallProvider as Provider;
 
 impl Provider {
     /// Имя, под которым файрвол знают скрипт и интерфейс.
@@ -218,10 +216,7 @@ mod tests {
     use super::*;
     use crate::app_error::Refusal;
     use crate::firewall::host::testing::{LiveHost, LIVE_ADDRESS};
-    use crate::models::{
-        Firewall, FirewallGap, RuleAction, RuleEffect, RuleProtocol, RuleScope, ServerProfile,
-        SshAccess, SshPort, SshPortSource, UnlistedPorts,
-    };
+    use crate::models::ServerProfile;
     use crate::ssh::SshClient;
     use crate::sudo::run_root_script;
     use enable::{valid_rollback_dir, ENABLE_SCRIPT};

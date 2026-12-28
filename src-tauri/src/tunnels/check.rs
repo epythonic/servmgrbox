@@ -1,8 +1,8 @@
 //! Проверка полей туннеля до сохранения.
 
 use crate::host_name::{self, HostProblem};
-use crate::models::{TunnelConfig, TunnelInput, TunnelKind};
 use crate::tunnel_failure::{TunnelFailure, TunnelField, TunnelReason};
+use crate::tunnels::{TunnelConfig, TunnelInput, TunnelKind};
 use std::net::IpAddr;
 
 /// Адрес или имя компьютера из поля формы.

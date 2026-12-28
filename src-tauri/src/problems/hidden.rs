@@ -5,7 +5,8 @@
 //! вернётся. Когда скрытое пора забыть, решает интерфейс. Вместе с сервером
 //! строки удаляет сама база.
 
-use crate::models::{HiddenProblem, ProblemLevel};
+use crate::models::ProblemLevel;
+use crate::problems::HiddenProblem;
 use crate::storage::Store;
 use crate::AppError;
 use rusqlite::params;

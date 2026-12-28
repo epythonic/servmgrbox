@@ -2,13 +2,53 @@
 //! нужна ли фраза. Узнаётся по содержимому, а не по имени. Содержимое не покидает
 //! этот модуль: ни в ошибки, ни в интерфейс оно не попадает.
 
-use crate::models::{KeyFileCheck, KeyFileState, SshKey};
 use crate::ssh_agent::blob_of;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::Serialize;
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 use zeroize::Zeroizing;
+
+/// Закрытый ключ из `~/.ssh`, с которым можно подключиться.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKey {
+    pub path: String,
+    pub name: String,
+    /// Тип ключа так, как его называет OpenSSH; `None`, если файл его не говорит.
+    pub algorithm: Option<String>,
+    /// Ключ открывается фразой.
+    pub encrypted: bool,
+}
+
+/// Что за файл указан закрытым ключом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyFileState {
+    Ready,
+    /// Закрытый ключ с фразой.
+    Encrypted,
+    /// Открытая половина ключа: войти с ней нельзя.
+    PublicKey,
+    /// Формат PuTTY, приложение его не читает.
+    Putty,
+    /// Ключ в аппаратном брелоке: войти с ним можно только через агент.
+    Hardware,
+    NotAKey,
+    Missing,
+    /// Файл есть, но прочитать его не дают.
+    Forbidden,
+}
+
+/// Ответ о файле ключа. Содержимого в нём нет.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyFileCheck {
+    pub state: KeyFileState,
+    /// Тип ключа так, как его называет OpenSSH.
+    pub algorithm: Option<String>,
+}
 
 /// Закрытые ключи меньше; файл больше предела ключом не считается.
 const KEY_LIMIT: u64 = 64 * 1024;

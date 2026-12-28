@@ -4,8 +4,8 @@ use super::change::{check_group_names, check_password, send_password};
 use super::check_new_name;
 use super::server::{unverified, Change, Server};
 use crate::account_failure::{AccountFailure, AccountReason};
+use crate::accounts::{AccountOutcome, NewAccount, NewAccountPart};
 use crate::app_error::Refusal;
-use crate::models::{AccountOutcome, NewAccount, NewAccountPart};
 use crate::AppError;
 
 /// Скрипт создания; тот же файл проверяют сценарии в `scripts/accounts/`.

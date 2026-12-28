@@ -5,13 +5,64 @@
 //! с серверов. Какие бывают разделы, знает интерфейс; бэкенд проверяет лишь
 //! форму их имён.
 
-use crate::models::{AppSettings, WorkspaceState, WorkspaceTab};
 use crate::ssh;
 use crate::storage::Store;
 use crate::AppError;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
 use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
+
+/// Открытая вкладка: сервер и раздел, на котором её оставили.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTab {
+    pub server_id: String,
+    pub section: String,
+}
+
+/// Открытые вкладки по порядку и та, что выбрана.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceState {
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_server_id: Option<String>,
+}
+
+/// Язык интерфейса.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Language {
+    Ru,
+    En,
+}
+
+/// Тема оформления; `System` повторяет тему операционной системы.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Theme {
+    Light,
+    Dark,
+    System,
+}
+
+/// Настройки вида. `None` значит, что пользователь ничего не выбирал.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub language: Option<Language>,
+    pub theme: Option<Theme>,
+    /// Масштаб окна в процентах.
+    pub scale: Option<u32>,
+    pub sidebar_collapsed: Option<bool>,
+    /// Раскрытые группы в дереве разделов.
+    pub expanded_groups: Option<Vec<String>>,
+    /// Высота нижней панели, точек.
+    pub dock_height: Option<u32>,
+    /// Через сколько минут простоя запереть хранилище паролей; 0 — никогда,
+    /// `None` — не выбирали, и действует обычный срок.
+    pub vault_lock_minutes: Option<u32>,
+}
 
 /// Больше вкладок не сохраняется: столько не откроет никто, а запрос с
 /// ошибкой не раздует базу.
@@ -238,7 +289,6 @@ fn write_error(error: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Language, Theme};
     use crate::storage::tests::{draft, TempStore};
 
     /// Вкладка для сервера на разделе.

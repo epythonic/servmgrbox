@@ -3,11 +3,13 @@
 //! Файлы для этого не нужны: проект виден, где бы он ни лежал и под каким бы
 //! именем его ни запустили, даже если его папки больше нет.
 
+use crate::compose::{ComposeList, ComposeProject, ComposeService};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::{find_program, newest_sources, ComposeSource};
+use crate::container_items::Container;
 use crate::container_items::{json_text, parse_containers, read_items, records, ITEM_LIMIT};
 use crate::container_runtime::find;
-use crate::models::{ComposeList, ComposeProject, ComposeService, Container, ServerProfile};
+use crate::models::ServerProfile;
 use crate::ssh::{with_client, ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
@@ -183,7 +185,7 @@ pub fn list_projects(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::models::ContainerState;
+    use crate::container_items::ContainerState;
     use crate::script_output::sections;
     use serde_json::json;
 

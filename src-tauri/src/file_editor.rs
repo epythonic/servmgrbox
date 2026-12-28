@@ -7,7 +7,7 @@
 //! Сама запись идёт через `remote_write`.
 
 use crate::file_failure::{FileFailure, FileReason};
-use crate::models::{LineEnding, RemoteFileContent, RemoteWriteResult};
+use crate::remote_write::WriteRefusal;
 use crate::remote_write::{
     read_remote_bytes, replace_file, sha256_hex, Expected, Links, NewFileMode, ReplaceOutcome,
     SshRemote, Verify,
@@ -16,6 +16,60 @@ use crate::server_path::ServerPath;
 use crate::ssh::{ensure_not_cancelled, with_client};
 use crate::storage::Store;
 use crate::AppError;
+use serde::{Deserialize, Serialize};
+
+/// Как заканчиваются строки в файле, открытом в редакторе. Сам редактор
+/// всегда видит LF; это значение говорит, что записать обратно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+/// Файл с сервера, открытый для правки. `sha256` обозначает прочитанную
+/// версию и возвращается при сохранении.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileContent {
+    pub content: String,
+    pub sha256: String,
+    pub line_ending: LineEnding,
+}
+
+/// Что произошло с файлом, который приложение пыталось записать. Передаётся
+/// данными, а не строкой ошибки, чтобы текст с сервера не мог это изобразить.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteWriteResult {
+    Saved {
+        sha256: String,
+        in_place: bool,
+    },
+    /// Файл изменился на сервере; `current` — его нынешняя сумма или `None`,
+    /// если файл удалён. Ничего не записано.
+    Changed {
+        current: Option<String>,
+    },
+    /// Ничего не записано. `message` — объяснение скрипта записи как есть.
+    Refused {
+        reason: WriteRefusal,
+        message: String,
+    },
+    Restored {
+        backup: String,
+    },
+    Damaged {
+        backup: String,
+    },
+    Unknown {
+        message: String,
+    },
+}
 
 /// Предел размера файла для редактора: он целиком держится в памяти и в окне.
 const EDITOR_LIMIT_BYTES: usize = 5 * 1024 * 1024;

@@ -6,7 +6,7 @@
 //! адрес за неудачи (`PerSourcePenalties`), а Alpine закрывает.
 
 use crate::app_error::Refusal;
-use crate::models::{FirewallRuleResult, NewFirewallRule, RuleEffect, RuleProtocol};
+use crate::firewall::{FirewallRuleResult, NewFirewallRule, RuleEffect, RuleProtocol};
 use crate::models::{ServerDraft, ServerProfile};
 use crate::ssh::live_tests::Live;
 use crate::ssh::{quote_shell, with_client, ConnectionFailure, ConnectionStep, SshClient};

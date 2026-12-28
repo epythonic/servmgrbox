@@ -8,15 +8,15 @@
 pub(crate) mod hidden;
 #[cfg(test)]
 mod live_tests;
+mod models;
 
+pub(crate) use self::models::*;
 use crate::container_items;
+use crate::container_items::{ContainerHealth, ContainerState};
 use crate::container_runtime;
 use crate::file_systems;
+use crate::file_systems::FileSystemKind;
 use crate::memory_load::{parse_load_averages, MemoryTable};
-use crate::models::{
-    ContainerHealth, ContainerSignals, ContainerState, ContainerTrouble, FailedServices,
-    FileSystemKind, ProblemPart, ProblemSignals, SystemSignals, TroubledContainer, UpdateSignals,
-};
 use crate::package_manager;
 use crate::package_upgrades;
 use crate::reboot_need;
@@ -213,7 +213,8 @@ fn parse_updates(output: &str, mark: &str) -> Result<UpdateSignals, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{RebootNeed, SecurityAnswer};
+    use crate::package_upgrades::SecurityAnswer;
+    use crate::reboot_need::RebootNeed;
 
     /// Ответ Debian: одна упавшая служба, полный по inode диск и tmpfs.
     const DEBIAN: &str = "M memory\nMemTotal: 1000 kB\nMemAvailable: 40 kB\nM load\n0.10 9.00 3.00 1/200 5\nM uptime\n28639.56 91150.70\nM cores\n4\nM services\nzz-failed.service loaded failed failed Test service\n● old.service not-found failed failed old.service\n\nM disks\nmount\t8:1\text4\t/dev/sda1\t/\t/\t\nspace\t8:1\t1000\t400\t600\ninodes\t8:1\t100\t97\nmount\t0:5\ttmpfs\ttmpfs\t/\t/run\t\nspace\t0:5\t10\t10\t0\nM end\n";

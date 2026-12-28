@@ -2,11 +2,12 @@
 //! обновления. Основания для ответа «исправлений нет» — в `package_upgrades.rs`.
 
 use super::auto;
-use crate::models::{PackageManager, ReleaseSupport, SecurityState};
 use crate::package_manager;
+use crate::package_manager::PackageManager;
 use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
+use crate::security::{ReleaseSupport, SecurityState};
 use crate::ssh::SshClient;
 use crate::AppError;
 use chrono::{Datelike, NaiveDate};
@@ -94,7 +95,7 @@ fn parse(output: &str, mark: &str) -> SecurityState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::SecurityAnswer;
+    use crate::package_upgrades::SecurityAnswer;
 
     /// Ответ скрипта на Ubuntu: исправление, перекрытое обычной версией,
     /// удержанное исправление и обычное обновление.

@@ -5,11 +5,25 @@
 //! ошибкой в них он не запустится, и подключиться к серверу будет нельзя.
 //! Проверка говорит только об этом: пустит ли он пользователя, она не знает.
 
-use crate::models::{ServerProfile, SshConfigVerdict};
+use crate::models::ServerProfile;
 use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::sudo::execute_privileged_posix_script_bounded;
 use crate::AppError;
+use serde::Serialize;
+
+/// Запустится ли сервер SSH со своими настройками.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum SshConfigVerdict {
+    Valid,
+    /// Не запустится; `detail` — слова sshd.
+    Invalid {
+        detail: String,
+    },
+    /// Проверить нечем: соединение обслуживает другая программа.
+    Unknown,
+}
 
 /// Скрипт проверки; его же проверяют сценарии в `scripts/access/`.
 const SCRIPT: &str = include_str!("scripts/ssh_config_check.sh");

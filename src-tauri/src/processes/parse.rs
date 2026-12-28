@@ -1,8 +1,8 @@
 //! Разбор ответов `scripts/process_list.sh` и `scripts/process_details.sh`.
 //! Только текст, без обращения к серверу.
 
-use crate::models::{ProcessContainer, ProcessDetails, ProcessInfo, ProcessList, ProcessState};
 use crate::process_group::{container_of, unit_of};
+use crate::processes::{ProcessContainer, ProcessDetails, ProcessInfo, ProcessList, ProcessState};
 use crate::script_output::sections;
 use std::collections::{HashMap, HashSet};
 
@@ -234,7 +234,7 @@ pub(super) fn details(output: &str, mark: &str) -> ProcessDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ContainerEngine, SystemdUnit};
+    use crate::process_group::{ContainerEngine, SystemdUnit};
 
     /// Ответ сервера: PID 1, поток ядра, sshd подключения, служба с длинным
     /// именем, зомби, подделка и процесс, закончившийся посреди чтения.

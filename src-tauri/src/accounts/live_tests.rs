@@ -5,13 +5,13 @@
 
 use super::testing::{list as names, reason_of};
 use super::*;
-use crate::models::{
-    AccountProtection, LoginState, NewAccountPart, RightsGap, ServerProfile, ShellState,
-};
+use crate::accounts::{AccountProtection, LoginState, NewAccountPart, ShellState};
+use crate::models::ServerProfile;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{firewalld_server, fw_server, Live};
 use crate::ssh::{cancel_operation, SshClient};
 use crate::sudo::live_tests::{root_client, LiveAccount, ADDRESS, PASSWORD};
+use crate::sudo::RightsGap;
 use crate::AppError;
 use std::time::Duration;
 

@@ -3,7 +3,8 @@
 
 use super::enable::ENABLE_SCRIPT;
 use super::SCRIPT_TIMEOUT;
-use crate::models::{FirewallGap, ServerProfile};
+use crate::firewall::FirewallGap;
+use crate::models::ServerProfile;
 use crate::ssh::{ensure_login_secrets, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, run_root_script, RootGap};

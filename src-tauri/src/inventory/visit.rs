@@ -9,10 +9,8 @@ use super::records::{self, Reading};
 use super::{read_on, visits};
 use crate::app_error::Refusal;
 use crate::credentials::SecretKind;
-use crate::models::{
-    AuthMethod, InventoryGap, InventoryPart, InventoryRecord, ServerProfile, VisitOutcome,
-    VisitPlan,
-};
+use crate::inventory::{InventoryGap, InventoryPart, InventoryRecord, VisitOutcome, VisitPlan};
+use crate::models::{AuthMethod, ServerProfile};
 use crate::ssh::visit::{self, VisitEnd, VisitWatch};
 use crate::ssh::ConnectionFailure;
 use crate::storage::Store;

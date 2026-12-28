@@ -1,8 +1,25 @@
 //! Память и нагрузка сервера из `/proc`: общий слой «Обзора» и центра проблем.
 //! Чего сервер не сообщил, остаётся `None`, а не нулём.
 
-use crate::models::{MemoryStats, SwapStats};
+use serde::Serialize;
 use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStats {
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapStats {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+}
 
 /// Средняя нагрузка за 1, 5 и 15 минут из `/proc/loadavg`. `None`, если трёх
 /// чисел в начале строки нет.

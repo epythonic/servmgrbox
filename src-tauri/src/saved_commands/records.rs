@@ -1,7 +1,7 @@
 //! Сохранённые команды в базе приложения. Команды сервера удаляет вместе с ним
 //! сама база; общие остаются.
 
-use crate::models::{SavedCommand, SavedCommandInput};
+use crate::saved_commands::{SavedCommand, SavedCommandInput};
 use crate::storage::{select, Store};
 use crate::AppError;
 use rusqlite::{params, Row};

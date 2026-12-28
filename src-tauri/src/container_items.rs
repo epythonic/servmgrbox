@@ -2,15 +2,75 @@
 //! разбор состояния контейнера. Этим пользуются «Контейнеры», Compose и опись сервера.
 
 use crate::container_runtime;
-use crate::models::{Container, ContainerHealth, ContainerState, ServerProfile};
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::{ContainerRuntime, SshClient};
 use crate::storage::Store;
 use crate::AppError;
 use chrono::DateTime;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
+
+/// Состояние контейнера. Слова Docker и Podman, которые значат одно и то же,
+/// сведены вместе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerState {
+    Running,
+    /// Падает и запускается снова по политике перезапуска.
+    Restarting,
+    Paused,
+    Exited,
+    /// Создан, но ни разу не запускался.
+    Created,
+    /// Останавливается или удаляется.
+    Removing,
+    Dead,
+    /// Слово, которого приложение не знает; оно лежит рядом.
+    Other,
+}
+
+/// Итог проверки здоровья. У контейнера без проверки его нет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerHealth {
+    Healthy,
+    Unhealthy,
+    /// Проверка ещё не дала ответа.
+    Starting,
+}
+
+/// Контейнер в списке. Чего программа не сообщила, того нет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Container {
+    /// Полный идентификатор.
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: ContainerState,
+    /// Слово программы, если приложение его не знает.
+    pub state_raw: Option<String>,
+    pub health: Option<ContainerHealth>,
+    /// Когда запущен в последний раз, секунды Unix.
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    /// Сколько секунд работает, по часам сервера; у неработающего этого нет.
+    pub running_seconds: Option<i64>,
+    /// Код последнего завершения; у работающего его нет.
+    pub exit_code: Option<i32>,
+    /// Завершился с ошибкой, и системе при этом не хватило отведённой ему памяти.
+    pub out_of_memory: bool,
+    /// Порты в записи программы: `0.0.0.0:8080->80/tcp`.
+    pub ports: Vec<String>,
+    pub restart_policy: Option<String>,
+    /// Создан с `--rm`: остановка удалит его вместе с безымянными томами.
+    pub auto_remove: bool,
+    /// Проект Compose, который создал контейнер.
+    pub project: Option<String>,
+}
 
 /// Скрипт, который читает список одного вида ресурсов.
 const ITEMS_SCRIPT: &str = include_str!("scripts/container_items.sh");

@@ -3,11 +3,12 @@
 
 use super::profile::parse_config;
 use super::projects::{read_project, read_projects, runtime_of, RunningProject};
+use crate::compose::ComposeTarget;
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::{
     compose_command, find_program, is_project_name, ComposeProgram, ComposeSource,
 };
-use crate::models::{ComposeTarget, ServerProfile};
+use crate::models::ServerProfile;
 use crate::ssh::{
     command_error, is_permission_error, posix_script_command, quote_shell, ContainerRuntime,
     ExecOutput, SshClient, COMMAND_TIMEOUT,

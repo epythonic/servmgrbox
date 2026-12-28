@@ -2,10 +2,10 @@
 
 use super::projects::Replica;
 use super::session::{Prepared, Session};
+use crate::compose::{ComposeChanges, ComposeDefinition, ComposeProfile, ComposeTarget};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::{compose_command, ComposeProgram};
 use crate::container_runtime;
-use crate::models::{ComposeChanges, ComposeDefinition, ComposeProfile, ComposeTarget};
 use crate::ssh::{with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::AppError;

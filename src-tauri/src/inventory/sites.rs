@@ -1,7 +1,7 @@
 //! Имена сайтов: ответ `scripts/site_names.sh` и правила Traefik в метках
 //! контейнеров. Только текст, без обращения к серверу.
 
-use crate::models::{InventoryContent, InventorySite, WebServer};
+use crate::inventory::{InventoryContent, InventorySite, WebServer};
 use crate::script_output::sections;
 use crate::AppError;
 use serde_json::Value;

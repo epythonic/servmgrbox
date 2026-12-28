@@ -1,7 +1,7 @@
 //! Сохранённые туннели в базе приложения. Вместе с сервером их удаляет сама база.
 
-use crate::models::{TunnelConfig, TunnelKind};
 use crate::storage::{select, Store};
+use crate::tunnels::{TunnelConfig, TunnelKind};
 use crate::AppError;
 use rusqlite::types::Type;
 use rusqlite::{params, OptionalExtension, Row};

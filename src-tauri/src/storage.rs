@@ -1,14 +1,34 @@
 //! База приложения и хранилище паролей рядом с ней.
 
+use crate::credentials::CredentialStatus;
 use crate::credentials::{CredentialStore, SecretKind};
 use crate::migrations::{self, UpgradeError};
-use crate::models::{AuthMethod, CredentialStatus, ServerCard, ServerProfile, StartupError};
+use crate::models::{AuthMethod, ServerCard, ServerProfile};
 use crate::AppError;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Params, Row};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zeroize::Zeroizing;
+
+/// Почему приложение не смогло открыть свои данные при запуске.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum StartupError {
+    /// Базу обновила более новая версия приложения.
+    DatabaseTooNew { path: String },
+    /// База не открывается, повреждена или не обновилась.
+    DatabaseUnreadable { path: String, detail: String },
+    /// Хранилище паролей не открывается.
+    CredentialsUnreadable { path: String, detail: String },
+    /// Не удалось создать папку с данными.
+    DataFolder { path: String, detail: String },
+}
 
 /// База приложения вместе с хранилищем паролей; копии ведут к одному и тому же.
 #[derive(Clone)]

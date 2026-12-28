@@ -4,15 +4,16 @@
 //! Источник и права выясняет проба, которая ничего не меняет; само чтение ведёт
 //! `log_stream.rs`.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::compose_target::{
     compose_command, find_program, is_project_name, running_sources, ComposeSource,
 };
 use crate::container_runtime;
 use crate::journal_access;
 use crate::log_failure::{LogFailure, LogReason};
-use crate::models::{
-    LogFile, LogFiles, LogLevel, LogOrigin, LogPeriod, LogRequest, LogSource, ServerProfile,
-};
+use crate::models::ServerProfile;
 use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, ContainerRuntime, SshClient,
     COMMAND_TIMEOUT,

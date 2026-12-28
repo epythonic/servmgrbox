@@ -4,7 +4,7 @@
 use super::*;
 use crate::app_error::Refusal;
 use crate::container_failure::{ContainerFailure, ContainerReason};
-use crate::models::DiskEntry;
+use crate::disk::DiskEntry;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::cancel_operation;
 use crate::ssh::live_tests::{docker_server, fw_server, systemd_server, Live};

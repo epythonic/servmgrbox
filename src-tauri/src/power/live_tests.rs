@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::app_error::Refusal;
-use crate::models::PowerKind;
+use crate::power::PowerKind;
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::live_tests::{
     cancel_in_the_middle, fw_server, logind_server, systemd_server, Live,

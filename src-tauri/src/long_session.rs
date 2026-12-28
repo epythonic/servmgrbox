@@ -5,12 +5,25 @@
 //! системы и минутами не считается ошибкой. Поэтому после тишины серверу
 //! задаётся вопрос, на который он обязан ответить.
 
-use crate::models::SessionEnd;
 use crate::AppError;
+use serde::Serialize;
 use ssh2::{Channel, ErrorCode};
 use std::io::{ErrorKind, Read};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Чем закончился долгий сеанс: терминал или слежение за журналом.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum SessionEnd {
+    /// Оболочка или команда закончилась; без кода, если он не пришёл или
+    /// программу убил сигнал.
+    Exited { status: Option<i32> },
+    /// Связь потеряна: что стало с программой, неизвестно.
+    Lost { detail: String },
+    /// Закрыт приложением.
+    Closed,
+}
 
 /// Пауза, когда делать нечего.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(12);

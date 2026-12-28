@@ -2,11 +2,26 @@
 //! программы контейнеров; общее для «Места на диске» и «Обслуживания».
 
 use crate::container_runtime;
-use crate::models::{ContainerUsageKind, ServerProfile};
+use crate::models::ServerProfile;
 use crate::ssh::{command_error, ContainerRuntime, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::AppError;
+use serde::Serialize;
 use serde_json::Value;
+
+/// Образы, контейнеры, тома или кэш сборки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerUsageKind {
+    /// Название вида, как его пишет программа: `Images`, `Local Volumes`.
+    pub name: String,
+    pub count: Option<u64>,
+    /// Сколько из них используется.
+    pub active: Option<u64>,
+    /// Округлённый размер, например `1.2GB`.
+    pub size: String,
+    pub reclaimable: String,
+}
 
 /// Предел ответа: несколько строк.
 const LIMIT: usize = 256 * 1024;

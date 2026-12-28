@@ -5,7 +5,7 @@
 //! файрвола. Интерфейс пишет объяснение на своём языке, а ответ файрвола
 //! показывает рядом как есть.
 
-use crate::models::FirewallGap;
+use crate::firewall::FirewallGap;
 use serde::Serialize;
 
 /// Почему действие с файрволом не выполнено.

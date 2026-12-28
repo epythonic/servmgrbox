@@ -1,7 +1,7 @@
 //! Файлы Compose на диске: проекты, которые, может быть, ещё не запускались.
 
+use crate::compose::{ComposeFolder, ComposeSearch};
 use crate::compose_target::DEFAULT_FILES;
-use crate::models::{ComposeFolder, ComposeSearch};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::with_long_work_client;
 use crate::storage::Store;

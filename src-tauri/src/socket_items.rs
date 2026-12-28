@@ -3,11 +3,12 @@
 //! ядра, службы и контейнеры по группам процессов. Этим пользуются раздел «Порты и
 //! соединения» и опись сервера.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::kernel_address::kernel_address;
-use crate::models::{
-    ContainerEngine, ListenScope, Listener, Peer, PeerState, ServerProfile, SocketContainer,
-    SocketCount, SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState,
-};
+use crate::models::ServerProfile;
+use crate::process_group::ContainerEngine;
 use crate::process_group::{container_of, unit_of};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
@@ -380,7 +381,7 @@ fn list(output: &str, mark: &str) -> SocketList {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::SystemdUnit;
+    use crate::process_group::SystemdUnit;
 
     /// Ответ собран из строк, снятых в Debian 12 и Docker 29.
     const ANSWER: &str = "M order\nlittle\nM listeners\ntcp 4 00000000 0016 0 101\ntcp 6 00000000000000000000000000000000 0016 0 102\ntcp 4 0100007F 1538 999 103\nudp 4 00000000 0035 7 104\ntcp 4 00000000 1F90 0 105\ntcp 6 00000000000000000000000000000000 1E61 0 106\ntcp 6 5634 0 0 0\ntcp 6 5634 12FDDEBC9A78563412F0DEBC9A78 20FB 0 107\nM totals\ntcp 4 00000000 0016 2 0 1 2\nall out - - 4 1 0 2\nM peers\ntcp 4 00000000 0016 0100000A - 2 01=1,06=1\ntcp 4 00000000 0016 0200000A - 1 01=1\ntcp out - - 0300000A 01BB 4 01=3,02=1\nudp out - - 08080808 0035 1 01=1\ntcp 6 00000000000000000000000000000000 1E61 0000000000000000FFFF00000900007F - 1 01=1\nM users\n0 root\n999 postgres\nM units\n101 /system.slice/ssh.service -\n102 /system.slice/ssh.service 1\n106 /system.slice/late.socket 0\nM proxies\n/usr/local/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 8080 -container-ip 172.18.0.2 -container-port 80 -use-listen-fd \nM connection\n10.0.0.1 50000 10.0.0.9 22\nM user\n1000\nM owners\n103\t70\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n103\t71\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n";

@@ -15,7 +15,6 @@
 //! Модуль не знает о Tauri: о ходе передачи он сообщает функции `Report`.
 
 use crate::file_failure::{FileFailure, FileReason};
-use crate::models::TransferProgress;
 use crate::remote_write::{
     is_directory, replace_file, write_failure, Expected, Links, NewFileMode, SshRemote, Verify,
     SFTP_NO_SUCH_FILE,
@@ -25,6 +24,7 @@ use crate::server_path::{local_name, ServerPath};
 use crate::ssh::{ensure_not_cancelled, with_long_work_client};
 use crate::storage::Store;
 use crate::AppError;
+use serde::Serialize;
 use ssh2::ErrorCode;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -34,6 +34,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgress {
+    pub transfer_id: String,
+    pub direction: String,
+    pub path: String,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub completed_files: u64,
+    pub total_files: u64,
+    pub done: bool,
+    pub error: Option<String>,
+}
 
 /// Размер части, которой файл читается и передаётся.
 const CHUNK_BYTES: usize = 128 * 1024;

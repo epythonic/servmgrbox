@@ -4,7 +4,7 @@
 use super::*;
 use crate::app_error::Refusal;
 use crate::container_runtime::live_tests::FakeDocker;
-use crate::models::{LogOrigin, LogRequest};
+use crate::logs::{LogOrigin, LogRequest};
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::live_tests::{docker_server, logind_server, systemd_server, Live};
 use crate::ssh::with_client;

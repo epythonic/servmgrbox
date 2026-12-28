@@ -132,7 +132,10 @@ servmgrbox/
 │   └── styles/               # themes and base styles
 ├── src-tauri/
 │   ├── src/
-│   │   ├── lib.rs            # Tauri commands, window
+│   │   ├── lib.rs            # the start of the app: the window and the list of the commands
+│   │   ├── commands/         # the commands the interface calls, one file per section
+│   │   ├── app_state.rs      # the data and the open sessions the commands work with
+│   │   ├── app_menu.rs       # the menu of macOS and the question before quitting
 │   │   ├── app_error.rs      # the error type of the backend; its kind is set by the app, never read from text
 │   │   ├── ssh.rs            # connections, checking the host key, running commands
 │   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
@@ -215,7 +218,7 @@ servmgrbox/
 │   │   ├── migrations.rs     # database schema upgrades, step by step
 │   │   ├── workspace.rs      # open tabs and appearance settings
 │   │   ├── storage.rs        # SQLite and the servers in it; other tables belong to the records.rs of their sections
-│   │   └── models.rs         # data models
+│   │   └── models.rs         # the server and the types several layers need; the rest live with their sections
 │   └── icons/                # app icons
 ├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios, installer builds (`release/`)
 └── docs/

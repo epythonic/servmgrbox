@@ -5,10 +5,14 @@
 //! и нулей вместо неизвестного здесь нет, текст для этого случая пишет
 //! интерфейс на своём языке.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::file_systems;
+use crate::file_systems::FileSystemKind;
 use crate::memory_load::{parse_load_averages, MemoryTable};
-use crate::models::*;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::ServerCapabilities;
 use crate::ssh::{command_error, detect_capabilities, with_client};
 use crate::storage::Store;
 use crate::AppError;

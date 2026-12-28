@@ -7,6 +7,7 @@
 
 mod check;
 mod local;
+mod models;
 mod pump;
 mod records;
 mod remote;
@@ -16,13 +17,10 @@ mod socks;
 pub use self::check::check;
 pub(crate) use self::records::{get, list};
 
+pub(crate) use self::models::*;
 use self::sessions::lock;
 use crate::crash::{survive, CRASHED};
-use crate::models::{
-    TunnelConfig, TunnelInput, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport,
-    TunnelState,
-};
-use crate::ssh::SshClient;
+use crate::ssh::{begin_operation, finish_operation, OperationHandle, SshClient};
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
 use crate::AppError;
@@ -308,6 +306,20 @@ impl Drop for OpenConnection<'_> {
 /// Следующий номер изменения.
 fn next_revision() -> u64 {
     REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Запускает сохранённый туннель; работающий запускается заново.
+pub(crate) fn start_saved(
+    store: &Store,
+    id: &str,
+    operation_id: Option<&str>,
+) -> Result<TunnelReport, AppError> {
+    let tunnel = get(store, id)?;
+    let operation = begin_operation(operation_id);
+    let cancelled = operation.as_ref().map(OperationHandle::cancellation);
+    let result = start(store, tunnel, cancelled.as_deref());
+    finish_operation(operation);
+    result
 }
 
 /// Запускает туннель и отвечает, когда им можно пользоваться или стало ясно,

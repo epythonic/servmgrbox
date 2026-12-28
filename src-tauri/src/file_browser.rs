@@ -2,8 +2,10 @@
 //!
 //! Передача файлов — в `file_transfer.rs`, правка текста — в `file_editor.rs`.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::file_failure::{FileFailure, FileReason};
-use crate::models::*;
 use crate::remote_write::{is_directory, read_remote_bytes};
 use crate::server_files::{ServerFiles, UNSUPPORTED_NAME};
 use crate::server_path::ServerPath;

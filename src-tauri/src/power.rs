@@ -5,12 +5,11 @@
 //! закрыто. Команда уходит один раз. Её исход — это прочитанный после неё план
 //! или слово скрипта о начале, но не код ответа.
 
+mod models;
 mod parse;
 
-use crate::models::{
-    AccessAutostart, AccessForecast, BootSign, PlanReading, PowerOutcome, PowerPlan, PowerRequest,
-    PowerState, ServerProfile, SshConfigVerdict,
-};
+pub(crate) use self::models::*;
+use crate::models::ServerProfile;
 use crate::package_manager;
 use crate::power_failure::{PowerFailure, PowerReason};
 use crate::reboot_need;
@@ -19,6 +18,7 @@ use crate::ssh::{
     begin_operation, disconnect_server, finish_operation, with_client, LiveStep, SshClient,
 };
 use crate::ssh_config_check;
+use crate::ssh_config_check::SshConfigVerdict;
 use crate::storage::Store;
 use crate::sudo::{root_or_gap, RootAccess};
 use crate::AppError;
@@ -319,7 +319,8 @@ pub(crate) fn probe(
 mod tests {
     use super::*;
     use crate::app_error::Refusal;
-    use crate::models::{PackageWork, PowerKind, RebootNeed};
+    use crate::package_manager::PackageWork;
+    use crate::reboot_need::RebootNeed;
 
     /// Причина отказа из ответа.
     fn reason(output: &str, complaint: &str) -> (PowerReason, String) {

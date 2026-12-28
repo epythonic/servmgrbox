@@ -7,10 +7,11 @@
 use super::line::{find_key, key_lines, line_id, KeyLine, NotAKey};
 use super::own_key::ConnectionKey;
 use super::{key_file, read_key_file, Rules};
-use crate::key_failure::{KeyFailure, KeyReason};
-use crate::models::{
-    KeyAddResult, KeyRemoveResult, KeyRisk, KeyVerdict, OwnKey, SshdSettings, WriteRefusal,
+use crate::authorized_keys::{
+    KeyAddResult, KeyRemoveResult, KeyRisk, KeyVerdict, OwnKey, SshdSettings,
 };
+use crate::key_failure::{KeyFailure, KeyReason};
+use crate::remote_write::WriteRefusal;
 use crate::remote_write::{
     replace_file, sha256_hex, write_failure, Expected, Links, NewFileMode, Remote as _,
     ReplaceOutcome, SshRemote, Verify,

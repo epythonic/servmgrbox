@@ -5,7 +5,8 @@
 //! медленным или недоступным, а ключи видны и без него.
 
 use super::verdict::{parse_banner, Clock, KeyPlace, PathRights, SshServer};
-use crate::models::{KeySettings, ServerProfile, SettingsGap, SshProgram, SshdSettings};
+use crate::authorized_keys::{KeySettings, SettingsGap, SshProgram, SshdSettings};
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
 use crate::storage::Store;

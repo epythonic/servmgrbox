@@ -10,23 +10,24 @@
 
 #[cfg(test)]
 mod live_tests;
+mod models;
 pub(crate) mod records;
 mod sites;
 pub(crate) mod visit;
 pub(crate) mod visits;
 
+pub(crate) use self::models::*;
 use crate::container_items;
 use crate::container_runtime;
-use crate::models::{
-    ActiveState, Autostart, InventoryContainer, InventoryContent, InventoryGap, InventoryPart,
-    InventoryPort, InventoryRecord, InventoryService, ServerProfile, ServiceUnit, SocketList,
-};
+use crate::models::ServerProfile;
 use crate::script_output::new_mark;
 use crate::socket_items;
+use crate::socket_items::SocketList;
 use crate::ssh::{detect_capabilities, with_client, SshClient};
 use crate::storage::Store;
 use crate::sudo::{self, RootGap};
 use crate::unit_list;
+use crate::unit_list::{ActiveState, Autostart, ServiceUnit};
 use crate::AppError;
 use chrono::Utc;
 use records::Reading;
@@ -196,7 +197,7 @@ fn is_worth_keeping(unit: &ServiceUnit) -> bool {
 }
 
 /// Службы описи; без systemd их список неизвестен, и это сказано.
-fn services(list: Option<crate::models::ServiceList>) -> Reading {
+fn services(list: Option<crate::unit_list::ServiceList>) -> Reading {
     let Some(list) = list else {
         return whole(InventoryContent::Services { items: None });
     };
@@ -256,10 +257,12 @@ fn ports(list: SocketList) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
-        ContainerEngine, ListenScope, Listener, LoadState, ServiceList, SocketContainer,
-        SocketCount, SocketOwner, SocketProgram, SocketProtocol, SystemdUnit,
+    use crate::process_group::{ContainerEngine, SystemdUnit};
+    use crate::socket_items::{
+        ListenScope, Listener, SocketContainer, SocketCount, SocketOwner, SocketProgram,
+        SocketProtocol,
     };
+    use crate::unit_list::{LoadState, ServiceList};
 
     /// Служба с этим состоянием и автозапуском.
     fn unit(name: &str, active: ActiveState, autostart: Option<Autostart>) -> ServiceUnit {

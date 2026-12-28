@@ -13,13 +13,11 @@ mod apt;
 mod change;
 #[cfg(test)]
 mod live_tests;
+mod models;
 mod plan;
 mod read;
 
-use crate::models::{
-    ListsRefresh, PackageChange, PackageDetails, PackageOutcome, PackagePlan, PackageSearch,
-    PackageState,
-};
+pub(crate) use self::models::*;
 use crate::package_failure::{PackageFailure, PackageReason};
 use crate::ssh::{with_client, with_long_work_client};
 use crate::storage::Store;
@@ -155,9 +153,9 @@ pub fn refresh(
 /// Общие данные модульных тестов.
 #[cfg(test)]
 mod testing {
-    use crate::models::{
-        Package, PackageManager, PackageState, PackageUpgrade, PackageWork, RebootNeed,
-    };
+    use crate::package_manager::{PackageManager, PackageWork};
+    use crate::packages::{Package, PackageState, PackageUpgrade};
+    use crate::reboot_need::RebootNeed;
 
     /// Установленный пакет.
     pub(super) fn package(name: &str, version: &str, upgrade: Option<&str>, held: bool) -> Package {

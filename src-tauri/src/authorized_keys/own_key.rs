@@ -7,7 +7,8 @@
 //! остаться от другого ключа.
 
 use super::line::{parse_key_line, split_part};
-use crate::models::{AuthMethod, OwnKey, ServerProfile};
+use crate::authorized_keys::OwnKey;
+use crate::models::{AuthMethod, ServerProfile};
 use crate::ssh::expand_path;
 use crate::ssh_agent::blob_of;
 use base64::{engine::general_purpose::STANDARD, Engine as _};

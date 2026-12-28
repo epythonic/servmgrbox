@@ -9,8 +9,8 @@
 use super::pump::{abandon, SSH_WOULD_BLOCK};
 use super::{may_retry, End};
 use crate::crash::{survive, CRASHED};
-use crate::models::TunnelRefusalReason;
 use crate::ssh::SshClient;
+use crate::tunnels::TunnelRefusalReason;
 use crate::AppError;
 use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

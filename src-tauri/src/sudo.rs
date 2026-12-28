@@ -15,8 +15,28 @@ use crate::ssh::{
 };
 use crate::storage::Store;
 use crate::AppError;
+use serde::Serialize;
 use std::time::Duration;
 use zeroize::Zeroizing;
+
+/// Почему измерение шло с правами пользователя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasureGap {
+    pub reason: RightsGap,
+    /// Слова sudo; пусто, если их нет.
+    pub detail: String,
+}
+
+/// Почему от root ничего не прочитать: состояние входа пользователей, чужие
+/// программы, открывшие порты.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RightsGap {
+    NeedsRoot,
+    PasswordMissing,
+    PasswordRejected,
+}
 
 /// Печатает, как получить root: `root`, `sudo` (без пароля) или `password`.
 /// Проба запускает через sudo ту же программу, что и команды: `sudoers` может

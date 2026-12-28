@@ -6,20 +6,22 @@
 //! Ничего на сервере раздел не меняет.
 
 mod containers;
+mod models;
 mod parse;
 
 use crate::file_systems;
-use crate::models::{
-    DiskMeasurement, FileSystem, MeasureGap, MeasureOutcome, RightsGap, ServerProfile,
-};
+use crate::file_systems::FileSystem;
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, over_stdin};
 use crate::ssh::{with_client, with_long_work_client, LiveStep, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_or_gap, RootGap};
+use crate::sudo::{MeasureGap, RightsGap};
 use crate::AppError;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+pub(crate) use self::models::*;
 pub(crate) use containers::usage as container_usage;
 
 /// Скрипт обхода вместе с опросом удалённых файлов; их же проверяют сценарии в

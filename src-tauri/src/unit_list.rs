@@ -1,7 +1,9 @@
 //! Список служб systemd: чтение по уже взятому соединению и разбор. Этим
 //! пользуются раздел «Службы» и опись сервера.
 
-use crate::models::{ActiveState, Autostart, LoadState, ServiceList, ServiceUnit};
+mod models;
+
+pub(crate) use self::models::*;
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
 use crate::AppError;

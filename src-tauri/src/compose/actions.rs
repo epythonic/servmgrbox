@@ -7,12 +7,12 @@ use super::profile::{changes, definitions};
 use super::projects::RunningProject;
 use super::session::{program_message, Call, Found, Prepared, Session};
 use crate::app_error::Refusal;
+use crate::compose::{
+    ComposeAction, ComposeActionRequest, ComposeChanges, ComposeOutcome, ComposeTarget,
+};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::compose_command;
-use crate::models::{
-    ComposeAction, ComposeActionRequest, ComposeChanges, ComposeOutcome, ComposeTarget,
-    ServerProfile,
-};
+use crate::models::ServerProfile;
 use crate::ssh::{quote_shell, with_long_work_client, ExecOutput, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::AppError;

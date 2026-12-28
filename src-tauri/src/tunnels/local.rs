@@ -8,10 +8,10 @@ use super::socks::{
     SOCKS_HANDSHAKE_TIMEOUT, SOCKS_SUCCEEDED,
 };
 use super::{connect, End, Listening, Reconnection, Shared, ACCEPT_PAUSE};
-use crate::models::TunnelKind;
 use crate::ssh::{ensure_login_secrets, SshClient};
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
+use crate::tunnels::TunnelKind;
 use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;

@@ -4,8 +4,9 @@ use super::actions::{check_existing, check_name, noun, Session};
 use super::lists::runtime_of;
 use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::container_items::json_text;
+use crate::container_items::Container;
 use crate::container_runtime::{self, run_container_log_command};
-use crate::models::*;
+use crate::containers::{ContainerMount, ContainerProfile, ResourceKind};
 use crate::ssh::{command_error, quote_shell, with_client, COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::AppError;
@@ -205,6 +206,7 @@ fn parse_profile(container: Container, description: &str) -> Option<ContainerPro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container_items::ContainerState;
 
     /// Контейнер списка, к которому добавляются сведения.
     fn container() -> Container {

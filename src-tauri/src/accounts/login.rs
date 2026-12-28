@@ -3,8 +3,9 @@
 //! настоящими соединениями (таблица в `openspec`, изменение `users-screen`).
 
 use super::server::Server;
-use crate::models::{AccountLogin, AccountLogins, LoginState, RightsGap};
+use crate::accounts::{AccountLogin, AccountLogins, LoginState};
 use crate::script_output::{new_mark, sections};
+use crate::sudo::RightsGap;
 use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
 use crate::AppError;
 use chrono::{Days, NaiveDate};

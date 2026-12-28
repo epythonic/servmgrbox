@@ -5,8 +5,8 @@ use super::host::Host;
 use super::state::{current, latest};
 use super::Provider;
 use crate::app_error::Refusal;
+use crate::firewall::{Firewall, FirewallActionResult, FirewallEnablePlan, RuleAction};
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
-use crate::models::{Firewall, FirewallActionResult, FirewallEnablePlan, RuleAction};
 use crate::ssh::{ConnectionFailure, ExecOutput};
 use crate::AppError;
 use std::time::{Duration, Instant};
@@ -280,7 +280,7 @@ pub(super) fn verify(host: &mut dyn Host, dir: &str, limited: bool) -> Verdict {
 mod tests {
     use super::*;
     use crate::firewall::host::testing::{output, refusal, Fake};
-    use crate::models::{FirewallGap, SshPortSource};
+    use crate::firewall::{FirewallGap, SshPortSource};
     use crate::ssh::ConnectionStep;
 
     const DIR: &str = "/run/servmgrbox-firewall-Ab12Cd";

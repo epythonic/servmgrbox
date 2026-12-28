@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::app_error::Refusal;
-use crate::models::{ProcessInfo, ProcessState};
+use crate::processes::{ProcessInfo, ProcessState};
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
 use crate::sudo::live_tests::{root_client, LiveAccount, PASSWORD};

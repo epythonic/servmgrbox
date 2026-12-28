@@ -1,6 +1,6 @@
 /**
- * Типы ответов бэкенда. Повторяют `src-tauri/src/models.rs` и меняются вместе
- * с ним в одном коммите.
+ * Типы ответов бэкенда. Повторяют типы разделов в `src-tauri/src` (`models.rs` и
+ * `<раздел>/models.rs`) и меняются вместе с ними в одном коммите.
  */
 export type AuthMethod = "password" | "privateKey" | "agent";
 

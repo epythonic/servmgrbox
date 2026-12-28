@@ -6,11 +6,11 @@
 
 use super::read::{script, state};
 use super::{apk, apt, change_words, check_name};
-use crate::models::{
-    PackageChange, PackageManager, PackagePlan, PackageState, PackageUpgrade, PackageWork,
-    PlannedPackage, StayingPackage,
-};
 use crate::package_failure::{PackageFailure, PackageReason};
+use crate::package_manager::{PackageManager, PackageWork};
+use crate::packages::{
+    PackageChange, PackagePlan, PackageState, PackageUpgrade, PlannedPackage, StayingPackage,
+};
 use crate::script_output::{new_mark, sections};
 use crate::ssh::SshClient;
 use crate::AppError;

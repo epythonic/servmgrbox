@@ -3,7 +3,7 @@
 use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::container_runtime::find;
 use crate::container_usage;
-use crate::models::ContainerDiskUsage;
+use crate::disk::ContainerDiskUsage;
 use crate::ssh::with_long_work_client;
 use crate::storage::Store;
 use crate::AppError;

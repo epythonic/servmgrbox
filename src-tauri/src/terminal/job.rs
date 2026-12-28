@@ -4,8 +4,8 @@
 //! скрипта по процессу sshd (`scripts/terminal_job.sh`).
 
 use crate::long_session::{asks_to_wait, io_asks_to_wait, read_ready, POLL_INTERVAL};
-use crate::models::TerminalJob;
 use crate::ssh::SshClient;
+use crate::terminal::TerminalJob;
 use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};

@@ -6,8 +6,8 @@
 //! не узнало, ничего не утверждается.
 
 use super::crontab::{assignment, split_job};
+use crate::cron_jobs::{CronSkip, CronSkipReason};
 use crate::cron_schedule::{is_hopeless, CronKind};
-use crate::models::{CronSkip, CronSkipReason};
 
 /// Файл, общий для всех программ; остальные лежат в `/etc/cron.d`.
 const MAIN_FILE: &str = "/etc/crontab";
