@@ -1,6 +1,6 @@
 # servmgrbox
 
-A Tauri 2 desktop app for managing Linux servers over SSH without an agent. The backend is Rust (`src-tauri/`), the interface is TypeScript (`src/`). Based on Serverbox 1.0.7.
+A Tauri 2 desktop app for managing Linux servers over SSH without an agent. The backend is Rust (`src-tauri/`), the interface is TypeScript (`src/`).
 
 Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it lists the known bugs and the work plan. The architecture overview is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 

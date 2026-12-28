@@ -23,8 +23,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 use zeroize::{Zeroize as _, Zeroizing};
 
-/// Вид файла. Отметка относится к формату, а не к приложению: в ней имя Serverbox,
-/// на котором основан этот проект, чтобы его хранилища оставались читаемыми.
+/// Вид файла. Отметка относится к формату, а не к приложению: она не меняется,
+/// чтобы уже созданные хранилища оставались читаемыми.
 const FORMAT: Format = Format {
     magic: b"SERVERBOX-CREDENTIALS",
     version: 1,
