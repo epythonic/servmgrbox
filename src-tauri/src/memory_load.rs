@@ -1,7 +1,25 @@
 //! Память и нагрузка сервера из `/proc`: общий слой «Обзора» и центра проблем.
 //! Чего сервер не сообщил, остаётся `None`, а не нулём.
 
-use crate::models::{MemoryStats, SwapStats};
+use serde::Serialize;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStats {
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapStats {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+}
 
 /// Средняя нагрузка за 1, 5 и 15 минут из `/proc/loadavg`. `None`, если трёх
 /// чисел в начале строки нет.
@@ -16,90 +34,86 @@ pub(crate) fn parse_load_averages(value: &str) -> Option<[f64; 3]> {
     Some([next()?, next()?, next()?])
 }
 
-/// Читает память из `/proc/meminfo`. На ядрах без `MemAvailable` доступная память
-/// оценивается по остальным строкам. `None`, если общего объёма в выводе нет.
-pub(crate) fn parse_memory(value: &str) -> Option<MemoryStats> {
-    let mut total = 0;
-    let mut available = 0;
-    let mut free = 0;
-    let mut buffers = 0;
-    let mut cached = 0;
-    let mut reclaimable = 0;
-    let mut shared = 0;
-    for line in value.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(label) = fields.next() else { continue };
-        let amount = fields
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0)
-            * 1024;
-        match label {
-            "MemTotal:" => total = amount,
-            "MemAvailable:" => available = amount,
-            "MemFree:" => free = amount,
-            "Buffers:" => buffers = amount,
-            "Cached:" => cached = amount,
-            "SReclaimable:" => reclaimable = amount,
-            "Shmem:" => shared = amount,
-            _ => {}
-        }
+/// Строки `/proc/meminfo`: объём в байтах по имени строки. Строка без числа
+/// считается отсутствующей.
+pub(crate) struct MemoryTable<'a>(HashMap<&'a str, u64>);
+
+impl<'a> MemoryTable<'a> {
+    /// Собирает таблицу. Ядро пишет `кБ`, а считает по 1024 байта.
+    pub(crate) fn read(lines: &[&'a str]) -> Self {
+        let amount = |line: &&'a str| {
+            let (name, value) = line.split_once(':')?;
+            let units = value.split_whitespace().next()?.parse::<u64>().ok()?;
+            Some((name, units.checked_mul(1024)?))
+        };
+        Self(lines.iter().filter_map(amount).collect())
     }
-    if available == 0 {
-        available = free
-            .saturating_add(buffers)
-            .saturating_add(cached)
-            .saturating_add(reclaimable)
-            .saturating_sub(shared)
-            .min(total);
+
+    /// Объём из строки с этим именем.
+    fn bytes(&self, name: &str) -> Option<u64> {
+        self.0.get(name).copied()
     }
-    if total == 0 {
-        return None;
+
+    /// Память сервера. `None`, если общего объёма ядро не назвало.
+    pub(crate) fn memory(&self) -> Option<MemoryStats> {
+        let total_bytes = self.bytes("MemTotal").filter(|total| *total > 0)?;
+        let free_bytes = self
+            .bytes("MemAvailable")
+            .filter(|available| *available > 0)
+            .unwrap_or_else(|| self.estimated_available().min(total_bytes));
+        let used_bytes = total_bytes.saturating_sub(free_bytes);
+        Some(MemoryStats {
+            used_bytes,
+            free_bytes,
+            total_bytes,
+            percent: share(used_bytes, total_bytes),
+        })
     }
-    let used = total.saturating_sub(available);
-    Some(MemoryStats {
-        used_bytes: used,
-        free_bytes: available,
-        total_bytes: total,
-        percent: used as f64 / total as f64 * 100.0,
-    })
+
+    /// Доступная память на ядрах до 3.14, где строки `MemAvailable` нет: свободная
+    /// и та, которую ядро отдаст по первой просьбе. Общая память посчитана ядром
+    /// внутри кеша, но отдать её оно не может.
+    fn estimated_available(&self) -> u64 {
+        ["MemFree", "Buffers", "Cached", "SReclaimable"]
+            .into_iter()
+            .filter_map(|name| self.bytes(name))
+            .fold(0, u64::saturating_add)
+            .saturating_sub(self.bytes("Shmem").unwrap_or_default())
+    }
+
+    /// Подкачка. `None` — сведений о ней нет; нулевой объём — подкачки нет.
+    pub(crate) fn swap(&self) -> Option<SwapStats> {
+        let total_bytes = self.bytes("SwapTotal")?;
+        let used_bytes = total_bytes.saturating_sub(self.bytes("SwapFree").unwrap_or_default());
+        Some(SwapStats {
+            used_bytes,
+            total_bytes,
+            percent: share(used_bytes, total_bytes),
+        })
+    }
 }
 
-/// Читает подкачку из `/proc/meminfo`. `None`, если строки `SwapTotal` нет:
-/// сведений о подкачке не получено. Нулевой объём значит, что её нет.
-pub(crate) fn parse_swap(value: &str) -> Option<SwapStats> {
-    let mut total = None;
-    let mut free = 0;
-    for line in value.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(label) = fields.next() else { continue };
-        let amount = fields
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0)
-            * 1024;
-        match label {
-            "SwapTotal:" => total = Some(amount),
-            "SwapFree:" => free = amount,
-            _ => {}
-        }
+/// Доля в процентах; ноль, если делить не на что.
+fn share(part: u64, whole: u64) -> f64 {
+    match whole {
+        0 => 0.0,
+        _ => part as f64 / whole as f64 * 100.0,
     }
-    let total = total?;
-    let used = total.saturating_sub(free);
-    Some(SwapStats {
-        used_bytes: used,
-        total_bytes: total,
-        percent: if total == 0 {
-            0.0
-        } else {
-            used as f64 / total as f64 * 100.0
-        },
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Память из текста `/proc/meminfo`.
+    fn parse_memory(text: &str) -> Option<MemoryStats> {
+        MemoryTable::read(&text.lines().collect::<Vec<_>>()).memory()
+    }
+
+    /// Подкачка из текста `/proc/meminfo`.
+    fn parse_swap(text: &str) -> Option<SwapStats> {
+        MemoryTable::read(&text.lines().collect::<Vec<_>>()).swap()
+    }
 
     /// Память считается по `MemAvailable`, а на старых ядрах — по сумме
     /// свободной, буферов и кеша без общей.

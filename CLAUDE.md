@@ -36,6 +36,7 @@ Translate old English comments into Russian in the files you change. Do not touc
 
 - Use the latest stable versions of the language and of dependencies. Before adding a dependency, check its current version instead of relying on memory.
 - Rust: the target is edition 2024 (`Cargo.toml` currently says 2021; the migration is a separate task). Write new code so that it builds in both: `let ... else`, `if let` chains, `async fn` in traits, `std::sync::LazyLock` instead of `lazy_static` and `once_cell`.
+- A function has at most 100 lines and a cognitive complexity of 25, tests included (`[lints.clippy]` in `Cargo.toml`). Split it by meaning; an exception is an `#[expect]` with its reason, as for the list of the commands in `lib.rs`.
 - TypeScript: `strict`, no `any` and no `as` to get around type checking; `satisfies`, discriminated unions, `unknown` at the boundaries.
 - Vue: Vue 3 only, Composition API and `<script setup lang="ts">`. Options API, mixins and a global event bus are forbidden.
 - CSS: variables, nesting, `@layer`, container queries. No preprocessors and no `!important`.
@@ -53,17 +54,32 @@ Current state:
 
 | File | Contents |
 | --- | --- |
-| `lib.rs` | Tauri commands, `AppError`, the window |
-| `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`), command execution, `quote_shell` |
+| `lib.rs` | the start of the app: its window, plugins and the list of the commands |
+| `commands.rs`, `commands/` | the Tauri commands, one file per section; how a command gets its `ServerCall` from a request |
+| `server_call.rs` | whom a section addresses (`ServerCall`): the data of the app, the server and the operation that waits; every function that opens a connection takes it |
+| `app_state.rs`, `app_menu.rs` | the data and the open sessions the commands work with, closing everything open on a server; the menu of macOS and the question before quitting |
+| `app_error.rs` | the error of the backend (`AppError`), one type from the connection to the interface: only the app assigns its kind, text becomes nothing but `Message`; `Refusal` finds the refusal of a section in it; `app_error/wire.json` is what the interface receives |
+| `ssh.rs` | an open connection (`SshClient`); the face of the modules in `ssh/`, which are used through it |
+| `ssh/connect.rs` | the way to a server: its bastions one after another, the handshake and the login on each |
+| `ssh/host_key.rs` | the key of a server: which one to ask for, whether it is known, writing down the accepted one |
+| `ssh/login.rs` | the login: what the server accepts, preparing everything, one attempt; what the server has counted as a failure |
+| `ssh/failure.rs` | the reason a connection failed (`ConnectionFailure`) |
+| `ssh/capabilities.rs` | what a server has (`scripts/capabilities.sh`) |
+| `ssh/operations.rs` | the operations of the interface by their numbers and the request to stop one (`Cancellation`), which may come before the operation itself |
+| `ssh/exec.rs` | running a command: its input, both streams, the limits (`Limits`), the silence, the stop, the signal; the loop knows no SSH channel and is tested without a network |
+| `ssh/pool.rs` | the open connections of the servers: a place for each server and purpose, where the connection is taken, waited for, replaced and closed; several screens that start at once share one login and its refusal |
+| `ssh/shell.rs` | words for the shell of a server: `quote_shell`, `script_command`, the names that may stand in a command |
+| `ssh/bastion.rs`, `ssh/exchange.rs` | the way through a bastion; passing data between an SSH channel and a local socket, shared with the tunnels |
 | `ssh/visit.rs` | the connection of one visit of the sweep: past the cache, without a second attempt, with a watch that closes the socket when the time is over or the user stops |
 | `command_guard.rs`, `crash.rs` | the border around the commands: a command runs off the window thread, and a panic inside it becomes the answer `crashed`; `survive`, which catches a panic of a long session |
 | `dial.rs` | the connection before SSH: the addresses of a name one by one, the port of this computer, the memory of rejected logins (`was_rejected_recently`) |
-| `server_path.rs`, `server_files.rs` | a path on the server (`ServerPath`: bytes, only `/` divides it) and SFTP around it (`ServerFiles`), the only place where it becomes a `std::path::Path` |
+| `server_path.rs`, `server_files.rs` | a path on the server (`ServerPath`: bytes, only `/` divides it) and SFTP around it (`ServerFiles`), the only place where it becomes a `std::path::Path`; what an entry is (`EntryKind`) and whether an answer means there is nothing at the path |
+| `local_path.rs` | the home folder instead of `~` in a path of this computer |
 | `window_place.rs` | the size and the place of the window at the start |
 | `ssh_agent.rs`, `agent_login.rs` | the protocol of ssh-agent (its keys, a signature, the time limits) and the login with its signature; the second is one of the two modules where `unsafe` is allowed |
 | `quit_request.rs` | the request of macOS to quit (the Dock, logging out, shutting down): it is answered after the question in the window, which is told whether the user or the system ends the app; the other module where `unsafe` is allowed |
 | `known_hosts.rs` | the `known_hosts` file shared with OpenSSH: parsing, verdict, editing |
-| `sudo.rs` | running commands as root: choosing the method, checking the sudo password |
+| `sudo.rs` | running commands as root: choosing the method, checking the sudo password, the reason root is not available (`RootGap`, never told by its text) |
 | `container_runtime.rs` | Docker or Podman and the rights they need |
 | `remote_write.rs`, `scripts/*.sh` | safe replacement of files on a server |
 | `file_failure.rs` | the reason an action on a file was refused (`FileFailure`), shared by the files section and the editor |
@@ -85,7 +101,7 @@ Current state:
 | `cleanup_failure.rs` | the reason a cleanup was refused (`CleanupFailure`); a cleanup that freed nothing is an outcome, not a failure |
 | `terminal_failure.rs` | the reason a terminal did not open (`TerminalFailure`); the end of an open one is a `SessionEnd`, not a failure |
 | `log_failure.rs` | the reason a log is not shown (`LogFailure`); a log the user sees only in part is an outcome, not a failure |
-| `long_session.rs` | what terminals and followed logs share: reading without waiting, the question to a silent server, the exit code |
+| `long_session.rs` | what terminals and followed logs share: the list of the open ones and their threads (`OpenSessions`), reading without waiting, the question to a silent server, the exit code |
 | `process_group.rs` | whose process it is by its cgroup, a systemd unit or a container, shared by `sockets.rs` and `processes.rs` |
 | `utf8_stream.rs` | text from bytes that come in portions, shared by the terminal, the live logs and the saved commands |
 | `file_systems.rs` | the file systems of a server, each told once with all its places (`scripts/file_systems.sh`), shared by `overview.rs`, `disk.rs` and `problems.rs` |
@@ -99,14 +115,14 @@ Current state:
 | `container_usage.rs` | the space of images, containers, volumes and the build cache in the words of the program, shared by `disk.rs` and `cleanup.rs` |
 | `kernel_address.rs` | addresses as `/proc/net` writes them, shared by `sockets.rs` and `tunnels.rs` |
 | `script_output.rs` | the mark that separates the parts of a server script's output, splitting by it, and sending a script through stdin that stays open (`over_stdin`) |
-| `overview.rs`, `processes.rs` (with `processes/`: reading the processes from `/proc`), `services.rs`, `packages.rs` (with `packages/`: the lists of APT and of apk, reading, the plan of a change, the change and its outcome), `containers.rs` (with `containers/`: lists, details, actions, creation), `compose.rs` (with `compose/`: projects, files on the disk, what applying the files changes, actions), `logs.rs`, `sockets.rs`, `file_browser.rs`, `file_editor.rs`, `file_transfer.rs`, `cron_jobs.rs` (with `cron_jobs/`: the text of a crontab, installing it, the list, which system files cron skips), `accounts.rs` (with `accounts/`: the list, whether an account can log in, creation, changes, removal, the check of the own account), `authorized_keys.rs` (with `authorized_keys/`: a line and its options, whether sshd accepts a key, what the server says, the key of the connection, editing), `firewall.rs` (with `firewall/`: the state, the rules in the words of UFW and firewalld, enabling, changing a rule, the server behind the `Host` trait), `disk.rs` (with `disk/`: parsing a measurement, the space used by containers) | sections, one module each |
+| `overview.rs`, `processes.rs` (with `processes/`: reading the processes from `/proc`), `services.rs`, `packages.rs` (with `packages/`: the lists of APT and of apk, reading, the plan of a change, the change and its outcome), `containers.rs` (with `containers/`: lists, details, actions, creation), `compose.rs` (with `compose/`: projects, files on the disk, what applying the files changes, actions), `logs.rs`, `sockets.rs`, `file_browser.rs`, `file_editor.rs`, `file_transfer.rs` (with `file_transfer/`: uploading, downloading), `cron_jobs.rs` (with `cron_jobs/`: the text of a crontab, installing it, the list, which system files cron skips), `accounts.rs` (with `accounts/`: the list, whether an account can log in, creation, changes, removal, the check of the own account), `authorized_keys.rs` (with `authorized_keys/`: a line and its options, whether sshd accepts a key, what the server says, the key of the connection, editing), `firewall.rs` (with `firewall/`: the state, the rules in the words of UFW and firewalld, enabling, changing a rule, the server behind the `Host` trait), `disk.rs` (with `disk/`: parsing a measurement, the space used by containers) | sections, one module each |
 | `security.rs` (with `security/`: the state, the automatic updates, the sources they may use, the programs with old files) | security updates: the fixes that wait, whether “none” can be believed, the automatic updates of APT, what works with replaced files |
 | `problems.rs` (with `problems/`: the problems the user has hidden) | the facts for the problem center: memory, load, disks, failed services, troubled containers, fixes and the reboot, in three parts; what of it is a problem is decided by the interface |
 | `power.rs` (with `power/`: reading the state and the words of logind) | rebooting and shutting down: the plan, whether the access will come back, the change, the sign of a new boot |
 | `cleanup.rs` | ready cleanups: the systemd journal, downloaded package files, nameless images and the build cache |
-| `saved_commands.rs` | saved commands: the check of the fields, a run through `scripts/command_run.sh`, the live output, the stop, the outcome |
+| `saved_commands.rs` (with `saved_commands/records.rs`: their table) | saved commands: the check of the fields, a run through `scripts/command_run.sh`, the live output, the stop, the outcome |
 | `cron_schedule.rs` | cron schedules: validation, a description for display and the next runs |
-| `terminal.rs` (with `terminal/`: the thread of a session, what is running in it), `log_stream.rs` (following a log; what to run is decided by `logs.rs`), `tunnels.rs` (with `tunnels/`: the check of the fields, accepting on this computer and on the server, the shared SSH sessions, passing the data, the SOCKS5 handshake) | long-lived sessions |
+| `terminal.rs` (with `terminal/`: the thread of a session, what is running in it), `log_stream.rs` (following a log; what to run is decided by `logs.rs`), `tunnels.rs` (with `tunnels/`: the check of the fields, their table, accepting on this computer and on the server, the shared SSH sessions, passing the data, the SOCKS5 handshake) | long-lived sessions |
 | `servers.rs`, `server_failure.rs` | saved servers: saving a server with its secrets as a whole, a copy, deleting, which connections a change closes; the reason one was not saved (`ServerFailure`) |
 | `server_summaries.rs` | the last known state of every server for the server list; forgotten by `servers.rs` together with the address |
 | `sealed_file.rs` | a file encrypted with a key made from a password, and replacing a file as a whole; shared by `credentials.rs` and `server_list_file.rs` |
@@ -115,18 +131,20 @@ Current state:
 | `ssh_config.rs`, `private_keys.rs` | what the server form reads from `~/.ssh`: the entries of the config by the rules of OpenSSH, and what a key file is |
 | `host_name.rs`, `wildcard.rs` | whether a text looks like an address, shared by the servers and the tunnels; the OpenSSH patterns, shared by `known_hosts.rs`, `ssh_config.rs` and `security/` |
 | `credentials.rs`, `credential_failure.rs` | the password vault and the reason it was not opened or changed (`CredentialFailure`) |
-| `storage.rs`, `migrations.rs`, `models.rs` | SQLite, schema upgrades, models |
+| `storage.rs`, `migrations.rs`, `models.rs` | the database and reading the servers from it, schema upgrades, the server itself and the few types several layers need; every other type belongs to its section (`<section>/models.rs`, or the module itself when there are few); a section with a table of its own keeps its queries in its `records.rs`, and rows are read by the names of the columns |
 | `workspace.rs` | open tabs and appearance settings |
 
 Rules:
 
 - One section is one module named after what it does (`firewall.rs`, `packages.rs`).
 - Code that several sections need goes one layer down (`container_runtime.rs`, `ssh.rs`, `process_group.rs`, `file_systems.rs`), not into another section.
-- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `lib.rs`. It is declared `#[tauri::command]`, never `async`: an async one would run past `command_guard.rs`, and its panic would leave the interface waiting for ever. A command whose order matters (the input of a terminal) or that touches the menu is named in `IMMEDIATE` there.
+- A Tauri command is thin: parse the arguments, call a module function, return the result. There must be no logic in `commands/`. A command for a server takes `call: ServerCall` as its first argument (the interface sends `serverId`, the queue adds `operationId`) and passes `&call` on. A new one is added to the list in `lib.rs` (a test compares the two). It is declared `#[tauri::command]`, never `async`: an async one would run past `command_guard.rs`, and its panic would leave the interface waiting for ever. A command whose order matters (the input of a terminal) or that touches the menu is named in `IMMEDIATE` of `command_guard.rs`.
+- A command on a server is given its limits as one value: `Limits::of_output(bytes)`, `.with_silence(duration)`, `.to_the_end()` for a step that must not be left halfway. A script that must succeed runs through `read_script`, as root through `read_root_script`.
+- What the page may ask of the system besides the commands of the app is listed one by one in `capabilities/default.json`: a new call of a Tauri API needs its own line there, never a `:default` set.
 - Layers: command → section module → `container_runtime.rs` → `sudo.rs` / `remote_write.rs` → `ssh.rs`. Section modules do not depend on each other or on Tauri.
 - Write the parsing of server command output as pure functions of a string, so that they can be tested without SSH.
 - Scripts that run on the server live as separate files in `scripts/` and are included with `include_str!`, not assembled in Rust strings.
-- A server has three cached connections (`ssh.rs`): one for the screens, taken with `with_client`, one for long work, taken with `with_long_work_client`, and one for the commands the user wrote, taken with `with_command_client`. A command that can run for long (a file transfer, packages, Compose, an image pull, measuring a folder, an action on a service or a container) uses the second, so that a read for a screen never waits behind it. A saved command has no time limit and would hold a firewall change back, hence the third.
+- A server has three cached connections (`ssh/pool.rs`): one for the screens, taken with `with_client`, one for long work, taken with `with_long_work_client`, and one for the commands the user wrote, taken with `with_command_client`. A command that can run for long (a file transfer, packages, Compose, an image pull, measuring a folder, an action on a service or a container) uses the second, so that a read for a screen never waits behind it. A saved command has no time limit and would hold a firewall change back, hence the third.
 
 ### Interface, `src/`
 
@@ -169,13 +187,13 @@ src/
 - A `<fieldset>` cannot shrink or scroll in a flex column: put the scrolling on a wrapper.
 - A database schema change is a new step at the end of `STEPS` in `migrations.rs`. Never edit a step that has shipped.
 - `npm run lint` guards the borders above (`eslint-rules/layers.js`). Do not silence it; move the code instead.
-- Backend response types in TypeScript must match the models in `models.rs`. Change one, change the other in the same commit.
+- Backend response types in TypeScript (`shared/api/models.ts`) must match the types of the sections in Rust. Change one, change the other in the same commit.
 
 ## Security and working with servers
 
 The app runs commands on other people's servers, often as root. A mistake here costs access to a server or the data on it.
 
-- Any value that ends up in a shell command goes through `quote_shell` from `ssh.rs`. Building a command by concatenating raw strings is forbidden.
+- Any value that ends up in a shell command goes through `quote_shell` (`ssh/shell.rs`). Building a command by concatenating raw strings is forbidden.
 - A path on a server is a `ServerPath`, never a `std::path::Path`: on Windows `/etc` is not absolute there and `join` puts a backslash. The SFTP library turns `\` into `/` on Windows and panics on a name that is not UTF-8, so such a name is refused (`UnsupportedName`) or skipped with a count, never sent changed. A name that is not UTF-8 is counted, not listed, on every system: the interface knows a path only as text. A name from the server becomes a local file only through `local_name`, so the interface passes the folder and never joins a local path itself.
 - A check of the access goes to the address of the open connection (`connect_again`), not to the name: a rule that closed IPv6 alone would pass a check over IPv4. A rejected login never leads to the next address.
 - Files on a server are replaced only through `remote_write.rs`: upload to a temporary file, then check and swap in a single script. A file only root may change goes through `replace_as_root` there: the same check and swap, the content comes through stdin. The "delete, then rename" scheme is forbidden.
@@ -214,8 +232,8 @@ The app runs commands on other people's servers, often as root. A mistake here c
 - The inventory (`inventory.rs`, `src/features/inventory/`) is read once a session, part by part, and never as root on its own: only the button does that. A part that was not read keeps the past with its time and gets the reason; what root has read is not replaced by a reading that could not open everything, and the reading by the schedule waits for the one the user asked for instead of cancelling it. A part is saved only if the whole way to the server, the jump hosts included, is the same as before the reading. Of the labels of a container only the Compose project and the names in the Traefik rules are kept: variables, other labels, command lines and the content of settings never get into the database. The names of sites come from `scripts/site_names.sh`, which follows the includes of the active settings and prints nothing but names; “no sites” always names where they were looked for.
 - The sweep over all servers (`inventory/visit.rs`, `src/features/inventory/sweep.ts`) starts only by the button and must never get an address blocked: a visit logs in once, a server that counted a failed login is marked in the database (`server_visits`) and is not visited until the user connects or saves new login data (`affected`), and servers that share a jump host or the agent go one after another. A visit answers with an outcome, never with an error the question gate would ask about: an unknown or changed host key, a locked vault and a rejection are outcomes. The master password is asked once, before the first visit. A server the user has open is read over their connection, and a visit never sets the time of the last connection. The error after the watch closed the socket looks like a rejection to libssh2, so the watch is asked first.
 - Which connections a saved change closes is decided in `servers.rs` (`affected`), and the interface asks about the losses before saving (`src/app/leaving.ts`). A name, notes, tags and the sudo password close nothing.
-- A change that is checked by a new login (a firewall change that narrows access, the groups or the shell of the own account) asks first whether there is something to log in with (`ensure_login_secrets` in `ssh.rs`): the vault or the agent may have been locked while the connection stayed open.
-- What a server accepts is asked before every login (`ask_login_kinds` in `ssh.rs`), and it must be the first request of the connection: only then OpenSSH does not count it as a failure. A way the server does not accept is not tried, and no other way is tried without the user.
+- A change that is checked by a new login (a firewall change that narrows access, the groups or the shell of the own account) asks first whether there is something to log in with (`ensure_login_secrets` in `ssh/connect.rs`): the vault or the agent may have been locked while the connection stayed open.
+- What a server accepts is asked before every login (`ask_login_kinds` in `ssh/login.rs`), and it must be the first request of the connection: only then OpenSSH does not count it as a failure. A way the server does not accept is not tried, and no other way is tried without the user.
 - A login through ssh-agent offers the server one key, the one chosen in the server: trying all of them uses up `MaxAuthTries` and gets the address closed. The key is looked for before the server is called. The agent is asked through `ssh_agent.rs`, never through the `Agent` of `ssh2`: that one waits for a silent agent for ever, loses the flags of a FIDO signature and does not tell a refusal of the agent from one of the server. Without a signature nothing is repeated without the user (`ConnectionStep::needs_user`, repeated by `needsUser` in `connection-failure.ts`): sshd counts such a login as failed, and an agent that asks again and again teaches to agree blindly. A question about a change that new logins will check adds `checkWarning` of `shared/lib/agent-logins.ts`. Tests use agents and keys of their own, never those of the user.
 - `unsafe` is forbidden in the crate (`#![deny(unsafe_code)]`) except for `agent_login.rs` and `quit_request.rs`. A callback called from C or Objective-C never lets a panic out: it would end the whole app.
 - The vault locks itself when the app is not used (`expire` in `credentials.rs`). The delay is checked at every access by the wall clock, never by a timer of the interface: after a sleep an outdated secret goes to nobody. A running operation holds the locking back, because it may need the secret again, but not one that went through a sleep.
@@ -223,8 +241,8 @@ The app runs commands on other people's servers, often as root. A mistake here c
 - `~/.ssh/config` is read by the rules of OpenSSH without running anything: no `ssh -G`, and no `Match` conditions, because `Match exec` runs commands. What was not evaluated marks the entry as `partial`. A test compares the reader with the installed `ssh`.
 - The content of a private key never leaves `private_keys.rs`; its answer advises and never forbids saving.
 - The sudo password is passed only through stdin. Keep secrets in `Zeroizing`; do not write them to logs, errors or events.
-- Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that. A failed connection carries its step as a code (`ConnectionFailure` in `ssh.rs`); where an error is kept as text, take it through `ssh::error_text`.
-- Backend errors are returned as `AppError`, not as a string. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.
+- Server output is untrusted data: do not insert it into markup without escaping, and do not base control flow on its text. The typed `AppError` with its `kind` field exists for that. A failed connection carries its step as a code (`ConnectionFailure` in `ssh/failure.rs`); where an error is kept as text, take its `to_string()`. Text becomes an error only as `AppError::Message`: no words of a server can turn into a question, a cancellation or a refusal.
+- Backend errors are returned as `AppError`, not as a string, by every function; `Result<_, String>` stays only where the text is the words of a program of the server and not an error (`container_runtime::find`). A refusal of a section is found in an error with `Refusal::of`, never by its text. A change of what the interface receives changes `app_error/wire.json` and `models.ts` together. `unwrap` and `expect` are allowed only in tests and where a comment proves that a panic is impossible.
 
 ## Verification
 

@@ -3,14 +3,17 @@
 //! Файлы для этого не нужны: проект виден, где бы он ни лежал и под каким бы
 //! именем его ни запустили, даже если его папки больше нет.
 
+use crate::compose::{ComposeList, ComposeProject, ComposeService};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
 use crate::compose_target::{find_program, newest_sources, ComposeSource};
+use crate::container_items::Container;
 use crate::container_items::{json_text, parse_containers, read_items, records, ITEM_LIMIT};
 use crate::container_runtime::find;
-use crate::models::{ComposeList, ComposeProject, ComposeService, Container, ServerProfile};
-use crate::script_output::sections;
+use crate::models::ServerProfile;
+use crate::server_call::ServerCall;
 use crate::ssh::{with_client, ContainerRuntime, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -42,9 +45,9 @@ pub(super) struct RunningProject {
 }
 
 /// Среда контейнеров сервера; её отсутствие — отказ `Unavailable`.
-pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, AppError> {
     find(client)?.map_err(|detail| {
-        ComposeFailure::with_detail(ComposeReason::Unavailable, "", detail).into_error()
+        ComposeFailure::with_detail(ComposeReason::Unavailable, "", detail).into()
     })
 }
 
@@ -141,9 +144,9 @@ pub(super) fn read_projects(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<(Vec<RunningProject>, bool), String> {
-    let (output, mark) = read_items(client, profile, store, runtime, "compose", "")?;
-    let parts = sections(&output, &mark);
+) -> Result<(Vec<RunningProject>, bool), AppError> {
+    let answer = read_items(client, profile, store, runtime, "compose", "")?;
+    let parts = answer.parts();
     let truncated =
         parts.contains_key("cut") || parts.get("items").is_some_and(|i| i.len() > ITEM_LIMIT);
     Ok((parse_projects(&parts), truncated))
@@ -156,21 +159,17 @@ pub(super) fn read_project(
     store: &Store,
     runtime: &ContainerRuntime,
     name: &str,
-) -> Result<Option<RunningProject>, String> {
+) -> Result<Option<RunningProject>, AppError> {
     let (projects, _) = read_projects(client, profile, store, runtime)?;
     Ok(projects.into_iter().find(|item| item.project.name == name))
 }
 
 /// Запущенные проекты сервера с состоянием служб и программа Compose.
-pub fn list_projects(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ComposeList, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+pub fn list_projects(call: &ServerCall) -> Result<ComposeList, AppError> {
+    with_client(call, |client, profile| {
         let runtime = runtime_of(client)?;
-        let (projects, truncated) = read_projects(client, profile, store, &runtime)?;
-        let program = find_program(client, profile, store, &runtime)?;
+        let (projects, truncated) = read_projects(client, profile, &call.store, &runtime)?;
+        let program = find_program(client, profile, &call.store, &runtime)?;
         Ok(ComposeList {
             program: program.map(|program| program.call().to_string()),
             by_name: program.is_some_and(|program| program.works_by_name()),
@@ -183,7 +182,8 @@ pub fn list_projects(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::models::ContainerState;
+    use crate::container_items::ContainerState;
+    use crate::script_output::sections;
     use serde_json::json;
 
     /// Записи скрипта о контейнерах: имя, метки и состояние каждого.

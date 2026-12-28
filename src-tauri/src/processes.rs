@@ -5,16 +5,19 @@
 //! процессора — среднее за всю жизнь процесса. Процесс узнаётся по номеру и
 //! времени запуска, поэтому сигнал не достанется тому, кто занял его номер.
 
+mod models;
 mod parse;
 
-use crate::models::{ProcessDetails, ProcessList, ServerProfile, SignalOutcome};
+pub(crate) use self::models::*;
+use crate::models::ServerProfile;
 use crate::process_failure::{ProcessFailure, ProcessReason};
 use crate::script_output::new_mark;
-use crate::ssh::{
-    command_error, is_control_error, posix_script_command, with_client, ExecOutput, SshClient,
-};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
+use crate::ssh::{command_error, script_command, with_client, ExecOutput, SshClient};
 use crate::storage::Store;
-use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
+use crate::sudo::{root_or_gap, RootGap};
+use crate::AppError;
 
 /// Скрипты раздела; те же файлы проверяют сценарии в `scripts/access/`.
 const LIST_SCRIPT: &str = include_str!("scripts/process_list.sh");
@@ -45,46 +48,35 @@ fn marked(script: &str, mark: &str) -> String {
 
 /// Все процессы, которые сервер показывает пользователю соединения. С `twice`
 /// счётчики читаются дважды с паузой в полсекунды.
-pub(crate) fn list(
-    store: &Store,
-    server_id: &str,
-    twice: bool,
-    operation_id: Option<&str>,
-) -> Result<ProcessList, String> {
-    with_client(store, server_id, operation_id, |client, _| {
+pub(crate) fn list(call: &ServerCall, twice: bool) -> Result<ProcessList, AppError> {
+    with_client(call, |client, _| {
         let mark = new_mark();
-        let output = client.exec_posix_script_bounded(
+        let output = client.read_script(
             &marked(LIST_SCRIPT, &mark),
             &[if twice { "yes" } else { "no" }],
-            LIST_LIMIT,
+            Limits::of_output(LIST_LIMIT),
         )?;
-        parse::list(&output, &mark)
-            .ok_or_else(|| "The server did not report its processes".to_string())
+        parse::list(&output, &mark).ok_or_else(|| "The server did not report its processes".into())
     })
 }
 
 /// Сведения о процессе, которых нет в списке. Root не нужен: чего пользователю
 /// не видно, то приходит пустым.
 pub(crate) fn read(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     pid: u32,
     started_ticks: u64,
-    operation_id: Option<&str>,
-) -> Result<ProcessDetails, String> {
-    with_client(store, server_id, operation_id, |client, _| {
+) -> Result<ProcessDetails, AppError> {
+    with_client(call, |client, _| {
         let mark = new_mark();
         let output = client.exec_with_input(
-            &posix_script_command(
-                "env LC_ALL=C sh -s",
-                &[&pid.to_string(), &started_ticks.to_string()],
-            ),
+            &script_command(&[&pid.to_string(), &started_ticks.to_string()]),
             Some(marked(DETAILS_SCRIPT, &mark).as_bytes()),
         )?;
         match output.exit_code {
             0 if output.stdout.len() <= DETAILS_LIMIT => Ok(parse::details(&output.stdout, &mark)),
-            GONE => Err(ProcessFailure::new(ProcessReason::Gone, "").into_error()),
-            _ => Err(command_error(&output)),
+            GONE => Err(ProcessFailure::new(ProcessReason::Gone, "").into()),
+            _ => Err(command_error(&output).into()),
         }
     })
 }
@@ -95,15 +87,20 @@ pub(crate) fn read(
 /// Ошибка с `ProcessFailure` значит, что сигнала не было. Обрыв связи исхода не
 /// называет: сигнал мог дойти.
 pub(crate) fn signal(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     target: Target,
     force: bool,
     access_loss_accepted: bool,
-    operation_id: Option<&str>,
-) -> Result<SignalOutcome, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        send(client, profile, store, target, force, access_loss_accepted)
+) -> Result<SignalOutcome, AppError> {
+    with_client(call, |client, profile| {
+        send(
+            client,
+            profile,
+            &call.store,
+            target,
+            force,
+            access_loss_accepted,
+        )
     })
 }
 
@@ -115,7 +112,7 @@ fn send(
     target: Target,
     force: bool,
     access_loss_accepted: bool,
-) -> Result<SignalOutcome, String> {
+) -> Result<SignalOutcome, AppError> {
     let (pid, started) = (target.pid.to_string(), target.started_ticks.to_string());
     let arguments = [
         pid.as_str(),
@@ -123,32 +120,25 @@ fn send(
         if force { "KILL" } else { "TERM" },
         if access_loss_accepted { "yes" } else { "no" },
     ];
-    let command = posix_script_command("env LC_ALL=C sh -s", &arguments);
+    let command = script_command(&arguments);
     let mut output = client.exec_with_input(&command, Some(SIGNAL_SCRIPT.as_bytes()))?;
     if output.exit_code == NEEDS_ROOT {
         // Отказ — только то, что случилось до запуска скрипта. Ошибка самого
         // запуска остаётся как есть: сигнал мог дойти и оборвать связь.
-        let access = root_access(client, profile, store).map_err(root_refusal)?;
+        let access = root_or_gap(client, profile, store)?.map_err(root_refusal)?;
         let (command, input) = access.wrap(&command, Some(SIGNAL_SCRIPT.as_bytes()));
         output = client.exec_with_input(&command, input.as_ref().map(|input| input.as_slice()))?;
     }
-    outcome(&output).map_err(ProcessFailure::into_error)
+    outcome(&output).map_err(AppError::from)
 }
 
-/// Отказ sudo с причиной. Обрыв связи и служебные вопросы остаются как есть.
-fn root_refusal(error: String) -> String {
-    if is_control_error(&error) {
-        return error;
+/// Отказ sudo с причиной.
+fn root_refusal(gap: RootGap) -> ProcessFailure {
+    match gap {
+        RootGap::PasswordMissing => ProcessFailure::new(ProcessReason::PasswordMissing, ""),
+        RootGap::PasswordRejected => ProcessFailure::new(ProcessReason::PasswordRejected, ""),
+        RootGap::NeedsRoot(words) => ProcessFailure::new(ProcessReason::NeedsRoot, &words),
     }
-    // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-    let failure = if error == PASSWORD_MISSING {
-        ProcessFailure::new(ProcessReason::PasswordMissing, "")
-    } else if error == PASSWORD_REJECTED {
-        ProcessFailure::new(ProcessReason::PasswordRejected, "")
-    } else {
-        ProcessFailure::new(ProcessReason::NeedsRoot, &error)
-    };
-    failure.into_error()
 }
 
 /// Исход по коду `SIGNAL_SCRIPT`.
@@ -173,7 +163,6 @@ fn outcome(output: &ExecOutput) -> Result<SignalOutcome, ProcessFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::OPERATION_CANCELLED;
 
     /// Ответ скрипта с этим кодом.
     fn answer(exit_code: i32) -> ExecOutput {
@@ -181,6 +170,7 @@ mod tests {
             stdout: String::new(),
             stderr: "kill: no".to_string(),
             exit_code,
+            truncated: false,
         }
     }
 
@@ -212,28 +202,20 @@ mod tests {
         }
     }
 
-    /// Отказ sudo получает причину, а отмена остаётся отменой.
+    /// Отказ sudo получает причину.
     #[test]
     fn a_refusal_of_sudo_has_its_reason() {
-        let reason = |error: &str| ProcessFailure::parse(&root_refusal(error.to_string()));
         assert_eq!(
-            reason(PASSWORD_MISSING),
-            Some(ProcessFailure::new(ProcessReason::PasswordMissing, ""))
+            root_refusal(RootGap::PasswordMissing),
+            ProcessFailure::new(ProcessReason::PasswordMissing, "")
         );
         assert_eq!(
-            reason(PASSWORD_REJECTED),
-            Some(ProcessFailure::new(ProcessReason::PasswordRejected, ""))
+            root_refusal(RootGap::PasswordRejected),
+            ProcessFailure::new(ProcessReason::PasswordRejected, "")
         );
         assert_eq!(
-            reason("not in sudoers"),
-            Some(ProcessFailure::new(
-                ProcessReason::NeedsRoot,
-                "not in sudoers"
-            ))
-        );
-        assert_eq!(
-            root_refusal(OPERATION_CANCELLED.to_string()),
-            OPERATION_CANCELLED
+            root_refusal(RootGap::NeedsRoot("not in sudoers".to_string())),
+            ProcessFailure::new(ProcessReason::NeedsRoot, "not in sudoers")
         );
     }
 }

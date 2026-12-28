@@ -7,9 +7,52 @@
 //! исправления приходят отдельной частью: их скрипт находит в таблице
 //! `apt-cache policy`.
 
-use crate::models::{PackageManager, SecurityAnswer, SecurityUpdates, WaitingFix};
-use crate::ssh::sanitize_remote_message;
+use crate::package_manager::PackageManager;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+
+/// Можно ли верить списку исправлений безопасности.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecurityAnswer {
+    /// Списки загружены, источник исправлений среди них есть.
+    Known,
+    /// Менеджер не говорит, что закрывает уязвимости (`apk`).
+    Untold,
+    /// Сервер ни разу не загружал списки репозиториев.
+    NoLists,
+    /// Источника исправлений нет в настройках APT.
+    NoSource,
+    /// Обновления прочитать не удалось; почему — в `detail`.
+    Unread,
+}
+
+/// Исправление, которое ждёт установки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingFix {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    /// Администратор удержал пакет: само оно не поставится.
+    pub held: bool,
+}
+
+/// Исправления безопасности и основания для ответа о них.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityUpdates {
+    pub answer: SecurityAnswer,
+    pub fixes: Vec<WaitingFix>,
+    /// Сколько ещё обновлений, не относящихся к безопасности. У `apk` — все.
+    pub others: usize,
+    /// Секунды эпохи Unix; `None` — списков нет.
+    pub lists_updated_at: Option<i64>,
+    /// Когда источник исправлений менялся последний раз; `None` — неизвестно.
+    pub source_changed_at: Option<i64>,
+    /// Слова менеджера: предупреждения или причина сбоя.
+    pub detail: String,
+}
 
 /// Чтение обновлений; стоит после `package_common.sh`. Его проверяют сценарии в
 /// `scripts/packages/`.
@@ -165,7 +208,7 @@ pub(crate) fn read(parts: &HashMap<&str, Vec<&str>>, manager: PackageManager) ->
     Upgrades {
         list,
         read,
-        detail: sanitize_remote_message(detail.trim()),
+        detail: detail.trim().to_string(),
         lists_updated_at: lines("lists").first().and_then(|time| time.parse().ok()),
         held: lines("held").iter().map(ToString::to_string).collect(),
     }

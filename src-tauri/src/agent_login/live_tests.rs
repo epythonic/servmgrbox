@@ -5,20 +5,23 @@
 //! Входы, которые должны сорваться, идут на Debian: его OpenSSH ещё не закрывает
 //! адрес за неудачи (`PerSourcePenalties`), а Alpine закрывает.
 
-use crate::models::{FirewallRuleResult, NewFirewallRule, RuleEffect, RuleProtocol};
+use crate::app_error::Refusal;
+use crate::firewall::{FirewallRuleResult, NewFirewallRule, RuleEffect, RuleProtocol};
 use crate::models::{ServerDraft, ServerProfile};
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::Live;
 use crate::ssh::{
-    quote_shell, with_client, ConnectionFailure, ConnectionStep, SshClient, OPERATION_CANCELLED,
+    quote_shell, with_client, Cancellation, ConnectionFailure, ConnectionStep, SshClient,
 };
 use crate::ssh_agent::tests::{list_answer, signature_answer, FakeAgent};
 use crate::ssh_agent::{public_line, put, take, AgentKey};
+use crate::AppError;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Alpine с новым OpenSSH: входы, которые должны удаться.
@@ -172,11 +175,16 @@ struct Account {
     name: String,
 }
 
+/// Очередь на изменение учётных записей: `adduser` и `deluser` из BusyBox
+/// переписывают `/etc/passwd` без замка и, запущенные вместе, теряют чужие строки.
+static CHANGING: Mutex<()> = Mutex::new(());
+
 impl Account {
     /// Создаёт запись с этими строками в `authorized_keys`.
     fn new(port: u16, lines: &[String]) -> Self {
         let name = format!("sbxa{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let keys = quote_shell(&lines.join("\n"));
+        let _turn = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
         root(port)
             .exec_ok(&format!(
                 "(adduser -D {name} 2>/dev/null || useradd -m -s /bin/sh {name}) && echo {name}:{PASSWORD} | chpasswd 2>/dev/null && mkdir -p /home/{name}/.ssh && printf '%s\\n' {keys} > /home/{name}/.ssh/authorized_keys && chown -R {name} /home/{name}/.ssh && chmod 700 /home/{name}/.ssh"
@@ -189,6 +197,7 @@ impl Account {
 impl Drop for Account {
     fn drop(&mut self) {
         let name = &self.name;
+        let _turn = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = root(self.port).exec(&format!(
             "pkill -KILL -u {name}; sleep 0.2; deluser --remove-home {name} 2>/dev/null || userdel -r {name}"
         ));
@@ -217,17 +226,20 @@ fn server(live: &Live, port: u16, user: &str, line: &str, agent: &str) -> Server
 
 /// Кем вошло приложение на этот сервер.
 fn who(live: &Live, profile: &ServerProfile) -> String {
-    let mut client = SshClient::connect_with_cancellation(profile, None, &live.store).unwrap();
+    let mut client =
+        SshClient::connect_with_cancellation(profile, &Cancellation::default(), &live.store)
+            .unwrap();
     client.exec_ok("id -un").unwrap().trim().to_string()
 }
 
 /// Шаг, на котором сорвалось подключение, и его подробность.
 fn failed(live: &Live, profile: &ServerProfile) -> (ConnectionStep, String) {
-    let error = SshClient::connect_with_cancellation(profile, None, &live.store)
-        .err()
-        .expect("the login was expected to fail");
-    let failure = ConnectionFailure::parse(&error).expect(&error);
-    (failure.step, failure.detail)
+    let error =
+        SshClient::connect_with_cancellation(profile, &Cancellation::default(), &live.store)
+            .err()
+            .expect("the login was expected to fail");
+    let failure = ConnectionFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
+    (failure.step, failure.detail.clone())
 }
 
 /// Настоящий агент подписывает вход каждым видом ключа, а хранилище паролей при
@@ -265,9 +277,10 @@ fn live_a_refusal_of_the_agent_is_not_a_rejected_login() {
     let live = Live::new();
     let profile = server(&live, OLD, &account.name, &agent.line, &agent.fake.path());
     agent.set(REFUSE);
-    let refused = with_client(&live.store, &profile.id, None, |_, _| Ok(())).unwrap_err();
+    let refused =
+        with_client(&ServerCall::new(&live.store, &profile.id), |_, _| Ok(())).unwrap_err();
     assert_eq!(
-        ConnectionFailure::parse(&refused).unwrap().step,
+        ConnectionFailure::of(&refused).unwrap().step,
         ConnectionStep::AgentRefused
     );
     assert_eq!(agent.fake.signatures_asked(), 1);
@@ -296,10 +309,10 @@ fn live_waiting_for_the_agent_can_be_cancelled() {
     let live = Live::new();
     agent.set(SILENT);
     let profile = server(&live, OLD, &account.name, &agent.line, &agent.fake.path());
-    let token = Arc::new(AtomicBool::new(false));
-    let (flag, store) = (token.clone(), live.store.clone());
+    let cancellation = Cancellation::default();
+    let (asked, store) = (cancellation.clone(), live.store.clone());
     let waiting = std::thread::spawn(move || {
-        SshClient::connect_with_cancellation(&profile, Some(&flag), &store).map(|_| ())
+        SshClient::connect_with_cancellation(&profile, &asked, &store).map(|_| ())
     });
     let started = Instant::now();
     while agent.fake.signatures_asked() == 0 && started.elapsed() < Duration::from_secs(10) {
@@ -307,17 +320,15 @@ fn live_waiting_for_the_agent_can_be_cancelled() {
     }
     let other = Live::new();
     let neighbour = other.trusted_server(NEW);
-    let answer = with_client(&other.store, &neighbour.id, None, |client, _| {
-        client.exec_ok("echo free")
-    });
+    let answer = with_client(
+        &ServerCall::new(&other.store, &neighbour.id),
+        |client, _| client.exec_ok("echo free"),
+    );
     assert_eq!(answer.unwrap().trim(), "free");
     assert!(!waiting.is_finished());
-    token.store(true, Ordering::Relaxed);
+    cancellation.request();
     let cancelled = Instant::now();
-    assert_eq!(
-        waiting.join().unwrap(),
-        Err(OPERATION_CANCELLED.to_string())
-    );
+    assert_eq!(waiting.join().unwrap(), Err(AppError::CANCELLED));
     assert!(cancelled.elapsed() < Duration::from_secs(2));
 }
 
@@ -329,12 +340,14 @@ fn live_a_check_waits_less_for_the_agent() {
     let account = Account::new(OLD, std::slice::from_ref(&agent.line));
     let live = Live::new();
     let profile = server(&live, OLD, &account.name, &agent.line, &agent.fake.path());
-    let open = SshClient::connect_with_cancellation(&profile, None, &live.store).unwrap();
+    let open =
+        SshClient::connect_with_cancellation(&profile, &Cancellation::default(), &live.store)
+            .unwrap();
     agent.set(SILENT);
     let started = Instant::now();
     let error = open.connect_again(&profile, &live.store).err().unwrap();
     assert_eq!(
-        ConnectionFailure::parse(&error).unwrap().step,
+        ConnectionFailure::of(&error).unwrap().step,
         ConnectionStep::AgentSilent
     );
     let waited = started.elapsed();
@@ -368,10 +381,10 @@ fn live_a_jump_host_is_entered_with_the_agent() {
     );
     assert_eq!(who(&live, &inner), "root");
     agent.set(LOCKED);
-    let error = SshClient::connect_with_cancellation(&inner, None, &live.store)
+    let error = SshClient::connect_with_cancellation(&inner, &Cancellation::default(), &live.store)
         .err()
         .unwrap();
-    let failure = ConnectionFailure::parse(&error).unwrap();
+    let failure = ConnectionFailure::of(&error).unwrap();
     assert_eq!(failure.step, ConnectionStep::AgentKeyMissing);
     assert_eq!(failure.server, gate.name);
     assert_eq!(failure.target.as_deref(), Some("inner"));
@@ -388,7 +401,7 @@ fn live_a_firewall_change_needs_the_agent() {
     let live = Live::new();
     let profile = server(&live, FIREWALL, "root", &agent.line, &agent.fake.path());
     let sh = |command: &str| {
-        with_client(&live.store, &profile.id, None, |client, _| {
+        with_client(&ServerCall::new(&live.store, &profile.id), |client, _| {
             client.exec_ok(command)
         })
         .unwrap()
@@ -401,7 +414,7 @@ fn live_a_firewall_change_needs_the_agent() {
             protocol: RuleProtocol::Tcp,
             source: None,
         };
-        crate::firewall::add_rule(&live.store, &profile.id, &rule, false, None)
+        crate::firewall::add_rule(&ServerCall::new(&live.store, &profile.id), &rule, false)
     };
     assert!(change(RuleEffect::Deny, 8081).is_ok());
     let kept = sh("ufw status");
@@ -410,7 +423,9 @@ fn live_a_firewall_change_needs_the_agent() {
     agent.set(LOCKED);
     let locked = change(RuleEffect::Deny, 8082).unwrap_err();
     assert_eq!(
-        ConnectionFailure::parse(&locked).expect(&locked).step,
+        ConnectionFailure::of(&locked)
+            .unwrap_or_else(|| panic!("{locked}"))
+            .step,
         ConnectionStep::AgentKeyMissing
     );
     agent.set(REFUSE);

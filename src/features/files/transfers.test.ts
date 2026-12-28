@@ -17,8 +17,7 @@ vi.mock("@/shared/api/local-files", () => local);
 // Разделитель локальных путей зависит от системы; тест проверяет его на одной.
 vi.mock("@/shared/api/window", () => ({ platform: "linux" }));
 
-const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
-const done = { transferId: "t", direction: "upload", path: "", completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
+const capabilities = { distro: "Debian", packageManager: "apt-get", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", root: true };
 
 /** Запись папки `/srv` с этим именем. */
 function entry(name: string, kind: FolderEntry["kind"] = "file"): FolderEntry {
@@ -26,7 +25,7 @@ function entry(name: string, kind: FolderEntry["kind"] = "file"): FolderEntry {
 }
 
 /** Что бэкенд ответит на передачу. */
-let reply: (command: string, args: Record<string, unknown>) => unknown = () => done;
+let reply: (command: string, args: Record<string, unknown>) => unknown = () => null;
 /** Незавершённые ответы бэкенда: тест отпускает их сам. */
 let held: (() => void)[] = [];
 
@@ -38,7 +37,7 @@ function argsOf(command: string): Record<string, unknown>[] {
 /** Отказ «такой файл на сервере уже есть», пока замену не разрешили. */
 function taken(_command: string, args: Record<string, unknown>): unknown {
   if (args.overwrite !== true) throw { kind: "uploadConflict", message: "exists", paths: [`${String(args.remotePath)}/x`], count: 1 };
-  return done;
+  return null;
 }
 
 /** Модули с чистыми сеансами и очередью; серверы `a` и `b` подключены, на экране папка `/srv` сервера `a`. */
@@ -67,7 +66,7 @@ async function settle(): Promise<void> {
 
 describe("file transfers", () => {
   beforeEach(() => {
-    reply = () => done;
+    reply = () => null;
     held = [];
     for (const pick of Object.values(local)) pick.mockReset();
     tauri.invoke.mockReset();
@@ -85,7 +84,7 @@ describe("file transfers", () => {
 
   it("uploads to the folder that was open when the user started, not to the one open later", async () => {
     const { uploadPaths, store } = await setup();
-    reply = () => new Promise((resolve) => { held.push(() => { resolve(done); }); });
+    reply = () => new Promise((resolve) => { held.push(() => { resolve(null); }); });
     uploadPaths("a", "/srv", ["/local/one", "/local/two"]);
     await settle();
     await store.open("a", "/etc");

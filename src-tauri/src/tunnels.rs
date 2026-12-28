@@ -7,21 +7,23 @@
 
 mod check;
 mod local;
+mod models;
 mod pump;
+mod records;
 mod remote;
 mod sessions;
 mod socks;
 
 pub use self::check::check;
+pub(crate) use self::records::{get, list};
 
+pub(crate) use self::models::*;
 use self::sessions::lock;
 use crate::crash::{survive, CRASHED};
-use crate::models::{
-    TunnelConfig, TunnelKind, TunnelRefusal, TunnelRefusalReason, TunnelReport, TunnelState,
-};
-use crate::ssh::{is_control_error, ConnectionFailure, SshClient, OPERATION_CANCELLED};
+use crate::ssh::{Cancellation, Operation, SshClient};
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
+use crate::AppError;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -88,7 +90,7 @@ enum End {
     Failed(TunnelFailure),
     /// Нужен ответ пользователя: ключ сервера или мастер-пароль. Ошибка с
     /// пометкой уходит в интерфейс, и он задаёт вопрос.
-    Question(String),
+    Question(AppError),
 }
 
 impl From<TunnelFailure> for End {
@@ -99,11 +101,12 @@ impl From<TunnelFailure> for End {
 
 impl End {
     /// Разбирает ошибку подключения.
-    fn question_or_failure(error: String) -> Self {
-        if is_control_error(&error) && ConnectionFailure::parse(&error).is_none() {
-            Self::Question(error)
-        } else {
-            Self::Failed(TunnelFailure::from_connection(&error))
+    fn question_or_failure(error: AppError) -> Self {
+        match error {
+            AppError::ConnectionFailed(_) | AppError::Message { .. } => {
+                Self::Failed(TunnelFailure::from_connection(&error))
+            }
+            question => Self::Question(question),
         }
     }
 }
@@ -139,7 +142,7 @@ struct Progress {
     /// Поток туннеля закончился, порт свободен.
     finished: bool,
     /// Вопрос, без ответа на который запуск не состоялся.
-    question: Option<String>,
+    question: Option<AppError>,
     last_refusal: Option<TunnelRefusal>,
     /// Когда о туннеле сообщали последний раз.
     told_at: Instant,
@@ -274,7 +277,7 @@ impl Shared {
     }
 
     /// Просит остановиться и ждёт, пока порт освободится.
-    fn stop(&self) -> Result<(), String> {
+    fn stop(&self) -> Result<(), AppError> {
         self.wanted.store(false, Ordering::SeqCst);
         if self.wait(STOP_TIMEOUT, |progress| progress.finished) {
             Ok(())
@@ -284,7 +287,7 @@ impl Shared {
                 endpoint(&self.config.bind_host, self.config.bind_port),
                 "",
             )
-            .into_error())
+            .into())
         }
     }
 }
@@ -305,14 +308,25 @@ fn next_revision() -> u64 {
     REVISION.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+/// Запускает сохранённый туннель; работающий запускается заново.
+pub(crate) fn start_saved(
+    store: &Store,
+    id: &str,
+    operation_id: Option<&str>,
+) -> Result<TunnelReport, AppError> {
+    let tunnel = get(store, id)?;
+    let operation = Operation::begin(operation_id);
+    start(store, tunnel, operation.cancellation())
+}
+
 /// Запускает туннель и отвечает, когда им можно пользоваться или стало ясно,
 /// что нельзя. Прежний запуск останавливается. Ошибка — только вопрос
 /// пользователю, отмена и порт, который не освободился.
 pub(crate) fn start(
     store: &Store,
     config: TunnelConfig,
-    cancelled: Option<&AtomicBool>,
-) -> Result<TunnelReport, String> {
+    cancellation: &Cancellation,
+) -> Result<TunnelReport, AppError> {
     let shared = {
         let _turn = lock(&REPLACING);
         stop(&config.id)?;
@@ -349,9 +363,9 @@ pub(crate) fn start(
     while !shared.wait(ACCEPT_PAUSE, |progress| {
         !matches!(progress.phase, Phase::Starting)
     }) {
-        if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst)) {
+        if cancellation.is_requested() {
             shared.stop()?;
-            return Err(OPERATION_CANCELLED.to_string());
+            return Err(AppError::CANCELLED);
         }
     }
     let mut progress = lock(&shared.progress);
@@ -363,13 +377,27 @@ pub(crate) fn start(
 
 /// Останавливает туннель и ждёт, пока освободится порт. Его соединения
 /// закрываются вместе с ним. Не запущенный туннель — не ошибка.
-pub fn stop(id: &str) -> Result<(), String> {
+pub fn stop(id: &str) -> Result<(), AppError> {
     let shared = lock(tunnels()).get(id).cloned();
     shared.map_or(Ok(()), |shared| shared.stop())
 }
 
+/// Проверяет поля формы и сохраняет туннель. Работающий продолжает работать с
+/// прежними настройками, пока его не запустят снова.
+pub(crate) fn save(store: &Store, input: &TunnelInput) -> Result<TunnelConfig, AppError> {
+    let tunnel = check(input)?;
+    records::write(store, &tunnel)?;
+    Ok(tunnel)
+}
+
+/// Останавливает туннель и удаляет его.
+pub(crate) fn delete(store: &Store, id: &str) -> Result<(), AppError> {
+    forget(id)?;
+    records::erase(store, id)
+}
+
 /// Останавливает туннель, который удаляют, и забывает о нём.
-pub fn forget(id: &str) -> Result<(), String> {
+pub fn forget(id: &str) -> Result<(), AppError> {
     stop(id)?;
     lock(tunnels()).remove(id);
     Ok(())
@@ -426,16 +454,16 @@ fn connect(
     mut idle: impl FnMut(),
 ) -> Result<Option<SshClient>, End> {
     let (sender, answer) = channel();
-    let abandoned = Arc::new(AtomicBool::new(false));
+    let abandoned = Cancellation::default();
     let (store, server_id, token) = (
         store.clone(),
         shared.config.server_id.clone(),
         abandoned.clone(),
     );
     thread::spawn(move || {
-        let result = store.get_server(&server_id).and_then(|profile| {
-            SshClient::connect_with_cancellation(&profile, Some(&token), &store)
-        });
+        let result = store
+            .get_server(&server_id)
+            .and_then(|profile| SshClient::connect_with_cancellation(&profile, &token, &store));
         // Если ответа уже не ждут, соединение закрывается вместе со значением.
         let _ = sender.send(result);
     });
@@ -449,7 +477,7 @@ fn connect(
             }
         }
     }
-    abandoned.store(true, Ordering::SeqCst);
+    abandoned.request();
     Ok(None)
 }
 

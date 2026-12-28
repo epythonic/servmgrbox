@@ -2,14 +2,76 @@
 //! разбор состояния контейнера. Этим пользуются «Контейнеры», Compose и опись сервера.
 
 use crate::container_runtime;
-use crate::models::{Container, ContainerHealth, ContainerState, ServerProfile};
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::{ContainerRuntime, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use chrono::DateTime;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
+
+/// Состояние контейнера. Слова Docker и Podman, которые значат одно и то же,
+/// сведены вместе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerState {
+    Running,
+    /// Падает и запускается снова по политике перезапуска.
+    Restarting,
+    Paused,
+    Exited,
+    /// Создан, но ни разу не запускался.
+    Created,
+    /// Останавливается или удаляется.
+    Removing,
+    Dead,
+    /// Слово, которого приложение не знает; оно лежит рядом.
+    Other,
+}
+
+/// Итог проверки здоровья. У контейнера без проверки его нет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerHealth {
+    Healthy,
+    Unhealthy,
+    /// Проверка ещё не дала ответа.
+    Starting,
+}
+
+/// Контейнер в списке. Чего программа не сообщила, того нет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Container {
+    /// Полный идентификатор.
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: ContainerState,
+    /// Слово программы, если приложение его не знает.
+    pub state_raw: Option<String>,
+    pub health: Option<ContainerHealth>,
+    /// Когда запущен в последний раз, секунды Unix.
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    /// Сколько секунд работает, по часам сервера; у неработающего этого нет.
+    pub running_seconds: Option<i64>,
+    /// Код последнего завершения; у работающего его нет.
+    pub exit_code: Option<i32>,
+    /// Завершился с ошибкой, и системе при этом не хватило отведённой ему памяти.
+    pub out_of_memory: bool,
+    /// Порты в записи программы: `0.0.0.0:8080->80/tcp`.
+    pub ports: Vec<String>,
+    pub restart_policy: Option<String>,
+    /// Создан с `--rm`: остановка удалит его вместе с безымянными томами.
+    pub auto_remove: bool,
+    /// Проект Compose, который создал контейнер.
+    pub project: Option<String>,
+}
 
 /// Скрипт, который читает список одного вида ресурсов.
 const ITEMS_SCRIPT: &str = include_str!("scripts/container_items.sh");
@@ -22,8 +84,40 @@ const STATES_LIMIT_BYTES: usize = 13 * 1024 * 1024;
 /// Сколько записей уходит в интерфейс; сверх этого список помечен неполным.
 pub(crate) const ITEM_LIMIT: usize = 2000;
 
-/// Читает записи одного раздела. `only` оставляет один контейнер: по имени
-/// или полному идентификатору.
+/// Целый ответ [`ITEMS_SCRIPT`] вместе со своей меткой.
+pub(crate) struct Answer {
+    output: String,
+    mark: String,
+}
+
+impl Answer {
+    /// Спрашивает об одном разделе; `run` запускает скрипт с этими аргументами.
+    /// Оборванный ответ — ошибка: по нему список приняли бы за полный.
+    fn ask(
+        runtime: &ContainerRuntime,
+        section: &str,
+        only: &str,
+        run: impl FnOnce(&[&str]) -> Result<String, AppError>,
+    ) -> Result<Self, AppError> {
+        let mark = new_mark();
+        let limit = (ITEM_LIMIT + 1).to_string();
+        let room = STATES_LIMIT_BYTES.to_string();
+        let output = run(&[&runtime.program, &mark, section, &limit, &room, only])?;
+        let answer = Self { output, mark };
+        if !answer.parts().contains_key("end") {
+            return Err("The container runtime returned an incomplete resource response".into());
+        }
+        Ok(answer)
+    }
+
+    /// Строки ответа по частям.
+    pub(crate) fn parts(&self) -> HashMap<&str, Vec<&str>> {
+        sections(&self.output, &self.mark)
+    }
+}
+
+/// Читает записи одного раздела с правами среды. `only` оставляет один
+/// контейнер: по имени или полному идентификатору.
 pub(crate) fn read_items(
     client: &mut SshClient,
     profile: &ServerProfile,
@@ -31,23 +125,35 @@ pub(crate) fn read_items(
     runtime: &ContainerRuntime,
     section: &str,
     only: &str,
-) -> Result<(String, String), String> {
-    let mark = new_mark();
-    let limit = (ITEM_LIMIT + 1).to_string();
-    let room = STATES_LIMIT_BYTES.to_string();
-    let output = container_runtime::run_script(
-        client,
-        profile,
-        store,
-        runtime,
-        ITEMS_SCRIPT,
-        &[&runtime.program, &mark, section, &limit, &room, only],
-        ITEMS_LIMIT_BYTES,
-    )?;
-    if !sections(&output, &mark).contains_key("end") {
-        return Err("The container runtime returned an incomplete resource response".to_string());
-    }
-    Ok((output, mark))
+) -> Result<Answer, AppError> {
+    Answer::ask(runtime, section, only, |arguments| {
+        container_runtime::run_script(
+            client,
+            profile,
+            store,
+            runtime,
+            ITEMS_SCRIPT,
+            arguments,
+            Limits::of_output(ITEMS_LIMIT_BYTES),
+        )
+    })
+}
+
+/// Читает записи одного раздела от пользователя соединения.
+fn read_without_root(
+    client: &mut SshClient,
+    runtime: &ContainerRuntime,
+    section: &str,
+    patience: Duration,
+) -> Result<Answer, AppError> {
+    Answer::ask(runtime, section, "", |arguments| {
+        container_runtime::run_script_without_root(
+            client,
+            ITEMS_SCRIPT,
+            arguments,
+            Limits::of_output(ITEMS_LIMIT_BYTES).with_silence(patience),
+        )
+    })
 }
 
 /// Все контейнеры сервера без root и с коротким сроком: для проверки по
@@ -56,9 +162,9 @@ pub(crate) fn containers_without_root(
     client: &mut SshClient,
     runtime: &ContainerRuntime,
     patience: Duration,
-) -> Result<(Vec<Container>, bool), String> {
-    let (output, mark) = read_without_root(client, runtime, "containers", patience)?;
-    let parts = sections(&output, &mark);
+) -> Result<(Vec<Container>, bool), AppError> {
+    let answer = read_without_root(client, runtime, "containers", patience)?;
+    let parts = answer.parts();
     Ok((parse_containers(&parts), is_whole(&parts)))
 }
 
@@ -70,13 +176,13 @@ pub(crate) fn labeled_containers(
     store: &Store,
     runtime: &ContainerRuntime,
     patience: Duration,
-) -> Result<(Vec<(Container, Value)>, bool), String> {
-    let (output, mark) = if runtime.as_root {
+) -> Result<(Vec<(Container, Value)>, bool), AppError> {
+    let answer = if runtime.as_root {
         read_items(client, profile, store, runtime, "labeled", "")?
     } else {
         read_without_root(client, runtime, "labeled", patience)?
     };
-    let parts = sections(&output, &mark);
+    let parts = answer.parts();
     let mut labels: HashMap<_, _> = records(&parts, "states")
         .into_iter()
         .map(|mut state| (json_text(&state, "ID"), state["Labels"].take()))
@@ -96,30 +202,6 @@ fn is_whole(parts: &HashMap<&str, Vec<&str>>) -> bool {
     !parts.contains_key("cut") && records(parts, "items").len() <= ITEM_LIMIT
 }
 
-/// Читает записи одного раздела от пользователя соединения. Возвращает целый
-/// ответ и его метку.
-fn read_without_root(
-    client: &mut SshClient,
-    runtime: &ContainerRuntime,
-    section: &str,
-    patience: Duration,
-) -> Result<(String, String), String> {
-    let mark = new_mark();
-    let limit = (ITEM_LIMIT + 1).to_string();
-    let room = STATES_LIMIT_BYTES.to_string();
-    let output = container_runtime::run_script_without_root(
-        client,
-        ITEMS_SCRIPT,
-        &[&runtime.program, &mark, section, &limit, &room],
-        ITEMS_LIMIT_BYTES,
-        patience,
-    )?;
-    if !sections(&output, &mark).contains_key("end") {
-        return Err("The container runtime returned an incomplete resource response".to_string());
-    }
-    Ok((output, mark))
-}
-
 /// Контейнер по имени или полному идентификатору; `None` — его нет.
 pub(crate) fn container_on(
     client: &mut SshClient,
@@ -127,11 +209,9 @@ pub(crate) fn container_on(
     store: &Store,
     runtime: &ContainerRuntime,
     target: &str,
-) -> Result<Option<Container>, String> {
-    let (output, mark) = read_items(client, profile, store, runtime, "containers", target)?;
-    Ok(parse_containers(&sections(&output, &mark))
-        .into_iter()
-        .next())
+) -> Result<Option<Container>, AppError> {
+    let answer = read_items(client, profile, store, runtime, "containers", target)?;
+    Ok(parse_containers(&answer.parts()).into_iter().next())
 }
 
 /// Строки JSON одной части; строки, которые не JSON, пропускаются.
@@ -254,11 +334,7 @@ fn own_name(names: &str) -> String {
 
 /// Строковое поле; пустая строка, если его нет.
 pub(crate) fn json_text(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+    value[key].as_str().unwrap_or_default().to_string()
 }
 
 #[cfg(test)]

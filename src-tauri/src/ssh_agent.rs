@@ -5,6 +5,7 @@
 //! отказ неотличим от отказа сервера. Агент бывает и чужой программой, поэтому
 //! ни длинам, ни числам в его ответе веры нет.
 
+use crate::ssh::Cancellation;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,46 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::known_hosts::{fingerprint, key_algorithm};
-use crate::models::{AgentKeyChoice, AgentKeys, AgentState};
+use serde::Serialize;
+
+/// Что ответил агент на вопрос о ключах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentState {
+    Listed,
+    /// Система адреса агента не назвала.
+    NoAddress,
+    /// По адресу никто не отвечает или отвечает не агент.
+    Unavailable,
+    /// Агент молчал до конца срока.
+    Silent,
+}
+
+/// Ключ агента для выбора в форме.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeyChoice {
+    /// Открытый ключ строкой: она и сохраняется в сервере.
+    pub public_key: String,
+    pub name: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub usage: KeyUse,
+}
+
+/// Ключи агента или причина, по которой их не видно.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentKeys {
+    pub state: AgentState,
+    /// К кому обращались; `None`, если адреса нет.
+    pub address: Option<String>,
+    /// Слова системы; пусто, если их нет.
+    pub detail: String,
+    pub keys: Vec<AgentKeyChoice>,
+    /// Ключ, о котором спросила форма: её сохранённого у агента может и не быть.
+    pub known: Option<AgentKeyChoice>,
+}
 
 /// Сколько ждать список ключей: обычно агент отвечает сразу.
 pub(crate) const LIST_WAIT: Duration = Duration::from_secs(10);
@@ -73,18 +113,18 @@ pub(crate) struct Signature {
 }
 
 /// Сколько ждать и по чьему слову перестать.
-#[derive(Clone, Copy)]
-pub(crate) struct Wait<'a> {
+#[derive(Clone)]
+pub(crate) struct Wait {
     pub limit: Duration,
-    pub cancellation: Option<&'a Arc<AtomicBool>>,
+    pub cancellation: Cancellation,
 }
 
-impl Wait<'_> {
+impl Wait {
     /// Ожидание, которое никто не отменит.
     pub(crate) fn for_at_most(limit: Duration) -> Self {
         Self {
             limit,
-            cancellation: None,
+            cancellation: Cancellation::default(),
         }
     }
 }
@@ -98,7 +138,7 @@ pub(crate) struct Agent {
 impl Agent {
     /// Агент по адресу из сервера, а без него — тот же, что у команды `ssh`.
     pub(crate) fn at(path: Option<&str>) -> Result<Self, AgentFailure> {
-        path.map(crate::ssh::expand_path)
+        path.map(crate::local_path::expand_home)
             .or_else(system_address)
             .map(|address| Self { address })
             .ok_or(AgentFailure::NoAddress)
@@ -110,13 +150,13 @@ impl Agent {
     }
 
     /// Какие ключи у агента есть. Подтверждения для этого не нужно.
-    pub(crate) fn keys(&self, wait: Wait<'_>) -> Result<Vec<AgentKey>, AgentFailure> {
+    pub(crate) fn keys(&self, wait: &Wait) -> Result<Vec<AgentKey>, AgentFailure> {
         let answer = self.ask(vec![REQUEST_IDENTITIES], wait)?;
         read_keys(&answer).ok_or_else(|| self.unavailable("the answer is not a list of keys"))
     }
 
     /// Есть ли у агента этот ключ: ошибка, если нет.
-    pub(crate) fn ensure_key(&self, blob: &[u8], wait: Wait<'_>) -> Result<(), AgentFailure> {
+    pub(crate) fn ensure_key(&self, blob: &[u8], wait: &Wait) -> Result<(), AgentFailure> {
         self.keys(wait)?
             .iter()
             .any(|key| key.blob == blob)
@@ -131,7 +171,7 @@ impl Agent {
         blob: &[u8],
         data: &[u8],
         flags: u32,
-        wait: Wait<'_>,
+        wait: &Wait,
     ) -> Result<Signature, AgentFailure> {
         let mut request = vec![SIGN_REQUEST];
         put(&mut request, blob);
@@ -154,7 +194,7 @@ impl Agent {
     /// Один вопрос и один ответ. Обмен идёт в отдельном потоке: у именованного
     /// канала Windows срока чтения нет, и ждать на нём самом было бы нельзя.
     /// Брошенный поток закрывает соединение и заканчивается сам.
-    fn ask(&self, request: Vec<u8>, wait: Wait<'_>) -> Result<Vec<u8>, AgentFailure> {
+    fn ask(&self, request: Vec<u8>, wait: &Wait) -> Result<Vec<u8>, AgentFailure> {
         let abandoned = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
         let address = self.address.clone();
@@ -173,10 +213,7 @@ impl Agent {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if wait
-                .cancellation
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
+            if wait.cancellation.is_requested() {
                 break AgentFailure::Cancelled;
             }
             if started.elapsed() >= wait.limit {
@@ -390,7 +427,7 @@ pub(crate) fn describe(line: &str) -> String {
 pub(crate) fn list(path: Option<&str>, known: Option<&str>) -> AgentKeys {
     let agent = Agent::at(path);
     let address = agent.as_ref().ok().map(Agent::address);
-    let found = agent.and_then(|agent| agent.keys(Wait::for_at_most(LIST_WAIT)));
+    let found = agent.and_then(|agent| agent.keys(&Wait::for_at_most(LIST_WAIT)));
     let (state, detail, keys) = match found {
         Ok(keys) => (AgentState::Listed, String::new(), keys),
         Err(AgentFailure::NoAddress) => (AgentState::NoAddress, String::new(), Vec::new()),
@@ -535,14 +572,14 @@ pub(crate) mod tests {
     }
 
     /// Недолгое ожидание для тестов.
-    fn shortly() -> Wait<'static> {
+    fn shortly() -> Wait {
         Wait::for_at_most(Duration::from_millis(500))
     }
 
     /// Ключи, которые видны у агента с таким ответом на любую просьбу.
     fn keys_of(reply: Vec<u8>) -> Result<Vec<AgentKey>, AgentFailure> {
         let fake = FakeAgent::new(move |_| Some(reply.clone()));
-        Agent::at(Some(&fake.path())).unwrap().keys(shortly())
+        Agent::at(Some(&fake.path())).unwrap().keys(&shortly())
     }
 
     #[test]
@@ -582,7 +619,7 @@ pub(crate) mod tests {
     #[test]
     fn a_missing_agent_names_its_address() {
         let agent = Agent::at(Some("/nonexistent/agent")).unwrap();
-        let AgentFailure::Unavailable(detail) = agent.keys(shortly()).unwrap_err() else {
+        let AgentFailure::Unavailable(detail) = agent.keys(&shortly()).unwrap_err() else {
             panic!("the agent does not exist");
         };
         assert!(detail.starts_with("/nonexistent/agent: "), "{detail}");
@@ -594,7 +631,7 @@ pub(crate) mod tests {
         let agent = Agent::at(Some(&fake.path())).unwrap();
         let started = Instant::now();
         assert_eq!(
-            agent.sign(&blob("ssh-rsa"), b"data", 0, shortly()),
+            agent.sign(&blob("ssh-rsa"), b"data", 0, &shortly()),
             Err(AgentFailure::Silent(Duration::from_millis(500)))
         );
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -604,19 +641,19 @@ pub(crate) mod tests {
     fn waiting_ends_when_the_operation_is_cancelled() {
         let fake = FakeAgent::with_key(&blob("ssh-rsa"), None);
         let agent = Agent::at(Some(&fake.path())).unwrap();
-        let token = Arc::new(AtomicBool::new(false));
-        let flag = token.clone();
+        let cancellation = Cancellation::default();
+        let asked = cancellation.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(300));
-            flag.store(true, Ordering::Relaxed);
+            asked.request();
         });
         let started = Instant::now();
         let wait = Wait {
             limit: Duration::from_secs(30),
-            cancellation: Some(&token),
+            cancellation,
         };
         assert_eq!(
-            agent.sign(&blob("ssh-rsa"), b"data", 0, wait),
+            agent.sign(&blob("ssh-rsa"), b"data", 0, &wait),
             Err(AgentFailure::Cancelled)
         );
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -632,7 +669,7 @@ pub(crate) mod tests {
             let fake = FakeAgent::with_key(&blob("ssh-rsa"), Some(reply));
             let agent = Agent::at(Some(&fake.path())).unwrap();
             let Err(AgentFailure::Refused(detail)) =
-                agent.sign(&blob("ssh-rsa"), b"data", 0, shortly())
+                agent.sign(&blob("ssh-rsa"), b"data", 0, &shortly())
             else {
                 panic!("nothing was signed");
             };
@@ -647,9 +684,9 @@ pub(crate) mod tests {
     fn a_key_is_found_by_its_data() {
         let fake = FakeAgent::with_key(&blob("ssh-rsa"), None);
         let agent = Agent::at(Some(&fake.path())).unwrap();
-        assert_eq!(agent.ensure_key(&blob("ssh-rsa"), shortly()), Ok(()));
+        assert_eq!(agent.ensure_key(&blob("ssh-rsa"), &shortly()), Ok(()));
         assert_eq!(
-            agent.ensure_key(&blob("ssh-ed25519"), shortly()),
+            agent.ensure_key(&blob("ssh-ed25519"), &shortly()),
             Err(AgentFailure::KeyMissing)
         );
     }

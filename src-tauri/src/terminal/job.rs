@@ -4,16 +4,15 @@
 //! скрипта по процессу sshd (`scripts/terminal_job.sh`).
 
 use crate::long_session::{asks_to_wait, io_asks_to_wait, read_ready, POLL_INTERVAL};
-use crate::models::TerminalJob;
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::ssh::SshClient;
+use crate::ssh::POSIX_SHELL;
+use crate::terminal::TerminalJob;
 use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Скрипт; его же проверяют сценарии в `scripts/access/`.
 const SCRIPT: &str = include_str!("../scripts/terminal_job.sh");
-/// Чем он выполняется.
-const SHELL: &str = "env LC_ALL=C sh -s";
 /// Срок всего ответа: всё это время терминал не читается.
 const PATIENCE: Duration = Duration::from_millis(1500);
 /// Предел ответа: в нём одна строка.
@@ -26,7 +25,7 @@ fn parse(output: &str) -> TerminalJob {
     match word {
         "idle" => TerminalJob::Idle,
         "running" => {
-            let name = sanitize_remote_message(name.trim());
+            let name = name.trim().to_string();
             TerminalJob::Running {
                 name: (!name.is_empty()).then_some(name),
             }
@@ -59,7 +58,7 @@ pub(super) fn read(client: &mut SshClient) -> TerminalJob {
 fn ask(client: &mut SshClient, until: Instant) -> Option<String> {
     let session = client.session_mut();
     let mut channel = retry(until, || session.channel_session())?;
-    retry(until, || channel.exec(SHELL))?;
+    retry(until, || channel.exec(POSIX_SHELL))?;
     let mut rest = SCRIPT.as_bytes();
     while !rest.is_empty() {
         match channel.write(rest) {

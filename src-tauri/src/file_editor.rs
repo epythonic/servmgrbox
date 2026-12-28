@@ -7,14 +7,69 @@
 //! Сама запись идёт через `remote_write`.
 
 use crate::file_failure::{FileFailure, FileReason};
-use crate::models::{LineEnding, RemoteFileContent, RemoteWriteResult};
+use crate::remote_write::WriteRefusal;
 use crate::remote_write::{
     read_remote_bytes, replace_file, sha256_hex, Expected, Links, NewFileMode, ReplaceOutcome,
     SshRemote, Verify,
 };
+use crate::server_call::ServerCall;
 use crate::server_path::ServerPath;
-use crate::ssh::{ensure_not_cancelled, with_client, OPERATION_CANCELLED};
-use crate::storage::Store;
+use crate::ssh::with_client;
+use crate::AppError;
+use serde::{Deserialize, Serialize};
+
+/// Как заканчиваются строки в файле, открытом в редакторе. Сам редактор
+/// всегда видит LF; это значение говорит, что записать обратно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+/// Файл с сервера, открытый для правки. `sha256` обозначает прочитанную
+/// версию и возвращается при сохранении.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileContent {
+    pub content: String,
+    pub sha256: String,
+    pub line_ending: LineEnding,
+}
+
+/// Что произошло с файлом, который приложение пыталось записать. Передаётся
+/// данными, а не строкой ошибки, чтобы текст с сервера не мог это изобразить.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteWriteResult {
+    Saved {
+        sha256: String,
+        in_place: bool,
+    },
+    /// Файл изменился на сервере; `current` — его нынешняя сумма или `None`,
+    /// если файл удалён. Ничего не записано.
+    Changed {
+        current: Option<String>,
+    },
+    /// Ничего не записано. `message` — объяснение скрипта записи как есть.
+    Refused {
+        reason: WriteRefusal,
+        message: String,
+    },
+    Restored {
+        backup: String,
+    },
+    Damaged {
+        backup: String,
+    },
+    Unknown {
+        message: String,
+    },
+}
 
 /// Предел размера файла для редактора: он целиком держится в памяти и в окне.
 const EDITOR_LIMIT_BYTES: usize = 5 * 1024 * 1024;
@@ -63,46 +118,40 @@ fn is_sha256(value: &str) -> bool {
 
 /// Отказ в чтении файла для редактора. Отмена остаётся отменой: её ждёт
 /// очередь операций.
-fn editor_read_failure(error: String, path: &ServerPath) -> String {
+fn editor_read_failure(error: AppError, path: &ServerPath) -> AppError {
     match FileFailure::from_error(error, path) {
-        failure if failure.reason == FileReason::Cancelled => OPERATION_CANCELLED.to_string(),
-        failure => failure.into_error(),
+        failure if failure.reason == FileReason::Cancelled => AppError::CANCELLED,
+        failure => failure.into(),
     }
 }
 
 /// Открывает файл для редактора: текст, контрольная сумма прочитанных байтов
 /// и вид концов строк. Файл, который нельзя сохранить без потерь, не
 /// открывается, и ошибка объясняет почему.
-pub fn read_file(
-    store: &Store,
-    server_id: &str,
-    path: &str,
-    operation_id: Option<&str>,
-) -> Result<RemoteFileContent, String> {
+pub fn read_file(call: &ServerCall, path: &str) -> Result<RemoteFileContent, AppError> {
     let path = ServerPath::parse(path)?;
-    with_client(store, server_id, operation_id, |client, _| {
-        client.check_cancelled()?;
+    with_client(call, |client, _| {
         let cancellation = client.cancellation_token();
         let sftp = client.sftp()?;
         // Размер узнаётся до чтения: причину «слишком велик» называет число,
         // а не текст ошибки.
         let stat = sftp
             .stat(&path)
-            .map_err(|error| FileFailure::from_sftp(&error, &path).into_error())?;
+            .map_err(|error| AppError::from(FileFailure::from_sftp(&error, &path)))?;
         if stat
             .size
             .is_some_and(|size| size > EDITOR_LIMIT_BYTES as u64)
         {
-            return Err(FileFailure::new(FileReason::TooLarge, &path).into_error());
+            return Err(FileFailure::new(FileReason::TooLarge, &path).into());
         }
         // Пробное открытие: только ответ на него несёт код причины «нет прав»,
         // общая функция чтения возвращает ошибку уже текстом.
         sftp.open(&path)
-            .map_err(|error| FileFailure::from_sftp(&error, &path).into_error())?;
-        let bytes = read_remote_bytes(&sftp, &path, EDITOR_LIMIT_BYTES, cancellation.as_ref())
+            .map_err(|error| AppError::from(FileFailure::from_sftp(&error, &path)))?;
+        let bytes = read_remote_bytes(&sftp, &path, EDITOR_LIMIT_BYTES, &cancellation)
             .map_err(|error| editor_read_failure(error, &path))?;
         let (content, line_ending) =
-            decode_text(&bytes).map_err(|reason| FileFailure::new(reason, &path).into_error())?;
+            decode_text(&bytes).map_err(|reason| FileFailure::new(reason, &path))?;
         Ok(RemoteFileContent {
             content,
             sha256: sha256_hex(&bytes),
@@ -120,26 +169,24 @@ pub fn read_file(
 /// Исход возвращается значением, а не ошибкой: текст сервера не может выдать
 /// себя за конфликт или успех.
 pub fn write_file(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     path: &str,
     content: &str,
     line_ending: LineEnding,
     expected_sha256: Option<&str>,
-    operation_id: Option<&str>,
-) -> Result<RemoteWriteResult, String> {
+) -> Result<RemoteWriteResult, AppError> {
     let bytes = encode_text(content, line_ending);
     if bytes.len() > EDITOR_LIMIT_BYTES {
-        return Err(FileFailure::new(FileReason::TooLarge, &ServerPath::new(path)).into_error());
+        return Err(FileFailure::new(FileReason::TooLarge, &ServerPath::new(path)).into());
     }
     let expected = match expected_sha256 {
         Some(sum) if is_sha256(sum) => Expected::Sha256(sum.to_ascii_lowercase()),
-        Some(_) => return Err("Reopen the file before saving it".to_string()),
+        Some(_) => return Err("Reopen the file before saving it".into()),
         None => Expected::Absent,
     };
     let sum = sha256_hex(&bytes);
     let path = ServerPath::parse(path)?;
-    with_client(store, server_id, operation_id, |client, _| {
+    with_client(call, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
         let outcome = replace_file(
@@ -150,7 +197,7 @@ pub fn write_file(
             Links::Follow,
             &mut |writer| {
                 for chunk in bytes.chunks(128 * 1024) {
-                    ensure_not_cancelled(cancellation.as_ref())?;
+                    cancellation.check()?;
                     writer
                         .write_all(chunk)
                         .map_err(|error| format!("Could not upload {}: {error}", path))?;
@@ -167,12 +214,8 @@ pub fn write_file(
             ReplaceOutcome::Exists => {
                 // Когда редактор смотрел в прошлый раз, файл был удалён, а
                 // теперь появился снова. Сообщаем, что в нём сейчас.
-                let current = read_remote_bytes(
-                    remote.sftp(),
-                    &path,
-                    REAPPEARED_LIMIT_BYTES,
-                    cancellation.as_ref(),
-                )?;
+                let current =
+                    read_remote_bytes(remote.sftp(), &path, REAPPEARED_LIMIT_BYTES, &cancellation)?;
                 RemoteWriteResult::Changed {
                     current: Some(sha256_hex(&current)),
                 }
@@ -276,6 +319,7 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::remote_write::live_tests::{connect, get, put, workspace};
 
     /// На сервере: редактор сохраняет CRLF и пустую первую строку.
@@ -336,8 +380,12 @@ mod live_tests {
         let id = live.trusted_server(2221).id;
         let user = live.trusted_server_as(2221, "cshuser").id;
         let reason = |server: &str, name: &str| {
-            let error = read_file(&live.store, server, &format!("{dir}/{name}"), None).unwrap_err();
-            FileFailure::parse(&error)
+            let error = read_file(
+                &ServerCall::new(&live.store, server),
+                &format!("{dir}/{name}"),
+            )
+            .unwrap_err();
+            FileFailure::of(&error)
                 .unwrap_or_else(|| panic!("no reason in {error}"))
                 .reason
         };
@@ -347,7 +395,7 @@ mod live_tests {
         assert_eq!(reason(&id, "big"), FileReason::TooLarge);
         assert_eq!(reason(&id, "gone"), FileReason::NotFound);
         assert_eq!(reason(&user, "secret"), FileReason::PermissionDenied);
-        let fine = read_file(&live.store, &id, &format!("{dir}/fine"), None).unwrap();
+        let fine = read_file(&ServerCall::new(&live.store, &id), &format!("{dir}/fine")).unwrap();
         assert_eq!(fine.content, "ok\n");
     }
 }

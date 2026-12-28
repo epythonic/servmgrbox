@@ -2,16 +2,19 @@
 //! запуск описаны в `remote_write::live_tests`.
 
 use super::*;
-use crate::models::PowerKind;
+use crate::app_error::Refusal;
+use crate::power::PowerKind;
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{
     cancel_in_the_middle, fw_server, logind_server, systemd_server, Live,
 };
+use crate::AppError;
 
 /// Причина отказа.
-fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> PowerReason {
+fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> PowerReason {
     let error = result.unwrap_err();
-    PowerFailure::parse(&error)
+    PowerFailure::of(&error)
         .unwrap_or_else(|| panic!("not a refusal: {error}"))
         .reason
 }
@@ -27,7 +30,10 @@ fn asked(kind: PowerKind, minutes: Option<u32>) -> PowerRequest {
 
 /// Выполняет команду от root и возвращает её вывод.
 fn sh(live: &Live, id: &str, command: &str) -> String {
-    with_client(&live.store, id, None, |client, _| client.exec_ok(command)).unwrap()
+    with_client(&ServerCall::new(&live.store, id), |client, _| {
+        client.exec_ok(command)
+    })
+    .unwrap()
 }
 
 /// План из состояния.
@@ -46,14 +52,15 @@ fn live_a_plan_is_kept_by_the_server_and_cancelled_as_shown() {
     let Some((live, id, _turn)) = logind_server() else {
         return;
     };
-    let before = state(&live.store, &id, None).unwrap();
+    let call = &ServerCall::new(&live.store, &id);
+    let before = state(call).unwrap();
     assert!(before.keeps_time, "{before:?}");
     assert_eq!(before.plan, PlanReading::Nothing);
     assert_eq!(before.access_unit.as_deref(), Some("ssh.service"));
     assert_eq!(before.autostart, AccessAutostart::Yes);
     assert!(before.people.is_some());
 
-    let outcome = change(&live.store, &id, &asked(PowerKind::Reboot, Some(10)), None).unwrap();
+    let outcome = change(call, &asked(PowerKind::Reboot, Some(10))).unwrap();
     let PowerOutcome::Planned { state: planned } = outcome else {
         panic!("{outcome:?}");
     };
@@ -65,37 +72,28 @@ fn live_a_plan_is_kept_by_the_server_and_cancelled_as_shown() {
     assert!(!planned.login_closed);
 
     let plain = live.trusted_server_as(2228, "plain").id;
-    let seen = state(&live.store, &plain, None).unwrap();
+    let seen = state(&ServerCall::new(&live.store, &plain)).unwrap();
     assert_eq!(plan_of(&seen), &plan);
     assert_eq!(
-        reason(cancel(&live.store, &plain, &plan, None)),
+        reason(cancel(&ServerCall::new(&live.store, &plain), &plan)),
         PowerReason::NeedsRoot
     );
     for request in [
         asked(PowerKind::PowerOff, Some(20)),
         asked(PowerKind::Reboot, None),
     ] {
-        assert_eq!(
-            reason(change(&live.store, &id, &request, None)),
-            PowerReason::Occupied
-        );
+        assert_eq!(reason(change(call, &request)), PowerReason::Occupied);
     }
     let other = PowerPlan {
         at_micros: plan.at_micros + 1,
         ..plan.clone()
     };
-    assert_eq!(
-        reason(cancel(&live.store, &id, &other, None)),
-        PowerReason::Changed
-    );
+    assert_eq!(reason(cancel(call, &other)), PowerReason::Changed);
     // Через sudo отмена идёт так же.
     let admin = live.trusted_server_as(2228, "fwadmin").id;
-    let after = cancel(&live.store, &admin, &plan, None).unwrap();
+    let after = cancel(&ServerCall::new(&live.store, &admin), &plan).unwrap();
     assert_eq!(after.plan, PlanReading::Nothing);
-    assert_eq!(
-        reason(cancel(&live.store, &id, &plan, None)),
-        PowerReason::Changed
-    );
+    assert_eq!(reason(cancel(call, &plan)), PowerReason::Changed);
 }
 
 /// Без согласия сломанные настройки SSH и выключенный автозапуск — отказ, и на
@@ -109,8 +107,9 @@ fn live_a_risk_for_the_access_needs_consent() {
     let request = asked(PowerKind::Reboot, Some(10));
     let broken = "/etc/ssh/sshd_config.d/zz-broken.conf";
     sh(&live, &id, &format!("echo 'Nonsense yes' > {broken}"));
-    let told = forecast(&live.store, &id, None);
-    let refused = change(&live.store, &id, &request, None);
+    let call = &ServerCall::new(&live.store, &id);
+    let told = forecast(call);
+    let refused = change(call, &request);
     sh(&live, &id, &format!("rm {broken}"));
     let told = told.unwrap();
     assert!(
@@ -120,16 +119,14 @@ fn live_a_risk_for_the_access_needs_consent() {
     assert_eq!(reason(refused), PowerReason::AccessAtRisk);
 
     sh(&live, &id, "systemctl disable ssh.service 2>&1");
-    let told = forecast(&live.store, &id, None);
-    let refused = change(&live.store, &id, &request, None);
+    let told = forecast(call);
+    let refused = change(call, &request);
     let agreed = change(
-        &live.store,
-        &id,
+        call,
         &PowerRequest {
             access_loss_accepted: true,
             ..request.clone()
         },
-        None,
     );
     sh(&live, &id, "systemctl enable ssh.service 2>&1");
     let told = told.unwrap();
@@ -139,26 +136,18 @@ fn live_a_risk_for_the_access_needs_consent() {
     let PowerOutcome::Planned { state: planned } = agreed.unwrap() else {
         panic!("the agreed reboot was not planned");
     };
-    cancel(&live.store, &id, plan_of(&planned), None).unwrap();
+    cancel(call, plan_of(&planned)).unwrap();
 
     let plain = live.trusted_server_as(2228, "plain").id;
     assert_eq!(
-        reason(forecast(&live.store, &plain, None)),
+        reason(forecast(&ServerCall::new(&live.store, &plain))),
         PowerReason::NeedsRoot
     );
     assert_eq!(
-        reason(change(
-            &live.store,
-            &id,
-            &asked(PowerKind::Reboot, Some(9)),
-            None
-        )),
+        reason(change(call, &asked(PowerKind::Reboot, Some(9)))),
         PowerReason::BadDelay
     );
-    assert_eq!(
-        state(&live.store, &id, None).unwrap().plan,
-        PlanReading::Nothing
-    );
+    assert_eq!(state(call).unwrap().plan, PlanReading::Nothing);
 }
 
 /// Программа, которая просит не выключать сервер, и занятый менеджер пакетов
@@ -174,8 +163,11 @@ fn live_the_work_of_others_is_named() {
         &id,
         "systemd-run -q --unit sbx-holder systemd-inhibit --what=shutdown --who='my \"backup\"' --why='two words' --mode=block sleep 60; systemd-run -q --unit sbx-lock perl -e 'use Fcntl \":flock\"; open F, \">\", \"/var/lib/dpkg/lock-frontend\"; flock F, LOCK_EX or die; sleep 60'; sleep 1",
     );
-    let seen = state(&live.store, &id, None);
-    let refused = change(&live.store, &id, &asked(PowerKind::Reboot, Some(10)), None);
+    let seen = state(&ServerCall::new(&live.store, &id));
+    let refused = change(
+        &ServerCall::new(&live.store, &id),
+        &asked(PowerKind::Reboot, Some(10)),
+    );
     sh(&live, &id, "systemctl stop sbx-holder sbx-lock");
     let seen = seen.unwrap();
     assert_eq!(seen.holders.len(), 1, "{seen:?}");
@@ -192,22 +184,23 @@ fn live_a_reboot_is_known_by_the_sign_of_the_boot() {
     let Some((live, id, _turn)) = logind_server() else {
         return;
     };
-    let before = state(&live.store, &id, None).unwrap().boot;
-    assert_eq!(probe(&live.store, &id, None).unwrap(), before);
+    let call = &ServerCall::new(&live.store, &id);
+    let before = state(call).unwrap().boot;
+    assert_eq!(probe(call).unwrap(), before);
     assert_eq!(
-        change(&live.store, &id, &asked(PowerKind::Reboot, None), None).unwrap(),
+        change(call, &asked(PowerKind::Reboot, None)).unwrap(),
         PowerOutcome::Started
     );
     let since = Instant::now();
     let after = loop {
         assert!(since.elapsed() < Duration::from_secs(60), "no return");
-        match probe(&live.store, &id, None) {
+        match probe(call) {
             Ok(sign) if sign != before => break sign,
             _ => std::thread::sleep(Duration::from_secs(1)),
         }
     };
     assert_ne!(after.init_started, before.init_started);
-    let state = state(&live.store, &id, None).unwrap();
+    let state = state(call).unwrap();
     assert_eq!((state.boot, state.plan), (after, PlanReading::Nothing));
 }
 
@@ -217,19 +210,20 @@ fn live_a_reboot_is_known_by_the_sign_of_the_boot() {
 #[ignore = "needs the SSH test servers"]
 fn live_without_logind_there_is_no_delay() {
     let check = |live: &Live, id: &str| {
-        let before = state(&live.store, id, None).unwrap();
+        let before = state(&ServerCall::new(&live.store, id)).unwrap();
         assert!(!before.keeps_time);
         assert_eq!(before.plan, PlanReading::Unknown);
         assert_eq!(
             reason(change(
-                &live.store,
-                id,
-                &asked(PowerKind::Reboot, Some(10)),
-                None
+                &ServerCall::new(&live.store, id),
+                &asked(PowerKind::Reboot, Some(10))
             )),
             PowerReason::NoTimer
         );
-        assert_eq!(state(&live.store, id, None).unwrap().boot, before.boot);
+        assert_eq!(
+            state(&ServerCall::new(&live.store, id)).unwrap().boot,
+            before.boot
+        );
     };
     {
         let (debian, id, _turn) = systemd_server();
@@ -239,7 +233,7 @@ fn live_without_logind_there_is_no_delay() {
     let _turn = firewall_server_turn();
     let (alpine, id) = fw_server();
     check(&alpine, &id);
-    let told = forecast(&alpine.store, &id, None).unwrap();
+    let told = forecast(&ServerCall::new(&alpine.store, &id)).unwrap();
     assert_eq!(told.config, SshConfigVerdict::Valid);
     assert_eq!(told.autostart, AccessAutostart::Unknown);
 }
@@ -263,7 +257,10 @@ fn live_a_late_cancellation_does_not_hide_the_change() {
     };
     let cancelling = middle("*ScheduleShutdown*", "live-plan-late");
     let request = asked(PowerKind::Reboot, Some(10));
-    let outcome = change(&live.store, &id, &request, Some("live-plan-late"));
+    let outcome = change(
+        &ServerCall::new(&live.store, &id).within("live-plan-late"),
+        &request,
+    );
     cancelling.join().unwrap();
     let Ok(PowerOutcome::Planned { state: planned }) = outcome else {
         panic!("{outcome:?}");
@@ -271,10 +268,8 @@ fn live_a_late_cancellation_does_not_hide_the_change() {
 
     let cancelling = middle("*CancelScheduledShutdown*", "live-unplan-late");
     let after = cancel(
-        &live.store,
-        &id,
+        &ServerCall::new(&live.store, &id).within("live-unplan-late"),
         plan_of(&planned),
-        Some("live-unplan-late"),
     );
     cancelling.join().unwrap();
     assert_eq!(after.unwrap().plan, PlanReading::Nothing);

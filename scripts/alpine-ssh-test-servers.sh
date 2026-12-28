@@ -13,8 +13,8 @@
 #   ./scripts/alpine-ssh-test-servers.sh start         # запустить остановленные
 #   ./scripts/alpine-ssh-test-servers.sh down          # остановить и удалить
 #   ./scripts/alpine-ssh-test-servers.sh status        # состояние и порты
-#   ./scripts/alpine-ssh-test-servers.sh test          # войти на первые три и выполнить команду
-#   ./scripts/alpine-ssh-test-servers.sh logs N        # журнал sshd сервера N (1, 2 или 3)
+#   ./scripts/alpine-ssh-test-servers.sh test          # войти на каждый созданный сервер
+#   ./scripts/alpine-ssh-test-servers.sh logs ИМЯ      # последние строки журнала сервера
 #   ./scripts/alpine-ssh-test-servers.sh help          # эта справка
 #
 # Серверы:
@@ -56,23 +56,59 @@
 set -euo pipefail
 
 PASSWORD="servmgrbox123"
-IMAGES=("alpine:latest" "alpine:latest" "alpine:latest")
-PORTS=(2221 2222 2223)
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SERVERS="sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 sbx-alpine-fw sbx-debian-systemd sbx-docker sbx-debian-firewalld sbx-debian-logind"
 
-name() { echo "sbx-alpine-$1"; }
+# port_of ИМЯ: порт сервера на этом компьютере. Их же знают живые тесты.
+port_of() {
+  case "$1" in
+    sbx-alpine-1) echo 2221 ;;
+    sbx-alpine-2) echo 2222 ;;
+    sbx-alpine-3) echo 2223 ;;
+    sbx-alpine-fw) echo 2224 ;;
+    sbx-debian-systemd) echo 2225 ;;
+    sbx-docker) echo 2226 ;;
+    sbx-debian-firewalld) echo 2227 ;;
+    sbx-debian-logind) echo 2228 ;;
+    *) echo "There is no test server called \"$1\". Known: $SERVERS" >&2; return 1 ;;
+  esac
+}
 
-# Настройка контейнера: ставит sshd, задаёт пароль root, разрешает вход по паролю
-# и создаёт ключи. Добавляет cshuser с оболочкой tcsh: приложение
-# должно работать и там, где оболочка не понимает POSIX sh. busybox-suid даёт
-# обычным пользователям `crontab`, как на настоящем сервере.
+# launch ИМЯ АРГУМЕНТ...: создаёт контейнер заново. Остальное — аргументы
+# `docker run`, образ и команда. Вместе с прежним контейнером уходит и его
+# безымянный том: у сервера с Docker в нём лежат образы.
+launch() {
+  local name="$1"
+  shift
+  docker rm -f -v "$name" >/dev/null 2>&1 || true
+  docker run -d --name "$name" -p "127.0.0.1:$(port_of "$name"):22" "$@" >/dev/null
+}
+
+# started ИМЯ [ЧТО УМЕЕТ]: сообщает о созданном сервере.
+started() { echo "  [ok] $1  →  localhost:$(port_of "$1")${2:+  ($2)}"; }
+
+# await СЕКУНДЫ КОМАНДА...: повторяет команду раз в секунду, пока она не удастся.
+# Код 1 — не удалась за всё время.
+await() {
+  local left="$1"
+  shift
+  until "$@" >/dev/null 2>&1; do
+    left=$((left - 1))
+    [ "$left" -gt 0 ] || return 1
+    sleep 1
+  done
+}
+
+# Настройка контейнера: sshd с входом по паролю для root и ключи хоста. Своё
+# значение ставится в начало файла: sshd берёт первое. Ещё cshuser с оболочкой
+# tcsh: приложение должно работать и там, где оболочка не понимает POSIX sh.
+# busybox-suid даёт обычным пользователям `crontab`, как на настоящем сервере.
 setup_cmd() {
   cat <<EOF
 apk add --no-cache openssh-server tcsh busybox-suid &&
-echo 'root:${PASSWORD}' | chpasswd &&
 adduser -D -s /bin/tcsh cshuser &&
-echo 'cshuser:${PASSWORD}' | chpasswd &&
-sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config &&
-sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config &&
+printf 'root:%s\\ncshuser:%s\\n' '${PASSWORD}' '${PASSWORD}' | chpasswd &&
+sed -i -e '1i PasswordAuthentication yes' -e '1i PermitRootLogin yes' /etc/ssh/sshd_config &&
 ssh-keygen -A
 EOF
 }
@@ -84,18 +120,15 @@ server_cmd() {
   printf '[ -e /ready ] || { %s\ntouch /ready; } && exec /usr/sbin/sshd -D -e' "$1 &&"
 }
 
-up_one() {
-  local i="$1"
-  docker rm -f "$(name "$i")" >/dev/null 2>&1 || true
-  docker run -d --name "$(name "$i")" -p "127.0.0.1:${PORTS[$((i-1))]}:22" \
-    "${IMAGES[$((i-1))]}" /bin/sh -c "$(server_cmd "$(setup_cmd)")" >/dev/null
-  echo "  [ok] $(name "$i")  →  localhost:${PORTS[$((i-1))]}"
+# up_alpine НОМЕР: один из трёх обычных серверов.
+up_alpine() {
+  local name="sbx-alpine-$1"
+  launch "$name" alpine:latest /bin/sh -c "$(server_cmd "$(setup_cmd)")"
+  started "$name"
 }
 
 # Сервер с файрволом: та же настройка, UFW и право менять свой фильтр пакетов.
-FIREWALL_NAME="sbx-alpine-fw"
-FIREWALL_PORT=2224
-
+#
 # Кроме UFW здесь есть sudo и три пользователя, чтобы скрипты запускались как на
 # настоящем сервере: fwadmin пользуется sudo без пароля, fwpass — с паролем.
 # `use_pty` включён, потому что с ним sudo при выходе обрывает фоновые процессы,
@@ -130,199 +163,147 @@ EOF
 packages_setup_cmd() { echo "apk add --no-cache abuild && sh /make-apk-repo.sh"; }
 
 up_firewall() {
-  docker rm -f "$FIREWALL_NAME" >/dev/null 2>&1 || true
-  docker run -d --name "$FIREWALL_NAME" --cap-add NET_ADMIN -p "127.0.0.1:${FIREWALL_PORT}:22" \
-    -v "$(cd "$(dirname "$0")" && pwd)/packages/make-apk-repo.sh:/make-apk-repo.sh:ro" \
-    alpine:latest /bin/sh -c "$(server_cmd "$(firewall_setup_cmd) && $(setup_cmd) && $(packages_setup_cmd)")" >/dev/null
-  echo "  [ok] $FIREWALL_NAME  →  localhost:${FIREWALL_PORT}  (UFW, NET_ADMIN)"
+  launch sbx-alpine-fw --cap-add NET_ADMIN \
+    -v "$HERE/packages/make-apk-repo.sh:/make-apk-repo.sh:ro" \
+    alpine:latest /bin/sh -c "$(server_cmd "$(firewall_setup_cmd) && $(setup_cmd) && $(packages_setup_cmd)")"
+  started sbx-alpine-fw "UFW, NET_ADMIN"
 }
 
-# Сервер с systemd. Образ собирается каждый раз, но Docker хранит слои, поэтому
-# без изменений в описании это занимает около секунды.
-SYSTEMD_NAME="sbx-debian-systemd"
-SYSTEMD_PORT=2225
-SYSTEMD_IMAGE="servmgrbox-test-systemd"
+# up_debian ВИД ПАПКА УМЕЕТ ТЕРЯЕТСЯ АРГУМЕНТ...: сервер с systemd. Образ
+# описан в debian-ВИД/Dockerfile и собирается из ПАПКИ. Собирается он каждый раз,
+# но Docker хранит слои, и без изменений это около секунды; в первый раз нужна
+# сеть. Не запустился — остальные серверы всё равно работают, а ТЕРЯЕТСЯ говорит,
+# каких тестов не будет.
+up_debian() {
+  local name="sbx-debian-$1" image="servmgrbox-test-$1" file="$HERE/debian-$1/Dockerfile"
+  local context="$2" features="$3" lost="$4"
+  shift 4
+  if docker build -q -t "$image" --build-arg "PASSWORD=${PASSWORD}" -f "$file" "$context" >/dev/null &&
+    launch "$name" --cap-add SYS_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
+      --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$@" "$image"; then
+    started "$name" "$features"
+  else
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    echo "  [--] $name did not start; this Docker may not know writable-cgroups." >&2
+    echo "       $lost" >&2
+  fi
+}
 
 up_systemd() {
-  docker rm -f "$SYSTEMD_NAME" >/dev/null 2>&1 || true
-  if docker build -q -t "$SYSTEMD_IMAGE" --build-arg "PASSWORD=${PASSWORD}" \
-      -f "$(dirname "$0")/debian-systemd/Dockerfile" "$(dirname "$0")" >/dev/null &&
-    docker run -d --name "$SYSTEMD_NAME" -p "127.0.0.1:${SYSTEMD_PORT}:22" \
-      --cap-add SYS_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
-      --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$SYSTEMD_IMAGE" >/dev/null; then
-    echo "  [ok] $SYSTEMD_NAME  →  localhost:${SYSTEMD_PORT}  (systemd, APT)"
-  else
-    docker rm -f "$SYSTEMD_NAME" >/dev/null 2>&1 || true
-    echo "  [--] $SYSTEMD_NAME did not start; this Docker may not know writable-cgroups." >&2
-    echo "       The live tests of services and packages will fail, the others will not." >&2
-  fi
+  up_debian systemd "$HERE" "systemd, APT" "The live tests of services and packages will fail."
 }
 
-# Сервер с firewalld. Ему нужен systemd, а правилам — право NET_ADMIN. Пакеты
-# ставятся при сборке образа, поэтому первый раз нужна сеть.
-FIREWALLD_NAME="sbx-debian-firewalld"
-FIREWALLD_PORT=2227
-FIREWALLD_IMAGE="servmgrbox-test-firewalld"
-
+# Правилам firewalld нужно право NET_ADMIN.
 up_firewalld() {
-  docker rm -f "$FIREWALLD_NAME" >/dev/null 2>&1 || true
-  if docker build -q -t "$FIREWALLD_IMAGE" --build-arg "PASSWORD=${PASSWORD}" \
-      "$(dirname "$0")/debian-firewalld" >/dev/null &&
-    docker run -d --name "$FIREWALLD_NAME" -p "127.0.0.1:${FIREWALLD_PORT}:22" \
-      --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
-      --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$FIREWALLD_IMAGE" >/dev/null; then
-    echo "  [ok] $FIREWALLD_NAME  →  localhost:${FIREWALLD_PORT}  (systemd, firewalld)"
-  else
-    docker rm -f "$FIREWALLD_NAME" >/dev/null 2>&1 || true
-    echo "  [--] $FIREWALLD_NAME did not start; this Docker may not know writable-cgroups." >&2
-    echo "       The live tests of firewalld will be skipped, the others will not." >&2
-  fi
+  up_debian firewalld "$HERE/debian-firewalld" "systemd, firewalld" \
+    "The live tests of firewalld will be skipped." --cap-add NET_ADMIN
 }
 
 # Сервер, который перезагружают тесты «Обслуживания». Для systemd в контейнере
 # перезагрузка и выключение — конец контейнера, и Docker запускает его снова.
-LOGIND_NAME="sbx-debian-logind"
-LOGIND_PORT=2228
-LOGIND_IMAGE="servmgrbox-test-logind"
-
 up_logind() {
-  docker rm -f "$LOGIND_NAME" >/dev/null 2>&1 || true
-  if docker build -q -t "$LOGIND_IMAGE" --build-arg "PASSWORD=${PASSWORD}" \
-      "$(dirname "$0")/debian-logind" >/dev/null &&
-    docker run -d --name "$LOGIND_NAME" --restart always -p "127.0.0.1:${LOGIND_PORT}:22" \
-      --cap-add SYS_ADMIN --security-opt writable-cgroups=true --cgroupns=private \
-      --tmpfs /run --tmpfs /run/lock --tmpfs /tmp "$LOGIND_IMAGE" >/dev/null; then
-    echo "  [ok] $LOGIND_NAME  →  localhost:${LOGIND_PORT}  (systemd, logind, can be rebooted)"
-  else
-    docker rm -f "$LOGIND_NAME" >/dev/null 2>&1 || true
-    echo "  [--] $LOGIND_NAME did not start; this Docker may not know writable-cgroups." >&2
-    echo "       The live tests of reboots will be skipped, the others will not." >&2
-  fi
+  up_debian logind "$HERE/debian-logind" "systemd, logind, can be rebooted" \
+    "The live tests of reboots will be skipped." --restart always
 }
 
 # Сервер с настоящим Docker. Образ alpine:3 копируется внутрь с этого
 # компьютера, чтобы тестам не нужна была сеть. TLS выключен: служба слушает только
 # свой сокет.
-DOCKER_NAME="sbx-docker"
-DOCKER_PORT=2226
-
 up_docker() {
-  docker rm -f -v "$DOCKER_NAME" >/dev/null 2>&1 || true
-  docker run -d --privileged --name "$DOCKER_NAME" -p "127.0.0.1:${DOCKER_PORT}:22" \
-    -e DOCKER_TLS_CERTDIR= --entrypoint /bin/sh docker:dind \
-    -c "[ -e /ready ] || { $(setup_cmd) && touch /ready; } || exit 1; rm -f /var/run/docker.pid; dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock >/var/log/dockerd.log 2>&1 & exec /usr/sbin/sshd -D -e" >/dev/null
-  local tries=0
-  until docker exec "$DOCKER_NAME" sh -c 'docker info && [ -e /ready ]' >/dev/null 2>&1; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge 60 ]; then
-      echo "  [--] $DOCKER_NAME did not start:" >&2
-      docker exec "$DOCKER_NAME" tail -5 /var/log/dockerd.log >&2 || docker logs --tail 5 "$DOCKER_NAME" >&2
-      return 1
-    fi
-    sleep 1
-  done
+  local name=sbx-docker
+  launch "$name" --privileged -e DOCKER_TLS_CERTDIR= --entrypoint /bin/sh docker:dind \
+    -c "[ -e /ready ] || { $(setup_cmd) && touch /ready; } || exit 1; rm -f /var/run/docker.pid; dockerd-entrypoint.sh dockerd --host=unix:///var/run/docker.sock >/var/log/dockerd.log 2>&1 & exec /usr/sbin/sshd -D -e"
+  if ! await 60 docker exec "$name" sh -c 'docker info && [ -e /ready ]'; then
+    echo "  [--] $name did not start:" >&2
+    docker exec "$name" tail -5 /var/log/dockerd.log >&2 || docker logs --tail 5 "$name" >&2
+    return 1
+  fi
   docker image inspect alpine:3 >/dev/null 2>&1 || docker pull -q alpine:3 >/dev/null
-  docker save alpine:3 | docker exec -i "$DOCKER_NAME" docker load >/dev/null
-  echo "  [ok] $DOCKER_NAME  →  localhost:${DOCKER_PORT}  (Docker, --privileged)"
+  docker save alpine:3 | docker exec -i "$name" docker load >/dev/null
+  started "$name" "Docker, --privileged"
 }
 
-cmd_up() {
-  command -v docker >/dev/null || { echo "ERROR: docker not found" >&2; exit 1; }
-  docker info >/dev/null 2>&1 || { echo "ERROR: docker daemon not running" >&2; exit 1; }
-
-  echo "Creating 3 Alpine SSH servers..."
-  for i in 1 2 3; do up_one "$i"; done
+up() {
+  docker info >/dev/null 2>&1 || { echo "Docker is not installed or not running." >&2; exit 1; }
+  echo "Creating the test servers..."
+  local number name
+  for number in 1 2 3; do up_alpine "$number"; done
   up_firewall
   up_systemd
   up_firewalld
   up_logind
-
-  echo "Waiting for sshd to come up..."
+  echo "Waiting for the servers to get ready..."
   # Дольше всех готовится сервер с файрволом: он ещё собирает пакеты.
-  local tries=0
-  until docker exec "$FIREWALL_NAME" test -e /ready >/dev/null 2>&1 || [ "$tries" -ge 90 ]; do
-    tries=$((tries + 1))
-    sleep 1
+  for name in sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 sbx-alpine-fw; do
+    await 90 docker exec "$name" test -e /ready || { echo "  [--] $name is not ready" >&2; exit 1; }
   done
-  sleep 3
-
-  if command -v sshpass >/dev/null; then
-    cmd_test
-  else
-    echo
-    echo "Containers are up. (sshpass not installed — skipping auto-verify."
-    echo " Install with 'brew install sshpass' or connect manually, see header.)"
-  fi
+  check_logins
 }
 
-# existing: те из серверов, которые созданы
+# existing: те из серверов, которые созданы.
 existing() {
-  local server
-  for server in sbx-alpine-1 sbx-alpine-2 sbx-alpine-3 "$FIREWALL_NAME" "$SYSTEMD_NAME" "$FIREWALLD_NAME" "$LOGIND_NAME" "$DOCKER_NAME"; do
-    if docker container inspect "$server" >/dev/null 2>&1; then echo "$server"; fi
+  local name
+  for name in $SERVERS; do
+    if docker container inspect "$name" >/dev/null 2>&1; then echo "$name"; fi
   done
 }
 
-# for_existing COMMAND...: выполнить команду docker над всеми созданными серверами
+# for_existing КОМАНДА...: выполняет команду docker над всеми созданными.
 for_existing() {
-  local servers
-  servers="$(existing)"
-  if [[ -z "$servers" ]]; then echo "There are no test servers."; return; fi
+  local names
+  names="$(existing)"
+  if [ -z "$names" ]; then echo "There are no test servers."; return; fi
   # shellcheck disable=SC2086
-  docker "$@" $servers
+  docker "$@" $names
 }
 
-# -v убирает и безымянный том сервера с Docker: в нём лежат его образы.
-cmd_down() { for_existing rm -f -v; }
-cmd_stop() { for_existing stop; }
-cmd_start() { for_existing start; }
-
-cmd_status() {
-  docker ps -a --filter "name=sbx-alpine" --filter "name=$SYSTEMD_NAME" --filter "name=$FIREWALLD_NAME" \
-    --filter "name=$LOGIND_NAME" --filter "name=$DOCKER_NAME" \
-    --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+# log_in ИМЯ: входит на сервер паролем. Настройки и ключи ssh этого компьютера не
+# участвуют: лишний ключ отнял бы попытку входа.
+log_in() {
+  sshpass -p "$PASSWORD" ssh -F /dev/null -p "$(port_of "$1")" \
+    -o ConnectTimeout=10 -o LogLevel=ERROR -o PreferredAuthentications=password \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@localhost true
 }
 
-cmd_test() {
-  local port user
-  for i in 1 2 3; do
-    port="${PORTS[$((i-1))]}"
-    echo "=== ssh localhost:${port} ==="
-    if command -v sshpass >/dev/null; then
-      sshpass -p "${PASSWORD}" ssh \
-        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o ConnectTimeout=10 -p "$port" root@localhost \
-        'echo "connected: user=$(whoami) host=$(hostname)"' 2>&1 | grep -v '^Warning:' || true
-    else
-      # Без sshpass пароль вводится вручную.
-      ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o ConnectTimeout=10 -p "$port" root@localhost \
-        'echo "connected: user=$(whoami) host=$(hostname)"' 2>&1 | grep -v '^Warning:' || true
+# check_logins: пускает ли каждый работающий сервер. Код 1 — кто-то не пустил.
+check_logins() {
+  local name failed=0
+  if ! command -v sshpass >/dev/null; then
+    echo "The logins were not checked: sshpass is not installed (brew install sshpass)."
+    return
+  fi
+  for name in $(existing); do
+    if [ "$(docker container inspect -f '{{.State.Running}}' "$name")" != true ]; then
+      echo "  [--] $name is stopped, its login was not checked"
+      continue
     fi
-    echo
+    # sshd мог ещё не открыть порт.
+    if await 15 log_in "$name"; then
+      echo "  [ok] logged in to $name"
+    else
+      echo "  [--] $name does not let root in" >&2
+      failed=1
+    fi
   done
+  return "$failed"
 }
 
-cmd_logs() {
-  local n="${1:-}"
-  [[ "$n" =~ ^[123]$ ]] || { echo "Usage: $0 logs [1|2|3]" >&2; exit 1; }
-  docker logs --tail 50 "$(name "$n")"
-}
+# show_help: пояснение в начале этого файла.
+show_help() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; }
 
-cmd="${1:-help}"
-case "$cmd" in
-  up)     cmd_up ;;
+case "${1:-help}" in
+  up) up ;;
   up-firewall) up_firewall ;;
   up-systemd) up_systemd ;;
   up-firewalld) up_firewalld ;;
   up-logind) up_logind ;;
   up-docker) up_docker ;;
-  down)   cmd_down ;;
-  stop)   cmd_stop ;;
-  start)  cmd_start ;;
-  status) cmd_status ;;
-  test)   cmd_test ;;
-  logs)   shift; cmd_logs "${1:-}" ;;
-  help|-h|--help) sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) echo "Unknown command: $cmd (see '$0 help')" >&2; exit 1 ;;
+  stop) for_existing stop ;;
+  start) for_existing start ;;
+  down) for_existing rm -f -v ;;
+  status) docker ps -a --filter name=sbx- --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' ;;
+  test) check_logins ;;
+  logs) port_of "${2:-}" >/dev/null && docker logs --tail 50 "$2" ;;
+  help | -h | --help) show_help ;;
+  *) echo "Unknown command: $1 (see '$0 help')" >&2; exit 1 ;;
 esac

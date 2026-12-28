@@ -8,10 +8,10 @@ use super::socks::{
     SOCKS_HANDSHAKE_TIMEOUT, SOCKS_SUCCEEDED,
 };
 use super::{connect, End, Listening, Reconnection, Shared, ACCEPT_PAUSE};
-use crate::models::TunnelKind;
-use crate::ssh::{ensure_login_secrets, SshClient};
+use crate::ssh::{ensure_login_secrets, Cancellation, SshClient};
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
+use crate::tunnels::TunnelKind;
 use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -212,7 +212,7 @@ fn serve_client(shared: &Shared, store: &Store, pool: &Arc<Pool>, mut socket: Tc
         let profile = store.get_server(&server_id)?;
         // При запертом хранилище войти нечем: незачем и беспокоить сервер.
         ensure_login_secrets(&profile, &store)?;
-        SshClient::connect_with_cancellation(&profile, None, &store)
+        SshClient::connect_with_cancellation(&profile, &Cancellation::default(), &store)
     });
     match opened {
         Opened::Channel(channel, seat) => {

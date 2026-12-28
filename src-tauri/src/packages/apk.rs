@@ -3,8 +3,8 @@
 
 use super::plan::Step;
 use super::read::Installed;
-use crate::models::{PackageDetails, PlannedPackage};
 use crate::package_upgrades::split_version;
+use crate::packages::{PackageDetails, PlannedPackage};
 
 /// Разбирает строку базы установленных: имя, архитектура, версия, знаки
 /// поломки, описание. `held` приходит отдельно.

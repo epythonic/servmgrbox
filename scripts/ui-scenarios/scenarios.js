@@ -897,7 +897,7 @@
     check("operations: the bar counts what runs and what waits", text('[data-shell="operation-summary"]') === "Running: 1, waiting: 4", text('[data-shell="operation-summary"]'));
     check("operations: every transfer is named after its file and its server", ["a.bin", "c.bin", "e.bin", "Test"].every((part) => listText().includes(part)), listText());
     const firstUpload = uploads().at(-1);
-    fake.emit("transfer-progress", { transferId: firstUpload.operationId, direction: "upload", path: "/local/a.bin", completedBytes: 512, totalBytes: 2048, completedFiles: 0, totalFiles: 1, done: false });
+    fake.emit("transfer-progress", { transferId: firstUpload.operationId, completedBytes: 512, totalBytes: 2048, completedFiles: 0, totalFiles: 1 });
     await pause(40);
     check("operations: the progress of a transfer is shown on its own row", rowOf("a.bin").textContent.includes("512 B of 2 KB") && !rowOf("b.bin").textContent.includes("512 B") && text(".operation-bar .detail").includes("25%"), rowOf("a.bin").textContent);
 
@@ -4833,7 +4833,7 @@
     // его нельзя, даже если он пришёл раньше ответа о том, что терминал открыт.
     server.next.start_terminal = async ({ request }) => {
       server.emit("terminal-output", { sessionId: request.sessionId, data: "[sudo] password for ops: ", size: 24 });
-      return { sessionId: request.sessionId };
+      return null;
     };
     await page.click(at("terminal"));
     await until(() => server.argsOf("start_terminal").length > 0, "the terminal");
@@ -5773,7 +5773,7 @@
     await calm();
     check("dock: the panel collapsed on one server is open on another", page.find(shell("dock")).offsetHeight > 0 && page.text(`${pane("terminal", "screen")}`) !== "" && page.text('[data-terminal="pane"]:not([style*="none"]) .where strong') === "Other", page.text('[data-terminal="pane"]:not([style*="none"]) .where'));
     // Высоту меняют на другом сервере: терминал первого узнаёт новый размер, когда его покажут.
-    const rowsOf = (sessionId) => server.argsOf("terminal_resize").map(({ request }) => request).filter((request) => request.sessionId === sessionId).at(-1)?.rows;
+    const rowsOf = (sessionId) => server.argsOf("terminal_resize").filter((args) => args.sessionId === sessionId).at(-1)?.size.rows;
     const rowsBefore = page.count(`${pane("terminal", "screen")} .xterm-rows > div`);
     for (let less = 0; less < 3; less += 1) await page.key(shell("dock-edge"), "ArrowDown");
     await pause(150);
@@ -5843,9 +5843,10 @@
     await until(() => server.argsOf("start_terminal").length === 4, "the new shell");
     await calm();
     check("dock: a new shell opens in the same tab under the old text", page.count(pane("terminal", "end")) === 0 && page.text(".xterm-rows").includes("first line") && titles() === "Terminal");
-    const sizes = server.argsOf("terminal_resize").map(({ request }) => request).filter(({ sessionId }) => sessionId === server.argsOf("start_terminal").at(-1).request.sessionId);
-    check("dock: the new shell learns the size the screen took after the notice was gone", sizes.at(-1)?.rows > server.argsOf("start_terminal").at(-1).request.rows, `${JSON.stringify(sizes)} after ${server.argsOf("start_terminal").at(-1).request.rows} rows`);
-    server.emit("terminal-output", { sessionId: server.argsOf("start_terminal").at(-1).request.sessionId, data: "$ fresh", size: 7 });
+    const fresh = server.argsOf("start_terminal").at(-1).request;
+    const sizes = server.argsOf("terminal_resize").filter(({ sessionId }) => sessionId === fresh.sessionId).map(({ size }) => size);
+    check("dock: the new shell learns the size the screen took after the notice was gone", sizes.at(-1)?.rows > fresh.size.rows, `${JSON.stringify(sizes)} after ${fresh.size.rows} rows`);
+    server.emit("terminal-output", { sessionId: fresh.sessionId, data: "$ fresh", size: 7 });
     await pause(100);
     const rows = [...page.find(".xterm-rows").children].map((row) => row.textContent.trimEnd()).filter(Boolean);
     check("dock: the new shell writes under the old text, not over it", rows.at(-1) === "$ fresh" && rows.at(-2) === "last words", rows.join(" | "));

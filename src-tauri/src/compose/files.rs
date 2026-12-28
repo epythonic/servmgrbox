@@ -1,10 +1,12 @@
 //! Файлы Compose на диске: проекты, которые, может быть, ещё не запускались.
 
+use crate::compose::{ComposeFolder, ComposeSearch};
 use crate::compose_target::DEFAULT_FILES;
-use crate::models::{ComposeFolder, ComposeSearch};
 use crate::script_output::{new_mark, sections};
+use crate::server_call::ServerCall;
 use crate::ssh::with_long_work_client;
-use crate::storage::Store;
+use crate::ssh::Limits;
+use crate::AppError;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -24,22 +26,17 @@ const SEARCH_IDLE: Duration = Duration::from_secs(80);
 ///
 /// Идёт по соединению для долгой работы: обход большой папки занимает десятки
 /// секунд, и состояние проектов не должно его ждать.
-pub fn find_files(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ComposeSearch, String> {
-    with_long_work_client(store, server_id, operation_id, |client, _| {
+pub fn find_files(call: &ServerCall) -> Result<ComposeSearch, AppError> {
+    with_long_work_client(call, |client, _| {
         let mark = new_mark();
-        let output = client.exec_posix_script_bounded_with_timeout(
+        let output = client.read_script(
             FILES_SCRIPT,
             &[
                 &mark,
                 &(FILE_LIMIT + 1).to_string(),
                 &SEARCH_SECONDS.to_string(),
             ],
-            FILES_LIMIT_BYTES,
-            SEARCH_IDLE,
+            Limits::of_output(FILES_LIMIT_BYTES).with_silence(SEARCH_IDLE),
         )?;
         let parts = sections(&output, &mark);
         let lines = |name| parts.get(name).cloned().unwrap_or_default();

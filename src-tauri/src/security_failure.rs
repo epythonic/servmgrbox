@@ -4,12 +4,11 @@
 //! по тексту программ сервера. Настройка, которая записана, но не подействовала, —
 //! не отказ, а исход (`models::AutoUpdatesOutcome`).
 
-use crate::ssh::{sanitize_remote_message, SECURITY_FAILED};
 use crate::sudo::RootGap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему ничего не изменено.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SecurityReason {
     /// На сервере не APT: включать нечего.
@@ -29,7 +28,7 @@ pub(crate) enum SecurityReason {
 }
 
 /// Отказ в изменении настройки.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SecurityFailure {
     pub reason: SecurityReason,
@@ -42,7 +41,7 @@ impl SecurityFailure {
     pub(crate) fn new(reason: SecurityReason, detail: &str) -> Self {
         Self {
             reason,
-            detail: sanitize_remote_message(detail.trim()),
+            detail: detail.trim().to_string(),
         }
     }
 
@@ -54,34 +53,19 @@ impl SecurityFailure {
             RootGap::PasswordRejected => Self::new(SecurityReason::PasswordRejected, ""),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{SECURITY_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(SECURITY_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
     #[test]
     fn a_failure_survives_the_trip_and_other_text_is_not_one() {
         let failure = SecurityFailure::new(SecurityReason::Failed, " read-only\n");
         assert_eq!(failure.detail, "read-only");
-        assert_eq!(
-            SecurityFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(SecurityFailure::parse("E: no"), None);
+        assert_eq!(SecurityFailure::of(&failure.clone().into()), Some(&failure));
         assert_eq!(
             SecurityFailure::from_gap(RootGap::PasswordMissing).reason,
             SecurityReason::PasswordMissing

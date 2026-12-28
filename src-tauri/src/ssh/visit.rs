@@ -5,9 +5,22 @@
 //! визита есть срок. libssh2 ждёт ответа до 35 секунд и отмены при этом не
 //! замечает, поэтому сторож визита закрывает само сетевое соединение.
 
-use super::*;
-use std::net::Shutdown;
-use std::sync::Condvar;
+use super::connect::Attempt;
+use super::pool::{connections, ConnectionUse, Place, Pooled};
+use super::{
+    profile_key, set_patience, Cancellation, ConnectionFailure, ConnectionStep, Operation,
+    SshClient, COMMAND_TIMEOUT,
+};
+use crate::dial::Entry;
+use crate::models::ServerProfile;
+use crate::ssh_agent;
+use crate::storage::Store;
+use crate::AppError;
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Как часто сторож смотрит на отмену и на часы.
 const WATCH_PERIOD: Duration = Duration::from_millis(100);
@@ -51,20 +64,17 @@ impl Shared {
 /// Сторож визита: следит за сроком и отменой. Пока он жив, визит считается
 /// идущей операцией; вместе с ним закрываются соединения визита.
 pub(crate) struct VisitWatch {
-    stop: Arc<AtomicBool>,
+    stop: Cancellation,
     until: Instant,
     shared: Arc<Shared>,
-    _operation: Option<OperationHandle>,
+    _operation: Operation,
 }
 
 impl VisitWatch {
     /// Начинает визит, которому отведено `limit`.
     pub(crate) fn start(operation_id: Option<&str>, limit: Duration) -> Self {
-        let operation = begin_operation(operation_id);
-        let stop = operation
-            .as_ref()
-            .map(OperationHandle::cancellation)
-            .unwrap_or_default();
+        let operation = Operation::begin(operation_id);
+        let stop = operation.cancellation().clone();
         let until = Instant::now() + limit;
         let shared = Arc::<Shared>::default();
         thread::spawn({
@@ -79,12 +89,12 @@ impl VisitWatch {
                     return;
                 }
                 drop(over);
-                let cancelled = stop.load(Ordering::SeqCst);
+                let cancelled = stop.is_requested();
                 if !cancelled && Instant::now() < until {
                     continue;
                 }
                 shared.expired.store(!cancelled, Ordering::SeqCst);
-                stop.store(true, Ordering::SeqCst);
+                stop.request();
                 return shared.cut();
             }
         });
@@ -98,7 +108,7 @@ impl VisitWatch {
 
     /// Почему визит прекращён; `None` — ещё идёт.
     pub(crate) fn ended(&self) -> Option<VisitEnd> {
-        self.stop.load(Ordering::SeqCst).then(|| {
+        self.stop.is_requested().then(|| {
             if self.shared.expired.load(Ordering::SeqCst) {
                 VisitEnd::Expired
             } else {
@@ -117,7 +127,7 @@ impl VisitWatch {
     }
 
     /// Берёт соединение под надзор. Визит могли прекратить, пока оно открывалось.
-    pub(super) fn hold(&self, socket: &TcpStream) -> Result<(), String> {
+    pub(super) fn hold(&self, socket: &TcpStream) -> Result<(), AppError> {
         let socket = socket
             .try_clone()
             .map_err(|error| format!("Could not watch the connection: {error}"))?;
@@ -143,7 +153,7 @@ impl Drop for VisitWatch {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = true;
         self.shared.wake.notify_all();
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.request();
         self.shared.cut();
     }
 }
@@ -154,75 +164,55 @@ pub(crate) fn connect_for_visit(
     profile: &ServerProfile,
     store: &Store,
     watch: &VisitWatch,
-) -> Result<SshClient, String> {
-    let mut client = SshClient::connect_profile(
-        profile,
-        Some(&watch.stop),
-        store,
-        &mut Vec::new(),
-        Entry::Fresh,
-        Some(watch),
-    )?;
-    client.set_cancellation(Some(watch.stop.clone()));
+) -> Result<SshClient, AppError> {
+    let mut client =
+        Attempt::new(store, &watch.stop, Entry::Fresh, Some(watch)).connect(profile)?;
+    client.set_cancellation(watch.stop.clone());
     Ok(client)
-}
-
-/// Открытое пользователем соединение экранов этого сервера.
-fn open_client(profile: &ServerProfile) -> Option<Arc<Mutex<SshClient>>> {
-    connections()
-        .lock()
-        .ok()?
-        .reusable(&profile.id, ConnectionUse::Screens, &profile_key(profile))
 }
 
 /// Подключён ли пользователь к этому серверу.
 pub(crate) fn is_open(profile: &ServerProfile) -> bool {
-    open_client(profile).is_some()
+    connections().is_open(screens(profile, &profile_key(profile)))
+}
+
+/// Место соединения экранов этого сервера.
+fn screens<'a>(profile: &'a ServerProfile, profile_key: &'a str) -> Place<'a> {
+    Place {
+        server_id: &profile.id,
+        purpose: ConnectionUse::Screens,
+        profile_key,
+    }
 }
 
 /// Выполняет чтение визита по соединению, которое уже открыл пользователь.
-/// `None` — такого соединения нет или оно не отвечает; мёртвое убирается из кэша, а
+/// `None` — такого соединения нет или оно не отвечает; мёртвое закрывается, а
 /// заново его здесь не открывают.
 pub(crate) fn with_open_client<T>(
     profile: &ServerProfile,
     watch: &VisitWatch,
-    work: impl FnOnce(&mut SshClient) -> Result<T, String>,
-) -> Option<Result<T, String>> {
-    let shared = open_client(profile)?;
-    let mut client = match lock_client(&shared, Some(&watch.stop)) {
-        Ok(client) => client,
-        Err(error) if error == OPERATION_CANCELLED => return Some(Err(error)),
-        Err(_) => return None,
+    work: impl FnOnce(&mut SshClient) -> Result<T, AppError>,
+) -> Option<Result<T, AppError>> {
+    let key = profile_key(profile);
+    let mut lease = match connections().lease_open(screens(profile, &key), &watch.stop) {
+        Ok(lease) => lease?,
+        Err(cancelled) => return Some(Err(cancelled)),
     };
-    client.set_cancellation(Some(watch.stop.clone()));
-    client
-        .session
-        .set_timeout(OPEN_CLIENT_WAIT.as_millis() as u32);
-    let answers = client
-        .exec_with_input_limited_timeout(":", None, Some(1024), CONNECTION_PROBE_TIMEOUT)
-        .is_ok_and(|output| output.exit_code == 0);
-    let result = if answers {
-        Some(work(&mut client))
-    } else {
-        watch
-            .ended()
-            .is_some()
-            .then(|| Err(OPERATION_CANCELLED.to_string()))
-    };
-    client
-        .session
-        .set_timeout(COMMAND_TIMEOUT.as_millis() as u32);
-    client.clear_cancellation();
-    drop(client);
-    if result.is_none() {
-        invalidate_cached(
-            &profile.id,
-            ConnectionUse::Screens,
-            &profile_key(profile),
-            &shared,
-        );
+    let client = lease.client();
+    match client.answers(&watch.stop) {
+        Ok(true) => {}
+        Ok(false) => {
+            lease.discard();
+            return None;
+        }
+        Err(cancelled) => return Some(Err(cancelled)),
     }
-    result
+    client.set_cancellation(watch.stop.clone());
+    set_patience(&client.session, OPEN_CLIENT_WAIT);
+    let result = work(client);
+    set_patience(&client.session, COMMAND_TIMEOUT);
+    client.clear_cancellation();
+    Some(result)
 }
 
 /// Вопрос о ключе сервера вместо соединения.
@@ -235,19 +225,16 @@ pub(crate) struct HostKeyQuestion {
 }
 
 /// Читает вопрос о ключе из ошибки подключения; `None` — ошибка о другом.
-pub(crate) fn host_key_question(error: &str) -> Option<HostKeyQuestion> {
-    /// То, что нужно визиту из данных вопроса.
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Payload {
-        server_id: String,
-    }
-    let (payload, changed) = match error.strip_prefix(HOST_KEY_UNKNOWN) {
-        Some(payload) => (payload, false),
-        None => (error.strip_prefix(HOST_KEY_MISMATCH)?, true),
+pub(crate) fn host_key_question(error: &AppError) -> Option<HostKeyQuestion> {
+    let (server_id, changed) = match error {
+        AppError::HostKeyUnknown(key) => (&key.server_id, false),
+        AppError::HostKeyMismatch(key) => (&key.server_id, true),
+        _ => return None,
     };
-    let Payload { server_id } = serde_json::from_str(payload).ok()?;
-    Some(HostKeyQuestion { server_id, changed })
+    Some(HostKeyQuestion {
+        server_id: server_id.clone(),
+        changed,
+    })
 }
 
 /// Сервер принял соединение, но за время визита так и не впустил.
@@ -258,7 +245,9 @@ pub(crate) fn too_slow(profile: &ServerProfile) -> ConnectionFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::cancel_operation;
     use std::io::Read;
+    use std::net::TcpListener;
 
     /// Сторож закрывает соединение, которое ждёт ответа, и отличает срок от
     /// отмены.
@@ -274,7 +263,7 @@ mod tests {
             let _silent = listener.accept().unwrap();
             watch.hold(&socket).unwrap();
             if cancelled {
-                cancel_operation(&id).unwrap();
+                cancel_operation(&id);
             }
             let began = Instant::now();
             assert!(!matches!(socket.read(&mut [0; 8]), Ok(size) if size > 0));
@@ -296,8 +285,8 @@ mod tests {
     /// Вопрос о ключе называет сервер, а чужой текст вопросом не становится.
     #[test]
     fn a_host_key_question_names_its_server() {
-        let unknown = format!("{HOST_KEY_UNKNOWN}{}", json!({ "serverId": "gate" }));
-        let changed = format!("{HOST_KEY_MISMATCH}{}", json!({ "serverId": "gate" }));
+        let unknown = AppError::unknown_key_of("gate");
+        let changed = AppError::changed_key_of("gate");
         for (error, changed) in [(unknown, false), (changed, true)] {
             let server_id = "gate".to_string();
             assert_eq!(
@@ -305,9 +294,7 @@ mod tests {
                 Some(HostKeyQuestion { server_id, changed })
             );
         }
-        assert_eq!(
-            host_key_question("Could not connect: HOST_KEY_UNKNOWN:{}"),
-            None
-        );
+        let said = serde_json::to_string(&AppError::unknown_key_of("gate")).unwrap();
+        assert_eq!(host_key_question(&said.into()), None);
     }
 }

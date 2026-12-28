@@ -132,12 +132,19 @@ servmgrbox/
 │   └── styles/               # themes and base styles
 ├── src-tauri/
 │   ├── src/
-│   │   ├── lib.rs            # Tauri commands, errors, window
-│   │   ├── ssh.rs            # connections, checking the host key, running commands
+│   │   ├── lib.rs            # the start of the app: the window and the list of the commands
+│   │   ├── commands/         # the commands the interface calls, one file per section
+│   │   ├── app_state.rs      # the data and the open sessions the commands work with
+│   │   ├── app_menu.rs       # the menu of macOS and the question before quitting
+│   │   ├── app_error.rs      # the error type of the backend; its kind is set by the app, never read from text
+│   │   ├── ssh.rs            # an open connection
+│   │   ├── ssh/              # the way to a server, its key, the login, the pool, running commands
 │   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
+│   │   ├── server_call.rs    # whom a section addresses: the server and the operation that waits
 │   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on
 │   │   ├── server_files.rs   # SFTP: the only place where a server path goes to the library
+│   │   ├── local_path.rs     # the home folder in a path of this computer
 │   │   ├── ssh_agent.rs      # talking to ssh-agent: its keys and signatures
 │   │   ├── agent_login.rs    # signing in with a signature of the agent
 │   │   ├── quit_request.rs   # the question before macOS ends the app
@@ -155,7 +162,7 @@ servmgrbox/
 │   │   ├── socket_items.rs   # open ports and connections of the kernel, shared by the ports and the inventory
 │   │   ├── script_output.rs  # splitting the output of a server script into parts
 │   │   ├── file_editor.rs    # file editor: reading and saving text files
-│   │   ├── file_transfer.rs  # uploading and downloading files and folders
+│   │   ├── file_transfer.rs  # uploading and downloading files and folders: both start with a plan of the whole source
 │   │   ├── cron_jobs.rs      # cron jobs: the list, editing the crontab, which files cron skips
 │   │   ├── cron_failure.rs   # the reason reading or changing a crontab was refused
 │   │   ├── cron_schedule.rs  # validating cron schedules, describing them, the next runs
@@ -195,7 +202,7 @@ servmgrbox/
 │   │   ├── security_failure.rs # the reason the automatic updates were not changed
 │   │   ├── disk.rs           # disk usage: measuring a folder, deleted files still held, containers
 │   │   ├── file_systems.rs   # file systems, each told once; shared with the overview
-│   │   ├── long_session.rs   # the own SSH sessions of terminals and logs
+│   │   ├── long_session.rs   # the open terminals and logs: their list, threads and connections
 │   │   ├── terminal.rs       # terminals: input and output, what is running in one
 │   │   ├── terminal_failure.rs # why a terminal did not open
 │   │   ├── log_stream.rs     # following a log
@@ -213,8 +220,8 @@ servmgrbox/
 │   │   ├── inventory.rs      # the inventory of the servers and the visits that update it: system, sites, containers, services, ports
 │   │   ├── migrations.rs     # database schema upgrades, step by step
 │   │   ├── workspace.rs      # open tabs and appearance settings
-│   │   ├── storage.rs        # SQLite
-│   │   └── models.rs         # data models
+│   │   ├── storage.rs        # SQLite and the servers in it; other tables belong to the records.rs of their sections
+│   │   └── models.rs         # the server and the types several layers need; the rest live with their sections
 │   └── icons/                # app icons
 ├── scripts/                  # SSH test servers, write-script checks in Docker, interface scenarios, installer builds (`release/`)
 └── docs/

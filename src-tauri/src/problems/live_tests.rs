@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::container_runtime::live_tests::FakeDocker;
-use crate::models::{RebootNeed, SecurityAnswer};
+use crate::package_upgrades::SecurityAnswer;
+use crate::reboot_need::RebootNeed;
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{docker_server, fw_server, systemd_server, Live};
 use crate::ssh::with_client;
 use crate::sudo::live_tests::{LiveAccount, PASSWORD};
@@ -12,13 +14,16 @@ use std::time::Instant;
 
 /// Выполняет команду от root и возвращает её вывод.
 fn sh(live: &Live, id: &str, command: &str) -> String {
-    with_client(&live.store, id, None, |client, _| client.exec_ok(command)).unwrap()
+    with_client(&ServerCall::new(&live.store, id), |client, _| {
+        client.exec_ok(command)
+    })
+    .unwrap()
 }
 
 /// Частые признаки сервера и время чтения.
 fn system_of(live: &Live, id: &str) -> SystemSignals {
     let began = Instant::now();
-    let read = read(&live.store, id, ProblemPart::System, None).unwrap();
+    let read = read(&ServerCall::new(&live.store, id), ProblemPart::System).unwrap();
     eprintln!("system signals took {:?}", began.elapsed());
     let ProblemSignals::System(signals) = read else {
         panic!("another part: {read:?}");
@@ -28,7 +33,7 @@ fn system_of(live: &Live, id: &str) -> SystemSignals {
 
 /// Признаки контейнеров сервера.
 fn containers_of(live: &Live, id: &str) -> ContainerSignals {
-    let read = read(&live.store, id, ProblemPart::Containers, None).unwrap();
+    let read = read(&ServerCall::new(&live.store, id), ProblemPart::Containers).unwrap();
     let ProblemSignals::Containers(signals) = read else {
         panic!("another part: {read:?}");
     };
@@ -55,7 +60,7 @@ fn live_a_failed_service_is_named() {
     assert!(root.space.is_some(), "{root:?}");
 
     let began = Instant::now();
-    let read = read(&live.store, &id, ProblemPart::Updates, None).unwrap();
+    let read = read(&ServerCall::new(&live.store, &id), ProblemPart::Updates).unwrap();
     eprintln!("update signals took {:?}", began.elapsed());
     let ProblemSignals::Updates(updates) = read else {
         panic!("another part: {read:?}");

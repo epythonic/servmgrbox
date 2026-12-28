@@ -8,45 +8,35 @@ mod allowed;
 mod auto;
 #[cfg(test)]
 mod live_tests;
+mod models;
 mod outdated;
 mod state;
 
-use crate::models::{AutoUpdatesOutcome, OutdatedPrograms, SecurityState};
+pub(crate) use self::models::*;
+use crate::server_call::ServerCall;
 use crate::ssh::with_client;
-use crate::storage::Store;
+use crate::AppError;
 
 /// Читает состояние защиты. Ничего не меняет, root не нужен.
-pub(crate) fn state(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<SecurityState, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        state::read(client)
-    })
+pub(crate) fn state(call: &ServerCall) -> Result<SecurityState, AppError> {
+    with_client(call, |client, _| state::read(client))
 }
 
 /// Ищет программы, которые работают с заменёнными файлами. От root, если он
 /// доступен; иначе видны только процессы пользователя соединения, и ответ это
 /// говорит.
-pub(crate) fn outdated(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<OutdatedPrograms, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        outdated::read(client, profile, store)
+pub(crate) fn outdated(call: &ServerCall) -> Result<OutdatedPrograms, AppError> {
+    with_client(call, |client, profile| {
+        outdated::read(client, profile, &call.store)
     })
 }
 
 /// Включает или выключает автоматические обновления APT и читает, что вышло.
 pub(crate) fn set_auto_updates(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     enabled: bool,
-    operation_id: Option<&str>,
-) -> Result<AutoUpdatesOutcome, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        auto::set(client, profile, store, enabled)
+) -> Result<AutoUpdatesOutcome, AppError> {
+    with_client(call, |client, profile| {
+        auto::set(client, profile, &call.store, enabled)
     })
 }

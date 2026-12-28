@@ -5,11 +5,10 @@
 //! на своём языке, а сообщение сервера показывает рядом как есть.
 
 use crate::cron_schedule::{FieldName, ScheduleError, ScheduleHint};
-use crate::ssh::CRON_FAILED;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему crontab не прочитан или не изменён.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CronReason {
     /// В расписании не пять полей.
@@ -46,7 +45,7 @@ pub(crate) enum CronReason {
 }
 
 /// Отказ в чтении или изменении crontab.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CronFailure {
     pub reason: CronReason,
@@ -73,19 +72,6 @@ impl CronFailure {
             field: None,
             hint: None,
         }
-    }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду. Всё
-    /// остальное лежит внутри JSON и сменить причину не может.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{CRON_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(CRON_FAILED)?).ok()
     }
 }
 

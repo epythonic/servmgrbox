@@ -6,9 +6,11 @@
 //! него, если новое соединение не прошло.
 
 use super::server::{unverified, Server};
-use crate::models::AccountOutcome;
-use crate::ssh::{error_text, ConnectionFailure};
+use crate::accounts::AccountOutcome;
+use crate::app_error::Refusal;
+use crate::ssh::ConnectionFailure;
 use crate::sudo::root_gap;
+use crate::AppError;
 use std::time::Duration;
 
 /// Сколько раз пробовать соединиться: сеть могла моргнуть.
@@ -18,7 +20,7 @@ const PAUSE: Duration = Duration::from_secs(1);
 
 /// Открывает новое соединение и отвечает, доступен ли на нём root. Ошибка —
 /// сервер не пускает или оболочка не выполняет команд.
-pub(super) fn probe(server: &Server) -> Result<bool, String> {
+pub(super) fn probe(server: &Server) -> Result<bool, AppError> {
     let (profile, store) = (server.profile, server.store);
     let mut attempt = 1;
     loop {
@@ -26,14 +28,14 @@ pub(super) fn probe(server: &Server) -> Result<bool, String> {
         let error = match server.client.connect_again(profile, store) {
             Ok(mut fresh) => {
                 let answer = root_gap(&mut fresh, profile, store).map(|gap| gap.is_none());
-                let _ = fresh.disconnect();
+                fresh.disconnect();
                 return answer;
             }
             Err(error) => error,
         };
         // Отказ во входе повторять нельзя: OpenSSH штрафует за него адрес.
         let refused =
-            ConnectionFailure::parse(&error).is_some_and(|failure| failure.step.needs_user());
+            ConnectionFailure::of(&error).is_some_and(|failure| failure.step.needs_user());
         if refused || attempt == ATTEMPTS {
             return Err(error);
         }
@@ -48,16 +50,16 @@ pub(super) fn probe(server: &Server) -> Result<bool, String> {
 /// пользователю, а не исход. `undo` возвращает прежнее и отвечает ошибкой,
 /// если не вышло.
 pub(super) fn settle(
-    probed: Result<bool, String>,
+    probed: Result<bool, AppError>,
     consent: bool,
     lost: Vec<String>,
-    undo: impl FnOnce() -> Result<(), String>,
+    undo: impl FnOnce() -> Result<(), AppError>,
 ) -> Option<AccountOutcome> {
     let outcome = match probed {
         Ok(root) if root || consent => return None,
         Ok(_) => AccountOutcome::AdminAccessAtRisk { groups: lost },
         Err(reason) => AccountOutcome::RolledBack {
-            detail: error_text(&reason),
+            detail: reason.to_string(),
         },
     };
     Some(match undo() {
@@ -72,9 +74,9 @@ mod tests {
 
     /// Исход и то, возвращалось ли прежнее.
     fn settled(
-        probed: Result<bool, String>,
+        probed: Result<bool, AppError>,
         consent: bool,
-        undone: Result<(), String>,
+        undone: Result<(), AppError>,
     ) -> (Option<AccountOutcome>, bool) {
         let mut called = false;
         let outcome = settle(probed, consent, vec!["ops".to_string()], || {
@@ -102,7 +104,7 @@ mod tests {
         );
         for consent in [false, true] {
             assert_eq!(
-                settled(shut(), consent, Ok(())),
+                settled(shut().map_err(AppError::from), consent, Ok(())),
                 (
                     Some(AccountOutcome::RolledBack {
                         detail: "shut".to_string()
@@ -113,7 +115,7 @@ mod tests {
         }
         // Вернуть не вышло: сказать «возвращено» нельзя.
         assert!(matches!(
-            settled(shut(), false, Err("gone".to_string())).0,
+            settled(shut().map_err(AppError::from), false, Err("gone".into())).0,
             Some(AccountOutcome::Unverified { detail }) if detail == "gone"
         ));
     }

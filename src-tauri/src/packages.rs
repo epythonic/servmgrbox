@@ -13,22 +13,21 @@ mod apt;
 mod change;
 #[cfg(test)]
 mod live_tests;
+mod models;
 mod plan;
 mod read;
 
-use crate::models::{
-    ListsRefresh, PackageChange, PackageDetails, PackageOutcome, PackagePlan, PackageSearch,
-    PackageState,
-};
+pub(crate) use self::models::*;
 use crate::package_failure::{PackageFailure, PackageReason};
+use crate::server_call::ServerCall;
 use crate::ssh::{with_client, with_long_work_client};
-use crate::storage::Store;
+use crate::AppError;
 use change::Server;
 
 /// Проверяет имя пакета. Оно начинается с буквы или цифры, поэтому параметром
 /// не станет; архитектура допускается через двоеточие. Знаки «+» и «-» на конце
 /// APT понял бы как действие, если такого пакета нет: это видно в плане.
-fn check_name(name: &str) -> Result<(), String> {
+fn check_name(name: &str) -> Result<(), AppError> {
     let (package, architecture) = name.split_once(':').unwrap_or((name, "all"));
     let fits = package.starts_with(|first: char| first.is_ascii_alphanumeric())
         && package
@@ -41,7 +40,7 @@ fn check_name(name: &str) -> Result<(), String> {
     if fits {
         return Ok(());
     }
-    Err(PackageFailure::of(PackageReason::BadName, name).into_error())
+    Err(PackageFailure::named(PackageReason::BadName, name).into())
 }
 
 /// Слово изменения для скриптов и имя пакета, если изменение об одном пакете.
@@ -58,66 +57,37 @@ fn change_words(change: &PackageChange) -> (&'static str, Option<&str>) {
 
 /// Читает установленные пакеты, обновления и занятость менеджера. Root не
 /// нужен.
-pub fn state(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<PackageState, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        read::state(client)
-    })
+pub fn state(call: &ServerCall) -> Result<PackageState, AppError> {
+    with_client(call, |client, _| read::state(client))
 }
 
 /// Ищет в репозиториях пакеты, в имени которых есть текст запроса.
-pub fn search(
-    store: &Store,
-    server_id: &str,
-    query: &str,
-    operation_id: Option<&str>,
-) -> Result<PackageSearch, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        read::search(client, query)
-    })
+pub fn search(call: &ServerCall, query: &str) -> Result<PackageSearch, AppError> {
+    with_client(call, |client, _| read::search(client, query))
 }
 
 /// Читает сведения о пакете: установленном или из репозитория.
-pub fn details(
-    store: &Store,
-    server_id: &str,
-    name: &str,
-    operation_id: Option<&str>,
-) -> Result<PackageDetails, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        read::details(client, name)
-    })
+pub fn details(call: &ServerCall, name: &str) -> Result<PackageDetails, AppError> {
+    with_client(call, |client, _| read::details(client, name))
 }
 
 /// Строит план изменения для вопроса. Ничего не меняет, root не нужен.
-pub fn plan(
-    store: &Store,
-    server_id: &str,
-    change: &PackageChange,
-    operation_id: Option<&str>,
-) -> Result<PackagePlan, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        plan::build(client, change)
-    })
+pub fn plan(call: &ServerCall, change: &PackageChange) -> Result<PackagePlan, AppError> {
+    with_client(call, |client, _| plan::build(client, change))
 }
 
 /// Выполняет изменение по второму соединению, если план сервера всё ещё
 /// состоит из строк `shown`.
 pub fn change(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     change: &PackageChange,
     shown: &[String],
-    operation_id: Option<&str>,
-) -> Result<PackageOutcome, String> {
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
+) -> Result<PackageOutcome, AppError> {
+    with_long_work_client(call, |client, profile| {
         let mut server = Server {
             client,
             profile,
-            store,
+            store: &call.store,
         };
         change::run(&mut server, change, shown)
     })
@@ -125,28 +95,20 @@ pub fn change(
 
 /// Узнаёт исход изменения, которого приложение не дождалось, по его плану.
 pub fn check(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     change: &PackageChange,
     plan: &PackagePlan,
-    operation_id: Option<&str>,
-) -> Result<PackageOutcome, String> {
-    with_client(store, server_id, operation_id, |client, _| {
-        change::check(client, change, plan)
-    })
+) -> Result<PackageOutcome, AppError> {
+    with_client(call, |client, _| change::check(client, change, plan))
 }
 
 /// Обновляет на сервере списки репозиториев. Нужен root.
-pub fn refresh(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ListsRefresh, String> {
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
+pub fn refresh(call: &ServerCall) -> Result<ListsRefresh, AppError> {
+    with_long_work_client(call, |client, profile| {
         change::refresh(&mut Server {
             client,
             profile,
-            store,
+            store: &call.store,
         })
     })
 }
@@ -154,9 +116,9 @@ pub fn refresh(
 /// Общие данные модульных тестов.
 #[cfg(test)]
 mod testing {
-    use crate::models::{
-        Package, PackageManager, PackageState, PackageUpgrade, PackageWork, RebootNeed,
-    };
+    use crate::package_manager::{PackageManager, PackageWork};
+    use crate::packages::{Package, PackageState, PackageUpgrade};
+    use crate::reboot_need::RebootNeed;
 
     /// Установленный пакет.
     pub(super) fn package(name: &str, version: &str, upgrade: Option<&str>, held: bool) -> Package {

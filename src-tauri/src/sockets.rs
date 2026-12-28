@@ -6,34 +6,38 @@
 //! они читаются отдельно и только когда нужны: каждый sudo остаётся в журнале
 //! сервера.
 
-use crate::models::{RightsGap, SocketList, SocketOwners};
+use crate::server_call::ServerCall;
 use crate::socket_items;
+use crate::socket_items::SocketList;
+use crate::socket_items::SocketProgram;
 use crate::ssh::{with_client, COMMAND_TIMEOUT};
-use crate::storage::Store;
+use crate::sudo::RightsGap;
 use crate::sudo::{root_gap, RootGap};
+use crate::AppError;
+use serde::Serialize;
+
+/// Программы открытых портов, прочитанные от root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub enum SocketOwners {
+    Read { programs: Vec<SocketProgram> },
+    Unknown { reason: RightsGap, detail: String },
+}
 
 /// Открытые порты и соединения вместе с программами, которые видны
 /// пользователю соединения.
-pub fn list(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<SocketList, String> {
-    with_client(store, server_id, operation_id, |client, _| {
+pub fn list(call: &ServerCall) -> Result<SocketList, AppError> {
+    with_client(call, |client, _| {
         socket_items::read(client, COMMAND_TIMEOUT)
     })
 }
 
 /// Программы открытых портов глазами root. Недоступность root — не ошибка, а
 /// ответ «неизвестно» с причиной.
-pub fn owners(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<SocketOwners, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+pub fn owners(call: &ServerCall) -> Result<SocketOwners, AppError> {
+    with_client(call, |client, profile| {
         let unknown = |reason, detail| Ok(SocketOwners::Unknown { reason, detail });
-        match root_gap(client, profile, store)? {
+        match root_gap(client, profile, &call.store)? {
             Some(RootGap::NeedsRoot(detail)) => return unknown(RightsGap::NeedsRoot, detail),
             Some(RootGap::PasswordMissing) => {
                 return unknown(RightsGap::PasswordMissing, String::new())
@@ -44,7 +48,7 @@ pub fn owners(
             None => {}
         }
         Ok(SocketOwners::Read {
-            programs: socket_items::owners_as_root(client, profile, store)?,
+            programs: socket_items::owners_as_root(client, profile, &call.store)?,
         })
     })
 }
@@ -54,8 +58,9 @@ pub fn owners(
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::models::{ContainerEngine, ListenScope, Listener, SocketProtocol};
+    use crate::process_group::ContainerEngine;
     use crate::remote_write::live_tests::firewall_server_turn;
+    use crate::socket_items::{ListenScope, Listener, SocketProtocol};
     use crate::ssh::live_tests::{docker_server, fw_server, systemd_server};
 
     /// Открытый порт по номеру и адресу.
@@ -72,7 +77,7 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_ports_are_read_without_network_tools() {
         let (live, id, _turn) = systemd_server();
-        let list = list(&live.store, &id, None).unwrap();
+        let list = list(&ServerCall::new(&live.store, &id)).unwrap();
         let ssh = at(&list, 22, "0.0.0.0");
         assert_eq!(
             (ssh.protocol, ssh.scope),
@@ -97,18 +102,19 @@ mod live_tests {
     fn live_foreign_programs_need_root() {
         let _turn = firewall_server_turn();
         let (live, root) = fw_server();
-        with_client(&live.store, &root, None, |client, _| {
+        with_client(&ServerCall::new(&live.store, &root), |client, _| {
             client.exec_ok("nc -lk -s 127.0.0.1 -p 5901 -e cat >/dev/null 2>&1 & sleep 1")
         })
         .unwrap();
         let user = live.trusted_server_as(2224, "fwpass").id;
-        let seen = list(&live.store, &user, None).unwrap();
+        let call = &ServerCall::new(&live.store, &user);
+        let seen = list(call).unwrap();
         let port = at(&seen, 5901, "127.0.0.1");
         assert_eq!(port.scope, ListenScope::Loopback);
         assert_eq!(port.owner.name.as_deref(), Some("root"));
         assert!(!seen.all_programs);
         assert!(seen.programs.iter().all(|one| one.socket != port.socket));
-        let SocketOwners::Read { programs } = owners(&live.store, &user, None).unwrap() else {
+        let SocketOwners::Read { programs } = owners(call).unwrap() else {
             panic!("root is available through sudo");
         };
         let program = programs.iter().find(|one| one.socket == port.socket);
@@ -116,21 +122,24 @@ mod live_tests {
 
         let plain = live.trusted_server_as(2224, "cshuser").id;
         assert_eq!(
-            list(&live.store, &plain, None).unwrap().listeners.len(),
+            list(&ServerCall::new(&live.store, &plain))
+                .unwrap()
+                .listeners
+                .len(),
             seen.listeners.len()
         );
         assert!(matches!(
-            owners(&live.store, &plain, None).unwrap(),
+            owners(&ServerCall::new(&live.store, &plain)).unwrap(),
             SocketOwners::Unknown {
                 reason: RightsGap::NeedsRoot,
                 ..
             }
         ));
-        with_client(&live.store, &root, None, |client, _| {
+        with_client(&ServerCall::new(&live.store, &root), |client, _| {
             client.exec_ok("pkill -f 'p 590[1]'")
         })
         .unwrap();
-        let after = list(&live.store, &user, None).unwrap();
+        let after = list(call).unwrap();
         assert!(after.listeners.iter().all(|listener| listener.port != 5901));
     }
 
@@ -142,11 +151,11 @@ mod live_tests {
         let Some((live, id, _turn)) = docker_server() else {
             return;
         };
-        with_client(&live.store, &id, None, |client, _| {
+        with_client(&ServerCall::new(&live.store, &id), |client, _| {
             client.exec_ok("docker run -d -p 18080:80 -p 127.0.0.1:18081:81 alpine:3 sleep 300 && docker run -d --network host alpine:3 nc -lk -p 9099 -e cat && sleep 2")
         })
         .unwrap();
-        let list = list(&live.store, &id, None).unwrap();
+        let list = list(&ServerCall::new(&live.store, &id)).unwrap();
         for (port, address, inside) in [(18080, "0.0.0.0", 80), (18081, "127.0.0.1", 81)] {
             let container = at(&list, port, address).container.as_ref().unwrap();
             assert_eq!(container.engine, ContainerEngine::Docker);

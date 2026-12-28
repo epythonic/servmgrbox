@@ -2,16 +2,18 @@
 //! `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::container_failure::{ContainerFailure, ContainerReason};
-use crate::models::DiskEntry;
+use crate::disk::DiskEntry;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
+use crate::server_call::ServerCall;
 use crate::ssh::cancel_operation;
 use crate::ssh::live_tests::{docker_server, fw_server, systemd_server, Live};
 use crate::sudo::live_tests::root_client;
 
 /// Измерение папки, которая есть на сервере.
 fn measured(live: &Live, id: &str, folder: &str) -> DiskMeasurement {
-    match measure(&live.store, id, folder, 0, None).unwrap() {
+    match measure(&ServerCall::new(&live.store, id), folder, 0).unwrap() {
         MeasureOutcome::Measured { measurement } => *measurement,
         MeasureOutcome::NoFolder => panic!("no folder {folder}"),
     }
@@ -49,7 +51,7 @@ fn folder_with_a_closed_part(root: &mut SshClient) -> String {
 #[ignore = "needs the SSH test servers"]
 fn live_every_disk_is_told_once() {
     let check = |live: &Live, id: &str| {
-        let found = list(&live.store, id, None).unwrap();
+        let found = list(&ServerCall::new(&live.store, id)).unwrap();
         let roots: Vec<_> = found.iter().filter(|one| one.mount == "/").collect();
         assert_eq!(roots.len(), 1, "{found:?}");
         let space = roots[0].space.as_ref().unwrap();
@@ -74,12 +76,13 @@ fn live_layers_of_containers_are_not_disks() {
     let Some((live, id, _turn)) = docker_server() else {
         return;
     };
-    with_client(&live.store, &id, None, |client, _| {
+    let call = &ServerCall::new(&live.store, &id);
+    with_client(call, |client, _| {
         client.exec_ok("docker run -d --name disk-test alpine:3 sleep 300")
     })
     .unwrap();
-    let found = list(&live.store, &id, None).unwrap();
-    let overview = crate::overview::overview(&live.store, &id, None).unwrap();
+    let found = list(call).unwrap();
+    let overview = crate::overview::overview(call).unwrap();
     for disks in [&found, &overview.disks] {
         assert_eq!(disks.iter().filter(|one| one.mount == "/").count(), 1);
         assert!(
@@ -90,7 +93,7 @@ fn live_layers_of_containers_are_not_disks() {
         );
         assert!(disks.iter().any(|one| one.mount == "/var/lib/docker"));
     }
-    let usage = container_usage(&live.store, &id, None).unwrap();
+    let usage = container_usage(call).unwrap();
     assert_eq!(usage.program, "docker");
     let containers = usage
         .kinds
@@ -99,10 +102,7 @@ fn live_layers_of_containers_are_not_disks() {
         .unwrap();
     assert_eq!(containers.active, Some(1));
     assert!(usage.kinds.iter().any(|one| one.name == "Images"));
-    with_client(&live.store, &id, None, |client, _| {
-        client.exec_ok("docker rm -f disk-test")
-    })
-    .unwrap();
+    with_client(call, |client, _| client.exec_ok("docker rm -f disk-test")).unwrap();
 }
 
 /// Сервер без Docker и Podman отвечает отказом с причиной.
@@ -111,9 +111,9 @@ fn live_layers_of_containers_are_not_disks() {
 fn live_a_server_without_containers_says_so() {
     let _turn = firewall_server_turn();
     let (live, id) = fw_server();
-    let error = container_usage(&live.store, &id, None).unwrap_err();
+    let error = container_usage(&ServerCall::new(&live.store, &id)).unwrap_err();
     assert_eq!(
-        ContainerFailure::parse(&error).unwrap().reason,
+        ContainerFailure::of(&error).unwrap().reason,
         ContainerReason::Unavailable
     );
 }
@@ -160,7 +160,7 @@ fn live_a_folder_is_measured_with_the_best_rights() {
     assert_eq!(log.matches("incorrect password").count(), 1, "{log}");
     let csh = live.trusted_server_as(2224, "cshuser").id;
     assert!(at(&measured(&live, &csh, &folder), &folder).is_some());
-    let missing = measure(&live.store, &csh, "/no/such", 0, None).unwrap();
+    let missing = measure(&ServerCall::new(&live.store, &csh), "/no/such", 0).unwrap();
     assert!(matches!(missing, MeasureOutcome::NoFolder));
     sh(&mut root, &format!("rm -r {folder}"));
 }
@@ -171,7 +171,7 @@ fn live_a_folder_is_measured_with_the_best_rights() {
 #[ignore = "needs the SSH test servers"]
 fn live_a_whole_disk_and_its_deleted_files() {
     let (live, id, _turn) = systemd_server();
-    with_client(&live.store, &id, None, |client, _| {
+    with_client(&ServerCall::new(&live.store, &id), |client, _| {
         client.exec_ok("sh -c 'exec 7>/var/sbx-gone.log; dd if=/dev/zero bs=1M count=3 >&7; rm /var/sbx-gone.log; exec sleep 20' >/dev/null 2>&1 & sleep 1")
     })
     .unwrap();
@@ -236,19 +236,20 @@ fn live_a_cancelled_walk_is_stopped_on_the_server() {
         let operation = format!("live-measure-{user}");
         std::thread::scope(|scope| {
             let (store, id, operation) = (&live.store, &id, operation.as_str());
-            let walk = scope.spawn(move || measure(store, id, "/srv", 0, Some(operation)));
+            let walk = scope
+                .spawn(move || measure(&ServerCall::new(store, id).within(operation), "/srv", 0));
             let since = Instant::now();
             while slow.running() == 0 {
                 assert!(since.elapsed() < Duration::from_secs(20), "{user}");
                 std::thread::sleep(Duration::from_millis(200));
             }
             let since = Instant::now();
-            assert!(!list(store, id, None).unwrap().is_empty());
+            assert!(!list(&ServerCall::new(store, id)).unwrap().is_empty());
             assert!(since.elapsed() < Duration::from_secs(15), "{user}");
             assert!(!walk.is_finished(), "{user}");
-            cancel_operation(operation).unwrap();
+            cancel_operation(operation);
             let error = walk.join().unwrap().unwrap_err();
-            assert_eq!(error, OPERATION_CANCELLED, "{user}");
+            assert!(error.is_cancelled(), "{user}");
         });
         assert_eq!(slow.running(), 0, "{user}");
     }

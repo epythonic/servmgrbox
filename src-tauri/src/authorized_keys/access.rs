@@ -5,11 +5,14 @@
 //! медленным или недоступным, а ключи видны и без него.
 
 use super::verdict::{parse_banner, Clock, KeyPlace, PathRights, SshServer};
-use crate::models::{KeySettings, ServerProfile, SettingsGap, SshProgram, SshdSettings};
+use crate::authorized_keys::{KeySettings, SettingsGap, SshProgram, SshdSettings};
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::sudo::{read_root_script, root_gap, RootGap};
+use crate::AppError;
 use chrono::NaiveDateTime;
 use std::net::IpAddr;
 
@@ -120,10 +123,10 @@ fn parse_access(output: &str, mark: &str, server: SshServer) -> Access {
 }
 
 /// Спрашивает у сервера всё, от чего зависят вердикты, кроме настроек sshd.
-pub(super) fn read_access(client: &mut SshClient) -> Result<Access, String> {
+pub(super) fn read_access(client: &mut SshClient) -> Result<Access, AppError> {
     let server = parse_banner(client.server_banner().as_deref());
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(ACCESS_SCRIPT, &[&mark], OUTPUT_LIMIT)?;
+    let output = client.read_script(ACCESS_SCRIPT, &[&mark], Limits::of_output(OUTPUT_LIMIT))?;
     Ok(parse_access(&output, &mark, server))
 }
 
@@ -190,7 +193,7 @@ pub(super) fn read_settings(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<KeySettings, String> {
+) -> Result<KeySettings, AppError> {
     let unknown = |reason, detail| Ok(KeySettings::Unknown { reason, detail });
     let access = read_access(client)?;
     if access.server.program != SshProgram::OpenSsh {
@@ -209,13 +212,13 @@ pub(super) fn read_settings(
     let mark = new_mark();
     let mut arguments = vec![mark.as_str(), access.place.name.as_str()];
     arguments.extend(access.connection.iter().map(String::as_str));
-    let output = execute_privileged_posix_script_bounded(
+    let output = read_root_script(
         client,
         profile,
         store,
         SETTINGS_SCRIPT,
         &arguments,
-        OUTPUT_LIMIT,
+        Limits::of_output(OUTPUT_LIMIT),
     )?;
     let parts = sections(&output, &mark);
     let has_password = match parts.get("password").and_then(|lines| lines.first()) {
@@ -233,10 +236,7 @@ pub(super) fn read_settings(
                 .get("failed")
                 .map(|lines| lines.join("\n"))
                 .unwrap_or_default();
-            unknown(
-                SettingsGap::Failed,
-                crate::ssh::sanitize_remote_message(&detail),
-            )
+            unknown(SettingsGap::Failed, detail)
         }
     }
 }

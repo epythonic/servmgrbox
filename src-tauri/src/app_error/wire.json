@@ -1,0 +1,232 @@
+[
+  {
+    "kind": "message",
+    "message": "plain text"
+  },
+  {
+    "kind": "message",
+    "message": "the FILE_FAILED:{\"reason\":\"exists\"} <b>no</b>"
+  },
+  {
+    "kind": "cancelled",
+    "message": "Operation cancelled"
+  },
+  {
+    "kind": "crashed",
+    "message": "The app failed inside the command; what was done is unknown"
+  },
+  {
+    "kind": "masterPasswordRequired",
+    "message": "Unlock the credential vault to continue."
+  },
+  {
+    "kind": "masterPasswordSetupRequired",
+    "message": "Create a master password to protect saved credentials."
+  },
+  {
+    "kind": "masterPasswordInvalid",
+    "message": "The master password is incorrect or the vault is damaged."
+  },
+  {
+    "fingerprint": "SHA256:new",
+    "host": "192.0.2.1",
+    "keyType": "Ed25519",
+    "kind": "hostKeyUnknown",
+    "port": 22
+  },
+  {
+    "host": "192.0.2.1",
+    "keyType": "Ed25519",
+    "kind": "hostKeyMismatch",
+    "newFingerprint": "SHA256:new",
+    "oldFingerprints": [
+      "SHA256:old"
+    ],
+    "port": 22
+  },
+  {
+    "count": 7,
+    "kind": "uploadConflict",
+    "paths": [
+      "/srv/a",
+      "/srv/b"
+    ]
+  },
+  {
+    "counted": true,
+    "detail": "Permission denied",
+    "host": "192.0.2.1",
+    "kind": "connectionFailed",
+    "login": {
+      "key": "~/.ssh/work",
+      "method": "privateKey",
+      "offers": [
+        "publicKey",
+        "keyboardInteractive"
+      ],
+      "secondFactor": false,
+      "serverId": "gate",
+      "username": "ann"
+    },
+    "message": "Authentication was rejected by Gate: Permission denied",
+    "port": 2222,
+    "server": "Gate",
+    "serverId": "gate",
+    "step": "authentication",
+    "target": "Web"
+  },
+  {
+    "detail": "FILE_FAILED:{\"reason\":\"exists\"} <b>no</b>",
+    "kind": "fileFailed",
+    "path": "/srv/a b",
+    "reason": "permissionDenied"
+  },
+  {
+    "detail": "",
+    "kind": "serviceFailed",
+    "profile": null,
+    "reason": "accessUnit",
+    "unit": "ssh.service"
+  },
+  {
+    "container": null,
+    "detail": "",
+    "kind": "containerFailed",
+    "reason": "nameTaken",
+    "target": "web"
+  },
+  {
+    "changes": null,
+    "detail": "FILE_FAILED:{\"reason\":\"exists\"} <b>no</b>",
+    "kind": "composeFailed",
+    "project": null,
+    "reason": "invalidFile",
+    "target": "shop"
+  },
+  {
+    "detail": "",
+    "field": "minute",
+    "hint": {
+      "kind": "stepNeedsRange",
+      "suggestion": "5-59/15"
+    },
+    "kind": "cronFailed",
+    "reason": "field",
+    "target": "5/15"
+  },
+  {
+    "detail": "no space",
+    "kind": "keyFailed",
+    "reason": "tooLong",
+    "target": "/home/ann/.ssh"
+  },
+  {
+    "detail": "ERROR: Bad port",
+    "kind": "firewallFailed",
+    "reason": "rejected",
+    "target": "8080"
+  },
+  {
+    "detail": "in use",
+    "kind": "accountFailed",
+    "reason": "primaryGroup",
+    "target": "ann,bob"
+  },
+  {
+    "detail": "E: no",
+    "kind": "packageFailed",
+    "names": [
+      "sudo"
+    ],
+    "reason": "protected"
+  },
+  {
+    "connection": null,
+    "detail": "",
+    "field": "bindPort",
+    "kind": "tunnelFailed",
+    "reason": "badPort",
+    "target": ""
+  },
+  {
+    "connection": {
+      "counted": true,
+      "detail": "Permission denied",
+      "host": "192.0.2.1",
+      "login": {
+        "key": "~/.ssh/work",
+        "method": "privateKey",
+        "offers": [
+          "publicKey",
+          "keyboardInteractive"
+        ],
+        "secondFactor": false,
+        "serverId": "gate",
+        "username": "ann"
+      },
+      "message": "Authentication was rejected by Gate: Permission denied",
+      "port": 2222,
+      "server": "Gate",
+      "serverId": "gate",
+      "step": "authentication",
+      "target": "Web"
+    },
+    "detail": "",
+    "field": null,
+    "kind": "tunnelFailed",
+    "reason": "connection",
+    "target": ""
+  },
+  {
+    "detail": "",
+    "field": "name",
+    "kind": "commandFailed",
+    "reason": "empty"
+  },
+  {
+    "detail": "no such process",
+    "kind": "processFailed",
+    "reason": "gone"
+  },
+  {
+    "detail": "no bus",
+    "kind": "powerFailed",
+    "reason": "noTimer"
+  },
+  {
+    "detail": "",
+    "kind": "cleanupFailed",
+    "reason": "badKeep"
+  },
+  {
+    "detail": "",
+    "kind": "securityFailed",
+    "reason": "programMissing"
+  },
+  {
+    "detail": "",
+    "kind": "terminalFailed",
+    "reason": "inputFull"
+  },
+  {
+    "detail": "",
+    "kind": "logFailed",
+    "reason": "noSystemLog"
+  },
+  {
+    "detail": "",
+    "field": "host",
+    "kind": "serverFailed",
+    "reason": "badHost"
+  },
+  {
+    "detail": "",
+    "kind": "credentialFailed",
+    "reason": "tooShort"
+  },
+  {
+    "detail": "",
+    "kind": "serverListFailed",
+    "reason": "tooNew"
+  }
+]

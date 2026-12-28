@@ -5,13 +5,15 @@
 
 use super::testing::{list as names, reason_of};
 use super::*;
-use crate::models::{
-    AccountProtection, LoginState, NewAccountPart, RightsGap, ServerProfile, ShellState,
-};
+use crate::accounts::{AccountProtection, LoginState, NewAccountPart, ShellState};
+use crate::models::ServerProfile;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{firewalld_server, fw_server, Live};
-use crate::ssh::{cancel_operation, SshClient, OPERATION_CANCELLED};
+use crate::ssh::{cancel_operation, SshClient};
 use crate::sudo::live_tests::{root_client, LiveAccount, ADDRESS, PASSWORD};
+use crate::sudo::RightsGap;
+use crate::AppError;
 use std::time::Duration;
 
 /// Тестовый сервер: хранилище, профиль root и порт.
@@ -35,9 +37,10 @@ impl Stand {
 
     /// Команда от root.
     fn sh(&self, command: &str) -> String {
-        with_client(&self.live.store, &self.root, None, |client, _| {
-            client.exec_ok(command)
-        })
+        with_client(
+            &ServerCall::new(&self.live.store, &self.root),
+            |client, _| client.exec_ok(command),
+        )
         .unwrap()
         .trim()
         .to_string()
@@ -59,7 +62,7 @@ impl Stand {
         name: &str,
         password: Option<&str>,
         groups: &[&str],
-    ) -> Result<AccountOutcome, String> {
+    ) -> Result<AccountOutcome, AppError> {
         let input = NewAccount {
             name: name.to_string(),
             home: String::new(),
@@ -67,7 +70,7 @@ impl Stand {
             groups: names(groups),
             password: password.map(str::to_string),
         };
-        create(&self.live.store, &self.root, &input, None)
+        create(&ServerCall::new(&self.live.store, &self.root), &input)
     }
 
     /// Входит ли пользователь с этим паролем.
@@ -77,7 +80,7 @@ impl Stand {
 
     /// Дополнительные группы пользователя.
     fn groups(&self, name: &str) -> Vec<String> {
-        let list = list(&self.live.store, &self.root, None).unwrap();
+        let list = list(&ServerCall::new(&self.live.store, &self.root)).unwrap();
         let user = list.users.into_iter().find(|user| user.name == name);
         let mut groups = user.unwrap().supplementary_groups;
         groups.sort();
@@ -91,7 +94,7 @@ impl Stand {
 
     /// Состояние входа пользователя, как его видит экран.
     fn state(&self, name: &str) -> LoginState {
-        match logins(&self.live.store, &self.root, None).unwrap() {
+        match logins(&ServerCall::new(&self.live.store, &self.root)).unwrap() {
             AccountLogins::Read { logins } => {
                 logins
                     .iter()
@@ -134,6 +137,7 @@ fn live_the_state_agrees_with_a_real_login() {
     on_both(|stand| {
         let store = &stand.live.store;
         let root = &stand.root;
+        let call = &ServerCall::new(store, root);
         assert_eq!(
             stand.create("ann", Some("First-1x"), &["doors"]),
             Ok(AccountOutcome::Done)
@@ -143,28 +147,28 @@ fn live_the_state_agrees_with_a_real_login() {
         assert!(stand.enters("ann", "First-1x"));
         assert_eq!(stand.groups("ann"), ["doors"]);
 
-        let stale = set_lock(store, root, "ann", uid + 1, true, None);
+        let stale = set_lock(call, "ann", uid + 1, true);
         assert_eq!(reason_of(stale), AccountReason::Changed);
         assert!(stand.enters("ann", "First-1x"));
 
-        let locked = set_lock(store, root, "ann", uid, true, None);
+        let locked = set_lock(call, "ann", uid, true);
         assert_eq!(locked, Ok(AccountOutcome::Done));
         assert_eq!(stand.state("ann"), LoginState::Locked);
         assert!(!stand.enters("ann", "First-1x"));
 
-        let changed = set_password(store, root, "ann", uid, "Second 1:x'", false, None);
+        let changed = set_password(call, "ann", uid, "Second 1:x'", false);
         assert_eq!(changed, Ok(AccountOutcome::StillClosed));
         assert!(!stand.enters("ann", "Second 1:x'"));
-        let opened = set_lock(store, root, "ann", uid, false, None);
+        let opened = set_lock(call, "ann", uid, false);
         assert_eq!(opened, Ok(AccountOutcome::Done));
         assert!(stand.enters("ann", "Second 1:x'"));
 
         assert_eq!(stand.create("kim", None, &[]), Ok(AccountOutcome::Done));
         assert_eq!(stand.state("kim"), LoginState::KeyOnly);
         let kim = stand.uid("kim");
-        set_lock(store, root, "kim", kim, true, None).unwrap();
+        set_lock(call, "kim", kim, true).unwrap();
         assert_eq!(stand.state("kim"), LoginState::Locked);
-        let opened = set_lock(store, root, "kim", kim, false, None);
+        let opened = set_lock(call, "kim", kim, false);
         assert_eq!(opened, Ok(AccountOutcome::KeyOnly));
 
         assert_eq!(
@@ -173,13 +177,13 @@ fn live_the_state_agrees_with_a_real_login() {
         );
         // Прошлые входы завершаются не сразу, а с процессами запись не удалить.
         stand.sh("pkill -KILL -u ann; sleep 1; true");
-        let plan = removal_plan(store, root, "ann", None).unwrap();
+        let plan = removal_plan(call, "ann").unwrap();
         assert_eq!((plan.uid, plan.home_kept, plan.crontab), (uid, None, false));
-        let removed = remove(store, root, "ann", uid, &plan.home, true, None);
+        let removed = remove(call, "ann", uid, &plan.home, true);
         assert_eq!(removed, Ok(AccountOutcome::Done));
         assert_eq!(stand.sh("ls /home | grep -c '^ann$' || true"), "0");
         assert_eq!(
-            reason_of(remove(store, root, "root", 0, "/root", false, None)),
+            reason_of(remove(call, "root", 0, "/root", false)),
             AccountReason::IsRoot
         );
     });
@@ -214,11 +218,12 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
     on_both(|stand| {
         let store = &stand.live.store;
         let boss = stand.user("boss").id;
+        let call = &ServerCall::new(store, &boss);
         let uid = stand.uid("boss");
         let both = names(&["doors", "ops"]);
 
         // Имя `ops` приложению не известно: потерю root показывает проверка.
-        let asked = set_groups(store, &boss, "boss", &both, &names(&["doors"]), false, None);
+        let asked = set_groups(call, "boss", &both, &names(&["doors"]), false);
         assert_eq!(
             asked,
             Ok(AccountOutcome::AdminAccessAtRisk {
@@ -231,7 +236,7 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
             "echo 'AllowGroups root doors' >> /etc/ssh/sshd_config; pkill -HUP -o sshd; sleep 1",
         );
         for consent in [false, true] {
-            let shut = set_groups(store, &boss, "boss", &both, &names(&["ops"]), consent, None);
+            let shut = set_groups(call, "boss", &both, &names(&["ops"]), consent);
             assert!(
                 matches!(shut, Ok(AccountOutcome::RolledBack { .. })),
                 "{shut:?}"
@@ -242,13 +247,13 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
 
         for shell in ["/bin/false", "/usr/sbin/nologin"] {
             assert_eq!(
-                reason_of(set_shell(store, &boss, "boss", uid, "/bin/sh", shell, None)),
+                reason_of(set_shell(call, "boss", uid, "/bin/sh", shell)),
                 AccountReason::OwnShell
             );
         }
-        let list = list(store, &boss, None).unwrap();
+        let list = list(call).unwrap();
         // Программа есть, но команд не выполняет: видно только по соединению.
-        let useless = set_shell(store, &boss, "boss", uid, "/bin/sh", "/bin/cat", None);
+        let useless = set_shell(call, "boss", uid, "/bin/sh", "/bin/cat");
         if list.can_change_shell {
             assert!(
                 matches!(useless, Ok(AccountOutcome::RolledBack { .. })),
@@ -260,16 +265,16 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
         }
 
         assert_eq!(
-            set_password(store, &boss, "boss", uid, "Other-1x", false, None),
+            set_password(call, "boss", uid, "Other-1x", false),
             Ok(AccountOutcome::OwnPassword)
         );
         assert!(stand.enters("boss", PASSWORD));
         assert_eq!(
-            reason_of(set_lock(store, &boss, "boss", uid, true, None)),
+            reason_of(set_lock(call, "boss", uid, true)),
             AccountReason::IsActive
         );
 
-        let left = set_groups(store, &boss, "boss", &both, &names(&["doors"]), true, None);
+        let left = set_groups(call, "boss", &both, &names(&["doors"]), true);
         assert_eq!(left, Ok(AccountOutcome::Done));
         assert_eq!(stand.groups("boss"), ["doors"]);
         let user = list.users.iter().find(|user| user.name == "boss").unwrap();
@@ -279,11 +284,11 @@ fn live_the_own_account_is_checked_by_a_new_connection() {
         // Хранилище заперли: новым соединением не проверить, и изменение не
         // начинается, а просит мастер-пароль.
         store.credentials().lock();
-        let locked = set_groups(store, &boss, "boss", &names(&["doors"]), &both, true, None);
+        let locked = set_groups(call, "boss", &names(&["doors"]), &both, true);
         assert!(
             locked
                 .as_ref()
-                .is_err_and(|error| error.starts_with("MASTER_PASSWORD_REQUIRED:")),
+                .is_err_and(|error| matches!(error, AppError::MasterPasswordRequired { .. })),
             "{locked:?}"
         );
         assert_eq!(stand.groups("boss"), ["doors"]);
@@ -300,10 +305,11 @@ fn live_a_user_without_root_sees_the_list_only() {
         let created = stand.create("ann", Some(PASSWORD), &[]);
         assert_eq!(created, Ok(AccountOutcome::Done));
         let ann = stand.user("ann").id;
-        let found = list(store, &ann, None).unwrap();
+        let call = &ServerCall::new(store, &ann);
+        let found = list(call).unwrap();
         assert!(found.users.iter().any(|user| user.name == "boss"));
         assert_eq!(found.active, "ann");
-        let unknown = logins(store, &ann, None).unwrap();
+        let unknown = logins(call).unwrap();
         assert!(
             matches!(
                 unknown,
@@ -315,7 +321,7 @@ fn live_a_user_without_root_sees_the_list_only() {
             "{unknown:?}"
         );
         assert_eq!(
-            reason_of(create_group(store, &ann, "crew", None)),
+            reason_of(create_group(call, "crew")),
             AccountReason::NeedsRoot
         );
     });
@@ -328,32 +334,30 @@ fn live_groups_are_created_and_deleted() {
     on_both(|stand| {
         let store = &stand.live.store;
         let root = &stand.root;
-        assert_eq!(
-            create_group(store, root, "crew", None),
-            Ok(AccountOutcome::Done)
-        );
+        let call = &ServerCall::new(store, root);
+        assert_eq!(create_group(call, "crew"), Ok(AccountOutcome::Done));
         let of = |name: &str| {
-            let list = list(store, root, None).unwrap();
+            let list = list(call).unwrap();
             list.groups.into_iter().find(|group| group.name == name)
         };
         let crew = of("crew").unwrap();
         assert!(!crew.system && crew.local, "{crew:?}");
         assert_eq!(
-            reason_of(create_group(store, root, "crew", None)),
+            reason_of(create_group(call, "crew")),
             AccountReason::NameTaken
         );
         let boss = of("boss").unwrap();
         assert_eq!(boss.primary_of, ["boss"]);
         assert_eq!(
-            reason_of(delete_group(store, root, "boss", boss.gid, None)),
+            reason_of(delete_group(call, "boss", boss.gid)),
             AccountReason::PrimaryGroup
         );
         assert_eq!(
-            reason_of(delete_group(store, root, "crew", crew.gid + 1, None)),
+            reason_of(delete_group(call, "crew", crew.gid + 1)),
             AccountReason::Changed
         );
         assert_eq!(
-            delete_group(store, root, "crew", crew.gid, None),
+            delete_group(call, "crew", crew.gid),
             Ok(AccountOutcome::Done)
         );
         assert_eq!(of("crew"), None);
@@ -371,7 +375,7 @@ fn live_the_own_password_is_changed_with_a_known_outcome() {
         assert_eq!(made, Ok(AccountOutcome::Done));
         stand.sh("echo 'ann ALL=(ALL) ALL' >> /etc/sudoers.d/ops");
         let (ann, uid) = (stand.user("ann").id, stand.uid("ann"));
-        let changed = set_password(store, &ann, "ann", uid, "Other-1x", true, None);
+        let changed = set_password(&ServerCall::new(store, &ann), "ann", uid, "Other-1x", true);
         assert_eq!(changed, Ok(AccountOutcome::Done));
         assert!(stand.enters("ann", "Other-1x") && !stand.enters("ann", PASSWORD));
     });
@@ -388,7 +392,7 @@ fn live_changes_work_for_a_user_whose_login_shell_is_tcsh() {
     stand.sh("echo 'cshuser ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers.d/ops");
     stand.create("ann", Some(PASSWORD), &[]).unwrap();
     let (user, uid) = (stand.user("cshuser").id, stand.uid("ann"));
-    let locked = set_lock(store, &user, "ann", uid, true, None);
+    let locked = set_lock(&ServerCall::new(store, &user), "ann", uid, true);
     assert_eq!(locked, Ok(AccountOutcome::Done));
     assert_eq!(stand.state("ann"), LoginState::Locked);
 }
@@ -403,7 +407,13 @@ fn live_an_empty_own_shell_is_put_back() {
     let stand = Stand::new(live, root, 2227);
     stand.sh("sed -i 's#^\\(boss:.*:\\)[^:]*$#\\1#' /etc/passwd");
     let (boss, uid) = (stand.user("boss").id, stand.uid("boss"));
-    let useless = set_shell(&stand.live.store, &boss, "boss", uid, "", "/bin/cat", None);
+    let useless = set_shell(
+        &ServerCall::new(&stand.live.store, &boss),
+        "boss",
+        uid,
+        "",
+        "/bin/cat",
+    );
     assert!(
         matches!(useless, Ok(AccountOutcome::RolledBack { .. })),
         "{useless:?}"
@@ -420,22 +430,20 @@ fn live_the_own_group_is_left_before_it_is_deleted() {
     on_both(|stand| {
         let store = &stand.live.store;
         let boss = stand.user("boss").id;
+        let call = &ServerCall::new(store, &boss);
         let gid = stand
             .sh("getent group doors | cut -d: -f3")
             .parse()
             .unwrap();
         assert_eq!(
-            reason_of(delete_group(store, &boss, "doors", gid, None)),
+            reason_of(delete_group(call, "doors", gid)),
             AccountReason::OwnGroup
         );
         assert_eq!(stand.groups("boss"), ["doors", "ops"]);
         let both = names(&["doors", "ops"]);
-        let left = set_groups(store, &boss, "boss", &both, &names(&["ops"]), false, None);
+        let left = set_groups(call, "boss", &both, &names(&["ops"]), false);
         assert_eq!(left, Ok(AccountOutcome::Done));
-        assert_eq!(
-            delete_group(store, &boss, "doors", gid, None),
-            Ok(AccountOutcome::Done)
-        );
+        assert_eq!(delete_group(call, "doors", gid), Ok(AccountOutcome::Done));
     });
 }
 
@@ -448,7 +456,7 @@ fn live_a_cancelled_change_says_what_the_server_has() {
         let store = &stand.live.store;
         let root = &stand.root;
         // Соединение открыто заранее: иначе отмена пришлась бы на вход.
-        create_group(store, root, "crew", None).unwrap();
+        create_group(&ServerCall::new(store, root), "crew").unwrap();
         let mut finished = 0;
         for step in 0..8 {
             let before = stand.groups("boss");
@@ -461,17 +469,15 @@ fn live_a_cancelled_change_says_what_the_server_has() {
             let result = std::thread::scope(|scope| {
                 let running = scope.spawn(|| {
                     set_groups(
-                        store,
-                        root,
+                        &ServerCall::new(store, root).within(&operation),
                         "boss",
                         &before,
                         &wanted,
                         false,
-                        Some(&operation),
                     )
                 });
                 std::thread::sleep(Duration::from_millis(40 * step));
-                let _ = cancel_operation(&operation);
+                cancel_operation(&operation);
                 running.join().unwrap()
             });
             match result {
@@ -481,7 +487,7 @@ fn live_a_cancelled_change_says_what_the_server_has() {
                     finished += 1;
                 }
                 Err(error) => {
-                    assert_eq!(error, OPERATION_CANCELLED);
+                    assert!(error.is_cancelled());
                     assert_eq!(stand.groups("boss"), before);
                 }
             }
@@ -525,7 +531,13 @@ fn live_a_killed_script_has_an_unknown_outcome() {
     let _turn = firewall_server_turn();
     let mut live = LiveAccount::connect("fwadmin", PASSWORD);
     for script in ["kill -KILL $$", "kill -TERM $$"] {
-        let error = live.client.exec(script).err().unwrap_or_default();
+        let error = live
+            .client
+            .exec(script)
+            .err()
+            .map(|error| error.to_string())
+            .map(|error| error.to_string())
+            .unwrap_or_default();
         assert!(error.contains("signal"), "{script}: {error:?}");
     }
 }

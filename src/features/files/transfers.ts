@@ -9,7 +9,7 @@
  */
 import { shallowRef } from "vue";
 import { pickFiles, pickFolder, pickSaveTarget } from "@/shared/api/local-files";
-import type { FolderEntry, TransferProgress } from "@/shared/api/models";
+import type { FolderEntry } from "@/shared/api/models";
 import { reportOutcome, runOperation } from "@/shared/api/operations";
 import { platform } from "@/shared/api/window";
 import { i18n } from "@/shared/i18n";
@@ -89,7 +89,7 @@ async function uploadOne(serverId: string, folder: string, localPath: string): P
   const name = baseName(localPath);
   const here = (): boolean => files.shows(serverId, folder);
   /** Вопрос «заменить?» — не неудача: пока на него не ответили, итога у загрузки нет. */
-  const upload = (overwrite: boolean): Promise<TransferProgress> => runOperation<TransferProgress>(
+  const upload = (overwrite: boolean): Promise<null> => runOperation<null>(
     "upload_path",
     { serverId, localPath, remotePath: folder, overwrite },
     { subject: name, expects: overwrite ? undefined : (error) => conflictOf(error) !== null },
@@ -170,7 +170,7 @@ export async function downloadEntries(serverId: string, entries: readonly Folder
     : await choose(serverId, () => pickSaveTarget(single.name), "downloadFile", (path) => path);
   if (localPath === null) return;
   for (const entry of entries) {
-    void runOperation<TransferProgress>("download_path", { serverId, remotePath: entry.path, localPath, intoFolder }, { subject: entry.name }).catch((error: unknown) => {
+    void runOperation<null>("download_path", { serverId, remotePath: entry.path, localPath, intoFolder }, { subject: entry.name }).catch((error: unknown) => {
       // Неудача уже в списке операций; на экране она нужна, только пока на эту папку смотрят.
       if (!(error instanceof OperationCancelledError) && files.shows(serverId, files.stateOf(serverId).path)) files.setNotice(serverId, { text: failureLines(error), failed: true });
     });

@@ -5,12 +5,47 @@
 //! сервер на прежнем адресе: за новым может быть другая машина. Вместе с сервером
 //! строку удаляет сама база.
 
-use crate::models::{ProblemLevel, SavedSummary, ServerSummary, SummaryAddress, SummaryDisk};
+use crate::models::{ProblemLevel, SummaryAddress};
 use crate::storage::Store;
+use crate::AppError;
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+/// Самый заполненный диск в сводке сервера.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryDisk {
+    pub mount: String,
+    pub percent: f64,
+}
+
+/// Последнее известное о состоянии сервера. `None` — сервер этого не сообщил.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSummary {
+    /// Когда получено, в миллисекундах по часам приложения.
+    pub read_at: i64,
+    pub memory_percent: Option<f64>,
+    pub disk: Option<SummaryDisk>,
+    /// Средняя нагрузка за пять минут.
+    pub load: Option<f64>,
+    pub cores: Option<u32>,
+    /// Сколько проблем было показано; сведения и скрытое не считаются.
+    pub problems: u32,
+    /// Уровень самой тяжёлой из них; `None` — проблем не было.
+    pub level: Option<ProblemLevel>,
+}
+
+/// Сводка и сервер, которому она принадлежит.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSummary {
+    pub server_id: String,
+    pub summary: ServerSummary,
+}
 
 /// Сводки всех серверов, у которых они есть.
-pub(crate) fn list(store: &Store) -> Result<Vec<SavedSummary>, String> {
+pub(crate) fn list(store: &Store) -> Result<Vec<SavedSummary>, AppError> {
     let connection = store.connection()?;
     let mut statement = connection
         .prepare(
@@ -42,7 +77,7 @@ pub(crate) fn list(store: &Store) -> Result<Vec<SavedSummary>, String> {
         })
         .and_then(Iterator::collect)
         .map_err(not_read);
-    rows
+    rows.map_err(AppError::from)
 }
 
 /// Почему сводки не прочитаны.
@@ -57,7 +92,7 @@ pub(crate) fn save(
     server_id: &str,
     address: &SummaryAddress,
     summary: &ServerSummary,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     store
         .connection()?
         .execute(
@@ -82,7 +117,7 @@ pub(crate) fn save(
             ],
         )
         .map(|_| ())
-        .map_err(|error| format!("Could not save the server summary: {error}"))
+        .map_err(|error| format!("Could not save the server summary: {error}").into())
 }
 
 /// Забывает сводки этих серверов. Вызывается в транзакции, которая меняет адрес.

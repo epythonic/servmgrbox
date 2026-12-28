@@ -4,7 +4,7 @@
 //! напечатал его скрипт, но не по тексту менеджера пакетов. Интерфейс пишет
 //! объяснение на своём языке, а ответ сервера показывает рядом как есть.
 
-use crate::ssh::{sanitize_remote_message, ExecOutput, PACKAGE_FAILED};
+use crate::ssh::ExecOutput;
 use crate::sudo::RootGap;
 use serde::{Deserialize, Serialize};
 
@@ -49,7 +49,7 @@ pub(crate) enum PackageReason {
 }
 
 /// Отказ в чтении или изменении пакетов.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PackageFailure {
     pub reason: PackageReason,
@@ -64,16 +64,13 @@ impl PackageFailure {
     pub(crate) fn about(reason: PackageReason, names: Vec<String>, detail: &str) -> Self {
         Self {
             reason,
-            names: names
-                .iter()
-                .map(|name| sanitize_remote_message(name))
-                .collect(),
-            detail: sanitize_remote_message(detail.trim()),
+            names,
+            detail: detail.trim().to_string(),
         }
     }
 
     /// Отказ об одном пакете, без ответа сервера.
-    pub(crate) fn of(reason: PackageReason, name: &str) -> Self {
+    pub(crate) fn named(reason: PackageReason, name: &str) -> Self {
         Self::about(reason, vec![name.to_string()], "")
     }
 
@@ -106,24 +103,12 @@ impl PackageFailure {
             None => Self::about(PackageReason::Rejected, Vec::new(), &output.stderr),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду. Всё
-    /// остальное лежит внутри JSON и сменить причину не может.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{PACKAGE_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(PACKAGE_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Ответ скрипта.
     fn answer(exit_code: i32, stdout: &str, stderr: &str) -> ExecOutput {
@@ -131,6 +116,7 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
             exit_code,
+            truncated: false,
         }
     }
 
@@ -190,21 +176,15 @@ mod tests {
         assert!(found >= 3, "{found}");
     }
 
-    /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
+    /// Слова сервера становятся подробностью, а отказ находится в ошибке
+    /// целиком; текст отказом не считается.
     #[test]
-    fn a_failure_survives_the_trip_and_other_text_is_not_one() {
-        let failure = PackageFailure::about(
-            PackageReason::Needed,
-            vec!["nginx".to_string()],
-            " PACKAGE_FAILED:no \n",
-        );
+    fn a_failure_keeps_the_words_of_the_server() {
+        let failure =
+            PackageFailure::about(PackageReason::Needed, vec!["nginx".to_string()], " no \n");
         assert_eq!(failure.detail, "no");
-        assert_eq!(
-            PackageFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(PackageFailure::parse("E: no"), None);
-        assert_eq!(PackageFailure::parse("PACKAGE_FAILED:nonsense"), None);
+        assert_eq!(PackageFailure::of(&failure.clone().into()), Some(&failure));
+        assert_eq!(PackageFailure::of(&"no".into()), None);
     }
 
     /// Недоступность root называется своей причиной.

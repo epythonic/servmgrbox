@@ -5,8 +5,10 @@
 //! вернётся. Когда скрытое пора забыть, решает интерфейс. Вместе с сервером
 //! строки удаляет сама база.
 
-use crate::models::{HiddenProblem, ProblemLevel};
+use crate::models::ProblemLevel;
+use crate::problems::HiddenProblem;
 use crate::storage::Store;
+use crate::AppError;
 use rusqlite::params;
 
 /// Длиннее ключа не бывает: путь в Linux не длиннее 4096 байт, и буква пути
@@ -15,7 +17,7 @@ const MAX_KEY_BYTES: usize = 4 * 4096 + 64;
 
 /// Всё скрытое на всех серверах. Уровень, которого эта версия не знает,
 /// пропущен: проблему лучше показать лишний раз.
-pub(crate) fn list(store: &Store) -> Result<Vec<HiddenProblem>, String> {
+pub(crate) fn list(store: &Store) -> Result<Vec<HiddenProblem>, AppError> {
     let connection = store.connection()?;
     let mut statement = connection
         .prepare(
@@ -51,9 +53,9 @@ pub(crate) fn set(
     server_id: &str,
     problem: &str,
     level: Option<ProblemLevel>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     if problem.is_empty() || problem.len() > MAX_KEY_BYTES {
-        return Err("Invalid problem key".to_string());
+        return Err("Invalid problem key".into());
     }
     let connection = store.connection()?;
     match level {
@@ -68,7 +70,7 @@ pub(crate) fn set(
         ),
     }
     .map(|_| ())
-    .map_err(|error| format!("Could not save the hidden problems: {error}"))
+    .map_err(|error| format!("Could not save the hidden problems: {error}").into())
 }
 
 #[cfg(test)]

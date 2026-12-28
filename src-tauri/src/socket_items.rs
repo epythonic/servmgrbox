@@ -3,16 +3,19 @@
 //! ядра, службы и контейнеры по группам процессов. Этим пользуются раздел «Порты и
 //! соединения» и опись сервера.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::kernel_address::kernel_address;
-use crate::models::{
-    ContainerEngine, ListenScope, Listener, Peer, PeerState, ServerProfile, SocketContainer,
-    SocketCount, SocketList, SocketOwner, SocketProgram, SocketProtocol, SocketState,
-};
+use crate::models::ServerProfile;
+use crate::process_group::ContainerEngine;
 use crate::process_group::{container_of, unit_of};
 use crate::script_output::{new_mark, sections};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::execute_privileged_posix_script_bounded;
+use crate::sudo::read_root_script;
+use crate::AppError;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
@@ -25,22 +28,21 @@ const OWNERS_SCRIPT: &str = include_str!("scripts/socket_owners.sh");
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Отказ для ответа без конца: порт без строки выглядел бы закрытым.
-fn whole(output: &str, mark: &str) -> Result<(), String> {
+fn whole(output: &str, mark: &str) -> Result<(), AppError> {
     if sections(output, mark).contains_key("end") {
         return Ok(());
     }
-    Err("The server returned an incomplete list of ports".to_string())
+    Err("The server returned an incomplete list of ports".into())
 }
 
 /// Порты и соединения с программами, которые видны пользователю соединения.
 /// Ничего не меняет, root не нужен. `patience` — сколько ждать вывода.
-pub(crate) fn read(client: &mut SshClient, patience: Duration) -> Result<SocketList, String> {
+pub(crate) fn read(client: &mut SshClient, patience: Duration) -> Result<SocketList, AppError> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded_with_timeout(
+    let output = client.read_script(
         &format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}"),
         &[&mark],
-        OUTPUT_LIMIT,
-        patience,
+        Limits::of_output(OUTPUT_LIMIT).with_silence(patience),
     )?;
     whole(&output, &mark)?;
     Ok(list(&output, &mark))
@@ -51,7 +53,7 @@ pub(crate) fn read_as_root(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<SocketList, String> {
+) -> Result<SocketList, AppError> {
     let script = format!("{LIST_SCRIPT}\n{OWNERS_SCRIPT}");
     let (output, mark) = as_root(client, profile, store, &script)?;
     Ok(list(&output, &mark))
@@ -62,7 +64,7 @@ pub(crate) fn owners_as_root(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<Vec<SocketProgram>, String> {
+) -> Result<Vec<SocketProgram>, AppError> {
     let (output, mark) = as_root(client, profile, store, OWNERS_SCRIPT)?;
     let parts = sections(&output, &mark);
     Ok(programs(
@@ -76,15 +78,15 @@ fn as_root(
     profile: &ServerProfile,
     store: &Store,
     script: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), AppError> {
     let mark = new_mark();
-    let output = execute_privileged_posix_script_bounded(
+    let output = read_root_script(
         client,
         profile,
         store,
         script,
         &[&mark],
-        OUTPUT_LIMIT,
+        Limits::of_output(OUTPUT_LIMIT),
     )?;
     whole(&output, &mark)?;
     Ok((output, mark))
@@ -247,130 +249,176 @@ fn whose(line: &str) -> Option<(String, Vec<&str>)> {
     Some((key.join(" "), rest.to_vec()))
 }
 
-/// Собирает открытые порты и соединения из ответа скриптов.
-fn list(output: &str, mark: &str) -> SocketList {
-    let parts = sections(output, mark);
-    let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
-    let big_endian = lines("order") == ["big"];
+/// Ответ скрипта по частям, из которых собираются порты.
+struct Answer<'a> {
+    parts: HashMap<&'a str, Vec<&'a str>>,
+    big_endian: bool,
+    users: HashMap<u32, &'a str>,
+    /// Сокет → его группа процессов и отметка «только IPv6».
+    units: HashMap<&'a str, (&'a str, &'a str)>,
+    proxies: Vec<Proxy>,
+}
 
-    let users: HashMap<u32, &str> = lines("users")
-        .iter()
-        .filter_map(|line| {
+impl<'a> Answer<'a> {
+    /// Делит ответ на части и читает справочники: пользователей, единицы systemd и
+    /// `docker-proxy`.
+    fn new(output: &'a str, mark: &str) -> Self {
+        let parts = sections(output, mark);
+        let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
+        let user = |line: &&'a str| {
             let (id, name) = line.split_once(' ')?;
             Some((id.parse().ok()?, name))
-        })
-        .collect();
-    let units: HashMap<&str, (&str, &str)> = lines("units")
-        .iter()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split(' ').collect();
-            let &[socket, group, only] = fields.as_slice() else {
-                return None;
-            };
-            Some((socket, (group, only)))
-        })
-        .collect();
-    let proxies: Vec<Proxy> = lines("proxies")
-        .iter()
-        .filter_map(|line| proxy(line))
-        .collect();
-    let mut totals: HashMap<String, SocketCount> = lines("totals")
-        .iter()
-        .filter_map(|line| {
-            let (key, rest) = whose(line)?;
-            Some((key, count(&rest)?))
-        })
-        .collect();
-    let mut peers: HashMap<String, Vec<Peer>> = HashMap::new();
-    for line in lines("peers") {
-        let word = line.split(' ').next().unwrap_or_default();
-        if let (Some((key, rest)), Some(protocol)) = (whose(line), protocol(word)) {
-            if let Some(peer) = peer(protocol, &rest, big_endian) {
-                peers.entry(key).or_default().push(peer);
-            }
+        };
+        let unit = |line: &&'a str| {
+            let mut fields = line.split(' ');
+            let found = (fields.next()?, (fields.next()?, fields.next()?));
+            fields.next().is_none().then_some(found)
+        };
+        Self {
+            big_endian: lines("order") == ["big"],
+            users: lines("users").iter().filter_map(user).collect(),
+            units: lines("units").iter().filter_map(unit).collect(),
+            proxies: lines("proxies")
+                .iter()
+                .filter_map(|line| proxy(line))
+                .collect(),
+            parts,
         }
     }
 
-    let mut listeners: Vec<Listener> = Vec::new();
-    for line in lines("listeners") {
+    /// Строки части; пусто, если её нет.
+    fn lines(&self, name: &str) -> &[&'a str] {
+        self.parts.get(name).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// Соединения каждого порта и исходящие, по словам о том, чьи они.
+    fn totals(&self) -> HashMap<String, SocketCount> {
+        let total = |line: &&str| {
+            let (key, rest) = whose(line)?;
+            Some((key, count(&rest)?))
+        };
+        self.lines("totals").iter().filter_map(total).collect()
+    }
+
+    /// Удалённые адреса по тем же словам.
+    fn peers(&self) -> HashMap<String, Vec<Peer>> {
+        let mut peers: HashMap<String, Vec<Peer>> = HashMap::new();
+        for line in self.lines("peers") {
+            let word = line.split(' ').next().unwrap_or_default();
+            let (Some((key, rest)), Some(protocol)) = (whose(line), protocol(word)) else {
+                continue;
+            };
+            if let Some(peer) = peer(protocol, &rest, self.big_endian) {
+                peers.entry(key).or_default().push(peer);
+            }
+        }
+        peers
+    }
+
+    /// Открытый порт из строки части `listeners` и слова о том, чьи его соединения;
+    /// самих соединений в нём ещё нет.
+    fn listener(&self, line: &str) -> Option<(String, Listener)> {
         let fields: Vec<&str> = line.split(' ').collect();
-        let &[word, _, hex_address, hex_port, owner, socket] = fields.as_slice() else {
-            continue;
+        let &[word, _, address, hex_port, owner, socket] = fields.as_slice() else {
+            return None;
         };
-        let (Some(protocol), Some(ip), Some(number), Ok(owner)) = (
-            protocol(word),
-            kernel_address(hex_address, big_endian),
-            port(hex_port),
-            owner.parse(),
-        ) else {
-            continue;
-        };
-        let key = fields[..4].join(" ");
-        let (group, only) = units.get(socket).copied().unwrap_or(("-", "-"));
-        let container = proxies
-            .iter()
-            .find(|proxy| proxy.protocol == protocol && proxy.address == ip && proxy.port == number)
-            .map(|proxy| SocketContainer {
-                engine: ContainerEngine::Docker,
-                id: None,
-                address: proxy.container_address.clone(),
-                port: proxy.container_port,
-            })
-            .or_else(|| in_container(group));
-        listeners.push(Listener {
+        let protocol = protocol(word)?;
+        let ip = kernel_address(address, self.big_endian)?;
+        let port = port(hex_port)?;
+        let owner = owner.parse().ok()?;
+        let (group, only) = self.units.get(socket).copied().unwrap_or(("-", "-"));
+        let listener = Listener {
             protocol,
             address: ip.to_string(),
-            port: number,
+            port,
             scope: scope(ip),
             also_ipv4: match only {
                 "0" => Some(true),
                 "1" => Some(false),
-                // Ответ для `::` уточняется ниже: нужны остальные порты.
+                // Ответ для `::` уточняет `settle_ipv4`: нужны остальные порты.
                 _ if ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) => None,
                 _ => Some(false),
             },
             socket: socket.to_string(),
             owner: SocketOwner {
                 id: owner,
-                name: users.get(&owner).map(ToString::to_string),
+                name: self.users.get(&owner).map(ToString::to_string),
             },
             unit: unit_of(group),
-            container,
-            // На одном адресе может ждать несколько сокетов, и чьё соединение, ядро
-            // не говорит. Оно считается один раз, у первого.
-            total: totals.remove(&key).unwrap_or_default(),
-            peers: peers.remove(&key).unwrap_or_default(),
-        });
+            container: self
+                .proxied(protocol, ip, port)
+                .or_else(|| in_container(group)),
+            total: SocketCount::default(),
+            peers: Vec::new(),
+        };
+        Some((fields[..4].join(" "), listener))
     }
-    // Тот же порт на 0.0.0.0 занят отдельно: значит, `::` его не принимает.
+
+    /// Контейнер, порт которого держит `docker-proxy`.
+    fn proxied(&self, protocol: SocketProtocol, ip: IpAddr, port: u16) -> Option<SocketContainer> {
+        let proxy = self.proxies.iter().find(|proxy| {
+            proxy.protocol == protocol && proxy.address == ip && proxy.port == port
+        })?;
+        Some(SocketContainer {
+            engine: ContainerEngine::Docker,
+            id: None,
+            address: proxy.container_address.clone(),
+            port: proxy.container_port,
+        })
+    }
+}
+
+/// Уточняет, принимает ли порт на `::` и IPv4: тот же порт на 0.0.0.0 занят
+/// отдельно — значит, нет.
+fn settle_ipv4(listeners: &mut [Listener]) {
     let on_ipv4: Vec<(SocketProtocol, u16)> = listeners
         .iter()
         .filter(|listener| listener.address == "0.0.0.0")
         .map(|listener| (listener.protocol, listener.port))
         .collect();
-    for listener in &mut listeners {
+    for listener in listeners {
         if listener.also_ipv4.is_none() && on_ipv4.contains(&(listener.protocol, listener.port)) {
             listener.also_ipv4 = Some(false);
         }
     }
+}
+
+/// Собирает открытые порты и соединения из ответа скриптов.
+fn list(output: &str, mark: &str) -> SocketList {
+    let answer = Answer::new(output, mark);
+    let mut totals = answer.totals();
+    let mut peers = answer.peers();
+    let mut listeners = Vec::new();
+    for line in answer.lines("listeners") {
+        let Some((key, mut listener)) = answer.listener(line) else {
+            continue;
+        };
+        // На одном адресе может ждать несколько сокетов, и чьё соединение, ядро
+        // не говорит. Оно считается один раз, у первого.
+        listener.total = totals.remove(&key).unwrap_or_default();
+        listener.peers = peers.remove(&key).unwrap_or_default();
+        listeners.push(listener);
+    }
+    settle_ipv4(&mut listeners);
     listeners.sort_by(|one, other| {
         (one.port, one.protocol, &one.address).cmp(&(other.port, other.protocol, &other.address))
     });
 
-    let mut outgoing: Vec<Peer> = Vec::new();
-    for key in ["tcp out - -", "udp out - -"] {
-        outgoing.extend(peers.remove(key).unwrap_or_default());
-    }
+    let mut outgoing: Vec<Peer> = ["tcp out - -", "udp out - -"]
+        .into_iter()
+        .flat_map(|key| peers.remove(key).unwrap_or_default())
+        .collect();
     outgoing.sort_by_key(|peer| std::cmp::Reverse(peer.count));
 
     SocketList {
         listeners,
         outgoing,
         outgoing_total: totals.remove("all out - -").unwrap_or_default(),
-        programs: programs(lines("owners")),
-        all_programs: lines("user") == ["0"],
+        programs: programs(answer.lines("owners")),
+        all_programs: answer.lines("user") == ["0"],
         // Четвёртое слово SSH_CONNECTION — порт, принявший соединение.
-        ssh_port: lines("connection")
+        ssh_port: answer
+            .lines("connection")
             .first()
             .and_then(|line| line.split_whitespace().nth(3)?.parse().ok()),
     }
@@ -379,7 +427,7 @@ fn list(output: &str, mark: &str) -> SocketList {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::SystemdUnit;
+    use crate::process_group::SystemdUnit;
 
     /// Ответ собран из строк, снятых в Debian 12 и Docker 29.
     const ANSWER: &str = "M order\nlittle\nM listeners\ntcp 4 00000000 0016 0 101\ntcp 6 00000000000000000000000000000000 0016 0 102\ntcp 4 0100007F 1538 999 103\nudp 4 00000000 0035 7 104\ntcp 4 00000000 1F90 0 105\ntcp 6 00000000000000000000000000000000 1E61 0 106\ntcp 6 5634 0 0 0\ntcp 6 5634 12FDDEBC9A78563412F0DEBC9A78 20FB 0 107\nM totals\ntcp 4 00000000 0016 2 0 1 2\nall out - - 4 1 0 2\nM peers\ntcp 4 00000000 0016 0100000A - 2 01=1,06=1\ntcp 4 00000000 0016 0200000A - 1 01=1\ntcp out - - 0300000A 01BB 4 01=3,02=1\nudp out - - 08080808 0035 1 01=1\ntcp 6 00000000000000000000000000000000 1E61 0000000000000000FFFF00000900007F - 1 01=1\nM users\n0 root\n999 postgres\nM units\n101 /system.slice/ssh.service -\n102 /system.slice/ssh.service 1\n106 /system.slice/late.socket 0\nM proxies\n/usr/local/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 8080 -container-ip 172.18.0.2 -container-port 80 -use-listen-fd \nM connection\n10.0.0.1 50000 10.0.0.9 22\nM user\n1000\nM owners\n103\t70\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n103\t71\t/system.slice/system-postgresql.slice/postgresql@15-main.service\tpostgres\n";

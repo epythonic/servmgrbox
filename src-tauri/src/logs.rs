@@ -4,21 +4,24 @@
 //! Источник и права выясняет проба, которая ничего не меняет; само чтение ведёт
 //! `log_stream.rs`.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::compose_target::{
     compose_command, find_program, is_project_name, running_sources, ComposeSource,
 };
 use crate::container_runtime;
 use crate::journal_access;
 use crate::log_failure::{LogFailure, LogReason};
-use crate::models::{
-    LogFile, LogFiles, LogLevel, LogOrigin, LogPeriod, LogRequest, LogSource, ServerProfile,
-};
+use crate::models::ServerProfile;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, ContainerRuntime, SshClient,
-    COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::sudo::{self, RootAccess};
+use crate::AppError;
 
 /// Узнаёт источник системного журнала и доступность файла.
 const SOURCE_SCRIPT: &str = include_str!("scripts/log_source.sh");
@@ -102,8 +105,8 @@ impl Found {
 }
 
 /// Отказ без слов сервера в виде ошибки бэкенда.
-fn refused(reason: LogReason) -> String {
-    LogFailure::new(reason, "").into_error()
+fn refused(reason: LogReason) -> AppError {
+    LogFailure::new(reason, "").into()
 }
 
 /// Запуск скрипта из текста с этими аргументами в другой оболочке.
@@ -123,7 +126,7 @@ pub(crate) fn prepare(
     profile: &ServerProfile,
     store: &Store,
     request: &LogRequest,
-) -> Result<Reading, String> {
+) -> Result<Reading, AppError> {
     let lines = request.lines.clamp(1, MAX_LINES);
     match &request.source {
         LogSource::System => {
@@ -189,13 +192,14 @@ fn locate(
     profile: &ServerProfile,
     store: &Store,
     arguments: &[&str],
-) -> Result<(Found, Option<RootAccess>, Option<LogFailure>), String> {
+) -> Result<(Found, Option<RootAccess>, Option<LogFailure>), AppError> {
     let script = format!("{}\n{SOURCE_SCRIPT}", journal_access::SCRIPT);
     let read = |answer: String| {
         Found::parse(&answer)
-            .ok_or_else(|| LogFailure::new(LogReason::NotStarted, &answer).into_error())
+            .ok_or_else(|| AppError::from(LogFailure::new(LogReason::NotStarted, &answer)))
     };
-    let found = read(client.exec_posix_script_bounded(&script, arguments, SOURCE_LIMIT_BYTES)?)?;
+    let found =
+        read(client.read_script(&script, arguments, Limits::of_output(SOURCE_LIMIT_BYTES))?)?;
     if !found.is_better_as_root() {
         return Ok((found, None, None));
     }
@@ -203,13 +207,13 @@ fn locate(
         Ok(root) => root,
         Err(gap) => return Ok((found, None, Some(LogFailure::without_root(gap)))),
     };
-    let found = read(sudo::execute_privileged_posix_script_bounded(
+    let found = read(sudo::read_root_script(
         client,
         profile,
         store,
         &script,
         arguments,
-        SOURCE_LIMIT_BYTES,
+        Limits::of_output(SOURCE_LIMIT_BYTES),
     )?)?;
     Ok((found, Some(root), None))
 }
@@ -220,7 +224,7 @@ fn local(
     request: &LogRequest,
     service: Option<&str>,
     lines: u32,
-) -> Result<Reading, String> {
+) -> Result<Reading, AppError> {
     let (command, origin) = match &found {
         Found::Journal { .. } => (journal_command(request, service, lines), LogOrigin::Journal),
         Found::Buffer { whole: false } => {
@@ -240,7 +244,7 @@ fn local(
         Found::Denied => {
             return Err(gap
                 .unwrap_or_else(|| LogFailure::new(LogReason::NeedsRoot, ""))
-                .into_error())
+                .into())
         }
         Found::Other => return Err(refused(LogReason::NotAFile)),
         Found::Missing => return Err(refused(LogReason::NotFound)),
@@ -284,7 +288,7 @@ fn since_argument(since: Option<LogPeriod>) -> String {
 }
 
 /// Путь к файлу абсолютный и занимает одну строку.
-fn check_path(path: &str) -> Result<(), String> {
+fn check_path(path: &str) -> Result<(), AppError> {
     if !path.starts_with('/') || path.contains(['\n', '\r', '\0']) {
         return Err(refused(LogReason::BadPath));
     }
@@ -293,7 +297,7 @@ fn check_path(path: &str) -> Result<(), String> {
 
 /// Имя контейнера или службы Compose: буквы, цифры, `_`, `-` и `.`, начинается с
 /// буквы или цифры, иначе программа приняла бы его за ключ.
-fn check_name(name: &str) -> Result<(), String> {
+fn check_name(name: &str) -> Result<(), AppError> {
     let known = |letter: char| letter.is_ascii_alphanumeric() || "_-.".contains(letter);
     if name.starts_with(|letter: char| letter.is_ascii_alphanumeric() || letter == '_')
         && name.chars().all(known)
@@ -305,9 +309,9 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// Среда контейнеров сервера.
-fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, AppError> {
     container_runtime::find(client)?
-        .map_err(|words| LogFailure::new(LogReason::NoRuntime, &words).into_error())
+        .map_err(|words| LogFailure::new(LogReason::NoRuntime, &words).into())
 }
 
 /// Работает ли контейнер. Отказ — контейнера нет или среда не отвечает.
@@ -317,7 +321,7 @@ fn container_state(
     store: &Store,
     runtime: &ContainerRuntime,
     name: &str,
-) -> Result<bool, String> {
+) -> Result<bool, AppError> {
     check_name(name)?;
     let mut ask = |command: String| {
         container_runtime::run(
@@ -326,8 +330,7 @@ fn container_state(
             store,
             runtime,
             &command,
-            Some(SOURCE_LIMIT_BYTES),
-            COMMAND_TIMEOUT,
+            Limits::of_output(SOURCE_LIMIT_BYTES),
         )
     };
     let state = ask(format!(
@@ -345,7 +348,7 @@ fn container_state(
     Err(if listed.exit_code == 0 {
         refused(LogReason::NotFound)
     } else {
-        LogFailure::new(LogReason::NoRuntime, &command_error(&listed)).into_error()
+        LogFailure::new(LogReason::NoRuntime, &command_error(&listed)).into()
     })
 }
 
@@ -356,10 +359,10 @@ fn through_runtime(
     store: &Store,
     runtime: &ContainerRuntime,
     command: String,
-) -> Result<Reading, String> {
+) -> Result<Reading, AppError> {
     let root = if runtime.as_root {
         let access = sudo::root_or_gap(client, profile, store)?;
-        Some(access.map_err(|gap| LogFailure::without_root(gap).into_error())?)
+        Some(access.map_err(|gap| AppError::from(LogFailure::without_root(gap)))?)
     } else {
         None
     };
@@ -380,7 +383,7 @@ fn project_command(
     runtime: &ContainerRuntime,
     project: &str,
     arguments: &str,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     if !is_project_name(project) {
         return Err(refused(LogReason::BadName));
     }
@@ -406,7 +409,7 @@ fn container_file(
     store: &Store,
     (name, path): (&str, &str),
     lines: u32,
-) -> Result<Reading, String> {
+) -> Result<Reading, AppError> {
     let runtime = runtime_of(client)?;
     if !container_state(client, profile, store, &runtime, name)? {
         return Err(refused(LogReason::NotRunning));
@@ -428,19 +431,14 @@ fn container_file(
         store,
         &runtime,
         &inside("", SOURCE_SCRIPT, &["file", path]),
-        Some(SOURCE_LIMIT_BYTES),
-        COMMAND_TIMEOUT,
+        Limits::of_output(SOURCE_LIMIT_BYTES),
     )?;
     match Found::parse(&answer.stdout) {
         Some(Found::Readable(_)) => {}
         Some(Found::Missing) => return Err(refused(LogReason::NotFound)),
         Some(Found::Denied) => return Err(refused(LogReason::NeedsRoot)),
         Some(_) => return Err(refused(LogReason::NotAFile)),
-        None => {
-            return Err(
-                LogFailure::new(LogReason::NotStarted, &command_error(&answer)).into_error(),
-            )
-        }
+        None => return Err(LogFailure::new(LogReason::NotStarted, &command_error(&answer)).into()),
     }
     // Связь с приложением `log_follow.sh` держит в дескрипторе 3.
     let command = format!(
@@ -456,25 +454,25 @@ fn container_file(
 
 /// Файлы журналов из `/var/log`, свежие первыми. Читается от root, если он
 /// доступен: иначе закрытые папки не видны. Отказ — папки нет.
-pub fn log_files(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<LogFiles, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        let list = client.exec_posix_script_bounded(FILES_SCRIPT, &[FILE_COUNT], FILES_LIMIT_BYTES);
-        let files = parse_files(&list?);
-        let closed = files.closed_folders || files.files.iter().any(|file| !file.readable);
-        if !closed || sudo::root_gap(client, profile, store)?.is_some() {
-            return Ok(files);
-        }
-        sudo::execute_privileged_posix_script_bounded(
-            client,
-            profile,
-            store,
+pub fn log_files(call: &ServerCall) -> Result<LogFiles, AppError> {
+    with_client(call, |client, profile| {
+        let list = client.read_script(
             FILES_SCRIPT,
             &[FILE_COUNT],
-            FILES_LIMIT_BYTES,
+            Limits::of_output(FILES_LIMIT_BYTES),
+        );
+        let files = parse_files(&list?);
+        let closed = files.closed_folders || files.files.iter().any(|file| !file.readable);
+        if !closed || sudo::root_gap(client, profile, &call.store)?.is_some() {
+            return Ok(files);
+        }
+        sudo::read_root_script(
+            client,
+            profile,
+            &call.store,
+            FILES_SCRIPT,
+            &[FILE_COUNT],
+            Limits::of_output(FILES_LIMIT_BYTES),
         )
         .map(|list| parse_files(&list))
     })
@@ -504,6 +502,7 @@ fn parse_files(output: &str) -> LogFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Запрос этого источника.
     fn request(source: LogSource) -> LogRequest {
@@ -516,8 +515,8 @@ mod tests {
     }
 
     /// Причина отказа из ошибки.
-    fn reason(error: &str) -> LogReason {
-        LogFailure::parse(error).unwrap().reason
+    fn reason(error: &AppError) -> LogReason {
+        LogFailure::of(error).unwrap().reason
     }
 
     /// Ответ пробы разбирается целиком, вместе с пробелами пути.

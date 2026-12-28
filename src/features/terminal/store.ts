@@ -8,7 +8,7 @@
  */
 import { defineStore } from "pinia";
 import { shallowRef } from "vue";
-import type { SessionEnd } from "@/shared/api/models";
+import type { ScreenSize, SessionEnd } from "@/shared/api/models";
 import { cancelRead } from "@/shared/api/operations";
 import { closeTerminal, confirmOutput, onTerminalClosed, onTerminalOutput, readTerminalJob, resizeTerminal, sendInput, startTerminal } from "@/shared/api/terminals";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
@@ -58,7 +58,7 @@ export const useTerminals = defineStore("terminals", () => {
   /** Нынешний сеанс каждой вкладки. */
   const sessions = new Map<string, string>();
   /** Последний размер экрана каждой вкладки. */
-  const sizes = new Map<string, { cols: number; rows: number }>();
+  const sizes = new Map<string, ScreenSize>();
   /** Конец очереди ввода каждого сеанса: порции не должны обогнать друг друга. */
   const inputs = new Map<string, Promise<void>>();
 
@@ -106,7 +106,7 @@ export const useTerminals = defineStore("terminals", () => {
     /** Нужен ли ещё этот сеанс: вкладку могли закрыть. */
     const wanted = (): boolean => sessions.get(id) === sessionId;
     try {
-      await startTerminal({ sessionId, serverId: view.serverId, cols, rows, command: view.command }, slotOf(id));
+      await startTerminal({ sessionId, serverId: view.serverId, size: { cols, rows }, command: view.command }, slotOf(id));
       if (!wanted()) {
         closeTerminal(sessionId);
         return;
@@ -142,7 +142,7 @@ export const useTerminals = defineStore("terminals", () => {
   function resize(id: string, cols: number, rows: number): void {
     sizes.set(id, { cols, rows });
     const sessionId = sessions.get(id);
-    if (sessionId && viewOf(id)?.state === "open") void resizeTerminal(sessionId, cols, rows).catch(() => undefined);
+    if (sessionId && viewOf(id)?.state === "open") void resizeTerminal(sessionId, { cols, rows }).catch(() => undefined);
   }
 
   /** Закрывает терминал вместе с вкладкой. */

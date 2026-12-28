@@ -5,10 +5,26 @@
 //! ошибкой в них он не запустится, и подключиться к серверу будет нельзя.
 //! Проверка говорит только об этом: пустит ли он пользователя, она не знает.
 
-use crate::models::{ServerProfile, SshConfigVerdict};
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::models::ServerProfile;
+use crate::ssh::Limits;
+use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::execute_privileged_posix_script_bounded;
+use crate::sudo::read_root_script;
+use crate::AppError;
+use serde::Serialize;
+
+/// Запустится ли сервер SSH со своими настройками.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum SshConfigVerdict {
+    Valid,
+    /// Не запустится; `detail` — слова sshd.
+    Invalid {
+        detail: String,
+    },
+    /// Проверить нечем: соединение обслуживает другая программа.
+    Unknown,
+}
 
 /// Скрипт проверки; его же проверяют сценарии в `scripts/access/`.
 const SCRIPT: &str = include_str!("scripts/ssh_config_check.sh");
@@ -22,9 +38,16 @@ pub(crate) fn check(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<SshConfigVerdict, String> {
-    execute_privileged_posix_script_bounded(client, profile, store, SCRIPT, &[], LIMIT)
-        .map(|answer| verdict(&answer))
+) -> Result<SshConfigVerdict, AppError> {
+    read_root_script(
+        client,
+        profile,
+        store,
+        SCRIPT,
+        &[],
+        Limits::of_output(LIMIT),
+    )
+    .map(|answer| verdict(&answer))
 }
 
 /// Читает ответ скрипта. Незнакомый ответ — «неизвестно», а не «верны».
@@ -33,7 +56,7 @@ fn verdict(answer: &str) -> SshConfigVerdict {
     match lines.next().map(str::trim) {
         Some("valid") => SshConfigVerdict::Valid,
         Some("invalid") => SshConfigVerdict::Invalid {
-            detail: sanitize_remote_message(&lines.take(TOLD_LINES).collect::<Vec<_>>().join("\n")),
+            detail: lines.take(TOLD_LINES).collect::<Vec<_>>().join("\n"),
         },
         _ => SshConfigVerdict::Unknown,
     }

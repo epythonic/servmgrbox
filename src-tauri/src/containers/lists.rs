@@ -1,14 +1,20 @@
 //! Списки контейнеров, образов, томов и сетей и нагрузка контейнеров.
 
 use crate::container_failure::{ContainerFailure, ContainerReason};
+use crate::container_items::Container;
 use crate::container_items::{
     json_text, parse_containers, read_items, records, reported, ITEM_LIMIT,
 };
 use crate::container_runtime::{self, find};
-use crate::models::*;
-use crate::script_output::sections;
-use crate::ssh::{with_client, ContainerRuntime, SshClient, COMMAND_TIMEOUT};
+use crate::containers::{
+    ContainerImage, ContainerLoad, ContainerNetwork, ContainerVolume, ResourceKind, ResourceList,
+};
+use crate::models::ServerProfile;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
+use crate::ssh::{with_client, ContainerRuntime, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -19,28 +25,26 @@ const LOAD_LIMIT_BYTES: usize = 1024 * 1024;
 const BUILTIN_NETWORKS: [&str; 4] = ["bridge", "host", "none", "podman"];
 
 /// Среда контейнеров сервера; её отсутствие — отказ `Unavailable`.
-pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, String> {
+pub(super) fn runtime_of(client: &mut SshClient) -> Result<ContainerRuntime, AppError> {
     find(client)?.map_err(|detail| {
         ContainerFailure {
             detail,
             ..ContainerFailure::new(ContainerReason::Unavailable, "")
         }
-        .into_error()
+        .into()
     })
 }
 
 /// Читает раздел целиком и разбирает его записи.
 fn list<T>(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     section: &str,
     parse: impl Fn(&HashMap<&str, Vec<&str>>) -> Vec<T>,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<T>, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+) -> Result<ResourceList<T>, AppError> {
+    with_client(call, |client, profile| {
         let runtime = runtime_of(client)?;
-        let (output, mark) = read_items(client, profile, store, &runtime, section, "")?;
-        let parts = sections(&output, &mark);
+        let answer = read_items(client, profile, &call.store, &runtime, section, "")?;
+        let parts = answer.parts();
         let mut items = parse(&parts);
         let truncated = items.len() > ITEM_LIMIT || parts.contains_key("cut");
         items.truncate(ITEM_LIMIT);
@@ -53,45 +57,23 @@ fn list<T>(
 }
 
 /// Все контейнеры сервера с их состоянием, без нагрузки.
-pub fn list_containers(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<Container>, String> {
-    list(
-        store,
-        server_id,
-        "containers",
-        parse_containers,
-        operation_id,
-    )
+pub fn list_containers(call: &ServerCall) -> Result<ResourceList<Container>, AppError> {
+    list(call, "containers", parse_containers)
 }
 
 /// Все образы: запись на каждую метку.
-pub fn list_images(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerImage>, String> {
-    list(store, server_id, "images", parse_images, operation_id)
+pub fn list_images(call: &ServerCall) -> Result<ResourceList<ContainerImage>, AppError> {
+    list(call, "images", parse_images)
 }
 
 /// Все тома с отметкой, пользуется ли ими кто-нибудь.
-pub fn list_volumes(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerVolume>, String> {
-    list(store, server_id, "volumes", parse_volumes, operation_id)
+pub fn list_volumes(call: &ServerCall) -> Result<ResourceList<ContainerVolume>, AppError> {
+    list(call, "volumes", parse_volumes)
 }
 
 /// Все сети.
-pub fn list_networks(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<ResourceList<ContainerNetwork>, String> {
-    list(store, server_id, "networks", parse_networks, operation_id)
+pub fn list_networks(call: &ServerCall) -> Result<ResourceList<ContainerNetwork>, AppError> {
+    list(call, "networks", parse_networks)
 }
 
 /// Имена всех ресурсов этого вида: по ним узнают, занято ли имя и есть ли ещё
@@ -102,15 +84,15 @@ pub(super) fn names(
     store: &Store,
     runtime: &ContainerRuntime,
     kind: ResourceKind,
-) -> Result<HashSet<String>, String> {
+) -> Result<HashSet<String>, AppError> {
     let section = match kind {
         ResourceKind::Container => "containers",
         ResourceKind::Image => "images",
         ResourceKind::Volume => "volumes",
         ResourceKind::Network => "networks",
     };
-    let (output, mark) = read_items(client, profile, store, runtime, section, "")?;
-    let parts = sections(&output, &mark);
+    let answer = read_items(client, profile, store, runtime, section, "")?;
+    let parts = answer.parts();
     Ok(match kind {
         ResourceKind::Container => parse_containers(&parts)
             .into_iter()
@@ -140,12 +122,8 @@ pub(super) fn names(
 /// Нагрузка работающих контейнеров. Программа измеряет её около двух секунд,
 /// поэтому она читается отдельно от списка. Если сообщить её программа не
 /// может, список пуст и ошибки нет.
-pub fn read_load(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<Vec<ContainerLoad>, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+pub fn read_load(call: &ServerCall) -> Result<Vec<ContainerLoad>, AppError> {
+    with_client(call, |client, profile| {
         let runtime = runtime_of(client)?;
         let command = format!(
             "{} stats --no-stream --format '{{\"ID\":{{{{json .ID}}}},\"CPUPerc\":{{{{json .CPUPerc}}}},\"MemUsage\":{{{{json .MemUsage}}}},\"MemPerc\":{{{{json .MemPerc}}}}}}'",
@@ -154,11 +132,10 @@ pub fn read_load(
         let output = container_runtime::run(
             client,
             profile,
-            store,
+            &call.store,
             &runtime,
             &command,
-            Some(LOAD_LIMIT_BYTES),
-            COMMAND_TIMEOUT,
+            Limits::of_output(LOAD_LIMIT_BYTES),
         )?;
         Ok(if output.exit_code == 0 {
             parse_load(&output.stdout)
@@ -185,7 +162,7 @@ fn parse_images(parts: &HashMap<&str, Vec<&str>>) -> Vec<ContainerImage> {
             id: json_text(item, "ID"),
             repository: reported(item, "Repository"),
             tag: reported(item, "Tag"),
-            size_bytes: parse_human_size(&json_text(item, "Size")),
+            size_bytes: parse_size(&json_text(item, "Size")),
             created_at: listed_moment(&json_text(item, "CreatedAt")),
         })
         .collect()
@@ -255,45 +232,39 @@ pub(super) fn parse_percent(value: &str) -> Option<f64> {
 
 /// Два размера из записи вида `1.2MB / 3GB`.
 pub(super) fn parse_pair_sizes(value: &str) -> (Option<u64>, Option<u64>) {
-    let values: Vec<Option<u64>> = value.split('/').take(2).map(parse_human_size).collect();
-    (
-        values.first().copied().flatten(),
-        values.get(1).copied().flatten(),
-    )
+    let (first, second) = value.split_once('/').unwrap_or((value, ""));
+    (parse_size(first), parse_size(second))
 }
 
-/// Размер в байтах из записи с двоичной или десятичной приставкой.
-fn parse_human_size(value: &str) -> Option<u64> {
-    let value = value.trim().replace(' ', "");
-    let lower = value.to_ascii_lowercase();
-    let suffixes = [
-        ("tib", 1024_f64.powi(4)),
-        ("tb", 1000_f64.powi(4)),
-        ("gib", 1024_f64.powi(3)),
-        ("gb", 1000_f64.powi(3)),
-        ("mib", 1024_f64.powi(2)),
-        ("mb", 1000_f64.powi(2)),
-        ("kib", 1024_f64),
-        ("kb", 1000_f64),
-        ("b", 1_f64),
-    ];
-    let (number, multiplier) = suffixes
+/// Размер в байтах из записи программы: число и единица, у Podman через пробел.
+/// `KiB` считается по 1024, `kB` — по 1000. Прежние версии Docker пишут 999,6 МБ как
+/// `1e+03MB`. `None`, если это не размер.
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let end = text
+        .find(|sign: char| !sign.is_ascii_digit() && !".e+".contains(sign))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(end);
+    let unit = unit.trim_start().to_ascii_lowercase();
+    let prefix = match unit.as_str() {
+        "" => "",
+        _ => unit.strip_suffix('b')?,
+    };
+    let (prefix, step) = match prefix.strip_suffix('i') {
+        Some(prefix) => (prefix, 1024_f64),
+        None => (prefix, 1000_f64),
+    };
+    let power = ["", "k", "m", "g", "t", "p"]
         .iter()
-        .find_map(|(suffix, multiplier)| {
-            lower
-                .strip_suffix(suffix)
-                .map(|number| (number, *multiplier))
-        })
-        .unwrap_or((lower.as_str(), 1_f64));
-    number
-        .parse::<f64>()
-        .ok()
-        .map(|number| (number * multiplier) as u64)
+        .position(|known| *known == prefix)?;
+    let bytes = number.parse::<f64>().ok()? * step.powi(power as i32);
+    Some(bytes as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script_output::sections;
 
     /// Безымянный образ, размер и время в записях Docker и Podman.
     #[test]
@@ -369,10 +340,30 @@ mod tests {
             ("2KiB", 2048),
             ("1 MB", 1_000_000),
             ("1GiB", 1_073_741_824),
+            // Так пишут Docker (без пробела) и Podman (с пробелом).
+            ("13.6MB", 13_600_000),
+            ("1.85 MB", 1_850_000),
+            ("999kB", 999_000),
+            ("7.2 GB", 7_200_000_000),
+            ("1.25TB", 1_250_000_000_000),
+            ("2TiB", 2_199_023_255_552),
+            (" 512MiB ", 536_870_912),
+            ("1e+03MB", 1_000_000_000),
         ] {
-            assert_eq!(parse_human_size(text), Some(bytes), "{text}");
+            assert_eq!(parse_size(text), Some(bytes), "{text}");
         }
-        assert_eq!(parse_human_size("--"), None);
+        for text in [
+            "--",
+            "",
+            "MB",
+            "N/A",
+            "1.2.3MB",
+            "1.2EB",
+            "e+",
+            "5 potatoes",
+        ] {
+            assert_eq!(parse_size(text), None, "{text}");
+        }
         assert_eq!(parse_pair_sizes("1kB / --"), (Some(1000), None));
         assert_eq!(parse_pair_sizes(""), (None, None));
     }

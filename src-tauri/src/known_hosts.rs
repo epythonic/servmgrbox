@@ -9,6 +9,7 @@
 //! Модуль ничего не знает о соединениях.
 
 use crate::wildcard;
+use crate::AppError;
 use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
     Engine as _,
@@ -197,7 +198,7 @@ fn parse_line(line: &[u8]) -> Option<Entry<'_>> {
 }
 
 /// Строка файла для нового ключа.
-fn new_line(names: &ServerNames, key: &[u8]) -> Result<String, String> {
+fn new_line(names: &ServerNames, key: &[u8]) -> Result<String, AppError> {
     let algorithm = key_algorithm(key)
         .ok_or_else(|| "Could not determine the SSH host key algorithm".to_string())?;
     if names.exact.contains(|symbol: char| {
@@ -206,7 +207,8 @@ fn new_line(names: &ServerNames, key: &[u8]) -> Result<String, String> {
         return Err(format!(
             "The host name {} cannot be written to {DISPLAY_NAME}",
             names.exact
-        ));
+        )
+        .into());
     }
     Ok(format!(
         "{} {algorithm} {} added by servmgrbox\n",
@@ -217,11 +219,11 @@ fn new_line(names: &ServerNames, key: &[u8]) -> Result<String, String> {
 
 impl KnownHosts {
     /// Читает файл. Отсутствующий файл — пустой список, нечитаемый — ошибка.
-    pub(crate) fn load(path: &Path) -> Result<Self, String> {
+    pub(crate) fn load(path: &Path) -> Result<Self, AppError> {
         match fs::read(path) {
             Ok(text) => Ok(Self { text: Some(text) }),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self { text: None }),
-            Err(error) => Err(format!("Could not read {DISPLAY_NAME}: {error}")),
+            Err(error) => Err(format!("Could not read {DISPLAY_NAME}: {error}").into()),
         }
     }
 
@@ -328,7 +330,7 @@ impl KnownHosts {
 
     /// Файл с добавленной записью. Остальные строки не меняются, кроме
     /// недостающего перевода строки в конце.
-    fn with_key(&self, names: &ServerNames, key: &[u8]) -> Result<Vec<u8>, String> {
+    fn with_key(&self, names: &ServerNames, key: &[u8]) -> Result<Vec<u8>, AppError> {
         let mut text = self.text.clone().unwrap_or_default();
         if text.last().is_some_and(|byte| *byte != b'\n') {
             text.push(b'\n');
@@ -343,7 +345,7 @@ impl KnownHosts {
     /// оставшийся вызвал бы новое предупреждение. Из строки с несколькими
     /// именами уходит только одно. Прежний ключ, записанный шаблоном, — ошибка:
     /// его правка затронула бы другие серверы.
-    fn with_replaced_key(&self, names: &ServerNames, key: &[u8]) -> Result<Vec<u8>, String> {
+    fn with_replaced_key(&self, names: &ServerNames, key: &[u8]) -> Result<Vec<u8>, AppError> {
         let mut kept = Vec::new();
         for (index, line) in self.lines().enumerate() {
             let Some(entry) = parse_line(line).filter(|entry| entry.marker == Marker::None) else {
@@ -357,7 +359,7 @@ impl KnownHosts {
                         "The old key of {} is saved for a group of servers in line {} of {DISPLAY_NAME}. Edit that line by hand.",
                         names.exact,
                         index + 1
-                    ))
+                    ).into())
                 }
                 NameMatch::Exact => kept.extend_from_slice(&without_name(line, entry.names, &names.exact)),
             }
@@ -368,20 +370,20 @@ impl KnownHosts {
     /// Записывает ключ, который пользователь принял при первом знакомстве.
     /// Если за время вопроса файл изменился и больше не считает сервер новым,
     /// ничего не записывается.
-    pub(crate) fn accept(path: &Path, host: &str, port: u16, key: &[u8]) -> Result<(), String> {
+    pub(crate) fn accept(path: &Path, host: &str, port: u16, key: &[u8]) -> Result<(), AppError> {
         let known = Self::load(path)?;
         match known.verdict(host, port, key) {
             Verdict::Trusted => Ok(()),
             Verdict::Unknown => {
                 known.store(path, &known.with_key(&ServerNames::new(host, port), key)?)
             }
-            Verdict::Changed(_) | Verdict::Revoked => Err(changed_meanwhile(host)),
+            Verdict::Changed(_) | Verdict::Revoked => Err(changed_meanwhile(host).into()),
         }
     }
 
     /// Заменяет прежние ключи сервера ключом, с которым согласился
     /// пользователь.
-    pub(crate) fn replace(path: &Path, host: &str, port: u16, key: &[u8]) -> Result<(), String> {
+    pub(crate) fn replace(path: &Path, host: &str, port: u16, key: &[u8]) -> Result<(), AppError> {
         let known = Self::load(path)?;
         match known.verdict(host, port, key) {
             Verdict::Trusted => Ok(()),
@@ -389,15 +391,17 @@ impl KnownHosts {
                 path,
                 &known.with_replaced_key(&ServerNames::new(host, port), key)?,
             ),
-            Verdict::Unknown | Verdict::Revoked => Err(changed_meanwhile(host)),
+            Verdict::Unknown | Verdict::Revoked => Err(changed_meanwhile(host).into()),
         }
     }
 
     /// Подменяет файл целиком, если он всё ещё такой, каким был прочитан.
     /// Права сохраняются, ссылка остаётся ссылкой. Между сверкой и подменой
     /// есть короткое окно: блокировки у этого файла нет и в OpenSSH.
-    fn store(&self, path: &Path, text: &[u8]) -> Result<(), String> {
-        let failed = |error: std::io::Error| format!("Could not save {DISPLAY_NAME}: {error}");
+    fn store(&self, path: &Path, text: &[u8]) -> Result<(), AppError> {
+        let failed = |error: std::io::Error| {
+            AppError::from(format!("Could not save {DISPLAY_NAME}: {error}"))
+        };
         let target = match fs::symlink_metadata(path) {
             Ok(_) => fs::canonicalize(path).map_err(failed)?,
             Err(_) => path.to_path_buf(),
@@ -418,7 +422,7 @@ impl KnownHosts {
                 if Self::load(&target)?.text != self.text {
                     return Err(format!(
                         "{DISPLAY_NAME} changed while it was being edited, so nothing was written. Connect again."
-                    ));
+                    ).into());
                 }
                 fs::rename(&temporary, &target).map_err(failed)
             });
@@ -835,7 +839,7 @@ pub(crate) mod tests {
         );
         let file = TempFile::new(&text);
         let error = KnownHosts::replace(&file.path, "web", 22, &ed(2)).unwrap_err();
-        assert!(error.contains("line 2"), "{error}");
+        assert!(error.to_string().contains("line 2"), "{error}");
         assert!(KnownHosts::replace(&file.path, "web", 22, &ed(3)).is_err());
         assert!(KnownHosts::accept(&file.path, "db", 22, &ed(3)).is_ok());
         assert!(file.text().starts_with(&text));
@@ -849,7 +853,7 @@ pub(crate) mod tests {
         let known = KnownHosts::load(&file.path).unwrap();
         fs::write(&file.path, "# before\n# by ssh\n").unwrap();
         let error = known.store(&file.path, b"# mine\n").unwrap_err();
-        assert!(error.contains("changed while"), "{error}");
+        assert!(error.to_string().contains("changed while"), "{error}");
         assert_eq!(file.text(), "# before\n# by ssh\n");
         assert_eq!(fs::read_dir(&file.dir).unwrap().count(), 1);
     }

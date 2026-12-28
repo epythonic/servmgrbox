@@ -5,12 +5,11 @@
 
 use super::crontab::EditError;
 use crate::cron_failure::{CronFailure, CronReason};
-use crate::models::CronWriteResult;
+use crate::cron_jobs::CronWriteResult;
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
 use crate::server_path::ServerPath;
-use crate::ssh::{
-    error_text, is_control_error, sanitize_remote_message, RawOutput, SshClient, COMMAND_TIMEOUT,
-};
+use crate::ssh::{Limits, RawOutput, SshClient};
+use crate::AppError;
 use std::io::Write;
 use uuid::Uuid;
 
@@ -53,10 +52,7 @@ fn listing(output: &RawOutput) -> Result<Option<Vec<u8>>, CronFailure> {
     } else {
         CronReason::Unreadable
     };
-    Err(CronFailure::with_detail(
-        reason,
-        sanitize_remote_message(said),
-    ))
+    Err(CronFailure::with_detail(reason, said.to_string()))
 }
 
 /// Узнаёт ответы, означающие «у пользователя ещё нет crontab».
@@ -88,9 +84,9 @@ fn interpret_install(status: i32, stdout: &str, stderr: &str) -> Result<Install,
         (16, _) => CronReason::Rejected,
         _ => CronReason::Unknown,
     };
-    let mut failure = CronFailure::with_detail(reason, sanitize_remote_message(stderr.trim()));
+    let mut failure = CronFailure::with_detail(reason, stderr.trim().to_string());
     if reason == CronReason::Damaged {
-        failure.target = sanitize_remote_message(stdout.trim());
+        failure.target = stdout.trim().to_string();
     }
     Err(failure)
 }
@@ -105,17 +101,18 @@ fn leaves_a_copy(status: i32) -> bool {
 /// Crontab подключённого пользователя байт в байт, или `None`, если сервер
 /// сообщил, что его нет. Любой другой ответ сервера — отказ `CronFailure`, а
 /// обрыв связи остаётся обычной ошибкой.
-pub(super) fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>>, AppError> {
     let output = client.exec_raw(
         // `env`, а не присваивание переменной: строку должна понять и
         // оболочка входа csh.
         "env LC_ALL=C crontab -l",
         None,
-        Some(CRONTAB_LIMIT_BYTES),
-        COMMAND_TIMEOUT,
-        true,
+        Limits {
+            output: CRONTAB_LIMIT_BYTES,
+            ..Limits::default()
+        },
     )?;
-    listing(&output).map_err(CronFailure::into_error)
+    listing(&output).map_err(AppError::from)
 }
 
 /// Временный файл, в который загружается новый crontab.
@@ -136,7 +133,7 @@ struct StagedCrontab {
 /// закрытый каталог внутри `/tmp`: прямо в `/tmp` скрипт создавал бы рядом
 /// рабочие файлы с предсказуемыми именами, и другой пользователь мог бы
 /// подставить на их место ссылки.
-fn stage_crontab(remote: &mut SshRemote<'_>) -> Result<StagedCrontab, String> {
+fn stage_crontab(remote: &mut SshRemote<'_>) -> Result<StagedCrontab, AppError> {
     let name = format!(".servmgrbox-crontab-{}.tmp", Uuid::new_v4());
     let in_home = remote.home().and_then(|home| {
         let path = home.join(&name);
@@ -176,11 +173,12 @@ fn stage_crontab(remote: &mut SshRemote<'_>) -> Result<StagedCrontab, String> {
 
 /// Сбой до установки: на сервере ничего не изменено. Отмена и служебные ошибки
 /// остаются собой.
-fn not_sent(error: String) -> String {
-    if is_control_error(&error) {
-        error
-    } else {
-        CronFailure::with_detail(CronReason::NotSent, error).into_error()
+fn not_sent(error: AppError) -> AppError {
+    match error {
+        AppError::Message { message } => {
+            CronFailure::with_detail(CronReason::NotSent, message).into()
+        }
+        decided => decided,
     }
 }
 
@@ -193,12 +191,12 @@ fn not_sent(error: String) -> String {
 pub(super) fn change_user_crontab(
     client: &mut SshClient,
     edit: &CrontabEdit<'_>,
-) -> Result<CronWriteResult, String> {
+) -> Result<CronWriteResult, AppError> {
     let current = read_user_crontab(client)?;
     let updated = match edit(current.as_deref().unwrap_or_default()) {
         Ok(updated) => updated,
         Err(EditError::Gone) => return Ok(CronWriteResult::Gone),
-        Err(EditError::Refused(failure)) => return Err(failure.into_error()),
+        Err(EditError::Refused(failure)) => return Err(failure.into()),
     };
     let expect = match &current {
         Some(bytes) => sha256_hex(bytes),
@@ -215,7 +213,7 @@ pub(super) fn change_user_crontab(
     let uploaded = writer
         .write_all(&updated)
         .and_then(|()| writer.flush())
-        .map_err(|error| error.to_string());
+        .map_err(|error| AppError::from(error.to_string()));
     drop(writer);
     if let Err(error) = uploaded.and_then(|()| remote.check_cancelled()) {
         remote.remove(&staging);
@@ -231,7 +229,10 @@ pub(super) fn change_user_crontab(
     let (status, stdout, stderr) = remote
         .run_script(INSTALL_SCRIPT, &[&staging_argument, &expect, &verify])
         .map_err(|error| {
-            CronFailure::with_detail(CronReason::Unknown, error_text(&error)).into_error()
+            AppError::from(CronFailure::with_detail(
+                CronReason::Unknown,
+                error.to_string(),
+            ))
         })?;
     let installed = interpret_install(status, &stdout, &stderr);
     if !leaves_a_copy(status) {
@@ -243,7 +244,7 @@ pub(super) fn change_user_crontab(
         // Непустой каталог не удалится: в нём осталась копия прежнего crontab.
         remote.remove_dir(dir);
     }
-    Ok(match installed.map_err(CronFailure::into_error)? {
+    Ok(match installed? {
         Install::Written => CronWriteResult::Done,
         Install::Changed => CronWriteResult::Changed,
     })
@@ -252,6 +253,7 @@ pub(super) fn change_user_crontab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Ответ сервера на `crontab -l`.
     fn output(exit_code: i32, stdout: &[u8], stderr: &str) -> RawOutput {
@@ -329,16 +331,14 @@ mod tests {
             assert_eq!(failure.reason, reason, "{status}");
             assert_eq!((&*failure.target, &*failure.detail), ("", "bad minute"));
         }
-        // Пометка в тексте сервера причину не подменяет.
-        let failure = interpret_install(15, "/home/a/.x.cur\n", "CRON_FAILED:{}").unwrap_err();
+        // Слова сервера причину не подменяют: её назначает код ответа.
+        let failure =
+            interpret_install(15, "/home/a/.x.cur\n", "{\"reason\":\"busy\"}").unwrap_err();
         assert_eq!(failure.reason, CronReason::Damaged);
         assert_eq!(
             (&*failure.target, &*failure.detail),
-            ("/home/a/.x.cur", "{}")
+            ("/home/a/.x.cur", "{\"reason\":\"busy\"}")
         );
-        assert_eq!(
-            CronFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
+        assert_eq!(CronFailure::of(&failure.clone().into()), Some(&failure));
     }
 }

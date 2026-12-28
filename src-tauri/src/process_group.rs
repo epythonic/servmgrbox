@@ -1,7 +1,23 @@
 //! Чей процесс по его группе (cgroup): служба systemd или контейнер. Общий слой
 //! «Портов» и «Процессов»; только разбор текста.
+use serde::{Deserialize, Serialize};
 
-use crate::models::{ContainerEngine, SystemdUnit};
+/// Чем запущен контейнер.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerEngine {
+    Docker,
+    Podman,
+}
+
+/// Служба или сокет systemd, которым принадлежит порт или процесс.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemdUnit {
+    pub name: String,
+    /// Служба пользователя, а не системы: в «Службах» её нет.
+    pub user: bool,
+}
 
 /// Похоже ли слово на идентификатор контейнера.
 fn is_container_id(word: &str) -> bool {

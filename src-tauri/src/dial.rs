@@ -4,6 +4,7 @@
 //! Здесь же память о недавно отклонённых входах: по ней объясняется сервер,
 //! который закрывает соединения до приветствия.
 
+use crate::AppError;
 use rand::Rng;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
@@ -47,7 +48,7 @@ pub(crate) enum DialFailure {
     /// Не ответил ни один адрес. Если их было несколько, в тексте названы все.
     Unreachable(ErrorKind, String),
     /// Пробовать дальше не разрешили: операцию отменили.
-    Stopped(String),
+    Stopped(AppError),
 }
 
 /// Соединяется с сервером и называет адрес, по которому это удалось.
@@ -56,7 +57,7 @@ pub(crate) fn dial(
     host: &str,
     port: u16,
     entry: Entry,
-    may_continue: impl Fn() -> Result<(), String>,
+    may_continue: impl Fn() -> Result<(), AppError>,
 ) -> Result<(TcpStream, SocketAddr), DialFailure> {
     let addresses = match entry {
         Entry::Again(address) => vec![address],
@@ -77,7 +78,7 @@ pub(crate) fn dial(
 /// поэтому ждёт её отдельный поток: отменённая операция его бросает.
 fn resolve(
     name: String,
-    may_continue: impl Fn() -> Result<(), String>,
+    may_continue: impl Fn() -> Result<(), AppError>,
 ) -> Result<Vec<SocketAddr>, DialFailure> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -105,7 +106,7 @@ fn resolve(
 fn try_each<T>(
     addresses: &[SocketAddr],
     timeout: Duration,
-    may_continue: impl Fn() -> Result<(), String>,
+    may_continue: impl Fn() -> Result<(), AppError>,
     mut connect: impl FnMut(&SocketAddr, Duration) -> Result<T, Error>,
 ) -> Result<(T, SocketAddr), DialFailure> {
     let deadline = Instant::now() + timeout;
@@ -329,7 +330,7 @@ mod tests {
                 if *tried.borrow() == 0 {
                     Ok(())
                 } else {
-                    Err("stop".to_string())
+                    Err("stop".into())
                 }
             },
             |_, _| {
@@ -337,7 +338,9 @@ mod tests {
                 Err::<(), _>(Error::from(ErrorKind::TimedOut))
             },
         );
-        assert!(matches!(failure, Err(DialFailure::Stopped(text)) if text == "stop"));
+        assert!(
+            matches!(failure, Err(DialFailure::Stopped(text)) if text == AppError::from("stop"))
+        );
         assert_eq!(*tried.borrow(), 1);
     }
 

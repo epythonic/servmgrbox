@@ -25,6 +25,7 @@ export const files: SectionArticle = {
     warning("A removal and the replacement of files by an upload cannot be reverted: the app keeps no trash and no earlier versions. It refuses to remove only the root `/` and does not protect `/etc` or other system folders."),
     list(
       "Removing and uploading a folder go one entry at a time. After a cancel or an error a part is already removed or uploaded.",
+      "A downloaded folder appears on the computer only when all of it has arrived. A folder with a link to another folder, a pipe, a socket or a device inside is neither downloaded nor uploaded: the app names what is in the way.",
       "Changing only the owner clears the setuid and setgid bits of a file.",
       "The editor opens only UTF-8 text up to 5 MB with one kind of line endings. It does not check that the settings in the file are correct.",
       "If the connection is lost while saving, the app says that the outcome is unknown. Check the file on the server.",

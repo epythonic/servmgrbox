@@ -1,14 +1,16 @@
 //! Программы, которые работают с файлами, заменёнными при обновлении: исправление
 //! установлено, но на них не действует.
 
-use crate::models::{
-    MeasureGap, OutdatedOwner, OutdatedProgram, OutdatedPrograms, RightsGap, ServerProfile,
-};
+use crate::models::ServerProfile;
 use crate::process_group::{container_of, unit_of};
 use crate::script_output::{new_mark, sections};
+use crate::security::{OutdatedOwner, OutdatedProgram, OutdatedPrograms};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
-use crate::sudo::{execute_privileged_posix_script_bounded, root_gap, RootGap};
+use crate::sudo::{read_root_script, root_gap, RootGap};
+use crate::sudo::{MeasureGap, RightsGap};
+use crate::AppError;
 use std::collections::BTreeSet;
 
 /// Скрипт поиска; тот же файл проверяют сценарии в `scripts/access/`.
@@ -35,19 +37,19 @@ pub(super) fn read(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<OutdatedPrograms, String> {
+) -> Result<OutdatedPrograms, AppError> {
     let gap = root_gap(client, profile, store)?.map(told);
     let mark = new_mark();
     let output = if gap.is_some() {
-        client.exec_posix_script_bounded(SCRIPT, &[&mark], OUTPUT_LIMIT)?
+        client.read_script(SCRIPT, &[&mark], Limits::of_output(OUTPUT_LIMIT))?
     } else {
-        execute_privileged_posix_script_bounded(
+        read_root_script(
             client,
             profile,
             store,
             SCRIPT,
             &[&mark],
-            OUTPUT_LIMIT,
+            Limits::of_output(OUTPUT_LIMIT),
         )?
     };
     Ok(parse(&output, &mark, gap))
@@ -136,7 +138,7 @@ fn parse(output: &str, mark: &str, gap: Option<MeasureGap>) -> OutdatedPrograms 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::SystemdUnit;
+    use crate::process_group::SystemdUnit;
 
     /// Процессы одной службы складываются в строку, контейнер не назван, а
     /// первый процесс, шина и сеанс отличены от служб.

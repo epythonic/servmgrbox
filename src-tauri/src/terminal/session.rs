@@ -2,11 +2,12 @@
 
 use super::job;
 use crate::long_session::{
-    asks_to_wait, exit_of, io_asks_to_wait, read_ready, Liveness, POLL_INTERVAL,
+    asks_to_wait, exit_of, io_asks_to_wait, read_ready, Liveness, SessionEnd, POLL_INTERVAL,
 };
-use crate::models::{SessionEnd, TerminalJob};
-use crate::ssh::{sanitize_remote_message, SshClient};
+use crate::ssh::SshClient;
+use crate::terminal::{ScreenSize, TerminalJob};
 use crate::utf8_stream::{take_rest, take_text};
+use crate::AppError;
 use ssh2::Channel;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -23,7 +24,7 @@ const PORTION: usize = 64 * 1024;
 /// Просьба к потоку терминала.
 pub(super) enum Order {
     Input(Vec<u8>),
-    Resize(u32, u32),
+    Resize(ScreenSize),
     /// Сказать, что сейчас работает.
     Job(mpsc::Sender<TerminalJob>),
     Close,
@@ -40,12 +41,18 @@ pub(crate) enum TerminalSignal {
     Ended(SessionEnd),
 }
 
+impl From<SessionEnd> for TerminalSignal {
+    fn from(end: SessionEnd) -> Self {
+        Self::Ended(end)
+    }
+}
+
 /// Отправка, которую libssh2 не закончил. Он требует повторить именно её: любой
 /// другой запрос он тоже попросит подождать, и терминал встал бы навсегда.
 #[derive(Clone, Copy)]
 enum Unfinished {
     /// Сообщение об этом размере экрана.
-    Resize(u32, u32),
+    Resize(ScreenSize),
     /// Порция ввода.
     Write,
 }
@@ -59,7 +66,7 @@ pub(super) struct Wire {
     input: VecDeque<(Vec<u8>, usize)>,
     pending_input: Arc<AtomicUsize>,
     unseen: Arc<AtomicUsize>,
-    size: Option<(u32, u32)>,
+    size: Option<ScreenSize>,
     questions: Vec<mpsc::Sender<TerminalJob>>,
     unfinished: Option<Unfinished>,
     liveness: Liveness,
@@ -98,11 +105,7 @@ impl Wire {
             }
             let moved = match self.step(&mut bytes) {
                 Ok(moved) => moved,
-                Err(detail) => {
-                    break SessionEnd::Lost {
-                        detail: sanitize_remote_message(&detail),
-                    }
-                }
+                Err(error) => break SessionEnd::lost(error),
             };
             self.show(take_text(&mut bytes), emit);
             if !moved {
@@ -134,7 +137,7 @@ impl Wire {
             match self.orders.try_recv() {
                 Ok(Order::Input(data)) if data.is_empty() => {}
                 Ok(Order::Input(data)) => self.input.push_back((data, 0)),
-                Ok(Order::Resize(cols, rows)) => self.size = Some((cols.max(20), rows.max(5))),
+                Ok(Order::Resize(size)) => self.size = Some(size),
                 Ok(Order::Job(answer)) => self.questions.push(answer),
                 Ok(Order::Close) | Err(mpsc::TryRecvError::Disconnected) => return true,
                 Err(mpsc::TryRecvError::Empty) => return false,
@@ -144,7 +147,7 @@ impl Wire {
 
     /// Один проход: отправить своё, прочитать чужое. Возвращает, было ли что
     /// делать; ошибка — связь потеряна.
-    fn step(&mut self, bytes: &mut Vec<u8>) -> Result<bool, String> {
+    fn step(&mut self, bytes: &mut Vec<u8>) -> Result<bool, AppError> {
         let mut moved = false;
         // Пока отправка или вопрос не закончены, другой запрос начинать нельзя.
         if !self.liveness.is_asking() {
@@ -157,7 +160,7 @@ impl Wire {
                     let _ = answer.send(job::read(&mut self.client));
                 }
             }
-            if !matches!(self.unfinished, Some(Unfinished::Resize(..))) {
+            if !matches!(self.unfinished, Some(Unfinished::Resize(_))) {
                 moved |= self.write()?;
             }
         }
@@ -177,35 +180,38 @@ impl Wire {
 
     /// Сообщает серверу последний размер экрана. Незаконченное сообщение сначала
     /// дошлёт, а размер, который пришёл за это время, уйдёт следующим.
-    fn resize(&mut self) -> Result<(), String> {
-        let (cols, rows) = match (self.unfinished, self.size) {
-            (Some(Unfinished::Resize(cols, rows)), _) | (_, Some((cols, rows))) => (cols, rows),
+    fn resize(&mut self) -> Result<(), AppError> {
+        let size = match (self.unfinished, self.size) {
+            (Some(Unfinished::Resize(size)), _) | (_, Some(size)) => size,
             _ => return Ok(()),
         };
-        match self.channel.request_pty_size(cols, rows, None, None) {
+        match self
+            .channel
+            .request_pty_size(size.cols, size.rows, None, None)
+        {
             Ok(()) => {
                 self.unfinished = None;
-                if self.size == Some((cols, rows)) {
+                if self.size == Some(size) {
                     self.size = None;
                 }
             }
             Err(error) if asks_to_wait(&error) => {
-                self.unfinished = Some(Unfinished::Resize(cols, rows));
+                self.unfinished = Some(Unfinished::Resize(size));
             }
-            Err(error) => return Err(error.message().to_string()),
+            Err(error) => return Err(error.message().to_string().into()),
         }
         Ok(())
     }
 
     /// Отправляет следующую часть ввода.
-    fn write(&mut self) -> Result<bool, String> {
+    fn write(&mut self) -> Result<bool, AppError> {
         let Some((data, sent)) = self.input.front_mut() else {
             return Ok(false);
         };
         match self.channel.write(&data[*sent..]) {
             Ok(0) => self.unfinished = Some(Unfinished::Write),
             Err(error) if io_asks_to_wait(&error) => self.unfinished = Some(Unfinished::Write),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error.to_string().into()),
             Ok(size) => {
                 self.unfinished = None;
                 *sent += size;

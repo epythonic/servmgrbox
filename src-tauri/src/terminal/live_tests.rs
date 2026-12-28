@@ -2,17 +2,21 @@
 //! (`sbx-debian-systemd`). Серверы и запуск описаны в `remote_write::live_tests`.
 
 use super::*;
-use crate::models::SessionEnd;
+use crate::long_session::SessionEnd;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::Live;
 use crate::tunnels::live_tests::{middleman, NARROW, PASSES, SILENT};
+use std::sync::Mutex;
+use std::thread;
 use std::time::Instant;
+use uuid::Uuid;
 
 /// Порты Alpine и Debian: устройство процессов у них разное.
 const PORTS: [u16; 2] = [2221, 2225];
 
 /// Открытый терминал и всё, что он сообщил.
 struct Screen {
-    sessions: TerminalSessions,
+    sessions: Terminals,
     id: String,
     signals: mpsc::Receiver<TerminalSignal>,
     /// Напечатанное.
@@ -30,14 +34,16 @@ impl Screen {
     fn open(port: u16, command: Option<&str>) -> Self {
         let live = Live::new();
         let server = live.trusted_server(port).id;
-        let sessions = TerminalSessions::default();
+        let sessions = Terminals::default();
         let (sender, signals) = mpsc::channel();
         let sender = Mutex::new(sender);
         let request = TerminalRequest {
             session_id: Uuid::new_v4().to_string(),
             server_id: server.clone(),
-            cols: 100,
-            rows: 30,
+            size: ScreenSize {
+                cols: 100,
+                rows: 30,
+            },
             command: command.map(str::to_string),
         };
         start(&live.store, &sessions, &request, None, move |signal| {
@@ -99,9 +105,10 @@ impl Screen {
 
     /// Команда от root по другому соединению.
     fn sh(&self, command: &str) -> String {
-        crate::ssh::with_client(&self.live.store, &self.server, None, |client, _| {
-            client.exec(command)
-        })
+        crate::ssh::with_client(
+            &ServerCall::new(&self.live.store, &self.server),
+            |client, _| client.exec(command),
+        )
         .unwrap()
         .stdout
         .trim()
@@ -127,12 +134,11 @@ fn live_a_resize_during_a_large_paste_does_not_stop_the_terminal() {
         screen.send(&"x".repeat(600));
     }
     for step in 0..300 {
-        let size = TerminalResize {
-            session_id: screen.id.clone(),
+        let size = ScreenSize {
             cols: 60 + step % 40,
             rows: 20,
         };
-        resize(&screen.sessions, &size).unwrap();
+        resize(&screen.sessions, &screen.id, size).unwrap();
         thread::sleep(Duration::from_millis(10));
     }
     wire.set(PASSES);
@@ -150,12 +156,8 @@ fn live_a_shell_answers_and_ends_with_its_code() {
         screen.send("printf 'при%s\\n' вет; stty size\r");
         screen.see("привет");
         screen.see("30 100");
-        let size = TerminalResize {
-            session_id: screen.id.clone(),
-            cols: 77,
-            rows: 22,
-        };
-        resize(&screen.sessions, &size).unwrap();
+        let size = ScreenSize { cols: 77, rows: 22 };
+        resize(&screen.sessions, &screen.id, size).unwrap();
         screen.send("sleep 0.3; stty size\r");
         screen.see("22 77");
         // Много разрезанных символов подряд.
@@ -167,7 +169,7 @@ fn live_a_shell_answers_and_ends_with_its_code() {
         screen.send("exit 3\r");
         screen.until(10, |screen| screen.end.is_some());
         assert_eq!(screen.end, Some(SessionEnd::Exited { status: Some(3) }));
-        assert!(screen.sessions.lock().unwrap().is_empty());
+        assert!(screen.sessions.find(&screen.id).is_none());
     }
 }
 
@@ -200,8 +202,8 @@ fn live_an_endless_output_is_held_and_interrupted() {
         screen.send("yes 0123456789012345678901234567890123456789\r");
         thread::sleep(Duration::from_secs(2));
         let unseen = || {
-            let sessions = screen.sessions.lock().unwrap();
-            sessions[&screen.id].unseen.load(Ordering::Relaxed)
+            let terminal = screen.sessions.find(&screen.id).unwrap();
+            terminal.unseen.load(Ordering::Relaxed)
         };
         let held = unseen();
         assert!((400_000..700_000).contains(&held), "{held}");
@@ -265,7 +267,7 @@ fn live_the_program_of_a_terminal_is_named() {
         screen.send("\u{3}");
         screen.send("echo af''ter; sleep 73.5\r");
         screen.see("after");
-        close(&screen.sessions, &screen.id);
+        screen.sessions.close(&screen.id);
         screen.until(5, |screen| screen.end.is_some());
         assert_eq!(screen.end, Some(SessionEnd::Closed));
         thread::sleep(Duration::from_millis(500));

@@ -4,11 +4,10 @@
 //! по тексту сервера. Процесс, который сигнал получил и не закончился, — не
 //! отказ, а исход (`models::SignalOutcome`).
 
-use crate::ssh::{sanitize_remote_message, PROCESS_FAILED};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему сигнал не отправлен.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ProcessReason {
     /// Процесса уже нет; его номер мог достаться другому.
@@ -32,7 +31,7 @@ pub(crate) enum ProcessReason {
 }
 
 /// Отказ в действии с процессом.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProcessFailure {
     pub reason: ProcessReason,
@@ -45,37 +44,23 @@ impl ProcessFailure {
     pub(crate) fn new(reason: ProcessReason, detail: &str) -> Self {
         Self {
             reason,
-            detail: sanitize_remote_message(detail.trim()),
+            detail: detail.trim().to_string(),
         }
-    }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{PROCESS_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(PROCESS_FAILED)?).ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
-    /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
+    /// Слова сервера становятся подробностью, а отказ находится в ошибке
+    /// целиком; текст отказом не считается.
     #[test]
-    fn a_failure_survives_the_trip_and_other_text_is_not_one() {
-        let failure = ProcessFailure::new(ProcessReason::Failed, " PROCESS_FAILED:no\n");
-        // Свою пометку из чужого текста приложение убирает.
+    fn a_failure_keeps_the_words_of_the_server() {
+        let failure = ProcessFailure::new(ProcessReason::Failed, " no\n");
         assert_eq!(failure.detail, "no");
-        assert_eq!(
-            ProcessFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(ProcessFailure::parse("kill: no"), None);
+        assert_eq!(ProcessFailure::of(&failure.clone().into()), Some(&failure));
+        assert_eq!(ProcessFailure::of(&"no".into()), None);
     }
 }

@@ -3,8 +3,8 @@
 
 use super::plan::Step;
 use super::read::Installed;
-use crate::models::{PackageDetails, PlannedPackage};
 use crate::package_upgrades::{full_name, is_security};
+use crate::packages::{PackageDetails, PlannedPackage};
 use std::collections::HashMap;
 
 /// Разбирает строку `dpkg-query`. Состояние — три знака: чего хотели, что есть

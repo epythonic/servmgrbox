@@ -6,13 +6,64 @@
 //! конце. Условия `Match` не вычисляются: `Match exec` запускает команды. По той
 //! же причине не вызывается и сам `ssh -G`. Файл только читается.
 
-use crate::models::{SshConfigAgent, SshConfigEntry, SshConfigJump};
 use crate::private_keys;
+use crate::private_keys::SshKey;
 use crate::wildcard;
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+
+/// Что для формы сервера нашлось в `~/.ssh`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshSources {
+    pub keys: Vec<SshKey>,
+    pub entries: Vec<SshConfigEntry>,
+}
+
+/// Имя из `~/.ssh/config` с настройками, с которыми к нему подключился бы `ssh`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigEntry {
+    pub alias: String,
+    /// Без `HostName` адресом служит само имя.
+    pub host: String,
+    pub username: Option<String>,
+    pub port: u16,
+    pub key_path: Option<String>,
+    /// Вход через агент, если запись ведёт к нему.
+    pub agent: Option<SshConfigAgent>,
+    pub jump: Option<SshConfigJump>,
+    /// В файле есть то, что приложение не вычисляет: условия `Match`, своя
+    /// программа подключения, недоступный файл. Настройки могут отличаться.
+    pub partial: bool,
+}
+
+/// Каким агентом и ключом входит запись `~/.ssh/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigAgent {
+    /// Адрес из `IdentityAgent`; `None` — системный агент.
+    pub path: Option<String>,
+    /// Открытый ключ, на который указывает `IdentityFile`; без него ключ
+    /// выбирает пользователь.
+    pub key: Option<String>,
+}
+
+/// Промежуточный сервер из `ProxyJump`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigJump {
+    /// Как он записан в файле.
+    pub name: String,
+    pub host: String,
+    pub username: Option<String>,
+    pub port: u16,
+    /// Промежуточных серверов несколько, этот из них последний.
+    pub several: bool,
+}
 
 /// Глубина вложенных `Include`, как у OpenSSH.
 const INCLUDE_DEPTH: usize = 16;

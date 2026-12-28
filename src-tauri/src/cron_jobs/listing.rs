@@ -1,8 +1,8 @@
 //! Что сервер сообщает о своём cron, и когда запустятся задачи.
 
 use super::system_files::{SystemFile, SystemJob};
+use crate::cron_jobs::{CronDaemon, CronForecast, CronJob, CronOrigin, CronRun, CronSkip};
 use crate::cron_schedule::{CronKind, CronSummary, CronTiming};
-use crate::models::{CronDaemon, CronForecast, CronJob, CronOrigin, CronRun, CronSkip};
 use crate::script_output::sections;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 
@@ -198,7 +198,7 @@ pub(super) fn forecast(timing: &CronTiming, clock: Option<&str>, elapsed: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::CronSkipReason;
+    use crate::cron_jobs::CronSkipReason;
 
     /// Ответ скрипта с меткой `M`, часами и программой.
     fn server(clock: &str, program: &str, rest: &str) -> ServerCron {

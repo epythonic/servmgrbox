@@ -5,23 +5,23 @@
 //! закрыто. Команда уходит один раз. Её исход — это прочитанный после неё план
 //! или слово скрипта о начале, но не код ответа.
 
+mod models;
 mod parse;
 
-use crate::models::{
-    AccessAutostart, AccessForecast, BootSign, PlanReading, PowerOutcome, PowerPlan, PowerRequest,
-    PowerState, ServerProfile, SshConfigVerdict,
-};
+pub(crate) use self::models::*;
+use crate::models::ServerProfile;
 use crate::package_manager;
 use crate::power_failure::{PowerFailure, PowerReason};
 use crate::reboot_need;
 use crate::script_output::{new_mark, over_stdin};
-use crate::ssh::{
-    begin_operation, disconnect_server, error_text, finish_operation, is_control_error,
-    with_client, LiveStep, SshClient,
-};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
+use crate::ssh::{disconnect_server, with_client, LiveStep, Operation, SshClient};
 use crate::ssh_config_check;
+use crate::ssh_config_check::SshConfigVerdict;
 use crate::storage::Store;
 use crate::sudo::{root_or_gap, RootAccess};
+use crate::AppError;
 use std::time::{Duration, Instant};
 
 /// Скрипты раздела; те же файлы проверяют сценарии в `scripts/access/`.
@@ -41,7 +41,7 @@ const ANSWER_PATIENCE: Duration = Duration::from_secs(60);
 const START_PATIENCE: Duration = Duration::from_secs(20);
 
 /// Читает состояние по уже взятому соединению.
-fn read(client: &mut SshClient) -> Result<PowerState, String> {
+fn read(client: &mut SshClient) -> Result<PowerState, AppError> {
     let mark = new_mark();
     let script = [
         package_manager::COMMON_SCRIPT,
@@ -52,33 +52,24 @@ fn read(client: &mut SshClient) -> Result<PowerState, String> {
         STATE_SCRIPT,
     ]
     .join("\n");
-    let output = client.exec_posix_script_bounded(&script, &[&mark], STATE_LIMIT)?;
-    parse::state(&output, &mark)
-        .ok_or_else(|| "The server did not report its power state".to_string())
+    let output = client.read_script(&script, &[&mark], Limits::of_output(STATE_LIMIT))?;
+    parse::state(&output, &mark).ok_or_else(|| "The server did not report its power state".into())
 }
 
 /// Что назначено на сервере, кто на нём работает и нужна ли перезагрузка. Root не
 /// нужен.
-pub(crate) fn state(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<PowerState, String> {
-    with_client(store, server_id, operation_id, |client, _| read(client))
+pub(crate) fn state(call: &ServerCall) -> Result<PowerState, AppError> {
+    with_client(call, |client, _| read(client))
 }
 
 /// Проверяет, запустится ли сервер SSH после перезагрузки. Ничего не меняет, нужен
 /// root.
-pub(crate) fn forecast(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<AccessForecast, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        root(client, profile, store)?;
+pub(crate) fn forecast(call: &ServerCall) -> Result<AccessForecast, AppError> {
+    with_client(call, |client, profile| {
+        root(client, profile, &call.store)?;
         let state = read(client)?;
         Ok(AccessForecast {
-            config: ssh_config_check::check(client, profile, store)?,
+            config: ssh_config_check::check(client, profile, &call.store)?,
             access_unit: state.access_unit,
             autostart: state.autostart,
         })
@@ -90,8 +81,8 @@ fn root(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<RootAccess, String> {
-    root_or_gap(client, profile, store)?.map_err(|gap| PowerFailure::from_gap(gap).into_error())
+) -> Result<RootAccess, AppError> {
+    root_or_gap(client, profile, store)?.map_err(|gap| PowerFailure::from_gap(gap).into())
 }
 
 /// Почему доступ после перезагрузки пропадёт; `None` — причин не видно.
@@ -107,25 +98,20 @@ fn risk(config: &SshConfigVerdict, state: &PowerState) -> Option<String> {
 ///
 /// Без согласия `access_loss_accepted` риск для доступа — отказ. После слова
 /// скрипта о начале соединения сервера забываются: они всё равно оборвутся.
-pub(crate) fn change(
-    store: &Store,
-    server_id: &str,
-    request: &PowerRequest,
-    operation_id: Option<&str>,
-) -> Result<PowerOutcome, String> {
+pub(crate) fn change(call: &ServerCall, request: &PowerRequest) -> Result<PowerOutcome, AppError> {
     if request
         .minutes
         .is_some_and(|minutes| !DELAY_MINUTES.contains(&minutes))
     {
-        return Err(PowerFailure::new(PowerReason::BadDelay, "").into_error());
+        return Err(PowerFailure::new(PowerReason::BadDelay, "").into());
     }
-    let outcome = with_client(store, server_id, operation_id, |client, profile| {
-        let access = root(client, profile, store)?;
+    let outcome = with_client(call, |client, profile| {
+        let access = root(client, profile, &call.store)?;
         if !request.access_loss_accepted {
             let state = read(client)?;
-            let config = ssh_config_check::check(client, profile, store)?;
+            let config = ssh_config_check::check(client, profile, &call.store)?;
             if let Some(detail) = risk(&config, &state) {
-                return Err(PowerFailure::new(PowerReason::AccessAtRisk, &detail).into_error());
+                return Err(PowerFailure::new(PowerReason::AccessAtRisk, &detail).into());
             }
         }
         client.check_cancelled()?;
@@ -144,15 +130,15 @@ pub(crate) fn change(
                 Ok(state) if planned(&state, request) => Ok(PowerOutcome::Planned {
                     state: Box::new(state),
                 }),
-                Ok(_) => Err(PowerFailure::new(PowerReason::Failed, "").into_error()),
+                Ok(_) => Err(PowerFailure::new(PowerReason::Failed, "").into()),
                 Err(error) => Ok(PowerOutcome::Unknown {
-                    detail: error_text(&error),
+                    detail: error.to_string(),
                 }),
             },
         }
     })?;
     if outcome == PowerOutcome::Started {
-        disconnect_server(server_id)?;
+        disconnect_server(&call.server_id);
     }
     Ok(outcome)
 }
@@ -164,31 +150,26 @@ fn planned(state: &PowerState, request: &PowerRequest) -> bool {
 
 /// Отменяет назначенное, если на сервере всё ещё назначено `plan`, и возвращает
 /// состояние после отмены.
-pub(crate) fn cancel(
-    store: &Store,
-    server_id: &str,
-    plan: &PowerPlan,
-    operation_id: Option<&str>,
-) -> Result<PowerState, String> {
+pub(crate) fn cancel(call: &ServerCall, plan: &PowerPlan) -> Result<PowerState, AppError> {
     // Слово вида уходит в скрипт и сравнивается с ответом сервера.
     let fits = |sign: char| sign.is_ascii_lowercase() || sign == '-';
     if plan.word.is_empty() || !plan.word.chars().all(fits) {
-        return Err(PowerFailure::new(PowerReason::Changed, "").into_error());
+        return Err(PowerFailure::new(PowerReason::Changed, "").into());
     }
-    with_client(store, server_id, operation_id, |client, profile| {
-        let access = root(client, profile, store)?;
+    with_client(call, |client, profile| {
+        let access = root(client, profile, &call.store)?;
         client.check_cancelled()?;
         // Снятый план отмена операции не вернёт: его состояние нужно прочитать.
         client.mark_committed();
         client.clear_cancellation();
         let work = format!("cancel {} {}", plan.word, plan.at_micros);
         if let Answer::Lost(detail) = send(client, &access, &work)? {
-            return Err(detail);
+            return Err(detail.into());
         }
         let state = read(client)?;
         match &state.plan {
             PlanReading::Nothing => Ok(state),
-            _ => Err(PowerFailure::new(PowerReason::Failed, "").into_error()),
+            _ => Err(PowerFailure::new(PowerReason::Failed, "").into()),
         }
     })
 }
@@ -206,7 +187,7 @@ enum Answer {
 
 /// Отправляет задание скрипту один раз и слушает ответ. Отказ скрипта —
 /// `PowerFailure`.
-fn send(client: &mut SshClient, access: &RootAccess, work: &str) -> Result<Answer, String> {
+fn send(client: &mut SshClient, access: &RootAccess, work: &str) -> Result<Answer, AppError> {
     let mark = new_mark();
     let script = [package_manager::COMMON_SCRIPT, COMMON_SCRIPT, CHANGE_SCRIPT].join("\n");
     let (command, input) = over_stdin(&script, work, &mark);
@@ -244,7 +225,7 @@ fn send(client: &mut SshClient, access: &RootAccess, work: &str) -> Result<Answe
         &String::from_utf8_lossy(&output),
         String::from_utf8_lossy(&complaint).trim(),
         &mark,
-        result.err().as_deref(),
+        result.err().as_ref(),
     )
 }
 
@@ -260,14 +241,14 @@ fn answer(
     output: &str,
     complaint: &str,
     mark: &str,
-    broken: Option<&str>,
-) -> Result<Answer, String> {
+    broken: Option<&AppError>,
+) -> Result<Answer, AppError> {
     let said = output
         .lines()
         .filter_map(|line| line.strip_prefix(mark)?.strip_prefix(' '))
         .next_back()
         .unwrap_or_default();
-    let refuse = |reason, detail: &str| Err(PowerFailure::new(reason, detail).into_error());
+    let refuse = |reason, detail: &str| Err(PowerFailure::new(reason, detail).into());
     let mut words = said.splitn(3, ' ');
     match (words.next().unwrap_or_default(), words.next()) {
         ("done", _) => Ok(Answer::Done),
@@ -279,8 +260,8 @@ fn answer(
         ("refused", Some("held")) => refuse(PowerReason::Held, complaint),
         ("failed" | "refused", _) => refuse(PowerReason::Failed, complaint),
         _ => match broken {
-            Some(error) if is_control_error(error) => Err(error.to_string()),
-            Some(error) => Ok(Answer::Lost(error_text(error))),
+            Some(error) if error.is_decided() => Err(error.clone()),
+            Some(error) => Ok(Answer::Lost(error.to_string())),
             // Скрипт не сказал ни слова, а связь цела: до него не дошло.
             None if !complaint.is_empty() => refuse(PowerReason::Failed, complaint),
             None => Ok(Answer::Lost(
@@ -293,39 +274,35 @@ fn answer(
 /// Подключается отдельным соединением и читает признак загрузки. Нужно тому, кто
 /// ждёт сервер после перезагрузки: ошибка подключения приходит как есть, и
 /// решает по ней вызывающий.
-pub(crate) fn probe(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<BootSign, String> {
-    let profile = store.get_server(server_id)?;
-    let operation = begin_operation(operation_id);
-    let cancellation = operation.as_ref().map(|handle| handle.cancellation());
-    let result = SshClient::connect_with_cancellation(&profile, cancellation.as_ref(), store)
-        .and_then(|mut client| {
-            let answer = client.exec_posix_script_bounded(
+pub(crate) fn probe(call: &ServerCall) -> Result<BootSign, AppError> {
+    let profile = call.store.get_server(&call.server_id)?;
+    let operation = Operation::begin(call.operation_id.as_deref());
+    SshClient::connect_with_cancellation(&profile, operation.cancellation(), &call.store).and_then(
+        |mut client| {
+            let answer = client.read_script(
                 &format!("{BOOT_SCRIPT}\nboot_sign"),
                 &[],
-                STATE_LIMIT,
+                Limits::of_output(STATE_LIMIT),
             );
-            let _ = client.disconnect();
+            client.disconnect();
             parse::boot_sign(answer?.lines())
-                .ok_or_else(|| "The server did not report its boot".to_string())
-        });
-    finish_operation(operation);
-    result
+                .ok_or_else(|| "The server did not report its boot".into())
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PackageWork, PowerKind, RebootNeed};
+    use crate::app_error::Refusal;
+    use crate::package_manager::PackageWork;
+    use crate::reboot_need::RebootNeed;
 
     /// Причина отказа из ответа.
     fn reason(output: &str, complaint: &str) -> (PowerReason, String) {
         let error = answer(output, complaint, "M", None).unwrap_err();
-        let failure = PowerFailure::parse(&error).unwrap();
-        (failure.reason, failure.detail)
+        let failure = PowerFailure::of(&error).unwrap();
+        (failure.reason, failure.detail.clone())
     }
 
     /// Каждое слово скрипта — своя причина, а слова программ — только подробность.
@@ -355,7 +332,8 @@ mod tests {
     /// после начала остаётся отказом.
     #[test]
     fn a_lost_connection_means_different_things() {
-        let lost = Some("Could not read remote output: broken pipe");
+        let broken = AppError::from("Could not read remote output: broken pipe");
+        let lost = Some(&broken);
         assert_eq!(answer("M started\n", "", "M", lost), Ok(Answer::Started));
         assert_eq!(answer("M started\n", "", "M", None), Ok(Answer::Started));
         assert!(matches!(answer("", "", "M", lost), Ok(Answer::Lost(_))));

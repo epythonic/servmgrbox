@@ -65,7 +65,7 @@ const facts = computed(() => [
         <AppButton :disabled="acting" data-processes="kill" @click="emit('end', true)">{{ t("processes.actions.kill") }}</AppButton>
       </template>
       <AppButton v-if="unit && !unit.user && canOpenServices" icon="services" data-processes="open-service" @click="emit('open', 'services', { kind: 'services', query: unit.name })">{{ t("processes.details.openService") }}</AppButton>
-      <AppButton v-if="details?.container && canOpenContainers" icon="docker" data-processes="open-container" @click="emit('open', 'containers', { kind: 'containers', query: details.container.id })">{{ t("processes.details.openContainer") }}</AppButton>
+      <AppButton v-if="details?.container && canOpenContainers" icon="container" data-processes="open-container" @click="emit('open', 'containers', { kind: 'containers', query: details.container.id })">{{ t("processes.details.openContainer") }}</AppButton>
       <AppButton variant="quiet" icon="close" :label="t('processes.details.clear')" data-processes="clear" @click="emit('select', null)" />
     </div>
     <p v-if="selection.ended" role="status" class="note" data-processes="ended">{{ t("processes.details.ended") }}</p>

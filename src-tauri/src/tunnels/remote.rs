@@ -1,14 +1,16 @@
 //! Обратный туннель: слушает сервер, а цель видна с этого компьютера.
 
-use super::pump::{abandon, pump, SSH_WOULD_BLOCK};
+use super::pump::{abandon, pump};
 use super::sessions::{Link, Seat};
 use super::{connect, End, Listening, Reconnection, Shared, ACCEPT_PAUSE};
 use crate::kernel_address::kernel_address;
-use crate::models::TunnelRefusalReason;
 use crate::script_output::{new_mark, sections};
+use crate::ssh::exchange::SSH_WOULD_BLOCK;
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
+use crate::tunnels::TunnelRefusalReason;
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread;
@@ -50,7 +52,11 @@ fn listening(output: &str, mark: &str) -> Vec<(String, IpAddr)> {
 fn read_listening(client: &mut SshClient, port: u16) -> Option<Vec<(String, IpAddr)>> {
     let mark = new_mark();
     let output = client
-        .exec_posix_script_bounded(LISTENS_SCRIPT, &[&mark, &port.to_string()], LISTENS_LIMIT)
+        .read_script(
+            LISTENS_SCRIPT,
+            &[&mark, &port.to_string()],
+            Limits::of_output(LISTENS_LIMIT),
+        )
         .ok()?;
     Some(listening(&output, &mark))
 }

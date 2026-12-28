@@ -1,20 +1,65 @@
 //! Раздел «Службы»: службы systemd.
 
 use crate::journal_access;
-use crate::models::*;
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, sections};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{
     command_error, quote_shell, validate_unit_name, with_client, with_long_work_client, SshClient,
-    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT, SERVICE_FAILED,
+    COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
 };
 use crate::ssh_config_check;
+use crate::ssh_config_check::SshConfigVerdict;
 use crate::storage::Store;
 use crate::sudo::{self, run_as};
 use crate::unit_list::{
     self, access_of, active_state, autostart, guards_access, load_state, ACCESS_SCRIPT,
 };
-use serde::{Deserialize, Serialize};
+use crate::unit_list::{ActiveState, Autostart, LoadState, ServiceList, ServiceUnit};
+use crate::AppError;
+use serde::Deserialize;
+use serde::Serialize;
 use std::collections::HashMap;
+
+/// Сведения об одной службе. Чего сервер не сообщил, того в записи нет: у
+/// остановленной службы нет ни процесса, ни памяти.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceProfile {
+    pub unit: ServiceUnit,
+    /// С какого времени служба в нынешнем состоянии, секунды с начала эпохи.
+    pub since: Option<i64>,
+    pub main_pid: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub tasks: Option<u64>,
+    /// Команда запуска, как её записал systemd.
+    pub command: Option<String>,
+    pub unit_file: Option<String>,
+    /// Итог последнего запуска словом systemd (`success`, `exit-code`…).
+    pub result: Option<String>,
+    /// Код выхода главного процесса последнего запуска.
+    pub exit_status: Option<i32>,
+    /// Умеет ли служба перечитывать настройки без перезапуска.
+    pub can_reload: bool,
+    /// Последние строки журнала службы; `None`, если на сервере нет
+    /// `journalctl`.
+    pub journal: Option<Vec<String>>,
+    /// В `journal` только записи пользователя соединения: остальные ему не видны.
+    pub journal_partial: bool,
+}
+
+/// Действие со службой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+    Reload,
+    Enable,
+    Disable,
+}
 
 /// Скрипт, который читает сведения об одной службе и её журнал.
 const DETAILS_SCRIPT: &str = include_str!("scripts/service_details.sh");
@@ -23,7 +68,7 @@ const JOURNAL_LINES: u32 = 60;
 /// Предел вывода скрипта сведений: свойства и шестьдесят строк журнала.
 const DETAILS_LIMIT_BYTES: usize = 1024 * 1024;
 /// Почему действие со службой не выполнено или сведения не прочитаны.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ServiceReason {
     /// Такой службы на сервере нет.
@@ -45,7 +90,7 @@ pub(crate) enum ServiceReason {
 /// Отказ в действии со службой. Интерфейс называет причину по `reason`, а
 /// `detail` показывает рядом без перевода. Причину назначает приложение: по
 /// пробе до действия, коду выхода и состоянию после, но не по тексту сервера.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceFailure {
     pub reason: ServiceReason,
@@ -68,27 +113,13 @@ impl ServiceFailure {
             profile: None,
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    /// Имя, подробность и состояние лежат внутри JSON, поэтому их текст не
-    /// может ни начать другую пометку, ни сменить причину.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк и чисел всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{SERVICE_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(SERVICE_FAILED)?).ok()
-    }
 }
 
 /// Проверяет имя службы до обращения к серверу: имя юнита systemd с
 /// окончанием `.service`.
-fn check_service_name(service: &str) -> Result<(), String> {
+fn check_service_name(service: &str) -> Result<(), AppError> {
     if validate_unit_name(service).is_err() || !service.ends_with(".service") {
-        return Err(ServiceFailure::new(ServiceReason::InvalidName, service).into_error());
+        return Err(ServiceFailure::new(ServiceReason::InvalidName, service).into());
     }
     Ok(())
 }
@@ -185,38 +216,33 @@ fn journal_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
 /// `keep` — экземпляры шаблонов, которые показать, даже если systemd их
 /// выгрузил: остановленный экземпляр иначе пропал бы из списка, и запустить его
 /// снова было бы нельзя.
-pub fn list_services(
-    store: &Store,
-    server_id: &str,
-    keep: &[String],
-    operation_id: Option<&str>,
-) -> Result<ServiceList, String> {
+pub fn list_services(call: &ServerCall, keep: &[String]) -> Result<ServiceList, AppError> {
     for name in keep {
         check_service_name(name)?;
     }
-    with_client(store, server_id, operation_id, |client, _| {
+    with_client(call, |client, _| {
         unit_list::read(client, keep, COMMAND_TIMEOUT)?
-            .ok_or_else(|| ServiceFailure::new(ServiceReason::NoSystemd, "").into_error())
+            .ok_or_else(|| ServiceFailure::new(ServiceReason::NoSystemd, "").into())
     })
 }
 
 /// Читает сведения о службе на уже взятом соединении. Службы, которой нет, —
 /// отказ `NotFound`. Упавшая служба без файла — не «нет»: systemd её помнит, и
 /// её журнал объясняет, что случилось.
-fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, String> {
+fn profile_on(client: &mut SshClient, service: &str) -> Result<ServiceProfile, AppError> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(
+    let output = client.read_script(
         &format!(
             "{ACCESS_SCRIPT}\n{}\n{DETAILS_SCRIPT}",
             journal_access::SCRIPT
         ),
         &[&mark, service],
-        DETAILS_LIMIT_BYTES,
+        Limits::of_output(DETAILS_LIMIT_BYTES),
     )?;
     let profile = parse_profile(&output, &mark, service)
-        .ok_or_else(|| ServiceFailure::new(ServiceReason::NoSystemd, service).into_error())?;
+        .ok_or_else(|| AppError::from(ServiceFailure::new(ServiceReason::NoSystemd, service)))?;
     if profile.unit.load == LoadState::NotFound && profile.unit.active != ActiveState::Failed {
-        return Err(ServiceFailure::new(ServiceReason::NotFound, service).into_error());
+        return Err(ServiceFailure::new(ServiceReason::NotFound, service).into());
     }
     Ok(profile)
 }
@@ -228,7 +254,7 @@ fn complete_journal(
     profile: &ServerProfile,
     store: &Store,
     details: &mut ServiceProfile,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     if !details.journal_partial || sudo::root_gap(client, profile, store)?.is_some() {
         return Ok(());
     }
@@ -242,8 +268,7 @@ fn complete_journal(
         store,
         true,
         &command,
-        Some(DETAILS_LIMIT_BYTES),
-        COMMAND_TIMEOUT,
+        Limits::of_output(DETAILS_LIMIT_BYTES),
     )?;
     // Неудача чтения оставляет пометку: о записях по-прежнему ничего не известно.
     if output.exit_code == 0 {
@@ -259,17 +284,15 @@ fn complete_journal(
 /// не все записи. Каждое такое чтение остаётся в журнале сервера, поэтому при
 /// обновлении по расписанию его не просят.
 pub fn read_service(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     service: &str,
     whole_journal: bool,
-    operation_id: Option<&str>,
-) -> Result<ServiceProfile, String> {
+) -> Result<ServiceProfile, AppError> {
     check_service_name(service)?;
-    with_client(store, server_id, operation_id, |client, profile| {
+    with_client(call, |client, profile| {
         let mut details = profile_on(client, service)?;
         if whole_journal {
-            complete_journal(client, profile, store, &mut details)?;
+            complete_journal(client, profile, &call.store, &mut details)?;
         }
         Ok(details)
     })
@@ -330,27 +353,25 @@ fn refusal(
 /// systemctl и прочитанным состоянием. Ошибка, которая не от systemctl (нет
 /// пароля sudo, обрыв связи), возвращается как есть. Прерванное действие могло выполниться: systemd доводит начатое до конца.
 pub fn run_service_action(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     service: &str,
     action: ServiceAction,
     access_loss_accepted: bool,
-    operation_id: Option<&str>,
-) -> Result<ServiceProfile, String> {
+) -> Result<ServiceProfile, AppError> {
     check_service_name(service)?;
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
+    with_long_work_client(call, |client, profile| {
         let before = profile_on(client, service)?;
         if let Some(reason) = refusal(&before, action, access_loss_accepted) {
-            return Err(ServiceFailure::new(reason, service).into_error());
+            return Err(ServiceFailure::new(reason, service).into());
         }
         if before.unit.guards_access && rereads_settings(action) {
-            let verdict = ssh_config_check::check(client, profile, store)?;
+            let verdict = ssh_config_check::check(client, profile, &call.store)?;
             if let SshConfigVerdict::Invalid { detail } = verdict {
                 return Err(ServiceFailure {
                     detail,
                     ..ServiceFailure::new(ServiceReason::ConfigInvalid, service)
                 }
-                .into_error());
+                .into());
             }
         }
         client.check_cancelled()?;
@@ -368,15 +389,14 @@ pub fn run_service_action(
         let output = run_as(
             client,
             profile,
-            store,
+            &call.store,
             true,
             &command,
-            None,
-            LONG_COMMAND_TIMEOUT,
+            Limits::default().with_silence(LONG_COMMAND_TIMEOUT),
         )?;
         let after = profile_on(client, service).map(|mut after| {
             // Действие уже выполнено: без журнала сведения всё равно верны.
-            let _ = complete_journal(client, profile, store, &mut after);
+            let _ = complete_journal(client, profile, &call.store, &mut after);
             after
         });
         let must_run = matches!(
@@ -396,13 +416,14 @@ pub fn run_service_action(
             profile: after.ok().map(Box::new),
             ..ServiceFailure::new(ServiceReason::Failed, service)
         }
-        .into_error())
+        .into())
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Состояния приходят перечислениями, автозапуск экземпляра — его
     /// Нет вывода — нет systemd; нет части о файлах — автозапуск не сообщён;
@@ -565,29 +586,24 @@ mod tests {
         ] {
             let error = check_service_name(name).unwrap_err();
             assert_eq!(
-                ServiceFailure::parse(&error).unwrap().reason,
+                ServiceFailure::of(&error).unwrap().reason,
                 ServiceReason::InvalidName,
                 "{name:?}"
             );
         }
     }
 
-    /// Отказ переживает путь по бэкенду, а текст сервера причину не меняет.
+    /// Отказ находится в ошибке целиком, а текст сервера причину не меняет и
+    /// отказом не считается.
     #[test]
     fn hostile_text_does_not_change_the_reason() {
-        let hostile =
-            r#"SERVICE_FAILED:{"reason":"notFound","unit":"x.service","detail":"","profile":null}"#;
+        let hostile = r#"{"kind":"serviceFailed","reason":"notFound","unit":"x.service"}"#;
         let failure = ServiceFailure {
             detail: format!("Job failed. {hostile}"),
             ..ServiceFailure::new(ServiceReason::Failed, "web.service")
         };
-        let parsed = ServiceFailure::parse(&failure.clone().into_error()).unwrap();
-        assert_eq!(parsed, failure);
-        assert_eq!(
-            ServiceFailure::parse(&format!("systemctl: {hostile}")),
-            None
-        );
-        assert_eq!(ServiceFailure::parse("Operation cancelled"), None);
+        assert_eq!(ServiceFailure::of(&failure.clone().into()), Some(&failure));
+        assert_eq!(ServiceFailure::of(&hostile.into()), None);
     }
 }
 
@@ -596,6 +612,7 @@ mod tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+    use crate::app_error::Refusal;
     use crate::ssh::live_tests::systemd_server;
 
     /// Соединение с сервером systemd для приготовлений и проверок теста.
@@ -604,9 +621,11 @@ mod live_tests {
     }
 
     /// Причина отказа из ошибки с пометкой.
-    fn reason<T: std::fmt::Debug>(result: Result<T, String>) -> ServiceFailure {
+    fn reason<T: std::fmt::Debug>(result: Result<T, AppError>) -> ServiceFailure {
         let error = result.unwrap_err();
-        ServiceFailure::parse(&error).unwrap_or_else(|| panic!("no reason in {error}"))
+        ServiceFailure::of(&error)
+            .cloned()
+            .unwrap_or_else(|| panic!("no reason in {error}"))
     }
 
     /// Временные службы теста: убираются и после упавшего теста.
@@ -630,7 +649,7 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_the_list_has_every_service_with_its_autostart() {
         let (live, id, _turn) = systemd_server();
-        let list = list_services(&live.store, &id, &[], None).unwrap();
+        let list = list_services(&ServerCall::new(&live.store, &id), &[]).unwrap();
         assert!(!list.truncated);
         let unit = |name: &str| list.units.iter().find(|unit| unit.name == name);
         assert_eq!(list.units[0].name, "zz-failed.service");
@@ -669,7 +688,7 @@ mod live_tests {
         // На сервере без systemd это названо причиной, а не пустым списком.
         let alpine = live.trusted_server(2221).id;
         assert_eq!(
-            reason(list_services(&live.store, &alpine, &[], None)).reason,
+            reason(list_services(&ServerCall::new(&live.store, &alpine), &[])).reason,
             ServiceReason::NoSystemd
         );
     }
@@ -679,9 +698,14 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_a_service_is_described_by_what_the_server_reports() {
         let (live, id, _turn) = systemd_server();
-        let read = |name: &str| read_service(&live.store, &id, name, true, None);
+        let read = |name: &str| read_service(&ServerCall::new(&live.store, &id), name, true);
         let act = |action| {
-            run_service_action(&live.store, &id, "zz-running.service", action, false, None)
+            run_service_action(
+                &ServerCall::new(&live.store, &id),
+                "zz-running.service",
+                action,
+                false,
+            )
         };
         let restarted = act(ServiceAction::Restart).unwrap();
         let running = read("zz-running.service").unwrap();
@@ -731,8 +755,9 @@ mod live_tests {
     #[ignore = "needs the SSH test servers"]
     fn live_an_action_reports_the_state_it_left() {
         let (live, id, _turn) = systemd_server();
-        let act =
-            |name: &str, action| run_service_action(&live.store, &id, name, action, false, None);
+        let act = |name: &str, action| {
+            run_service_action(&ServerCall::new(&live.store, &id), name, action, false)
+        };
         let unit = "zz-running.service";
         let stopped = act(unit, ServiceAction::Stop).unwrap();
         assert_eq!(
@@ -760,7 +785,9 @@ mod live_tests {
         // списка, хотя systemd выгружает её из памяти.
         act(unit, ServiceAction::Disable).unwrap();
         act(unit, ServiceAction::Stop).unwrap();
-        let listed = list_services(&live.store, &id, &[], None).unwrap().units;
+        let listed = list_services(&ServerCall::new(&live.store, &id), &[])
+            .unwrap()
+            .units;
         let idle = listed.iter().find(|known| known.name == unit).unwrap();
         assert_eq!(
             (idle.active, idle.autostart, idle.description.as_deref()),
@@ -811,8 +838,9 @@ mod live_tests {
                  && systemctl daemon-reload && systemctl mask zz-masked.service && systemctl start zz-slow.service",
             )
             .unwrap();
-        let act =
-            |name: &str, action| run_service_action(&live.store, &id, name, action, false, None);
+        let act = |name: &str, action| {
+            run_service_action(&ServerCall::new(&live.store, &id), name, action, false)
+        };
         let began = std::time::Instant::now();
         let stopped = act("zz-slow.service", ServiceAction::Stop).unwrap();
         assert!(
@@ -860,9 +888,9 @@ mod live_tests {
                  && systemctl start zz-many@a.service zz-many@b.service; systemctl start zz-fell.service 2>/dev/null; true",
             )
             .unwrap();
-        let act =
-            |name: &str, action| run_service_action(&live.store, &id, name, action, false, None);
-        let listed = |keep: &[String]| list_services(&live.store, &id, keep, None).unwrap().units;
+        let call = &ServerCall::new(&live.store, &id);
+        let act = |name: &str, action| run_service_action(call, name, action, false);
+        let listed = |keep: &[String]| list_services(call, keep).unwrap().units;
         let find = |units: &[ServiceUnit], name: &str| {
             units.iter().find(|unit| unit.name == name).cloned()
         };
@@ -875,10 +903,7 @@ mod live_tests {
         );
         let brief = "zz-brief.service";
         assert_eq!(
-            read_service(&live.store, &id, brief, true, None)
-                .unwrap()
-                .unit
-                .autostart,
+            read_service(call, brief, true).unwrap().unit.autostart,
             Some(Autostart::Runtime)
         );
         assert_eq!(
@@ -893,7 +918,7 @@ mod live_tests {
             ("zz-many@b.service", Autostart::Disabled),
         ] {
             assert_eq!(find(&units, name).unwrap().autostart, Some(state), "{name}");
-            let details = read_service(&live.store, &id, name, true, None).unwrap();
+            let details = read_service(call, name, true).unwrap();
             assert_eq!(details.unit.autostart, Some(state), "{name}");
         }
         assert!(find(&units, "zz-many@.service").is_none());
@@ -911,13 +936,7 @@ mod live_tests {
         );
         assert!(find(&units, "zz-nowhere@x.service").is_none());
         assert_eq!(
-            reason(list_services(
-                &live.store,
-                &id,
-                &["-p.service".to_string()],
-                None
-            ))
-            .reason,
+            reason(list_services(call, &["-p.service".to_string()])).reason,
             ServiceReason::InvalidName
         );
 
@@ -927,23 +946,18 @@ mod live_tests {
             .unwrap();
         let plain = live.trusted_server_as(2225, "zzplain").id;
         let refused = run_service_action(
-            &live.store,
-            &plain,
+            &ServerCall::new(&live.store, &plain),
             brief,
             ServiceAction::Start,
             false,
-            None,
         );
         client
             .exec_ok("pkill -KILL -u zzplain; sleep 0.3; userdel -rf zzplain 2>/dev/null; ! id zzplain 2>/dev/null")
             .unwrap();
         let error = refused.unwrap_err();
-        assert_eq!(ServiceFailure::parse(&error), None, "{error}");
+        assert_eq!(ServiceFailure::of(&error), None, "{error}");
         assert_eq!(
-            read_service(&live.store, &id, brief, true, None)
-                .unwrap()
-                .unit
-                .active,
+            read_service(call, brief, true).unwrap().unit.active,
             ActiveState::Inactive
         );
 
@@ -951,7 +965,7 @@ mod live_tests {
         client
             .exec_ok("rm /etc/systemd/system/zz-fell.service && systemctl daemon-reload")
             .unwrap();
-        let left = read_service(&live.store, &id, "zz-fell.service", true, None).unwrap();
+        let left = read_service(call, "zz-fell.service", true).unwrap();
         assert_eq!(
             (left.unit.load, left.unit.active),
             (LoadState::NotFound, ActiveState::Failed)
@@ -969,12 +983,10 @@ mod live_tests {
     fn live_the_access_service_keeps_running_with_broken_settings() {
         let (live, id, _turn) = systemd_server();
         let broken = "/etc/ssh/sshd_config.d/zz-broken.conf";
-        let sh = |command: &str| {
-            with_client(&live.store, &id, None, |client, _| client.exec_ok(command)).unwrap()
-        };
-        let act =
-            |name: &str, action| run_service_action(&live.store, &id, name, action, true, None);
-        let before = read_service(&live.store, &id, "ssh.service", true, None).unwrap();
+        let call = &ServerCall::new(&live.store, &id);
+        let sh = |command: &str| with_client(call, |client, _| client.exec_ok(command)).unwrap();
+        let act = |name: &str, action| run_service_action(call, name, action, true);
+        let before = read_service(call, "ssh.service", true).unwrap();
         sh(&format!("echo 'Nonsense yes' > {broken}"));
         let refused = [ServiceAction::Restart, ServiceAction::Reload]
             .map(|action| act("ssh.service", action));
@@ -986,8 +998,8 @@ mod live_tests {
             assert!(failure.detail.contains("Nonsense"), "{}", failure.detail);
         }
         assert_eq!(other.unwrap().unit.active, ActiveState::Active);
-        crate::ssh::disconnect_server(&id).unwrap();
-        let after = read_service(&live.store, &id, "ssh.service", true, None).unwrap();
+        crate::ssh::disconnect_server(&id);
+        let after = read_service(call, "ssh.service", true).unwrap();
         assert_eq!(after.main_pid, before.main_pid);
         let restarted = act("ssh.service", ServiceAction::Restart).unwrap();
         assert!(restarted.main_pid.is_some() && restarted.main_pid != before.main_pid);
@@ -1000,7 +1012,12 @@ mod live_tests {
     fn live_the_access_service_is_not_stopped_without_consent() {
         let (live, id, _turn) = systemd_server();
         for action in [ServiceAction::Stop, ServiceAction::Disable] {
-            let refused = run_service_action(&live.store, &id, "ssh.service", action, false, None);
+            let refused = run_service_action(
+                &ServerCall::new(&live.store, &id),
+                "ssh.service",
+                action,
+                false,
+            );
             assert_eq!(
                 reason(refused).reason,
                 ServiceReason::AccessUnit,

@@ -8,27 +8,61 @@
 #[cfg(test)]
 mod live_tests;
 
-use crate::crash::{survive, CRASHED};
 use crate::log_failure::{LogFailure, LogReason};
-use crate::logs;
-use crate::long_session::{exit_of, read_ready, Liveness, POLL_INTERVAL};
-use crate::models::{LogStreamRequest, LogStreamStarted, SessionEnd};
-use crate::script_output::{new_mark, over_stdin};
-use crate::ssh::{
-    begin_operation, ensure_not_cancelled, finish_operation, sanitize_remote_message, SshClient,
-    KEEPALIVE_INTERVAL_SECONDS,
+use crate::logs::{self, LogOrigin, LogRequest};
+use crate::long_session::{
+    exit_of, read_ready, Control, Liveness, OpenSessions, SessionEnd, POLL_INTERVAL,
 };
+use crate::script_output::{new_mark, over_stdin};
+use crate::ssh::{Cancellation, Operation, SshClient};
 use crate::storage::Store;
 use crate::utf8_stream::{take_rest, take_text};
+use crate::AppError;
+use serde::{Deserialize, Serialize};
 use ssh2::{Channel, ExtendedData};
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 use zeroize::Zeroizing;
+
+/// Просьба следить за журналом.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogStreamRequest {
+    /// Идентификатор выбирает интерфейс: строки приходят раньше ответа на просьбу.
+    pub session_id: String,
+    pub server_id: String,
+    pub log: LogRequest,
+}
+
+/// Слежение началось.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogStreamStarted {
+    pub origin: LogOrigin,
+    /// Показаны только записи пользователя соединения: остальные ему не видны.
+    pub partial: bool,
+}
+
+/// Событие `log-stream-output`: новые строки журнала. Следующие придут, когда интерфейс покажет эти.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogOutput {
+    pub session_id: String,
+    pub text: String,
+    /// Сколько строк перед этими отброшено: их было больше предела.
+    pub dropped: u64,
+}
+
+/// Событие `log-stream-closed`: слежение закончено.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogStreamClosed {
+    pub session_id: String,
+    pub end: SessionEnd,
+}
 
 /// Скрипт, который ведёт чтение и завершает его вместе со связью.
 const FOLLOW_SCRIPT: &str = include_str!("scripts/log_follow.sh");
@@ -42,18 +76,23 @@ const PORTION: usize = 256 * 1024;
 /// Сколько ждать первого слова скрипта.
 const START_PATIENCE: Duration = Duration::from_secs(20);
 
-/// Открытое слежение.
+/// Управление открытым слежением.
 #[derive(Clone)]
-pub struct LogSession {
-    server_id: String,
+pub(crate) struct Follower {
     /// Сообщение сюда завершает поток.
     close: mpsc::Sender<()>,
     /// Интерфейс показал прошлую порцию и готов к следующей.
     ready: Arc<AtomicBool>,
 }
 
-/// Открытые слежения по идентификатору, который выбрал интерфейс.
-pub type LogSessions = Arc<Mutex<HashMap<String, LogSession>>>;
+impl Control for Follower {
+    fn close(&self) {
+        let _ = self.close.send(());
+    }
+}
+
+/// Открытые слежения.
+pub(crate) type Followers = OpenSessions<Follower>;
 
 /// Что слежение сообщает интерфейсу.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,34 +105,24 @@ pub(crate) enum LogSignal {
     Ended(SessionEnd),
 }
 
+impl From<SessionEnd> for LogSignal {
+    fn from(end: SessionEnd) -> Self {
+        Self::Ended(end)
+    }
+}
+
 /// Начинает следить за журналом. Ничего на сервере не меняет. `emit` вызывается из
 /// потока слежения с каждой порцией строк и один раз с концом; следующая порция
 /// ждёт `shown`.
-pub fn start(
+pub(crate) fn start(
     store: &Store,
-    sessions: &LogSessions,
+    followers: &Followers,
     request: &LogStreamRequest,
     operation_id: Option<&str>,
     emit: impl Fn(LogSignal) + Send + 'static,
-) -> Result<LogStreamStarted, String> {
-    let operation = begin_operation(operation_id);
-    let cancellation = operation.as_ref().map(|operation| operation.cancellation());
-    let started = open(store, sessions, request, cancellation.as_ref(), emit);
-    finish_operation(operation);
-    started
-}
-
-/// То же без учёта операции: её нужно закончить при любом исходе.
-fn open(
-    store: &Store,
-    sessions: &LogSessions,
-    request: &LogStreamRequest,
-    cancellation: Option<&Arc<AtomicBool>>,
-    emit: impl Fn(LogSignal) + Send + 'static,
-) -> Result<LogStreamStarted, String> {
-    let session_id = Uuid::parse_str(&request.session_id)
-        .map_err(|_| "Invalid log stream identifier".to_string())?
-        .to_string();
+) -> Result<LogStreamStarted, AppError> {
+    let operation = Operation::begin(operation_id);
+    let cancellation = operation.cancellation();
     let profile = store.get_server(&request.server_id)?;
     let mut client = SshClient::connect_with_cancellation(&profile, cancellation, store)?;
     let reading = logs::prepare(&mut client, &profile, store, &request.log)?;
@@ -107,50 +136,39 @@ fn open(
         None => (command, Zeroizing::new(input)),
     };
     let mut channel = launch(&mut client, &command, &input)
-        .map_err(|error| LogFailure::new(LogReason::NotStarted, &error).into_error())?;
-    client
-        .session_mut()
-        .set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
-    client.set_nonblocking()?;
+        .map_err(|error| LogFailure::new(LogReason::NotStarted, &error.to_string()))?;
+    client.set_nonblocking();
     let bytes = await_start(&mut channel, &mark, cancellation)?;
 
     let (close, closed) = mpsc::channel();
-    let session = LogSession {
-        server_id: request.server_id.clone(),
+    let ready = Arc::new(AtomicBool::new(true));
+    let follower = Follower {
         close,
-        ready: Arc::new(AtomicBool::new(true)),
+        ready: ready.clone(),
     };
-    let ready = session.ready.clone();
-    sessions
-        .lock()
-        .map_err(|_| "Log stream lock was poisoned".to_string())?
-        .insert(session_id.clone(), session);
-    let (id, sessions) = (session_id.clone(), sessions.clone());
-    thread::spawn(move || {
-        let end =
-            survive(|| follow(&mut channel, &closed, &ready, bytes, &emit)).unwrap_or_else(|| {
-                SessionEnd::Lost {
-                    detail: CRASHED.to_string(),
-                }
-            });
-        let _ = channel.close();
-        // Конец соединения — конец ввода скрипта, даже если канал закрыть не вышло.
-        drop(channel);
-        drop(client);
-        if let Ok(mut sessions) = sessions.lock() {
-            sessions.remove(&id);
-        }
-        emit(LogSignal::Ended(end));
-    });
+    followers.run(
+        &request.session_id,
+        &request.server_id,
+        follower,
+        emit,
+        move |emit| {
+            let end = follow(&mut channel, &closed, &ready, bytes, emit);
+            let _ = channel.close();
+            // Конец соединения — конец ввода скрипта, даже если канал закрыть не
+            // вышло; о конце слежения интерфейс узнаёт после него.
+            drop(channel);
+            drop(client);
+            end
+        },
+    )?;
     Ok(LogStreamStarted {
-        session_id,
         origin: reading.origin,
         partial: reading.partial,
     })
 }
 
 /// Запускает команду; её ввод остаётся открытым.
-fn launch(client: &mut SshClient, command: &str, input: &[u8]) -> Result<Channel, String> {
+fn launch(client: &mut SshClient, command: &str, input: &[u8]) -> Result<Channel, AppError> {
     let mut channel = client.open_channel()?;
     channel
         .exec(command)
@@ -169,13 +187,13 @@ fn launch(client: &mut SshClient, command: &str, input: &[u8]) -> Result<Channel
 fn await_start(
     channel: &mut Channel,
     mark: &str,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<u8>, String> {
-    let failed = |words: &str| Err(LogFailure::new(LogReason::NotStarted, words).into_error());
+    cancellation: &Cancellation,
+) -> Result<Vec<u8>, AppError> {
+    let failed = |words: &str| Err(LogFailure::new(LogReason::NotStarted, words).into());
     let since = Instant::now();
     let mut bytes = Vec::new();
     loop {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         let read = match read_ready(channel, &mut bytes, PORTION) {
             Ok(read) => read,
             Err(error) => return failed(&error.to_string()),
@@ -218,7 +236,7 @@ fn follow(
         }
         let moved = match read_ready(channel, &mut bytes, PORTION) {
             Ok(moved) => moved,
-            Err(error) => break lost(&error.to_string()),
+            Err(error) => break SessionEnd::lost(error),
         };
         if moved {
             liveness.heard();
@@ -242,7 +260,7 @@ fn follow(
                 break exit_of(channel);
             }
             if let Err(error) = liveness.check(channel) {
-                break lost(&error);
+                break SessionEnd::lost(error);
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -252,13 +270,6 @@ fn follow(
         emit(LogSignal::Output { text, dropped });
     }
     end
-}
-
-/// Конец из-за потери связи.
-fn lost(detail: &str) -> SessionEnd {
-    SessionEnd::Lost {
-        detail: sanitize_remote_message(detail),
-    }
 }
 
 /// Оставляет последние `limit` байт, начиная с целой строки, и возвращает, сколько
@@ -278,35 +289,10 @@ fn cut(bytes: &mut Vec<u8>, limit: usize) -> u64 {
 
 /// Интерфейс показал прошлую порцию. О закрытом слежении сообщать уже некому, и это
 /// не ошибка.
-pub fn shown(sessions: &LogSessions, session_id: &str) {
-    if let Some(session) = sessions
-        .lock()
-        .ok()
-        .as_ref()
-        .and_then(|sessions| sessions.get(session_id))
-    {
-        session.ready.store(true, Ordering::Release);
+pub(crate) fn shown(followers: &Followers, id: &str) {
+    if let Some(follower) = followers.find(id) {
+        follower.ready.store(true, Ordering::Release);
     }
-}
-
-/// Просит закончить слежения, подходящие под условие.
-fn close_where(sessions: &LogSessions, wanted: impl Fn(&str, &LogSession) -> bool) {
-    let Ok(sessions) = sessions.lock() else {
-        return;
-    };
-    for (_, session) in sessions.iter().filter(|(id, session)| wanted(id, session)) {
-        let _ = session.close.send(());
-    }
-}
-
-/// Заканчивает слежение. Уже законченное не считается ошибкой.
-pub fn close(sessions: &LogSessions, session_id: &str) {
-    close_where(sessions, |id, _| id == session_id);
-}
-
-/// Заканчивает все слежения одного сервера.
-pub fn close_server(sessions: &LogSessions, server_id: &str) {
-    close_where(sessions, |_, session| session.server_id == server_id);
 }
 
 #[cfg(test)]

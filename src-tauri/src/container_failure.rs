@@ -5,12 +5,11 @@
 //! Интерфейс пишет объяснение по коду на своём языке, а сообщение Docker или
 //! Podman показывает рядом как есть.
 
-use crate::models::Container;
-use crate::ssh::CONTAINER_FAILED;
-use serde::{Deserialize, Serialize};
+use crate::container_items::Container;
+use serde::Serialize;
 
 /// Почему действие не выполнено или сведения не прочитаны.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ContainerReason {
     /// Такого контейнера, образа, тома или сети нет.
@@ -34,7 +33,7 @@ pub(crate) enum ContainerReason {
 }
 
 /// Отказ в действии с ресурсом.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContainerFailure {
     pub reason: ContainerReason,
@@ -56,18 +55,5 @@ impl ContainerFailure {
             detail: String::new(),
             container: None,
         }
-    }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду. Всё
-    /// остальное лежит внутри JSON и сменить причину не может.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк и чисел всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{CONTAINER_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(CONTAINER_FAILED)?).ok()
     }
 }

@@ -6,7 +6,7 @@ import { knowsPeriod, missingFor, sameSource, sourceKinds, sourceName, sourceOf 
 
 /** Сервер, на котором есть только названное. */
 function server(change: Partial<ServerCapabilities>): ServerCapabilities {
-  return { distro: null, packageManager: null, initSystem: null, systemd: false, docker: false, podman: false, sudo: false, journalctl: false, logread: false, cron: false, architecture: null, coreutilsVariant: "GNU", root: false, ...change };
+  return { distro: null, packageManager: null, systemd: false, docker: false, podman: false, sudo: false, journalctl: false, logread: false, cron: false, architecture: null, root: false, ...change };
 }
 
 describe("log sources", () => {

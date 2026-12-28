@@ -2,12 +2,15 @@
 //! обновления. Основания для ответа «исправлений нет» — в `package_upgrades.rs`.
 
 use super::auto;
-use crate::models::{PackageManager, ReleaseSupport, SecurityState};
 use crate::package_manager;
+use crate::package_manager::PackageManager;
 use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
+use crate::security::{ReleaseSupport, SecurityState};
+use crate::ssh::Limits;
 use crate::ssh::SshClient;
+use crate::AppError;
 use chrono::{Datelike, NaiveDate};
 use std::collections::HashMap;
 
@@ -29,9 +32,9 @@ fn script() -> String {
 }
 
 /// Читает состояние.
-pub(super) fn read(client: &mut SshClient) -> Result<SecurityState, String> {
+pub(super) fn read(client: &mut SshClient) -> Result<SecurityState, AppError> {
     let mark = new_mark();
-    let output = client.exec_posix_script_bounded(&script(), &[&mark], OUTPUT_LIMIT)?;
+    let output = client.read_script(&script(), &[&mark], Limits::of_output(OUTPUT_LIMIT))?;
     Ok(parse(&output, &mark))
 }
 
@@ -93,7 +96,7 @@ fn parse(output: &str, mark: &str) -> SecurityState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::SecurityAnswer;
+    use crate::package_upgrades::SecurityAnswer;
 
     /// Ответ скрипта на Ubuntu: исправление, перекрытое обычной версией,
     /// удержанное исправление и обычное обновление.

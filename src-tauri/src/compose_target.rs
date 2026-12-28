@@ -7,9 +7,10 @@
 use crate::container_items::{json_text, read_items, records};
 use crate::container_runtime;
 use crate::models::ServerProfile;
-use crate::script_output::sections;
+use crate::ssh::Limits;
 use crate::ssh::{quote_shell, ContainerRuntime, SshClient};
 use crate::storage::Store;
+use crate::AppError;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -62,7 +63,7 @@ pub(crate) fn find_program(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<Option<ComposeProgram>, String> {
+) -> Result<Option<ComposeProgram>, AppError> {
     let found = container_runtime::run_script(
         client,
         profile,
@@ -70,7 +71,7 @@ pub(crate) fn find_program(
         runtime,
         PROGRAM_SCRIPT,
         &[&runtime.program],
-        PROGRAM_LIMIT_BYTES,
+        Limits::of_output(PROGRAM_LIMIT_BYTES),
     )?;
     Ok(match found.trim() {
         "plugin" => Some(ComposeProgram::Plugin),
@@ -160,10 +161,10 @@ impl ComposeSource {
 
     /// Незапущенный проект по его файлу. Стандартное имя программа найдёт в
     /// папке сама, и тогда же прочтёт дополнительный файл.
-    pub(crate) fn from_file(path: &str) -> Result<Self, String> {
+    pub(crate) fn from_file(path: &str) -> Result<Self, AppError> {
         let parts = path.rsplit_once('/').filter(|_| is_path(path));
         let Some((directory, file)) = parts.filter(|(_, file)| !file.is_empty()) else {
-            return Err("Choose a valid Compose file".to_string());
+            return Err("Choose a valid Compose file".into());
         };
         Ok(Self {
             name: None,
@@ -223,12 +224,9 @@ pub(crate) fn running_sources(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<Vec<ComposeSource>, String> {
-    let (output, mark) = read_items(client, profile, store, runtime, "compose", "")?;
-    Ok(newest_sources(&records(
-        &sections(&output, &mark),
-        "states",
-    )))
+) -> Result<Vec<ComposeSource>, AppError> {
+    let answer = read_items(client, profile, store, runtime, "compose", "")?;
+    Ok(newest_sources(&records(&answer.parts(), "states")))
 }
 
 /// Источник каждого проекта из записей о контейнерах.

@@ -4,8 +4,63 @@
 //! общее, поэтому здесь они сложены по устройству: один диск — одна строка.
 //! Слоёв контейнеров и служебных систем ядра в ответе скрипта уже нет.
 
-use crate::models::{FileSystem, FileSystemKind, InodeUsage, SpaceUsage};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+
+/// Файловая система сервера: одна запись, сколько бы раз она ни была подключена.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSystem {
+    /// Главное место подключения.
+    pub mount: String,
+    /// Остальные папки, где она подключена.
+    pub other_mounts: Vec<String>,
+    /// Устройство, папка на другом сервере или другое имя источника.
+    pub source: String,
+    /// Вид, как его называет ядро: `ext4`, `btrfs`, `nfs4`.
+    pub file_system: String,
+    pub kind: FileSystemKind,
+    /// `None` — сервер размера не сообщил.
+    pub space: Option<SpaceUsage>,
+    /// `None` — файловая система inode не считает.
+    pub inodes: Option<InodeUsage>,
+    /// Не ответила в срок.
+    pub silent: bool,
+}
+
+/// Где лежат данные файловой системы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileSystemKind {
+    Disk,
+    /// На другом сервере: чтение идёт через сеть и может не закончиться.
+    Network,
+    /// В оперативной памяти.
+    Memory,
+}
+
+/// Место на файловой системе.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceUsage {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    /// Доступно обычному пользователю.
+    pub available_bytes: u64,
+    /// Оставлено для root и служебных данных: размер минус занятое и доступное.
+    pub reserved_bytes: u64,
+    /// Доля занятого, как в `df`: без оставленного для root.
+    pub percent: f64,
+}
+
+/// Число файлов, которое файловая система ещё может создать.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InodeUsage {
+    pub total: u64,
+    pub used: u64,
+    pub percent: f64,
+}
 
 /// Скрипт чтения; его же проверяют сценарии в `scripts/access/`.
 const SCRIPT: &str = include_str!("scripts/file_systems.sh");

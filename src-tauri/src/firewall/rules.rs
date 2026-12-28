@@ -6,7 +6,7 @@
 //! не теряется: оно остаётся в списке своим текстом, а вывод о порте SSH
 //! становится «неизвестно».
 
-use crate::models::{
+use crate::firewall::{
     FirewallProvider, FirewallRule, RuleAction, RuleDirection, RuleScope, RuleService, SshAccess,
     UnlistedPorts,
 };

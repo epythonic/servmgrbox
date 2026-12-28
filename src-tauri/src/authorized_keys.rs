@@ -14,19 +14,19 @@
 mod access;
 mod edit;
 mod line;
+mod models;
 mod options;
 mod own_key;
 mod verdict;
 
+pub(crate) use self::models::*;
 use crate::key_failure::{KeyFailure, KeyReason};
-use crate::models::{
-    AuthorizedKey, KeyAddResult, KeyExpiry, KeyLimits, KeyList, KeyPreview, KeyRemoveResult,
-    KeyRisk, KeySettings, KeyVerdict, SshdSettings,
-};
-use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote, SFTP_NO_SUCH_FILE};
+use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote};
+use crate::server_call::ServerCall;
+use crate::server_files::is_missing;
 use crate::server_path::ServerPath;
-use crate::ssh::{is_control_error, with_client, SshClient};
-use crate::storage::Store;
+use crate::ssh::{with_client, SshClient};
+use crate::AppError;
 use access::{read_access, read_settings, Access};
 use line::{find_key, is_blank, key_lines, line_id, KeyLine};
 use options::{parse_options, KeyOptions};
@@ -148,7 +148,7 @@ fn describe(file: Option<&[u8]>, rules: &Rules<'_>, own: &ConnectionKey) -> KeyL
 }
 
 /// Путь к каталогу `~/.ssh` и к файлу ключей в нём.
-fn key_file(remote: &mut SshRemote<'_>) -> Result<(ServerPath, ServerPath), String> {
+fn key_file(remote: &mut SshRemote<'_>) -> Result<(ServerPath, ServerPath), AppError> {
     let ssh_directory = remote.home()?.join(".ssh");
     let path = ssh_directory.join("authorized_keys");
     Ok((ssh_directory, path))
@@ -156,20 +156,20 @@ fn key_file(remote: &mut SshRemote<'_>) -> Result<(ServerPath, ServerPath), Stri
 
 /// Читает файл ключей; `None`, если его ещё нет. Отказ сервера назван
 /// причиной, а обрыв связи остаётся обычной ошибкой.
-fn read_key_file(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> {
+fn read_key_file(client: &mut SshClient) -> Result<Option<Vec<u8>>, AppError> {
     let cancellation = client.cancellation_token();
     let mut remote = SshRemote::new(client)?;
     let (_, path) = key_file(&mut remote)?;
     let shown = path.text().into_owned();
     let refused =
-        |detail: &str| KeyFailure::at(KeyReason::Unreadable, shown.clone(), detail).into_error();
+        |detail: &str| AppError::from(KeyFailure::at(KeyReason::Unreadable, shown.clone(), detail));
     let explain = |error: ssh2::Error| match error.code() {
         ErrorCode::SFTP(_) => refused(error.message()),
-        ErrorCode::Session(_) => format!("Could not read {shown}: {error}"),
+        ErrorCode::Session(_) => format!("Could not read {shown}: {error}").into(),
     };
     let stat = match remote.sftp().stat(&path) {
         Ok(stat) => stat,
-        Err(error) if error.code() == ErrorCode::SFTP(SFTP_NO_SUCH_FILE) => {
+        Err(error) if is_missing(error.code()) => {
             // Ссылка в никуда — не «файла нет»: создать его по ней нельзя.
             return if remote.is_link(&path)? {
                 Err(refused("The link leads to a missing file"))
@@ -183,35 +183,25 @@ fn read_key_file(client: &mut SshClient) -> Result<Option<Vec<u8>>, String> {
         .size
         .is_some_and(|size| size > AUTHORIZED_KEYS_LIMIT as u64)
     {
-        return Err(KeyFailure::at(KeyReason::TooLarge, shown.clone(), "").into_error());
+        return Err(KeyFailure::at(KeyReason::TooLarge, shown.clone(), "").into());
     }
     // Отказ в открытии сообщает код, а общее чтение — только текст.
     remote.sftp().open(&path).map_err(explain)?;
-    read_remote_bytes(
-        remote.sftp(),
-        &path,
-        AUTHORIZED_KEYS_LIMIT,
-        cancellation.as_ref(),
-    )
-    .map(Some)
-    .map_err(|error| {
-        if is_control_error(&error) {
-            error
-        } else {
-            refused(&error)
-        }
-    })
+    read_remote_bytes(remote.sftp(), &path, AUTHORIZED_KEYS_LIMIT, &cancellation)
+        .map(Some)
+        .map_err(|error| match error {
+            AppError::Message { message } => refused(&message),
+            decided => decided,
+        })
 }
 
 /// Список ключей подключённого пользователя. Без `settings` о ключах сказано
 /// только то, что от настроек sshd не зависит.
 pub(crate) fn list(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     settings: Option<&SshdSettings>,
-    operation_id: Option<&str>,
-) -> Result<KeyList, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+) -> Result<KeyList, AppError> {
+    with_client(call, |client, profile| {
         let access = read_access(client)?;
         let file = read_key_file(client)?;
         let rules = Rules {
@@ -223,19 +213,15 @@ pub(crate) fn list(
 }
 
 /// Настройки sshd, какими они действуют для подключённого пользователя.
-pub(crate) fn settings(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<KeySettings, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
-        read_settings(client, profile, store)
+pub(crate) fn settings(call: &ServerCall) -> Result<KeySettings, AppError> {
+    with_client(call, |client, profile| {
+        read_settings(client, profile, &call.store)
     })
 }
 
 /// Разбирает ключ, который пользователь ещё вводит. К серверу не обращается.
-pub(crate) fn inspect(text: &str) -> Result<KeyPreview, String> {
-    let (_, key) = edit::validate_key(text).map_err(KeyFailure::into_error)?;
+pub(crate) fn inspect(text: &str) -> Result<KeyPreview, AppError> {
+    let (_, key) = edit::validate_key(text)?;
     let options = parse_options(key.options.as_bytes());
     Ok(KeyPreview {
         kind: key.kind,
@@ -250,30 +236,21 @@ pub(crate) fn inspect(text: &str) -> Result<KeyPreview, String> {
 
 /// Добавляет ключ в файл подключённого пользователя. Файл подменяется, только
 /// если не изменился за время правки.
-pub(crate) fn add(
-    store: &Store,
-    server_id: &str,
-    key: &str,
-    operation_id: Option<&str>,
-) -> Result<KeyAddResult, String> {
+pub(crate) fn add(call: &ServerCall, key: &str) -> Result<KeyAddResult, AppError> {
     // Негодный ключ не стоит соединения, а закрытый не должен уйти дальше.
-    edit::validate_key(key).map_err(KeyFailure::into_error)?;
-    with_client(store, server_id, operation_id, |client, _| {
-        edit::add(client, key)
-    })
+    edit::validate_key(key)?;
+    with_client(call, |client, _| edit::add(client, key))
 }
 
 /// Удаляет ключ. `accepted` — опасности, с которыми пользователь согласился;
 /// если их больше, ничего не пишется, и ответ называет их все.
 pub(crate) fn remove(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     id: &str,
     accepted: &[KeyRisk],
     settings: Option<&SshdSettings>,
-    operation_id: Option<&str>,
-) -> Result<KeyRemoveResult, String> {
-    with_client(store, server_id, operation_id, |client, profile| {
+) -> Result<KeyRemoveResult, AppError> {
+    with_client(call, |client, profile| {
         edit::remove(client, id, accepted, settings, &connection_key(profile))
     })
 }
@@ -283,7 +260,7 @@ mod tests {
     use super::line::tests::{EC, EC_PRINT, ED, ED_PRINT, RSA};
     use super::verdict::parse_banner;
     use super::*;
-    use crate::models::{OwnKey, SshProgram};
+    use crate::app_error::Refusal;
     use chrono::NaiveDate;
 
     /// Обычный сервер OpenSSH в полдень 24.12.2026, права на файл в порядке.
@@ -379,7 +356,9 @@ mod tests {
             ("ssh-rsa", Some(1024))
         );
         assert_eq!(preview.limits.command.as_deref(), Some("x"));
-        let failure = KeyFailure::parse(&inspect(&ED[..60]).unwrap_err()).unwrap();
+        let failure = KeyFailure::of(&inspect(&ED[..60]).unwrap_err())
+            .cloned()
+            .unwrap();
         assert_eq!(failure.reason, KeyReason::Truncated);
     }
 }
@@ -390,7 +369,7 @@ mod tests {
 mod live_tests {
     use super::line::tests::{EC, EC_PRINT, ED, ED_PRINT, NEW, RSA, RSA_PRINT};
     use super::*;
-    use crate::models::{KeyObstacle, OwnKey, SettingsGap, SshProgram};
+    use crate::app_error::Refusal;
 
     /// Два теста, одновременно создающие пользователей на одном сервере,
     /// могут получить один uid, поэтому они идут по очереди.
@@ -619,9 +598,9 @@ mod live_tests {
                 path: "/home/keys4/.ssh".to_string()
             })
         );
-        let reason = |error: String| {
-            let failure = KeyFailure::parse(&error).unwrap_or_else(|| panic!("{error}"));
-            (failure.reason, failure.target)
+        let reason = |error: AppError| {
+            let failure = KeyFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
+            (failure.reason, failure.target.clone())
         };
         let path = "/home/keys4/.ssh/authorized_keys".to_string();
 

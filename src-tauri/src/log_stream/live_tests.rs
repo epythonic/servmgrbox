@@ -2,18 +2,22 @@
 //! Docker. Серверы и запуск описаны в `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::container_runtime::live_tests::FakeDocker;
-use crate::models::{LogOrigin, LogRequest};
+use crate::logs::{LogOrigin, LogRequest};
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{docker_server, logind_server, systemd_server, Live};
 use crate::ssh::with_client;
 use crate::sudo::live_tests::PASSWORD;
 use crate::tunnels::live_tests::{middleman, CUT, SILENT};
 use serde_json::{json, Value};
+use std::sync::Mutex;
+use uuid::Uuid;
 
 /// Открытый журнал и всё, что он сообщил.
 struct Viewer {
-    sessions: LogSessions,
+    sessions: Followers,
     id: String,
     signals: mpsc::Receiver<LogSignal>,
     started: LogStreamStarted,
@@ -25,7 +29,7 @@ struct Viewer {
 impl Viewer {
     /// Открывает журнал; `fields` — поля запроса поверх обычных.
     fn open(store: &Store, server: &str, fields: Value) -> Result<Self, LogReason> {
-        let sessions = LogSessions::default();
+        let sessions = Followers::default();
         let (sender, signals) = mpsc::channel();
         let sender = Mutex::new(sender);
         let request = LogStreamRequest {
@@ -37,7 +41,7 @@ impl Viewer {
             // Тест мог уже закончиться.
             let _ = sender.lock().unwrap().send(signal);
         })
-        .map_err(|error| match LogFailure::parse(&error) {
+        .map_err(|error| match LogFailure::of(&error) {
             Some(failure) => failure.reason,
             None => panic!("{error}"),
         })?;
@@ -76,7 +80,7 @@ impl Viewer {
 
     /// Закрывает журнал и ждёт конца.
     fn close(&mut self) {
-        close(&self.sessions, &self.id);
+        self.sessions.close(&self.id);
         self.until(5, |viewer| viewer.end.is_some());
         assert_eq!(self.end, Some(SessionEnd::Closed));
     }
@@ -99,7 +103,7 @@ fn file(path: &str) -> Value {
 
 /// Команда на сервере по другому соединению; её вывод без пробелов по краям.
 fn sh(live: &Live, server: &str, command: &str) -> String {
-    with_client(&live.store, server, None, |client, _| {
+    with_client(&ServerCall::new(&live.store, server), |client, _| {
         client.exec_ok(command)
     })
     .unwrap()
@@ -319,7 +323,8 @@ fn live_a_partial_journal_is_called_partial() {
     // То же в сведениях о службе; без просьбы журнал от root не читается.
     let details = |user: &str, whole: bool| {
         let server = live.trusted_server_as(2228, user).id;
-        crate::services::read_service(&live.store, &server, "ssh.service", whole, None).unwrap()
+        crate::services::read_service(&ServerCall::new(&live.store, &server), "ssh.service", whole)
+            .unwrap()
     };
     let of_sudo = details("fwadmin", true);
     assert!(!of_sudo.journal_partial && !of_sudo.journal.unwrap().is_empty());

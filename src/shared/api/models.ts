@@ -1,6 +1,6 @@
 /**
- * Типы ответов бэкенда. Повторяют `src-tauri/src/models.rs` и меняются вместе
- * с ним в одном коммите.
+ * Типы ответов бэкенда. Повторяют типы разделов в `src-tauri/src` (`models.rs` и
+ * `<раздел>/models.rs`) и меняются вместе с ними в одном коммите.
  */
 export type AuthMethod = "password" | "privateKey" | "agent";
 
@@ -245,7 +245,6 @@ export interface CredentialStatus {
 export interface ServerCapabilities {
   distro: string | null;
   packageManager: string | null;
-  initSystem: string | null;
   systemd: boolean;
   docker: boolean;
   podman: boolean;
@@ -254,7 +253,6 @@ export interface ServerCapabilities {
   logread: boolean;
   cron: boolean;
   architecture: string | null;
-  coreutilsVariant: string;
   root: boolean;
 }
 
@@ -744,16 +742,14 @@ export interface BatchOutcome {
   stopped: FileFailure | null;
 }
 
+/** Ход передачи файлов: сколько передано и сколько всего. */
 export interface TransferProgress {
+  /** Идентификатор операции, к которой относится сообщение. */
   transferId: string;
-  direction: "upload" | "download";
-  path: string;
   completedBytes: number;
   totalBytes: number;
   completedFiles: number;
   totalFiles: number;
-  done: boolean;
-  error?: string;
 }
 
 /** Состояние контейнера. `other` — слово, которого приложение не знает; оно лежит в `stateRaw`. */
@@ -1133,9 +1129,10 @@ export type SocketOwners =
   | { status: "read"; programs: SocketProgram[] }
   | { status: "unknown"; reason: "needsRoot" | "passwordMissing" | "passwordRejected"; detail: string };
 
-export interface TerminalStarted {
-  sessionId: string;
-  serverId: string;
+/** Размер экрана терминала, знакомест. */
+export interface ScreenSize {
+  cols: number;
+  rows: number;
 }
 
 /** Вывод терминала. `size` возвращается бэкенду, когда вывод показан. */
@@ -1208,7 +1205,6 @@ export type LogOrigin =
 
 /** Слежение началось. */
 export interface LogStreamStarted {
-  sessionId: string;
   origin: LogOrigin;
   /** Показаны только записи пользователя соединения: остальные ему не видны. */
   partial: boolean;

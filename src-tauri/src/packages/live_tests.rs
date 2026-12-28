@@ -4,10 +4,13 @@
 //! описаны в `remote_write::live_tests`.
 
 use super::*;
-use crate::models::{PackageManager, PackageWork};
+use crate::app_error::Refusal;
+use crate::package_manager::{PackageManager, PackageWork};
 use crate::remote_write::live_tests::firewall_server_turn;
+use crate::server_call::ServerCall;
+use crate::ssh::cancel_operation;
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
-use crate::ssh::{cancel_operation, OPERATION_CANCELLED};
+use crate::AppError;
 use std::sync::MutexGuard;
 use std::time::Duration;
 
@@ -63,9 +66,10 @@ impl Stand {
 
     /// Команда от root по отдельному соединению.
     fn sh(&self, command: &str) -> String {
-        with_client(&self.live.store, &self.root, None, |client, _| {
-            client.exec(command)
-        })
+        with_client(
+            &ServerCall::new(&self.live.store, &self.root),
+            |client, _| client.exec(command),
+        )
         .unwrap()
         .stdout
         .trim()
@@ -74,7 +78,7 @@ impl Stand {
 
     /// Состояние глазами приложения.
     fn state(&self) -> PackageState {
-        state(&self.live.store, &self.user, None).unwrap()
+        state(&ServerCall::new(&self.live.store, &self.user)).unwrap()
     }
 
     /// Версия установленного пакета без номера сборки Alpine.
@@ -85,12 +89,12 @@ impl Stand {
     }
 
     /// План изменения.
-    fn plan(&self, change: &PackageChange) -> Result<PackagePlan, String> {
-        plan(&self.live.store, &self.user, change, None)
+    fn plan(&self, change: &PackageChange) -> Result<PackagePlan, AppError> {
+        plan(&ServerCall::new(&self.live.store, &self.user), change)
     }
 
     /// План и согласие с ним.
-    fn agree(&self, change: &PackageChange) -> Result<PackageOutcome, String> {
+    fn agree(&self, change: &PackageChange) -> Result<PackageOutcome, AppError> {
         let plan = self.plan(change)?;
         self.run(change, &plan, None)
     }
@@ -101,8 +105,10 @@ impl Stand {
         what: &PackageChange,
         plan: &PackagePlan,
         operation: Option<&str>,
-    ) -> Result<PackageOutcome, String> {
-        change(&self.live.store, &self.user, what, &plan.lines, operation)
+    ) -> Result<PackageOutcome, AppError> {
+        let mut call = ServerCall::new(&self.live.store, &self.user);
+        call.operation_id = operation.map(str::to_string);
+        change(&call, what, &plan.lines)
     }
 
     /// Ждёт, пока менеджер на сервере закончит работу.
@@ -143,14 +149,14 @@ fn remove(name: &str) -> PackageChange {
 }
 
 /// Причина и имена отказа; тест падает, если отказа нет.
-fn refusal<T: std::fmt::Debug>(result: Result<T, String>) -> (PackageReason, Vec<String>) {
+fn refusal<T: std::fmt::Debug>(result: Result<T, AppError>) -> (PackageReason, Vec<String>) {
     let error = result.unwrap_err();
-    let failure = PackageFailure::parse(&error).expect(&error);
-    (failure.reason, failure.names)
+    let failure = PackageFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
+    (failure.reason, failure.names.clone())
 }
 
 /// Имена пакетов плана.
-fn names(packages: &[crate::models::PlannedPackage]) -> Vec<&str> {
+fn names(packages: &[crate::packages::PlannedPackage]) -> Vec<&str> {
     packages
         .iter()
         .map(|package| package.name.as_str())
@@ -177,6 +183,7 @@ fn on_both(test: impl Fn(&Stand) + Sync) {
 fn live_packages_are_found_installed_upgraded_and_removed() {
     on_both(|stand| {
         let store = &stand.live.store;
+        let call = &ServerCall::new(store, &stand.user);
         let state = stand.state();
         assert_eq!(state.manager, stand.manager);
         assert!(state.upgrades_known, "{}", state.detail);
@@ -187,16 +194,13 @@ fn live_packages_are_found_installed_upgraded_and_removed() {
         assert!(app.upgrade.as_ref().unwrap().version.starts_with("2.0"));
         assert!(find("pt-held").held);
 
-        let found = search(store, &stand.user, "PT-c++", None).unwrap();
+        let found = search(call, "PT-c++").unwrap();
         assert_eq!(found.packages[0].name, "pt-c++");
         assert!(!found.more);
-        let read = details(store, &stand.user, "pt-lib", None).unwrap();
+        let read = details(call, "pt-lib").unwrap();
         assert!(read.version.starts_with("2.0") || read.version.starts_with("1.0"));
         assert_eq!(read.homepage.as_deref(), Some("https://example.com/pt-lib"));
-        assert_eq!(
-            refusal(details(store, &stand.user, "no-such", None)).0,
-            PackageReason::NotFound
-        );
+        assert_eq!(refusal(details(call, "no-such")).0, PackageReason::NotFound);
 
         assert!(is_done(&stand.agree(&install("pt-c++")).unwrap()));
         assert_eq!(stand.version("pt-c++").as_deref(), Some("1.0"));
@@ -218,7 +222,7 @@ fn live_packages_are_found_installed_upgraded_and_removed() {
 
         assert!(is_done(&stand.agree(&remove("pt-app")).unwrap()));
         assert_eq!(stand.version("pt-app"), None);
-        let refresh = refresh(store, &stand.user, None).unwrap();
+        let refresh = refresh(call).unwrap();
         assert!(refresh.complete, "{}", refresh.detail);
     });
 }
@@ -277,8 +281,12 @@ fn live_what_must_not_happen_is_refused() {
     let stand = Stand::alpine();
     let live = &stand.live;
     let plain = live.trusted_server_as(2224, "cshuser").id;
-    let plan = plan(&live.store, &plain, &install("pt-c++"), None).unwrap();
-    let refused = change(&live.store, &plain, &install("pt-c++"), &plan.lines, None);
+    let plan = plan(&ServerCall::new(&live.store, &plain), &install("pt-c++")).unwrap();
+    let refused = change(
+        &ServerCall::new(&live.store, &plain),
+        &install("pt-c++"),
+        &plan.lines,
+    );
     assert_eq!(refusal(refused).0, PackageReason::NeedsRoot);
 }
 
@@ -331,7 +339,14 @@ fn live_a_lost_connection_does_not_lose_the_outcome() {
             running.join().unwrap()
         });
         assert_eq!(outcome.unwrap(), PackageOutcome::Continues);
-        let check = || check(&stand.live.store, &stand.user, &slow, &plan, None).unwrap();
+        let check = || {
+            check(
+                &ServerCall::new(&stand.live.store, &stand.user),
+                &slow,
+                &plan,
+            )
+            .unwrap()
+        };
         assert_eq!(check(), PackageOutcome::Continues);
         // Пока идёт эта установка, другая не начинается.
         assert_eq!(
@@ -356,17 +371,17 @@ fn live_a_cancelled_change_is_told_honestly() {
         let slow = install("pt-slow");
         let plan = stand.plan(&slow).unwrap();
         let name = |step: &str| format!("packages-{step}-{:?}", stand.manager);
-        cancel_operation(&name("early")).unwrap();
+        cancel_operation(&name("early"));
         assert_eq!(
             stand.run(&slow, &plan, Some(&name("early"))),
-            Err(OPERATION_CANCELLED.to_string())
+            Err(AppError::CANCELLED)
         );
         assert_eq!(stand.version("pt-slow"), None);
 
         let outcome = std::thread::scope(|scope| {
             let running = scope.spawn(|| stand.run(&slow, &plan, Some(&name("late"))));
             stand.wait_for_slow();
-            cancel_operation(&name("late")).unwrap();
+            cancel_operation(&name("late"));
             running.join().unwrap()
         });
         assert_eq!(outcome.unwrap(), PackageOutcome::Continues);
@@ -390,14 +405,14 @@ fn live_a_change_cancelled_at_the_very_start_is_followed() {
             let result = std::thread::scope(|scope| {
                 let running = scope.spawn(|| stand.run(&wanted, &plan, Some(&name)));
                 std::thread::sleep(Duration::from_millis(500 * step));
-                cancel_operation(&name).unwrap();
+                cancel_operation(&name);
                 running.join().unwrap()
             });
             stand.wait();
             let present = stand.version("pt-c++").is_some();
             match result {
                 Err(error) => {
-                    assert_eq!(error, OPERATION_CANCELLED);
+                    assert!(error.is_cancelled());
                     assert!(!present, "step {step}");
                 }
                 Ok(PackageOutcome::Done { .. }) => assert!(present, "step {step}"),
@@ -438,7 +453,7 @@ fn live_an_interrupted_dpkg_is_finished() {
     assert!(!state.interrupted && state.unfinished.is_empty());
 
     stand.sh("echo 'deb [trusted=yes] http://127.0.0.1:9/debian x main' > /etc/apt/sources.list.d/dead.list");
-    let partial = refresh(&stand.live.store, &stand.user, None).unwrap();
+    let partial = refresh(&ServerCall::new(&stand.live.store, &stand.user)).unwrap();
     assert!(!partial.complete);
     assert!(partial.detail.contains("127.0.0.1:9"), "{}", partial.detail);
     stand.sh("rm /etc/apt/sources.list.d/dead.list; apt-get update");

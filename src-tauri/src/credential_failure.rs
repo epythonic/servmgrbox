@@ -3,11 +3,10 @@
 //! Просьбы ввести мастер-пароль сюда не входят: на них отвечает пользователь, и у
 //! них свои виды `AppError`. Самих паролей в отказе не бывает.
 
-use crate::ssh::CREDENTIAL_FAILED;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему с хранилищем не вышло.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CredentialReason {
     /// Мастер-пароль короче восьми знаков.
@@ -25,7 +24,7 @@ pub(crate) enum CredentialReason {
 }
 
 /// Отказ хранилища паролей.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CredentialFailure {
     pub reason: CredentialReason,
@@ -41,32 +40,20 @@ impl CredentialFailure {
             detail: detail.to_string(),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{CREDENTIAL_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(CREDENTIAL_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
     #[test]
     fn a_failure_survives_the_trip_and_other_text_is_not_one() {
         let failure = CredentialFailure::new(CredentialReason::NotWritten, "disk is full");
         assert_eq!(
-            CredentialFailure::parse(&failure.clone().into_error()),
-            Some(failure)
+            CredentialFailure::of(&failure.clone().into()),
+            Some(&failure)
         );
-        assert_eq!(CredentialFailure::parse("disk is full"), None);
     }
 }

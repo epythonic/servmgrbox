@@ -5,13 +5,21 @@
 //! и называет исход словами с меткой запуска. Запускается команда не больше
 //! одного раза: после потери связи исход неизвестен, и повтора нет.
 
+mod models;
+mod records;
+
+pub(crate) use self::records::{delete, list};
+
+pub(crate) use self::models::*;
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
-use crate::models::{CommandOutcome, CommandOutput, CommandRun, SavedCommandInput, ServerProfile};
+use crate::models::ServerProfile;
 use crate::script_output::{new_mark, over_stdin};
-use crate::ssh::{is_control_error, quote_shell, with_command_client, LiveStep, SshClient};
+use crate::server_call::ServerCall;
+use crate::ssh::{quote_shell, with_command_client, LiveStep, SshClient};
 use crate::storage::Store;
-use crate::sudo::{root_access, PASSWORD_MISSING, PASSWORD_REJECTED};
+use crate::sudo::{root_or_gap, RootGap};
 use crate::utf8_stream::{take_rest, take_text};
+use crate::AppError;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -36,8 +44,13 @@ const STOP_PATIENCE: Duration = Duration::from_secs(20);
 /// Сколько хранить того, что сервер сказал помимо команды.
 const COMPLAINT_LIMIT: usize = 4 * 1024;
 
+/// Проверяет поля формы и сохраняет команду.
+pub(crate) fn save(store: &Store, input: &SavedCommandInput) -> Result<SavedCommand, AppError> {
+    records::write(store, check(input)?)
+}
+
 /// Проверяет поля формы и приводит их к виду, в котором они хранятся.
-pub(crate) fn check(input: &SavedCommandInput) -> Result<SavedCommandInput, CommandFailure> {
+fn check(input: &SavedCommandInput) -> Result<SavedCommandInput, CommandFailure> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err(CommandFailure::field(
@@ -306,20 +319,11 @@ fn launch_as_root(
     store: &Store,
     command: &str,
     input: &[u8],
-) -> Result<(String, Zeroizing<Vec<u8>>), String> {
-    let access = root_access(client, profile, store).map_err(|error| {
-        if is_control_error(&error) {
-            return error;
-        }
-        // Эти слова пишет само приложение: интерфейс скажет их на своём языке.
-        let failure = if error == PASSWORD_MISSING {
-            CommandFailure::new(CommandReason::PasswordMissing, "")
-        } else if error == PASSWORD_REJECTED {
-            CommandFailure::new(CommandReason::PasswordRejected, "")
-        } else {
-            CommandFailure::new(CommandReason::NeedsRoot, &error)
-        };
-        failure.into_error()
+) -> Result<(String, Zeroizing<Vec<u8>>), AppError> {
+    let access = root_or_gap(client, profile, store)?.map_err(|gap| match gap {
+        RootGap::PasswordMissing => CommandFailure::new(CommandReason::PasswordMissing, ""),
+        RootGap::PasswordRejected => CommandFailure::new(CommandReason::PasswordRejected, ""),
+        RootGap::NeedsRoot(words) => CommandFailure::new(CommandReason::NeedsRoot, &words),
     })?;
     let (command, input) = access.wrap(command, Some(input));
     Ok((command, input.unwrap_or_default()))
@@ -330,19 +334,17 @@ fn launch_as_root(
 ///
 /// Ошибка значит, что команда не запускалась; всё остальное — исход.
 pub(crate) fn run(
-    store: &Store,
-    server_id: &str,
+    call: &ServerCall,
     text: &str,
     as_root: bool,
-    operation_id: Option<&str>,
     on_output: &dyn Fn(CommandOutput),
-) -> Result<CommandRun, String> {
-    let text = check_text(text).map_err(CommandFailure::into_error)?;
-    with_command_client(store, server_id, operation_id, |client, profile| {
+) -> Result<CommandRun, AppError> {
+    let text = check_text(text)?;
+    with_command_client(call, |client, profile| {
         let mark = new_mark();
         let (command, input) = over_stdin(SCRIPT, &text, &mark);
         let (command, input) = if as_root {
-            launch_as_root(client, profile, store, &command, &input)?
+            launch_as_root(client, profile, &call.store, &command, &input)?
         } else {
             (command, Zeroizing::new(input))
         };
@@ -355,7 +357,7 @@ pub(crate) fn run(
             channel,
             (&command, &input),
             &mark,
-            operation_id.unwrap_or_default(),
+            call.operation_id.as_deref().unwrap_or_default(),
             on_output,
         );
         run.map_err(|complaint| {
@@ -366,7 +368,7 @@ pub(crate) fn run(
             } else {
                 CommandReason::NotStarted
             };
-            CommandFailure::new(reason, &complaint.unwrap_or_default()).into_error()
+            CommandFailure::new(reason, &complaint.unwrap_or_default()).into()
         })
     })
 }
@@ -381,12 +383,7 @@ fn follow(
     operation_id: &str,
     on_output: &dyn Fn(CommandOutput),
 ) -> Result<CommandRun, Option<String>> {
-    let cancelled = client.cancellation_token();
-    let is_cancelled = || {
-        cancelled
-            .as_ref()
-            .is_some_and(|token| token.load(std::sync::atomic::Ordering::SeqCst))
-    };
+    let cancellation = client.cancellation_token();
     let mut reply = Reply::new(mark);
     let mut heard_at = Instant::now();
     let mut told_at = Instant::now();
@@ -413,7 +410,7 @@ fn follow(
             lost = true;
             return LiveStep::Finish;
         }
-        if stopping_since.is_none() && is_cancelled() {
+        if stopping_since.is_none() && cancellation.is_requested() {
             stopping_since = Some(Instant::now());
             return LiveStep::Send(b"stop\n");
         }

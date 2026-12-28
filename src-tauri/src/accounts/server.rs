@@ -3,10 +3,13 @@
 
 use super::SCRIPT_TIMEOUT;
 use crate::account_failure::AccountFailure;
-use crate::models::{AccountOutcome, ServerProfile};
-use crate::ssh::{ensure_not_cancelled, error_text, quote_shell, ExecOutput, SshClient};
+use crate::accounts::AccountOutcome;
+use crate::app_error::Refusal;
+use crate::models::ServerProfile;
+use crate::ssh::{quote_shell, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_gap, run_root_script, run_root_script_with_data};
+use crate::AppError;
 
 /// Имя, UID и группы пользователя соединения. `id -Gn` завершается с ошибкой,
 /// если одну из групп уже удалили; имена остальных она всё равно печатает.
@@ -48,7 +51,7 @@ pub(super) enum Change {
     /// Скрипт сделал своё дело целиком (код 0) или частично (код 13).
     Made(ExecOutput),
     /// Связь прервалась после запуска: что сделано, неизвестно.
-    Lost(String),
+    Lost(AppError),
 }
 
 /// Сервер, на котором меняются записи.
@@ -61,23 +64,23 @@ pub(super) struct Server<'a> {
 impl Server<'_> {
     /// Узнаёт у сервера, кто открыл соединение: имени из профиля мало, потому
     /// что под одним UID может быть несколько имён.
-    pub(super) fn active(&mut self) -> Result<ActiveUser, String> {
+    pub(super) fn active(&mut self) -> Result<ActiveUser, AppError> {
         // Оболочка входа бывает csh, а она не понимает `$(…)`.
         let output = self
             .client
             .exec_ok(&format!("sh -c {}", quote_shell(ACTIVE)))?;
         parse_active_user(output.lines())
-            .ok_or_else(|| "The server did not say who this connection belongs to".to_string())
+            .ok_or_else(|| "The server did not say who this connection belongs to".into())
     }
 
     /// Последнее, что проверяется до изменения: root доступен, операцию не
     /// отменили. Дальше отмена ничего не прерывает, и чтение после изменения
     /// тоже: иначе она скрыла бы его исход.
-    pub(super) fn begin(&mut self) -> Result<(), String> {
+    pub(super) fn begin(&mut self) -> Result<(), AppError> {
         if let Some(gap) = root_gap(self.client, self.profile, self.store)? {
-            return Err(AccountFailure::from_gap(gap).into_error());
+            return Err(AccountFailure::from_gap(gap).into());
         }
-        ensure_not_cancelled(self.client.cancellation_token().as_ref())?;
+        self.client.cancellation_token().check()?;
         self.client.mark_committed();
         self.client.clear_cancellation();
         Ok(())
@@ -90,7 +93,7 @@ impl Server<'_> {
         script: &str,
         arguments: &[&str],
         name: &str,
-    ) -> Result<Change, String> {
+    ) -> Result<Change, AppError> {
         let answer = run_root_script(
             self.client,
             self.profile,
@@ -109,7 +112,7 @@ impl Server<'_> {
         arguments: &[&str],
         data: &[u8],
         name: &str,
-    ) -> Result<Change, String> {
+    ) -> Result<Change, AppError> {
         let answer = run_root_script_with_data(
             self.client,
             self.profile,
@@ -124,19 +127,19 @@ impl Server<'_> {
 }
 
 /// Переводит ответ скрипта: коды 0 и 13 — сделано, прочие — отказ.
-fn judge(answer: Result<ExecOutput, String>, name: &str) -> Result<Change, String> {
+fn judge(answer: Result<ExecOutput, AppError>, name: &str) -> Result<Change, AppError> {
     match answer {
         Ok(output) if matches!(output.exit_code, 0 | 13) => Ok(Change::Made(output)),
-        Ok(output) => Err(AccountFailure::from_script(&output, name).into_error()),
+        Ok(output) => Err(AccountFailure::from_script(&output, name).into()),
         Err(reason) => Ok(Change::Lost(reason)),
     }
 }
 
 /// Исход, когда начатое изменение не удалось проверить или вернуть. Из отказа
 /// с причиной берётся ответ сервера: служебная запись пользователю не нужна.
-pub(super) fn unverified(reason: &str) -> AccountOutcome {
-    let detail =
-        AccountFailure::parse(reason).map_or_else(|| error_text(reason), |failure| failure.detail);
+pub(super) fn unverified(reason: &AppError) -> AccountOutcome {
+    let detail = AccountFailure::of(reason)
+        .map_or_else(|| reason.to_string(), |failure| failure.detail.clone());
     AccountOutcome::Unverified { detail }
 }
 
@@ -149,11 +152,11 @@ mod tests {
     fn an_unknown_outcome_shows_only_the_answer_of_the_server() {
         let refused =
             AccountFailure::about(crate::account_failure::AccountReason::Rejected, "ann", "no");
-        for (reason, detail) in [(refused.into_error().as_str(), "no"), ("gone", "gone")] {
+        for (reason, detail) in [(AppError::from(refused), "no"), ("gone".into(), "gone")] {
             let wanted = AccountOutcome::Unverified {
                 detail: detail.to_string(),
             };
-            assert_eq!(unverified(reason), wanted);
+            assert_eq!(unverified(&reason), wanted);
         }
     }
 

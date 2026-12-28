@@ -4,11 +4,10 @@
 //! записи, но не по тексту сервера. Интерфейс пишет объяснение на своём языке,
 //! а сообщение сервера показывает рядом как есть.
 
-use crate::ssh::{sanitize_remote_message, KEY_FAILED};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему ключи не прочитаны или не изменены.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum KeyReason {
     /// На открытый ключ текст не похож.
@@ -46,7 +45,7 @@ pub(crate) enum KeyReason {
 }
 
 /// Отказ в чтении или изменении файла ключей.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KeyFailure {
     pub reason: KeyReason,
@@ -71,42 +70,27 @@ impl KeyFailure {
         Self {
             reason,
             target: target.into(),
-            detail: sanitize_remote_message(detail.trim()),
+            detail: detail.trim().to_string(),
         }
-    }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду. Всё
-    /// остальное лежит внутри JSON и сменить причину не может.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{KEY_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(KEY_FAILED)?).ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
-    /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
+    /// Слова сервера становятся подробностью, а отказ находится в ошибке
+    /// целиком; текст отказом не считается.
     #[test]
-    fn a_failure_survives_the_trip_and_other_text_is_not_one() {
+    fn a_failure_keeps_the_words_of_the_server() {
         let failure = KeyFailure::at(
             KeyReason::Unreadable,
             "/home/u/.ssh/authorized_keys",
-            " KEY_FAILED:{\"reason\":\"unknown\"} denied\n",
+            " {\"reason\":\"unknown\"} denied\n",
         );
         assert_eq!(failure.detail, "{\"reason\":\"unknown\"} denied");
-        assert_eq!(
-            KeyFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(KeyFailure::parse("Permission denied"), None);
-        assert_eq!(KeyFailure::parse("KEY_FAILED:nonsense"), None);
+        assert_eq!(KeyFailure::of(&failure.clone().into()), Some(&failure));
+        assert_eq!(KeyFailure::of(&failure.detail.clone().into()), None);
     }
 }

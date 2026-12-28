@@ -8,21 +8,23 @@
 pub(crate) mod hidden;
 #[cfg(test)]
 mod live_tests;
+mod models;
 
+pub(crate) use self::models::*;
 use crate::container_items;
+use crate::container_items::{ContainerHealth, ContainerState};
 use crate::container_runtime;
 use crate::file_systems;
-use crate::memory_load::{parse_load_averages, parse_memory};
-use crate::models::{
-    ContainerHealth, ContainerSignals, ContainerState, ContainerTrouble, FailedServices,
-    FileSystemKind, ProblemPart, ProblemSignals, SystemSignals, TroubledContainer, UpdateSignals,
-};
+use crate::file_systems::FileSystemKind;
+use crate::memory_load::{parse_load_averages, MemoryTable};
 use crate::package_manager;
 use crate::package_upgrades;
 use crate::reboot_need;
 use crate::script_output::{new_mark, sections};
-use crate::ssh::{detect_capabilities, is_control_error, sanitize_remote_message, SshClient};
-use crate::storage::Store;
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
+use crate::ssh::{detect_capabilities, SshClient};
+use crate::AppError;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -43,13 +45,8 @@ const UPDATES_PATIENCE: Duration = Duration::from_secs(25);
 const DISK_PATIENCE: u8 = 1;
 
 /// Читает одну часть признаков.
-pub(crate) fn read(
-    store: &Store,
-    server_id: &str,
-    part: ProblemPart,
-    operation_id: Option<&str>,
-) -> Result<ProblemSignals, String> {
-    crate::ssh::with_client(store, server_id, operation_id, |client, _| match part {
+pub(crate) fn read(call: &ServerCall, part: ProblemPart) -> Result<ProblemSignals, AppError> {
+    crate::ssh::with_client(call, |client, _| match part {
         ProblemPart::System => system(client).map(ProblemSignals::System),
         ProblemPart::Containers => containers(client).map(ProblemSignals::Containers),
         ProblemPart::Updates => updates(client).map(ProblemSignals::Updates),
@@ -57,28 +54,31 @@ pub(crate) fn read(
 }
 
 /// Память, нагрузка, диски и упавшие службы.
-fn system(client: &mut SshClient) -> Result<SystemSignals, String> {
+fn system(client: &mut SshClient) -> Result<SystemSignals, AppError> {
     let mark = new_mark();
     let script = format!(
         "mark={mark}\n{SIGNALS_SCRIPT}\n{}\nprintf '%s end\\n' \"$mark\"\n",
         file_systems::script(DISK_PATIENCE, false)
     );
-    let output =
-        client.exec_posix_script_bounded_with_timeout(&script, &[], SIGNALS_LIMIT, PATIENCE)?;
+    let output = client.read_script(
+        &script,
+        &[],
+        Limits::of_output(SIGNALS_LIMIT).with_silence(PATIENCE),
+    )?;
     parse_system(&output, &mark)
 }
 
 /// Разбирает ответ. Оборванный — ошибка: без конца списка дисков нельзя сказать,
 /// что с остальными всё в порядке.
-fn parse_system(output: &str, mark: &str) -> Result<SystemSignals, String> {
+fn parse_system(output: &str, mark: &str) -> Result<SystemSignals, AppError> {
     let parts = sections(output, mark);
     if !parts.contains_key("end") {
-        return Err("The server returned an incomplete answer".to_string());
+        return Err("The server returned an incomplete answer".into());
     }
     let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
     let first = |name: &str| lines(name).first().copied().unwrap_or_default();
     Ok(SystemSignals {
-        memory: parse_memory(&lines("memory").join("\n")),
+        memory: MemoryTable::read(lines("memory")).memory(),
         load: parse_load_averages(first("load")).map(|averages| averages[1]),
         cores: first("cores")
             .trim()
@@ -105,7 +105,7 @@ fn parse_uptime(line: &str) -> Option<u64> {
 fn failed_services(parts: &HashMap<&str, Vec<&str>>) -> FailedServices {
     if let Some(answer) = parts.get("services-unread") {
         return FailedServices::Unread {
-            detail: sanitize_remote_message(answer.join("\n").trim()),
+            detail: answer.join("\n").trim().to_string(),
         };
     }
     let Some(lines) = parts.get("services") else {
@@ -127,13 +127,13 @@ fn failed_services(parts: &HashMap<&str, Vec<&str>>) -> FailedServices {
 
 /// Контейнеры, с которыми что-то не так. Отказ программы — это ответ «не
 /// проверено», а отмена и вопросы о соединении остаются ошибками.
-fn containers(client: &mut SshClient) -> Result<ContainerSignals, String> {
+fn containers(client: &mut SshClient) -> Result<ContainerSignals, AppError> {
     let capabilities = detect_capabilities(client)?;
     if !capabilities.docker && !capabilities.podman {
         return Ok(ContainerSignals::Absent);
     }
     let failed = |detail: &str| ContainerSignals::Failed {
-        detail: sanitize_remote_message(detail),
+        detail: detail.to_string(),
     };
     let runtime = match container_runtime::find(client)? {
         Ok(runtime) if runtime.as_root => return Ok(ContainerSignals::NeedsRoot),
@@ -162,13 +162,13 @@ fn containers(client: &mut SshClient) -> Result<ContainerSignals, String> {
                 .collect(),
             complete,
         }),
-        Err(error) if is_control_error(&error) => Err(error),
-        Err(error) => Ok(failed(&error)),
+        Err(error) if error.is_decided() => Err(error),
+        Err(error) => Ok(failed(&error.to_string())),
     }
 }
 
 /// Исправления безопасности и перезагрузка.
-fn updates(client: &mut SshClient) -> Result<UpdateSignals, String> {
+fn updates(client: &mut SshClient) -> Result<UpdateSignals, AppError> {
     let mark = new_mark();
     let script = [
         package_manager::COMMON_SCRIPT,
@@ -177,20 +177,19 @@ fn updates(client: &mut SshClient) -> Result<UpdateSignals, String> {
         UPDATES_SCRIPT,
     ]
     .join("\n");
-    let output = client.exec_posix_script_bounded_with_timeout(
+    let output = client.read_script(
         &script,
         &[&mark],
-        UPDATES_LIMIT,
-        UPDATES_PATIENCE,
+        Limits::of_output(UPDATES_LIMIT).with_silence(UPDATES_PATIENCE),
     )?;
     parse_updates(&output, &mark)
 }
 
 /// Разбирает ответ о пакетах и перезагрузке.
-fn parse_updates(output: &str, mark: &str) -> Result<UpdateSignals, String> {
+fn parse_updates(output: &str, mark: &str) -> Result<UpdateSignals, AppError> {
     let parts = sections(output, mark);
     if !parts.contains_key("end") {
-        return Err("The server returned an incomplete answer".to_string());
+        return Err("The server returned an incomplete answer".into());
     }
     let first = |name: &str| {
         parts
@@ -212,7 +211,8 @@ fn parse_updates(output: &str, mark: &str) -> Result<UpdateSignals, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{RebootNeed, SecurityAnswer};
+    use crate::package_upgrades::SecurityAnswer;
+    use crate::reboot_need::RebootNeed;
 
     /// Ответ Debian: одна упавшая служба, полный по inode диск и tmpfs.
     const DEBIAN: &str = "M memory\nMemTotal: 1000 kB\nMemAvailable: 40 kB\nM load\n0.10 9.00 3.00 1/200 5\nM uptime\n28639.56 91150.70\nM cores\n4\nM services\nzz-failed.service loaded failed failed Test service\n● old.service not-found failed failed old.service\n\nM disks\nmount\t8:1\text4\t/dev/sda1\t/\t/\t\nspace\t8:1\t1000\t400\t600\ninodes\t8:1\t100\t97\nmount\t0:5\ttmpfs\ttmpfs\t/\t/run\t\nspace\t0:5\t10\t10\t0\nM end\n";

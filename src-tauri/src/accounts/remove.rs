@@ -5,9 +5,10 @@ use super::check_known_name;
 use super::server::{unverified, Change, Server};
 use super::SCRIPT_TIMEOUT;
 use crate::account_failure::AccountFailure;
-use crate::models::{AccountOutcome, AccountRemovalPlan, HomeObstacle};
-use crate::ssh::{sanitize_remote_message, ExecOutput};
+use crate::accounts::{AccountOutcome, AccountRemovalPlan, HomeObstacle};
+use crate::ssh::ExecOutput;
 use crate::sudo::{root_gap, run_root_script};
+use crate::AppError;
 
 /// Скрипт плана и удаления записи; тот же файл проверяют сценарии в
 /// `scripts/accounts/`.
@@ -48,10 +49,10 @@ fn parse_plan(name: &str, text: &str) -> Option<AccountRemovalPlan> {
 
 /// Строит план удаления: что показать в вопросе. Ничего не меняет, но требует
 /// root: без него не видно чужих каталогов.
-pub(super) fn plan(server: &mut Server, name: &str) -> Result<AccountRemovalPlan, String> {
+pub(super) fn plan(server: &mut Server, name: &str) -> Result<AccountRemovalPlan, AppError> {
     check_known_name(name)?;
     if let Some(gap) = root_gap(server.client, server.profile, server.store)? {
-        return Err(AccountFailure::from_gap(gap).into_error());
+        return Err(AccountFailure::from_gap(gap).into());
     }
     let output = run_root_script(
         server.client,
@@ -62,10 +63,9 @@ pub(super) fn plan(server: &mut Server, name: &str) -> Result<AccountRemovalPlan
         SCRIPT_TIMEOUT,
     )?;
     if output.exit_code != 0 {
-        return Err(AccountFailure::from_script(&output, name).into_error());
+        return Err(AccountFailure::from_script(&output, name).into());
     }
-    parse_plan(name, &output.stdout)
-        .ok_or_else(|| "The server did not describe the account".to_string())
+    parse_plan(name, &output.stdout).ok_or_else(|| "The server did not describe the account".into())
 }
 
 /// Переводит ответ скрипта, который удалил запись.
@@ -80,7 +80,7 @@ fn removed(output: &ExecOutput, home: &str) -> AccountOutcome {
     AccountOutcome::HomeKept {
         path: home.to_string(),
         reason: kept.map_or(HomeObstacle::Failed, |text| parse_obstacle(text).0),
-        detail: sanitize_remote_message(output.stderr.trim()),
+        detail: output.stderr.trim().to_string(),
     }
 }
 
@@ -93,7 +93,7 @@ pub(super) fn remove(
     uid: u32,
     home: &str,
     erase_home: bool,
-) -> Result<AccountOutcome, String> {
+) -> Result<AccountOutcome, AppError> {
     check_known_name(name)?;
     refuse_protected(name, uid, &server.active()?)?;
     let erase = if erase_home { "yes" } else { "no" };
@@ -156,6 +156,7 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
             exit_code,
+            truncated: false,
         };
         assert_eq!(removed(&output(0, "", ""), "/h/b"), AccountOutcome::Done);
         assert_eq!(

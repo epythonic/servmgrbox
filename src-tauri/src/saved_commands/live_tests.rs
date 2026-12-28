@@ -2,7 +2,9 @@
 //! `remote_write::live_tests`.
 
 use super::*;
+use crate::app_error::Refusal;
 use crate::remote_write::live_tests::{firewall_server_turn, sh};
+use crate::server_call::ServerCall;
 use crate::ssh::live_tests::{fw_server, systemd_server, Live};
 use crate::ssh::{cancel_operation, with_long_work_client};
 use crate::sudo::live_tests::root_client;
@@ -12,7 +14,7 @@ use std::thread;
 
 /// Выполняет команду без операции и без событий.
 fn simply(live: &Live, id: &str, text: &str) -> CommandRun {
-    run(&live.store, id, text, false, None, &|_| {}).unwrap()
+    run(&ServerCall::new(&live.store, id), text, false, &|_| {}).unwrap()
 }
 
 /// Код завершения команды, которая закончилась сама.
@@ -35,8 +37,10 @@ fn sudo_user(live: &Live, user: &str, sudo_password: &str) -> String {
 
 /// Причина, по которой команда не запускалась.
 fn refusal(live: &Live, id: &str, text: &str) -> CommandReason {
-    let error = run(&live.store, id, text, true, None, &|_| {}).unwrap_err();
-    CommandFailure::parse(&error).expect(&error).reason
+    let error = run(&ServerCall::new(&live.store, id), text, true, &|_| {}).unwrap_err();
+    CommandFailure::of(&error)
+        .unwrap_or_else(|| panic!("{error}"))
+        .reason
 }
 
 /// Вывод, код, порядок строк, фон и отсутствие ввода — на обеих системах.
@@ -98,11 +102,9 @@ fn live_output_comes_early_and_silence_is_allowed() {
     let since = Instant::now();
     let first = Mutex::new(None);
     let run = run(
-        &live.store,
-        &id,
+        &ServerCall::new(&live.store, &id).within("live-early"),
         "echo first; sleep 52; echo last",
         false,
-        Some("live-early"),
         &|event| {
             assert_eq!(event.operation_id, "live-early");
             first
@@ -137,10 +139,16 @@ fn live_a_cancelled_command_leaves_no_processes() {
     {
         let operation = format!("live-cancel-{number}");
         let stopped = thread::scope(|scope| {
-            let running =
-                scope.spawn(|| run(&live.store, &id, text, false, Some(&operation), &|_| {}));
+            let running = scope.spawn(|| {
+                run(
+                    &ServerCall::new(&live.store, &id).within(&operation),
+                    text,
+                    false,
+                    &|_| {},
+                )
+            });
             thread::sleep(Duration::from_millis(1500));
-            cancel_operation(&operation).unwrap();
+            cancel_operation(&operation);
             running.join().unwrap().unwrap()
         });
         assert_eq!(
@@ -156,17 +164,15 @@ fn live_a_cancelled_command_leaves_no_processes() {
         );
     }
     // Отменённая до начала команда на сервер не уходит.
-    cancel_operation("live-cancel-early").unwrap();
+    cancel_operation("live-cancel-early");
     let error = run(
-        &live.store,
-        &id,
+        &ServerCall::new(&live.store, &id).within("live-cancel-early"),
         "touch /tmp/live-early",
         false,
-        Some("live-cancel-early"),
         &|_| {},
     )
     .unwrap_err();
-    assert_eq!(error, crate::ssh::OPERATION_CANCELLED);
+    assert!(error.is_cancelled());
     assert_eq!(
         sh(&mut root, "ls /tmp/live-early 2>/dev/null || echo none").trim(),
         "none"
@@ -188,11 +194,9 @@ fn live_a_lost_connection_leaves_the_outcome_unknown() {
         let lost = thread::scope(|scope| {
             let running = scope.spawn(|| {
                 run(
-                    &live.store,
-                    &server.id,
+                    &ServerCall::new(&live.store, &server.id),
                     "echo begun; sleep 3; echo printed; echo ran >> /tmp/live-lost",
                     false,
-                    None,
                     &|_| {},
                 )
             });
@@ -221,7 +225,7 @@ fn live_a_command_runs_as_root() {
     let text = "id -u; cat; env | grep -c servmgrbox123; echo $0";
     for (user, password) in [("root", ""), ("fwadmin", ""), ("fwpass", "servmgrbox123")] {
         let id = sudo_user(&live, user, password);
-        let run = run(&live.store, &id, text, true, None, &|_| {}).unwrap();
+        let run = run(&ServerCall::new(&live.store, &id), text, true, &|_| {}).unwrap();
         assert!(run.output.starts_with("0\n0\n"), "{user}: {}", run.output);
         assert_eq!(code(&run), 0, "{user}");
     }
@@ -230,16 +234,14 @@ fn live_a_command_runs_as_root() {
     let stopped = thread::scope(|scope| {
         let running = scope.spawn(|| {
             run(
-                &live.store,
-                &id,
+                &ServerCall::new(&live.store, &id).within("live-root"),
                 "sleep 414",
                 true,
-                Some("live-root"),
                 &|_| {},
             )
         });
         thread::sleep(Duration::from_millis(2500));
-        cancel_operation("live-root").unwrap();
+        cancel_operation("live-root");
         running.join().unwrap().unwrap()
     });
     assert_eq!(stopped.outcome, CommandOutcome::Stopped { remains: false });
@@ -271,7 +273,7 @@ fn live_a_list_of_processes_is_whole() {
     let id = sudo_user(&live, "fwpass", "servmgrbox123");
     let text = "ps -o pid,args; echo last";
     for as_root in [false, true] {
-        let run = run(&live.store, &id, text, as_root, None, &|_| {}).unwrap();
+        let run = run(&ServerCall::new(&live.store, &id), text, as_root, &|_| {}).unwrap();
         assert!(run.output.contains("dd bs=1"), "{}", run.output);
         assert!(run.output.ends_with("\nlast\n"), "{}", run.output);
     }
@@ -287,7 +289,7 @@ fn live_an_endless_command_does_not_hold_other_work() {
         let endless = scope.spawn(|| simply(&live, &id, "sleep 8"));
         thread::sleep(Duration::from_secs(2));
         let since = Instant::now();
-        with_long_work_client(&live.store, &id, None, |_, _| Ok(())).unwrap();
+        with_long_work_client(&ServerCall::new(&live.store, &id), |_, _| Ok(())).unwrap();
         assert!(
             since.elapsed() < Duration::from_secs(4),
             "{:?}",

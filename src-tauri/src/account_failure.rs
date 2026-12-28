@@ -4,7 +4,7 @@
 //! напечатал его скрипт, но не по тексту программ сервера. Интерфейс пишет
 //! объяснение на своём языке, а ответ программы показывает рядом как есть.
 
-use crate::ssh::{sanitize_remote_message, ExecOutput, ACCOUNT_FAILED};
+use crate::ssh::ExecOutput;
 use crate::sudo::RootGap;
 use serde::{Deserialize, Serialize};
 
@@ -65,7 +65,7 @@ pub(crate) enum AccountReason {
 }
 
 /// Отказ в действии с учётной записью или группой.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountFailure {
     pub reason: AccountReason,
@@ -81,7 +81,7 @@ impl AccountFailure {
         Self {
             reason,
             target: target.into(),
-            detail: sanitize_remote_message(detail.trim()),
+            detail: detail.trim().to_string(),
         }
     }
 
@@ -112,24 +112,12 @@ impl AccountFailure {
             _ => Self::about(AccountReason::Rejected, name, &output.stderr),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду. Всё
-    /// остальное лежит внутри JSON и сменить причину не может.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{ACCOUNT_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(ACCOUNT_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Ответ скрипта.
     fn answer(exit_code: i32, stdout: &str, stderr: &str) -> ExecOutput {
@@ -137,6 +125,7 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
             exit_code,
+            truncated: false,
         }
     }
 
@@ -144,7 +133,7 @@ mod tests {
     #[test]
     fn a_word_of_the_script_becomes_the_reason() {
         let failure = AccountFailure::from_script(
-            &answer(12, "refused homeExists /home/a b\n", "ACCOUNT_FAILED:x\n"),
+            &answer(12, "refused homeExists /home/a b\n", " x\n"),
             "ann",
         );
         assert_eq!(
@@ -200,12 +189,7 @@ mod tests {
     #[test]
     fn a_failure_survives_the_trip_and_other_text_is_not_one() {
         let failure = AccountFailure::about(AccountReason::Rejected, "ann", " no \n");
-        assert_eq!(
-            AccountFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(AccountFailure::parse("useradd: no"), None);
-        assert_eq!(AccountFailure::parse("ACCOUNT_FAILED:nonsense"), None);
+        assert_eq!(AccountFailure::of(&failure.clone().into()), Some(&failure));
     }
 
     /// Недоступность root называется своей причиной.

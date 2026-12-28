@@ -5,21 +5,25 @@
 //! раз; результат — занятое, измеренное снова, или слова самой программы
 //! контейнеров. Контейнеры, тома, сети и образы с именами не удаляются никогда.
 
+mod models;
+
+pub(crate) use self::models::*;
 use crate::cleanup_failure::{CleanupFailure, CleanupReason};
 use crate::container_runtime::{self, find};
 use crate::container_usage;
-use crate::models::{
-    CleanupJob, CleanupOutcome, CleanupSizes, ContainerLeftovers, MeasureGap, RightsGap,
-    ServerProfile,
-};
+use crate::models::ServerProfile;
 use crate::package_manager;
 use crate::script_output::{new_mark, sections};
+use crate::server_call::ServerCall;
+use crate::ssh::Limits;
 use crate::ssh::{
-    command_error, error_text, is_control_error, with_long_work_client, ContainerRuntime,
-    ExecOutput, SshClient, LONG_COMMAND_TIMEOUT,
+    command_error, with_long_work_client, ContainerRuntime, ExecOutput, SshClient,
+    LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::sudo::{root_gap, run_root_script, RootGap};
+use crate::sudo::{MeasureGap, RightsGap};
+use crate::AppError;
 
 /// Скрипты очистки; те же файлы проверяют сценарии в `scripts/packages/`.
 const COMMON_SCRIPT: &str = include_str!("scripts/cleanup_common.sh");
@@ -41,13 +45,9 @@ fn script(body: &str) -> String {
 ///
 /// `docker system df` на большом сервере медленный, поэтому чтение идёт по второму
 /// соединению.
-pub(crate) fn sizes(
-    store: &Store,
-    server_id: &str,
-    operation_id: Option<&str>,
-) -> Result<CleanupSizes, String> {
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        let gap = root_gap(client, profile, store)?;
+pub(crate) fn sizes(call: &ServerCall) -> Result<CleanupSizes, AppError> {
+    with_long_work_client(call, |client, profile| {
+        let gap = root_gap(client, profile, &call.store)?;
         let mut found = CleanupSizes {
             gap: None,
             journal_bytes: None,
@@ -65,7 +65,7 @@ pub(crate) fn sizes(
                 let output = run_root_script(
                     client,
                     profile,
-                    store,
+                    &call.store,
                     &script(SIZES_SCRIPT),
                     &[&mark],
                     LONG_COMMAND_TIMEOUT,
@@ -79,7 +79,7 @@ pub(crate) fn sizes(
             // Без root программа не ответит, а ошибка sudo скрыла бы остальное.
             Ok(runtime) if runtime.as_root && rootless => found.containers_closed = true,
             Ok(runtime) => {
-                found.containers = Some(leftovers(client, profile, store, &runtime)?);
+                found.containers = Some(leftovers(client, profile, &call.store, &runtime)?);
             }
             Err(detail) => found.containers_detail = detail,
         }
@@ -115,7 +115,7 @@ fn leftovers(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<ContainerLeftovers, String> {
+) -> Result<ContainerLeftovers, AppError> {
     Ok(ContainerLeftovers {
         program: runtime.program.clone(),
         images: nameless_images(client, profile, store, runtime)?,
@@ -133,15 +133,14 @@ fn ask(
     store: &Store,
     runtime: &ContainerRuntime,
     words: &str,
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, AppError> {
     container_runtime::run(
         client,
         profile,
         store,
         runtime,
         &format!("{} {words}", runtime.program),
-        Some(CONTAINERS_LIMIT),
-        LONG_COMMAND_TIMEOUT,
+        Limits::of_output(CONTAINERS_LIMIT).with_silence(LONG_COMMAND_TIMEOUT),
     )
 }
 
@@ -151,7 +150,7 @@ fn nameless_images(
     profile: &ServerProfile,
     store: &Store,
     runtime: &ContainerRuntime,
-) -> Result<Option<u32>, String> {
+) -> Result<Option<u32>, AppError> {
     let output = ask(
         client,
         profile,
@@ -172,27 +171,22 @@ fn nameless_images(
 }
 
 /// Выполняет очистку один раз и измеряет, что она освободила.
-pub(crate) fn run(
-    store: &Store,
-    server_id: &str,
-    job: &CleanupJob,
-    operation_id: Option<&str>,
-) -> Result<CleanupOutcome, String> {
+pub(crate) fn run(call: &ServerCall, job: &CleanupJob) -> Result<CleanupOutcome, AppError> {
     let (kind, keep) = match job {
         CleanupJob::Containers => {
-            return with_long_work_client(store, server_id, operation_id, |client, profile| {
-                clean_containers(client, profile, store)
+            return with_long_work_client(call, |client, profile| {
+                clean_containers(client, profile, &call.store)
             });
         }
         CleanupJob::Journal { keep_megabytes } if !KEEP_MEGABYTES.contains(keep_megabytes) => {
-            return Err(CleanupFailure::new(CleanupReason::BadKeep, "").into_error());
+            return Err(CleanupFailure::new(CleanupReason::BadKeep, "").into());
         }
         CleanupJob::Journal { keep_megabytes } => ("journal", keep_megabytes.to_string()),
         CleanupJob::Packages => ("packages", String::new()),
     };
-    with_long_work_client(store, server_id, operation_id, |client, profile| {
-        if let Some(gap) = root_gap(client, profile, store)? {
-            return Err(CleanupFailure::from_gap(gap).into_error());
+    with_long_work_client(call, |client, profile| {
+        if let Some(gap) = root_gap(client, profile, &call.store)? {
+            return Err(CleanupFailure::from_gap(gap).into());
         }
         client.check_cancelled()?;
         // Дальше ответ «отменено» был бы неправдой: скрипт дойдёт до конца.
@@ -202,7 +196,7 @@ pub(crate) fn run(
         let answer = run_root_script(
             client,
             profile,
-            store,
+            &call.store,
             &script(RUN_SCRIPT),
             &[&mark, kind, &keep],
             LONG_COMMAND_TIMEOUT,
@@ -215,17 +209,15 @@ pub(crate) fn run(
 }
 
 /// Исход без ответа: связь пропала. Служебные ошибки уходят как есть.
-fn lost(error: String) -> Result<CleanupOutcome, String> {
-    if is_control_error(&error) {
-        return Err(error);
+fn lost(error: AppError) -> Result<CleanupOutcome, AppError> {
+    match error {
+        AppError::Message { message } => Ok(CleanupOutcome::Unknown { detail: message }),
+        decided => Err(decided),
     }
-    Ok(CleanupOutcome::Unknown {
-        detail: error_text(&error),
-    })
 }
 
 /// Читает ответ `cleanup_run.sh`.
-fn measured(output: &ExecOutput, mark: &str) -> Result<CleanupOutcome, String> {
+fn measured(output: &ExecOutput, mark: &str) -> Result<CleanupOutcome, AppError> {
     let said = |name: &str| {
         output.stdout.lines().find_map(|line| {
             line.strip_prefix(mark)?
@@ -234,7 +226,7 @@ fn measured(output: &ExecOutput, mark: &str) -> Result<CleanupOutcome, String> {
                 .strip_prefix(' ')
         })
     };
-    let refuse = |reason, detail: &str| Err(CleanupFailure::new(reason, detail).into_error());
+    let refuse = |reason, detail: &str| Err(CleanupFailure::new(reason, detail).into());
     if let Some(word) = said("refused") {
         return match word.split_once(' ').unwrap_or((word, "")) {
             ("busy", program) => refuse(CleanupReason::Busy, program),
@@ -263,12 +255,13 @@ fn clean_containers(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
-) -> Result<CleanupOutcome, String> {
-    let runtime = find(client)?
-        .map_err(|detail| CleanupFailure::new(CleanupReason::Unavailable, &detail).into_error())?;
+) -> Result<CleanupOutcome, AppError> {
+    let runtime = find(client)?.map_err(|detail| {
+        AppError::from(CleanupFailure::new(CleanupReason::Unavailable, &detail))
+    })?;
     if runtime.as_root {
         if let Some(gap) = root_gap(client, profile, store)? {
-            return Err(CleanupFailure::from_gap(gap).into_error());
+            return Err(CleanupFailure::from_gap(gap).into());
         }
     }
     let before = nameless_images(client, profile, store, &runtime)?;
@@ -281,9 +274,7 @@ fn clean_containers(
         Err(error) => return lost(error),
     };
     if images.exit_code != 0 {
-        return Err(
-            CleanupFailure::new(CleanupReason::Failed, &command_error(&images)).into_error(),
-        );
+        return Err(CleanupFailure::new(CleanupReason::Failed, &command_error(&images)).into());
     }
     // У Podman отдельного кэша сборки нет.
     let cache = (runtime.program == "docker")
@@ -328,6 +319,7 @@ fn freed(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Ответ скрипта очистки.
     fn output(stdout: &str) -> ExecOutput {
@@ -335,13 +327,14 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: "Vacuuming done, freed 244.4M".to_string(),
             exit_code: 0,
+            truncated: false,
         }
     }
 
     /// Причина отказа.
     fn reason(stdout: &str) -> CleanupReason {
         let error = measured(&output(stdout), "M").unwrap_err();
-        CleanupFailure::parse(&error).unwrap().reason
+        CleanupFailure::of(&error).unwrap().reason
     }
 
     /// Успех — это два размера и код 0; всё остальное успехом не названо.

@@ -5,8 +5,10 @@
 //! новыми данными для входа. Она лежит в базе, поэтому и перезапуск не даёт права
 //! на новую серию неудач, за которую сервер закрыл бы адрес.
 
-use crate::models::{ServerProfile, VisitOutcome, VisitRecord};
+use crate::inventory::{VisitOutcome, VisitRecord};
+use crate::models::ServerProfile;
 use crate::storage::{server_list, Store};
+use crate::AppError;
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -48,7 +50,7 @@ pub(super) fn stamp(way: &[&ServerProfile]) -> Vec<(String, u64)> {
 }
 
 /// Серверы, которые отклонили вход при обходе.
-pub(super) fn rejected(store: &Store) -> Result<HashSet<String>, String> {
+pub(super) fn rejected(store: &Store) -> Result<HashSet<String>, AppError> {
     let connection = store.connection()?;
     let mut statement = connection
         .prepare("SELECT server_id FROM server_visits WHERE rejected")
@@ -57,12 +59,12 @@ pub(super) fn rejected(store: &Store) -> Result<HashSet<String>, String> {
         .query_map([], |row| row.get(0))
         .and_then(Iterator::collect)
         .map_err(broken);
-    ids
+    ids.map_err(AppError::from)
 }
 
 /// Последние неудачные визиты. Запись, которой эта версия не понимает, не
 /// показывается, но отметка об отказе действует и в ней.
-pub(crate) fn list(store: &Store) -> Result<Vec<VisitRecord>, String> {
+pub(crate) fn list(store: &Store) -> Result<Vec<VisitRecord>, AppError> {
     let connection = store.connection()?;
     let mut statement = connection
         .prepare("SELECT server_id, visited_at, outcome FROM server_visits ORDER BY server_id")
@@ -79,7 +81,7 @@ pub(crate) fn list(store: &Store) -> Result<Vec<VisitRecord>, String> {
         })
         .and_then(|rows| rows.filter_map(Result::transpose).collect())
         .map_err(broken);
-    rows
+    rows.map_err(AppError::from)
 }
 
 /// Записывает итог визита. Удачный стирает прежнюю неудачу, но не отметку об
@@ -92,14 +94,14 @@ pub(super) fn remember(
     before: &[(String, u64)],
     outcome: &VisitOutcome,
     now: i64,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let mut connection = store.connection()?;
     let transaction = connection.transaction().map_err(broken)?;
     let servers = server_list(&transaction)?;
     if stamp(&way(&servers, server_id)) != before {
         return Ok(());
     }
-    let write = |id: &str, outcome: &VisitOutcome, rejected: bool| -> Result<(), String> {
+    let write = |id: &str, outcome: &VisitOutcome, rejected: bool| -> Result<(), AppError> {
         let text = serde_json::to_string(outcome)
             .map_err(|error| format!("Could not save the visit: {error}"))?;
         transaction
@@ -110,6 +112,7 @@ pub(super) fn remember(
             )
             .map(|_| ())
             .map_err(broken)
+            .map_err(AppError::from)
     };
     let rejected_before: bool = transaction
         .query_row(
@@ -141,18 +144,20 @@ pub(super) fn remember(
         VisitOutcome::Failed { failure } => write(server_id, outcome, failure.counted)?,
         _ => write(server_id, outcome, false)?,
     }
-    transaction.commit().map_err(broken)
+    transaction.commit().map_err(broken).map_err(AppError::from)
 }
 
 /// Пользователь сам подключился к серверу: вход на него и на промежуточные верен.
-pub(crate) fn connected(store: &Store, server_id: &str) -> Result<(), String> {
+pub(crate) fn connected(store: &Store, server_id: &str) -> Result<(), AppError> {
     let connection = store.connection()?;
     let servers = server_list(&connection)?;
     let ids: Vec<_> = way(&servers, server_id)
         .into_iter()
         .map(|server| server.id.clone())
         .collect();
-    forget(&connection, &ids).map_err(broken)
+    forget(&connection, &ids)
+        .map_err(broken)
+        .map_err(AppError::from)
 }
 
 /// Забывает неудачи этих серверов: вход на них обновлён. Визит, который ещё идёт,
@@ -170,7 +175,8 @@ pub(crate) fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AuthMethod, SecretChange, ServerDraft};
+    use crate::credentials::SecretChange;
+    use crate::models::{AuthMethod, ServerDraft};
     use crate::ssh::ConnectionFailure;
     use crate::storage::tests::{draft, save as save_server, TempStore};
     use serde_json::json;

@@ -4,12 +4,11 @@
 //! входит (`ssh::ConnectionFailure`), а конец начатого чтения — не отказ, а событие
 //! (`models::SessionEnd`).
 
-use crate::ssh::{sanitize_remote_message, LOG_FAILED};
 use crate::sudo::RootGap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Почему журнала нет.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum LogReason {
     /// На сервере нет ни журнала systemd, ни `syslogd`, ни его файла.
@@ -41,7 +40,7 @@ pub(crate) enum LogReason {
 }
 
 /// Отказ открыть журнал.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LogFailure {
     pub reason: LogReason,
@@ -54,7 +53,7 @@ impl LogFailure {
     pub(crate) fn new(reason: LogReason, detail: &str) -> Self {
         Self {
             reason,
-            detail: sanitize_remote_message(detail.trim()),
+            detail: detail.trim().to_string(),
         }
     }
 
@@ -66,23 +65,12 @@ impl LogFailure {
             RootGap::PasswordRejected => Self::new(LogReason::PasswordRejected, ""),
         }
     }
-
-    /// Ошибка со служебной пометкой: в таком виде отказ идёт по бэкенду.
-    pub(crate) fn into_error(self) -> String {
-        // Структура из строк всегда превращается в JSON.
-        let payload = serde_json::to_string(&self).unwrap_or_default();
-        format!("{LOG_FAILED}{payload}")
-    }
-
-    /// Читает отказ из ошибки с пометкой; `None` для любой другой ошибки.
-    pub(crate) fn parse(error: &str) -> Option<Self> {
-        serde_json::from_str(error.strip_prefix(LOG_FAILED)?).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_error::Refusal;
 
     /// Отказ доходит до интерфейса неизменным, а чужой текст им не становится.
     #[test]
@@ -90,10 +78,6 @@ mod tests {
         let failure = LogFailure::without_root(RootGap::NeedsRoot(" not in sudoers\n".to_string()));
         assert_eq!(failure.reason, LogReason::NeedsRoot);
         assert_eq!(failure.detail, "not in sudoers");
-        assert_eq!(
-            LogFailure::parse(&failure.clone().into_error()),
-            Some(failure)
-        );
-        assert_eq!(LogFailure::parse("No such file"), None);
+        assert_eq!(LogFailure::of(&failure.clone().into()), Some(&failure));
     }
 }
