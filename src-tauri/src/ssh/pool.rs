@@ -94,6 +94,16 @@ struct Seat<C> {
     is_disconnected: bool,
 }
 
+impl<C: Pooled> Seat<C> {
+    /// Ошибка, если сервер отключили: новой работы на этом месте не будет.
+    fn still_wanted(&self) -> Result<(), AppError> {
+        if self.is_disconnected {
+            return Err("The connection to the server was closed".into());
+        }
+        Ok(())
+    }
+}
+
 /// Место одного соединения.
 struct Slot<C: Pooled> {
     profile_key: String,
@@ -167,9 +177,7 @@ impl<C: Pooled> Slot<C> {
         let mut seat = lock(&self.seat);
         loop {
             cancellation.check()?;
-            if seat.is_disconnected {
-                return Err("The connection to the server was closed".into());
-            }
+            seat.still_wanted()?;
             match std::mem::replace(&mut seat.state, State::Working) {
                 State::Idle(client) => {
                     return Ok(Some(Taken::Open(Lease {
@@ -227,7 +235,9 @@ struct Opening<C: Pooled> {
 }
 
 impl<C: Pooled> Opening<C> {
-    /// Подключается, при сбое связи — не больше `tries` раз.
+    /// Подключается, при сбое связи — не больше `tries` раз. Если сервер за это время
+    /// отключили, соединение закрывается, а работа не начинается: у сервера мог
+    /// смениться адрес.
     fn open(
         mut self,
         connect: &mut impl FnMut() -> Result<C, AppError>,
@@ -240,10 +250,18 @@ impl<C: Pooled> Opening<C> {
                 break;
             }
             thread::sleep(RETRY_PAUSE);
-            answer = cancellation.check().and_then(|()| connect());
+            answer = cancellation
+                .check()
+                .and_then(|()| lock(&self.slot.seat).still_wanted())
+                .and_then(|()| connect());
         }
+        let wanted = lock(&self.slot.seat).still_wanted();
         match answer {
             Ok(client) => {
+                if let Err(error) = wanted {
+                    client.close();
+                    return Err(error);
+                }
                 self.leaves = Some(State::Working);
                 Ok(Lease {
                     slot: self.slot.clone(),

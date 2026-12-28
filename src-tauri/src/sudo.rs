@@ -297,8 +297,8 @@ pub(crate) fn run_as(
     }
 }
 
-/// Выполняет команду от root и возвращает её stdout; ненулевой код — ошибка.
-pub(crate) fn read_as_root(
+/// Выполняет команду от root один раз и возвращает её stdout; ненулевой код — ошибка.
+pub(crate) fn run_as_root(
     client: &mut SshClient,
     profile: &ServerProfile,
     store: &Store,
@@ -538,7 +538,7 @@ pub(crate) mod live_tests {
 
         /// Выполняет команду от root так же, как разделы приложения.
         fn root(&mut self, command: &str) -> Result<String, AppError> {
-            read_as_root(&mut self.client, &self.profile, &self.store, command)
+            run_as_root(&mut self.client, &self.profile, &self.store, command)
         }
 
         /// Выполняет скрипт от root и возвращает исход.

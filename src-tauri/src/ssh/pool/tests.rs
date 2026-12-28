@@ -475,10 +475,10 @@ fn those_who_waited_learn_about_the_disconnection() {
     }
 }
 
-/// Подключение, во время которого сервер отключили, доводит свою работу до конца, но
-/// открытым не остаётся.
+/// Подключение, во время которого сервер отключили, закрывается, и работа на нём не
+/// начинается. Второй попытки нет.
 #[test]
-fn a_connection_opened_during_the_disconnection_does_not_stay() {
+fn a_connection_opened_during_the_disconnection_is_not_used() {
     let stand = Stand::new();
     let connect = || {
         stand.pool.disconnect("web");
@@ -489,9 +489,21 @@ fn a_connection_opened_during_the_disconnection_does_not_stay() {
         .run(SCREENS, &Cancellation::default(), connect, |client| {
             Ok(client.id)
         });
-    assert_eq!(used, Ok(1));
+    assert!(matches!(used, Err(AppError::Message { .. })), "{used:?}");
     assert_eq!(stand.world.closed(), [1]);
     assert!(!stand.pool.is_open(SCREENS));
+
+    let stand = Stand::new();
+    let lost = || {
+        stand.pool.disconnect("web");
+        stand.world.call();
+        Err(AppError::from("the network is gone"))
+    };
+    let used = stand
+        .pool
+        .run(SCREENS, &Cancellation::default(), lost, |_| Ok(()));
+    assert!(used.is_err());
+    assert_eq!(stand.world.calls(), 1);
 }
 
 /// Визит берёт только то, что уже открыто, и сам ничего не открывает.

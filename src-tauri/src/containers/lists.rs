@@ -237,11 +237,12 @@ pub(super) fn parse_pair_sizes(value: &str) -> (Option<u64>, Option<u64>) {
 }
 
 /// Размер в байтах из записи программы: число и единица, у Podman через пробел.
-/// `KiB` считается по 1024, `kB` — по 1000. `None`, если это не размер.
+/// `KiB` считается по 1024, `kB` — по 1000. Прежние версии Docker пишут 999,6 МБ как
+/// `1e+03MB`. `None`, если это не размер.
 fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();
     let end = text
-        .find(|sign: char| !sign.is_ascii_digit() && sign != '.')
+        .find(|sign: char| !sign.is_ascii_digit() && !".e+".contains(sign))
         .unwrap_or(text.len());
     let (number, unit) = text.split_at(end);
     let unit = unit.trim_start().to_ascii_lowercase();
@@ -347,10 +348,20 @@ mod tests {
             ("1.25TB", 1_250_000_000_000),
             ("2TiB", 2_199_023_255_552),
             (" 512MiB ", 536_870_912),
+            ("1e+03MB", 1_000_000_000),
         ] {
             assert_eq!(parse_size(text), Some(bytes), "{text}");
         }
-        for text in ["--", "", "MB", "N/A", "1.2.3MB", "5 potatoes"] {
+        for text in [
+            "--",
+            "",
+            "MB",
+            "N/A",
+            "1.2.3MB",
+            "1.2EB",
+            "e+",
+            "5 potatoes",
+        ] {
             assert_eq!(parse_size(text), None, "{text}");
         }
         assert_eq!(parse_pair_sizes("1kB / --"), (Some(1000), None));

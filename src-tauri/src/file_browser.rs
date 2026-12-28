@@ -11,7 +11,7 @@ use crate::server_call::ServerCall;
 use crate::server_files::{EntryKind, ServerFiles, UNSUPPORTED_NAME};
 use crate::server_path::ServerPath;
 use crate::ssh::{quote_shell, with_client, with_long_work_client, Cancellation};
-use crate::sudo::read_as_root;
+use crate::sudo::run_as_root;
 use crate::AppError;
 use ssh2::FileStat;
 use std::cmp::Ordering;
@@ -557,7 +557,7 @@ pub fn change_access(
             // Проба, которая ничего не меняет: закрытое хранилище паролей,
             // неверный пароль sudo или отсутствие прав root выясняются до
             // первого изменения и приходят ошибкой, на которую можно ответить.
-            read_as_root(client, profile, &call.store, "true")?;
+            run_as_root(client, profile, &call.store, "true")?;
         }
         let cancellation = client.cancellation_token();
         // С этого места отмена не отменяет сделанного: вызывающий должен
@@ -593,7 +593,7 @@ pub fn change_access(
                         ),
                         None => command,
                     };
-                    read_as_root(client, profile, &call.store, &command)
+                    run_as_root(client, profile, &call.store, &command)
                         .map_err(|error| FileFailure::from_error(error, path))?;
                 }
                 (None, Some(mode)) => {
