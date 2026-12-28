@@ -67,4 +67,4 @@ Arhitectura, serverele de test, verificările și construirea programelor de ins
 
 ## Licență
 
-[MIT](LICENSE). Bazat pe Serverbox 1.0.7; autorii codului original sunt numiți în fișierul licenței.
+Puteți folosi, modifica și distribui gratuit, inclusiv în scop comercial. Singura condiție: păstrați în fiecare copie [fișierul licenței](LICENSE) (MIT), cu linkul către acest proiect.
