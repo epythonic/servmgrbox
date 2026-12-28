@@ -11,11 +11,13 @@ import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
 import { useInventory } from "@/features/inventory/store";
+import { useMessages } from "@/features/problems/message-store";
 import { useSummaries } from "@/features/problems/summaries";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
 import { useServers } from "@/features/servers/store";
+import { useKeySwitch } from "@/features/ssh-keys/switch-store";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerDeleteResult, ServerProfile, ServerSaveResult } from "@/shared/api/models";
 import { navigationHeld } from "@/shared/lib/navigation-lock";
@@ -152,9 +154,30 @@ export const useWorkspace = defineStore("workspace", () => {
     else go(activeId.value, section, inside);
   }
 
-  /** Переходит к разделу другого сервера: туда ведёт список проблем. Вкладка у сервера уже есть. */
-  function openOn(serverId: string, section: ScreenId, inside?: SectionTarget): void {
-    if (tabs.value.some((tab) => tab.serverId === serverId)) go(serverId, section, inside);
+  /**
+   * Переходит к разделу другого сервера: туда ведут список проблем и сообщения.
+   * Без раздела остаётся тот, что был. Сервер, у которого вкладки нет, получает её,
+   * но подключается к нему сам пользователь.
+   */
+  function openOn(serverId: string, section: ScreenId | null, inside?: SectionTarget): void {
+    if (servers.find(serverId) && openTab(serverId) && section) go(serverId, section, inside);
+  }
+
+  /**
+   * Открывает окно перехода на SSH-ключ над разделом ключей. К серверу сначала
+   * подключаются: не вышло — окна нет, а причину показывает карточка сервера.
+   */
+  async function switchToKey(serverId: string): Promise<void> {
+    if (locked()) return;
+    setOpened(serverId, true);
+    go(serverId, "ssh-keys");
+    try {
+      await openSession(serverId);
+    } catch {
+      return;
+    }
+    // Пока шло подключение, могли уйти на другой сервер или в другой раздел.
+    if (!locked() && active.value?.serverId === serverId && active.value.section === "ssh-keys") useKeySwitch().open(serverId);
   }
 
   /**
@@ -251,8 +274,9 @@ export const useWorkspace = defineStore("workspace", () => {
   function serverSaved(result: ServerSaveResult, created: boolean, wanted: boolean): void {
     servers.put(result.server);
     result.invalidatedServerIds.forEach(connectionClosed);
-    // Вместе с адресом бэкенд стёр сводки и описи, а каких серверов это коснулось, знает он.
+    // Вместе с адресом бэкенд стёр сводки, описи и сообщения, а каких серверов это коснулось, знает он.
     void useSummaries().load();
+    void useMessages().refresh();
     void useInventory().load();
     if (wanted) connect(result.server.id);
     else if (created) openTab(result.server.id);
@@ -263,6 +287,7 @@ export const useWorkspace = defineStore("workspace", () => {
     result.invalidatedServerIds.forEach(connectionClosed);
     servers.drop(serverId);
     void useSummaries().load();
+    void useMessages().refresh();
     void useInventory().load();
   }
 
@@ -345,5 +370,5 @@ export const useWorkspace = defineStore("workspace", () => {
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, openDockTab, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, switchToKey, openDockTab, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
 });

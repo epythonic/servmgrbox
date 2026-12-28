@@ -1,6 +1,6 @@
 [package]
 name = "servmgrbox"
-version = "2.1.1"
+version = "2.2.0"
 description = "Agentless desktop control panel for Linux servers over SSH."
 authors = ["epythonic"]
 license = "MIT"
@@ -30,6 +30,7 @@ hmac = "0.13"
 rand = "0.8"
 sha1 = "0.11"
 sha2 = "0.10"
+ssh-key = { version = "0.7.1", default-features = false, features = ["std", "ecdsa", "ed25519", "encryption", "getrandom"] }
 zeroize = { version = "1", features = ["serde"] }
 
 # Данные
@@ -68,5 +69,13 @@ strip = true
 # Макросы и сценарии сборки в приложение не попадают. Урезанные, они иногда
 # получают невыровненную таблицу имён, и macOS 27 отказывается их загружать:
 # сборка падает с «can't find crate».
+# Ключ с фразой открывается нарочно медленно; без оптимизации на это уходят
+# секунды, и в разработке, и в тестах.
+[profile.dev.package.bcrypt-pbkdf]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3
+
 [profile.release.build-override]
 strip = false

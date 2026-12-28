@@ -71,7 +71,7 @@ if (platform === "macos") {
         <span class="text">{{ t("header.search") }}</span>
         <kbd>{{ shortcut }}</kbd>
       </button>
-      <ProblemMenu :servers="watched" @open="workspace.openOn" @check="emit('check')" />
+      <ProblemMenu :servers="watched" :name-of="(id) => servers.find(id)?.name ?? ''" @open="workspace.openOn" @check="emit('check')" />
       <AppButton variant="quiet" icon="settings" data-shell="settings" :label="t('header.settings')" @click="emit('settings')" />
     </div>
     <WindowControls v-if="platform !== 'macos'" />

@@ -165,7 +165,7 @@
     tunnelOutcomes: {},
     /** Что каркас сохранил в «базе»: вкладки и настройки вида. */
     workspace: { tabs: [], activeServerId: null },
-    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, vaultLockMinutes: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
+    settings: { language: "en", theme: "light", scale: 100, sidebarCollapsed: false, dockHeight: null, vaultLockMinutes: null, watchWhileHidden: null, expandedGroups: ["system", "storage", "container-platform", "network", "access"] },
     /** Ошибка, с которой «запустилось» приложение. */
     startupError: null,
     /** Хранилище паролей заперто: команды к серверам отвечают просьбой о мастер-пароле. */
@@ -182,6 +182,12 @@
     failListen: null,
     /** Сохранённые серверы. */
     servers: ["Test", "Other"].map((name, index) => ({ id: `s${index + 1}`, name, host: "localhost", username: "root", port: 2221 + index, authMethod: "password", tags: [], notes: "", card: { responsible: "", hosting: "", backupPlace: "", backupCheckedOn: "", caution: "" }, favorite: false, createdAt: now, updatedAt: now })),
+    /** Сохранённые сообщения о серверах и просят ли слать толчки при невидимом окне. */
+    messages: [],
+    pulse: false,
+    /** Серверы, до которых проверка не дозванивается, и чем она тогда отвечает. */
+    silent: new Set(),
+    silence: { kind: "connectionFailed", step: "timeout", serverId: "s1", server: "Test", host: "localhost", port: 2221, detail: "", target: null, message: "timed out", login: null },
     /** Сохранённая опись серверов. */
     inventory: [],
     /** Что ответит чтение части: `inventoryAnswers[serverId][part]`, а от root — `inventoryAsRoot[part]`; иначе на сервере ничего нет. */
@@ -421,6 +427,30 @@
       ];
       fake.keyFacts.otherLines = 2;
     },
+    /**
+     * Переход на ключ: `s1` подключён по паролю, через него ходит `s3`, а `s2` уже
+     * входит по ключу. У компьютера есть ключи всех видов, у агента — свой и общий.
+     */
+    keySwitch: () => {
+      seeds.keys();
+      fake.settings.language = "ru";
+      fake.keys = [fake.key("old@desk")];
+      Object.assign(fake.servers[1], { authMethod: "privateKey", keyPath: "/home/u/.ssh/shared" });
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Inner", authMethod: "password", keyPath: null, jumpHostId: "s1" });
+      const agented = fake.agentKey("vault key");
+      fake.agents = { "": { state: "listed", address: "/run/agent.sock", detail: "", keys: [fake.agentKey("same", { fingerprint: "SHA256:plain" }), agented, fake.agentKey("signed", { usage: "certificate" })] } };
+      fake.loginKeys = [
+        fake.loginKey("lone", { state: "noPublicHalf", fingerprint: null, algorithm: "ssh-rsa" }),
+        fake.loginKey("locked", { state: "needsPhrase" }),
+        fake.loginKey("old", { state: "oldFormat", algorithm: "ssh-rsa" }),
+        fake.loginKey("plain"),
+        fake.loginKey("shared", { state: "phraseSaved" }),
+      ];
+    },
+    /** То же на английском. */
+    keySwitchEnglish: () => { seeds.keySwitch(); fake.settings.language = "en"; },
+    /** То же без единого ключа. */
+    noKeys: () => { seeds.keySwitch(); fake.loginKeys = []; fake.agents = { "": { state: "noAddress", address: null, detail: "", keys: [] } }; },
     /** Две вкладки прошлого запуска, выбрана вторая. */
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
     /** Окно macOS: рамку и кнопки рисует система, интерфейс увеличен. */
@@ -441,6 +471,24 @@
         },
         s2: { containers: { status: "needsRoot" } },
       };
+    },
+    /**
+     * Сто сообщений о трёх серверах, вкладка есть у первого. Три новых: служба
+     * ночью упала и поднялась, диск заполнился, пропадала сеть.
+     */
+    messages: () => {
+      fake.workspace = { tabs: [{ serverId: "s1", section: "overview" }], activeServerId: "s1" };
+      fake.servers.push({ ...fake.servers[0], id: "s3", name: "Third", port: 2300 });
+      const [minute, now] = [60_000, Date.now()];
+      const message = (id, ago, fact, change = {}) => ({ id, serverId: "s1", topic: `${fact.kind}:${fact.name ?? fact.mount ?? ""}`, level: "critical", fact, startedAt: now - ago * minute, raisedAt: now - ago * minute, checkedAt: now - (ago - 10) * minute, endedAt: now - (ago - 15) * minute, outcome: "ended", times: 1, seen: true, ...change });
+      fake.messages = [
+        message("night", 20, { kind: "service", name: "nginx.service" }, { seen: false, times: 4 }),
+        message("disk", 40, { kind: "disk", mount: "/var", by: "space", percent: 96 }, { serverId: "s2", seen: false, outcome: "going", endedAt: null }),
+        message("net", 60, { kind: "network" }, { serverId: null, topic: "network", level: "attention", seen: false, outcome: "endedUnseen" }),
+        message("markup", 80, { kind: "container", name: "<b>api</b>\nnext", trouble: "restarting" }, { serverId: "s3", level: "attention" }),
+        message("strange", 90, { kind: "later" }),
+        ...Array.from({ length: 96 }, (_, index) => message(`old${index}`, 3000 + index * 60, { kind: "service", name: `worker-${index}.service` }, { serverId: "s2" })),
+      ];
     },
     /** Три сервера без вкладок: о втором есть прошлая сводка, о третьем ничего не известно. */
     summary: () => {
@@ -696,6 +744,10 @@
       limits: { from: null, command: null, expires: null, authority: false, restricted: false }, unknownOptions: [], verdict: { kind: "works" }, sure: (change.verdict?.kind ?? "works") === "works", own: "no", ...change,
     };
   };
+  /** Ключ из `~/.ssh` для перехода; фраза у всех одна — `right words`. */
+  fake.loginKey = (name, change = {}) => ({ path: `/home/u/.ssh/${name}`, name, algorithm: "ssh-ed25519", fingerprint: `SHA256:${name}`, state: "ready", ...change });
+  /** Отказ перевести сервер на ключ в том виде, в каком его отдаёт бэкенд. */
+  fake.keyLoginFailure = (reason, change = {}) => ({ kind: "keyLoginFailed", reason, obstacle: null, verdict: null, connection: null, left: null, detail: "", ...change });
   /** Отказ по ключам в том виде, в каком его отдаёт бэкенд. */
   fake.keyFailure = (reason, change = {}) => ({ kind: "keyFailed", reason, target: "", detail: "", ...change });
   /** Разбирает «вид данные комментарий»; данными служит слово, а отпечатком — оно же. */
@@ -1015,6 +1067,25 @@
       fake.keys.push(added);
       return { status: "done", id: added.id };
     },
+    list_login_keys: () => structuredClone(fake.loginKeys),
+    create_login_key: ({ phrase }) => {
+      if (phrase === "") throw fake.keyLoginFailure("phraseNeeded");
+      const made = fake.loginKey("servmgrbox_ed25519", { state: phrase === null ? "ready" : "needsPhrase" });
+      fake.loginKeys.push(made);
+      return structuredClone(made);
+    },
+    // Как настоящий бэкенд: фраза проверяется до сервера, а настройки меняются последними.
+    switch_to_key: ({ serverId, key }) => {
+      const file = fake.loginKeys.find(({ path }) => path === key.path);
+      if (file && ["needsPhrase", "phraseUnknown"].includes(file.state)) {
+        if (!key.phrase) throw fake.keyLoginFailure("phraseNeeded");
+        if (key.phrase !== "right words") throw fake.keyLoginFailure("phraseWrong");
+      }
+      const server = fake.servers.find((item) => item.id === serverId);
+      Object.assign(server, file ? { authMethod: "privateKey", keyPath: key.path } : { authMethod: "agent", agentKey: key.publicKey });
+      fake.keys.push(fake.key(file?.name ?? "agent key", { own: "yes" }));
+      return { server: structuredClone(server), invalidatedServerIds: fake.routedThrough(serverId) };
+    },
     // Как настоящий бэкенд: опасность считается по файлу, а не по списку на экране.
     remove_authorized_key: ({ id, accepted, settings }) => {
       const key = fake.keys.find((item) => item.id === id);
@@ -1173,6 +1244,7 @@
       return { outcome: "measured", beforeBytes, afterBytes: fake.cleanup[key] };
     },
     read_problem_signals: ({ serverId, part }) => {
+      if (fake.silent.has(serverId)) throw structuredClone(fake.silence);
       const own = fake.signals[serverId]?.[part];
       if (part === "containers") return structuredClone({ part, ...(own ?? { status: "known", troubled: [], complete: true }) });
       if (part === "updates") return structuredClone({ part, ...(own ?? { manager: "apt", managerName: "apt", now: 1798200000, reboot: { state: "notNeeded", running: "6.1.0-9-amd64" }, updates: { answer: "known", fixes: [], others: 0, listsUpdatedAt: 1798195328, sourceChangedAt: 1798190000, detail: "" } }) });
@@ -1226,6 +1298,20 @@
       fake.summaries = [...fake.summaries.filter((item) => item.serverId !== serverId), { serverId, summary: structuredClone(summary) }];
       return null;
     },
+    get_server_messages: () => structuredClone(fake.messages),
+    // Как настоящий бэкенд: сообщение с прежнего адреса не записывается, а стёртое изменением не возвращается.
+    add_server_message: ({ message, address }) => {
+      const server = fake.servers.find(({ id }) => id === message.serverId);
+      if (message.serverId !== null && (!server || server.host !== address?.host || server.port !== address.port || (server.jumpHostId ?? null) !== address.jumpHostId)) return null;
+      fake.messages = [...fake.messages.filter(({ id }) => id !== message.id), structuredClone(message)];
+      return null;
+    },
+    change_server_message: ({ message }) => {
+      fake.messages = fake.messages.map((item) => (item.id === message.id ? structuredClone(message) : item));
+      return null;
+    },
+    clear_server_messages: () => { fake.messages = []; return null; },
+    set_watch_pulse: ({ active }) => { fake.pulse = active; return null; },
     get_hidden_problems: () => structuredClone(fake.hiddenProblems),
     set_hidden_problem: ({ serverId, problem, level }) => {
       fake.hiddenProblems = fake.hiddenProblems.filter((item) => item.serverId !== serverId || item.problem !== problem);

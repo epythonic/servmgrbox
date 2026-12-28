@@ -20,6 +20,7 @@ import { cronFailureWords, describeCronFailure } from "../lib/cron-failure";
 import { describeFileFailure } from "../lib/file-failure";
 import { describeFirewallFailure } from "../lib/firewall-failure";
 import { describeKeyFailure } from "../lib/key-failure";
+import { describeKeyLogin, isKeyLoginFailure } from "../lib/key-login-failure";
 import { describeLogFailure } from "../lib/log-failure";
 import { describePowerFailure } from "../lib/power-failure";
 import { describeProcessFailure } from "../lib/process-failure";
@@ -72,6 +73,10 @@ function describeError(error: unknown): string {
   if (cron.coded) return joined(cronFailureWords(cron, t).join(" "), cron.detail);
   const key = describeKeyFailure(error);
   if (key.coded) return joined(t(key.key, key.params), key.detail);
+  if (isKeyLoginFailure(error)) {
+    const { title, lines } = describeKeyLogin(error);
+    return [title, ...lines].join(" ");
+  }
   const firewall = describeFirewallFailure(error);
   if (firewall.coded) return joined(t(firewall.key, firewall.params), firewall.detail);
   const account = describeAccountFailure(error);

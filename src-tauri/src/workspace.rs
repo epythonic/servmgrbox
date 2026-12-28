@@ -62,6 +62,9 @@ pub struct AppSettings {
     /// Через сколько минут простоя запереть хранилище паролей; 0 — никогда,
     /// `None` — не выбирали, и действует обычный срок.
     pub vault_lock_minutes: Option<u32>,
+    /// Проверять ли серверы, когда окна не видно; `None` — не выбирали, и они
+    /// проверяются.
+    pub watch_while_hidden: Option<bool>,
 }
 
 /// Больше вкладок не сохраняется: столько не откроет никто, а запрос с
@@ -80,6 +83,8 @@ const VAULT_LOCK_MINUTES: [u32; 5] = [0, 5, 15, 30, 60];
 const DEFAULT_VAULT_LOCK_MINUTES: u32 = 30;
 /// Ключ срока простоя в таблице `app_settings`.
 const VAULT_LOCK: &str = "vaultLockMinutes";
+/// Ключ проверки при невидимом окне в той же таблице.
+const WATCH_WHILE_HIDDEN: &str = "watchWhileHidden";
 
 /// Ключ активной вкладки в таблице `app_settings`.
 const ACTIVE_SERVER: &str = "activeServerId";
@@ -151,6 +156,7 @@ pub fn load_settings(store: &Store) -> Result<AppSettings, AppError> {
             .filter(|height| DOCK_RANGE.contains(height)),
         vault_lock_minutes: setting(&connection, VAULT_LOCK)?
             .filter(|minutes| VAULT_LOCK_MINUTES.contains(minutes)),
+        watch_while_hidden: setting(&connection, WATCH_WHILE_HIDDEN)?,
     })
 }
 
@@ -219,6 +225,11 @@ pub fn save_settings(store: &Store, settings: &AppSettings) -> Result<(), AppErr
         &transaction,
         VAULT_LOCK,
         settings.vault_lock_minutes.as_ref(),
+    )?;
+    put_setting(
+        &transaction,
+        WATCH_WHILE_HIDDEN,
+        settings.watch_while_hidden.as_ref(),
     )?;
     transaction.commit().map_err(write_error)?;
     store.credentials().set_idle_limit(idle_limit(settings));
@@ -391,6 +402,7 @@ mod tests {
             expanded_groups: Some(vec!["system".to_string()]),
             dock_height: Some(320),
             vault_lock_minutes: Some(5),
+            watch_while_hidden: Some(false),
         };
         save_settings(&temp.store, &settings).unwrap();
         assert_eq!(load_settings(&temp.reopen()).unwrap(), settings);
@@ -401,7 +413,8 @@ mod tests {
             .execute_batch(
                 "UPDATE app_settings SET value = '\"sepia\"' WHERE key = 'theme';
                  UPDATE app_settings SET value = '7000' WHERE key = 'scale';
-                 UPDATE app_settings SET value = '7' WHERE key = 'vaultLockMinutes';",
+                 UPDATE app_settings SET value = '7' WHERE key = 'vaultLockMinutes';
+                 DELETE FROM app_settings WHERE key = 'watchWhileHidden';",
             )
             .unwrap();
         let read = load_settings(&temp.store).unwrap();
@@ -409,6 +422,8 @@ mod tests {
         assert_eq!(read.language, Some(Language::Ru));
         // Чужое число не отключает запирание: действует обычный срок.
         assert_eq!(read.vault_lock_minutes, None);
+        // Прежние версии этого ключа не знали.
+        assert_eq!(read.watch_while_hidden, None);
         assert_eq!(idle_limit(&read), Some(Duration::from_secs(1800)));
         let never = AppSettings {
             vault_lock_minutes: Some(0),

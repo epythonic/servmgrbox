@@ -12,10 +12,12 @@ import { getHiddenProblems, setHiddenProblem } from "@/shared/api/backend";
 import type { ProblemLevel, ProblemPart, ProblemSignals } from "@/shared/api/models";
 import { cancelRead, runOperation } from "@/shared/api/operations";
 import { endSessionAfter, isConnected, sessionOf } from "@/shared/api/sessions";
+import { connectionFailureOf, isPersonNeeded, needsUser } from "@/shared/lib/connection-failure";
 import { errorText } from "@/shared/lib/error-text";
 import { OperationCancelledError } from "@/shared/lib/operation-queue";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
 import type { ScreenId } from "@/shared/sections";
+import { useMessages } from "./message-store";
 import { compareLevels, hasEnded, judgeContainers, judgeSystem, judgeUpdates, nothingKnown, ordered, partOf, placeOf, worstOf, type PartVerdict, type Problem, type Unchecked } from "./rules";
 import type { SystemFacts } from "./summary";
 
@@ -54,6 +56,7 @@ function judge(signals: ProblemSignals, before: PartState, at: number): PartVerd
 }
 
 export const useProblems = defineStore("problems", () => {
+  const messages = useMessages();
   const states = shallowRef<ReadonlyMap<string, ServerProblems>>(new Map());
   /** Скрытое: сервер, ключ проблемы, уровень, с которым её скрыли. */
   const hidden = shallowRef<ReadonlyMap<string, ReadonlyMap<string, ProblemLevel>>>(new Map());
@@ -143,6 +146,7 @@ export const useProblems = defineStore("problems", () => {
   function hide(serverId: string, problem: Problem): void {
     remember(serverId, problem.key, problem.level);
     dropNews(serverId, [problem.key]);
+    messages.markTopicSeen(serverId, problem.key);
   }
 
   /** Возвращает скрытую проблему. */
@@ -183,19 +187,21 @@ export const useProblems = defineStore("problems", () => {
   /**
    * Читает часть признаков сервера. Ничего не делает, если сеанс не открыт, и
    * ошибку не бросает: прежнее остаётся, а причина записывается рядом. Вход,
-   * который без пользователя не повторить, закрывает сеанс.
+   * который без пользователя не повторить, закрывает сеанс. `unattended` — окна не
+   * видно: чтение, которому понадобился бы ответ пользователя, не удаётся.
    */
-  async function read(serverId: string, part: ProblemPart): Promise<void> {
+  async function read(serverId: string, part: ProblemPart, unattended = false): Promise<void> {
     const session = sessionOf(serverId);
     if (session?.state !== "connected") return;
     const openedAt = session.connectedAt;
+    const from = Date.now();
     /** Тот же ли сеанс открыт. */
     const current = (): boolean => {
       const now = sessionOf(serverId);
       return now?.state === "connected" && now.connectedAt === openedAt;
     };
     try {
-      const signals = await runOperation<ProblemSignals>("read_problem_signals", { serverId, part }, { slot: slotOf(serverId, part), background: true });
+      const signals = await runOperation<ProblemSignals>("read_problem_signals", { serverId, part, unattended }, { slot: slotOf(serverId, part), background: true });
       if (!current()) return;
       const before = (stateOf(serverId) ?? empty)[part];
       const at = Date.now();
@@ -204,8 +210,17 @@ export const useProblems = defineStore("problems", () => {
       if (signals.part === "system") facts.value = new Map(facts.value).set(serverId, { signals, at });
       reviewHidden(serverId, part, after);
       announce(serverId, before, after);
+      messages.onRead({ serverId, part, before, after, isHidden: (problem) => isHidden(serverId, problem), at });
     } catch (error) {
-      if (!current() || endSessionAfter(serverId, error) || error instanceof OperationCancelledError) return;
+      if (!current()) return;
+      if (isPersonNeeded(error)) {
+        messages.onSilence(serverId, { from, at: Date.now() }, true);
+        return;
+      }
+      const step = connectionFailureOf(error)?.step;
+      if (step && needsUser(step)) messages.onRejection(serverId, Date.now());
+      else if (step) messages.onSilence(serverId, { from, at: Date.now() }, false);
+      if (endSessionAfter(serverId, error) || error instanceof OperationCancelledError) return;
       put(serverId, part, { ...(stateOf(serverId) ?? empty)[part], failure: errorText(error) });
     }
   }

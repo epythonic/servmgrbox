@@ -6405,7 +6405,7 @@
     check("problems: every part is checked at once after the connection", ["system", "containers", "updates"].every((part) => asked(part).length === 1), JSON.stringify(server.argsOf("read_problem_signals")));
     check("problems: the message names the server and the problem", ["Test", "nginx.service"].every((word) => flat("[data-problem-news]").includes(word)), flat("[data-problem-news]"));
     check("problems: the message does not take the focus", !page.find("[data-problem-news]").contains(page.find("[data-problem-news]").ownerDocument.activeElement));
-    check("problems: notices are not in the count", page.text('[data-problems="count"]') === "3" && page.attr(bell, "aria-label") === "Problems: 3", page.text(bell));
+    check("problems: notices are not in the count", page.text('[data-problems="count"]') === "3" && page.attr(bell, "aria-label").startsWith("Problems: 3."), page.attr(bell, "aria-label"));
     check("problems: the checks do not disturb the operation bar", page.text(".operation-bar").includes("No operations"), page.text(".operation-bar"));
     check("problems: the tab carries the worst mark", page.attr('[data-tab="s1"] [data-problem-mark]', "data-problem-mark") === "critical" && page.count('[data-tab="s2"] [data-problem-mark]') === 0);
     check("problems: a closed group is marked for its section", page.attr('[data-group="system"] [data-problem-mark]', "data-problem-mark") === "critical" && page.attr('[data-section="disk"] [data-problem-mark]', "data-problem-mark") === "attention" && page.count('[data-group="storage"] [data-problem-mark]') === 0);
@@ -6433,6 +6433,7 @@
     await page.click(problem("service:nginx.service"));
     await until(() => page.attr('[aria-selected=true][data-section]', "data-section") === "services", "the services");
     await calm();
+    check("problems: a problem that was opened is read among the messages", server.messages.find(({ topic }) => topic === "service:nginx.service").seen && !server.messages.find(({ topic }) => topic.startsWith("container:")).seen);
     check("problems: a problem leads to its section with the search filled in", page.count(list) === 0 && [...page.find("main").querySelectorAll("input")].some((input) => input.value === "nginx.service"));
 
     // Починили — проверка идёт сразу, ждать минуту не нужно.
@@ -6481,6 +6482,191 @@
     await page.click('[data-commands="add"]');
     await until(() => page.count("dialog[open]") === 1, "the form of a command");
     check("problems: the button waits while a dialog holds the navigation", page.find(bell).closest("[inert]") !== null);
+    page.close();
+  }
+
+  /**
+   * Сообщения о серверах: что было, пока никто не смотрел. Первая часть — список
+   * прошлого запуска, вторая — проверки при невидимом окне.
+   */
+  async function messagesScenarios() {
+    const page = await openFrame("messages", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const bell = '[data-shell="problems"]';
+    const row = (topic) => `[data-message="${topic}"]`;
+    const messagesTab = '[data-problems-tab="messages"]';
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const label = () => page.attr(bell, "aria-label");
+    const openList = async () => { if (!page.count('[data-problems="list"]')) await page.click(bell); await page.click(messagesTab); };
+    /** Скрывает или показывает окно кадра. */
+    const show = async (visible) => {
+      Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => (visible ? "visible" : "hidden") });
+      await page.wake();
+      await calm();
+    };
+    let shift = 0;
+    const realNow = page.window.Date.now.bind(page.window.Date);
+    page.window.Date.now = () => realNow() + shift;
+    /** Проходит столько минут при невидимом окне: таймеры стоят, приходят только толчки. */
+    const pass = async (minutes) => {
+      for (let step = 0; step < minutes * 4; step += 1) {
+        shift += 15_000;
+        server.emit("watch-pulse", null);
+        await until(() => server.busy() === 0, "the hidden check");
+        await pause(5);
+      }
+      await calm();
+    };
+    const asked = (id, part = "system") => server.argsOf("read_problem_signals").filter((args) => args.serverId === id && args.part === part);
+
+    // Проблем сейчас нет, а новое есть: кнопка говорит об этом, и открываются сообщения.
+    check("messages: the button tells of the new ones apart from the problems", page.count('[data-problems="count"]') === 0 && page.count('[data-problems="unseen"]') === 1 && label() === "Problems. New messages: 3", label());
+    check("messages: nobody is checked and no pulse is asked for without a connection", server.argsOf("read_problem_signals").length === 0 && server.pulse === false);
+    await page.click(bell);
+    await until(() => page.count('[data-problems="messages"]') === 1, "the messages");
+    check("messages: with new ones and no problems the list opens on them", page.attr(messagesTab, "aria-selected") === "true" && page.count("[data-message]") === 100, String(page.count("[data-message]")));
+    check("messages: the beginning, the end and the repetitions are told", /4 times\. From .+ to .+/.test(flat(`${row("service:nginx.service")} [data-message-when]`)) && flat(row("service:nginx.service")).includes("Test") && flat(row("service:nginx.service")).includes("Critical."), flat(row("service:nginx.service")));
+    check("messages: what was going on before the restart is unknown now", page.attr(row("disk:/var"), "data-outcome") === "unknown" && flat(row("disk:/var")).includes("what happened next is unknown"), flat(row("disk:/var")));
+    check("messages: a lost network belongs to all the servers and leads nowhere", flat(row("network")).startsWith("All connected servers") && page.count(`${row("network")} button`) === 0 && flat(row("network")).includes("Over by"), flat(row("network")));
+    check("messages: a name with markup stays a text", page.count('[data-message^="container:"]') === 1 && page.count('[data-message^="container:"] b b') === 0 && flat('[data-problems="messages"]').includes("<b>api</b> next"));
+    await until(() => page.count('[data-problems="unseen"]') === 0, "the messages to be seen");
+    check("messages: what was shown is read, and stays marked while the list is open", page.attrs('[data-fresh="true"]', "data-message").join() === "service:nginx.service,disk:/var,network" && label() === "Problems", `${page.attrs('[data-fresh="true"]', "data-message").join()} | ${label()}`);
+    await calm();
+    check("messages: that they are read is saved", server.messages.filter(({ seen }) => !seen).length === 0);
+    await page.fill('[data-messages="filter"]', "s3");
+    page.find('[data-messages="filter"]').dispatchEvent(new Event("change", { bubbles: true }));
+    await pause();
+    check("messages: one server can be chosen, the common one stays", page.count("[data-message]") === 2 && page.count(row("network")) === 1, String(page.count("[data-message]")));
+    await page.key('[data-problems="list"]', "Escape");
+    check("messages: Escape closes the list and returns the focus", page.count('[data-problems="list"]') === 0 && page.find(bell) === page.window.document.activeElement);
+
+    // Клавиатура и наименьшее окно.
+    await page.click(bell);
+    check("messages: with nothing new the list opens on the present", page.attr('[data-problems-tab="now"]', "aria-selected") === "true");
+    await page.key('[data-problems-tab="now"]', "ArrowRight");
+    check("messages: an arrow moves to the other tab with the focus", page.attr(messagesTab, "aria-selected") === "true" && page.find(messagesTab) === page.window.document.activeElement && page.count('[data-fresh="true"]') === 0);
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await pause(200);
+    const panel = page.rect('[data-problems="list"]');
+    check("messages: in the smallest window the list is inside and scrolls", panel.left >= 0 && panel.right <= 640 && panel.bottom <= 480 && page.find('[role="tabpanel"]').scrollHeight > page.find('[role="tabpanel"]').clientHeight && page.find('[role="tabpanel"]').scrollWidth <= page.find('[role="tabpanel"]').clientWidth, JSON.stringify(panel));
+    Object.assign(page.window.frameElement.style, { width: "1100px", height: "700px" });
+
+    // Переход к серверу, у которого нет вкладки: сам он не подключается.
+    await page.click(`${row("disk:/var")} button`);
+    check("messages: a message opens the tab of its server and connects to nobody", page.count('[data-tab="s2"].active') === 1 && page.count('[data-shell="connect"]') === 1 && server.argsOf("connect_server").length === 0 && page.count('[data-problems="list"]') === 0);
+
+    // Подключились: проблема всё ещё есть, второго сообщения нет.
+    server.signals.s2 = { system: { disks: [{ mount: "/var", otherMounts: [], source: "/dev/sdb", fileSystem: "ext4", kind: "disk", silent: false, inodes: null, space: { totalBytes: 100, usedBytes: 96, availableBytes: 4, reservedBytes: 0, percent: 96 } }] } };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s2"] .status-dot.connected') === 1, "the second server");
+    await calm();
+    check("messages: a known problem goes on in its old message", server.messages.filter(({ topic }) => topic === "disk:/var").length === 1 && server.messages.find(({ topic }) => topic === "disk:/var").outcome === "going" && server.pulse === true, JSON.stringify(server.messages.filter(({ topic }) => topic === "disk:/var")));
+    await page.click('[data-tab="s1"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the first server");
+    await calm();
+
+    // Окна не видно: проверки идут по толчкам и не будят редкую часть.
+    await openList();
+    await show(false);
+    const before = { system: asked("s1").length, updates: asked("s1", "updates").length };
+    await pass(4);
+    check("messages: a hidden window does not check every minute", asked("s1").length === before.system, String(asked("s1").length - before.system));
+    server.signals.s1 = { system: { services: { status: "known", names: ["api.service"] } } };
+    await pass(2);
+    check("messages: five minutes later it checks without the user", asked("s1").length === before.system + 1 && asked("s1").at(-1).unattended === true && asked("s1", "updates").length === before.updates, JSON.stringify(asked("s1").at(-1)));
+    check("messages: the new one waits unread even in the open list", page.count(row("service:api.service")) === 1 && label().includes("New messages: 1"), label());
+    server.signals.s1 = {};
+    await pass(6);
+    check("messages: a service that came up again is over", server.messages.find(({ topic }) => topic === "service:api.service")?.outcome === "ended");
+
+    // Один сервер пропал, другой отвечает.
+    const lost = server.silent;
+    lost.add("s1");
+    const answered = asked("s1").length;
+    while (asked("s1").length === answered) await pass(0.25);
+    check("messages: one failure is not yet a lost connection", server.messages.every(({ topic, serverId }) => topic !== "connection" || serverId !== "s1"));
+    await pass(1.5);
+    const connection = () => server.messages.find(({ topic }) => topic === "connection");
+    check("messages: the second in a row is", connection()?.serverId === "s1" && connection().outcome === "going" && !server.messages.some(({ id, topic }) => topic === "network" && id !== "net"), JSON.stringify(connection()));
+    lost.clear();
+    await pass(6);
+    check("messages: the end of the silence is noted", connection().outcome === "ended");
+
+    // Замолчали оба: сообщение одно.
+    lost.add("s1").add("s2");
+    await pass(8);
+    const network = () => server.messages.find(({ id, topic }) => topic === "network" && id !== "net");
+    check("messages: when everybody is silent there is one message", network()?.outcome === "going" && server.messages.filter(({ topic }) => topic === "connection").length === 1 && server.messages.find(({ topic }) => topic === "disk:/var").outcome === "unknown", JSON.stringify(network()));
+    lost.clear();
+    await pass(6);
+    check("messages: it ends when they answer, and the problems go on", network().outcome === "ended" && server.messages.find(({ topic }) => topic === "disk:/var").outcome === "going");
+
+    // Без человека не подключиться: вопросов нет, проверок до его возвращения тоже.
+    lost.add("s1");
+    server.silence = { kind: "needsPerson", message: "The server cannot be reached again without the user" };
+    await pass(6);
+    const stopped = asked("s1").length;
+    await pass(12);
+    check("messages: a server that needs a person is left alone and asks nothing", asked("s1").length === stopped && page.count("dialog[open]") === 0 && page.count('[data-tab="s1"] .status-dot.connected') === 1, String(asked("s1").length - stopped));
+    lost.clear();
+    await show(true);
+    check("messages: the user is back, and it is checked at once", asked("s1").length === stopped + 1 && asked("s1").at(-1).unattended === false);
+    await until(() => page.count('[data-problems="unseen"]') === 0, "the messages to be seen after the return");
+    check("messages: now the open list counts as read", server.messages.every(({ seen }) => seen));
+
+    // Удаление всех: после вопроса, а нынешняя проблема не возвращает сообщение сама.
+    await page.click('[data-messages="clear"]');
+    check("messages: deleting asks first", page.count('[data-shell="confirm-yes"]') === 1 && server.messages.length > 0);
+    await page.click('[data-shell="confirm-yes"]');
+    await openList();
+    check("messages: an empty list says what will be here and does not promise that all is well", page.count('[data-messages="empty"]') === 1 && flat('[data-messages="empty"]').includes("There have been no messages yet") && server.messages.length === 0, flat('[data-problems="messages"]'));
+    await page.click('[data-problems-tab="now"]');
+    await page.click('[data-problems="check"]');
+    await calm();
+    check("messages: a problem that is still here writes no new one", server.messages.length === 0 && page.text('[data-problems="count"]') === "1");
+    await page.click('[data-problems="close"]');
+
+    // Всплывающая строка ждёт возвращения. Её двенадцать секунд в кадре короче.
+    const realTimeout = page.window.setTimeout.bind(page.window);
+    page.window.setTimeout = (run, ms, ...rest) => realTimeout(run, ms === 12_000 ? 250 : ms, ...rest);
+    await show(false);
+    server.signals.s1 = { system: { services: { status: "known", names: ["db.service"] } } };
+    await pass(6);
+    await pause(500);
+    check("messages: the pop-up does not leave while nobody sees it", page.count("[data-problem-news]") === 1, String(page.count("[data-problem-news]")));
+    await show(true);
+    await until(() => page.count("[data-problem-news]") === 0, "the pop-up to leave after the return");
+    check("messages: after the return it leaves by itself", label().includes("New messages: 1"), label());
+
+    // Русский язык: прежние сообщения на нём же, имена прежние.
+    await page.click('[data-shell="settings"]');
+    await page.click('input[name="language"][value="ru"]');
+    check("messages: the setting is on until it is switched off", page.find('[data-shell="watch-hidden"]').checked);
+    await page.click('[data-shell="watch-hidden"]');
+    await calm();
+    check("messages: switched off, it asks for no pulse and is saved", server.pulse === false && server.settings.watchWhileHidden === false);
+    await page.click('[data-shell="close-settings"]');
+    await openList();
+    check("messages: they follow the language", flat(row("service:db.service")).includes("Служба db.service в сбое") && flat(row("service:db.service")).includes("продолжается"), flat(row("service:db.service")));
+    await page.click('[data-tab="s2"]');
+    await openList();
+    await page.click(`${row("service:db.service")} button`);
+    await until(() => page.attr("[aria-selected=true][data-section]", "data-section") === "services", "the services");
+    check("messages: a message of a connected server opens the section with the search filled in", page.count('[data-tab="s1"].active') === 1 && page.count('[data-problems="list"]') === 0 && [...page.find("main").querySelectorAll("input")].some((input) => input.value === "db.service"));
+    await page.click('[data-section="commands"]');
+    await page.click(bell);
+    await page.click('[data-commands="add"]');
+    await until(() => page.count("dialog[open]") === 1, "the form of a command");
+    check("messages: a dialog closes the list, and nothing leads away from it", page.count('[data-problems="list"]') === 0 && page.find(bell).closest("[inert]") !== null);
+    await page.key("dialog[open]", "Escape");
+    await until(() => page.count("dialog[open]") === 0, "the form to close");
+    await show(false);
+    const off = server.argsOf("read_problem_signals").length;
+    await pass(12);
+    check("messages: switched off, a hidden window checks nothing", server.argsOf("read_problem_signals").length === off);
+    await show(true);
     page.close();
   }
 
@@ -6876,7 +7062,178 @@
     empty.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, listFileScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  /** Переход сервера с пароля на SSH-ключ: выбор, создание, отказы и итог. */
+  async function keySwitchScenarios() {
+    const at = (name) => `[data-switch="${name}"]`;
+    const key = (name) => `[data-switch-key="${name}"]`;
+    const start = async (seed) => {
+      const page = await openFrame(seed, '[data-shell="connect"]');
+      const calm = async () => { await until(() => page.fake.busy() === 0, "the backend to answer"); await pause(120); };
+      const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+      const connect = async () => { await page.click('[data-shell="connect"]'); await until(() => page.count('[data-keys="table"]') === 1, "the keys"); await calm(); };
+      const open = async () => { await page.click('[data-keys="switch"]'); await until(() => page.count(key("new")) === 1, "the window"); await calm(); };
+      return { page, server: page.fake, calm, flat, connect, open, shown: () => page.count(at("dialog")) === 1, sent: () => page.fake.argsOf("switch_to_key") };
+    };
+    const menu = async (page, action) => { await page.click(".server-button"); await until(() => page.count('[role="menuitem"]') > 0, "the menu"); const items = page.texts('[role="menuitem"]'); const index = items.findIndex((text) => text.includes(action)); if (index >= 0) { page.window.document.querySelectorAll('[role="menuitem"]')[index].click(); await pause(); } return items; };
+
+    // Выбор: каждый ключ с причиной, ни один не выбран за пользователя.
+    const first = await start("keySwitch");
+    let { page, server, calm, flat, connect, open, shown, sent } = first;
+    await connect();
+    check("key switch: the section says how the app signs in and offers the switch", flat('[data-keys="offer"]').includes("по паролю") && page.count('[data-keys="switch"]') === 1, flat('[data-keys="offer"]'));
+    await open();
+    const names = page.attrs("[data-switch-key]", "data-switch-key").join();
+    check("key switch: the keys of the computer, of the agent and a new one are offered", names === "lone,locked,old,plain,shared,vault key,signed,new", names);
+    check("key switch: nothing is chosen for the user", page.count(".choice input:checked") === 0 && page.attr(at("submit"), "disabled") !== null);
+    const closed = [...page.window.document.querySelectorAll("[data-switch-key]:has(input:disabled)")].map((element) => element.dataset.switchKey).join();
+    check("key switch: keys that will not do are shown with the reason", closed === "lone,old,signed" && flat(key("lone")).includes(".pub") && flat(key("old")).includes("старый формат") && flat(key("signed")).includes("сертификат"), `${closed} ${flat(key("lone"))}`);
+    check("key switch: it is said what will happen and that the password stays", ["пользователю root", "проверит вход", "продолжит работать"].every((part) => flat(".facts").includes(part)), flat(".facts"));
+    const [content, footer] = [".content", "footer"].map((part) => page.rect(`${at("dialog")} ${part}`));
+    check("key switch: the keys scroll and never lie under the buttons", content.bottom <= footer.top + 1 && footer.bottom <= 700, `${content.bottom} / ${footer.top}..${footer.bottom}`);
+
+    // Фраза: её просят только там, где она нужна, и ошибка стоит у поля.
+    await page.click(`${key("shared")} input`);
+    check("key switch: a saved passphrase is not asked for", page.count(at("phrase")) === 0 && flat(key("shared")).includes("уже сохранена"));
+    await page.click(`${key("locked")} input`);
+    await page.fill(at("phrase"), "wrong words");
+    await page.click(at("submit"));
+    await calm();
+    check("key switch: a wrong passphrase is named at its field", page.attr(at("phrase"), "aria-invalid") === "true" && flat(".fields").includes("Фраза не подходит") && page.count(at("problem")) === 0 && shown(), flat(".fields").slice(-200));
+    const [field, chosenKey] = [page.rect(at("phrase")), page.rect(key("locked"))];
+    check("key switch: the passphrase stands right under its key and has the cursor", field.top >= chosenKey.bottom && field.top < page.rect(key("old")).top && page.window.document.activeElement === page.find(at("phrase")), `${field.top} ${chosenKey.bottom}`);
+    await page.click(`${key("plain")} input`);
+    await page.click(`${key("locked")} input`);
+    check("key switch: another key forgets the passphrase and the reason", page.value(at("phrase")) === "" && page.attr(at("phrase"), "aria-invalid") === "false");
+
+    // Отказы: каждый назван, вход остался по паролю, окно на месте.
+    await page.click(`${key("plain")} input`);
+    const refused = async (failure) => { server.next.switch_to_key = () => { throw failure; }; await page.click(at("submit")); await calm(); return flat(at("problem")); };
+    let words = await refused(server.keyLoginFailure("obstacle", { obstacle: { kind: "pubkeyOff" } }));
+    check("key switch: a known obstacle is named and nothing was written", words.includes("PubkeyAuthentication no") && words.includes("Ничего не записано") && words.includes("по-прежнему входит на сервер по паролю"), words);
+    words = await refused(server.keyLoginFailure("unfit", { verdict: { kind: "tooShort", required: 3072 } }));
+    check("key switch: an unfit key is explained", words.includes("не короче 3072"), words);
+    words = await refused(server.keyLoginFailure("restricted", { verdict: { kind: "commandOnly" } }));
+    check("key switch: a restricted line of the same key is explained", words.includes("с ограничением") && words.includes("только команду"), words);
+    const { kind: _kind, ...connection } = server.connectionFailure("authentication", "s1", "<b>denied</b>", null, { method: "privateKey", key: "/home/u/.ssh/plain" });
+    words = await refused(server.keyLoginFailure("loginFailed", { connection, obstacle: { kind: "writable", path: "/home/u" }, left: { path: "/home/u/.ssh/authorized_keys", sure: true } }));
+    check("key switch: a rejected login tells the reason, the likely cause and what stayed", ["Войти по этому ключу не удалось", "Вероятная причина", "/home/u может писать", "<b>denied</b>", "Строка ключа осталась на сервере: /home/u/.ssh/authorized_keys"].every((part) => words.includes(part)) && page.count(`${at("problem")} b`) === 0, words);
+    words = await refused(server.keyLoginFailure("writeLost", { detail: "socket closed", left: { path: "/home/u/.ssh/authorized_keys", sure: false } }));
+    check("key switch: a line that may have stayed is not called certain", words.includes("могла остаться") && words.includes("socket closed"), words);
+    words = await refused(server.keyFailure("noSpace", { detail: "write failed" }));
+    check("key switch: a refusal of the key file keeps its own words", words.includes("не хватило места") && words.includes("write failed") && words.includes("по-прежнему"), words);
+    check("key switch: the buttons stay in sight under a long refusal", page.rect(at("submit")).bottom <= 700 && page.rect(at("submit")).height > 0);
+    check("key switch: the server still signs in with the password", server.servers[0].authMethod === "password" && page.count('[data-keys="offer"]') === 1);
+
+    // Отмена и вопрос о работе, которая оборвётся.
+    server.hold("switch_to_key");
+    await page.click(at("submit"));
+    await until(() => page.count(at("stage")) === 1, "the running switch");
+    check("key switch: the running switch is told and the keys are closed", flat(at("stage")).includes("проверяем вход") && page.attr(".fields", "disabled") !== null && page.attr(at("submit"), "disabled") !== null);
+    server.next.switch_to_key = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    await page.click(at("cancel"));
+    check("key switch: the button asks the backend to stop", server.argsOf("cancel_operation").length === 1 && shown());
+    server.release("switch_to_key");
+    await calm();
+    check("key switch: a cancelled switch says that nothing changed", flat(at("cancelled")).includes("ничего не изменилось") && page.count(at("problem")) === 0, flat(at("cancelled")));
+    page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await pause(100);
+    check("key switch: Escape closes the window", !shown());
+
+    await page.click('[data-section="terminal"]');
+    await until(() => page.count("[data-dock-tab]") === 1, "the terminal");
+    await calm();
+    server.terminalJob = { state: "running", name: "vim" };
+    await open();
+    await page.click(`${key("plain")} input`);
+    const before = sent().length;
+    await page.click(at("submit"));
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the terminal");
+    const question = flat('[data-shell="confirm"]');
+    check("key switch: the question names the work and the servers behind this one", question.includes("Перейти на ключ и закрыть соединения?") && question.includes("vim") && question.includes("Inner"), question);
+    await page.click('[data-shell="confirm-no"]');
+    await calm();
+    check("key switch: refusing changes nothing and keeps the choice", sent().length === before && shown() && page.count(`${key("plain")} input:checked`) === 1);
+
+    // Удача: окно закрыто, сервер подключён заново, ключ отмечен, кнопки больше нет.
+    await page.click(at("submit"));
+    await page.click('[data-shell="confirm-yes"]');
+    await until(() => page.count('[data-keys="notice"]') === 1, "the outcome");
+    await calm();
+    check("key switch: the app connects again with the key", !shown() && server.argsOf("connect_server").length === 2 && page.count('[data-keys="own"]') === 1);
+    check("key switch: the outcome names the key and says the password still works", flat('[data-keys="notice"]').includes("по ключу plain") && flat('[data-keys="notice"]').includes("Пароль на сервере по-прежнему работает"), flat('[data-keys="notice"]'));
+    check("key switch: the switch is not offered again", page.count('[data-keys="offer"]') === 0 && !(await menu(page, "нет такого")).some((text) => text.includes("Перейти на SSH-ключ")));
+    const last = sent().at(-1);
+    check("key switch: the path and the known settings are sent, and no passphrase", last.key.path === "/home/u/.ssh/plain" && last.key.phrase === null && last.settings?.requiredRsaSize === 1024, JSON.stringify(last));
+    page.close();
+
+    // Ключей нет: окно сразу предлагает создать.
+    ({ page, server, calm, flat, connect, open, shown, sent } = await start("noKeys"));
+    await connect();
+    await open();
+    check("key switch: without keys a new one is offered at once", page.count(`${key("new")} input:checked`) === 1 && page.count("[data-switch-key]") === 1 && page.count(at("phrase-new")) === 1 && page.count(at("problem")) === 0);
+    await page.click(at("submit"));
+    check("key switch: a passphrase is wanted", page.attr(at("phrase-new"), "aria-invalid") === "true" && server.argsOf("create_login_key").length === 0);
+    await page.fill(at("phrase-new"), "right words");
+    await page.fill(at("phrase-repeat"), "right word");
+    await page.click(at("submit"));
+    check("key switch: passphrases that differ are named at the second field", page.attr(at("phrase-repeat"), "aria-invalid") === "true" && page.attr(at("phrase-new"), "aria-invalid") === "false" && page.window.document.activeElement === page.find(at("phrase-repeat")) && server.argsOf("create_login_key").length === 0);
+    await page.click(at("bare"));
+    check("key switch: a key without a passphrase is a choice with a warning", page.count(at("phrase-new")) === 0 && flat(at("bare-warning")).includes("любой, кто получит файл"));
+    await page.click(at("bare"));
+    await page.fill(at("phrase-new"), "right words");
+    await page.fill(at("phrase-repeat"), "right words");
+
+    // Ключ создан, а сервер отказал: второй раз создавать его не нужно.
+    server.next.switch_to_key = () => { throw server.keyLoginFailure("noShell"); };
+    await page.enter(at("phrase-repeat"));
+    await calm();
+    check("key switch: a created key stays chosen after a refusal", flat(at("created")).includes("/home/u/.ssh/servmgrbox_ed25519") && page.count(`${key("servmgrbox_ed25519")} input:checked`) === 1 && page.value(at("phrase")) === "right words" && page.count(at("problem")) === 1, flat(at("created")));
+    await page.click(at("submit"));
+    await until(() => page.count('[data-keys="notice"]') === 1, "the outcome of the second try");
+    check("key switch: the second try uses the same key", server.argsOf("create_login_key").length === 1 && sent().length === 2 && sent()[1].key.phrase === "right words" && server.servers[0].authMethod === "privateKey");
+    page.close();
+
+    // Меню сервера: сначала подключение, а без него окна нет.
+    ({ page, server, calm, flat, shown, sent } = await start("keySwitch"));
+    server.next.connect_server = () => { throw server.connectionFailure("timeout", "s1", "timed out"); };
+    await menu(page, "Перейти на SSH-ключ");
+    await until(() => page.count('[data-shell="connect-failure"]') === 1, "the failed connection");
+    check("key switch: without a connection the reason is shown and no window", !shown() && page.count('[data-shell="connect-failure"]') === 1);
+    await menu(page, "Перейти на SSH-ключ");
+    await until(() => page.count(at("dialog")) === 1, "the window from the menu");
+    await calm();
+    check("key switch: the menu opens the window over the keys", page.count('[data-keys="table"]') === 1);
+
+    // Ключ агента: сказано о подтверждении, и отправлена его открытая половина.
+    await page.click(`${key("vault key")} input`);
+    check("key switch: a key of the agent warns about the confirmation", flat(at("agent")).includes("подтверждение") && page.count(at("phrase")) === 0);
+    await page.click(at("submit"));
+    await until(() => page.count('[data-keys="notice"]') === 1, "the outcome with the agent");
+    check("key switch: the public half of the agent is sent", sent().at(-1).key.kind === "agent" && sent().at(-1).key.publicKey.endsWith("vault key") && server.servers[0].authMethod === "agent");
+    await calm();
+    check("key switch: a server that signs in through the agent gets no offer", page.count('[data-keys="offer"]') === 0 && !(await menu(page, "нет такого")).some((text) => text.includes("Перейти на SSH-ключ")));
+    page.close();
+
+    // Наименьшее окно и английский язык: кнопки на месте, поле с ошибкой видно, русских слов нет.
+    ({ page, server, calm, flat, connect, open } = await start("keySwitchEnglish"));
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await connect();
+    await open();
+    await page.click(`${key("new")} input`);
+    await page.click(at("submit"));
+    const [wrong, buttons, view] = [page.rect(at("phrase-new")), page.rect(at("submit")), page.rect(`${at("dialog")} .content`)];
+    check("key switch: in the smallest window the field to correct and the buttons are in sight", buttons.bottom <= 480 && buttons.right <= 640 && wrong.top >= view.top && wrong.bottom <= view.bottom, `${wrong.top}..${wrong.bottom} in ${view.top}..${view.bottom}, ${buttons.bottom}`);
+    check("key switch: nothing runs out of the window sideways", page.find(`${at("dialog")} .content`).scrollWidth <= page.find(`${at("dialog")} .content`).clientWidth);
+    server.next.create_login_key = () => { throw server.keyLoginFailure("notCreated", { detail: "disk full" }); };
+    await page.click(at("bare"));
+    await page.click(at("submit"));
+    await calm();
+    check("key switch: a key that could not be created is explained", flat(at("problem")).includes("could not be created") && flat(at("problem")).includes("disk full") && server.argsOf("switch_to_key").length === 0, flat(at("problem")));
+    check("key switch: the English window has no Russian words", !/[а-яё]/iu.test(flat(at("dialog"))), flat(at("dialog")).match(/\S*[а-яё]+\S*/iu)?.[0] ?? "");
+    page.close();
+  }
+
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, keySwitchScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, listFileScenarios, problemsScenarios, messagesScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

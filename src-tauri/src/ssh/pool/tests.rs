@@ -328,7 +328,20 @@ fn a_refused_login_is_told_to_everyone_who_waited() {
 /// Кто отменил своё подключение, не решает за остальных: подключается следующий.
 #[test]
 fn a_cancelled_login_is_taken_over_by_the_next() {
+    the_next_takes_over(AppError::CANCELLED);
+}
+
+/// Чтение без человека отказалось подключаться, а экрану того же сервера человек
+/// ответит: отказ его не касается.
+#[test]
+fn a_reading_without_a_person_does_not_refuse_for_a_screen() {
+    the_next_takes_over(AppError::NEEDS_PERSON);
+}
+
+/// Первый не подключился с этой ошибкой, а тот, кто его ждал, подключается сам.
+fn the_next_takes_over(answer: AppError) {
     let stand = Stand::new();
+    let expected = answer.clone();
     let (began, begun) = mpsc::channel();
     let (finish, finished) = mpsc::channel::<()>();
     thread::scope(|scope| {
@@ -336,7 +349,7 @@ fn a_cancelled_login_is_taken_over_by_the_next() {
             let connect = move || {
                 began.send(()).unwrap();
                 finished.recv().unwrap();
-                Err::<Fake, _>(AppError::CANCELLED)
+                Err::<Fake, _>(answer.clone())
             };
             stand
                 .pool
@@ -346,7 +359,7 @@ fn a_cancelled_login_is_taken_over_by_the_next() {
         let next = scope.spawn(|| stand.id(SCREENS));
         thread::sleep(Duration::from_millis(50));
         finish.send(()).unwrap();
-        assert_eq!(first.join().unwrap(), Err(AppError::CANCELLED));
+        assert_eq!(first.join().unwrap(), Err(expected));
         assert_eq!(next.join().unwrap(), 1);
     });
 }
@@ -568,6 +581,7 @@ fn a_rejected_login_is_not_tried_again() {
         AppError::unknown_key_of("web"),
         AppError::changed_key_of("web"),
         AppError::VAULT_LOCKED,
+        AppError::NEEDS_PERSON,
         AppError::from(format!("The host key of web {REVOKED}")),
     ] {
         assert!(!is_worth_another_try(&decided), "{decided}");

@@ -8,6 +8,7 @@
 pub(crate) mod hidden;
 #[cfg(test)]
 mod live_tests;
+pub(crate) mod messages;
 mod models;
 
 pub(crate) use self::models::*;
@@ -17,6 +18,7 @@ use crate::container_runtime;
 use crate::file_systems;
 use crate::file_systems::FileSystemKind;
 use crate::memory_load::{parse_load_averages, MemoryTable};
+use crate::models::ServerProfile;
 use crate::package_manager;
 use crate::package_upgrades;
 use crate::reboot_need;
@@ -32,6 +34,9 @@ use std::time::Duration;
 const SIGNALS_SCRIPT: &str = include_str!("scripts/problem_signals.sh");
 /// Скрипт редких признаков.
 const UPDATES_SCRIPT: &str = include_str!("scripts/problem_updates.sh");
+/// Длиннее ключа проблемы не бывает: путь в Linux не длиннее 4096 байт, и буква
+/// пути занимает до четырёх.
+const MAX_KEY_BYTES: usize = 4 * 4096 + 64;
 /// Предел вывода частых признаков.
 const SIGNALS_LIMIT: usize = 512 * 1024;
 /// Предел вывода редких: по строке на обновление.
@@ -44,13 +49,23 @@ const UPDATES_PATIENCE: Duration = Duration::from_secs(25);
 /// Сколько секунд ждать одну сетевую файловую систему.
 const DISK_PATIENCE: u8 = 1;
 
-/// Читает одну часть признаков.
-pub(crate) fn read(call: &ServerCall, part: ProblemPart) -> Result<ProblemSignals, AppError> {
-    crate::ssh::with_client(call, |client, _| match part {
+/// Читает одну часть признаков. `unattended` — у приложения никого нет: если для
+/// подключения нужен ответ человека, ошибка — `AppError::NEEDS_PERSON`.
+pub(crate) fn read(
+    call: &ServerCall,
+    part: ProblemPart,
+    unattended: bool,
+) -> Result<ProblemSignals, AppError> {
+    let work = |client: &mut SshClient, _: &ServerProfile| match part {
         ProblemPart::System => system(client).map(ProblemSignals::System),
         ProblemPart::Containers => containers(client).map(ProblemSignals::Containers),
         ProblemPart::Updates => updates(client).map(ProblemSignals::Updates),
-    })
+    };
+    if unattended {
+        crate::ssh::with_client_unattended(call, work)
+    } else {
+        crate::ssh::with_client(call, work)
+    }
 }
 
 /// Память, нагрузка, диски и упавшие службы.

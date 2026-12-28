@@ -7,6 +7,7 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { KeyList, KeySettings } from "@/shared/api/models";
+import { obstacleText } from "@/shared/lib/key-login-failure";
 import AppButton from "@/shared/ui/AppButton.vue";
 
 const { list, settings } = defineProps<{
@@ -21,13 +22,7 @@ const { t } = useI18n();
 
 /** Путь, права которого мешают; `null`, если дело не в правах. */
 const path = computed(() => (list.obstacle && "path" in list.obstacle ? list.obstacle.path : null));
-const obstacle = computed(() => {
-  const { obstacle: found } = list;
-  if (!found) return null;
-  if (found.kind === "pubkeyOff") return t("keys.obstacle.pubkeyOff");
-  if (found.kind === "otherFile") return t("keys.obstacle.otherFile", { files: found.files.join(", ") });
-  return t(`keys.obstacle.${found.kind}`, { path: found.path });
-});
+const obstacle = computed(() => list.obstacle && obstacleText(list.obstacle));
 /** Почему настройки неизвестны. О чужом сервере SSH сказано отдельно. */
 const gap = computed(() => {
   if (settings?.status !== "unknown" || settings.reason === "notOpenSsh") return null;

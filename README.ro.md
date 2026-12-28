@@ -22,9 +22,9 @@ Nu trebuie instalat nimic pe servere: SSH este de ajuns.
 
 ## Funcționalități
 
-- **Conexiuni.** Parolă, cheie sau ssh-agent, un lanț de servere intermediare, import din `~/.ssh/config`. O cheie de server nouă sau schimbată este arătată înainte ca legătura să continue.
+- **Conexiuni.** Parolă, cheie sau ssh-agent, un singur buton pentru trecerea unui server de la parolă la cheie, un lanț de servere intermediare, import din `~/.ssh/config`. O cheie de server nouă sau schimbată este arătată înainte ca legătura să continue.
 - **Terminal și jurnale.** Într-un panou sub orice secțiune. Aplicația întreabă înainte de a închide un terminal în care rulează un program.
-- **Starea serverului.** Procesor, memorie, discuri, procese, servicii și porturi deschise. Un singur clopoțel adună problemele tuturor serverelor conectate.
+- **Starea serverului.** Procesor, memorie, discuri, procese, servicii și porturi deschise. Un singur clopoțel adună problemele tuturor serverelor conectate și spune ce s-a întâmplat în lipsa dumneavoastră.
 - **Lista serverelor.** Grupuri, notițe și avertismente. Căutarea găsește unde se află un site, o bază de date sau un port, chiar și fără conectare.
 - **Fișiere și discuri.** Răsfoire, editare, încărcare și descărcare prin SFTP; se vede ce ocupă spațiul.
 - **Containere.** Docker, Podman și proiecte Docker Compose.

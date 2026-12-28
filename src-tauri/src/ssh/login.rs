@@ -160,7 +160,7 @@ impl<'a> Login<'a> {
         offers: Option<&[LoginKind]>,
     ) -> Result<Self, AppError> {
         let nothing = || nothing_to_log_in_with(profile);
-        let secret = |kind| attempt.store.get_secret(&profile.id, kind);
+        let secret = |kind| attempt.secret(profile, kind);
         // Сервер засчитал бы неудачу, а удаться такой вход не может.
         if !LoginKind::accept(&profile.auth_method, offers) {
             return Err(ConnectionFailure::rejected(profile, offers, false, "").into());

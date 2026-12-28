@@ -5,10 +5,11 @@
 //! завершается только после записи хранилища паролей. Соединения модуль не
 //! закрывает, а называет серверы, у которых их надо закрыть.
 
-use crate::credentials::SecretChange;
+use crate::credentials::{Secret, SecretChange, SecretChanges};
 use crate::host_name::{self, HostProblem};
 use crate::inventory::{records, visits};
 use crate::models::{AuthMethod, ServerCard, ServerDraft, ServerProfile, SummaryAddress};
+use crate::problems::messages;
 use crate::server_failure::{ServerFailure, ServerField, ServerReason};
 use crate::server_summaries;
 use crate::ssh;
@@ -265,6 +266,7 @@ fn moved(next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
 /// Забывает собранное на этих серверах: за их адресом может быть другая машина.
 fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite::Result<()> {
     server_summaries::forget(connection, server_ids)?;
+    messages::forget(connection, server_ids)?;
     records::forget(connection, server_ids)
 }
 
@@ -312,6 +314,48 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
         server,
         invalidated_server_ids,
     })
+}
+
+/// Меняет только способ входа: берёт его из `next`, а остальное — из настроек,
+/// какими они сохранены сейчас. `phrase` — новая фраза ключа; пароли остаются.
+///
+/// Отказывает, если сервер с тех пор стал другим: вход проверяли не на нём.
+pub(crate) fn change_login(
+    store: &Store,
+    next: &ServerProfile,
+    phrase: Option<&Secret>,
+) -> Result<ServerSaveResult, AppError> {
+    let now = store.get_server(&next.id)?;
+    let same_place = SummaryAddress::from(&now) == SummaryAddress::from(next);
+    if !same_place || now.username != next.username {
+        return Err(ServerFailure::new(ServerReason::Gone, "").into());
+    }
+    let draft = ServerDraft {
+        id: now.id,
+        is_new: false,
+        name: now.name,
+        host: now.host,
+        username: now.username,
+        port: now.port.into(),
+        auth_method: next.auth_method.clone(),
+        key_path: next.key_path.clone(),
+        agent_key: next.agent_key.clone(),
+        agent_path: next.agent_path.clone(),
+        jump_host_id: now.jump_host_id,
+        group_name: now.group_name,
+        tags: now.tags,
+        notes: now.notes,
+        card: now.card,
+        favorite: now.favorite,
+        secrets: SecretChanges {
+            key_passphrase: phrase.map_or(SecretChange::Keep, |phrase| {
+                SecretChange::Set(phrase.clone())
+            }),
+            ..SecretChanges::default()
+        },
+        secrets_from: None,
+    };
+    save(store, &draft)
 }
 
 /// Пишет профиль, карточку и заметки. Время последнего подключения у известного сервера не
@@ -734,10 +778,10 @@ mod tests {
         assert_eq!((changed.agent_key, changed.agent_path), (None, None));
     }
 
-    /// Сводка остаётся, пока за адресом та же машина, и уходит вместе со сводками
-    /// тех, кто подключается через этот сервер. Соседей это не касается.
+    /// Сводка и сообщения остаются, пока за адресом та же машина, и уходят вместе с
+    /// собранным на тех, кто подключается через этот сервер. Соседей это не касается.
     #[test]
-    fn a_summary_is_forgotten_with_the_address() {
+    fn a_summary_and_messages_are_forgotten_with_the_address() {
         let temp = TempStore::new();
         let store = &temp.store;
         let mut gate = draft("gate");
@@ -752,12 +796,14 @@ mod tests {
         let remember_all = || {
             for server in store.list_servers().unwrap() {
                 server_summaries::tests::remember(store, &server);
+                messages::tests::remember(store, &server);
             }
         };
         let left = |mut wanted: Vec<&String>| {
             wanted.sort();
             let found = server_summaries::tests::remembered(store);
             assert_eq!(found.iter().collect::<Vec<_>>(), wanted);
+            assert_eq!(messages::tests::remembered(store), found);
         };
         let all = || vec![&other.id, &inner.id, &deep.id];
 

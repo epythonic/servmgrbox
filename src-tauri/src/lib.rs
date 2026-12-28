@@ -41,6 +41,8 @@ mod inventory;
 mod journal_access;
 mod kernel_address;
 mod key_failure;
+mod key_login;
+mod key_login_failure;
 mod known_hosts;
 mod local_path;
 mod log_failure;
@@ -94,6 +96,7 @@ mod tunnel_failure;
 mod tunnels;
 mod unit_list;
 mod utf8_stream;
+mod watch_pulse;
 mod wildcard;
 mod window_place;
 mod workspace;
@@ -153,8 +156,13 @@ pub fn run() {
             commands::connection::cancel_operation,
             commands::connection::disconnect_server,
             commands::overview::read_problem_signals,
+            commands::overview::set_watch_pulse,
             commands::overview::get_hidden_problems,
             commands::overview::set_hidden_problem,
+            commands::overview::get_server_messages,
+            commands::overview::add_server_message,
+            commands::overview::change_server_message,
+            commands::overview::clear_server_messages,
             commands::overview::get_overview,
             commands::inventory::get_server_summaries,
             commands::inventory::save_server_summary,
@@ -205,6 +213,9 @@ pub fn run() {
             commands::authorized_keys::inspect_public_key,
             commands::authorized_keys::add_authorized_key,
             commands::authorized_keys::remove_authorized_key,
+            commands::key_login::list_login_keys,
+            commands::key_login::create_login_key,
+            commands::key_login::switch_to_key,
             commands::firewall::read_firewall,
             commands::firewall::firewall_enable_plan,
             commands::firewall::check_firewall_rule,

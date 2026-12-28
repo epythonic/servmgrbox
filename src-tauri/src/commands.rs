@@ -17,6 +17,7 @@ pub(crate) mod disk;
 pub(crate) mod files;
 pub(crate) mod firewall;
 pub(crate) mod inventory;
+pub(crate) mod key_login;
 pub(crate) mod logs;
 pub(crate) mod overview;
 pub(crate) mod packages;

@@ -2,16 +2,19 @@
 import { useI18n } from "vue-i18n";
 import { useFormatters } from "@/shared/i18n/format";
 import { rebootText } from "@/shared/lib/reboot-need";
-import type { Problem, Unchecked } from "./rules";
+import type { Message, MessageFact } from "./messages";
+import type { ProblemFact, Unchecked } from "./rules";
 
 /** Слова для компонентов центра проблем; следуют за сменой языка. */
 export function useProblemWords() {
   const { t } = useI18n();
   const format = useFormatters();
 
-  /** Что случилось, одной фразой. */
-  function problemText({ fact }: Problem): string {
+  /** Что случилось, одной фразой: в проблеме и в сообщении о ней слова одни. */
+  function factText(fact: ProblemFact | MessageFact): string {
     switch (fact.kind) {
+      case "connection":
+      case "network": return t(`messages.fact.${fact.kind}`);
       case "disk": return t(`problems.fact.${fact.by}`, { mount: fact.mount, percent: format.percent(fact.percent) });
       case "memory": return t("problems.fact.memory", { available: format.bytes(fact.availableBytes), percent: format.percent(fact.availablePercent) });
       case "load": return t("problems.fact.load", { load: format.fixed(fact.load, 2), cores: fact.cores }, fact.cores);
@@ -23,6 +26,20 @@ export function useProblemWords() {
         return t(`rebootNeed.${key}`, params);
       }
     }
+  }
+
+  /** Что случилось, по проблеме. */
+  const problemText = ({ fact }: { fact: ProblemFact }): string => factText(fact);
+  /** Что случилось, по сообщению. */
+  const messageText = ({ fact }: Message): string => factText(fact);
+
+  /** Когда началось и чем закончилось. Время другого дня стоит вместе с датой. */
+  function whenText({ startedAt, raisedAt, checkedAt, endedAt, outcome, times }: Message): string {
+    const day = new Date(raisedAt).toDateString();
+    /** Время события рядом с днём сообщения. */
+    const moment = (at: number): string => (new Date(at).toDateString() === day ? format.clock(at) : format.dateTime(at));
+    const text = t(`messages.when.${outcome}`, { from: moment(startedAt), to: moment(endedAt ?? checkedAt), checked: moment(checkedAt) });
+    return times > 1 ? `${t("messages.times", { count: format.number(times) }, times)} ${text}` : text;
   }
 
   /** Что не проверено и почему; слова сервера идут следом. */
@@ -42,5 +59,5 @@ export function useProblemWords() {
     }
   }
 
-  return { problemText, uncheckedText };
+  return { problemText, uncheckedText, messageText, whenText };
 }

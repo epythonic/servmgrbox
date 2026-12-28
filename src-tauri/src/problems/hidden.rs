@@ -6,14 +6,10 @@
 //! строки удаляет сама база.
 
 use crate::models::ProblemLevel;
-use crate::problems::HiddenProblem;
+use crate::problems::{HiddenProblem, MAX_KEY_BYTES};
 use crate::storage::Store;
 use crate::AppError;
 use rusqlite::params;
-
-/// Длиннее ключа не бывает: путь в Linux не длиннее 4096 байт, и буква пути
-/// занимает до четырёх.
-const MAX_KEY_BYTES: usize = 4 * 4096 + 64;
 
 /// Всё скрытое на всех серверах. Уровень, которого эта версия не знает,
 /// пропущен: проблему лучше показать лишний раз.

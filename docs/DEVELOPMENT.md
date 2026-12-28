@@ -168,8 +168,11 @@ servmgrbox/
 │   │   ├── cron_schedule.rs  # validating cron schedules, describing them, the next runs
 │   │   ├── authorized_keys.rs # SSH keys: the list, whether a key is accepted, adding and removing
 │   │   ├── key_failure.rs    # the reason reading or changing the SSH keys was refused
+│   │   ├── key_login.rs      # moving a server from a password to an SSH key: the choice, the order of the steps, the undo
+│   │   ├── key_login_failure.rs # the reason a server was not moved to a key
 │   │   ├── overview.rs       # connecting and the overview
-│   │   ├── problems.rs       # the facts for the problem center: disks, memory, load, services, containers, fixes
+│   │   ├── problems.rs       # the facts for the problem center: disks, memory, load, services, containers, fixes; the messages about servers
+│   │   ├── watch_pulse.rs    # the time for the checks while the window is not visible
 │   │   ├── memory_load.rs    # memory and load; shared by the overview and the problem center
 │   │   ├── processes.rs      # processes: their current load from /proc, details, ending one
 │   │   ├── process_failure.rs # the reason a process got no signal
@@ -210,7 +213,7 @@ servmgrbox/
 │   │   ├── servers.rs        # saved servers: saving, copying, deleting, which connections a change closes
 │   │   ├── server_failure.rs # the reason a server was not saved
 │   │   ├── ssh_config.rs     # ~/.ssh/config by the rules of OpenSSH
-│   │   ├── private_keys.rs   # what the chosen key file is and whether it needs a passphrase
+│   │   ├── private_keys.rs   # what a key file is, its public half, creating a key, checking a passphrase
 │   │   ├── credential_failure.rs # the reason the password vault was not opened or changed
 │   │   ├── sealed_file.rs    # a file encrypted with a password: the vault and the server list
 │   │   ├── server_list_file.rs # the server list in a file: export, preview, import

@@ -82,16 +82,19 @@ export function abandonWork(serverIds: readonly string[]): void {
   for (const serverId of serverIds) dropQueuedOperations(serverId);
 }
 
-/** Спрашивает, можно ли сохранить настройки, из-за которых закроются соединения этих серверов. */
-export async function mayChange(serverIds: readonly string[]): Promise<boolean> {
+/**
+ * Спрашивает, можно ли сделать то, из-за чего закроются соединения этих серверов:
+ * сохранить настройки (`confirmChange`) или перейти на ключ (`confirmSwitch`).
+ */
+export async function mayChange(serverIds: readonly string[], words: "confirmChange" | "confirmSwitch" = "confirmChange"): Promise<boolean> {
   const { t } = i18n.global;
   const { text } = await lossesOf(serverIds);
   if (!text.length) return true;
   const agreed = await confirmAction({
-    title: t("servers.confirmChange.title"),
-    text: [t("servers.confirmChange.text", { names: serverIds.map(useServers().nameOf).join(", ") }, serverIds.length), ...text],
-    confirmLabel: t("servers.confirmChange.confirm"),
-    cancelLabel: t("servers.confirmChange.stay"),
+    title: t(`servers.${words}.title`),
+    text: [t(`servers.${words}.text`, { names: serverIds.map(useServers().nameOf).join(", ") }, serverIds.length), ...text],
+    confirmLabel: t(`servers.${words}.confirm`),
+    cancelLabel: t(`servers.${words}.stay`),
   });
   if (agreed) abandonWork(serverIds);
   return agreed;

@@ -23,7 +23,12 @@ fn sh(live: &Live, id: &str, command: &str) -> String {
 /// Частые признаки сервера и время чтения.
 fn system_of(live: &Live, id: &str) -> SystemSignals {
     let began = Instant::now();
-    let read = read(&ServerCall::new(&live.store, id), ProblemPart::System).unwrap();
+    let read = read(
+        &ServerCall::new(&live.store, id),
+        ProblemPart::System,
+        false,
+    )
+    .unwrap();
     eprintln!("system signals took {:?}", began.elapsed());
     let ProblemSignals::System(signals) = read else {
         panic!("another part: {read:?}");
@@ -33,7 +38,12 @@ fn system_of(live: &Live, id: &str) -> SystemSignals {
 
 /// Признаки контейнеров сервера.
 fn containers_of(live: &Live, id: &str) -> ContainerSignals {
-    let read = read(&ServerCall::new(&live.store, id), ProblemPart::Containers).unwrap();
+    let read = read(
+        &ServerCall::new(&live.store, id),
+        ProblemPart::Containers,
+        false,
+    )
+    .unwrap();
     let ProblemSignals::Containers(signals) = read else {
         panic!("another part: {read:?}");
     };
@@ -60,7 +70,12 @@ fn live_a_failed_service_is_named() {
     assert!(root.space.is_some(), "{root:?}");
 
     let began = Instant::now();
-    let read = read(&ServerCall::new(&live.store, &id), ProblemPart::Updates).unwrap();
+    let read = read(
+        &ServerCall::new(&live.store, &id),
+        ProblemPart::Updates,
+        false,
+    )
+    .unwrap();
     eprintln!("update signals took {:?}", began.elapsed());
     let ProblemSignals::Updates(updates) = read else {
         panic!("another part: {read:?}");

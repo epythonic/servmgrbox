@@ -3,6 +3,7 @@
 use crate::log_stream::Followers;
 use crate::storage::{StartupError, Store};
 use crate::terminal::Terminals;
+use crate::watch_pulse::WatchPulse;
 use crate::{ssh, tunnels};
 use std::path::Path;
 
@@ -12,6 +13,7 @@ pub(crate) struct AppState {
     pub store: Store,
     pub terminals: Terminals,
     pub log_streams: Followers,
+    pub pulse: WatchPulse,
 }
 
 /// Ошибка, с которой приложение запустилось; `None`, если данные открылись.
@@ -28,6 +30,7 @@ impl AppState {
             store,
             terminals: Terminals::default(),
             log_streams: Followers::default(),
+            pulse: WatchPulse::default(),
         })
     }
 

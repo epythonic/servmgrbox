@@ -129,6 +129,7 @@ describe("operations", () => {
       { kind: "cronFailed", reason: "rejected", target: "", detail: "bad minute", field: null, hint: null },
       { kind: "composeFailed", reason: "notFound", target: "shop", detail: "", changes: null, project: null },
       { kind: "keyFailed", reason: "noSpace", target: "/root/.ssh/authorized_keys", detail: "disk quota" },
+      { kind: "keyLoginFailed", reason: "needsMore", obstacle: null, verdict: null, connection: null, left: null, detail: "" },
     ];
     for (const refusal of refusals) {
       tauri.invoke.mockImplementationOnce(() => Promise.reject(refusal));
@@ -136,6 +137,6 @@ describe("operations", () => {
     }
     const messages = operations.value.results.map((result) => JSON.stringify(result)).join(" ");
     expect(messages).not.toContain("[object Object]");
-    for (const words of ["“hour” field is not valid: 24", "knows Sunday only as 0", "bad minute", "shop", "no space left", "disk quota"]) expect(messages).toContain(words);
+    for (const words of ["“hour” field is not valid: 24", "knows Sunday only as 0", "bad minute", "shop", "no space left", "disk quota", "One key is not enough"]) expect(messages).toContain(words);
   });
 });

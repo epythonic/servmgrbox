@@ -198,7 +198,7 @@ pub(crate) fn login(
 }
 
 #[cfg(all(test, unix))]
-mod live_tests;
+pub(crate) mod live_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

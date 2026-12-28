@@ -1,4 +1,4 @@
-/** Настройки: язык, тема, масштаб, меню, высота нижней панели и срок до запирания паролей. Применяет их к окну и сохраняет. */
+/** Настройки: язык, тема, масштаб, меню, высота нижней панели, срок до запирания паролей и проверка серверов при невидимом окне. Применяет их к окну и сохраняет. */
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import { getSettings, saveSettings } from "@/shared/api/backend";
@@ -37,6 +37,8 @@ export const useSettings = defineStore("settings", () => {
   const dockHeight = ref<number | null>(null);
   /** Срок простоя до запирания паролей, минут; `null` — не выбирали. Соблюдает его бэкенд. */
   const vaultLockMinutes = ref<number | null>(null);
+  /** Проверять ли серверы, когда окна не видно; `null` — не выбирали, и они проверяются. */
+  const watchWhileHidden = ref<boolean | null>(null);
 
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
   const systemIsDark = ref(systemDark.matches);
@@ -58,6 +60,7 @@ export const useSettings = defineStore("settings", () => {
     expandedGroups: [...expandedGroups.value],
     dockHeight: dockHeight.value,
     vaultLockMinutes: vaultLockMinutes.value,
+    watchWhileHidden: watchWhileHidden.value,
   }));
 
   /**
@@ -74,6 +77,7 @@ export const useSettings = defineStore("settings", () => {
     expandedGroups.value = stored.expandedGroups ?? expandedGroups.value;
     dockHeight.value = stored.dockHeight;
     vaultLockMinutes.value = stored.vaultLockMinutes;
+    watchWhileHidden.value = stored.watchWhileHidden;
     if (old) {
       await saveSettings(saved.value).then(() => {
         localStorage.removeItem(oldThemeKey);
@@ -101,5 +105,5 @@ export const useSettings = defineStore("settings", () => {
     expandedGroups.value = open ? [...expandedGroups.value, group] : expandedGroups.value.filter((id) => id !== group);
   }
 
-  return { language, theme, scale, sidebarCollapsed, expandedGroups, dockHeight, vaultLockMinutes, dark, load, stepScale, resetScale, toggleGroup };
+  return { language, theme, scale, sidebarCollapsed, expandedGroups, dockHeight, vaultLockMinutes, watchWhileHidden, dark, load, stepScale, resetScale, toggleGroup };
 });

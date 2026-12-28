@@ -2,12 +2,16 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ProblemPart } from "@/shared/api/models";
 import type { Operation } from "@/shared/lib/operation-queue";
-import { createServerWatch, finishedActions, periods, suspiciousPeriodMs } from "./problem-watch";
+import type { Contact } from "@/features/problems/contact";
+import { createServerWatch, finishedActions, hiddenPeriodMs, periodFor, suspiciousPeriodMs } from "./problem-watch";
 
 const minute = 60_000;
 let clock = 0;
 let visible = true;
 let suspicious = false;
+let whileHidden = false;
+const answering: Contact = { okAt: 0, since: null, chainAt: null, lost: false, own: false, waiting: false };
+let contact = answering;
 let timer: { at: number; run: () => void } | null = null;
 let read: ProblemPart[] = [];
 
@@ -36,8 +40,8 @@ function watch(reading: (part: ProblemPart) => Promise<void> = () => Promise.res
       read.push(part);
       return reading(part);
     },
-    (part) => (part === "system" && suspicious ? suspiciousPeriodMs : periods[part]),
-    { visible: () => visible, now: () => clock, setTimer: (run, delayMs) => { timer = { at: clock + delayMs, run }; return 1; }, clearTimer: () => { timer = null; } },
+    (part) => periodFor(part, { visible, whileHidden, suspicious, contact }),
+    { now: () => clock, setTimer: (run, delayMs) => { timer = { at: clock + delayMs, run }; return 1; }, clearTimer: () => { timer = null; } },
   );
 }
 
@@ -45,6 +49,8 @@ beforeEach(() => {
   clock = 0;
   visible = true;
   suspicious = false;
+  whileHidden = false;
+  contact = answering;
   timer = null;
   read = [];
 });
@@ -72,19 +78,70 @@ describe("the watch of a server", () => {
     expect(read.filter((part) => part === "containers")).toHaveLength(1);
   });
 
-  it("is silent while the window is hidden and then reads what is due", async () => {
+  it("is silent while the window is hidden, if the user wants so, and then reads what is due", async () => {
     const own = watch();
     own.start();
     await settle();
     read = [];
     visible = false;
-    own.visibilityChanged();
+    own.nudge();
     await pass(10 * minute);
     expect(read).toEqual([]);
     visible = true;
-    own.visibilityChanged();
+    own.nudge();
     await settle();
     expect(read).toEqual(["system", "containers"]);
+  });
+
+  it("reads the frequent parts every five minutes while the window is hidden", async () => {
+    whileHidden = true;
+    const own = watch();
+    own.start();
+    await settle();
+    read = [];
+    visible = false;
+    own.nudge();
+    await pass(60 * minute);
+    expect(read.filter((part) => part === "system")).toHaveLength(12);
+    expect(read.filter((part) => part === "containers")).toHaveLength(12);
+    expect(read).not.toContain("updates");
+    visible = true;
+    own.nudge();
+    await settle();
+    expect(read.at(-1)).toBe("updates");
+  });
+
+  it("waits for the pulse when the timers of the page are frozen", async () => {
+    whileHidden = true;
+    const own = watch();
+    own.start();
+    await settle();
+    read = [];
+    visible = false;
+    own.nudge();
+    timer = null;
+    await pass(hiddenPeriodMs - 1);
+    own.nudge();
+    timer = null;
+    await settle();
+    expect(read).toEqual([]);
+    await pass(1);
+    own.nudge();
+    await settle();
+    expect(read).toEqual(["system", "containers"]);
+  });
+
+  it("asks a silent server again in a minute and leaves alone the one that needs a person", () => {
+    const hidden = { visible: false, whileHidden: true, suspicious: false };
+    const silent = { ...answering, since: 1, chainAt: 1 };
+    expect(periodFor("system", { ...hidden, contact: silent })).toBe(minute);
+    expect(periodFor("containers", { ...hidden, contact: silent })).toBe(hiddenPeriodMs);
+    expect(periodFor("system", { ...hidden, contact: { ...silent, lost: true } })).toBe(hiddenPeriodMs);
+    expect(periodFor("system", { ...hidden, suspicious: true, contact: answering })).toBe(suspiciousPeriodMs);
+    const waiting = { ...silent, lost: true, waiting: true };
+    expect(periodFor("system", { ...hidden, contact: waiting })).toBeNull();
+    expect(periodFor("system", { ...hidden, visible: true, contact: waiting })).toBe(minute);
+    expect(periodFor("system", { ...hidden, suspicious: true, whileHidden: false, contact: answering })).toBeNull();
   });
 
   it("reads one part at a time and repeats the one asked for in the middle", async () => {

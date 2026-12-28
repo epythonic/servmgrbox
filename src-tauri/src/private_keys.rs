@@ -1,13 +1,21 @@
 //! Что за файл выбран закрытым ключом: ключ ли это, понимает ли его приложение и
 //! нужна ли фраза. Узнаётся по содержимому, а не по имени. Содержимое не покидает
 //! этот модуль: ни в ошибки, ни в интерфейс оно не попадает.
+//!
+//! Здесь же ключ создают (`new_key.rs`) и сверяют с ним фразу (`phrase.rs`).
 
-use crate::ssh_agent::blob_of;
+mod new_key;
+mod phrase;
+
+pub(crate) use new_key::create;
+pub(crate) use phrase::{can_check_phrase, fits, PhraseCheck};
+
+use crate::ssh_agent::{self, blob_of, AgentKey};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use std::fs;
 use std::io::{ErrorKind, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// Закрытый ключ из `~/.ssh`, с которым можно подключиться.
@@ -81,25 +89,28 @@ pub(crate) fn list(ssh_dir: &Path) -> Vec<SshKey> {
     keys
 }
 
-/// Что лежит по этому пути.
-pub(crate) fn inspect(path: &Path) -> KeyFileCheck {
+/// Содержимое файла, который может быть ключом, или то, чем он оказался.
+fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyFileState> {
     let unreadable = |error: std::io::Error| match error.kind() {
         ErrorKind::PermissionDenied => KeyFileState::Forbidden,
         ErrorKind::NotFound | ErrorKind::NotADirectory => KeyFileState::Missing,
         _ => KeyFileState::NotAKey,
     };
     // Канал или устройство читались бы без конца, поэтому вид проверяется до открытия.
-    let content = fs::metadata(path).map_err(unreadable).and_then(|metadata| {
-        if !metadata.is_file() || metadata.len() > KEY_LIMIT {
-            return Err(KeyFileState::NotAKey);
-        }
-        let mut content = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
-        fs::File::open(path)
-            .and_then(|file| file.take(KEY_LIMIT).read_to_end(&mut content))
-            .map_err(unreadable)?;
-        Ok(content)
-    });
-    match content {
+    let metadata = fs::metadata(path).map_err(unreadable)?;
+    if !metadata.is_file() || metadata.len() > KEY_LIMIT {
+        return Err(KeyFileState::NotAKey);
+    }
+    let mut content = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+    fs::File::open(path)
+        .and_then(|file| file.take(KEY_LIMIT).read_to_end(&mut content))
+        .map_err(unreadable)?;
+    Ok(content)
+}
+
+/// Что лежит по этому пути.
+pub(crate) fn inspect(path: &Path) -> KeyFileCheck {
+    match read(path) {
         Ok(content) => recognise(&content),
         Err(state) => state.into(),
     }
@@ -114,6 +125,36 @@ pub(crate) fn public_key(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     let line = text.trim_start().lines().next()?.trim_end();
     blob_of(line).map(|_| line.to_string())
+}
+
+/// Путь к открытой половине рядом с закрытой: то же имя с `.pub`.
+fn public_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".pub");
+    name.into()
+}
+
+/// Данные открытой половины закрытого ключа. Фраза для этого не нужна: в файле
+/// OpenSSH половина лежит в незашифрованном заголовке. У старых файлов PEM её там
+/// нет, и тогда она берётся из соседнего `.pub`; он идёт вторым, потому что может
+/// остаться от другого ключа.
+pub(crate) fn public_half(path: &Path) -> Option<Vec<u8>> {
+    let from_header = read(path).ok().and_then(|content| {
+        let text = std::str::from_utf8(&content).ok()?;
+        Some(Header::of(&openssh_blob(text)?)?.public.to_vec())
+    });
+    from_header.or_else(|| blob_of(&public_key(&public_path(path))?))
+}
+
+/// Строка открытой половины закрытого ключа для файла ключей на сервере. Пометка
+/// берётся из соседнего `.pub`, если он от этого же ключа.
+pub(crate) fn public_line(path: &Path) -> Option<String> {
+    let blob = public_half(path)?;
+    let line = public_key(&public_path(path)).filter(|line| blob_of(line).as_ref() == Some(&blob));
+    line.or_else(|| {
+        let name = "servmgrbox".to_string();
+        Some(ssh_agent::public_line(&AgentKey { blob, name }))
+    })
 }
 
 /// Узнаёт вид ключа по содержимому файла.
@@ -140,7 +181,7 @@ fn recognise(content: &[u8]) -> KeyFileCheck {
         .next()
         .and_then(|line| line.strip_prefix("-----BEGIN ")?.strip_suffix("-----"));
     let (encrypted, algorithm) = match label {
-        Some("OPENSSH PRIVATE KEY") => return openssh(lines),
+        Some("OPENSSH PRIVATE KEY") => return openssh(text),
         Some("ENCRYPTED PRIVATE KEY") => (true, None),
         Some("PRIVATE KEY") => (false, None),
         Some("RSA PRIVATE KEY") => (is_encrypted_pem(lines), Some("ssh-rsa")),
@@ -181,27 +222,53 @@ fn is_encrypted_pem<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
         .is_some_and(|line| line.starts_with("Proc-Type:") && line.ends_with("ENCRYPTED"))
 }
 
-/// Читает заголовок ключа OpenSSH: он не зашифрован и называет шифр и тип.
-fn openssh<'a>(lines: impl Iterator<Item = &'a str>) -> KeyFileCheck {
-    let mut body = Zeroizing::new(String::with_capacity(KEY_LIMIT as usize));
-    lines
-        .take_while(|line| !line.starts_with("-----END "))
-        .for_each(|line| body.push_str(line));
-    let blob = Zeroizing::new(STANDARD.decode(body.as_bytes()).unwrap_or_default());
-    let header = || {
+/// Незашифрованное начало ключа OpenSSH.
+struct Header<'a> {
+    encrypted: bool,
+    /// Данные открытой половины.
+    public: &'a [u8],
+}
+
+impl<'a> Header<'a> {
+    /// Читает начало двоичной части; `None`, если это не ключ OpenSSH.
+    fn of(blob: &'a [u8]) -> Option<Self> {
         let mut rest = blob.strip_prefix(OPENSSH_MAGIC)?;
         let cipher = string(&mut rest)?;
         // Название и настройки того, как фраза превращается в ключ.
         string(&mut rest)?;
         string(&mut rest)?;
-        let (_count, mut rest) = rest.split_at_checked(4)?;
-        let algorithm = string(&mut string(&mut rest)?)?;
-        Some((
-            cipher != b"none",
-            std::str::from_utf8(algorithm).ok()?.to_string(),
-        ))
-    };
-    match header() {
+        // Число ключей в файле: OpenSSH пишет ровно один.
+        let mut rest = rest.strip_prefix(&1u32.to_be_bytes())?;
+        Some(Self {
+            encrypted: cipher != b"none",
+            public: string(&mut rest)?,
+        })
+    }
+
+    /// Тип ключа так, как его называет OpenSSH.
+    fn algorithm(&self) -> Option<String> {
+        let mut public = self.public;
+        String::from_utf8(string(&mut public)?.to_vec()).ok()
+    }
+}
+
+/// Двоичная часть ключа OpenSSH из текста файла.
+fn openssh_blob(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut body = Zeroizing::new(String::with_capacity(KEY_LIMIT as usize));
+    text.lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "-----BEGIN OPENSSH PRIVATE KEY-----")
+        .skip(1)
+        .take_while(|line| !line.starts_with("-----END "))
+        .for_each(|line| body.push_str(line));
+    STANDARD.decode(body.as_bytes()).ok().map(Zeroizing::new)
+}
+
+/// Что за ключ OpenSSH в этом тексте.
+fn openssh(text: &str) -> KeyFileCheck {
+    let blob = openssh_blob(text).unwrap_or_default();
+    let known = Header::of(&blob).and_then(|header| Some((header.encrypted, header.algorithm()?)));
+    match known {
         // Сам ключ остаётся в брелоке, а в файле только ссылка на него.
         Some((_, algorithm)) if algorithm.starts_with("sk-") => KeyFileCheck {
             state: KeyFileState::Hardware,
@@ -234,24 +301,23 @@ impl From<KeyFileState> for KeyFileCheck {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::process::Command;
 
     /// Временная папка для ключей; удаляется вместе с ними.
-    struct Folder(PathBuf);
+    pub(crate) struct Folder(pub PathBuf);
 
     impl Folder {
         /// Создаёт пустую папку.
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let path = std::env::temp_dir().join(format!("sbx-keys-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
 
         /// Создаёт ключ программой OpenSSH.
-        fn keygen(&self, name: &str, arguments: &[&str]) {
+        pub(crate) fn keygen(&self, name: &str, arguments: &[&str]) {
             let done = Command::new("ssh-keygen")
                 .args(["-q", "-C", "", "-f"])
                 .arg(self.0.join(name))
@@ -262,7 +328,7 @@ mod tests {
         }
 
         /// Кладёт файл с таким текстом.
-        fn write(&self, name: &str, text: &[u8]) {
+        pub(crate) fn write(&self, name: &str, text: &[u8]) {
             fs::write(self.0.join(name), text).unwrap();
         }
 
@@ -342,6 +408,57 @@ mod tests {
             ]
             .map(|(name, encrypted)| (name.to_string(), encrypted))
         );
+    }
+
+    /// Открытая половина берётся из самого ключа, с фразой и без неё, а у старого
+    /// вида — из `.pub`.
+    #[test]
+    fn the_public_half_is_found_in_either_place() {
+        let folder = Folder::new();
+        assert_eq!(public_half(&folder.0.join("absent")), None);
+        for (name, arguments, readable) in [
+            ("plain", &["-t", "ed25519", "-N", ""][..], true),
+            ("locked", &["-t", "ecdsa", "-N", "secret words"], true),
+            (
+                "old",
+                &["-t", "rsa", "-b", "2048", "-m", "PEM", "-N", ""],
+                false,
+            ),
+        ] {
+            folder.keygen(name, arguments);
+            let path = folder.0.join(name);
+            let public = public_path(&path);
+            let half = blob_of(&fs::read_to_string(&public).unwrap()).unwrap();
+            assert_eq!(public_half(&path).as_ref(), Some(&half), "{name}");
+            // Половина из самого ключа важнее чужого `.pub`.
+            fs::remove_file(&public).unwrap();
+            assert_eq!(public_half(&path), readable.then_some(half), "{name}");
+        }
+        fs::copy(folder.0.join("plain"), folder.0.join("other.pub")).unwrap();
+        fs::copy(folder.0.join("old"), folder.0.join("other")).unwrap();
+        assert_eq!(public_half(&folder.0.join("other")), None);
+        // Испорченный заголовок не выдаётся за ключ.
+        let text = fs::read_to_string(folder.0.join("plain")).unwrap();
+        folder.write("broken", text.replace("b3Blbn", "AAAAAA").as_bytes());
+        assert_eq!(public_half(&folder.0.join("broken")), None);
+    }
+
+    /// Строка для сервера сохраняет пометку своего `.pub`, а от чужого не берёт
+    /// ничего.
+    #[test]
+    fn the_public_line_belongs_to_the_key() {
+        let folder = Folder::new();
+        folder.keygen("key", &["-t", "ed25519", "-N", ""]);
+        folder.keygen("other", &["-t", "ed25519", "-N", ""]);
+        let path = folder.0.join("key");
+        let data = STANDARD.encode(public_half(&path).unwrap());
+        folder.write("key.pub", format!("ssh-ed25519 {data} mine\n").as_bytes());
+        let line = |name: &str| public_line(&folder.0.join(name)).unwrap();
+        assert_eq!(line("key"), format!("ssh-ed25519 {data} mine"));
+        fs::copy(folder.0.join("other.pub"), folder.0.join("key.pub")).unwrap();
+        assert_eq!(line("key"), format!("ssh-ed25519 {data} servmgrbox"));
+        fs::remove_file(folder.0.join("key.pub")).unwrap();
+        assert_eq!(line("key"), format!("ssh-ed25519 {data} servmgrbox"));
     }
 
     /// Всё остальное названо тем, что оно есть, а обрезанный ключ — не ключ.

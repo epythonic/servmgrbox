@@ -7,41 +7,18 @@
 
 use super::server::{unverified, Server};
 use crate::accounts::AccountOutcome;
-use crate::app_error::Refusal;
-use crate::ssh::ConnectionFailure;
 use crate::sudo::root_gap;
 use crate::AppError;
-use std::time::Duration;
-
-/// Сколько раз пробовать соединиться: сеть могла моргнуть.
-const ATTEMPTS: u32 = 2;
-/// Пауза между попытками.
-const PAUSE: Duration = Duration::from_secs(1);
 
 /// Открывает новое соединение и отвечает, доступен ли на нём root. Ошибка —
 /// сервер не пускает или оболочка не выполняет команд.
 pub(super) fn probe(server: &Server) -> Result<bool, AppError> {
     let (profile, store) = (server.profile, server.store);
-    let mut attempt = 1;
-    loop {
-        // Соединение не берётся из кэша: проверяется новый вход.
-        let error = match server.client.connect_again(profile, store) {
-            Ok(mut fresh) => {
-                let answer = root_gap(&mut fresh, profile, store).map(|gap| gap.is_none());
-                fresh.disconnect();
-                return answer;
-            }
-            Err(error) => error,
-        };
-        // Отказ во входе повторять нельзя: OpenSSH штрафует за него адрес.
-        let refused =
-            ConnectionFailure::of(&error).is_some_and(|failure| failure.step.needs_user());
-        if refused || attempt == ATTEMPTS {
-            return Err(error);
-        }
-        attempt += 1;
-        std::thread::sleep(PAUSE);
-    }
+    // Соединение не берётся из кэша: проверяется новый вход.
+    let mut fresh = server.client.check_login(profile, None, store)?;
+    let answer = root_gap(&mut fresh, profile, store).map(|gap| gap.is_none());
+    fresh.disconnect();
+    answer
 }
 
 /// Решает по ответу `probe`, остаётся ли изменение; `None` — остаётся.

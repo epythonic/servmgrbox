@@ -57,11 +57,12 @@ watch(() => section, (id) => {
 });
 
 /** Действие с сервером. */
-type ServerAction = "connect" | "disconnect" | "edit" | "close";
+type ServerAction = "connect" | "disconnect" | "edit" | "switchToKey" | "close";
 
 const actions = computed<MenuItem<ServerAction>[]>(() => [
   connected.value ? { id: "disconnect", label: t("sidebar.disconnect"), icon: "stop" } : { id: "connect", label: t("sidebar.connect"), icon: "play" },
   { id: "edit", label: t("sidebar.edit"), icon: "edit" },
+  ...(server.authMethod === "password" ? [{ id: "switchToKey" as const, label: t("sidebar.switchToKey"), icon: "key" as const }] : []),
   { id: "close", label: t("sidebar.close"), icon: "close" },
 ]);
 
@@ -69,6 +70,7 @@ const actions = computed<MenuItem<ServerAction>[]>(() => [
 function run(action: ServerAction): void {
   if (action === "connect") workspace.connect(server.id);
   else if (action === "disconnect") void workspace.disconnect(server.id);
+  else if (action === "switchToKey") void workspace.switchToKey(server.id);
   else if (action === "close") void workspace.closeTab(server.id);
   else servers.openForm("edit", server.id);
 }
