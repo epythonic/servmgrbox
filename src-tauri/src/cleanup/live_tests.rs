@@ -45,7 +45,8 @@ fn live_the_journal_keeps_its_last_records() {
         "journalctl -t sbx -t sbx-fill -n 1 -o cat --no-pager"
     )
     .contains("sbx-last"));
-    let before = sizes(&ServerCall::new(&live.store, &id)).unwrap();
+    let call = &ServerCall::new(&live.store, &id);
+    let before = sizes(call).unwrap();
     assert_eq!(before.gap, None);
     assert!(before.journal_bytes.unwrap() > 200_000_000, "{before:?}");
     assert_eq!(before.manager, "apt");
@@ -64,17 +65,14 @@ fn live_the_journal_keeps_its_last_records() {
         CleanupReason::NeedsRoot
     );
     assert_eq!(
-        reason(run(
-            &ServerCall::new(&live.store, &id),
-            &CleanupJob::Journal { keep_megabytes: 1 }
-        )),
+        reason(run(call, &CleanupJob::Journal { keep_megabytes: 1 })),
         CleanupReason::BadKeep
     );
 
     let CleanupOutcome::Measured {
         before_bytes,
         after_bytes,
-    } = run(&ServerCall::new(&live.store, &id), &job).unwrap()
+    } = run(call, &job).unwrap()
     else {
         panic!("the journal was not measured");
     };

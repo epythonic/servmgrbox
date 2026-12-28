@@ -76,12 +76,13 @@ fn live_layers_of_containers_are_not_disks() {
     let Some((live, id, _turn)) = docker_server() else {
         return;
     };
-    with_client(&ServerCall::new(&live.store, &id), |client, _| {
+    let call = &ServerCall::new(&live.store, &id);
+    with_client(call, |client, _| {
         client.exec_ok("docker run -d --name disk-test alpine:3 sleep 300")
     })
     .unwrap();
-    let found = list(&ServerCall::new(&live.store, &id)).unwrap();
-    let overview = crate::overview::overview(&ServerCall::new(&live.store, &id)).unwrap();
+    let found = list(call).unwrap();
+    let overview = crate::overview::overview(call).unwrap();
     for disks in [&found, &overview.disks] {
         assert_eq!(disks.iter().filter(|one| one.mount == "/").count(), 1);
         assert!(
@@ -92,7 +93,7 @@ fn live_layers_of_containers_are_not_disks() {
         );
         assert!(disks.iter().any(|one| one.mount == "/var/lib/docker"));
     }
-    let usage = container_usage(&ServerCall::new(&live.store, &id)).unwrap();
+    let usage = container_usage(call).unwrap();
     assert_eq!(usage.program, "docker");
     let containers = usage
         .kinds
@@ -101,10 +102,7 @@ fn live_layers_of_containers_are_not_disks() {
         .unwrap();
     assert_eq!(containers.active, Some(1));
     assert!(usage.kinds.iter().any(|one| one.name == "Images"));
-    with_client(&ServerCall::new(&live.store, &id), |client, _| {
-        client.exec_ok("docker rm -f disk-test")
-    })
-    .unwrap();
+    with_client(call, |client, _| client.exec_ok("docker rm -f disk-test")).unwrap();
 }
 
 /// Сервер без Docker и Podman отвечает отказом с причиной.

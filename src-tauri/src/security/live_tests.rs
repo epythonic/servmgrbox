@@ -37,7 +37,8 @@ fn sh(live: &Live, server: &str, command: &str) -> String {
 fn live_only_fixes_are_found_and_installed() {
     let (live, server, _turn) = systemd_server();
     sh(&live, &server, CLEAN);
-    let read = state(&ServerCall::new(&live.store, &server)).unwrap();
+    let call = &ServerCall::new(&live.store, &server);
+    let read = state(call).unwrap();
     assert_eq!(read.manager, Some(PackageManager::Apt));
     let updates = read.updates.unwrap();
     assert_eq!(updates.answer, SecurityAnswer::Known);
@@ -46,7 +47,7 @@ fn live_only_fixes_are_found_and_installed() {
     // pt-app и pt-lib; servmgrbox-demo мог остаться старым после других тестов.
     assert!(updates.others >= 2);
     assert!(updates.source_changed_at.is_some() && read.now.is_some());
-    let marked: Vec<String> = packages::state(&ServerCall::new(&live.store, &server))
+    let marked: Vec<String> = packages::state(call)
         .unwrap()
         .packages
         .into_iter()
@@ -60,18 +61,14 @@ fn live_only_fixes_are_found_and_installed() {
     assert_eq!(marked, ["pt-fix", "pt-only"]);
 
     let change = PackageChange::UpgradeSecurity;
-    let plan = packages::plan(&ServerCall::new(&live.store, &server), &change).unwrap();
+    let plan = packages::plan(call, &change).unwrap();
     assert!(plan.upgrades.iter().all(|one| one.security == Some(true)));
-    let outcome =
-        packages::change(&ServerCall::new(&live.store, &server), &change, &plan.lines).unwrap();
+    let outcome = packages::change(call, &change, &plan.lines).unwrap();
     assert!(
         matches!(outcome, PackageOutcome::Done { .. }),
         "{outcome:?}"
     );
-    let after = state(&ServerCall::new(&live.store, &server))
-        .unwrap()
-        .updates
-        .unwrap();
+    let after = state(call).unwrap().updates.unwrap();
     assert!(after.fixes.is_empty() && after.answer == SecurityAnswer::Known);
     assert!(after.others >= 2);
     assert_eq!(sh(&live, &server, "apt-mark showauto pt-only"), "pt-only");
@@ -181,16 +178,14 @@ fn live_without_root_nothing_changes_and_it_is_told() {
         return;
     };
     let plain = live.trusted_server_as(2228, "plain").id;
-    assert!(state(&ServerCall::new(&live.store, &plain))
-        .unwrap()
-        .auto_updates
-        .is_some());
-    let error = set_auto_updates(&ServerCall::new(&live.store, &plain), false).unwrap_err();
+    let call = &ServerCall::new(&live.store, &plain);
+    assert!(state(call).unwrap().auto_updates.is_some());
+    let error = set_auto_updates(call, false).unwrap_err();
     let refused = SecurityFailure::of(&error).unwrap();
     assert_eq!(refused.reason, SecurityReason::NeedsRoot);
     let path = "/etc/apt/apt.conf.d/20auto-upgrades";
     assert_eq!(sh(&live, &root, &format!("ls {path} 2>/dev/null")), "");
-    let read = outdated(&ServerCall::new(&live.store, &plain)).unwrap();
+    let read = outdated(call).unwrap();
     assert!(!read.complete);
     assert_eq!(read.gap.unwrap().reason, RightsGap::NeedsRoot);
 
@@ -215,14 +210,15 @@ fn live_alpine_does_not_tell_about_fixes() {
     let _turn = firewall_server_turn();
     let (live, _) = fw_server();
     let user = live.trusted_server_as(2224, "fwpass").id;
-    let read = state(&ServerCall::new(&live.store, &user)).unwrap();
+    let call = &ServerCall::new(&live.store, &user);
+    let read = state(call).unwrap();
     assert_eq!(read.updates.unwrap().answer, SecurityAnswer::Untold);
     assert!(read.auto_updates.is_none());
     // Root найден. Прочитано при этом не всё: контейнеру не дано право SYS_PTRACE, и
     // процессы соединения `fwpass` закрыты даже от root.
-    let read = outdated(&ServerCall::new(&live.store, &user)).unwrap();
+    let read = outdated(call).unwrap();
     assert!(read.gap.is_none() && !read.complete, "{read:?}");
-    let error = set_auto_updates(&ServerCall::new(&live.store, &user), true).unwrap_err();
+    let error = set_auto_updates(call, true).unwrap_err();
     assert_eq!(
         SecurityFailure::of(&error).unwrap().reason,
         SecurityReason::Unsupported

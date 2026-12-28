@@ -99,47 +99,50 @@ fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Версия 1: профили серверов, заметки, сохранённые команды и туннели.
+/// Таблицы версии 1: сервер и то, что принадлежит ему и уходит вместе с ним.
+/// Промежуточный сервер — исключение: без него сервер остаётся.
+const FIRST_TABLES: [(&str, &str); 4] = [
+    (
+        "servers",
+        "id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL,
+         host TEXT NOT NULL, username TEXT NOT NULL, port INTEGER NOT NULL,
+         auth_method TEXT NOT NULL, key_path TEXT,
+         group_name TEXT, tags_json TEXT NOT NULL DEFAULT '[]', favorite INTEGER NOT NULL DEFAULT 0,
+         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_connected_at TEXT,
+         jump_host_id TEXT REFERENCES servers (id) ON DELETE SET NULL",
+    ),
+    (
+        "server_notes",
+        "server_id TEXT NOT NULL PRIMARY KEY REFERENCES servers (id) ON DELETE CASCADE,
+         notes TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL",
+    ),
+    (
+        // Команда без сервера годится для любого.
+        "saved_commands",
+        "id TEXT NOT NULL PRIMARY KEY,
+         server_id TEXT REFERENCES servers (id) ON DELETE CASCADE,
+         name TEXT NOT NULL, command TEXT NOT NULL",
+    ),
+    (
+        "tunnels",
+        "id TEXT NOT NULL PRIMARY KEY,
+         server_id TEXT NOT NULL REFERENCES servers (id) ON DELETE CASCADE,
+         name TEXT NOT NULL, kind TEXT NOT NULL,
+         bind_host TEXT NOT NULL, bind_port INTEGER NOT NULL,
+         target_host TEXT NOT NULL, target_port INTEGER NOT NULL",
+    ),
+];
+
+/// Версия 1: серверы, заметки о них, сохранённые команды и туннели. Таблицу,
+/// которая уже есть, не трогает.
 fn create_profiles(transaction: &Transaction) -> rusqlite::Result<()> {
-    transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS servers (
-            id TEXT PRIMARY KEY NOT NULL,
-            name TEXT NOT NULL,
-            host TEXT NOT NULL,
-            username TEXT NOT NULL,
-            port INTEGER NOT NULL,
-            auth_method TEXT NOT NULL,
-            key_path TEXT,
-            group_name TEXT,
-            tags_json TEXT NOT NULL DEFAULT '[]',
-            favorite INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            last_connected_at TEXT,
-            jump_host_id TEXT REFERENCES servers(id) ON DELETE SET NULL
-         );
-         CREATE TABLE IF NOT EXISTS server_notes (
-            server_id TEXT PRIMARY KEY NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-            notes TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS saved_commands (
-            id TEXT PRIMARY KEY NOT NULL,
-            server_id TEXT REFERENCES servers(id) ON DELETE CASCADE,
-            name TEXT NOT NULL,
-            command TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS tunnels (
-            id TEXT PRIMARY KEY NOT NULL,
-            server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-            name TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            bind_host TEXT NOT NULL,
-            bind_port INTEGER NOT NULL,
-            target_host TEXT NOT NULL,
-            target_port INTEGER NOT NULL
-         );",
-    )
+    for (table, columns) in FIRST_TABLES {
+        transaction.execute(
+            &format!("CREATE TABLE IF NOT EXISTS {table} ({columns})"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// Версия 2: открытые вкладки и настройки приложения.
@@ -313,6 +316,90 @@ mod tests {
             assert_eq!(version(&connection).unwrap(), STEPS.len());
             assert_eq!(count(&connection, "SELECT COUNT(*) FROM schema_version"), 1);
         }
+    }
+
+    /// Столбцы таблицы по порядку: имя, тип, ключ, обязательность, значение по
+    /// умолчанию и куда ссылается.
+    fn columns(connection: &Connection, table: &str) -> Vec<String> {
+        connection
+            .prepare(
+                "SELECT c.name || ' ' || c.type || iif(c.pk, ' key', '')
+                     || iif(c.\"notnull\", ' required', '')
+                     || coalesce(' = ' || c.dflt_value, '')
+                     || coalesce(' -> ' || f.\"table\" || '.' || f.\"to\" || ' ' || f.on_delete, '')
+                 FROM pragma_table_info(?1) c
+                 LEFT JOIN pragma_foreign_key_list(?1) f ON f.\"from\" = c.name
+                 ORDER BY c.cid",
+            )
+            .unwrap()
+            .query_map([table], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Первая версия схемы выпущена: базы с ней уже есть, и новая база обязана быть
+    /// такой же до столбца.
+    #[test]
+    fn the_first_version_never_changes() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        run(&mut connection, &STEPS[..1]).unwrap();
+        let expected: [(&str, &[&str]); 4] = [
+            (
+                "servers",
+                &[
+                    "id TEXT key required",
+                    "name TEXT required",
+                    "host TEXT required",
+                    "username TEXT required",
+                    "port INTEGER required",
+                    "auth_method TEXT required",
+                    "key_path TEXT",
+                    "group_name TEXT",
+                    "tags_json TEXT required = '[]'",
+                    "favorite INTEGER required = 0",
+                    "created_at TEXT required",
+                    "updated_at TEXT required",
+                    "last_connected_at TEXT",
+                    "jump_host_id TEXT -> servers.id SET NULL",
+                ],
+            ),
+            (
+                "server_notes",
+                &[
+                    "server_id TEXT key required -> servers.id CASCADE",
+                    "notes TEXT required = ''",
+                    "updated_at TEXT required",
+                ],
+            ),
+            (
+                "saved_commands",
+                &[
+                    "id TEXT key required",
+                    "server_id TEXT -> servers.id CASCADE",
+                    "name TEXT required",
+                    "command TEXT required",
+                ],
+            ),
+            (
+                "tunnels",
+                &[
+                    "id TEXT key required",
+                    "server_id TEXT required -> servers.id CASCADE",
+                    "name TEXT required",
+                    "kind TEXT required",
+                    "bind_host TEXT required",
+                    "bind_port INTEGER required",
+                    "target_host TEXT required",
+                    "target_port INTEGER required",
+                ],
+            ),
+        ];
+        for (table, columns_of) in expected {
+            assert_eq!(columns(&connection, table), columns_of, "{table}");
+        }
+        let others = "SELECT COUNT(*) FROM sqlite_schema WHERE sql IS NOT NULL";
+        assert_eq!(count(&connection, others), 5, "the four and schema_version");
     }
 
     /// База первого выпуска сохраняет данные и получает недостающий столбец.

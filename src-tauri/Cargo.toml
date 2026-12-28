@@ -12,7 +12,7 @@ name = "servmgrbox_lib"
 
 [dependencies]
 # Окно и то, что оно просит у системы
-tauri = "2"
+tauri = { version = "2", features = [] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
 dirs = "6"
@@ -47,11 +47,16 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager"] }
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
 ring = "0.17"
 tauri = { version = "2", features = ["test"] }
+
+# Пределы clippy по умолчанию: 100 строк и сложность 25 на функцию.
+[lints.clippy]
+cognitive_complexity = "warn"
+too_many_lines = "warn"
 
 # Установщик скачивают, а на скорость влияет сеть: важнее размер.
 [profile.release]

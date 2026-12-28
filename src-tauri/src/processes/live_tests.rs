@@ -210,25 +210,21 @@ fn live_a_deaf_process_is_told_to_be_running() {
 #[ignore = "needs the SSH test servers"]
 fn live_a_service_process_names_its_unit() {
     let (live, id, _turn) = systemd_server();
-    let list = list(&ServerCall::new(&live.store, &id), false).unwrap();
+    let call = &ServerCall::new(&live.store, &id);
+    let list = list(call, false).unwrap();
     let journal = list
         .processes
         .iter()
         .find(|one| one.name == "systemd-journald")
         .expect("the name is not cut");
-    let details = read(
-        &ServerCall::new(&live.store, &id),
-        journal.pid,
-        journal.started_ticks,
-    )
-    .unwrap();
+    let details = read(call, journal.pid, journal.started_ticks).unwrap();
     let unit = details.unit.unwrap();
     assert_eq!(
         (unit.name.as_str(), unit.user),
         ("systemd-journald.service", false)
     );
     assert!(details.command.unwrap().contains("systemd-journald"));
-    let gone = read(&ServerCall::new(&live.store, &id), journal.pid, 1).unwrap_err();
+    let gone = read(call, journal.pid, 1).unwrap_err();
     assert_eq!(reason(&gone), ProcessReason::Gone);
 }
 
@@ -246,7 +242,8 @@ fn live_ending_the_own_connection_is_not_called_a_refusal() {
         "password": "servmgrbox123", "sudoPassword": "servmgrbox123",
     }));
     let id = crate::storage::tests::save(&live.store, &draft).id;
-    let before = list(&ServerCall::new(&live.store, &id), false).unwrap();
+    let call = &ServerCall::new(&live.store, &id);
+    let before = list(call, false).unwrap();
     let guard = before
         .processes
         .iter()
@@ -256,9 +253,9 @@ fn live_ending_the_own_connection_is_not_called_a_refusal() {
         pid: guard.pid,
         started_ticks: guard.started_ticks,
     };
-    let error = signal(&ServerCall::new(&live.store, &id), target, false, true).unwrap_err();
+    let error = signal(call, target, false, true).unwrap_err();
     assert_eq!(ProcessFailure::of(&error), None, "{error}");
-    let after = list(&ServerCall::new(&live.store, &id), false).unwrap();
+    let after = list(call, false).unwrap();
     assert!(after
         .processes
         .iter()

@@ -225,7 +225,8 @@ fn live_a_visit_leaves_nothing_behind() {
     );
     let behind = server_on(&live, VISITED, "servmgrbox123", Some(&gate.id));
     let began = Instant::now();
-    let outcome = visit::visit(&ServerCall::new(&live.store, &behind), false).unwrap();
+    let call = &ServerCall::new(&live.store, &behind);
+    let outcome = visit::visit(call, false).unwrap();
     eprintln!("a visit through a gate took {:?}", began.elapsed());
     let VisitOutcome::Read { records } = &outcome else {
         panic!("{outcome:?}");
@@ -245,9 +246,9 @@ fn live_a_visit_leaves_nothing_behind() {
         .unwrap();
     assert_eq!(left.split_whitespace().collect::<Vec<_>>(), ["0", "1"]);
 
-    let connected = crate::overview::connect(&ServerCall::new(&live.store, &behind));
+    let connected = crate::overview::connect(call);
     assert!(connected.is_ok(), "{:?}", connected.err());
-    let outcome = visit::visit(&ServerCall::new(&live.store, &behind), false).unwrap();
+    let outcome = visit::visit(call, false).unwrap();
     assert!(matches!(outcome, VisitOutcome::Read { records } if records.len() == PARTS.len()));
     let server = live.store.get_server(&behind).unwrap();
     assert!(ssh::visit::is_open(&server));
@@ -264,7 +265,7 @@ fn live_a_visit_leaves_nothing_behind() {
     );
     std::thread::sleep(Duration::from_millis(800));
     assert!(ssh::visit::is_open(&server), "the cache does not know yet");
-    let outcome = visit::visit(&ServerCall::new(&live.store, &behind), true).unwrap();
+    let outcome = visit::visit(call, true).unwrap();
     assert_eq!(outcome, VisitOutcome::Disconnected);
     assert!(!ssh::visit::is_open(&server));
     let logins = root

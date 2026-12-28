@@ -888,14 +888,9 @@ mod live_tests {
                  && systemctl start zz-many@a.service zz-many@b.service; systemctl start zz-fell.service 2>/dev/null; true",
             )
             .unwrap();
-        let act = |name: &str, action| {
-            run_service_action(&ServerCall::new(&live.store, &id), name, action, false)
-        };
-        let listed = |keep: &[String]| {
-            list_services(&ServerCall::new(&live.store, &id), keep)
-                .unwrap()
-                .units
-        };
+        let call = &ServerCall::new(&live.store, &id);
+        let act = |name: &str, action| run_service_action(call, name, action, false);
+        let listed = |keep: &[String]| list_services(call, keep).unwrap().units;
         let find = |units: &[ServiceUnit], name: &str| {
             units.iter().find(|unit| unit.name == name).cloned()
         };
@@ -908,10 +903,7 @@ mod live_tests {
         );
         let brief = "zz-brief.service";
         assert_eq!(
-            read_service(&ServerCall::new(&live.store, &id), brief, true)
-                .unwrap()
-                .unit
-                .autostart,
+            read_service(call, brief, true).unwrap().unit.autostart,
             Some(Autostart::Runtime)
         );
         assert_eq!(
@@ -926,7 +918,7 @@ mod live_tests {
             ("zz-many@b.service", Autostart::Disabled),
         ] {
             assert_eq!(find(&units, name).unwrap().autostart, Some(state), "{name}");
-            let details = read_service(&ServerCall::new(&live.store, &id), name, true).unwrap();
+            let details = read_service(call, name, true).unwrap();
             assert_eq!(details.unit.autostart, Some(state), "{name}");
         }
         assert!(find(&units, "zz-many@.service").is_none());
@@ -944,11 +936,7 @@ mod live_tests {
         );
         assert!(find(&units, "zz-nowhere@x.service").is_none());
         assert_eq!(
-            reason(list_services(
-                &ServerCall::new(&live.store, &id),
-                &["-p.service".to_string()]
-            ))
-            .reason,
+            reason(list_services(call, &["-p.service".to_string()])).reason,
             ServiceReason::InvalidName
         );
 
@@ -969,10 +957,7 @@ mod live_tests {
         let error = refused.unwrap_err();
         assert_eq!(ServiceFailure::of(&error), None, "{error}");
         assert_eq!(
-            read_service(&ServerCall::new(&live.store, &id), brief, true)
-                .unwrap()
-                .unit
-                .active,
+            read_service(call, brief, true).unwrap().unit.active,
             ActiveState::Inactive
         );
 
@@ -980,8 +965,7 @@ mod live_tests {
         client
             .exec_ok("rm /etc/systemd/system/zz-fell.service && systemctl daemon-reload")
             .unwrap();
-        let left =
-            read_service(&ServerCall::new(&live.store, &id), "zz-fell.service", true).unwrap();
+        let left = read_service(call, "zz-fell.service", true).unwrap();
         assert_eq!(
             (left.unit.load, left.unit.active),
             (LoadState::NotFound, ActiveState::Failed)
@@ -999,16 +983,10 @@ mod live_tests {
     fn live_the_access_service_keeps_running_with_broken_settings() {
         let (live, id, _turn) = systemd_server();
         let broken = "/etc/ssh/sshd_config.d/zz-broken.conf";
-        let sh = |command: &str| {
-            with_client(&ServerCall::new(&live.store, &id), |client, _| {
-                client.exec_ok(command)
-            })
-            .unwrap()
-        };
-        let act = |name: &str, action| {
-            run_service_action(&ServerCall::new(&live.store, &id), name, action, true)
-        };
-        let before = read_service(&ServerCall::new(&live.store, &id), "ssh.service", true).unwrap();
+        let call = &ServerCall::new(&live.store, &id);
+        let sh = |command: &str| with_client(call, |client, _| client.exec_ok(command)).unwrap();
+        let act = |name: &str, action| run_service_action(call, name, action, true);
+        let before = read_service(call, "ssh.service", true).unwrap();
         sh(&format!("echo 'Nonsense yes' > {broken}"));
         let refused = [ServiceAction::Restart, ServiceAction::Reload]
             .map(|action| act("ssh.service", action));
@@ -1021,7 +999,7 @@ mod live_tests {
         }
         assert_eq!(other.unwrap().unit.active, ActiveState::Active);
         crate::ssh::disconnect_server(&id);
-        let after = read_service(&ServerCall::new(&live.store, &id), "ssh.service", true).unwrap();
+        let after = read_service(call, "ssh.service", true).unwrap();
         assert_eq!(after.main_pid, before.main_pid);
         let restarted = act("ssh.service", ServiceAction::Restart).unwrap();
         assert!(restarted.main_pid.is_some() && restarted.main_pid != before.main_pid);

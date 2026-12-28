@@ -249,130 +249,176 @@ fn whose(line: &str) -> Option<(String, Vec<&str>)> {
     Some((key.join(" "), rest.to_vec()))
 }
 
-/// Собирает открытые порты и соединения из ответа скриптов.
-fn list(output: &str, mark: &str) -> SocketList {
-    let parts = sections(output, mark);
-    let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
-    let big_endian = lines("order") == ["big"];
+/// Ответ скрипта по частям, из которых собираются порты.
+struct Answer<'a> {
+    parts: HashMap<&'a str, Vec<&'a str>>,
+    big_endian: bool,
+    users: HashMap<u32, &'a str>,
+    /// Сокет → его группа процессов и отметка «только IPv6».
+    units: HashMap<&'a str, (&'a str, &'a str)>,
+    proxies: Vec<Proxy>,
+}
 
-    let users: HashMap<u32, &str> = lines("users")
-        .iter()
-        .filter_map(|line| {
+impl<'a> Answer<'a> {
+    /// Делит ответ на части и читает справочники: пользователей, единицы systemd и
+    /// `docker-proxy`.
+    fn new(output: &'a str, mark: &str) -> Self {
+        let parts = sections(output, mark);
+        let lines = |name: &str| parts.get(name).map(Vec::as_slice).unwrap_or_default();
+        let user = |line: &&'a str| {
             let (id, name) = line.split_once(' ')?;
             Some((id.parse().ok()?, name))
-        })
-        .collect();
-    let units: HashMap<&str, (&str, &str)> = lines("units")
-        .iter()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split(' ').collect();
-            let &[socket, group, only] = fields.as_slice() else {
-                return None;
-            };
-            Some((socket, (group, only)))
-        })
-        .collect();
-    let proxies: Vec<Proxy> = lines("proxies")
-        .iter()
-        .filter_map(|line| proxy(line))
-        .collect();
-    let mut totals: HashMap<String, SocketCount> = lines("totals")
-        .iter()
-        .filter_map(|line| {
-            let (key, rest) = whose(line)?;
-            Some((key, count(&rest)?))
-        })
-        .collect();
-    let mut peers: HashMap<String, Vec<Peer>> = HashMap::new();
-    for line in lines("peers") {
-        let word = line.split(' ').next().unwrap_or_default();
-        if let (Some((key, rest)), Some(protocol)) = (whose(line), protocol(word)) {
-            if let Some(peer) = peer(protocol, &rest, big_endian) {
-                peers.entry(key).or_default().push(peer);
-            }
+        };
+        let unit = |line: &&'a str| {
+            let mut fields = line.split(' ');
+            let found = (fields.next()?, (fields.next()?, fields.next()?));
+            fields.next().is_none().then_some(found)
+        };
+        Self {
+            big_endian: lines("order") == ["big"],
+            users: lines("users").iter().filter_map(user).collect(),
+            units: lines("units").iter().filter_map(unit).collect(),
+            proxies: lines("proxies")
+                .iter()
+                .filter_map(|line| proxy(line))
+                .collect(),
+            parts,
         }
     }
 
-    let mut listeners: Vec<Listener> = Vec::new();
-    for line in lines("listeners") {
+    /// Строки части; пусто, если её нет.
+    fn lines(&self, name: &str) -> &[&'a str] {
+        self.parts.get(name).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// Соединения каждого порта и исходящие, по словам о том, чьи они.
+    fn totals(&self) -> HashMap<String, SocketCount> {
+        let total = |line: &&str| {
+            let (key, rest) = whose(line)?;
+            Some((key, count(&rest)?))
+        };
+        self.lines("totals").iter().filter_map(total).collect()
+    }
+
+    /// Удалённые адреса по тем же словам.
+    fn peers(&self) -> HashMap<String, Vec<Peer>> {
+        let mut peers: HashMap<String, Vec<Peer>> = HashMap::new();
+        for line in self.lines("peers") {
+            let word = line.split(' ').next().unwrap_or_default();
+            let (Some((key, rest)), Some(protocol)) = (whose(line), protocol(word)) else {
+                continue;
+            };
+            if let Some(peer) = peer(protocol, &rest, self.big_endian) {
+                peers.entry(key).or_default().push(peer);
+            }
+        }
+        peers
+    }
+
+    /// Открытый порт из строки части `listeners` и слова о том, чьи его соединения;
+    /// самих соединений в нём ещё нет.
+    fn listener(&self, line: &str) -> Option<(String, Listener)> {
         let fields: Vec<&str> = line.split(' ').collect();
-        let &[word, _, hex_address, hex_port, owner, socket] = fields.as_slice() else {
-            continue;
+        let &[word, _, address, hex_port, owner, socket] = fields.as_slice() else {
+            return None;
         };
-        let (Some(protocol), Some(ip), Some(number), Ok(owner)) = (
-            protocol(word),
-            kernel_address(hex_address, big_endian),
-            port(hex_port),
-            owner.parse(),
-        ) else {
-            continue;
-        };
-        let key = fields[..4].join(" ");
-        let (group, only) = units.get(socket).copied().unwrap_or(("-", "-"));
-        let container = proxies
-            .iter()
-            .find(|proxy| proxy.protocol == protocol && proxy.address == ip && proxy.port == number)
-            .map(|proxy| SocketContainer {
-                engine: ContainerEngine::Docker,
-                id: None,
-                address: proxy.container_address.clone(),
-                port: proxy.container_port,
-            })
-            .or_else(|| in_container(group));
-        listeners.push(Listener {
+        let protocol = protocol(word)?;
+        let ip = kernel_address(address, self.big_endian)?;
+        let port = port(hex_port)?;
+        let owner = owner.parse().ok()?;
+        let (group, only) = self.units.get(socket).copied().unwrap_or(("-", "-"));
+        let listener = Listener {
             protocol,
             address: ip.to_string(),
-            port: number,
+            port,
             scope: scope(ip),
             also_ipv4: match only {
                 "0" => Some(true),
                 "1" => Some(false),
-                // Ответ для `::` уточняется ниже: нужны остальные порты.
+                // Ответ для `::` уточняет `settle_ipv4`: нужны остальные порты.
                 _ if ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) => None,
                 _ => Some(false),
             },
             socket: socket.to_string(),
             owner: SocketOwner {
                 id: owner,
-                name: users.get(&owner).map(ToString::to_string),
+                name: self.users.get(&owner).map(ToString::to_string),
             },
             unit: unit_of(group),
-            container,
-            // На одном адресе может ждать несколько сокетов, и чьё соединение, ядро
-            // не говорит. Оно считается один раз, у первого.
-            total: totals.remove(&key).unwrap_or_default(),
-            peers: peers.remove(&key).unwrap_or_default(),
-        });
+            container: self
+                .proxied(protocol, ip, port)
+                .or_else(|| in_container(group)),
+            total: SocketCount::default(),
+            peers: Vec::new(),
+        };
+        Some((fields[..4].join(" "), listener))
     }
-    // Тот же порт на 0.0.0.0 занят отдельно: значит, `::` его не принимает.
+
+    /// Контейнер, порт которого держит `docker-proxy`.
+    fn proxied(&self, protocol: SocketProtocol, ip: IpAddr, port: u16) -> Option<SocketContainer> {
+        let proxy = self.proxies.iter().find(|proxy| {
+            proxy.protocol == protocol && proxy.address == ip && proxy.port == port
+        })?;
+        Some(SocketContainer {
+            engine: ContainerEngine::Docker,
+            id: None,
+            address: proxy.container_address.clone(),
+            port: proxy.container_port,
+        })
+    }
+}
+
+/// Уточняет, принимает ли порт на `::` и IPv4: тот же порт на 0.0.0.0 занят
+/// отдельно — значит, нет.
+fn settle_ipv4(listeners: &mut [Listener]) {
     let on_ipv4: Vec<(SocketProtocol, u16)> = listeners
         .iter()
         .filter(|listener| listener.address == "0.0.0.0")
         .map(|listener| (listener.protocol, listener.port))
         .collect();
-    for listener in &mut listeners {
+    for listener in listeners {
         if listener.also_ipv4.is_none() && on_ipv4.contains(&(listener.protocol, listener.port)) {
             listener.also_ipv4 = Some(false);
         }
     }
+}
+
+/// Собирает открытые порты и соединения из ответа скриптов.
+fn list(output: &str, mark: &str) -> SocketList {
+    let answer = Answer::new(output, mark);
+    let mut totals = answer.totals();
+    let mut peers = answer.peers();
+    let mut listeners = Vec::new();
+    for line in answer.lines("listeners") {
+        let Some((key, mut listener)) = answer.listener(line) else {
+            continue;
+        };
+        // На одном адресе может ждать несколько сокетов, и чьё соединение, ядро
+        // не говорит. Оно считается один раз, у первого.
+        listener.total = totals.remove(&key).unwrap_or_default();
+        listener.peers = peers.remove(&key).unwrap_or_default();
+        listeners.push(listener);
+    }
+    settle_ipv4(&mut listeners);
     listeners.sort_by(|one, other| {
         (one.port, one.protocol, &one.address).cmp(&(other.port, other.protocol, &other.address))
     });
 
-    let mut outgoing: Vec<Peer> = Vec::new();
-    for key in ["tcp out - -", "udp out - -"] {
-        outgoing.extend(peers.remove(key).unwrap_or_default());
-    }
+    let mut outgoing: Vec<Peer> = ["tcp out - -", "udp out - -"]
+        .into_iter()
+        .flat_map(|key| peers.remove(key).unwrap_or_default())
+        .collect();
     outgoing.sort_by_key(|peer| std::cmp::Reverse(peer.count));
 
     SocketList {
         listeners,
         outgoing,
         outgoing_total: totals.remove("all out - -").unwrap_or_default(),
-        programs: programs(lines("owners")),
-        all_programs: lines("user") == ["0"],
+        programs: programs(answer.lines("owners")),
+        all_programs: answer.lines("user") == ["0"],
         // Четвёртое слово SSH_CONNECTION — порт, принявший соединение.
-        ssh_port: lines("connection")
+        ssh_port: answer
+            .lines("connection")
             .first()
             .and_then(|line| line.split_whitespace().nth(3)?.parse().ok()),
     }

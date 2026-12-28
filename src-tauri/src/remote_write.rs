@@ -172,6 +172,9 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Сколько читается с сервера за один раз; между чтениями проверяется отмена.
+const PORTION: usize = 128 * 1024;
+
 /// Читает файл с сервера целиком. Файл больше `limit` байт отклоняется, а не
 /// обрезается: обрезанное содержимое нельзя ни править, ни сверять.
 pub(crate) fn read_remote_bytes(
@@ -183,22 +186,17 @@ pub(crate) fn read_remote_bytes(
     let mut file = sftp
         .open(path)
         .map_err(|error| format!("Could not open {path}: {error}"))?;
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 128 * 1024];
-    loop {
+    let mut content = Vec::new();
+    let mut portion = vec![0; PORTION];
+    while content.len() <= limit {
         cancellation.check()?;
-        let size = file
-            .read(&mut buffer)
-            .map_err(|error| format!("Could not read {path}: {error}"))?;
-        if size == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buffer[..size]);
-        if bytes.len() > limit {
-            return Err(format!("{} is larger than {} MB", path, limit / (1024 * 1024)).into());
+        match file.read(&mut portion) {
+            Ok(0) => return Ok(content),
+            Ok(size) => content.extend_from_slice(&portion[..size]),
+            Err(error) => return Err(format!("Could not read {path}: {error}").into()),
         }
     }
-    Ok(bytes)
+    Err(format!("{path} is larger than {} MB", limit / (1024 * 1024)).into())
 }
 
 /// Имя закрытого каталога для загрузки. Случайная часть не даёт двум
@@ -212,6 +210,65 @@ fn staging_dir_name() -> String {
 fn discard_staging(remote: &mut dyn Remote, dir: &ServerPath) {
     remote.remove(&dir.join(UPLOAD_NAME));
     remote.remove_dir(dir);
+}
+
+/// Создаёт каталог, закрытый от других пользователей. Файловая система, которая
+/// закрыть его не даёт (vfat, CIFS), — отказ: держать в нём загрузку нельзя.
+fn make_private_dir(remote: &mut dyn Remote, dir: &ServerPath) -> Result<(), AppError> {
+    remote.create_private_dir(dir)?;
+    if remote.is_private_dir(dir) {
+        return Ok(());
+    }
+    remote.remove_dir(dir);
+    Err(format!("A private upload directory cannot be made at {dir}").into())
+}
+
+/// Создаёт каталог для загрузки и говорит скрипту, как ставить файл на место.
+///
+/// Обычно каталог лежит рядом с файлом `real`. Если туда нельзя писать или каталог
+/// не закрыть, загрузка кладётся в домашний, а файл пишется на месте. Не вышло и
+/// там — возвращается первая причина: она о том файле, который меняли.
+fn make_staging(
+    remote: &mut dyn Remote,
+    real: &ServerPath,
+) -> Result<(ServerPath, &'static str), AppError> {
+    let beside = real.with_file_name(staging_dir_name());
+    let Err(beside_error) = make_private_dir(remote, &beside) else {
+        return Ok((beside, "auto"));
+    };
+    let elsewhere = remote.home()?.join(staging_dir_name());
+    match make_private_dir(remote, &elsewhere) {
+        Ok(()) => Ok((elsewhere, "inplace")),
+        Err(_) => Err(beside_error),
+    }
+}
+
+/// Загружает содержимое в каталог `dir` и возвращает, по чему его сверить. Файл
+/// закрыт до возврата; при ошибке каталог убирает вызывающий.
+fn upload(
+    remote: &mut dyn Remote,
+    dir: &ServerPath,
+    fill: &mut dyn FnMut(&mut dyn Write) -> Result<Verify, AppError>,
+) -> Result<Verify, AppError> {
+    let mut writer = remote.create_private(&dir.join(UPLOAD_NAME))?;
+    let verify = fill(writer.as_mut())?;
+    writer
+        .flush()
+        .map_err(|error| format!("Could not finish the upload: {error}"))?;
+    drop(writer);
+    remote.check_cancelled()?;
+    Ok(verify)
+}
+
+/// Права на случай, если файла нет, в виде для скрипта. Новый файл создаёт тот же
+/// скрипт: выставлять права и переименовывать по пути через SFTP нельзя, потому что
+/// владелец каталога мог бы подставить вместо загрузки ссылку.
+fn rights_of(remote: &mut dyn Remote, new_file_mode: NewFileMode) -> Result<String, AppError> {
+    let rights = match new_file_mode {
+        NewFileMode::Private => 0o600,
+        NewFileMode::Umask => 0o666 & !remote.umask()?,
+    };
+    Ok(format!("{rights:o}"))
 }
 
 /// Загружает новое содержимое через `fill` и ставит его на место `target`.
@@ -256,67 +313,11 @@ pub(crate) fn replace_file(
         target.clone()
     };
 
-    let beside = real.with_file_name(staging_dir_name());
-    let created_beside = remote.create_private_dir(&beside).and_then(|()| {
-        if remote.is_private_dir(&beside) {
-            Ok(())
-        } else {
-            // Файловая система не даёт закрыть каталог от других (vfat,
-            // CIFS): держать в нём загрузку нельзя.
-            remote.remove_dir(&beside);
-            Err(format!("A private upload directory cannot be made next to {}", real).into())
-        }
-    });
-    let (dir, mode) = match created_beside {
-        Ok(()) => (beside, "auto"),
-        Err(beside_error) => {
-            // Рядом с файлом загрузку положить нельзя: каталог недоступен для
-            // записи или его нельзя закрыть. Тогда она кладётся в домашний
-            // каталог, а целевой файл пишется на месте.
-            let elsewhere = remote.home()?.join(staging_dir_name());
-            match remote.create_private_dir(&elsewhere) {
-                Ok(()) if remote.is_private_dir(&elsewhere) => (elsewhere, "inplace"),
-                Ok(()) => {
-                    remote.remove_dir(&elsewhere);
-                    return Err(beside_error);
-                }
-                Err(_) => return Err(beside_error),
-            }
-        }
-    };
-    let staging = dir.join(UPLOAD_NAME);
-    let mut writer = match remote.create_private(&staging) {
-        Ok(writer) => writer,
-        Err(error) => {
-            remote.remove_dir(&dir);
-            return Err(error);
-        }
-    };
-
-    let filled = fill(writer.as_mut()).and_then(|verify| {
-        writer
-            .flush()
-            .map_err(|error| format!("Could not finish the upload: {error}"))?;
-        Ok(verify)
-    });
-    drop(writer);
-    let verify = match filled.and_then(|verify| remote.check_cancelled().map(|()| verify)) {
-        Ok(verify) => verify,
-        Err(error) => {
-            discard_staging(remote, &dir);
-            return Err(error);
-        }
-    };
-
-    // Права на случай, если файла нет. Новый файл создаёт тот же скрипт:
-    // выставлять права и переименовывать по пути через SFTP нельзя, потому
-    // что владелец каталога мог бы подставить вместо загрузки ссылку.
-    let rights = match new_file_mode {
-        NewFileMode::Private => Ok(0o600),
-        NewFileMode::Umask => remote.umask().map(|umask| 0o666 & !umask),
-    };
-    let rights = match rights {
-        Ok(rights) => format!("{rights:o}"),
+    let (dir, mode) = make_staging(remote, &real)?;
+    let prepared = upload(remote, &dir, fill)
+        .and_then(|verify| Ok((verify, rights_of(remote, new_file_mode)?)));
+    let (verify, rights) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
             discard_staging(remote, &dir);
             return Err(error);

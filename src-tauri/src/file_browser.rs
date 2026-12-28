@@ -1178,10 +1178,10 @@ mod live_tests {
         let live = Live::new();
         let id = live.trusted_server(2221).id;
         let at = |name: &str| format!("{dir}/{name}");
-        let file = |name: &str| create_file(&ServerCall::new(&live.store, &id), &at(name));
-        let make = |name: &str| create_folder(&ServerCall::new(&live.store, &id), &at(name));
-        let rename =
-            |name: &str, to: &str| rename_path(&ServerCall::new(&live.store, &id), &at(name), to);
+        let call = &ServerCall::new(&live.store, &id);
+        let file = |name: &str| create_file(call, &at(name));
+        let make = |name: &str| create_folder(call, &at(name));
+        let rename = |name: &str, to: &str| rename_path(call, &at(name), to);
 
         for name in ["taken", "real", "link", "broken"] {
             assert_eq!(reason(file(name)), FileReason::Exists, "file {name}");
@@ -1274,11 +1274,9 @@ mod live_tests {
         let paths = |names: &[&str]| -> Vec<String> {
             names.iter().map(|name| format!("{dir}/{name}")).collect()
         };
-        let outcome = delete_paths(
-            &ServerCall::new(&live.store, &user),
-            &paths(&["open/a", "open/tree", "locked/c", "open/d"]),
-        )
-        .unwrap();
+        let call = &ServerCall::new(&live.store, &user);
+        let outcome =
+            delete_paths(call, &paths(&["open/a", "open/tree", "locked/c", "open/d"])).unwrap();
         assert_eq!((outcome.done, outcome.total), (2, 4));
         let stopped = outcome.stopped.unwrap();
         assert_eq!(stopped.reason, FileReason::PermissionDenied);
@@ -1292,23 +1290,14 @@ mod live_tests {
             format!("{dir}/locked: c  {dir}/open: b d")
         );
 
-        let whole = delete_paths(
-            &ServerCall::new(&live.store, &user),
-            &paths(&["open/b", "open/d"]),
-        )
-        .unwrap();
+        let whole = delete_paths(call, &paths(&["open/b", "open/d"])).unwrap();
         assert_eq!((whole.done, whole.stopped), (2, None));
-        let gone =
-            delete_paths(&ServerCall::new(&live.store, &user), &paths(&["open/gone"])).unwrap();
+        let gone = delete_paths(call, &paths(&["open/gone"])).unwrap();
         assert_eq!(
             gone.stopped.map(|failure| failure.reason),
             Some(FileReason::NotFound)
         );
-        assert!(delete_paths(
-            &ServerCall::new(&live.store, &user),
-            &[format!("{dir}/open"), "/".to_string()]
-        )
-        .is_err());
+        assert!(delete_paths(call, &[format!("{dir}/open"), "/".to_string()]).is_err());
         assert_eq!(
             sh(&mut client, &format!("test -d '{dir}/open' && echo there")),
             "there"

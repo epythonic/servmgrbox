@@ -183,6 +183,7 @@ fn on_both(test: impl Fn(&Stand) + Sync) {
 fn live_packages_are_found_installed_upgraded_and_removed() {
     on_both(|stand| {
         let store = &stand.live.store;
+        let call = &ServerCall::new(store, &stand.user);
         let state = stand.state();
         assert_eq!(state.manager, stand.manager);
         assert!(state.upgrades_known, "{}", state.detail);
@@ -193,16 +194,13 @@ fn live_packages_are_found_installed_upgraded_and_removed() {
         assert!(app.upgrade.as_ref().unwrap().version.starts_with("2.0"));
         assert!(find("pt-held").held);
 
-        let found = search(&ServerCall::new(store, &stand.user), "PT-c++").unwrap();
+        let found = search(call, "PT-c++").unwrap();
         assert_eq!(found.packages[0].name, "pt-c++");
         assert!(!found.more);
-        let read = details(&ServerCall::new(store, &stand.user), "pt-lib").unwrap();
+        let read = details(call, "pt-lib").unwrap();
         assert!(read.version.starts_with("2.0") || read.version.starts_with("1.0"));
         assert_eq!(read.homepage.as_deref(), Some("https://example.com/pt-lib"));
-        assert_eq!(
-            refusal(details(&ServerCall::new(store, &stand.user), "no-such")).0,
-            PackageReason::NotFound
-        );
+        assert_eq!(refusal(details(call, "no-such")).0, PackageReason::NotFound);
 
         assert!(is_done(&stand.agree(&install("pt-c++")).unwrap()));
         assert_eq!(stand.version("pt-c++").as_deref(), Some("1.0"));
@@ -224,7 +222,7 @@ fn live_packages_are_found_installed_upgraded_and_removed() {
 
         assert!(is_done(&stand.agree(&remove("pt-app")).unwrap()));
         assert_eq!(stand.version("pt-app"), None);
-        let refresh = refresh(&ServerCall::new(store, &stand.user)).unwrap();
+        let refresh = refresh(call).unwrap();
         assert!(refresh.complete, "{}", refresh.detail);
     });
 }

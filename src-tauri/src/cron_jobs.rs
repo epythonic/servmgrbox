@@ -300,14 +300,13 @@ mod live_tests {
             command: command.to_string(),
             enabled: true,
         };
-        let save =
-            |input: &CronJobInput| super::save(&ServerCall::new(&live.store, &server.id), input);
+        let call = &ServerCall::new(&live.store, &server.id);
+        let save = |input: &CronJobInput| super::save(call, input);
         let refusal =
             |input: &CronJobInput| CronFailure::of(&save(input).unwrap_err()).cloned().unwrap();
-        let act =
-            |id: &str, action| run_action(&ServerCall::new(&live.store, &server.id), id, action);
+        let act = |id: &str, action| run_action(call, id, action);
         let list = || {
-            list(&ServerCall::new(&live.store, &server.id))
+            list(call)
                 .unwrap()
                 .jobs
                 .into_iter()
@@ -362,15 +361,13 @@ mod live_tests {
         sh(&mut root, "printf '# note\\n@daily /usr/bin/backup --full  --keep 7 --quiet\\n@reboot /x\\n' | crontab -");
         let live = crate::ssh::live_tests::Live::new();
         let server = live.trusted_server(2224);
+        let call = &ServerCall::new(&live.store, &server.id);
         let jobs = || {
-            let mut jobs = list(&ServerCall::new(&live.store, &server.id))
-                .unwrap()
-                .jobs;
+            let mut jobs = list(call).unwrap().jobs;
             jobs.retain(|job| job.origin == CronOrigin::User);
             jobs
         };
-        let act =
-            |id: &str, action| run_action(&ServerCall::new(&live.store, &server.id), id, action);
+        let act = |id: &str, action| run_action(call, id, action);
 
         let seen = jobs();
         assert_eq!(seen.len(), 2);
@@ -394,10 +391,7 @@ mod live_tests {
             command: "/x  y".to_string(),
             enabled: true,
         };
-        assert_eq!(
-            save(&ServerCall::new(&live.store, &server.id), &edited),
-            Ok(CronWriteResult::Done)
-        );
+        assert_eq!(save(call, &edited), Ok(CronWriteResult::Done));
         assert_eq!(
             sh(&mut root, "crontab -l"),
             "# note\n@daily /usr/bin/backup --full  --keep 7 --quiet\n@hourly /x  y"

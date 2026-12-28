@@ -36,6 +36,7 @@ Translate old English comments into Russian in the files you change. Do not touc
 
 - Use the latest stable versions of the language and of dependencies. Before adding a dependency, check its current version instead of relying on memory.
 - Rust: the target is edition 2024 (`Cargo.toml` currently says 2021; the migration is a separate task). Write new code so that it builds in both: `let ... else`, `if let` chains, `async fn` in traits, `std::sync::LazyLock` instead of `lazy_static` and `once_cell`.
+- A function has at most 100 lines and a cognitive complexity of 25, tests included (`[lints.clippy]` in `Cargo.toml`). Split it by meaning; an exception is an `#[expect]` with its reason, as for the list of the commands in `lib.rs`.
 - TypeScript: `strict`, no `any` and no `as` to get around type checking; `satisfies`, discriminated unions, `unknown` at the boundaries.
 - Vue: Vue 3 only, Composition API and `<script setup lang="ts">`. Options API, mixins and a global event bus are forbidden.
 - CSS: variables, nesting, `@layer`, container queries. No preprocessors and no `!important`.

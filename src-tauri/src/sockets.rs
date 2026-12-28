@@ -107,14 +107,14 @@ mod live_tests {
         })
         .unwrap();
         let user = live.trusted_server_as(2224, "fwpass").id;
-        let seen = list(&ServerCall::new(&live.store, &user)).unwrap();
+        let call = &ServerCall::new(&live.store, &user);
+        let seen = list(call).unwrap();
         let port = at(&seen, 5901, "127.0.0.1");
         assert_eq!(port.scope, ListenScope::Loopback);
         assert_eq!(port.owner.name.as_deref(), Some("root"));
         assert!(!seen.all_programs);
         assert!(seen.programs.iter().all(|one| one.socket != port.socket));
-        let SocketOwners::Read { programs } = owners(&ServerCall::new(&live.store, &user)).unwrap()
-        else {
+        let SocketOwners::Read { programs } = owners(call).unwrap() else {
             panic!("root is available through sudo");
         };
         let program = programs.iter().find(|one| one.socket == port.socket);
@@ -139,7 +139,7 @@ mod live_tests {
             client.exec_ok("pkill -f 'p 590[1]'")
         })
         .unwrap();
-        let after = list(&ServerCall::new(&live.store, &user)).unwrap();
+        let after = list(call).unwrap();
         assert!(after.listeners.iter().all(|listener| listener.port != 5901));
     }
 

@@ -104,6 +104,10 @@ use app_state::{AppState, StartupStatus};
 use tauri::{App, Emitter, Manager};
 
 /// Открывает окно приложения и работает, пока оно не закрыто.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the list of the commands: one line each, and Tauri takes it only whole"
+)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

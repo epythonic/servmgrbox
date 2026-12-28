@@ -6,35 +6,51 @@
 # выхода не важен. Ничего не меняет и не требует root.
 # Скрипт рассчитан на POSIX sh и работает на BusyBox и GNU.
 
-# Описание системы — тоже скрипт. Оно выполняется в подоболочке: испорченный
-# файл обрывает только её, а не всю пробу.
-system=
-os_release=
-if [ -r /etc/os-release ]; then os_release=/etc/os-release
-elif [ -r /usr/lib/os-release ]; then os_release=/usr/lib/os-release
-fi
-if [ -n "$os_release" ]; then
-  system=$({ . "$os_release" >/dev/null; printf '%s' "${PRETTY_NAME:-${NAME:-}}"; } 2>/dev/null)
-fi
-if [ -z "$system" ]; then system=$(uname -s 2>/dev/null); fi
-printf 'distro\t%s' "$system"
-printf '\narchitecture\t'
-uname -m 2>/dev/null || true
-printf '\n'
+# Печатает одну строку ответа.
+tell() { printf '%s\t%s\n' "$1" "$2"; }
+
+# Есть ли такая программа.
+has() { command -v "$1" >/dev/null 2>&1; }
+
+# Удалась ли команда: true или false.
+answer() { if "$@" >/dev/null 2>&1; then echo true; else echo false; fi; }
+
+# Название системы, как она сама себя называет. Её описание — тоже скрипт,
+# поэтому функция выполняется в подоболочке: испорченный файл обрывает только её,
+# а не всю пробу.
+system_name() (
+  for description in /etc/os-release /usr/lib/os-release; do
+    [ -r "$description" ] || continue
+    . "$description" >/dev/null
+    printf '%s' "${PRETTY_NAME:-${NAME:-}}"
+    exit
+  done
+)
+
+# Пользователь соединения — root.
+is_root() { [ "$(id -u)" = 0 ]; }
+
+# Память syslogd читается. Без ключей: их набор у logread из BusyBox и из OpenWrt
+# разный.
+reads_syslog() { has logread && logread; }
+
+# Первый найденный менеджер пакетов.
+package_manager() {
+  for manager in apt-get dnf yum zypper pacman apk; do
+    has "$manager" || continue
+    echo "$manager"
+    return
+  done
+}
+
+system=$(system_name 2>/dev/null)
+tell distro "${system:-$(uname -s 2>/dev/null)}"
+tell architecture "$(uname -m 2>/dev/null)"
 # systemctl без работающего systemd (например, в контейнере) службами не управляет.
-if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  printf 'command\tsystemctl\n'
-fi
-for name in docker podman sudo journalctl crontab; do
-  if command -v "$name" >/dev/null 2>&1; then printf 'command\t%s\n' "$name"; fi
+if [ -d /run/systemd/system ] && has systemctl; then tell command systemctl; fi
+for program in docker podman sudo journalctl crontab; do
+  if has "$program"; then tell command "$program"; fi
 done
-printf 'root\t'
-if [ "$(id -u 2>/dev/null)" = 0 ]; then printf true; else printf false; fi
-# Без ключей: их набор у logread из BusyBox и из OpenWrt разный.
-printf '\nlogread\t'
-if command -v logread >/dev/null 2>&1 && logread >/dev/null 2>&1; then printf true; else printf false; fi
-printf '\npackageManager\t'
-for name in apt-get dnf yum zypper pacman apk; do
-  if command -v "$name" >/dev/null 2>&1; then printf '%s' "$name"; break; fi
-done
-printf '\n'
+tell root "$(answer is_root)"
+tell logread "$(answer reads_syslog)"
+tell packageManager "$(package_manager)"
