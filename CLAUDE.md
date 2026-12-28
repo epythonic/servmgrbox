@@ -2,7 +2,7 @@
 
 A Tauri 2 desktop app for managing Linux servers over SSH without an agent. The backend is Rust (`src-tauri/`), the interface is TypeScript (`src/`). Based on Serverbox 1.0.7.
 
-Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it lists the known bugs and the work plan. The architecture overview is in [README.ru.md](README.ru.md).
+Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it lists the known bugs and the work plan. The architecture overview is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Language
 
@@ -256,7 +256,7 @@ npm run tauri dev                                   # run the app
 
 - Notable changes go through OpenSpec (`openspec/changes/`): the proposal and tasks first, then the code.
 - The order of work is in section 6 of `docs/AUDIT.md`: urgent backend fixes → the Vue shell → the operations model (item 1.4) → screens one at a time → the server form, the password vault and the questions. All of it is done; what is left is listed there.
-- When you fix an audit item, mark it in `docs/AUDIT.md`. When you change the structure, the stack or the commands, update that section in all three READMEs.
+- When you fix an audit item, mark it in `docs/AUDIT.md`. When you change the structure, the stack or the commands, update that section in `docs/DEVELOPMENT.md`; the three READMEs only tell what the app does and how to install it.
 - The app version is set in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, repeated in both lock files and in the first heading of `CHANGELOG.md`; `scripts/release/check-version.js` (part of `npm run check`) fails when they differ. A change the user will notice gets a line in `CHANGELOG.md`.
 - Installers: `scripts/release/build-macos.sh`, `scripts/release/build-linux.sh` (in Docker), and the job `release-windows.yml`, which starts only by hand and costs double minutes. After a change of the dependencies run `node scripts/release/licenses.js`: the builds refuse an outdated list. What was never checked on a system is said in the README (`docs/WINDOWS-CHECK.md` is the list for a person).
 - Commit and push only when the user asks.
