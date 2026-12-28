@@ -6,7 +6,8 @@ Before working on an unfamiliar part, read [docs/AUDIT.md](docs/AUDIT.md): it li
 
 ## Language
 
-- Chat replies, comments, docstrings and documentation are written in Russian.
+- Chat replies, comments, docstrings and the working documents (`docs/AUDIT.md`, OpenSpec) are written in Russian.
+- The repository is public, and what its visitors read is in English: `README.md` (the main one of the three), `CHANGELOG.md`, `docs/DEVELOPMENT.md`, `docs/WINDOWS-CHECK.md`, the releases, the pull requests. The READMEs do not lead to Russian documents.
 - Everything in code is in English: names of modules, types, functions, variables and files, localization keys, error and log texts meant for developers.
 - Commit messages are in English, in the imperative mood, as in the history (`Add ...`, `Remove ...`).
 - Interface texts are never written directly in code: only through localization keys, in Russian and English at once.

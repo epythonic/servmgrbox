@@ -1,77 +1,77 @@
-# Список изменений
+# Changelog
 
-Номер версии совпадает с номером в приложении и в установщике. Даты — год-месяц-день.
+The version number is the same as in the app and in the installer. Dates are year-month-day.
 
 ## 2.1.0 — 2026-12-28
 
-### Новое
+### New
 
-- Если сервер отклонил вход, карточка подключения говорит, кем и чем вы входили, что сервер принимает и что проверить, а её кнопки открывают форму сразу на нужном поле или с другим способом входа. Способ, которого сервер не принимает, больше не пробуется впустую.
-- Карточка сервера: ответственный, хостинг и оплата, место резервных копий, день их последней проверки и предостережение. Предостережение видно в списке серверов и над каждым разделом, даже если терминал развёрнут, а поиск в списке находит и по этим полям.
-- Опись серверов: приложение запоминает систему, сайты из nginx, Apache и Traefik, контейнеры, службы и открытые порты каждого сервера, к которому вы подключались. Список серверов и палитра находят по ней без подключения: где чей сайт, где PostgreSQL, где открыт порт. Опись видна кнопкой в списке, а недостающее дочитывается от root только по вашей просьбе.
-- Кнопка «Обновить опись» обходит все серверы, не больше четырёх сразу: подключается, читает и отключается. Вопросов посередине нет, ключи серверов она не принимает, а сервер, отклонивший вход, не тревожит, пока вы сами не исправите вход. В итоге назван каждый необновлённый сервер и причина.
-- Список серверов можно выгрузить в файл и загрузить на другом компьютере: меню «⋯» рядом с кнопкой «Добавить сервер». Файл всегда зашифрован вашим паролем, а сохранённых паролей серверов в нём нет. Загрузка сначала показывает, что в файле, и только добавляет новые серверы: имеющиеся не меняются.
-- Центр проблем: колокольчик в шапке собирает проблемы всех подключённых серверов — полный диск, нехватку памяти, высокую нагрузку, упавшие службы, больные контейнеры, ждущие исправления и перезагрузку. Вкладка и раздел с проблемой отмечены, о новой критической приходит сообщение, а лишнее можно скрыть.
-- Состояние серверов в их списке: память, самый заполненный диск, нагрузка, время работы и число проблем у подключённых, а у остальных — последнее известное с датой и временем.
-- Справка внутри приложения: по статье на каждый раздел и восемь общих, на русском и английском, с поиском и без интернета. Открывается внизу левого меню, клавишей F1 и из палитры команд, стоит рядом с разделом и не мешает в нём работать.
-- Вход через ssh-agent: закрытый ключ остаётся у агента, менеджера паролей или в аппаратном брелоке, а приложение получает только подпись. Ключ выбирается в форме сервера, адрес агента берётся и из `~/.ssh/config`. Мастер-пароль для такого входа не нужен.
-- Меню терминала по правому щелчку: скопировать, вставить, выделить всё, очистить, с клавишами рядом.
-- Хранилище паролей запирается само, если приложением не пользуются 30 минут. Срок можно изменить или отключить в окне паролей. Открытые соединения не закрываются, но туннель, потерявший связь после запирания, без мастер-пароля не восстановится.
+- If a server rejects a login, the connect card says who tried to log in and how, what the server accepts and what to check. Its buttons open the form right at the field to correct, or with another way to log in. A way the server does not accept is no longer tried in vain.
+- Server card: who is responsible, hosting and payment, where the backups are, when they were last checked, and a caution. The caution is shown in the server list and above every section, even when the terminal is maximized. The search in the list covers these fields too.
+- Server inventory: the app remembers the system, the sites from nginx, Apache and Traefik, the containers, the services and the open ports of every server you have connected to. The server list and the command palette search it without connecting: whose site is where, where PostgreSQL runs, where a port is open. A button in the list shows the inventory; what needs root is read only when you ask.
+- The “Update the inventory” button goes over all servers, at most four at a time: it connects, reads and disconnects. It asks nothing on the way and accepts no server keys. A server that rejected the login is left alone until you correct the login. The result names every server that was not updated, with the reason.
+- The server list can be exported to a file and imported on another computer: the “⋯” menu next to “Add server”. The file is always encrypted with your password and holds no saved server passwords. An import first shows what is in the file and only adds new servers: the ones you have do not change.
+- Problem center: the bell in the header gathers the problems of all connected servers: a full disk, low memory, high load, failed services, troubled containers, waiting security fixes and reboots. The tab and the section with a problem are marked, a new critical one brings a message, and what you do not need can be hidden.
+- The state of the servers in their list: memory, the fullest disk, load, uptime and the number of problems for connected servers, and the last known values with their date and time for the others.
+- Help inside the app: an article for every section and eight general ones, in Russian and English, with a search and without the internet. It opens at the bottom of the left menu, with F1 and from the command palette, and stands next to the section without getting in the way.
+- Login through ssh-agent: the private key stays with the agent, a password manager or a hardware token, and the app gets only a signature. The key is chosen in the server form; the address of the agent is also taken from `~/.ssh/config`. Such a login needs no master password.
+- A terminal menu on right click: copy, paste, select all and clear, with the keys next to them.
+- The password vault locks itself when the app is not used for 30 minutes. The delay can be changed or turned off in the passwords window. Open connections stay, but a tunnel that loses its connection after the locking does not come back without the master password.
 
-### Изменено
+### Changed
 
-- Нижняя панель показывает терминалы и журналы только того сервера, чья вкладка выбрана: раньше под вкладкой одного сервера мог стоять терминал другого, и команду легко было выполнить не там. Терминалы и журналы остальных серверов продолжают работать, их число и список — в нижней строке окна. Держать журнал одного сервера на экране рядом с разделом другого больше нельзя.
-- Переход на вкладку сервера больше не ставит ввод в его терминал: терминал получает его, когда вы сами его выбрали или открыли.
-- При закрытии приложение спрашивает и о подключённых серверах, работающих туннелях и идущем обновлении описи: раньше `Cmd+Q` или кнопка окна обрывали их молча. Вопрос всегда один на всё. Если не открыто ничего, приложение закрывается сразу, а выключению Mac одни подключения не мешают.
+- The bottom panel shows the terminals and logs only of the server whose tab is chosen. Before, a terminal of one server could stand under the tab of another, and it was easy to run a command in the wrong place. The terminals and logs of other servers go on working; their number and list are in the bottom line of the window. A log of one server can no longer be kept on the screen next to a section of another.
+- Switching to a server tab no longer moves the input to its terminal: a terminal gets it when you choose or open it yourself.
+- When you close the app, it also asks about connected servers, running tunnels and an inventory update in progress. Before, `Cmd+Q` or the window button cut them off silently. There is always one question for everything. If nothing is open, the app closes at once, and connections alone do not hold up a shutdown of the Mac.
 
-### Исправлено
+### Fixed
 
-- Строка «Настройки» в палитре команд открывает настройки: раньше она ничего не делала.
-- Вопрос об остановке контейнера, созданного с удалением после завершения, говорит, что контейнер исчезнет: раньше он обещал, что контейнер можно запустить снова.
-- На macOS текст в `htop`, `tmux` и `vim` с мышью выделяется с зажатой Option: раньше его было не выделить и не скопировать.
-- На macOS приложение спрашивает о работающих программах и действиях и при завершении из Dock, выходе из системы и выключении: раньше оно закрывалось молча и обрывало их.
-- Терминал говорит, когда скопировать или вставить не удалось.
+- The “Settings” line in the command palette opens the settings: before, it did nothing.
+- The question about stopping a container that is removed when it ends now says that the container will disappear: before, it promised that the container could be started again.
+- On macOS, text in `htop`, `tmux` and `vim` with the mouse on can be selected while holding Option: before, it could not be selected or copied.
+- On macOS, the app also asks about running programs and actions when it is quit from the Dock, on logout and on shutdown: before, it closed silently and cut them off.
+- The terminal says when copying or pasting did not work.
 
 ## 2.0.0 — 2026-12-26
 
-Первая своя версия servmgrbox. Она выросла из Serverbox 1.0.7: интерфейс написан заново, бэкенд переработан. Данные Serverbox лежат в другой папке и не переносятся.
+The first version of servmgrbox of its own. It grew out of Serverbox 1.0.7: the interface is written anew and the backend is reworked. The data of Serverbox lies in another folder and is not carried over.
 
-### Новое
+### New
 
-- Интерфейс на русском и английском, светлая и тёмная тема, вкладки по серверам, палитра команд.
-- Терминал и журналы в нижней панели: они открыты рядом с любым разделом.
-- Разделы «Обслуживание» и «Обновления безопасности»: отложенная перезагрузка, очистка, автоматические обновления.
-- Туннели: локальные, удалённые и прокси SOCKS5, с восстановлением связи.
-- Сохранённые команды с живым выводом и остановкой.
-- Форма сервера с импортом из `~/.ssh/config` и проверкой ключа до подключения.
-- Хранилище паролей можно запереть, сбросить и сменить ему мастер-пароль, не закрывая соединений.
+- The interface in Russian and English, a light and a dark theme, a tab for every server, a command palette.
+- The terminal and the logs in a bottom panel: they are open beside any section.
+- The “Maintenance” and “Security updates” sections: a delayed reboot, cleanup, automatic updates.
+- Tunnels: local, remote and a SOCKS5 proxy, with the connection restored.
+- Saved commands with live output and a stop.
+- A server form with an import from `~/.ssh/config` and a check of the key before connecting.
+- The password vault can be locked, reset and given a new master password without closing the connections.
 
-### Безопаснее
+### Safer
 
-- Файлы на сервере подменяются целиком: обрыв связи не оставляет половину файла.
-- Изменение файрвола, которое может закрыть доступ, отменяется само, если сервер перестал пускать.
-- Пакеты меняются только по показанному плану, а опасные действия называют последствия заранее.
-- Ключ сервера сверяется с `~/.ssh/known_hosts`, общим с OpenSSH.
+- Files on a server are replaced as a whole: a lost connection does not leave half a file.
+- A firewall change that can cut off access is undone by itself if the server stops letting you in.
+- Packages change only by the plan you were shown, and dangerous actions name their consequences beforehand.
+- The key of a server is compared with `~/.ssh/known_hosts`, shared with OpenSSH.
 
-### Подключение
+### Connecting
 
-- Пробуются все адреса сервера: нерабочий IPv6 больше не мешает подключиться по IPv4.
-- Объяснён сервер, который после неверных паролей на время перестаёт принимать соединения.
-- Сбой внутри приложения назван ошибкой и не останавливает остальную работу.
+- All addresses of a server are tried: a broken IPv6 no longer gets in the way of connecting over IPv4.
+- A server that refuses connections for a while after wrong passwords is explained.
+- A failure inside the app is called an error and does not stop the rest of the work.
 
-### Файлы
+### Files
 
-- Запись с именем не в UTF-8 не показана под чужим именем, а посчитана.
+- An entry whose name is not in UTF-8 is counted instead of being shown under a wrong name.
 
 ### macOS
 
-- Рамка окна системная: углы скруглены, кнопки окна настоящие. Зелёная кнопка разворачивает окно на весь экран, а не увеличивает его; увеличивает двойной щелчок по шапке.
+- The window has the system frame: rounded corners and real window buttons. The green button opens the window in full screen instead of enlarging it; a double click on the header enlarges it.
 
 ### Linux
 
-- Окно открывается своего размера и посередине экрана.
+- The window opens at its own size in the middle of the screen.
 
 ### Windows
 
-- Файлы на сервере сохраняются и загружаются, а имя с обратной чертой не приводит к чужому файлу.
-- Папка с именами не в UTF-8 не закрывает приложение.
+- Files on a server are saved and uploaded, and a name with a backslash does not lead to another file.
+- A folder with names that are not in UTF-8 does not close the app.
