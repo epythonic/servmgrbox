@@ -37,7 +37,7 @@
       "resources/THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt"
     },
     "license": "MIT",
-    "copyright": "servmgrbox and Serverbox contributors",
+    "copyright": "Copyright (c) 2026 epythonic",
     "publisher": "epythonic",
     "macOS": { "minimumSystemVersion": "13.0" },
     "category": "DeveloperTool",

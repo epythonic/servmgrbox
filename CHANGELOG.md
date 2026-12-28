@@ -34,7 +34,7 @@ The version number is the same as in the app and in the installer. Dates are yea
 
 ## 2.0.0 — 2026-12-26
 
-The first version of servmgrbox of its own. It grew out of Serverbox 1.0.7: the interface is written anew and the backend is reworked. The data of Serverbox lies in another folder and is not carried over.
+The first public version of servmgrbox.
 
 ### New
 

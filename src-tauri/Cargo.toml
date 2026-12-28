@@ -1,8 +1,8 @@
 [package]
 name = "servmgrbox"
 version = "2.1.0"
-description = "Agentless desktop control panel for Linux servers over SSH. Based on Serverbox."
-authors = ["epythonic", "Serverbox contributors"]
+description = "Agentless desktop control panel for Linux servers over SSH."
+authors = ["epythonic"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.89.0"

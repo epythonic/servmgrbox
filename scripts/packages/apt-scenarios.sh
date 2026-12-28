@@ -108,11 +108,12 @@ expect "does not get in the way" "0 none 1.0" "$(change install pt-foe < /tmp/sh
 rm /etc/apt/apt.conf.d/99purge
 
 echo "9. the server is busy"
-# Чужой замок на другом диске, файл под тем же номером.
+# Чужой замок на другом диске, файл под тем же номером. Папка архивов и /dev/shm —
+# два временных диска, номера на обоих идут подряд с начала (test-packages.sh).
 cat > /tmp/lock.pl <<'PERL'
 use Fcntl ':flock';
 $| = 1;
-my $wanted = (stat "/var/lib/dpkg/lock-frontend")[1];
+my $wanted = (stat "/var/cache/apt/archives/lock")[1] or die;
 while (1) {
   open my $file, ">", "/dev/shm/taken" or die;
   my $number = (stat $file)[1];
