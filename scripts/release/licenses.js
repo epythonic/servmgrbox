@@ -66,14 +66,6 @@ function modules() {
     .map(([path, item]) => ({ name: `${path.split("node_modules/").at(-1)} ${item.version}`, license: item.license ?? "see the text", source: "", texts: textsIn(path, item.license ?? "") }));
 }
 
-/**
- * Код, с которого начался проект. Часть его строк ещё в приложении, а его лицензия
- * требует сохранять строку об авторах. Запись убирают, когда этих строк не останется.
- */
-function origin() {
-  return [{ name: "serverbox 1.0.7", license: "MIT", source: "", texts: [readFileSync("scripts/release/origin/serverbox.txt", "utf8")] }];
-}
-
 /** Складывает пакеты с одинаковым текстом под один текст. */
 function render(items) {
   const line = "=".repeat(78);
@@ -90,7 +82,7 @@ function render(items) {
   return `servmgrbox includes the software listed below. Each part keeps its own licence. Where a part offers a choice that includes MIT, it is used under MIT.\n\n${parts.sort((left, right) => order(left.first, right.first)).map(({ body }) => body).join("\n")}`;
 }
 
-const text = render([...origin(), ...crates(), ...modules()]);
+const text = render([...crates(), ...modules()]);
 if (process.argv.includes("--check")) {
   // Git в Windows мог поставить свои окончания строк.
   if (!existsSync(target) || readFileSync(target, "utf8").replace(/\r\n/gu, "\n") !== text) {
