@@ -201,7 +201,7 @@
     /** Серверы, к которым подключён пользователь. */
     openServers: new Set(),
     /** Возможности «сервера»: они приходят с подключением. */
-    capabilities: { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "gnu", root: true },
+    capabilities: { distro: "Debian", packageManager: "apt-get", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", root: true },
     /**
      * Обзор «сервера». Сценарий меняет поля, чтобы показать сервер, который
      * чего-то не сообщил; `overviewOf[serverId]` задаёт отличия одного сервера.

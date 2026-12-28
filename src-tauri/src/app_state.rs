@@ -3,7 +3,7 @@
 use crate::log_stream::{self, LogSessions};
 use crate::storage::{StartupError, Store};
 use crate::terminal::{self, TerminalSessions};
-use crate::{ssh, tunnels, AppError};
+use crate::{ssh, tunnels};
 use std::path::Path;
 
 /// То, с чем работают команды. Копии ведут к одному и тому же.
@@ -33,13 +33,12 @@ impl AppState {
 
     /// Закрывает всё, что открыто на этих серверах: туннели, журналы, терминалы и
     /// соединения. Сохранённое остаётся.
-    pub(crate) fn close_servers(&self, server_ids: &[String]) -> Result<(), AppError> {
+    pub(crate) fn close_servers(&self, server_ids: &[String]) {
         for server_id in server_ids {
             tunnels::stop_server(server_id);
             log_stream::close_server(&self.log_streams, server_id);
             terminal::close_server(&self.terminals, server_id);
-            ssh::disconnect_server(server_id)?;
+            ssh::disconnect_server(server_id);
         }
-        Ok(())
     }
 }

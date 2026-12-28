@@ -80,7 +80,7 @@ pub(crate) fn save_server(
     draft: ServerDraft,
 ) -> Result<ServerSaveResult, AppError> {
     let saved = servers::save(&state.store, &draft)?;
-    state.close_servers(&saved.invalidated_server_ids)?;
+    state.close_servers(&saved.invalidated_server_ids);
     Ok(saved)
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn delete_server(
     server_id: String,
 ) -> Result<ServerDeleteResult, AppError> {
     let deleted = servers::delete(&state.store, &server_id)?;
-    state.close_servers(&deleted.invalidated_server_ids)?;
+    state.close_servers(&deleted.invalidated_server_ids);
     Ok(deleted)
 }
 

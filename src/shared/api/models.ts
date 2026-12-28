@@ -245,7 +245,6 @@ export interface CredentialStatus {
 export interface ServerCapabilities {
   distro: string | null;
   packageManager: string | null;
-  initSystem: string | null;
   systemd: boolean;
   docker: boolean;
   podman: boolean;
@@ -254,7 +253,6 @@ export interface ServerCapabilities {
   logread: boolean;
   cron: boolean;
   architecture: string | null;
-  coreutilsVariant: string;
   root: boolean;
 }
 

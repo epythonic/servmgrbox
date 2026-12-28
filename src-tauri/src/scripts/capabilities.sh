@@ -33,11 +33,6 @@ if [ "$(id -u 2>/dev/null)" = 0 ]; then printf true; else printf false; fi
 # Без ключей: их набор у logread из BusyBox и из OpenWrt разный.
 printf '\nlogread\t'
 if command -v logread >/dev/null 2>&1 && logread >/dev/null 2>&1; then printf true; else printf false; fi
-printf '\ncoreutils\t'
-case "$(ls --version 2>/dev/null | sed -n '1p')" in
-  *'GNU coreutils'*) printf GNU ;;
-  *) if command -v busybox >/dev/null 2>&1; then printf BusyBox; else printf POSIX/other; fi ;;
-esac
 printf '\npackageManager\t'
 for name in apt-get dnf yum zypper pacman apk; do
   if command -v "$name" >/dev/null 2>&1; then printf '%s' "$name"; break; fi

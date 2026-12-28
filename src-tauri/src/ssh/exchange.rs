@@ -93,7 +93,11 @@ impl Flow {
             return Ok(0);
         }
         match target.write(&self.buffer) {
-            Ok(0) => Err(ErrorKind::WriteZero.into()),
+            // libssh2 отвечает нулём и тогда, когда получатель пока не готов принять.
+            Ok(0) => {
+                self.blocked = true;
+                Ok(0)
+            }
             Ok(size) => {
                 self.buffer.drain(..size);
                 self.blocked = false;
@@ -382,16 +386,22 @@ pub(super) mod tests {
         assert!(near.got == data(100_000));
     }
 
-    /// Запись, которая ничего не приняла, — обрыв, а не повод крутиться без паузы.
+    /// Сторона, которая пока ничего не принимает, обмена не обрывает и данных не
+    /// теряет, а ждут её с отдыхом, а не крутясь впустую.
     #[test]
-    fn a_side_that_takes_nothing_ends_the_exchange() {
+    fn a_side_that_takes_nothing_yet_is_waited_for() {
         let mut exchange = Exchange::new();
         let mut near = Slow::new(b"data".to_vec(), CHUNK, 1);
+        near.ends = false;
         let mut far = Slow::new(Vec::new(), 0, 1);
-        let error = exchange.step(&mut far, &mut near).unwrap_err();
-        assert!(
-            error.to_string().starts_with("Forwarding stopped"),
-            "{error}"
-        );
+        far.ends = false;
+        for _ in 0..3 {
+            let moved = exchange.step(&mut far, &mut near).unwrap();
+            assert_eq!(moved, Moved::default());
+        }
+        assert!(!exchange.is_moving && exchange.outgoing.blocked);
+        far.step = CHUNK;
+        assert_eq!(exchange.step(&mut far, &mut near).unwrap().sent, 4);
+        assert_eq!(far.got, b"data");
     }
 }

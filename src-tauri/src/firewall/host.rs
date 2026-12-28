@@ -137,7 +137,7 @@ impl Host for SshHost<'_> {
 
     fn enter_anew(&mut self) -> Result<(), AppError> {
         let fresh = self.client.connect_again(self.profile, self.store)?;
-        let _ = fresh.disconnect();
+        fresh.disconnect();
         Ok(())
     }
 
@@ -146,7 +146,7 @@ impl Host for SshHost<'_> {
         // принимает новые подключения после включения файрвола.
         let mut fresh = self.client.connect_again(self.profile, self.store)?;
         let output = confirm_through(&mut fresh, self.profile, self.store, dir);
-        let _ = fresh.disconnect();
+        fresh.disconnect();
         output
     }
 

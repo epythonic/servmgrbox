@@ -297,10 +297,11 @@ mod tests {
 
     /// Возможности сервера для разбора обзора.
     fn capabilities(distro: Option<&str>, architecture: Option<&str>) -> ServerCapabilities {
-        let mut capabilities = crate::ssh::parse_capabilities_probe("");
-        capabilities.distro = distro.map(str::to_string);
-        capabilities.architecture = architecture.map(str::to_string);
-        capabilities
+        ServerCapabilities {
+            distro: distro.map(str::to_string),
+            architecture: architecture.map(str::to_string),
+            ..ServerCapabilities::default()
+        }
     }
 
     /// Полный вывод скрипта даёт обзор со всеми сведениями.

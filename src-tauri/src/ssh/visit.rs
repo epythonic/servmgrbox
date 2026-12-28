@@ -5,11 +5,22 @@
 //! визита есть срок. libssh2 ждёт ответа до 35 секунд и отмены при этом не
 //! замечает, поэтому сторож визита закрывает само сетевое соединение.
 
-use super::*;
-use crate::ssh::Cancellation;
+use super::connect::Attempt;
+use super::pool::{connections, ConnectionUse, Place, Pooled};
+use super::{
+    profile_key, set_patience, Cancellation, ConnectionFailure, ConnectionStep, Operation,
+    SshClient, COMMAND_TIMEOUT,
+};
+use crate::dial::Entry;
+use crate::models::ServerProfile;
+use crate::ssh_agent;
+use crate::storage::Store;
 use crate::AppError;
-use std::net::Shutdown;
-use std::sync::Condvar;
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Как часто сторож смотрит на отмену и на часы.
 const WATCH_PERIOD: Duration = Duration::from_millis(100);
@@ -154,71 +165,54 @@ pub(crate) fn connect_for_visit(
     store: &Store,
     watch: &VisitWatch,
 ) -> Result<SshClient, AppError> {
-    let mut client = SshClient::connect_profile(
-        profile,
-        &watch.stop,
-        store,
-        &mut Vec::new(),
-        Entry::Fresh,
-        Some(watch),
-    )?;
+    let mut client =
+        Attempt::new(store, &watch.stop, Entry::Fresh, Some(watch)).connect(profile)?;
     client.set_cancellation(watch.stop.clone());
     Ok(client)
 }
 
-/// Открытое пользователем соединение экранов этого сервера.
-fn open_client(profile: &ServerProfile) -> Option<Arc<Mutex<SshClient>>> {
-    connections()
-        .lock()
-        .ok()?
-        .reusable(&profile.id, ConnectionUse::Screens, &profile_key(profile))
-}
-
 /// Подключён ли пользователь к этому серверу.
 pub(crate) fn is_open(profile: &ServerProfile) -> bool {
-    open_client(profile).is_some()
+    connections().is_open(screens(profile, &profile_key(profile)))
+}
+
+/// Место соединения экранов этого сервера.
+fn screens<'a>(profile: &'a ServerProfile, profile_key: &'a str) -> Place<'a> {
+    Place {
+        server_id: &profile.id,
+        purpose: ConnectionUse::Screens,
+        profile_key,
+    }
 }
 
 /// Выполняет чтение визита по соединению, которое уже открыл пользователь.
-/// `None` — такого соединения нет или оно не отвечает; мёртвое убирается из кэша, а
+/// `None` — такого соединения нет или оно не отвечает; мёртвое закрывается, а
 /// заново его здесь не открывают.
 pub(crate) fn with_open_client<T>(
     profile: &ServerProfile,
     watch: &VisitWatch,
     work: impl FnOnce(&mut SshClient) -> Result<T, AppError>,
 ) -> Option<Result<T, AppError>> {
-    let shared = open_client(profile)?;
-    let mut client = match lock_client(&shared, &watch.stop) {
-        Ok(client) => client,
-        Err(error) if error.is_cancelled() => return Some(Err(error)),
-        Err(_) => return None,
+    let key = profile_key(profile);
+    let mut lease = match connections().lease_open(screens(profile, &key), &watch.stop) {
+        Ok(lease) => lease?,
+        Err(cancelled) => return Some(Err(cancelled)),
     };
-    client.set_cancellation(watch.stop.clone());
-    client
-        .session
-        .set_timeout(OPEN_CLIENT_WAIT.as_millis() as u32);
-    let answers = client
-        .exec_bounded_with_timeout(":", 1024, CONNECTION_PROBE_TIMEOUT)
-        .is_ok_and(|output| output.exit_code == 0);
-    let result = if answers {
-        Some(work(&mut client))
-    } else {
-        watch.ended().is_some().then(|| Err(AppError::CANCELLED))
-    };
-    client
-        .session
-        .set_timeout(COMMAND_TIMEOUT.as_millis() as u32);
-    client.clear_cancellation();
-    drop(client);
-    if result.is_none() {
-        invalidate_cached(
-            &profile.id,
-            ConnectionUse::Screens,
-            &profile_key(profile),
-            &shared,
-        );
+    let client = lease.client();
+    match client.answers(&watch.stop) {
+        Ok(true) => {}
+        Ok(false) => {
+            lease.discard();
+            return None;
+        }
+        Err(cancelled) => return Some(Err(cancelled)),
     }
-    result
+    client.set_cancellation(watch.stop.clone());
+    set_patience(&client.session, OPEN_CLIENT_WAIT);
+    let result = work(client);
+    set_patience(&client.session, COMMAND_TIMEOUT);
+    client.clear_cancellation();
+    Some(result)
 }
 
 /// Вопрос о ключе сервера вместо соединения.
@@ -251,6 +245,7 @@ pub(crate) fn too_slow(profile: &ServerProfile) -> ConnectionFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::cancel_operation;
     use std::io::Read;
     use std::net::TcpListener;
 

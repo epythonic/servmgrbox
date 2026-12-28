@@ -3,7 +3,10 @@
 use crate::models::ServerProfile;
 use crate::remote_write::live_tests::firewall_server_turn;
 use crate::ssh::live_tests::Live;
-use crate::ssh::{Cancellation, Limits, SshClient};
+use crate::ssh::{
+    cancel_operation, disconnect_server, with_command_client, Cancellation, Limits, LiveStep,
+    SshClient,
+};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
@@ -105,4 +108,44 @@ fn live_a_silent_target_does_not_hold_the_bastion() {
     watcher.exec_ok(&format!("kill -CONT {server}")).unwrap();
     closing.join().unwrap();
     assert!(!held, "the bastion is still held");
+}
+
+/// Отменённая работа не рвёт соединение через промежуточный сервер: команда успевает
+/// услышать «стоп», а соединением пользуется следующая.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_a_cancelled_work_keeps_the_way_through_the_bastion() {
+    let live = Live::new();
+    let target = behind(&live, GATES[0]);
+    let operation = "cancelled-behind-a-bastion";
+    let port = |client: &mut SshClient| client.exec_ok("echo $SSH_CONNECTION");
+    let heard = std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            with_command_client(&live.store, &target.id, Some(operation), |client, _| {
+                let before = port(client);
+                let cancellation = client.cancellation_token();
+                let channel = client.open_channel()?;
+                let (mut said, mut is_asked) = (Vec::new(), false);
+                let command = "read word; echo heard $word";
+                client.exec_live(channel, command, b"", |output, _| {
+                    said.extend_from_slice(output);
+                    if cancellation.is_requested() && !is_asked {
+                        is_asked = true;
+                        return LiveStep::Send(b"stop\n");
+                    }
+                    LiveStep::Wait
+                })?;
+                client.mark_committed();
+                Ok((before?, String::from_utf8_lossy(&said).into_owned()))
+            })
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        cancel_operation(operation);
+        running.join().unwrap()
+    });
+    let (before, said) = heard.unwrap();
+    assert_eq!(said, "heard stop\n");
+    let after = with_command_client(&live.store, &target.id, None, |client, _| port(client));
+    assert_eq!(after.unwrap(), before);
+    disconnect_server(&target.id);
 }

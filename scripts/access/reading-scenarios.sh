@@ -286,9 +286,8 @@ probe() { sh -s <$C >/tmp/has 2>/tmp/err; echo $?; }
 expect "exit status" 0 "$(probe)"
 expect "nothing in stderr" "" "$(cat /tmp/err)"
 expect "every line has a key and a value" 0 "$(grep -v '^$' /tmp/has | grep -vc '	')"
-if [ -e /etc/alpine-release ]; then manager=apk; tools=BusyBox; system='Alpine Linux'; else manager=apt-get; tools=GNU; system='Debian'; fi
+if [ -e /etc/alpine-release ]; then manager=apk; system='Alpine Linux'; else manager=apt-get; system='Debian'; fi
 expect "package manager" $manager "$(has packageManager)"
-expect "coreutils" $tools "$(has coreutils)"
 expect "root" true "$(has root)"
 expect "architecture" "$(uname -m)" "$(has architecture)"
 expect "the system is named" 1 "$(has distro | grep -c "^$system")"

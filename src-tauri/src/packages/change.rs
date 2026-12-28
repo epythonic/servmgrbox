@@ -216,7 +216,7 @@ fn settle(
         look += 1;
         std::thread::sleep(LOOK_PAUSE);
     };
-    let _ = fresh.disconnect();
+    fresh.disconnect();
     outcome
 }
 

@@ -12,7 +12,7 @@ const tauri = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => undefined) }));
 
-const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
+const capabilities = { distro: "Debian", packageManager: "apt-get", systemd: true, docker: true, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", root: true };
 const startedAt = 1_800_000_000_000;
 const plan: PowerPlan = { kind: "reboot", word: "reboot", atMicros: 1_000_600_000_000, message: "" };
 const lost = { kind: "connectionFailed", step: "refused", server: "a", host: "a", port: 22, detail: "", target: null, message: "refused" };

@@ -11,7 +11,7 @@ function server(id: string, name: string, tags: string[] = []): ServerProfile {
 
 const web = server("s1", "web-1", ["nginx"]);
 const db = server("s2", "db-1");
-const bare: ServerCapabilities = { distro: "Alpine Linux v3.21", initSystem: null, systemd: false, docker: false, podman: false, sudo: true, journalctl: false, logread: true, cron: true, architecture: "x86_64", coreutilsVariant: "busybox", root: true, packageManager: "apk" };
+const bare: ServerCapabilities = { distro: "Alpine Linux v3.21", systemd: false, docker: false, podman: false, sudo: true, journalctl: false, logread: true, cron: true, architecture: "x86_64", root: true, packageManager: "apk" };
 
 /** Поиск по тому, что известно без описи. */
 const find = (item: ServerProfile, query: string) => findIn(indexServer(item, []), query);

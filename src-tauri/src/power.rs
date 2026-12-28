@@ -149,7 +149,7 @@ pub(crate) fn change(
         }
     })?;
     if outcome == PowerOutcome::Started {
-        disconnect_server(server_id)?;
+        disconnect_server(server_id);
     }
     Ok(outcome)
 }
@@ -304,7 +304,7 @@ pub(crate) fn probe(
                 &[],
                 STATE_LIMIT,
             );
-            let _ = client.disconnect();
+            client.disconnect();
             parse::boot_sign(answer?.lines())
                 .ok_or_else(|| "The server did not report its boot".into())
         },

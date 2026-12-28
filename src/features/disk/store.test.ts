@@ -9,7 +9,7 @@ const tauri = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => undefined) }));
 
-const capabilities = { distro: "Alpine", packageManager: "apk", initSystem: "openrc", systemd: false, docker: true, podman: false, sudo: true, journalctl: false, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "BusyBox", root: false };
+const capabilities = { distro: "Alpine", packageManager: "apk", systemd: false, docker: true, podman: false, sudo: true, journalctl: false, logread: false, cron: true, architecture: "x86_64", root: false };
 
 /** Команда, дошедшая до бэкенда и ждущая ответа теста. */
 interface Call {

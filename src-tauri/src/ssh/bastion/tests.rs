@@ -1,12 +1,15 @@
 //! Проверки прохода через промежуточный сервер без сети.
 
 use super::super::exchange::tests::{data, Slow};
+use super::super::failure::tests::failing_profile;
 use super::*;
+use crate::app_error::Refusal;
+use crate::ssh::{ConnectionFailure, ConnectionStep};
 use std::io::{Read, Write};
 
 /// Передаёт данные между этими сторонами без напоминаний.
 fn relay(far: &mut Slow, near: &mut Slow, cancellation: &Cancellation) -> Result<(), AppError> {
-    carry(far, near, cancellation, || Ok(()))
+    carry(far, near, &WayGuard::new(cancellation), || Ok(()))
 }
 
 /// Конец отправки у цели закрывает путь, но сначала всё, что она отправила, доходит
@@ -52,6 +55,18 @@ fn a_request_to_stop_closes_a_quiet_way() {
     assert!(since.elapsed() < Duration::from_secs(2));
 }
 
+/// После входа отмена путь не закрывает: им пользуются и другие.
+#[test]
+fn a_released_way_outlives_the_request_to_stop() {
+    let cancellation = Cancellation::default();
+    let guard = WayGuard::new(&cancellation);
+    let watching = guard.clone();
+    cancellation.request();
+    assert_eq!(watching.check(), Err(AppError::CANCELLED));
+    guard.release();
+    assert_eq!(watching.check(), Ok(()));
+}
+
 /// Чужая программа, успевшая подключиться к порту первой, пути не получает.
 #[test]
 fn a_stranger_on_the_local_port_is_not_let_in() {
@@ -67,4 +82,44 @@ fn a_stranger_on_the_local_port_is_not_let_in() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     assert_eq!(stranger.read(&mut heard).unwrap_or(0), 0);
+}
+
+/// Вопрос о ключе промежуточного сервера доходит до интерфейса, а обычная
+/// ошибка называет этот сервер.
+#[test]
+fn a_bastion_question_is_not_turned_into_plain_text() {
+    for error in [
+        AppError::unknown_key_of("gate"),
+        AppError::changed_key_of("gate"),
+        AppError::CANCELLED,
+        AppError::VAULT_LOCKED,
+    ] {
+        assert_eq!(explained("gate", "web", error.clone()), error);
+    }
+    assert_eq!(
+        explained("gate", "web", "refused".into()),
+        AppError::from("Could not connect through gate: refused")
+    );
+}
+
+/// Сбой на промежуточном сервере называет его, а не конечный, и помнит, к
+/// какому серверу из-за него не подключились; в цепочке — к последнему.
+#[test]
+fn a_failure_on_a_bastion_names_the_bastion() {
+    let gate = failing_profile("gate");
+    let error = ConnectionFailure::new(ConnectionStep::Authentication, &gate, "denied").into();
+    let relayed = explained("gate", "middle", error);
+    let failure = ConnectionFailure::of(&relayed).unwrap();
+    assert_eq!(failure.server, "gate");
+    assert_eq!(failure.host, "gate.example.net");
+    assert_eq!(failure.target.as_deref(), Some("middle"));
+    assert_eq!(
+        failure.message,
+        "Could not connect through gate: Authentication was rejected by gate: denied"
+    );
+    let relayed = explained("middle", "web", relayed);
+    let twice = ConnectionFailure::of(&relayed).unwrap();
+    assert_eq!(twice.server, "gate");
+    assert_eq!(twice.target.as_deref(), Some("web"));
+    assert_eq!(AppError::from(twice.clone()).to_string(), twice.message);
 }

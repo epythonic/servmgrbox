@@ -28,7 +28,7 @@ pub(super) fn probe(server: &Server) -> Result<bool, AppError> {
         let error = match server.client.connect_again(profile, store) {
             Ok(mut fresh) => {
                 let answer = root_gap(&mut fresh, profile, store).map(|gap| gap.is_none());
-                let _ = fresh.disconnect();
+                fresh.disconnect();
                 return answer;
             }
             Err(error) => error,

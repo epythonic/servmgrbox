@@ -17,7 +17,7 @@ vi.mock("@/shared/api/local-files", () => local);
 // Разделитель локальных путей зависит от системы; тест проверяет его на одной.
 vi.mock("@/shared/api/window", () => ({ platform: "linux" }));
 
-const capabilities = { distro: "Debian", packageManager: "apt-get", initSystem: "systemd", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", coreutilsVariant: "GNU", root: true };
+const capabilities = { distro: "Debian", packageManager: "apt-get", systemd: true, docker: false, podman: false, sudo: true, journalctl: true, logread: false, cron: true, architecture: "x86_64", root: true };
 const done = { transferId: "t", direction: "upload", path: "", completedBytes: 1, totalBytes: 1, completedFiles: 1, totalFiles: 1, done: true };
 
 /** Запись папки `/srv` с этим именем. */

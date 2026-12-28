@@ -137,8 +137,8 @@ servmgrbox/
 │   │   ├── app_state.rs      # the data and the open sessions the commands work with
 │   │   ├── app_menu.rs       # the menu of macOS and the question before quitting
 │   │   ├── app_error.rs      # the error type of the backend; its kind is set by the app, never read from text
-│   │   ├── ssh.rs            # connections, checking the host key
-│   │   ├── ssh/              # running commands, stopping them, bastions, shell quoting
+│   │   ├── ssh.rs            # an open connection
+│   │   ├── ssh/              # the way to a server, its key, the login, the pool, running commands
 │   │   ├── command_guard.rs  # the border around the commands: a panic becomes an answer
 │   │   ├── dial.rs           # the addresses of a server one by one, the local port, the memory of rejected logins
 │   │   ├── server_path.rs    # a path on the server: the same whatever system the app runs on

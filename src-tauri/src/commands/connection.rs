@@ -68,5 +68,6 @@ pub(crate) fn disconnect_server(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<(), AppError> {
-    state.close_servers(&[server_id])
+    state.close_servers(&[server_id]);
+    Ok(())
 }

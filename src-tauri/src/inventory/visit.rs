@@ -155,7 +155,7 @@ fn call(reader: &Reader<'_>, way: &[&ServerProfile]) -> Result<VisitOutcome, App
             false,
         ))
     });
-    let _ = client.disconnect();
+    client.disconnect();
     Ok(VisitOutcome::Read {
         records: records?.unwrap_or_default(),
     })

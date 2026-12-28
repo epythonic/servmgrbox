@@ -158,7 +158,7 @@ fn free_port() -> u16 {
 /// Посредник перед `sbx-alpine-fw`. Пока поднят `frozen`, он не принимает
 /// данные от приложения, и отправка упирается в полный буфер. Возвращает
 /// свой порт.
-fn freezable_link(frozen: Arc<AtomicBool>) -> u16 {
+pub(crate) fn freezable_link(frozen: Arc<AtomicBool>) -> u16 {
     /// Копирует данные в одну сторону, пока её не закроют.
     fn copy(mut from: TcpStream, mut to: TcpStream, frozen: &AtomicBool) {
         let mut chunk = [0; 4096];

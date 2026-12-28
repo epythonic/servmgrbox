@@ -267,7 +267,7 @@ fn live_a_visit_leaves_nothing_behind() {
         .exec_ok("grep -c '^Accepted ' /tmp/sbx-visit.log")
         .unwrap();
     assert_eq!(logins.trim(), "2", "a lost connection is not opened again");
-    ssh::disconnect_server(&behind).unwrap();
+    ssh::disconnect_server(&behind);
     root.exec_ok("kill $(cat /run/sbx-visit.pid); rm -f /tmp/sbx-visit.log")
         .unwrap();
 }

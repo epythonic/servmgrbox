@@ -1014,7 +1014,7 @@ mod live_tests {
             assert!(failure.detail.contains("Nonsense"), "{}", failure.detail);
         }
         assert_eq!(other.unwrap().unit.active, ActiveState::Active);
-        crate::ssh::disconnect_server(&id).unwrap();
+        crate::ssh::disconnect_server(&id);
         let after = read_service(&live.store, &id, "ssh.service", true, None).unwrap();
         assert_eq!(after.main_pid, before.main_pid);
         let restarted = act("ssh.service", ServiceAction::Restart).unwrap();
