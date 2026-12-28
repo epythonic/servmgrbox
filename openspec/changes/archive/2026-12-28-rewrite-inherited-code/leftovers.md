@@ -37,8 +37,8 @@
 ## Как проверить самому
 
 ```bash
-python3 -I openspec/changes/rewrite-inherited-code/remaining.py --why                 # по причинам
-python3 -I openspec/changes/rewrite-inherited-code/remaining.py src-tauri/src/ssh.rs  # сами строки файла
+python3 -I openspec/changes/archive/2026-12-28-rewrite-inherited-code/remaining.py --why                 # по причинам
+python3 -I openspec/changes/archive/2026-12-28-rewrite-inherited-code/remaining.py src-tauri/src/ssh.rs  # сами строки файла
 ```
 
 Строка, для которой причины нет, печатается целиком. Сейчас таких нет.
