@@ -17,6 +17,7 @@ import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
 import { useTunnels } from "@/features/tunnels/store";
 import { useServers } from "@/features/servers/store";
+import { useKeySwitch } from "@/features/ssh-keys/switch-store";
 import { getWorkspace, saveWorkspace } from "@/shared/api/backend";
 import type { ServerDeleteResult, ServerProfile, ServerSaveResult } from "@/shared/api/models";
 import { navigationHeld } from "@/shared/lib/navigation-lock";
@@ -160,6 +161,23 @@ export const useWorkspace = defineStore("workspace", () => {
    */
   function openOn(serverId: string, section: ScreenId | null, inside?: SectionTarget): void {
     if (servers.find(serverId) && openTab(serverId) && section) go(serverId, section, inside);
+  }
+
+  /**
+   * Открывает окно перехода на SSH-ключ над разделом ключей. К серверу сначала
+   * подключаются: не вышло — окна нет, а причину показывает карточка сервера.
+   */
+  async function switchToKey(serverId: string): Promise<void> {
+    if (locked()) return;
+    setOpened(serverId, true);
+    go(serverId, "ssh-keys");
+    try {
+      await openSession(serverId);
+    } catch {
+      return;
+    }
+    // Пока шло подключение, могли уйти на другой сервер или в другой раздел.
+    if (!locked() && active.value?.serverId === serverId && active.value.section === "ssh-keys") useKeySwitch().open(serverId);
   }
 
   /**
@@ -352,5 +370,5 @@ export const useWorkspace = defineStore("workspace", () => {
     restored.value = true;
   }
 
-  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, openDockTab, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
+  return { tabs, activeId, active, activeServer, shown, restored, openTab, connect, activate, openSection, openOn, openTool, openTerminal, switchToKey, openDockTab, closeTab, disconnect, serverSaved, serverDeleted, moveTab, restore };
 });

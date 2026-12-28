@@ -22,7 +22,7 @@ Nothing to install on the servers: SSH is enough.
 
 ## Features
 
-- **Connections.** A password, a key or ssh-agent, a chain of bastion hosts, import from `~/.ssh/config`. A new or changed host key is shown before the connection goes on.
+- **Connections.** A password, a key or ssh-agent, one button to move a server from a password to a key, a chain of bastion hosts, import from `~/.ssh/config`. A new or changed host key is shown before the connection goes on.
 - **Terminal and logs.** In a panel below any section. The app asks before it closes a terminal with a running program.
 - **Server state.** CPU, memory, disks, processes, services and open ports. One bell gathers the problems of all connected servers and tells what happened while you were away.
 - **Server list.** Groups, notes and cautions. The search finds whose site, database or port is where, even without connecting.

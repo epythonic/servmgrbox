@@ -15,6 +15,7 @@ use crate::cron_failure::CronFailure;
 use crate::file_failure::FileFailure;
 use crate::firewall_failure::FirewallFailure;
 use crate::key_failure::KeyFailure;
+use crate::key_login_failure::KeyLoginFailure;
 use crate::log_failure::LogFailure;
 use crate::package_failure::PackageFailure;
 use crate::power_failure::PowerFailure;
@@ -85,6 +86,7 @@ pub(crate) enum AppError {
     ComposeFailed(Box<ComposeFailure>),
     CronFailed(Box<CronFailure>),
     KeyFailed(Box<KeyFailure>),
+    KeyLoginFailed(Box<KeyLoginFailure>),
     FirewallFailed(Box<FirewallFailure>),
     AccountFailed(Box<AccountFailure>),
     PackageFailed(Box<PackageFailure>),
@@ -289,6 +291,7 @@ refusals! {
     ComposeFailed: ComposeFailure,
     CronFailed: CronFailure,
     KeyFailed: KeyFailure,
+    KeyLoginFailed: KeyLoginFailure,
     FirewallFailed: FirewallFailure,
     AccountFailed: AccountFailure,
     PackageFailed: PackageFailure,

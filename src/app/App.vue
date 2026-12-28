@@ -48,6 +48,7 @@ import CommandPalette from "./CommandPalette.vue";
 import { useDock } from "./dock";
 import DockPanel from "./DockPanel.vue";
 import { useInventoryWatch } from "./inventory-watch";
+import KeySwitch from "./KeySwitch.vue";
 import { mayChange, mayClose } from "./leaving";
 import OperationBar from "./OperationBar.vue";
 import { useOperationTexts } from "./operations";
@@ -250,6 +251,7 @@ onBeforeUnmount(() => {
     <SettingsDialog v-if="overlay === 'settings'" @close="overlay = null" @vault="overlay = 'vault'" />
     <VaultDialog v-if="overlay === 'vault'" v-model:lock-minutes="settings.vaultLockMinutes" @close="overlay = null" />
     <ServerDialog v-if="servers.form" :request="servers.form" :leave="mayChange" @close="servers.closeForm()" @saved="onServerSaved" />
+    <KeySwitch v-if="ready" />
     <InventoryDialog v-if="describedServer && !servers.form" :server="describedServer" :name-of="serverName" @close="described = null" @edit="servers.openForm('edit', describedServer.id)" />
     <ConfirmDialog />
     <NewsStack :name-of="serverName" @open="workspace.openOn" />

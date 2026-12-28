@@ -427,6 +427,30 @@
       ];
       fake.keyFacts.otherLines = 2;
     },
+    /**
+     * Переход на ключ: `s1` подключён по паролю, через него ходит `s3`, а `s2` уже
+     * входит по ключу. У компьютера есть ключи всех видов, у агента — свой и общий.
+     */
+    keySwitch: () => {
+      seeds.keys();
+      fake.settings.language = "ru";
+      fake.keys = [fake.key("old@desk")];
+      Object.assign(fake.servers[1], { authMethod: "privateKey", keyPath: "/home/u/.ssh/shared" });
+      fake.servers.push({ ...fake.servers[1], id: "s3", name: "Inner", authMethod: "password", keyPath: null, jumpHostId: "s1" });
+      const agented = fake.agentKey("vault key");
+      fake.agents = { "": { state: "listed", address: "/run/agent.sock", detail: "", keys: [fake.agentKey("same", { fingerprint: "SHA256:plain" }), agented, fake.agentKey("signed", { usage: "certificate" })] } };
+      fake.loginKeys = [
+        fake.loginKey("lone", { state: "noPublicHalf", fingerprint: null, algorithm: "ssh-rsa" }),
+        fake.loginKey("locked", { state: "needsPhrase" }),
+        fake.loginKey("old", { state: "oldFormat", algorithm: "ssh-rsa" }),
+        fake.loginKey("plain"),
+        fake.loginKey("shared", { state: "phraseSaved" }),
+      ];
+    },
+    /** То же на английском. */
+    keySwitchEnglish: () => { seeds.keySwitch(); fake.settings.language = "en"; },
+    /** То же без единого ключа. */
+    noKeys: () => { seeds.keySwitch(); fake.loginKeys = []; fake.agents = { "": { state: "noAddress", address: null, detail: "", keys: [] } }; },
     /** Две вкладки прошлого запуска, выбрана вторая. */
     restored: () => { fake.workspace = { tabs: [{ serverId: "s1", section: "services" }, { serverId: "s2", section: "files" }], activeServerId: "s2" }; fake.settings.language = "ru"; },
     /** Окно macOS: рамку и кнопки рисует система, интерфейс увеличен. */
@@ -720,6 +744,10 @@
       limits: { from: null, command: null, expires: null, authority: false, restricted: false }, unknownOptions: [], verdict: { kind: "works" }, sure: (change.verdict?.kind ?? "works") === "works", own: "no", ...change,
     };
   };
+  /** Ключ из `~/.ssh` для перехода; фраза у всех одна — `right words`. */
+  fake.loginKey = (name, change = {}) => ({ path: `/home/u/.ssh/${name}`, name, algorithm: "ssh-ed25519", fingerprint: `SHA256:${name}`, state: "ready", ...change });
+  /** Отказ перевести сервер на ключ в том виде, в каком его отдаёт бэкенд. */
+  fake.keyLoginFailure = (reason, change = {}) => ({ kind: "keyLoginFailed", reason, obstacle: null, verdict: null, connection: null, left: null, detail: "", ...change });
   /** Отказ по ключам в том виде, в каком его отдаёт бэкенд. */
   fake.keyFailure = (reason, change = {}) => ({ kind: "keyFailed", reason, target: "", detail: "", ...change });
   /** Разбирает «вид данные комментарий»; данными служит слово, а отпечатком — оно же. */
@@ -1038,6 +1066,25 @@
       if (present) return { status: "alreadyPresent", id: present.id };
       fake.keys.push(added);
       return { status: "done", id: added.id };
+    },
+    list_login_keys: () => structuredClone(fake.loginKeys),
+    create_login_key: ({ phrase }) => {
+      if (phrase === "") throw fake.keyLoginFailure("phraseNeeded");
+      const made = fake.loginKey("servmgrbox_ed25519", { state: phrase === null ? "ready" : "needsPhrase" });
+      fake.loginKeys.push(made);
+      return structuredClone(made);
+    },
+    // Как настоящий бэкенд: фраза проверяется до сервера, а настройки меняются последними.
+    switch_to_key: ({ serverId, key }) => {
+      const file = fake.loginKeys.find(({ path }) => path === key.path);
+      if (file && ["needsPhrase", "phraseUnknown"].includes(file.state)) {
+        if (!key.phrase) throw fake.keyLoginFailure("phraseNeeded");
+        if (key.phrase !== "right words") throw fake.keyLoginFailure("phraseWrong");
+      }
+      const server = fake.servers.find((item) => item.id === serverId);
+      Object.assign(server, file ? { authMethod: "privateKey", keyPath: key.path } : { authMethod: "agent", agentKey: key.publicKey });
+      fake.keys.push(fake.key(file?.name ?? "agent key", { own: "yes" }));
+      return { server: structuredClone(server), invalidatedServerIds: fake.routedThrough(serverId) };
     },
     // Как настоящий бэкенд: опасность считается по файлу, а не по списку на экране.
     remove_authorized_key: ({ id, accepted, settings }) => {

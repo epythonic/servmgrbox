@@ -5,7 +5,7 @@
 //! завершается только после записи хранилища паролей. Соединения модуль не
 //! закрывает, а называет серверы, у которых их надо закрыть.
 
-use crate::credentials::SecretChange;
+use crate::credentials::{Secret, SecretChange, SecretChanges};
 use crate::host_name::{self, HostProblem};
 use crate::inventory::{records, visits};
 use crate::models::{AuthMethod, ServerCard, ServerDraft, ServerProfile, SummaryAddress};
@@ -314,6 +314,48 @@ pub(crate) fn save(store: &Store, draft: &ServerDraft) -> Result<ServerSaveResul
         server,
         invalidated_server_ids,
     })
+}
+
+/// Меняет только способ входа: берёт его из `next`, а остальное — из настроек,
+/// какими они сохранены сейчас. `phrase` — новая фраза ключа; пароли остаются.
+///
+/// Отказывает, если сервер с тех пор стал другим: вход проверяли не на нём.
+pub(crate) fn change_login(
+    store: &Store,
+    next: &ServerProfile,
+    phrase: Option<&Secret>,
+) -> Result<ServerSaveResult, AppError> {
+    let now = store.get_server(&next.id)?;
+    let same_place = SummaryAddress::from(&now) == SummaryAddress::from(next);
+    if !same_place || now.username != next.username {
+        return Err(ServerFailure::new(ServerReason::Gone, "").into());
+    }
+    let draft = ServerDraft {
+        id: now.id,
+        is_new: false,
+        name: now.name,
+        host: now.host,
+        username: now.username,
+        port: now.port.into(),
+        auth_method: next.auth_method.clone(),
+        key_path: next.key_path.clone(),
+        agent_key: next.agent_key.clone(),
+        agent_path: next.agent_path.clone(),
+        jump_host_id: now.jump_host_id,
+        group_name: now.group_name,
+        tags: now.tags,
+        notes: now.notes,
+        card: now.card,
+        favorite: now.favorite,
+        secrets: SecretChanges {
+            key_passphrase: phrase.map_or(SecretChange::Keep, |phrase| {
+                SecretChange::Set(phrase.clone())
+            }),
+            ..SecretChanges::default()
+        },
+        secrets_from: None,
+    };
+    save(store, &draft)
 }
 
 /// Пишет профиль, карточку и заметки. Время последнего подключения у известного сервера не

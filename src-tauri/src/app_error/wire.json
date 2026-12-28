@@ -125,6 +125,44 @@
     "target": "/home/ann/.ssh"
   },
   {
+    "connection": {
+      "counted": true,
+      "detail": "Permission denied",
+      "host": "192.0.2.1",
+      "login": {
+        "key": "~/.ssh/work",
+        "method": "privateKey",
+        "offers": [
+          "publicKey",
+          "keyboardInteractive"
+        ],
+        "secondFactor": false,
+        "serverId": "gate",
+        "username": "ann"
+      },
+      "message": "Authentication was rejected by Gate: Permission denied",
+      "port": 2222,
+      "server": "Gate",
+      "serverId": "gate",
+      "step": "authentication",
+      "target": "Web"
+    },
+    "detail": "no",
+    "kind": "keyLoginFailed",
+    "left": {
+      "path": "/home/ann/.ssh/authorized_keys",
+      "sure": false
+    },
+    "obstacle": {
+      "kind": "pubkeyOff"
+    },
+    "reason": "loginFailed",
+    "verdict": {
+      "kind": "tooShort",
+      "required": 2048
+    }
+  },
+  {
     "detail": "ERROR: Bad port",
     "kind": "firewallFailed",
     "reason": "rejected",

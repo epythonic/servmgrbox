@@ -8,8 +8,9 @@
 //! согласия, и опасность определяется по файлу на сервере, а не по списку на
 //! экране.
 //!
-//! Ключ никогда не проверяется пробным входом: новые OpenSSH на время
-//! отбрасывают адрес, с которого были неудачные попытки.
+//! Ключи списка никогда не проверяются пробным входом: новые OpenSSH на время
+//! отбрасывают адрес, с которого были неудачные попытки. Один вход делает только
+//! переход на ключ (`key_login.rs`) — сразу после записи и по просьбе пользователя.
 
 mod access;
 mod edit;
@@ -17,9 +18,11 @@ mod line;
 mod models;
 mod options;
 mod own_key;
+mod prospect;
 mod verdict;
 
 pub(crate) use self::models::*;
+pub(crate) use self::prospect::{foresee, Hindrance};
 use crate::key_failure::{KeyFailure, KeyReason};
 use crate::remote_write::{read_remote_bytes, Remote as _, SshRemote};
 use crate::server_call::ServerCall;
@@ -36,6 +39,8 @@ use std::collections::HashSet;
 
 /// Предел размера файла ключей. Тысячи ключей укладываются в него с запасом.
 const AUTHORIZED_KEYS_LIMIT: usize = 1024 * 1024;
+/// Сколько раз убирать свою строку, пока файл меняет кто-то ещё.
+const TAKE_BACK_ATTEMPTS: usize = 3;
 /// Сколько ключей показывается в списке.
 const LISTED_KEYS_LIMIT: usize = 1_000;
 
@@ -242,6 +247,26 @@ pub(crate) fn add(call: &ServerCall, key: &str) -> Result<KeyAddResult, AppError
     with_client(call, |client, _| edit::add(client, key))
 }
 
+/// То же на уже открытом соединении.
+pub(crate) fn add_over(client: &mut SshClient, key: &str) -> Result<KeyAddResult, AppError> {
+    edit::add(client, key)
+}
+
+/// Убирает строку, которую только что записал `add_over`. Согласия не спрашивает:
+/// возвращается прежнее, а вошло приложение не этим ключом. Нет такой строки —
+/// убирать уже нечего.
+pub(crate) fn take_back(client: &mut SshClient, id: &str) -> Result<(), AppError> {
+    let accepted = [KeyRisk::Last, KeyRisk::Own];
+    // Файл мог измениться между чтением и записью: тогда он читается ещё раз.
+    for _ in 0..TAKE_BACK_ATTEMPTS {
+        match edit::remove(client, id, &accepted, None, &ConnectionKey::None)? {
+            KeyRemoveResult::Done | KeyRemoveResult::NotFound => return Ok(()),
+            KeyRemoveResult::Changed | KeyRemoveResult::NeedsConsent { .. } => {}
+        }
+    }
+    Err(KeyFailure::new(KeyReason::NotWritten).into())
+}
+
 /// Удаляет ключ. `accepted` — опасности, с которыми пользователь согласился;
 /// если их больше, ничего не пишется, и ответ называет их все.
 pub(crate) fn remove(
@@ -366,7 +391,7 @@ mod tests {
 /// Сквозные тесты на настоящем sshd; как их запускать, описано в
 /// `remote_write::live_tests`.
 #[cfg(test)]
-mod live_tests {
+pub(crate) mod live_tests {
     use super::line::tests::{EC, EC_PRINT, ED, ED_PRINT, NEW, RSA, RSA_PRINT};
     use super::*;
     use crate::app_error::Refusal;
@@ -376,7 +401,7 @@ mod live_tests {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Ждёт своей очереди; упавший тест очередь не занимает.
-    fn turn() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> {
         ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

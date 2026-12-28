@@ -9,16 +9,23 @@ use super::login::{self, ready_agent};
 use super::operations::Cancellation;
 use super::visit::VisitWatch;
 use super::{set_patience, SshClient, KEEPALIVE_INTERVAL_SECONDS};
-use crate::credentials::SecretKind;
+use crate::app_error::Refusal as _;
+use crate::credentials::{Secret, SecretKind};
 use crate::dial::{dial, was_rejected_recently, DialFailure, Entry, Route};
 use crate::models::{AuthMethod, ServerProfile};
 use crate::storage::Store;
 use crate::AppError;
 use ssh2::Session;
 use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Сколько серверов может быть в пути вместе с конечным.
 const CHAIN_LIMIT: usize = 16;
+/// Сколько раз проверять вход, если пропадает сеть.
+const LOGIN_CHECKS: u32 = 2;
+/// Пауза между такими проверками.
+const LOGIN_CHECK_PAUSE: Duration = Duration::from_secs(1);
 
 /// Обстоятельства подключения, общие для всех серверов пути.
 pub(super) struct Attempt<'a> {
@@ -28,6 +35,8 @@ pub(super) struct Attempt<'a> {
     pub entry: Entry,
     /// Сторож визита, если это визит.
     pub watch: Option<&'a VisitWatch>,
+    /// Фраза ключа, которой в хранилище ещё нет, и сервер, к которому она относится.
+    trial: Option<(&'a str, &'a Secret)>,
     /// Слежение за путём через промежуточные серверы.
     way: WayGuard,
 }
@@ -54,7 +63,24 @@ impl<'a> Attempt<'a> {
             cancellation,
             entry,
             watch,
+            trial: None,
             way: WayGuard::new(cancellation),
+        }
+    }
+
+    /// Секрет для входа на этот сервер: из проверяемых настроек или из хранилища.
+    pub(super) fn secret(
+        &self,
+        profile: &ServerProfile,
+        kind: SecretKind,
+    ) -> Result<Option<Zeroizing<String>>, AppError> {
+        match self.trial {
+            Some((server_id, phrase))
+                if server_id == profile.id && matches!(kind, SecretKind::KeyPassphrase) =>
+            {
+                Ok(Some(Zeroizing::new(phrase.to_string())))
+            }
+            _ => self.store.get_secret(&profile.id, kind),
         }
     }
 
@@ -234,8 +260,48 @@ impl SshClient {
         profile: &ServerProfile,
         store: &Store,
     ) -> Result<Self, AppError> {
+        self.enter_again(profile, None, store)
+    }
+
+    /// То же с фразой ключа, которой в хранилище ещё нет.
+    fn enter_again(
+        &self,
+        profile: &ServerProfile,
+        phrase: Option<&Secret>,
+        store: &Store,
+    ) -> Result<Self, AppError> {
         let entry = Entry::Again(self.address);
-        Attempt::new(store, &Cancellation::default(), entry, None).connect(profile)
+        let cancellation = Cancellation::default();
+        let attempt = Attempt {
+            trial: phrase.map(|phrase| (profile.id.as_str(), phrase)),
+            ..Attempt::new(store, &cancellation, entry, None)
+        };
+        attempt.connect(profile)
+    }
+
+    /// Проверяет вход с этими настройками, сохранены они или ещё нет: `phrase` —
+    /// фраза ключа, которой нет в хранилище. Сеть могла моргнуть, поэтому попыток
+    /// несколько, но отказ во входе не повторяется: OpenSSH штрафует за него адрес.
+    pub(crate) fn check_login(
+        &self,
+        profile: &ServerProfile,
+        phrase: Option<&Secret>,
+        store: &Store,
+    ) -> Result<Self, AppError> {
+        let mut attempt = 1;
+        loop {
+            let error = match self.enter_again(profile, phrase, store) {
+                Ok(fresh) => return Ok(fresh),
+                Err(error) => error,
+            };
+            let refused = error.is_question()
+                || ConnectionFailure::of(&error).is_some_and(|failure| failure.step.needs_user());
+            if refused || attempt == LOGIN_CHECKS {
+                return Err(error);
+            }
+            attempt += 1;
+            std::thread::sleep(LOGIN_CHECK_PAUSE);
+        }
     }
 }
 

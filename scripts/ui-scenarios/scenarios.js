@@ -7062,7 +7062,178 @@
     empty.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, listFileScenarios, problemsScenarios, messagesScenarios, summaryScenarios, helpScenarios];
+  /** Переход сервера с пароля на SSH-ключ: выбор, создание, отказы и итог. */
+  async function keySwitchScenarios() {
+    const at = (name) => `[data-switch="${name}"]`;
+    const key = (name) => `[data-switch-key="${name}"]`;
+    const start = async (seed) => {
+      const page = await openFrame(seed, '[data-shell="connect"]');
+      const calm = async () => { await until(() => page.fake.busy() === 0, "the backend to answer"); await pause(120); };
+      const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+      const connect = async () => { await page.click('[data-shell="connect"]'); await until(() => page.count('[data-keys="table"]') === 1, "the keys"); await calm(); };
+      const open = async () => { await page.click('[data-keys="switch"]'); await until(() => page.count(key("new")) === 1, "the window"); await calm(); };
+      return { page, server: page.fake, calm, flat, connect, open, shown: () => page.count(at("dialog")) === 1, sent: () => page.fake.argsOf("switch_to_key") };
+    };
+    const menu = async (page, action) => { await page.click(".server-button"); await until(() => page.count('[role="menuitem"]') > 0, "the menu"); const items = page.texts('[role="menuitem"]'); const index = items.findIndex((text) => text.includes(action)); if (index >= 0) { page.window.document.querySelectorAll('[role="menuitem"]')[index].click(); await pause(); } return items; };
+
+    // Выбор: каждый ключ с причиной, ни один не выбран за пользователя.
+    const first = await start("keySwitch");
+    let { page, server, calm, flat, connect, open, shown, sent } = first;
+    await connect();
+    check("key switch: the section says how the app signs in and offers the switch", flat('[data-keys="offer"]').includes("по паролю") && page.count('[data-keys="switch"]') === 1, flat('[data-keys="offer"]'));
+    await open();
+    const names = page.attrs("[data-switch-key]", "data-switch-key").join();
+    check("key switch: the keys of the computer, of the agent and a new one are offered", names === "lone,locked,old,plain,shared,vault key,signed,new", names);
+    check("key switch: nothing is chosen for the user", page.count(".choice input:checked") === 0 && page.attr(at("submit"), "disabled") !== null);
+    const closed = [...page.window.document.querySelectorAll("[data-switch-key]:has(input:disabled)")].map((element) => element.dataset.switchKey).join();
+    check("key switch: keys that will not do are shown with the reason", closed === "lone,old,signed" && flat(key("lone")).includes(".pub") && flat(key("old")).includes("старый формат") && flat(key("signed")).includes("сертификат"), `${closed} ${flat(key("lone"))}`);
+    check("key switch: it is said what will happen and that the password stays", ["пользователю root", "проверит вход", "продолжит работать"].every((part) => flat(".facts").includes(part)), flat(".facts"));
+    const [content, footer] = [".content", "footer"].map((part) => page.rect(`${at("dialog")} ${part}`));
+    check("key switch: the keys scroll and never lie under the buttons", content.bottom <= footer.top + 1 && footer.bottom <= 700, `${content.bottom} / ${footer.top}..${footer.bottom}`);
+
+    // Фраза: её просят только там, где она нужна, и ошибка стоит у поля.
+    await page.click(`${key("shared")} input`);
+    check("key switch: a saved passphrase is not asked for", page.count(at("phrase")) === 0 && flat(key("shared")).includes("уже сохранена"));
+    await page.click(`${key("locked")} input`);
+    await page.fill(at("phrase"), "wrong words");
+    await page.click(at("submit"));
+    await calm();
+    check("key switch: a wrong passphrase is named at its field", page.attr(at("phrase"), "aria-invalid") === "true" && flat(".fields").includes("Фраза не подходит") && page.count(at("problem")) === 0 && shown(), flat(".fields").slice(-200));
+    const [field, chosenKey] = [page.rect(at("phrase")), page.rect(key("locked"))];
+    check("key switch: the passphrase stands right under its key and has the cursor", field.top >= chosenKey.bottom && field.top < page.rect(key("old")).top && page.window.document.activeElement === page.find(at("phrase")), `${field.top} ${chosenKey.bottom}`);
+    await page.click(`${key("plain")} input`);
+    await page.click(`${key("locked")} input`);
+    check("key switch: another key forgets the passphrase and the reason", page.value(at("phrase")) === "" && page.attr(at("phrase"), "aria-invalid") === "false");
+
+    // Отказы: каждый назван, вход остался по паролю, окно на месте.
+    await page.click(`${key("plain")} input`);
+    const refused = async (failure) => { server.next.switch_to_key = () => { throw failure; }; await page.click(at("submit")); await calm(); return flat(at("problem")); };
+    let words = await refused(server.keyLoginFailure("obstacle", { obstacle: { kind: "pubkeyOff" } }));
+    check("key switch: a known obstacle is named and nothing was written", words.includes("PubkeyAuthentication no") && words.includes("Ничего не записано") && words.includes("по-прежнему входит на сервер по паролю"), words);
+    words = await refused(server.keyLoginFailure("unfit", { verdict: { kind: "tooShort", required: 3072 } }));
+    check("key switch: an unfit key is explained", words.includes("не короче 3072"), words);
+    words = await refused(server.keyLoginFailure("restricted", { verdict: { kind: "commandOnly" } }));
+    check("key switch: a restricted line of the same key is explained", words.includes("с ограничением") && words.includes("только команду"), words);
+    const { kind: _kind, ...connection } = server.connectionFailure("authentication", "s1", "<b>denied</b>", null, { method: "privateKey", key: "/home/u/.ssh/plain" });
+    words = await refused(server.keyLoginFailure("loginFailed", { connection, obstacle: { kind: "writable", path: "/home/u" }, left: { path: "/home/u/.ssh/authorized_keys", sure: true } }));
+    check("key switch: a rejected login tells the reason, the likely cause and what stayed", ["Войти по этому ключу не удалось", "Вероятная причина", "/home/u может писать", "<b>denied</b>", "Строка ключа осталась на сервере: /home/u/.ssh/authorized_keys"].every((part) => words.includes(part)) && page.count(`${at("problem")} b`) === 0, words);
+    words = await refused(server.keyLoginFailure("writeLost", { detail: "socket closed", left: { path: "/home/u/.ssh/authorized_keys", sure: false } }));
+    check("key switch: a line that may have stayed is not called certain", words.includes("могла остаться") && words.includes("socket closed"), words);
+    words = await refused(server.keyFailure("noSpace", { detail: "write failed" }));
+    check("key switch: a refusal of the key file keeps its own words", words.includes("не хватило места") && words.includes("write failed") && words.includes("по-прежнему"), words);
+    check("key switch: the buttons stay in sight under a long refusal", page.rect(at("submit")).bottom <= 700 && page.rect(at("submit")).height > 0);
+    check("key switch: the server still signs in with the password", server.servers[0].authMethod === "password" && page.count('[data-keys="offer"]') === 1);
+
+    // Отмена и вопрос о работе, которая оборвётся.
+    server.hold("switch_to_key");
+    await page.click(at("submit"));
+    await until(() => page.count(at("stage")) === 1, "the running switch");
+    check("key switch: the running switch is told and the keys are closed", flat(at("stage")).includes("проверяем вход") && page.attr(".fields", "disabled") !== null && page.attr(at("submit"), "disabled") !== null);
+    server.next.switch_to_key = () => { throw { kind: "cancelled", message: "Operation cancelled" }; };
+    await page.click(at("cancel"));
+    check("key switch: the button asks the backend to stop", server.argsOf("cancel_operation").length === 1 && shown());
+    server.release("switch_to_key");
+    await calm();
+    check("key switch: a cancelled switch says that nothing changed", flat(at("cancelled")).includes("ничего не изменилось") && page.count(at("problem")) === 0, flat(at("cancelled")));
+    page.window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await pause(100);
+    check("key switch: Escape closes the window", !shown());
+
+    await page.click('[data-section="terminal"]');
+    await until(() => page.count("[data-dock-tab]") === 1, "the terminal");
+    await calm();
+    server.terminalJob = { state: "running", name: "vim" };
+    await open();
+    await page.click(`${key("plain")} input`);
+    const before = sent().length;
+    await page.click(at("submit"));
+    await until(() => page.count('[data-shell="confirm"]') === 1, "the question about the terminal");
+    const question = flat('[data-shell="confirm"]');
+    check("key switch: the question names the work and the servers behind this one", question.includes("Перейти на ключ и закрыть соединения?") && question.includes("vim") && question.includes("Inner"), question);
+    await page.click('[data-shell="confirm-no"]');
+    await calm();
+    check("key switch: refusing changes nothing and keeps the choice", sent().length === before && shown() && page.count(`${key("plain")} input:checked`) === 1);
+
+    // Удача: окно закрыто, сервер подключён заново, ключ отмечен, кнопки больше нет.
+    await page.click(at("submit"));
+    await page.click('[data-shell="confirm-yes"]');
+    await until(() => page.count('[data-keys="notice"]') === 1, "the outcome");
+    await calm();
+    check("key switch: the app connects again with the key", !shown() && server.argsOf("connect_server").length === 2 && page.count('[data-keys="own"]') === 1);
+    check("key switch: the outcome names the key and says the password still works", flat('[data-keys="notice"]').includes("по ключу plain") && flat('[data-keys="notice"]').includes("Пароль на сервере по-прежнему работает"), flat('[data-keys="notice"]'));
+    check("key switch: the switch is not offered again", page.count('[data-keys="offer"]') === 0 && !(await menu(page, "нет такого")).some((text) => text.includes("Перейти на SSH-ключ")));
+    const last = sent().at(-1);
+    check("key switch: the path and the known settings are sent, and no passphrase", last.key.path === "/home/u/.ssh/plain" && last.key.phrase === null && last.settings?.requiredRsaSize === 1024, JSON.stringify(last));
+    page.close();
+
+    // Ключей нет: окно сразу предлагает создать.
+    ({ page, server, calm, flat, connect, open, shown, sent } = await start("noKeys"));
+    await connect();
+    await open();
+    check("key switch: without keys a new one is offered at once", page.count(`${key("new")} input:checked`) === 1 && page.count("[data-switch-key]") === 1 && page.count(at("phrase-new")) === 1 && page.count(at("problem")) === 0);
+    await page.click(at("submit"));
+    check("key switch: a passphrase is wanted", page.attr(at("phrase-new"), "aria-invalid") === "true" && server.argsOf("create_login_key").length === 0);
+    await page.fill(at("phrase-new"), "right words");
+    await page.fill(at("phrase-repeat"), "right word");
+    await page.click(at("submit"));
+    check("key switch: passphrases that differ are named at the second field", page.attr(at("phrase-repeat"), "aria-invalid") === "true" && page.attr(at("phrase-new"), "aria-invalid") === "false" && page.window.document.activeElement === page.find(at("phrase-repeat")) && server.argsOf("create_login_key").length === 0);
+    await page.click(at("bare"));
+    check("key switch: a key without a passphrase is a choice with a warning", page.count(at("phrase-new")) === 0 && flat(at("bare-warning")).includes("любой, кто получит файл"));
+    await page.click(at("bare"));
+    await page.fill(at("phrase-new"), "right words");
+    await page.fill(at("phrase-repeat"), "right words");
+
+    // Ключ создан, а сервер отказал: второй раз создавать его не нужно.
+    server.next.switch_to_key = () => { throw server.keyLoginFailure("noShell"); };
+    await page.enter(at("phrase-repeat"));
+    await calm();
+    check("key switch: a created key stays chosen after a refusal", flat(at("created")).includes("/home/u/.ssh/servmgrbox_ed25519") && page.count(`${key("servmgrbox_ed25519")} input:checked`) === 1 && page.value(at("phrase")) === "right words" && page.count(at("problem")) === 1, flat(at("created")));
+    await page.click(at("submit"));
+    await until(() => page.count('[data-keys="notice"]') === 1, "the outcome of the second try");
+    check("key switch: the second try uses the same key", server.argsOf("create_login_key").length === 1 && sent().length === 2 && sent()[1].key.phrase === "right words" && server.servers[0].authMethod === "privateKey");
+    page.close();
+
+    // Меню сервера: сначала подключение, а без него окна нет.
+    ({ page, server, calm, flat, shown, sent } = await start("keySwitch"));
+    server.next.connect_server = () => { throw server.connectionFailure("timeout", "s1", "timed out"); };
+    await menu(page, "Перейти на SSH-ключ");
+    await until(() => page.count('[data-shell="connect-failure"]') === 1, "the failed connection");
+    check("key switch: without a connection the reason is shown and no window", !shown() && page.count('[data-shell="connect-failure"]') === 1);
+    await menu(page, "Перейти на SSH-ключ");
+    await until(() => page.count(at("dialog")) === 1, "the window from the menu");
+    await calm();
+    check("key switch: the menu opens the window over the keys", page.count('[data-keys="table"]') === 1);
+
+    // Ключ агента: сказано о подтверждении, и отправлена его открытая половина.
+    await page.click(`${key("vault key")} input`);
+    check("key switch: a key of the agent warns about the confirmation", flat(at("agent")).includes("подтверждение") && page.count(at("phrase")) === 0);
+    await page.click(at("submit"));
+    await until(() => page.count('[data-keys="notice"]') === 1, "the outcome with the agent");
+    check("key switch: the public half of the agent is sent", sent().at(-1).key.kind === "agent" && sent().at(-1).key.publicKey.endsWith("vault key") && server.servers[0].authMethod === "agent");
+    await calm();
+    check("key switch: a server that signs in through the agent gets no offer", page.count('[data-keys="offer"]') === 0 && !(await menu(page, "нет такого")).some((text) => text.includes("Перейти на SSH-ключ")));
+    page.close();
+
+    // Наименьшее окно и английский язык: кнопки на месте, поле с ошибкой видно, русских слов нет.
+    ({ page, server, calm, flat, connect, open } = await start("keySwitchEnglish"));
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await connect();
+    await open();
+    await page.click(`${key("new")} input`);
+    await page.click(at("submit"));
+    const [wrong, buttons, view] = [page.rect(at("phrase-new")), page.rect(at("submit")), page.rect(`${at("dialog")} .content`)];
+    check("key switch: in the smallest window the field to correct and the buttons are in sight", buttons.bottom <= 480 && buttons.right <= 640 && wrong.top >= view.top && wrong.bottom <= view.bottom, `${wrong.top}..${wrong.bottom} in ${view.top}..${view.bottom}, ${buttons.bottom}`);
+    check("key switch: nothing runs out of the window sideways", page.find(`${at("dialog")} .content`).scrollWidth <= page.find(`${at("dialog")} .content`).clientWidth);
+    server.next.create_login_key = () => { throw server.keyLoginFailure("notCreated", { detail: "disk full" }); };
+    await page.click(at("bare"));
+    await page.click(at("submit"));
+    await calm();
+    check("key switch: a key that could not be created is explained", flat(at("problem")).includes("could not be created") && flat(at("problem")).includes("disk full") && server.argsOf("switch_to_key").length === 0, flat(at("problem")));
+    check("key switch: the English window has no Russian words", !/[а-яё]/iu.test(flat(at("dialog"))), flat(at("dialog")).match(/\S*[а-яё]+\S*/iu)?.[0] ?? "");
+    page.close();
+  }
+
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, keySwitchScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, listFileScenarios, problemsScenarios, messagesScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его

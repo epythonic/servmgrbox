@@ -9,6 +9,7 @@ After this version has opened the data of the app, version 2.1.1 cannot open the
 ### New
 
 - Messages: what happened to the connected servers and how it ended, even while you were away. A service that failed at night and came up again, a disk that filled up, a lost connection. They stand next to the present problems under the same bell, which marks the new ones; a message opens its server. They are kept for 30 days and can be deleted all at once.
+- Switching a server from a password to an SSH key with one button, in the SSH keys section and in the menu of the server. Choose a key of this computer or of ssh-agent, or let the app create one. The app puts the public half on the server, logs in with the key to check it, and only then changes the settings. If anything fails, it goes on using the password and takes the key back. The password on the server keeps working.
 
 ### Changed
 

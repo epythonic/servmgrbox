@@ -249,6 +249,7 @@ pub(super) fn find_key(line: &[u8]) -> Result<KeyLine, NotAKey> {
 }
 
 /// Ключ в строке или `None`, если строка — не ключ.
+#[cfg(test)]
 pub(super) fn parse_key_line(line: &[u8]) -> Option<KeyLine> {
     find_key(line).ok()
 }

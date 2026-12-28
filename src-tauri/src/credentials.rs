@@ -104,6 +104,19 @@ impl std::ops::Deref for Secret {
     }
 }
 
+impl From<Zeroizing<String>> for Secret {
+    fn from(text: Zeroizing<String>) -> Self {
+        Self(text)
+    }
+}
+
+#[cfg(test)]
+impl From<String> for Secret {
+    fn from(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+}
+
 impl fmt::Debug for Secret {
     /// Сам секрет в отладочный вывод не попадает.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -404,6 +417,17 @@ impl CredentialStore {
             .get(server_id)
             .and_then(|credentials| credentials.get(kind))
             .map(|secret| secret.0.clone()))
+    }
+
+    /// Можно ли сейчас записать секрет. Ошибка — просьба отпереть хранилище или
+    /// придумать мастер-пароль; спрашивают об этом до изменения, которое секретом
+    /// закончится.
+    pub(crate) fn ensure_open(&self) -> Result<(), AppError> {
+        let state = self.state();
+        match state.unlocked {
+            Some(_) => Ok(()),
+            None => Err(state.locked()),
+        }
     }
 
     /// Какие секреты сервера сохранены; `None`, если хранилище заперто и узнать

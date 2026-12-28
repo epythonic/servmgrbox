@@ -2,7 +2,7 @@
 import { heading, list, text, warning, type Blocks } from "../../article";
 
 export const connection: Blocks = [
-  text("The app speaks SSH itself, without the `ssh` program. You can log in with a password, with a private key file or through ssh-agent."),
+  text("The app speaks SSH itself, without the `ssh` program. You can log in with a password, with a private key file or through ssh-agent. To move a server from a password to a key, use the button {=keys.switch.title} in the section {@ssh-keys}."),
   heading("Through an agent"),
   text("An agent is a program that keeps private keys and signs the login itself: `ssh-agent`, a password manager, the service of a hardware key. The app gets only the signature, and such a login needs no master password."),
   list(

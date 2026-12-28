@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::account_failure::{AccountFailure, AccountReason};
+use crate::authorized_keys::{KeyObstacle, KeyVerdict};
 use crate::cleanup_failure::{CleanupFailure, CleanupReason};
 use crate::command_failure::{CommandFailure, CommandField, CommandReason};
 use crate::compose_failure::{ComposeFailure, ComposeReason};
@@ -16,6 +17,7 @@ use crate::cron_schedule::{CronKind, CronTiming};
 use crate::file_failure::{FileFailure, FileReason};
 use crate::firewall_failure::{FirewallFailure, FirewallReason};
 use crate::key_failure::{KeyFailure, KeyReason};
+use crate::key_login_failure::{KeyLoginFailure, KeyLoginReason, LeftKey};
 use crate::log_failure::{LogFailure, LogReason};
 use crate::models::AuthMethod;
 use crate::package_failure::{PackageFailure, PackageReason};
@@ -99,6 +101,17 @@ fn samples() -> Vec<AppError> {
         ComposeFailure::with_detail(ComposeReason::InvalidFile, "shop", HOSTILE.to_string()).into(),
         CronFailure::from(timing).into(),
         KeyFailure::at(KeyReason::TooLong, "/home/ann/.ssh", "no space").into(),
+        KeyLoginFailure {
+            obstacle: Some(KeyObstacle::PubkeyOff),
+            verdict: Some(KeyVerdict::TooShort { required: 2048 }),
+            connection: Some(rejected_login()),
+            left: Some(LeftKey {
+                path: "/home/ann/.ssh/authorized_keys".to_string(),
+                sure: false,
+            }),
+            ..KeyLoginFailure::new(KeyLoginReason::LoginFailed, "no")
+        }
+        .into(),
         FirewallFailure::about(FirewallReason::Rejected, "8080", "ERROR: Bad port").into(),
         AccountFailure::about(AccountReason::PrimaryGroup, "ann,bob", "in use").into(),
         PackageFailure::about(PackageReason::Protected, vec!["sudo".to_string()], "E: no").into(),

@@ -1966,6 +1966,49 @@ export type KeyObstacle =
   | { kind: "otherFile"; files: string[] }
   | { kind: "pubkeyOff" };
 
+/**
+ * Можно ли перейти на ключ из файла: `phraseSaved` — фраза сохранена у другого
+ * сервера, `phraseUnknown` — хранилище паролей заперто, `noPublicHalf` — нечего
+ * положить на сервер, `oldFormat` — фразу к такому файлу заранее не проверить.
+ */
+export type LoginKeyState = "ready" | "needsPhrase" | "phraseSaved" | "phraseUnknown" | "noPublicHalf" | "oldFormat";
+
+/** Ключ из `~/.ssh`, на который можно перевести сервер. Закрытой половины в нём нет. */
+export interface LoginKeyFile {
+  path: string;
+  name: string;
+  /** Тип ключа так, как его называет OpenSSH; `null`, если файл его не говорит. */
+  algorithm: string | null;
+  /** Отпечаток открытой половины, если она известна. */
+  fingerprint: string | null;
+  state: LoginKeyState;
+}
+
+/** Ключ, который выбрал пользователь; `phrase` — введённая фраза. */
+export type LoginKeyChoice =
+  | { kind: "file"; path: string; phrase: string | null }
+  | { kind: "agent"; publicKey: string };
+
+/** Почему сервер не переведён на ключ. */
+export type KeyLoginReason =
+  | "settingsChanged" | "noKey" | "noPublicHalf" | "oldFormat" | "phraseNeeded" | "phraseWrong" | "notCreated"
+  | "obstacle" | "needsMore" | "unfit" | "restricted" | "fileChanged" | "writeLost" | "loginFailed" | "noShell" | "notSaved";
+
+/** Ошибка бэкенда о переходе на ключ (`AppError::KeyLoginFailed`). Вход остался по паролю. */
+export interface KeyLoginFailure {
+  kind: "keyLoginFailed";
+  reason: KeyLoginReason;
+  /** Помеха всем ключам; при `loginFailed` — лишь вероятная причина. */
+  obstacle: KeyObstacle | null;
+  verdict: KeyVerdict | null;
+  /** Чем кончился проверочный вход. */
+  connection: Omit<ConnectionFailure, "kind"> | null;
+  /** Строка ключа, которая осталась на сервере; без `sure` это неизвестно. */
+  left: { path: string; sure: boolean } | null;
+  /** Слова системы или сервера без изменений; пусто, если их нет. */
+  detail: string;
+}
+
 /** Ограничения из параметров ключа. */
 export interface KeyLimits {
   from: string | null;

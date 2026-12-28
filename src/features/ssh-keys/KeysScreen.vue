@@ -22,6 +22,7 @@ import KeyTable from "./KeyTable.vue";
 import KeyWarnings from "./KeyWarnings.vue";
 import { placeOf, refreshPeriodMs, visibleKeys } from "./keys";
 import { knownSettings, useKeys } from "./store";
+import { useKeySwitch } from "./switch-store";
 
 const { server } = defineProps<{
   /** Сервер вкладки. Каркас создаёт экран заново для каждого сервера. */
@@ -31,6 +32,7 @@ const emit = defineEmits<{ open: [section: SectionId, target?: SectionTarget] }>
 const { t } = useI18n();
 const format = useFormatters();
 const store = useKeys();
+const keySwitch = useKeySwitch();
 
 const state = computed(() => store.stateOf(server.id));
 const list = computed(() => state.value.list);
@@ -81,6 +83,10 @@ const foot = computed(() => {
       <div class="toolbar"><SearchField v-model="query" :label="t('keys.search')" data-keys="search" /></div>
     </template>
 
+    <div v-if="server.authMethod === 'password'" class="offer" data-keys="offer">
+      <p>{{ t("keys.switch.offer") }}</p>
+      <AppButton icon="key" data-keys="switch" @click="keySwitch.open(server.id)">{{ t("keys.switch.title") }}</AppButton>
+    </div>
     <KeyWarnings v-if="list" :list="list" :settings="state.settings" :reading="state.readingSettings" @again="store.readSettings(server.id)" @folder="emit('open', 'files', { kind: 'folder', ...placeOf($event) })" />
 
     <p v-if="!visible.length" class="muted" role="status" data-keys="empty">{{ keys.length ? t("keys.list.noMatches", { query: state.query.trim() }) : t("keys.list.none") }}</p>
@@ -98,6 +104,19 @@ const foot = computed(() => {
 @layer components {
   .muted {
     color: var(--muted);
+  }
+
+  .offer {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel);
   }
 
   .toolbar {

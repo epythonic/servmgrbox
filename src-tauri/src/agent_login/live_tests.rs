@@ -42,7 +42,7 @@ const LOCKED: u8 = 3;
 
 /// Агент с ключом внутри теста: он умеет отказывать и молчать по команде, а
 /// ключ `sk-` подписывает так, как это делает брелок.
-struct SoftAgent {
+pub(crate) struct SoftAgent {
     fake: FakeAgent,
     mode: Arc<AtomicU8>,
     line: String,
@@ -50,7 +50,7 @@ struct SoftAgent {
 
 impl SoftAgent {
     /// Создаёт ключ этого вида и агента с ним.
-    fn new(kind: &'static str) -> Self {
+    pub(crate) fn new(kind: &'static str) -> Self {
         const APPLICATION: &[u8] = b"ssh:";
         let seed: [u8; 32] = rand::random();
         let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
@@ -95,6 +95,16 @@ impl SoftAgent {
             Some(signature_answer(kind, &signature))
         });
         Self { fake, mode, line }
+    }
+
+    /// Открытая половина ключа строкой.
+    pub(crate) fn line(&self) -> &str {
+        &self.line
+    }
+
+    /// Адрес агента.
+    pub(crate) fn path(&self) -> String {
+        self.fake.path()
     }
 
     /// Меняет поведение агента.
