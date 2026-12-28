@@ -186,17 +186,12 @@ fn read_key_file(client: &mut SshClient) -> Result<Option<Vec<u8>>, AppError> {
     }
     // Отказ в открытии сообщает код, а общее чтение — только текст.
     remote.sftp().open(&path).map_err(explain)?;
-    read_remote_bytes(
-        remote.sftp(),
-        &path,
-        AUTHORIZED_KEYS_LIMIT,
-        cancellation.as_ref(),
-    )
-    .map(Some)
-    .map_err(|error| match error {
-        AppError::Message { message } => refused(&message),
-        decided => decided,
-    })
+    read_remote_bytes(remote.sftp(), &path, AUTHORIZED_KEYS_LIMIT, &cancellation)
+        .map(Some)
+        .map_err(|error| match error {
+            AppError::Message { message } => refused(&message),
+            decided => decided,
+        })
 }
 
 /// Список ключей подключённого пользователя. Без `settings` о ключах сказано

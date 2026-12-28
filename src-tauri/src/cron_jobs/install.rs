@@ -8,7 +8,7 @@ use crate::cron_failure::{CronFailure, CronReason};
 use crate::cron_jobs::CronWriteResult;
 use crate::remote_write::{sha256_hex, Remote as _, SshRemote};
 use crate::server_path::ServerPath;
-use crate::ssh::{RawOutput, SshClient, COMMAND_TIMEOUT};
+use crate::ssh::{Limits, RawOutput, SshClient};
 use crate::AppError;
 use std::io::Write;
 use uuid::Uuid;
@@ -107,9 +107,10 @@ pub(super) fn read_user_crontab(client: &mut SshClient) -> Result<Option<Vec<u8>
         // оболочка входа csh.
         "env LC_ALL=C crontab -l",
         None,
-        Some(CRONTAB_LIMIT_BYTES),
-        COMMAND_TIMEOUT,
-        true,
+        Limits {
+            output: CRONTAB_LIMIT_BYTES,
+            ..Limits::default()
+        },
     )?;
     listing(&output).map_err(AppError::from)
 }

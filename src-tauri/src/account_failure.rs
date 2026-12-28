@@ -125,6 +125,7 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
             exit_code,
+            truncated: false,
         }
     }
 

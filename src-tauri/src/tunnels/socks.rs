@@ -1,6 +1,6 @@
 //! Рукопожатие SOCKS5 (RFC 1928): команда CONNECT без аутентификации.
 
-use super::pump::is_not_ready;
+use crate::ssh::exchange::is_not_ready;
 use crate::AppError;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};

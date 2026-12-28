@@ -738,7 +738,7 @@ mod tests {
             let result = std::thread::scope(|scope| {
                 scope.spawn(|| {
                     std::thread::sleep(Duration::from_millis(u64::from(step) * 80));
-                    let _ = crate::ssh::cancel_operation(&operation);
+                    crate::ssh::cancel_operation(&operation);
                 });
                 add_rule(
                     store,

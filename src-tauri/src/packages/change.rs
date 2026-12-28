@@ -14,7 +14,7 @@ use crate::package_failure::{PackageFailure, PackageReason};
 use crate::package_manager::PackageWork;
 use crate::packages::{ListsRefresh, PackageChange, PackageOutcome, PackagePlan, PackageState};
 use crate::script_output::{new_mark, sections};
-use crate::ssh::{command_error, ensure_not_cancelled, SshClient};
+use crate::ssh::{command_error, Cancellation, SshClient};
 use crate::storage::Store;
 use crate::sudo::{await_root_script_with_data, root_gap};
 use crate::AppError;
@@ -159,7 +159,11 @@ fn judge(
 fn reconnect(server: &Server) -> Result<SshClient, AppError> {
     let mut attempt = 1;
     loop {
-        match SshClient::connect_with_cancellation(server.profile, None, server.store) {
+        match SshClient::connect_with_cancellation(
+            server.profile,
+            &Cancellation::default(),
+            server.store,
+        ) {
             Ok(client) => return Ok(client),
             Err(error) if attempt == RECONNECT_TRIES => return Err(error),
             Err(_) => std::thread::sleep(RECONNECT_PAUSE),
@@ -229,7 +233,7 @@ pub(super) fn run(
     if plan.lines != shown {
         return Err(PackageFailure::named(PackageReason::Changed, name.unwrap_or_default()).into());
     }
-    ensure_not_cancelled(server.client.cancellation_token().as_ref())?;
+    server.client.cancellation_token().check()?;
     // Дальше ответ «отменено» был бы неправдой: менеджер уже не остановить.
     server.client.mark_committed();
     let mark = new_mark();

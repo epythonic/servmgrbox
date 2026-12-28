@@ -396,7 +396,7 @@ fn live_a_silent_server_does_not_hold_the_visit() {
     assert!(began.elapsed() < Duration::from_secs(3));
     let canceller = std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(500));
-        ssh::cancel_operation("live-visit").unwrap();
+        ssh::cancel_operation("live-visit");
     });
     let began = Instant::now();
     let stopped = visit::visit(&live.store, &id, false, Some("live-visit"));

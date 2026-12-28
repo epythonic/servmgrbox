@@ -472,7 +472,7 @@ fn live_a_cancelled_change_says_what_the_server_has() {
                     )
                 });
                 std::thread::sleep(Duration::from_millis(40 * step));
-                let _ = cancel_operation(&operation);
+                cancel_operation(&operation);
                 running.join().unwrap()
             });
             match result {

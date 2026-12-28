@@ -11,7 +11,7 @@ mod session;
 
 use crate::crash::{survive, CRASHED};
 use crate::long_session::SessionEnd;
-use crate::ssh::{begin_operation, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS};
+use crate::ssh::{Cancellation, Operation, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
 use crate::terminal_failure::{TerminalFailure, TerminalReason};
 use crate::AppError;
@@ -20,7 +20,7 @@ pub(crate) use session::TerminalSignal;
 use session::{Order, Wire};
 use ssh2::{Channel, ExtendedData};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -160,11 +160,8 @@ pub fn start(
     operation_id: Option<&str>,
     emit: impl Fn(TerminalSignal) + Send + 'static,
 ) -> Result<TerminalStarted, AppError> {
-    let operation = begin_operation(operation_id);
-    let cancellation = operation.as_ref().map(|operation| operation.cancellation());
-    let started = open(store, sessions, request, cancellation.as_ref(), emit);
-    finish_operation(operation);
-    started
+    let operation = Operation::begin(operation_id);
+    open(store, sessions, request, operation.cancellation(), emit)
 }
 
 /// То же без учёта операции: её нужно закончить при любом исходе.
@@ -172,7 +169,7 @@ fn open(
     store: &Store,
     sessions: &TerminalSessions,
     request: &TerminalRequest,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
     emit: impl Fn(TerminalSignal) + Send + 'static,
 ) -> Result<TerminalStarted, AppError> {
     let session_id = Uuid::parse_str(&request.session_id)
@@ -184,10 +181,8 @@ fn open(
     client
         .session_mut()
         .set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
-    client.set_nonblocking()?;
-    if cancellation.is_some_and(|token| token.load(Ordering::SeqCst)) {
-        return Err(AppError::CANCELLED);
-    }
+    client.set_nonblocking();
+    cancellation.check()?;
     let (sender, receiver) = mpsc::channel();
     let session = TerminalSession {
         server_id: request.server_id.clone(),

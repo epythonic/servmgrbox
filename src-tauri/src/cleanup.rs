@@ -335,6 +335,7 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: "Vacuuming done, freed 244.4M".to_string(),
             exit_code: 0,
+            truncated: false,
         }
     }
 

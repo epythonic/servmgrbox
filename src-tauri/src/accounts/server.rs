@@ -6,7 +6,7 @@ use crate::account_failure::AccountFailure;
 use crate::accounts::AccountOutcome;
 use crate::app_error::Refusal;
 use crate::models::ServerProfile;
-use crate::ssh::{ensure_not_cancelled, quote_shell, ExecOutput, SshClient};
+use crate::ssh::{quote_shell, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_gap, run_root_script, run_root_script_with_data};
 use crate::AppError;
@@ -80,7 +80,7 @@ impl Server<'_> {
         if let Some(gap) = root_gap(self.client, self.profile, self.store)? {
             return Err(AccountFailure::from_gap(gap).into());
         }
-        ensure_not_cancelled(self.client.cancellation_token().as_ref())?;
+        self.client.cancellation_token().check()?;
         self.client.mark_committed();
         self.client.clear_cancellation();
         Ok(())

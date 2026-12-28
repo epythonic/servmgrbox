@@ -8,8 +8,8 @@
 use crate::container_failure::{ContainerFailure, ContainerReason};
 use crate::models::ServerProfile;
 use crate::ssh::{
-    bounded_output, command_error, detect_capabilities, is_permission_error, is_permission_message,
-    quote_shell, ContainerRuntime, ExecOutput, SshClient, COMMAND_TIMEOUT, MAX_LOG_OUTPUT_BYTES,
+    command_error, detect_capabilities, is_permission_error, is_permission_message, quote_shell,
+    ContainerRuntime, ExecOutput, SshClient, COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::sudo::{self, RootMethod};
@@ -273,7 +273,7 @@ fn ensure_running(
         limit,
         COMMAND_TIMEOUT,
     )?;
-    match sudo::successful(state)?.trim() {
+    match state.successful()?.trim() {
         "true" => Ok(()),
         _ => Err(ContainerFailure::new(ContainerReason::NotRunning, container).into()),
     }
@@ -317,6 +317,9 @@ pub(crate) fn terminal_command(
     ))
 }
 
+/// Сколько байтов журнала или описания отдаётся; о лишнем говорит последняя строка.
+const MAX_LOG_OUTPUT_BYTES: usize = 1024 * 1024;
+
 /// Читает журнал или описание через Docker или Podman с правами, которые
 /// нужны этой среде.
 pub(crate) fn run_container_log_command(
@@ -335,7 +338,14 @@ pub(crate) fn run_container_log_command(
         Some(MAX_LOG_OUTPUT_BYTES),
         COMMAND_TIMEOUT,
     )?;
-    sudo::successful(output).map(bounded_output)
+    let truncated = output.truncated;
+    let mut text = output.successful()?;
+    if truncated {
+        // Последний знак мог попасть на предел и прийти не целиком.
+        text.truncate(text.trim_end_matches('\u{fffd}').len());
+        text.push_str("\n\n[Output truncated at 1 MB by servmgrbox]");
+    }
+    Ok(text)
 }
 
 /// Команда, которая читает последние строки журнала контейнера.
@@ -356,6 +366,7 @@ mod tests {
             stdout: String::new(),
             stderr: stderr.to_string(),
             exit_code,
+            truncated: false,
         }
     }
 

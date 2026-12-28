@@ -143,7 +143,7 @@ fn live_a_cancelled_command_leaves_no_processes() {
             let running =
                 scope.spawn(|| run(&live.store, &id, text, false, Some(&operation), &|_| {}));
             thread::sleep(Duration::from_millis(1500));
-            cancel_operation(&operation).unwrap();
+            cancel_operation(&operation);
             running.join().unwrap().unwrap()
         });
         assert_eq!(
@@ -159,7 +159,7 @@ fn live_a_cancelled_command_leaves_no_processes() {
         );
     }
     // Отменённая до начала команда на сервер не уходит.
-    cancel_operation("live-cancel-early").unwrap();
+    cancel_operation("live-cancel-early");
     let error = run(
         &live.store,
         &id,
@@ -242,7 +242,7 @@ fn live_a_command_runs_as_root() {
             )
         });
         thread::sleep(Duration::from_millis(2500));
-        cancel_operation("live-root").unwrap();
+        cancel_operation("live-root");
         running.join().unwrap().unwrap()
     });
     assert_eq!(stopped.outcome, CommandOutcome::Stopped { remains: false });

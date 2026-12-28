@@ -9,14 +9,13 @@ use crate::file_failure::{FileFailure, FileReason};
 use crate::remote_write::{is_directory, read_remote_bytes};
 use crate::server_files::{ServerFiles, UNSUPPORTED_NAME};
 use crate::server_path::ServerPath;
-use crate::ssh::{ensure_not_cancelled, quote_shell, with_client, with_long_work_client};
+use crate::ssh::{quote_shell, with_client, with_long_work_client, Cancellation};
 use crate::storage::Store;
 use crate::sudo::execute_privileged;
 use crate::AppError;
 use ssh2::FileStat;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{atomic::AtomicBool, Arc};
 
 /// Больше записей папки за один запрос не отдаётся.
 const MAX_PAGE_SIZE: usize = 5_000;
@@ -58,9 +57,11 @@ fn check_deletable(path: &ServerPath) -> Result<(), AppError> {
 fn delete_remote(
     sftp: &ServerFiles,
     path: &ServerPath,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<(), FileFailure> {
-    ensure_not_cancelled(cancellation).map_err(|error| FileFailure::from_error(error, path))?;
+    cancellation
+        .check()
+        .map_err(|error| FileFailure::from_error(error, path))?;
     let failed = |error: ssh2::Error| FileFailure::from_sftp(&error, path);
     let stat = sftp.lstat(path).map_err(failed)?;
     if is_directory(stat.perm) {
@@ -81,9 +82,11 @@ fn delete_remote(
 fn check_names(
     sftp: &ServerFiles,
     path: &ServerPath,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<(), FileFailure> {
-    ensure_not_cancelled(cancellation).map_err(|error| FileFailure::from_error(error, path))?;
+    cancellation
+        .check()
+        .map_err(|error| FileFailure::from_error(error, path))?;
     let failed = |error: ssh2::Error| FileFailure::from_sftp(&error, path);
     if is_directory(sftp.lstat(path).map_err(failed)?.perm) {
         for (child, _) in sftp.read_folder(path).map_err(failed)? {
@@ -221,11 +224,7 @@ fn parse_names(text: &str) -> HashMap<u32, String> {
 
 /// Читает имена по номерам из файла сервера. Любая неудача — пустой список:
 /// владельцы тогда показаны числами, а список папки всё равно отдаётся.
-fn read_names(
-    sftp: &ServerFiles,
-    file: &str,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> HashMap<u32, String> {
+fn read_names(sftp: &ServerFiles, file: &str, cancellation: &Cancellation) -> HashMap<u32, String> {
     read_remote_bytes(
         sftp,
         &ServerPath::new(file),
@@ -309,8 +308,8 @@ pub fn list_folder(
         }
         let mut arranged = arrange(entries, request);
         if !arranged.items.is_empty() {
-            let users = read_names(&sftp, "/etc/passwd", cancellation.as_ref());
-            let groups = read_names(&sftp, "/etc/group", cancellation.as_ref());
+            let users = read_names(&sftp, "/etc/passwd", &cancellation);
+            let groups = read_names(&sftp, "/etc/group", &cancellation);
             for entry in &mut arranged.items {
                 entry.owner = entry.uid.and_then(|uid| users.get(&uid).cloned());
                 entry.group = entry.gid.and_then(|gid| groups.get(&gid).cloned());
@@ -512,9 +511,9 @@ pub fn delete_paths(
         client.mark_committed();
         Ok(batch(&paths, |path| {
             if cfg!(windows) {
-                check_names(&sftp, path, cancellation.as_ref())?;
+                check_names(&sftp, path, &cancellation)?;
             }
-            delete_remote(&sftp, path, cancellation.as_ref()).map(|()| true)
+            delete_remote(&sftp, path, &cancellation).map(|()| true)
         }))
     })
 }
@@ -610,7 +609,8 @@ pub fn change_access(
         // узнать, сколько записей изменено и на какой действие остановилось.
         client.mark_committed();
         Ok(batch(&paths, |path| {
-            ensure_not_cancelled(cancellation.as_ref())
+            cancellation
+                .check()
                 .map_err(|error| FileFailure::from_error(error, path))?;
             let sftp = client
                 .sftp()
@@ -1013,7 +1013,7 @@ mod live_tests {
         let path = ServerPath::parse(&format!("{dir}/data ")).unwrap();
         check_deletable(&path).unwrap();
         let sftp = client.sftp().unwrap();
-        delete_remote(&sftp, &path, None).unwrap();
+        delete_remote(&sftp, &path, &Cancellation::default()).unwrap();
         drop(sftp);
         assert_eq!(sh(&mut client, &format!("ls -A '{dir}' | wc -l")), "1");
         assert_eq!(sh(&mut client, &format!("cat '{dir}/data/a'")), "keep");
@@ -1041,12 +1041,12 @@ mod live_tests {
         let sftp = client.sftp().unwrap();
         let folder = ServerPath::parse(&format!("{dir}/data")).unwrap();
         let slash = ServerPath::parse(&format!("{dir}/data/a\\b")).unwrap();
-        delete_remote(&sftp, &slash, None).unwrap();
+        delete_remote(&sftp, &slash, &Cancellation::default()).unwrap();
         assert!(sftp.lstat(&folder.join("a").join("b")).is_ok());
         // Проверка имён обходит всю папку и ничего не трогает.
-        check_names(&sftp, &folder, None).unwrap();
+        check_names(&sftp, &folder, &Cancellation::default()).unwrap();
         assert!(sftp.lstat(&folder.join("a").join("b")).is_ok());
-        delete_remote(&sftp, &folder, None).unwrap();
+        delete_remote(&sftp, &folder, &Cancellation::default()).unwrap();
         drop(sftp);
         assert_eq!(sh(&mut client, &format!("ls -A '{dir}'")), "keep");
     }
@@ -1066,7 +1066,7 @@ mod live_tests {
         let path = ServerPath::parse(&format!("{dir}/link")).unwrap();
         check_deletable(&path).unwrap();
         let sftp = client.sftp().unwrap();
-        delete_remote(&sftp, &path, None).unwrap();
+        delete_remote(&sftp, &path, &Cancellation::default()).unwrap();
         drop(sftp);
         assert_eq!(sh(&mut client, &format!("ls -A '{dir}'")), "target");
         assert_eq!(sh(&mut client, &format!("cat '{dir}/target/a'")), "keep");
@@ -1373,7 +1373,7 @@ mod live_tests {
                 assert!(!work.is_finished(), "the deletion ended before it began");
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            crate::ssh::cancel_operation("cancel-delete").unwrap();
+            crate::ssh::cancel_operation("cancel-delete");
             work.join().unwrap()
         })
         .unwrap();

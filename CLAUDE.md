@@ -57,7 +57,11 @@ Current state:
 | `commands.rs`, `commands/` | the Tauri commands, one file per section |
 | `app_state.rs`, `app_menu.rs` | the data and the open sessions the commands work with, closing everything open on a server; the menu of macOS and the question before quitting |
 | `app_error.rs` | the error of the backend (`AppError`), one type from the connection to the interface: only the app assigns its kind, text becomes nothing but `Message`; `Refusal` finds the refusal of a section in it; `app_error/wire.json` is what the interface receives |
-| `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`), command execution, `quote_shell` |
+| `ssh.rs` | connections, checking the host key, the reason a connection failed (`ConnectionFailure`), what a server has (`scripts/capabilities.sh`); the face of the modules in `ssh/`, which are used through it |
+| `ssh/operations.rs` | the operations of the interface by their numbers and the request to stop one (`Cancellation`), which may come before the operation itself |
+| `ssh/exec.rs` | running a command: its input, both streams, the limits (`Limits`), the silence, the stop, the signal; the loop knows no SSH channel and is tested without a network |
+| `ssh/shell.rs` | words for the shell of a server: `quote_shell`, `script_command`, the names that may stand in a command |
+| `ssh/bastion.rs`, `ssh/exchange.rs` | the way through a bastion; passing data between an SSH channel and a local socket, shared with the tunnels |
 | `ssh/visit.rs` | the connection of one visit of the sweep: past the cache, without a second attempt, with a watch that closes the socket when the time is over or the user stops |
 | `command_guard.rs`, `crash.rs` | the border around the commands: a command runs off the window thread, and a panic inside it becomes the answer `crashed`; `survive`, which catches a panic of a long session |
 | `dial.rs` | the connection before SSH: the addresses of a name one by one, the port of this computer, the memory of rejected logins (`was_rejected_recently`) |
@@ -178,7 +182,7 @@ src/
 
 The app runs commands on other people's servers, often as root. A mistake here costs access to a server or the data on it.
 
-- Any value that ends up in a shell command goes through `quote_shell` from `ssh.rs`. Building a command by concatenating raw strings is forbidden.
+- Any value that ends up in a shell command goes through `quote_shell` (`ssh/shell.rs`). Building a command by concatenating raw strings is forbidden.
 - A path on a server is a `ServerPath`, never a `std::path::Path`: on Windows `/etc` is not absolute there and `join` puts a backslash. The SFTP library turns `\` into `/` on Windows and panics on a name that is not UTF-8, so such a name is refused (`UnsupportedName`) or skipped with a count, never sent changed. A name that is not UTF-8 is counted, not listed, on every system: the interface knows a path only as text. A name from the server becomes a local file only through `local_name`, so the interface passes the folder and never joins a local path itself.
 - A check of the access goes to the address of the open connection (`connect_again`), not to the name: a rule that closed IPv6 alone would pass a check over IPv4. A rejected login never leads to the next address.
 - Files on a server are replaced only through `remote_write.rs`: upload to a temporary file, then check and swap in a single script. A file only root may change goes through `replace_as_root` there: the same check and swap, the content comes through stdin. The "delete, then rename" scheme is forbidden.

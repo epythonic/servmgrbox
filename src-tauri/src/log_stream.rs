@@ -15,9 +15,7 @@ use crate::logs::{LogOrigin, LogRequest};
 use crate::long_session::SessionEnd;
 use crate::long_session::{exit_of, read_ready, Liveness, POLL_INTERVAL};
 use crate::script_output::{new_mark, over_stdin};
-use crate::ssh::{
-    begin_operation, ensure_not_cancelled, finish_operation, SshClient, KEEPALIVE_INTERVAL_SECONDS,
-};
+use crate::ssh::{Cancellation, Operation, SshClient, KEEPALIVE_INTERVAL_SECONDS};
 use crate::storage::Store;
 use crate::utf8_stream::{take_rest, take_text};
 use crate::AppError;
@@ -115,11 +113,8 @@ pub fn start(
     operation_id: Option<&str>,
     emit: impl Fn(LogSignal) + Send + 'static,
 ) -> Result<LogStreamStarted, AppError> {
-    let operation = begin_operation(operation_id);
-    let cancellation = operation.as_ref().map(|operation| operation.cancellation());
-    let started = open(store, sessions, request, cancellation.as_ref(), emit);
-    finish_operation(operation);
-    started
+    let operation = Operation::begin(operation_id);
+    open(store, sessions, request, operation.cancellation(), emit)
 }
 
 /// То же без учёта операции: её нужно закончить при любом исходе.
@@ -127,7 +122,7 @@ fn open(
     store: &Store,
     sessions: &LogSessions,
     request: &LogStreamRequest,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
     emit: impl Fn(LogSignal) + Send + 'static,
 ) -> Result<LogStreamStarted, AppError> {
     let session_id = Uuid::parse_str(&request.session_id)
@@ -150,7 +145,7 @@ fn open(
     client
         .session_mut()
         .set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
-    client.set_nonblocking()?;
+    client.set_nonblocking();
     let bytes = await_start(&mut channel, &mark, cancellation)?;
 
     let (close, closed) = mpsc::channel();
@@ -208,13 +203,13 @@ fn launch(client: &mut SshClient, command: &str, input: &[u8]) -> Result<Channel
 fn await_start(
     channel: &mut Channel,
     mark: &str,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<Vec<u8>, AppError> {
     let failed = |words: &str| Err(LogFailure::new(LogReason::NotStarted, words).into());
     let since = Instant::now();
     let mut bytes = Vec::new();
     loop {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         let read = match read_ready(channel, &mut bytes, PORTION) {
             Ok(read) => read,
             Err(error) => return failed(&error.to_string()),

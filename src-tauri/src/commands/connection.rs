@@ -57,7 +57,8 @@ pub(crate) fn accept_host_key(
 /// Отменяет операцию интерфейса, в том числе ещё не начатую.
 #[tauri::command]
 pub(crate) fn cancel_operation(operation_id: String) -> Result<(), AppError> {
-    ssh::cancel_operation(&operation_id)
+    ssh::cancel_operation(&operation_id);
+    Ok(())
 }
 
 /// Закрывает соединения сервера вместе с его терминалами, журналами и туннелями.

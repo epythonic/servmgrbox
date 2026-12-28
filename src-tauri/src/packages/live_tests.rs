@@ -358,7 +358,7 @@ fn live_a_cancelled_change_is_told_honestly() {
         let slow = install("pt-slow");
         let plan = stand.plan(&slow).unwrap();
         let name = |step: &str| format!("packages-{step}-{:?}", stand.manager);
-        cancel_operation(&name("early")).unwrap();
+        cancel_operation(&name("early"));
         assert_eq!(
             stand.run(&slow, &plan, Some(&name("early"))),
             Err(AppError::CANCELLED)
@@ -368,7 +368,7 @@ fn live_a_cancelled_change_is_told_honestly() {
         let outcome = std::thread::scope(|scope| {
             let running = scope.spawn(|| stand.run(&slow, &plan, Some(&name("late"))));
             stand.wait_for_slow();
-            cancel_operation(&name("late")).unwrap();
+            cancel_operation(&name("late"));
             running.join().unwrap()
         });
         assert_eq!(outcome.unwrap(), PackageOutcome::Continues);
@@ -392,7 +392,7 @@ fn live_a_change_cancelled_at_the_very_start_is_followed() {
             let result = std::thread::scope(|scope| {
                 let running = scope.spawn(|| stand.run(&wanted, &plan, Some(&name)));
                 std::thread::sleep(Duration::from_millis(500 * step));
-                cancel_operation(&name).unwrap();
+                cancel_operation(&name);
                 running.join().unwrap()
             });
             stand.wait();

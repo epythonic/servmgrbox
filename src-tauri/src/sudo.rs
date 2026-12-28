@@ -10,8 +10,8 @@
 use crate::credentials::SecretKind;
 use crate::models::ServerProfile;
 use crate::ssh::{
-    command_error, posix_script_command, quote_all, quote_shell, validate_script_output,
-    ExecOutput, SshClient, COMMAND_TIMEOUT, LONG_COMMAND_TIMEOUT,
+    command_error, quote_all, quote_shell, script_command, ExecOutput, Limits, RawOutput,
+    SshClient, COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, LONG_COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::AppError;
@@ -93,17 +93,6 @@ fn password_input(password: &str, payload: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new([password.as_bytes(), b"\n", payload].concat())
 }
 
-/// Пределы одного запуска.
-#[derive(Clone, Copy)]
-struct Limits {
-    /// Сколько байт вывода сохранить; `None` — предел соединения.
-    output: Option<usize>,
-    /// Сколько ждать команду, которая ничего не выводит.
-    idle: Duration,
-    /// Прерывает ли команду отмена операции.
-    cancellable: bool,
-}
-
 /// Выполняет команду соединения и переводит её вывод в текст.
 fn exec(
     client: &mut SshClient,
@@ -111,18 +100,9 @@ fn exec(
     input: Option<&[u8]>,
     limits: Limits,
 ) -> Result<ExecOutput, AppError> {
-    let raw = client.exec_raw(
-        command,
-        input,
-        limits.output,
-        limits.idle,
-        limits.cancellable,
-    )?;
-    Ok(ExecOutput {
-        stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&raw.stderr).to_string(),
-        exit_code: raw.exit_code,
-    })
+    client
+        .exec_raw(command, input, limits)
+        .map(RawOutput::into_text)
 }
 
 /// Читает ответ `PROBE`. Перед ним в выводе могут стоять строки из файлов
@@ -139,9 +119,8 @@ fn parse_method(stdout: &str) -> Option<RootMethod> {
 /// Выясняет, как получить root. Пароль не нужен и не отправляется.
 fn method(client: &mut SshClient, cancellable: bool) -> Result<RootMethod, AppError> {
     let limits = Limits {
-        output: None,
-        idle: COMMAND_TIMEOUT,
         cancellable,
+        ..Limits::default()
     };
     let output = exec(
         client,
@@ -232,9 +211,9 @@ fn check_password(
         return Ok(Err(RootGap::PasswordMissing));
     };
     let limits = Limits {
-        output: Some(64 * 1024),
-        idle: COMMAND_TIMEOUT,
+        output: 64 * 1024,
         cancellable,
+        ..Limits::default()
     };
     let command = "env LC_ALL=C sudo -S -k -p '' -v";
     let checked = exec(
@@ -313,22 +292,14 @@ pub(crate) fn run_as(
     idle: Duration,
 ) -> Result<ExecOutput, AppError> {
     let limits = Limits {
-        output: max_output_bytes.map(|limit| limit.saturating_add(1)),
-        idle,
+        output: max_output_bytes.unwrap_or(DEFAULT_OUTPUT_LIMIT),
+        silence: idle,
         cancellable: true,
     };
     if as_root {
         execute(client, profile, store, command, None, limits)
     } else {
         exec(client, command, None, limits)
-    }
-}
-
-/// Возвращает stdout успешной команды, иначе — её ошибку.
-pub(crate) fn successful(output: ExecOutput) -> Result<String, AppError> {
-    match output.exit_code {
-        0 => Ok(output.stdout),
-        _ => Err(command_error(&output).into()),
     }
 }
 
@@ -339,12 +310,8 @@ pub(crate) fn execute_privileged(
     store: &Store,
     command: &str,
 ) -> Result<String, AppError> {
-    run_as(client, profile, store, true, command, None, COMMAND_TIMEOUT).and_then(successful)
-}
-
-/// Команда, которая выполняет POSIX-скрипт из stdin.
-fn script_command(arguments: &[&str]) -> String {
-    posix_script_command("env LC_ALL=C sh -s", arguments)
+    run_as(client, profile, store, true, command, None, COMMAND_TIMEOUT)
+        .and_then(ExecOutput::successful)
 }
 
 /// Выполняет POSIX-скрипт от root и возвращает его stdout. Вывод сверх
@@ -358,9 +325,8 @@ pub(crate) fn execute_privileged_posix_script_bounded(
     max_output_bytes: usize,
 ) -> Result<String, AppError> {
     let limits = Limits {
-        output: Some(max_output_bytes.saturating_add(1)),
-        idle: COMMAND_TIMEOUT,
-        cancellable: true,
+        output: max_output_bytes,
+        ..Limits::default()
     };
     let output = execute(
         client,
@@ -370,7 +336,7 @@ pub(crate) fn execute_privileged_posix_script_bounded(
         Some(script.as_bytes()),
         limits,
     )?;
-    validate_script_output(output, max_output_bytes)
+    output.whole(max_output_bytes)?.successful()
 }
 
 /// Выполняет POSIX-скрипт от root до конца, не обращая внимания на отмену:
@@ -388,9 +354,9 @@ pub(crate) fn run_root_script(
     idle: Duration,
 ) -> Result<ExecOutput, AppError> {
     let limits = Limits {
-        output: None,
-        idle,
+        silence: idle,
         cancellable: false,
+        ..Limits::default()
     };
     execute(
         client,
@@ -414,9 +380,9 @@ pub(crate) fn run_root_script_with_data(
     idle: Duration,
 ) -> Result<ExecOutput, AppError> {
     let limits = Limits {
-        output: None,
-        idle,
+        silence: idle,
         cancellable: false,
+        ..Limits::default()
     };
     execute_script_with_data(client, profile, store, script, arguments, data, limits)
 }
@@ -433,9 +399,8 @@ pub(crate) fn await_root_script_with_data(
     data: &[u8],
 ) -> Result<ExecOutput, AppError> {
     let limits = Limits {
-        output: None,
-        idle: LONG_COMMAND_TIMEOUT,
-        cancellable: true,
+        silence: LONG_COMMAND_TIMEOUT,
+        ..Limits::default()
     };
     execute_script_with_data(client, profile, store, script, arguments, data, limits)
 }
@@ -478,6 +443,7 @@ mod tests {
             stdout: String::new(),
             stderr: stderr.to_string(),
             exit_code: 1,
+            truncated: false,
         }
     }
 

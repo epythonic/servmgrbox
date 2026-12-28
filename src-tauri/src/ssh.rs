@@ -11,15 +11,15 @@ use crate::storage::Store;
 use serde::{Deserialize, Serialize};
 use ssh2::{Channel, ErrorCode, KeyboardInteractivePrompt, MethodType, Prompt, Session};
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock, PoisonError, TryLockError,
 };
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use visit::VisitWatch;
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,25 +41,26 @@ pub struct ServerCapabilities {
     pub root: bool,
 }
 
+mod bastion;
+pub(crate) mod exchange;
+mod exec;
+mod operations;
+mod shell;
 pub(crate) mod visit;
 
+pub(crate) use self::exec::{
+    command_error, is_permission_error, is_permission_message, ExecOutput, Limits, LiveStep,
+    RawOutput, COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, LONG_COMMAND_TIMEOUT,
+};
+pub(crate) use self::operations::{
+    cancel_operation, operation_running_since, Cancellation, Operation,
+};
+pub(crate) use self::shell::{
+    quote_all, quote_shell, script_command, validate_unit_name, POSIX_SHELL,
+};
+
 const CONNECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
-/// Таймаут простоя для действительно долгих операций: пересборки Compose,
-/// загрузки образов, обновления пакетов. Отмена действует и здесь.
-pub(crate) const LONG_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-/// Предел вывода, когда вызывающий не задал свой: ни одна команда не может
-/// наращивать буферы без ограничения.
-pub(crate) const DEFAULT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_LOG_OUTPUT_BYTES: usize = 1024 * 1024;
 pub(crate) const KEEPALIVE_INTERVAL_SECONDS: u32 = 15;
-const PENDING_CANCELLATION_TTL: Duration = Duration::from_secs(60);
-/// Насколько должны разойтись часы, чтобы считать, что компьютер спал.
-const SLEEP_NOTICED: Duration = Duration::from_secs(30);
-const MAX_PENDING_CANCELLATIONS: usize = 1_024;
-/// Чем выполняется скрипт, поданный через stdin. Переменную задаёт `env`:
-/// оболочка входа бывает и `csh`, а она запись `ИМЯ=значение команда` не понимает.
-const POSIX_SHELL: &str = "env LC_ALL=C sh -s";
 /// Слова об отозванном ключе сервера. По ним же подключение не повторяют:
 /// отозванный ключ вторая попытка не исправит.
 const REVOKED: &str = "is marked as revoked in ~/.ssh/known_hosts";
@@ -486,49 +487,10 @@ impl<C> ConnectionCache<C> {
     }
 }
 
-struct OperationState {
-    cancelled: Arc<AtomicBool>,
-    pending_since: Option<Instant>,
-    /// Когда операция началась, по настенным часам и по часам, которые во сне
-    /// компьютера стоят; `None`, пока пришла только её отмена.
-    started: Option<(SystemTime, Instant)>,
-}
-
-pub(crate) struct OperationHandle {
-    id: String,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl OperationHandle {
-    pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
-        self.cancelled.clone()
-    }
-}
-
 static CONNECTIONS: OnceLock<Mutex<ConnectionCache<SshClient>>> = OnceLock::new();
-static OPERATIONS: OnceLock<Mutex<HashMap<String, OperationState>>> = OnceLock::new();
 
 fn connections() -> &'static Mutex<ConnectionCache<SshClient>> {
     CONNECTIONS.get_or_init(|| Mutex::new(ConnectionCache::new()))
-}
-
-fn operations() -> &'static Mutex<HashMap<String, OperationState>> {
-    OPERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub struct ExecOutput {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-}
-
-/// Вывод команды в том виде, в каком его прислал сервер. `truncated`
-/// выставлен, если любой из потоков упёрся в предел и байты отброшены.
-pub(crate) struct RawOutput {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub exit_code: i32,
-    pub truncated: bool,
 }
 
 /// Среда контейнеров на сервере и права, с которыми она доступна.
@@ -545,7 +507,7 @@ pub struct SshClient {
     /// Адрес, с которым соединён этот компьютер: сервера или первого из
     /// промежуточных.
     address: SocketAddr,
-    cancellation: Option<Arc<AtomicBool>>,
+    cancellation: Cancellation,
     capabilities: Option<ServerCapabilities>,
     /// Docker или Podman и права, с которыми он доступен.
     container_runtime: Option<ContainerRuntime>,
@@ -560,7 +522,7 @@ pub struct SshClient {
 impl SshClient {
     pub(crate) fn connect_with_cancellation(
         profile: &ServerProfile,
-        cancellation: Option<&Arc<AtomicBool>>,
+        cancellation: &Cancellation,
         store: &Store,
     ) -> Result<Self, AppError> {
         let mut visited = Vec::new();
@@ -585,7 +547,7 @@ impl SshClient {
         let mut visited = Vec::new();
         Self::connect_profile(
             profile,
-            None,
+            &Cancellation::default(),
             store,
             &mut visited,
             Entry::Again(self.address),
@@ -598,7 +560,7 @@ impl SshClient {
     /// визита, если это визит.
     fn connect_profile(
         profile: &ServerProfile,
-        cancellation: Option<&Arc<AtomicBool>>,
+        cancellation: &Cancellation,
         store: &Store,
         visited: &mut Vec<String>,
         entry: Entry,
@@ -646,9 +608,9 @@ impl SshClient {
             };
             let wait = Wait {
                 limit,
-                cancellation,
+                cancellation: cancellation.clone(),
             };
-            login_with_agent(&session, profile, offers, agent, key, wait)
+            login_with_agent(&session, profile, offers, agent, key, &wait)
         });
         // Соединение, которое закрыл сторож визита, libssh2 путает с отказом.
         let cut = watch.is_some_and(|watch| watch.ended().is_some());
@@ -671,12 +633,12 @@ impl SshClient {
             other => other,
         })?;
         session.set_keepalive(true, KEEPALIVE_INTERVAL_SECONDS);
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         visited.pop();
         Ok(Self {
             session,
             address,
-            cancellation: None,
+            cancellation: Cancellation::default(),
             capabilities: None,
             container_runtime: None,
             umask: None,
@@ -709,7 +671,7 @@ impl SshClient {
         Ok(Self {
             session,
             address,
-            cancellation: None,
+            cancellation: Cancellation::default(),
             capabilities: None,
             container_runtime: None,
             umask: None,
@@ -717,7 +679,7 @@ impl SshClient {
         })
     }
 
-    fn set_cancellation(&mut self, cancellation: Option<Arc<AtomicBool>>) {
+    fn set_cancellation(&mut self, cancellation: Cancellation) {
         self.cancellation = cancellation;
     }
 
@@ -725,14 +687,14 @@ impl SshClient {
     /// начала менять сервер: отмена не должна прервать чтение, по которому
     /// узнаётся, что изменилось.
     pub(crate) fn clear_cancellation(&mut self) {
-        self.cancellation = None;
+        self.cancellation = Cancellation::default();
     }
 
     pub fn check_cancelled(&self) -> Result<(), AppError> {
-        ensure_not_cancelled(self.cancellation.as_ref())
+        self.cancellation.check()
     }
 
-    pub(crate) fn cancellation_token(&self) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn cancellation_token(&self) -> Cancellation {
         self.cancellation.clone()
     }
 
@@ -756,304 +718,18 @@ impl SshClient {
         if !self.session.authenticated() {
             return false;
         }
+        self.remind().is_ok()
+    }
+
+    /// Напоминает серверу о соединении, если по нему давно ничего не шло. Ошибка —
+    /// связи уже нет.
+    fn remind(&mut self) -> Result<(), AppError> {
         match self.session.keepalive_send() {
-            Ok(_) => true,
-            Err(error) if error.code() == ErrorCode::Session(-37) => true,
-            Err(_) => false,
-        }
-    }
-
-    pub fn exec(&mut self, command: &str) -> Result<ExecOutput, AppError> {
-        self.exec_with_input(command, None)
-    }
-
-    pub fn exec_with_input(
-        &mut self,
-        command: &str,
-        input: Option<&[u8]>,
-    ) -> Result<ExecOutput, AppError> {
-        self.exec_with_input_limited(command, input, None)
-    }
-
-    pub(crate) fn exec_posix_script_bounded(
-        &mut self,
-        script: &str,
-        arguments: &[&str],
-        max_output_bytes: usize,
-    ) -> Result<String, AppError> {
-        self.exec_posix_script_bounded_with_timeout(
-            script,
-            arguments,
-            max_output_bytes,
-            COMMAND_TIMEOUT,
-        )
-    }
-
-    /// Выполняет скрипт, который собирает сведения и пропускает то, чего
-    /// сервер не дал. Возвращает вывод с любым кодом выхода: чего в выводе
-    /// нет, решает вызывающий. Ошибка — обрыв, отмена и вывод сверх предела.
-    pub(crate) fn exec_posix_survey(
-        &mut self,
-        script: &str,
-        max_output_bytes: usize,
-    ) -> Result<ExecOutput, AppError> {
-        let output = self.exec_with_input_limited_timeout(
-            &posix_script_command(POSIX_SHELL, &[]),
-            Some(script.as_bytes()),
-            Some(max_output_bytes.saturating_add(1)),
-            COMMAND_TIMEOUT,
-        )?;
-        ensure_output_fits(&output, max_output_bytes)?;
-        Ok(output)
-    }
-
-    pub(crate) fn exec_posix_script_bounded_with_timeout(
-        &mut self,
-        script: &str,
-        arguments: &[&str],
-        max_output_bytes: usize,
-        idle_timeout: Duration,
-    ) -> Result<String, AppError> {
-        let command = posix_script_command(POSIX_SHELL, arguments);
-        execute_posix_script_bounded(
-            self,
-            &command,
-            script.as_bytes(),
-            max_output_bytes,
-            idle_timeout,
-        )
-    }
-
-    pub(crate) fn exec_bounded_with_timeout(
-        &mut self,
-        command: &str,
-        max_output_bytes: usize,
-        idle_timeout: Duration,
-    ) -> Result<ExecOutput, AppError> {
-        self.exec_with_input_limited_timeout(
-            command,
-            None,
-            Some(max_output_bytes.saturating_add(1)),
-            idle_timeout,
-        )
-    }
-
-    fn exec_with_input_limited(
-        &mut self,
-        command: &str,
-        input: Option<&[u8]>,
-        output_limit: Option<usize>,
-    ) -> Result<ExecOutput, AppError> {
-        self.exec_with_input_limited_timeout(command, input, output_limit, COMMAND_TIMEOUT)
-    }
-
-    fn exec_with_input_limited_timeout(
-        &mut self,
-        command: &str,
-        input: Option<&[u8]>,
-        output_limit: Option<usize>,
-        idle_timeout: Duration,
-    ) -> Result<ExecOutput, AppError> {
-        let raw = self.exec_raw(command, input, output_limit, idle_timeout, true)?;
-        Ok(ExecOutput {
-            stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&raw.stderr).to_string(),
-            exit_code: raw.exit_code,
-        })
-    }
-
-    /// Выполняет команду и возвращает её вывод байт в байт. При выключенном
-    /// `cancellable` отмена операции команду не прерывает: так запускают шаг,
-    /// который нельзя останавливать на середине.
-    pub(crate) fn exec_raw(
-        &mut self,
-        command: &str,
-        input: Option<&[u8]>,
-        output_limit: Option<usize>,
-        idle_timeout: Duration,
-        cancellable: bool,
-    ) -> Result<RawOutput, AppError> {
-        if cancellable {
-            self.check_cancelled()?;
-        }
-        // Предел вывода обязателен: без явного значения действует предел по
-        // умолчанию, чтобы неисправный сервер не мог бесконечно наращивать
-        // эти буферы.
-        let output_limit = Some(output_limit.unwrap_or(DEFAULT_OUTPUT_LIMIT));
-        let mut channel = self
-            .session
-            .channel_session()
-            .map_err(|error| format!("Could not open SSH command channel: {error}"))?;
-        channel
-            .exec(command)
-            .map_err(|error| format!("Could not execute remote command: {error}"))?;
-        if let Some(input) = input {
-            if cancellable {
-                self.check_cancelled()?;
+            Err(error) if error.code() != exchange::SSH_WOULD_BLOCK => {
+                Err(format!("The connection does not answer: {error}").into())
             }
-            channel
-                .write_all(input)
-                .map_err(|error| format!("Could not send command input: {error}"))?;
-            channel
-                .send_eof()
-                .map_err(|error| format!("Could not finish command input: {error}"))?;
+            _ => Ok(()),
         }
-        if cancellable {
-            self.check_cancelled()?;
-        }
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut truncated = false;
-        let mut stderr_channel = channel.stderr();
-        let mut stdout_buffer = [0u8; 32 * 1024];
-        let mut stderr_buffer = [0u8; 32 * 1024];
-        self.set_nonblocking()?;
-        let mut last_progress = Instant::now();
-        let read_result = (|| -> Result<(), AppError> {
-            loop {
-                if cancellable {
-                    self.check_cancelled()?;
-                }
-                if last_progress.elapsed() > idle_timeout {
-                    return Err(format!(
-                        "Remote command timed out after {} seconds without output",
-                        idle_timeout.as_secs()
-                    )
-                    .into());
-                }
-                let mut made_progress = false;
-                match channel.read(&mut stdout_buffer) {
-                    Ok(size) if size > 0 => {
-                        truncated |=
-                            append_output(&mut stdout, &stdout_buffer[..size], output_limit);
-                        made_progress = true;
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    Err(error) => {
-                        return Err(format!("Could not read remote output: {error}").into())
-                    }
-                }
-                match stderr_channel.read(&mut stderr_buffer) {
-                    Ok(size) if size > 0 => {
-                        truncated |=
-                            append_output(&mut stderr, &stderr_buffer[..size], output_limit);
-                        made_progress = true;
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    Err(error) => {
-                        return Err(format!("Could not read remote error output: {error}").into())
-                    }
-                }
-                if channel.eof() {
-                    break;
-                }
-                if made_progress {
-                    last_progress = Instant::now();
-                }
-                if !made_progress {
-                    thread::sleep(Duration::from_millis(25));
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = read_result {
-            // Канал закрывается, пока сессия не ждёт: ждущая простояла бы, пока
-            // на сервере жив процесс, а он после отмены может работать ещё
-            // долго (установка пакетов идёт до конца).
-            drop(stderr_channel);
-            drop(channel);
-            self.set_blocking()?;
-            return Err(error);
-        }
-        self.set_blocking()?;
-        if cancellable {
-            self.check_cancelled()?;
-        }
-        channel
-            .wait_close()
-            .map_err(|error| format!("Could not close remote command: {error}"))?;
-        // Для процесса, убитого сигналом, libssh2 отдаёт код 0: без этой
-        // проверки прерванная команда выглядела бы успешной.
-        if let Some(signal) = channel
-            .exit_signal()
-            .ok()
-            .and_then(|status| status.exit_signal)
-        {
-            return Err(format!("The remote command was stopped by signal {signal}").into());
-        }
-        let exit_code = channel.exit_status().unwrap_or(-1);
-        Ok(RawOutput {
-            stdout,
-            stderr,
-            exit_code,
-            truncated,
-        })
-    }
-
-    /// Выполняет команду, отдавая её stdout и stderr по мере прихода. После
-    /// каждого чтения, в том числе пустого, `watch` решает, что делать дальше.
-    /// Срока ожидания и отмены здесь нет: за ними следит вызывающий.
-    ///
-    /// Канал открывает вызывающий: пока его нет, команда точно не отправлена.
-    /// Ввод остаётся открытым до конца. `Ok` — `watch` закончил сам или сервер
-    /// закрыл вывод; ошибка — связь оборвалась, и что стало с командой,
-    /// неизвестно.
-    pub(crate) fn exec_live(
-        &mut self,
-        mut channel: Channel,
-        command: &str,
-        input: &[u8],
-        mut watch: impl FnMut(&[u8], &[u8]) -> LiveStep,
-    ) -> Result<(), AppError> {
-        channel
-            .exec(command)
-            .map_err(|error| format!("Could not execute remote command: {error}"))?;
-        channel
-            .write_all(input)
-            .map_err(|error| format!("Could not send command input: {error}"))?;
-        let mut aside = channel.stderr();
-        let (mut output, mut complaint) = ([0u8; 32 * 1024], [0u8; 32 * 1024]);
-        let mut unsent: Vec<u8> = Vec::new();
-        self.set_nonblocking()?;
-        let result = loop {
-            // Конец вывода проверяется до чтения: после него новых данных нет.
-            let finished = channel.eof();
-            let sizes = read_available(&mut channel, &mut output)
-                .and_then(|size| Ok((size, read_available(&mut aside, &mut complaint)?)));
-            let (printed, said) = match sizes {
-                Ok(sizes) => sizes,
-                Err(error) => break Err(format!("Could not read remote output: {error}")),
-            };
-            match watch(&output[..printed], &complaint[..said]) {
-                LiveStep::Finish => break Ok(()),
-                LiveStep::Send(bytes) => unsent.extend_from_slice(bytes),
-                LiveStep::Wait => {}
-            }
-            if !unsent.is_empty() {
-                match channel.write(&unsent) {
-                    Ok(size) => {
-                        unsent.drain(..size);
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    // Команда могла закончиться раньше, чем дошло слово.
-                    Err(_) => unsent.clear(),
-                }
-            }
-            if printed == 0 && said == 0 {
-                if finished {
-                    break Ok(());
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-        };
-        // Канал закрывается, пока сессия не ждёт: на сервере его могут держать
-        // процессы, оставшиеся в фоне.
-        drop(aside);
-        drop(channel);
-        self.set_blocking()?;
-        result.map_err(AppError::from)
     }
 
     /// Маска прав (umask) подключённого пользователя. Команда `umask` есть и
@@ -1077,14 +753,6 @@ impl SshClient {
     /// Снимает отметку о начатой замене и сообщает, стояла ли она.
     pub(crate) fn take_committed(&mut self) -> bool {
         std::mem::take(&mut self.committed)
-    }
-
-    pub fn exec_ok(&mut self, command: &str) -> Result<String, AppError> {
-        let output = self.exec(command)?;
-        if output.exit_code != 0 {
-            return Err(command_error(&output).into());
-        }
-        Ok(output.stdout)
     }
 
     pub fn open_channel(&mut self) -> Result<Channel, AppError> {
@@ -1116,17 +784,17 @@ impl SshClient {
         &mut self.session
     }
 
-    pub fn set_nonblocking(&mut self) -> Result<(), AppError> {
+    /// Дальше сессия не ждёт: чтение и запись отвечают сразу.
+    pub(crate) fn set_nonblocking(&mut self) {
         // Сам поток TCP остаётся блокирующим. Переключение режима у копии
         // потока может оставить транспорт libssh2 неблокирующим после команды,
         // и тогда подсистема SFTP позже не запускается надёжно.
         self.session.set_blocking(false);
-        Ok(())
     }
 
-    fn set_blocking(&mut self) -> Result<(), AppError> {
+    /// Дальше сессия снова ждёт ответа сервера.
+    fn set_blocking(&mut self) {
         self.session.set_blocking(true);
-        Ok(())
     }
 
     pub fn disconnect(&self) -> Result<(), AppError> {
@@ -1134,38 +802,6 @@ impl SshClient {
             .disconnect(None, "Disconnected by servmgrbox", None)
             .map_err(|error| format!("Could not disconnect SSH session: {error}").into())
     }
-}
-
-/// Что делать дальше команде, вывод которой читается по ходу (`exec_live`).
-pub(crate) enum LiveStep {
-    /// Читать дальше.
-    Wait,
-    /// Дописать это во ввод команды и читать дальше.
-    Send(&'static [u8]),
-    /// Закончить, не дожидаясь конца вывода.
-    Finish,
-}
-
-/// Читает то, что уже пришло; ноль, если ничего.
-fn read_available(stream: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
-    match stream.read(buffer) {
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-            Ok(0)
-        }
-        answer => answer,
-    }
-}
-
-/// Дописывает часть вывода до предела и сообщает, были ли отброшены байты.
-fn append_output(buffer: &mut Vec<u8>, chunk: &[u8], limit: Option<usize>) -> bool {
-    let Some(limit) = limit else {
-        buffer.extend_from_slice(chunk);
-        return false;
-    };
-    let remaining = limit.saturating_sub(buffer.len());
-    let kept = chunk.len().min(remaining);
-    buffer.extend_from_slice(&chunk[..kept]);
-    kept < chunk.len()
 }
 
 /// Каким путём приходят на сервер этого профиля.
@@ -1181,13 +817,13 @@ fn route_of(profile: &ServerProfile) -> Route {
 /// отдаёт адрес, с которым соединён этот компьютер.
 fn open_session(
     profile: &ServerProfile,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
     store: &Store,
     visited: &mut Vec<String>,
     entry: Entry,
     watch: Option<&VisitWatch>,
 ) -> Result<(Session, SocketAddr), AppError> {
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     let (tcp, address) = if let Some(jump_host_id) = profile.jump_host_id.as_deref() {
         let jump_profile = store
             .get_server(jump_host_id)
@@ -1196,10 +832,10 @@ fn open_session(
         // пропускает только первое знакомство и только для своей цели.
         let jump_client =
             SshClient::connect_profile(&jump_profile, cancellation, store, visited, entry, watch)
-                .map_err(|error| through_bastion(&jump_profile.name, &profile.name, error))?;
+                .map_err(|error| bastion::explained(&jump_profile.name, &profile.name, error))?;
         let address = jump_client.address;
         (
-            jump_stream(jump_client, profile, cancellation.cloned())?,
+            bastion::stream(jump_client, profile, cancellation.clone())?,
             address,
         )
     } else {
@@ -1209,7 +845,7 @@ fn open_session(
         }
         direct
     };
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     tcp.set_read_timeout(Some(COMMAND_TIMEOUT)).ok();
     tcp.set_write_timeout(Some(COMMAND_TIMEOUT)).ok();
     let mut session =
@@ -1221,36 +857,17 @@ fn open_session(
         let step = handshake_failure_step(error.code(), was_rejected_recently(route_of(profile)));
         AppError::from(ConnectionFailure::new(step, profile, error.message()))
     })?;
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     Ok((session, address))
-}
-
-/// Называет промежуточный сервер в его ошибке. Отмена, вопрос о ключе сервера и
-/// просьба о мастер-пароле остаются как есть: по ним интерфейс спрашивает
-/// пользователя. Причина сбоя подключения остаётся причиной промежуточного
-/// сервера и получает имя сервера, к которому из-за неё не подключились; в
-/// цепочке это имя перезаписывается до конечного.
-fn through_bastion(name: &str, target: &str, error: AppError) -> AppError {
-    match error {
-        AppError::ConnectionFailed(mut failure) => {
-            failure.target = Some(target.to_string());
-            failure.message = format!("Could not connect through {name}: {}", failure.message);
-            AppError::ConnectionFailed(failure)
-        }
-        AppError::Message { message } => {
-            format!("Could not connect through {name}: {message}").into()
-        }
-        decided => decided,
-    }
 }
 
 /// Открывает соединение с самим сервером, без промежуточного.
 fn direct_stream(
     profile: &ServerProfile,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
     entry: Entry,
 ) -> Result<(TcpStream, SocketAddr), AppError> {
-    let may_continue = || ensure_not_cancelled(cancellation);
+    let may_continue = || cancellation.check();
     dial(&profile.host, profile.port, entry, may_continue).map_err(|failure| match failure {
         DialFailure::Stopped(error) => error,
         DialFailure::Unresolved(detail) => {
@@ -1261,114 +878,6 @@ fn direct_stream(
             None => format!("Could not reach {}: {detail}", profile.host).into(),
         },
     })
-}
-
-fn jump_stream(
-    mut jump_client: SshClient,
-    target: &ServerProfile,
-    cancellation: Option<Arc<AtomicBool>>,
-) -> Result<TcpStream, AppError> {
-    ensure_not_cancelled(cancellation.as_ref())?;
-    let channel = jump_client.direct_tcpip(&target.host, target.port)?;
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|error| format!("Could not prepare the bastion relay: {error}"))?;
-    let relay_address = listener
-        .local_addr()
-        .map_err(|error| format!("Could not prepare the bastion relay: {error}"))?;
-    let transport = TcpStream::connect(relay_address)
-        .map_err(|error| format!("Could not prepare the bastion relay: {error}"))?;
-    let (relay, _) = listener
-        .accept()
-        .map_err(|error| format!("Could not prepare the bastion relay: {error}"))?;
-    thread::spawn(move || {
-        match relay_jump(&mut jump_client, channel, relay, cancellation.as_ref()) {
-            // Визит окончен или операция отменена: так ретранслятор и заканчивают.
-            Err(error) if error.is_cancelled() => {}
-            Err(error) => eprintln!("servmgrbox bastion relay closed: {error}"),
-            Ok(()) => {}
-        }
-    });
-    Ok(transport)
-}
-
-fn relay_jump(
-    client: &mut SshClient,
-    mut channel: Channel,
-    mut socket: TcpStream,
-    cancellation: Option<&Arc<AtomicBool>>,
-) -> Result<(), AppError> {
-    socket
-        .set_nonblocking(true)
-        .map_err(|error| format!("Could not configure the bastion relay: {error}"))?;
-    client.set_nonblocking()?;
-    let mut socket_buffer = [0u8; 32 * 1024];
-    let mut channel_buffer = [0u8; 32 * 1024];
-    let mut to_channel = Vec::new();
-    let mut to_socket = Vec::new();
-    let mut socket_eof = false;
-    let mut sent_eof = false;
-    let mut next_keepalive =
-        Instant::now() + Duration::from_secs(KEEPALIVE_INTERVAL_SECONDS.into());
-    loop {
-        ensure_not_cancelled(cancellation)?;
-        let mut progressed = false;
-        if Instant::now() >= next_keepalive {
-            let _ = client.session_mut().keepalive_send();
-            next_keepalive =
-                Instant::now() + Duration::from_secs(KEEPALIVE_INTERVAL_SECONDS.into());
-        }
-        if !socket_eof && to_channel.len() < 256 * 1024 {
-            match socket.read(&mut socket_buffer) {
-                Ok(0) => socket_eof = true,
-                Ok(size) => {
-                    to_channel.extend_from_slice(&socket_buffer[..size]);
-                    progressed = true;
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion relay read failed: {error}").into()),
-            }
-        }
-        if !to_channel.is_empty() {
-            match channel.write(&to_channel) {
-                Ok(size) => {
-                    to_channel.drain(..size);
-                    progressed = true;
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion channel write failed: {error}").into()),
-            }
-        } else if socket_eof && !sent_eof {
-            let _ = channel.send_eof();
-            sent_eof = true;
-        }
-        if to_socket.len() < 256 * 1024 {
-            match channel.read(&mut channel_buffer) {
-                Ok(size) if size > 0 => {
-                    to_socket.extend_from_slice(&channel_buffer[..size]);
-                    progressed = true;
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion channel read failed: {error}").into()),
-            }
-        }
-        if !to_socket.is_empty() {
-            match socket.write(&to_socket) {
-                Ok(size) => {
-                    to_socket.drain(..size);
-                    progressed = true;
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => return Err(format!("Bastion relay write failed: {error}").into()),
-            }
-        }
-        if channel.eof() && to_socket.is_empty() {
-            return Ok(());
-        }
-        if !progressed {
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
 }
 
 struct PasswordPrompter<'a> {
@@ -1460,7 +969,7 @@ fn agent_failure(profile: &ServerProfile, failure: AgentFailure) -> AppError {
 /// Подписи не просит.
 fn ready_agent(
     profile: &ServerProfile,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<(Agent, Vec<u8>), AppError> {
     let key = profile
         .agent_key
@@ -1475,10 +984,10 @@ fn ready_agent(
         })?;
     let wait = Wait {
         limit: ssh_agent::LIST_WAIT,
-        cancellation,
+        cancellation: cancellation.clone(),
     };
     Agent::at(profile.agent_path.as_deref())
-        .and_then(|agent| agent.ensure_key(&key, wait).map(|()| agent))
+        .and_then(|agent| agent.ensure_key(&key, &wait).map(|()| agent))
         .map(|agent| (agent, key))
         .map_err(|failure| agent_failure(profile, failure))
 }
@@ -1491,7 +1000,7 @@ fn login_with_agent(
     offers: Option<&[LoginKind]>,
     agent: &Agent,
     key: &[u8],
-    wait: Wait<'_>,
+    wait: &Wait,
 ) -> Result<(), AppError> {
     agent_login::login(session, &profile.username, key, agent, wait).map_err(
         |failure| match failure {
@@ -1694,7 +1203,14 @@ fn confirmed_host_key(
         // На самом узле вход не выполняется, а промежуточные до него
         // `open_session` проверяет как обычно.
         let mut visited = vec![node.id.clone()];
-        let (session, _) = open_session(node, None, store, &mut visited, Entry::Fresh, None)?;
+        let (session, _) = open_session(
+            node,
+            &Cancellation::default(),
+            store,
+            &mut visited,
+            Entry::Fresh,
+            None,
+        )?;
         let Some((key, _)) = session.host_key() else {
             return Err("The SSH server did not present a host key".into());
         };
@@ -1811,49 +1327,26 @@ where
     F: FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 {
     let profile = store.get_server(server_id)?;
-    let operation_handle = begin_operation(operation_id);
+    let operation_run = Operation::begin(operation_id);
     let mut last_error = None;
     let mut connected_client = None;
     let profile_key = profile_key(&profile);
     for attempt in 0..2 {
-        if let Err(error) =
-            ensure_not_cancelled(operation_handle.as_ref().map(|handle| &handle.cancelled))
-        {
-            finish_operation(operation_handle);
-            return Err(error);
-        }
+        operation_run.cancellation().check()?;
         match cached_client(
             store,
             server_id,
             purpose,
             &profile,
-            operation_handle.as_ref().map(|handle| &handle.cancelled),
+            operation_run.cancellation(),
         ) {
             Ok((client, reused)) => {
                 if reused {
                     let usable = {
-                        let mut client_guard = match lock_client(
-                            &client,
-                            operation_handle.as_ref().map(|handle| &handle.cancelled),
-                        ) {
-                            Ok(client) => client,
-                            Err(error) => {
-                                finish_operation(operation_handle);
-                                return Err(error);
-                            }
-                        };
-                        client_guard.set_cancellation(
-                            operation_handle
-                                .as_ref()
-                                .map(|handle| handle.cancelled.clone()),
-                        );
+                        let mut client_guard = lock_client(&client, operation_run.cancellation())?;
+                        client_guard.set_cancellation(operation_run.cancellation().clone());
                         let usable = client_guard
-                            .exec_with_input_limited_timeout(
-                                ":",
-                                None,
-                                Some(1024),
-                                CONNECTION_PROBE_TIMEOUT,
-                            )
+                            .exec_bounded_with_timeout(":", 1024, CONNECTION_PROBE_TIMEOUT)
                             .is_ok_and(|output| output.exit_code == 0);
                         client_guard.clear_cancellation();
                         usable
@@ -1885,36 +1378,18 @@ where
         }
     }
     let Some(client) = connected_client else {
-        finish_operation(operation_handle);
         return Err(last_error.unwrap_or_else(|| "SSH connection failed".into()));
     };
     let (result, connection_usable) = {
-        let mut client_guard = match lock_client(
-            &client,
-            operation_handle.as_ref().map(|handle| &handle.cancelled),
-        ) {
-            Ok(client) => client,
-            Err(error) => {
-                finish_operation(operation_handle);
-                return Err(error);
-            }
-        };
-        client_guard.set_cancellation(
-            operation_handle
-                .as_ref()
-                .map(|handle| handle.cancelled.clone()),
-        );
+        let mut client_guard = lock_client(&client, operation_run.cancellation())?;
+        client_guard.set_cancellation(operation_run.cancellation().clone());
         client_guard.take_committed();
         let result = operation(&mut client_guard, &profile);
         client_guard.clear_cancellation();
         // Если операция начала замену на сервере, отмена уже ничего не
         // отменит: вызывающий должен узнать, чем замена закончилась.
         let committed = client_guard.take_committed();
-        let result = settle(
-            result,
-            committed,
-            operation_handle.as_ref().map(|handle| &handle.cancelled),
-        );
+        let result = settle(result, committed, operation_run.cancellation());
         let connection_usable = result.is_ok()
             || matches!(&result, Err(error) if error.is_cancelled())
             || client_guard.connection_is_usable();
@@ -1929,7 +1404,6 @@ where
         }
         _ => {}
     }
-    finish_operation(operation_handle);
     result
 }
 
@@ -1942,23 +1416,6 @@ fn is_retryable_connection_error(error: &AppError) -> bool {
         AppError::Message { message } => !message.contains(REVOKED),
         other => !other.needs_master_password(),
     }
-}
-
-pub fn cancel_operation(operation_id: &str) -> Result<(), AppError> {
-    let mut states = operations()
-        .lock()
-        .map_err(|_| "SSH operation lock was poisoned".to_string())?;
-    prune_pending_cancellations(&mut states);
-    let state = states
-        .entry(operation_id.to_string())
-        .or_insert_with(|| OperationState {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            pending_since: Some(Instant::now()),
-            started: None,
-        });
-    state.cancelled.store(true, Ordering::SeqCst);
-    prune_pending_cancellations(&mut states);
-    Ok(())
 }
 
 /// Закрывает оба соединения сервера. Соединение, занятое командой, из кэша
@@ -1983,96 +1440,6 @@ fn disconnect_idle(clients: Vec<Arc<Mutex<SshClient>>>) {
     }
 }
 
-pub(crate) fn begin_operation(operation_id: Option<&str>) -> Option<OperationHandle> {
-    let id = operation_id?.to_string();
-    let cancelled = if let Ok(mut states) = operations().lock() {
-        let state = states.entry(id.clone()).or_insert_with(|| OperationState {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            pending_since: None,
-            started: None,
-        });
-        state.pending_since = None;
-        state.started = Some((SystemTime::now(), Instant::now()));
-        state.cancelled.clone()
-    } else {
-        Arc::new(AtomicBool::new(false))
-    };
-    Some(OperationHandle { id, cancelled })
-}
-
-/// Идёт ли операция, начатая не позже `moment`. Операция, пережившая сон
-/// компьютера, не считается: её соединение, скорее всего, потеряно, и ради неё
-/// нельзя держать хранилище паролей открытым.
-pub(crate) fn operation_running_since(moment: SystemTime) -> bool {
-    operations().lock().is_ok_and(|states| {
-        states
-            .values()
-            .filter_map(|state| state.started)
-            .any(|started| holds(started, moment, SystemTime::now(), Instant::now()))
-    })
-}
-
-/// Началась ли операция не позже `moment` и не спал ли компьютер с её начала.
-fn holds(
-    (wall, awake): (SystemTime, Instant),
-    moment: SystemTime,
-    now_wall: SystemTime,
-    now_awake: Instant,
-) -> bool {
-    let slept = now_wall
-        .duration_since(wall)
-        .unwrap_or_default()
-        .saturating_sub(now_awake.saturating_duration_since(awake));
-    wall <= moment && slept < SLEEP_NOTICED
-}
-
-/// Заканчивает операцию: снимает её с учёта.
-pub(crate) fn finish_operation(operation: Option<OperationHandle>) {
-    drop(operation);
-}
-
-impl Drop for OperationHandle {
-    /// Операция снимается с учёта и тогда, когда её оборвала паника: иначе она
-    /// считалась бы идущей и не давала бы запереться хранилищу паролей.
-    fn drop(&mut self) {
-        let mut states = operations().lock().unwrap_or_else(PoisonError::into_inner);
-        if states
-            .get(&self.id)
-            .is_some_and(|state| Arc::ptr_eq(&state.cancelled, &self.cancelled))
-        {
-            states.remove(&self.id);
-        }
-    }
-}
-
-fn prune_pending_cancellations(states: &mut HashMap<String, OperationState>) {
-    let now = Instant::now();
-    states.retain(|_, state| {
-        state
-            .pending_since
-            .is_none_or(|created| now.duration_since(created) < PENDING_CANCELLATION_TTL)
-    });
-
-    let pending_count = states
-        .values()
-        .filter(|state| state.pending_since.is_some())
-        .count();
-    if pending_count <= MAX_PENDING_CANCELLATIONS {
-        return;
-    }
-    let mut pending = states
-        .iter()
-        .filter_map(|(id, state)| state.pending_since.map(|created| (id.clone(), created)))
-        .collect::<Vec<_>>();
-    pending.sort_unstable_by_key(|(_, created)| *created);
-    for (id, _) in pending
-        .into_iter()
-        .take(pending_count - MAX_PENDING_CANCELLATIONS)
-    {
-        states.remove(&id);
-    }
-}
-
 /// Решает, что вернуть вызывающему после операции. Отменённая операция
 /// отвечает «отменено», даже если успела завершиться: её результат никому не
 /// нужен. Исключение — операция, начавшая замену на сервере (`committed`):
@@ -2080,11 +1447,11 @@ fn prune_pending_cancellations(states: &mut HashMap<String, OperationState>) {
 fn settle<T>(
     result: Result<T, AppError>,
     committed: bool,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<T, AppError> {
     let value = result?;
     if !committed {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
     }
     Ok(value)
 }
@@ -2098,14 +1465,6 @@ fn parse_umask(printed: &str) -> Option<u32> {
     u32::from_str_radix(digits, 8)
         .ok()
         .filter(|umask| *umask <= 0o777)
-}
-
-pub(crate) fn ensure_not_cancelled(cancellation: Option<&Arc<AtomicBool>>) -> Result<(), AppError> {
-    if cancellation.is_some_and(|value| value.load(Ordering::SeqCst)) {
-        Err(AppError::CANCELLED)
-    } else {
-        Ok(())
-    }
 }
 
 /// Есть ли чем войти на этот сервер заново: доступны ли секреты его и
@@ -2128,7 +1487,7 @@ pub(crate) fn ensure_login_secrets(profile: &ServerProfile, store: &Store) -> Re
                 store.get_secret(&profile.id, SecretKind::KeyPassphrase)?;
             }
             AuthMethod::Agent => {
-                ready_agent(&profile, None)?;
+                ready_agent(&profile, &Cancellation::default())?;
             }
         }
         next = profile
@@ -2165,7 +1524,7 @@ fn cached_client(
     server_id: &str,
     purpose: ConnectionUse,
     profile: &ServerProfile,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<(Arc<Mutex<SshClient>>, bool), AppError> {
     let key = profile_key(profile);
     if let Some(client) = connections()
@@ -2189,10 +1548,10 @@ fn cached_client(
 
 fn lock_client<'a>(
     client: &'a Arc<Mutex<SshClient>>,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<std::sync::MutexGuard<'a, SshClient>, AppError> {
     loop {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         match client.try_lock() {
             Ok(client) => return Ok(client),
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(25)),
@@ -2212,137 +1571,6 @@ fn invalidate_cached(
     if let Ok(mut clients) = connections().lock() {
         clients.forget(server_id, purpose, expected_profile_key, expected_client);
     }
-}
-
-pub fn command_error(output: &ExecOutput) -> String {
-    let message = output.stderr.trim().to_string();
-    if !message.is_empty() {
-        return message;
-    }
-    let stdout = output.stdout.trim().to_string();
-    if !stdout.is_empty() {
-        return stdout;
-    }
-    match output.exit_code {
-        126 => "The remote program exists but could not be executed (exit status 126). Check its permissions and architecture.".to_string(),
-        127 => "The remote command was not found (exit status 127). The required program may not be installed or available in PATH.".to_string(),
-        130 => "The remote command was interrupted (exit status 130).".to_string(),
-        137 => "The remote command was killed, commonly because the system ran out of memory (exit status 137).".to_string(),
-        143 => "The remote command was terminated (exit status 143).".to_string(),
-        status => format!("The remote command failed with exit status {status} and returned no diagnostic output."),
-    }
-}
-
-pub(crate) fn bounded_output(mut value: String) -> String {
-    if value.len() <= MAX_LOG_OUTPUT_BYTES {
-        return value;
-    }
-    let mut boundary = MAX_LOG_OUTPUT_BYTES;
-    while !value.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    value.truncate(boundary);
-    value.push_str("\n\n[Output truncated at 1 MB by servmgrbox]");
-    value
-}
-
-/// Похож ли вывод на отказ в правах. Годится для собственных проб приложения
-/// и для чтения, которое можно повторить: в выводе изменяющей команды эти
-/// слова могла напечатать чужая программа.
-pub(crate) fn is_permission_error(output: &ExecOutput) -> bool {
-    let message = format!("{}\n{}", output.stderr, output.stdout).to_ascii_lowercase();
-    is_permission_message(&message)
-}
-
-/// То же, что `is_permission_error`, для готового текста ошибки.
-pub(crate) fn is_permission_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    [
-        "permission denied",
-        "insufficient permissions",
-        "operation not permitted",
-        "not authorized",
-        "access denied",
-        "must be root",
-    ]
-    .iter()
-    .any(|pattern| message.contains(pattern))
-}
-
-/// Аргументы для оболочки одной строкой: каждый в кавычках.
-pub(crate) fn quote_all(arguments: &[&str]) -> String {
-    let quoted: Vec<String> = arguments.iter().map(|text| quote_shell(text)).collect();
-    quoted.join(" ")
-}
-
-/// Команда, которая передаст скрипту из ввода его аргументы.
-pub(crate) fn posix_script_command(command: &str, arguments: &[&str]) -> String {
-    match arguments {
-        [] => command.to_string(),
-        _ => format!("{command} -- {}", quote_all(arguments)),
-    }
-}
-
-fn execute_posix_script_bounded(
-    client: &mut SshClient,
-    command: &str,
-    script: &[u8],
-    max_output_bytes: usize,
-    idle_timeout: Duration,
-) -> Result<String, AppError> {
-    let output = client.exec_with_input_limited_timeout(
-        command,
-        Some(script),
-        Some(max_output_bytes.saturating_add(1)),
-        idle_timeout,
-    )?;
-    validate_script_output(output, max_output_bytes)
-}
-
-/// Ошибка, если вывод скрипта больше предела: его остаток отброшен.
-fn ensure_output_fits(output: &ExecOutput, max_output_bytes: usize) -> Result<(), AppError> {
-    if output.stdout.len() > max_output_bytes || output.stderr.len() > max_output_bytes {
-        return Err(
-            format!("Remote script output exceeded the {max_output_bytes} byte limit").into(),
-        );
-    }
-    Ok(())
-}
-
-/// Возвращает stdout скрипта. Ошибка — ненулевой код и вывод сверх предела.
-pub(crate) fn validate_script_output(
-    output: ExecOutput,
-    max_output_bytes: usize,
-) -> Result<String, AppError> {
-    ensure_output_fits(&output, max_output_bytes)?;
-    if output.exit_code == 0 {
-        Ok(output.stdout)
-    } else {
-        Err(command_error(&output).into())
-    }
-}
-
-pub fn quote_shell(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-/// Проверяет имя службы systemd перед подстановкой в команду.
-/// Проверяет имя юнита systemd до того, как оно попадёт в команду. Знаки —
-/// только те, из которых systemd сам составляет имена; дефис в начале
-/// запрещён, потому что systemctl и journalctl прочли бы такое имя как свой
-/// параметр.
-pub(crate) fn validate_unit_name(value: &str) -> Result<(), AppError> {
-    let allowed = |character: char| {
-        character.is_ascii_alphanumeric() || matches!(character, ':' | '_' | '.' | '@' | '\\' | '-')
-    };
-    if value.is_empty()
-        || value.len() > 255
-        || value.starts_with('-')
-        || !value.chars().all(allowed)
-    {
-        return Err("Invalid systemd service name".into());
-    }
-    Ok(())
 }
 
 pub fn expand_path(value: &str) -> PathBuf {
@@ -2440,6 +1668,7 @@ pub(crate) fn parse_capabilities_probe(probe: &str) -> ServerCapabilities {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::net::TcpListener;
 
     /// О паузе сказано, только если вход недавно отклоняли и соединение закрыто:
     /// несовпавшие алгоритмы и молчание с ней не связаны.
@@ -2498,44 +1727,6 @@ mod tests {
         );
         assert!(capabilities.podman);
         assert_eq!(capabilities.architecture.as_deref(), Some("aarch64"));
-    }
-
-    /// Хранилище паролей удерживает только работа, начатая до срока и не
-    /// пережившая сон компьютера: во сне настенные часы идут, а вторые стоят.
-    #[test]
-    fn work_that_slept_does_not_hold_the_vault() {
-        let (wall, awake) = (SystemTime::now(), Instant::now());
-        let minute = Duration::from_secs(60);
-        let later = |slept: Duration| (wall + minute * 10 + slept, awake + minute * 10);
-        let (now_wall, now_awake) = later(Duration::ZERO);
-        assert!(holds((wall, awake), wall, now_wall, now_awake));
-        assert!(!holds((wall, awake), wall - minute, now_wall, now_awake));
-        let (now_wall, now_awake) = later(minute * 90);
-        assert!(!holds((wall, awake), wall, now_wall, now_awake));
-        // Часы перевели назад: это не сон.
-        assert!(holds((wall, awake), wall, wall - minute, now_awake));
-    }
-
-    /// Операция видна, пока идёт; пришедшая заранее отмена операцией не считается.
-    #[test]
-    fn a_running_operation_is_seen_until_it_ends() {
-        let id = uuid::Uuid::new_v4().to_string();
-        let before = SystemTime::now() - Duration::from_secs(5);
-        cancel_operation(&id).unwrap();
-        assert!(operations().lock().unwrap()[&id].started.is_none());
-        let operation = begin_operation(Some(&id));
-        assert!(operations().lock().unwrap()[&id]
-            .started
-            .is_some_and(|(wall, _)| wall > before));
-        assert!(operation_running_since(SystemTime::now()));
-        finish_operation(operation);
-        assert!(!operations().lock().unwrap().contains_key(&id));
-        let crashed = std::panic::catch_unwind(|| {
-            let _operation = begin_operation(Some(&id));
-            panic!("a crash inside an operation");
-        });
-        assert!(crashed.is_err());
-        assert!(!operations().lock().unwrap().contains_key(&id));
     }
 
     /// Способы входа берутся из ответа сервера кодами: незнакомые слова до
@@ -2605,23 +1796,22 @@ mod tests {
     /// сервере; после этого вызывающий получает настоящий исход.
     #[test]
     fn a_cancelled_operation_reports_cancellation_unless_it_started_the_swap() {
-        let cancelled = Arc::new(AtomicBool::new(true));
-        let running = Arc::new(AtomicBool::new(false));
+        let (cancelled, running) = (Cancellation::default(), Cancellation::default());
+        cancelled.request();
 
         // Отмена до начала замены: результат отбрасывается.
         assert_eq!(
-            settle(Ok("saved"), false, Some(&cancelled)),
+            settle(Ok("saved"), false, &cancelled),
             Err(AppError::CANCELLED)
         );
         // Замена началась: вызывающий получает настоящий исход.
-        assert_eq!(settle(Ok("saved"), true, Some(&cancelled)), Ok("saved"));
+        assert_eq!(settle(Ok("saved"), true, &cancelled), Ok("saved"));
         assert_eq!(
-            settle::<&str>(Err("disk full".into()), true, Some(&cancelled)),
+            settle::<&str>(Err("disk full".into()), true, &cancelled),
             Err(AppError::from("disk full"))
         );
         // Без отмены пометка ничего не меняет.
-        assert_eq!(settle(Ok("saved"), false, Some(&running)), Ok("saved"));
-        assert_eq!(settle(Ok("saved"), false, None), Ok("saved"));
+        assert_eq!(settle(Ok("saved"), false, &running), Ok("saved"));
     }
 
     /// У экранов и у долгой работы разные соединения, и каждое берётся из кэша
@@ -2731,10 +1921,10 @@ mod tests {
             AppError::CANCELLED,
             AppError::VAULT_LOCKED,
         ] {
-            assert_eq!(through_bastion("gate", "web", error.clone()), error);
+            assert_eq!(bastion::explained("gate", "web", error.clone()), error);
         }
         assert_eq!(
-            through_bastion("gate", "web", "refused".into()),
+            bastion::explained("gate", "web", "refused".into()),
             AppError::from("Could not connect through gate: refused")
         );
     }
@@ -2854,7 +2044,7 @@ mod tests {
             assert_eq!(failure.detail, hostile);
             assert_eq!(failure.server, "web");
             // Через промежуточный сервер подробность тоже не превращается в вопрос.
-            let relayed = through_bastion("web", "db", error);
+            let relayed = bastion::explained("web", "db", error);
             let failure = ConnectionFailure::of(&relayed).unwrap();
             assert_eq!(failure.step, ConnectionStep::Authentication);
             assert_eq!(failure.detail, hostile);
@@ -2863,7 +2053,7 @@ mod tests {
             let said = AppError::from(hostile);
             assert_eq!(ConnectionFailure::of(&said), None);
             assert_eq!(
-                through_bastion("web", "db", said),
+                bastion::explained("web", "db", said),
                 AppError::from(format!("Could not connect through web: {hostile}"))
             );
         }
@@ -2875,7 +2065,7 @@ mod tests {
     fn a_failure_on_a_bastion_names_the_bastion() {
         let gate = failing_profile("gate");
         let error = ConnectionFailure::new(ConnectionStep::Authentication, &gate, "denied").into();
-        let relayed = through_bastion("gate", "middle", error);
+        let relayed = bastion::explained("gate", "middle", error);
         let failure = ConnectionFailure::of(&relayed).unwrap();
         assert_eq!(failure.server, "gate");
         assert_eq!(failure.host, "gate.example.net");
@@ -2884,7 +2074,7 @@ mod tests {
             failure.message,
             "Could not connect through gate: Authentication was rejected by gate: denied"
         );
-        let relayed = through_bastion("middle", "web", relayed);
+        let relayed = bastion::explained("middle", "web", relayed);
         let twice = ConnectionFailure::of(&relayed).unwrap();
         assert_eq!(twice.server, "gate");
         assert_eq!(twice.target.as_deref(), Some("web"));
@@ -2972,9 +2162,10 @@ mod tests {
             &temp.store,
             &agent_draft("web", port, "ssh-ed25519", &agent),
         );
-        let error = SshClient::connect_with_cancellation(&other, None, &temp.store)
-            .err()
-            .unwrap();
+        let error =
+            SshClient::connect_with_cancellation(&other, &Cancellation::default(), &temp.store)
+                .err()
+                .unwrap();
         assert_eq!(step(&error), ConnectionStep::AgentKeyMissing);
         assert!(
             error.to_string().contains("SHA256:") && error.to_string().contains("work"),
@@ -3028,65 +2219,6 @@ mod tests {
             assert_eq!(parse_umask(junk), None, "{junk:?}");
         }
     }
-
-    /// Вывод команды сохраняет байты, которые не являются UTF-8.
-    #[test]
-    fn output_keeps_bytes_that_are_not_utf8() {
-        let mut buffer = Vec::new();
-        let chunk = [b'#', 0xEF, 0xF0, 0xE8, 0xE2, b'\r', b'\n'];
-        assert!(!append_output(&mut buffer, &chunk, Some(1024)));
-        assert_eq!(buffer, chunk);
-    }
-
-    /// Вывод сверх предела помечается как обрезанный.
-    #[test]
-    fn output_over_the_limit_is_reported() {
-        let mut buffer = Vec::new();
-        assert!(!append_output(&mut buffer, b"abcd", Some(6)));
-        assert!(append_output(&mut buffer, b"efgh", Some(6)));
-        assert_eq!(buffer, b"abcdef");
-        assert!(append_output(&mut buffer, b"i", Some(6)));
-        assert!(!append_output(&mut buffer, b"", Some(6)));
-    }
-
-    /// Без предела вывод не обрезается.
-    #[test]
-    fn output_without_a_limit_is_never_truncated() {
-        let mut buffer = Vec::new();
-        assert!(!append_output(&mut buffer, &[0u8; 4096], None));
-        assert_eq!(buffer.len(), 4096);
-    }
-
-    /// Имя службы не может нести с собой вторую команду.
-    #[test]
-    fn unit_names_cannot_carry_a_command() {
-        for name in [
-            "ssh.service",
-            "getty@tty1.service",
-            r"dev-disk-by\x2did.swap",
-        ] {
-            assert!(validate_unit_name(name).is_ok(), "{name}");
-        }
-        let long = format!("{}.service", "a".repeat(250));
-        for name in [
-            "",
-            " ",
-            "a b",
-            "a;b",
-            "a&b",
-            "a|b",
-            "a\nb",
-            "-p.service",
-            "--now",
-            "a$(id).service",
-            "a'b.service",
-            "a/b.service",
-            "служба.service",
-            long.as_str(),
-        ] {
-            assert!(validate_unit_name(name).is_err(), "{name:?}");
-        }
-    }
 }
 
 /// Проверка ключей на настоящих серверах; запуск описан в
@@ -3098,6 +2230,8 @@ pub(crate) mod live_tests {
     use crate::known_hosts::tests::{key, line};
     use crate::remote_write::live_tests::firewall_server_turn;
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     /// Порт сервера, у которого есть ключи всех типов.
     const PLAIN: u16 = 2221;
@@ -3232,7 +2366,7 @@ pub(crate) mod live_tests {
             let seen = client.exec_ok(
                 "for i in $(seq 1 300); do if [ -e /tmp/sbx-middle ]; then exit 0; fi; sleep 0.1; done; exit 1",
             );
-            let _ = cancel_operation(operation);
+            cancel_operation(operation);
             client
                 .exec_ok(&format!("rm -f /tmp/sbx-middle {program}"))
                 .unwrap();
@@ -3300,7 +2434,7 @@ pub(crate) mod live_tests {
         }
 
         /// Сохраняет профиль root на этом порту.
-        fn server(&self, port: u16, jump: Option<&str>) -> ServerProfile {
+        pub(crate) fn server(&self, port: u16, jump: Option<&str>) -> ServerProfile {
             let draft = crate::storage::tests::server(json!({
                 "name": format!("port {port}"), "host": "127.0.0.1", "username": "root",
                 "port": port, "password": "servmgrbox123", "jumpHostId": jump,
@@ -3328,7 +2462,8 @@ pub(crate) mod live_tests {
 
         /// Подключается со входом; возвращает текст ошибки.
         fn connect(&self, profile: &ServerProfile) -> Result<(), AppError> {
-            SshClient::connect_with_cancellation(profile, None, &self.store).map(|_| ())
+            SshClient::connect_with_cancellation(profile, &Cancellation::default(), &self.store)
+                .map(|_| ())
         }
 
         /// Записывает файл ключей.

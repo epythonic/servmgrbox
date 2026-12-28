@@ -429,6 +429,7 @@ mod tests {
             stdout: String::new(),
             stderr,
             exit_code: 1,
+            truncated: false,
         });
         assert_eq!(text.lines().count(), 40);
         assert!(text.ends_with("failed to solve"), "{text}");

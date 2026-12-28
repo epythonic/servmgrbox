@@ -247,7 +247,7 @@ fn live_a_cancelled_walk_is_stopped_on_the_server() {
             assert!(!list(store, id, None).unwrap().is_empty());
             assert!(since.elapsed() < Duration::from_secs(15), "{user}");
             assert!(!walk.is_finished(), "{user}");
-            cancel_operation(operation).unwrap();
+            cancel_operation(operation);
             let error = walk.join().unwrap().unwrap_err();
             assert!(error.is_cancelled(), "{user}");
         });

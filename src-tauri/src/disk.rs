@@ -159,12 +159,7 @@ fn follow(
     input: &[u8],
     mark: &str,
 ) -> Result<String, AppError> {
-    let cancelled = client.cancellation_token();
-    let is_cancelled = || {
-        cancelled
-            .as_ref()
-            .is_some_and(|token| token.load(std::sync::atomic::Ordering::SeqCst))
-    };
+    let cancellation = client.cancellation_token();
     client.check_cancelled()?;
     let channel = client.open_channel()?;
     let end = format!("\n{mark} end\n");
@@ -186,15 +181,13 @@ fn follow(
             late = true;
             return LiveStep::Finish;
         }
-        if stopping.is_none() && is_cancelled() {
+        if stopping.is_none() && cancellation.is_requested() {
             stopping = Some(Instant::now());
             return LiveStep::Send(b"stop\n");
         }
         LiveStep::Wait
     })?;
-    if is_cancelled() {
-        return Err(AppError::CANCELLED);
-    }
+    cancellation.check()?;
     if output.ends_with(end.as_bytes()) {
         return Ok(String::from_utf8_lossy(&output).into_owned());
     }

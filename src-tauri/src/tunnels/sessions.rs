@@ -6,9 +6,10 @@
 //! сеансов несколько, и новое соединение берёт тот, который ничего не
 //! открывает. Готовым каналам открытие не мешает.
 
-use super::pump::{abandon, SSH_WOULD_BLOCK};
+use super::pump::abandon;
 use super::{may_retry, End};
 use crate::crash::{survive, CRASHED};
+use crate::ssh::exchange::SSH_WOULD_BLOCK;
 use crate::ssh::SshClient;
 use crate::tunnels::TunnelRefusalReason;
 use crate::AppError;
@@ -119,7 +120,7 @@ pub(super) struct Link {
 impl Link {
     /// Берёт соединение, вход на котором выполнен, и начинает за ним следить.
     pub(super) fn new(mut client: SshClient) -> Result<Arc<Self>, AppError> {
-        client.set_nonblocking()?;
+        client.set_nonblocking();
         let link = Arc::new(Self {
             session: client.session_mut().clone(),
             alive: AtomicBool::new(true),

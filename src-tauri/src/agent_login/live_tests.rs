@@ -9,7 +9,9 @@ use crate::app_error::Refusal;
 use crate::firewall::{FirewallRuleResult, NewFirewallRule, RuleEffect, RuleProtocol};
 use crate::models::{ServerDraft, ServerProfile};
 use crate::ssh::live_tests::Live;
-use crate::ssh::{quote_shell, with_client, ConnectionFailure, ConnectionStep, SshClient};
+use crate::ssh::{
+    quote_shell, with_client, Cancellation, ConnectionFailure, ConnectionStep, SshClient,
+};
 use crate::ssh_agent::tests::{list_answer, signature_answer, FakeAgent};
 use crate::ssh_agent::{public_line, put, take, AgentKey};
 use crate::AppError;
@@ -17,7 +19,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -223,15 +225,18 @@ fn server(live: &Live, port: u16, user: &str, line: &str, agent: &str) -> Server
 
 /// Кем вошло приложение на этот сервер.
 fn who(live: &Live, profile: &ServerProfile) -> String {
-    let mut client = SshClient::connect_with_cancellation(profile, None, &live.store).unwrap();
+    let mut client =
+        SshClient::connect_with_cancellation(profile, &Cancellation::default(), &live.store)
+            .unwrap();
     client.exec_ok("id -un").unwrap().trim().to_string()
 }
 
 /// Шаг, на котором сорвалось подключение, и его подробность.
 fn failed(live: &Live, profile: &ServerProfile) -> (ConnectionStep, String) {
-    let error = SshClient::connect_with_cancellation(profile, None, &live.store)
-        .err()
-        .expect("the login was expected to fail");
+    let error =
+        SshClient::connect_with_cancellation(profile, &Cancellation::default(), &live.store)
+            .err()
+            .expect("the login was expected to fail");
     let failure = ConnectionFailure::of(&error).unwrap_or_else(|| panic!("{error}"));
     (failure.step, failure.detail.clone())
 }
@@ -302,10 +307,10 @@ fn live_waiting_for_the_agent_can_be_cancelled() {
     let live = Live::new();
     agent.set(SILENT);
     let profile = server(&live, OLD, &account.name, &agent.line, &agent.fake.path());
-    let token = Arc::new(AtomicBool::new(false));
-    let (flag, store) = (token.clone(), live.store.clone());
+    let cancellation = Cancellation::default();
+    let (asked, store) = (cancellation.clone(), live.store.clone());
     let waiting = std::thread::spawn(move || {
-        SshClient::connect_with_cancellation(&profile, Some(&flag), &store).map(|_| ())
+        SshClient::connect_with_cancellation(&profile, &asked, &store).map(|_| ())
     });
     let started = Instant::now();
     while agent.fake.signatures_asked() == 0 && started.elapsed() < Duration::from_secs(10) {
@@ -318,7 +323,7 @@ fn live_waiting_for_the_agent_can_be_cancelled() {
     });
     assert_eq!(answer.unwrap().trim(), "free");
     assert!(!waiting.is_finished());
-    token.store(true, Ordering::Relaxed);
+    cancellation.request();
     let cancelled = Instant::now();
     assert_eq!(waiting.join().unwrap(), Err(AppError::CANCELLED));
     assert!(cancelled.elapsed() < Duration::from_secs(2));
@@ -332,7 +337,9 @@ fn live_a_check_waits_less_for_the_agent() {
     let account = Account::new(OLD, std::slice::from_ref(&agent.line));
     let live = Live::new();
     let profile = server(&live, OLD, &account.name, &agent.line, &agent.fake.path());
-    let open = SshClient::connect_with_cancellation(&profile, None, &live.store).unwrap();
+    let open =
+        SshClient::connect_with_cancellation(&profile, &Cancellation::default(), &live.store)
+            .unwrap();
     agent.set(SILENT);
     let started = Instant::now();
     let error = open.connect_again(&profile, &live.store).err().unwrap();
@@ -371,7 +378,7 @@ fn live_a_jump_host_is_entered_with_the_agent() {
     );
     assert_eq!(who(&live, &inner), "root");
     agent.set(LOCKED);
-    let error = SshClient::connect_with_cancellation(&inner, None, &live.store)
+    let error = SshClient::connect_with_cancellation(&inner, &Cancellation::default(), &live.store)
         .err()
         .unwrap();
     let failure = ConnectionFailure::of(&error).unwrap();

@@ -47,7 +47,7 @@ pub(crate) enum LoginFailure {
 struct Context<'a> {
     agent: &'a Agent,
     key: &'a [u8],
-    wait: Wait<'a>,
+    wait: &'a Wait,
     /// Почему подписи нет. libssh2 об этом говорит одним кодом на всё.
     failure: Option<AgentFailure>,
 }
@@ -161,7 +161,7 @@ pub(crate) fn login(
     username: &str,
     key: &[u8],
     agent: &Agent,
-    wait: Wait<'_>,
+    wait: &Wait,
 ) -> Result<(), LoginFailure> {
     let username = CString::new(username).map_err(|error| LoginFailure::Server(error.into()))?;
     let mut context = Context {
@@ -227,10 +227,11 @@ mod tests {
         let fake = FakeAgent::with_key(&blob("ssh-rsa"), reply);
         let agent = Agent::at(Some(&fake.path())).unwrap();
         let key = blob("ssh-rsa");
+        let wait = Wait::for_at_most(Duration::from_millis(400));
         let mut context = Context {
             agent: &agent,
             key: &key,
-            wait: Wait::for_at_most(Duration::from_millis(400)),
+            wait: &wait,
             failure: None,
         };
         let mut pointer = (&raw mut context).cast::<c_void>();

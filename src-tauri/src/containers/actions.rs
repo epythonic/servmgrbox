@@ -355,6 +355,7 @@ mod tests {
             stdout: String::new(),
             stderr: said.clone(),
             exit_code: 1,
+            truncated: false,
         };
         let error = finished(&output, "web").unwrap_err();
         let failure = ContainerFailure::of(&error).unwrap();

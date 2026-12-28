@@ -21,7 +21,7 @@ use crate::remote_write::{
 };
 use crate::server_files::ServerFiles;
 use crate::server_path::{local_name, ServerPath};
-use crate::ssh::{ensure_not_cancelled, with_long_work_client};
+use crate::ssh::{with_long_work_client, Cancellation};
 use crate::storage::Store;
 use crate::AppError;
 use serde::Serialize;
@@ -31,7 +31,6 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -60,9 +59,6 @@ const SFTP_NO_SUCH_PATH: i32 = 10;
 /// Получатель сообщений о ходе передачи. Команда Tauri превращает их в событие
 /// `transfer-progress`, тесты складывают в список.
 pub type Report<'a> = &'a dyn Fn(&TransferProgress);
-
-/// Флаг отмены операции, как его отдаёт `SshClient::cancellation_token`.
-type Cancellation<'a> = Option<&'a Arc<AtomicBool>>;
 
 /// Счётчики одной передачи и получатель сообщений о ней.
 struct Transfer<'a> {
@@ -385,13 +381,13 @@ fn existing_directories(
     sftp: &ServerFiles,
     top: &ServerPath,
     tree: &LocalTree,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<HashSet<PathBuf>, AppError> {
     let mut existing = HashSet::new();
     let candidates =
         std::iter::once(Path::new("")).chain(tree.directories.iter().map(PathBuf::as_path));
     for relative in candidates {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         let parent_exists = relative
             .parent()
             .is_none_or(|parent| existing.contains(parent));
@@ -502,14 +498,14 @@ pub fn upload_path(
     let result = with_long_work_client(store, server_id, operation_id, |client, _| {
         let cancellation = client.cancellation_token();
         let mut remote = SshRemote::new(client)?;
-        ensure_not_cancelled(cancellation.as_ref())?;
+        cancellation.check()?;
         upload(
             &mut remote,
             &plan,
             &remote_root,
             overwrite,
             &mut transfer,
-            cancellation.as_ref(),
+            &cancellation,
         )
     });
     transfer.finish(result)
@@ -526,7 +522,7 @@ fn upload(
     remote_root: &ServerPath,
     overwrite: bool,
     transfer: &mut Transfer<'_>,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(), AppError> {
     let destination = remote_root.join_local(Path::new(&plan.name))?;
     match &plan.content {
@@ -558,7 +554,7 @@ fn upload(
                     if !existing.contains(parent) {
                         continue;
                     }
-                    ensure_not_cancelled(cancellation)?;
+                    cancellation.check()?;
                     conflicts.check(
                         remote.sftp(),
                         &plan.source.join(&file.relative),
@@ -594,12 +590,12 @@ fn upload_folder(
     top: &ServerPath,
     overwrite: bool,
     transfer: &mut Transfer<'_>,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(), AppError> {
     let mut write = || -> Result<(), AppError> {
         ensure_remote_directory(remote.sftp(), top, Links::Refuse)?;
         for directory in &tree.directories {
-            ensure_not_cancelled(cancellation)?;
+            cancellation.check()?;
             ensure_remote_directory(remote.sftp(), &top.join_local(directory)?, Links::Refuse)?;
         }
         for file in &tree.files {
@@ -638,9 +634,9 @@ fn upload_file(
     destination: &ServerPath,
     overwrite: bool,
     transfer: &mut Transfer<'_>,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(), AppError> {
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     let mut input = File::open(source)
         .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
     if destination.file_name().is_none() {
@@ -664,7 +660,7 @@ fn upload_file(
             let mut sent = 0u64;
             let mut buffer = vec![0u8; CHUNK_BYTES];
             loop {
-                ensure_not_cancelled(cancellation)?;
+                cancellation.check()?;
                 let read = input
                     .read(&mut buffer)
                     .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
@@ -787,7 +783,7 @@ pub fn download_path(
             &remote_source,
             &destination,
             &mut transfer,
-            cancellation.as_ref(),
+            &cancellation,
         )
     });
     transfer.finish(result)
@@ -825,7 +821,7 @@ fn download(
     remote_source: &ServerPath,
     target: &Destination,
     transfer: &mut Transfer<'_>,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(), AppError> {
     let mut staging = Staging::default();
     let result = download_staged(
@@ -849,9 +845,9 @@ fn download_staged(
     target: &Destination,
     transfer: &mut Transfer<'_>,
     staging: &mut Staging,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(), AppError> {
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     let stat = sftp
         .stat(remote_source)
         .map_err(|error| format!("Could not inspect remote source: {error}"))?;
@@ -946,9 +942,9 @@ fn remote_totals(
     sftp: &ServerFiles,
     path: &ServerPath,
     is_dir: bool,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(u64, u64), AppError> {
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     if !is_dir {
         return Ok((
             sftp.stat(path)
@@ -963,7 +959,7 @@ fn remote_totals(
         .read_folder(path)
         .map_err(|error| AppError::from(FileFailure::from_sftp(&error, path)))?
     {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         let child_totals = remote_totals(sftp, &child, is_directory(stat.perm), cancellation)?;
         total.0 += child_totals.0;
         total.1 += child_totals.1;
@@ -977,14 +973,14 @@ fn download_directory(
     source: &ServerPath,
     local_root: &Path,
     transfer: &mut Transfer<'_>,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(), AppError> {
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     for (remote, stat) in sftp
         .read_folder(source)
         .map_err(|error| AppError::from(FileFailure::from_sftp(&error, source)))?
     {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         let name = remote.file_name().unwrap_or_default();
         let local = local_root.join(local_file_name(name, &remote)?);
         if is_directory(stat.perm) {
@@ -1011,9 +1007,9 @@ fn download_file(
     source: &ServerPath,
     destination: &Path,
     transfer: &mut Transfer<'_>,
-    cancellation: Cancellation<'_>,
+    cancellation: &Cancellation,
 ) -> Result<(), AppError> {
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
@@ -1028,7 +1024,7 @@ fn download_file(
         .map_err(|error| format!("Could not create {}: {error}", destination.display()))?;
     let mut buffer = vec![0u8; CHUNK_BYTES];
     loop {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         let read = input
             .read(&mut buffer)
             .map_err(|error| format!("Could not read {}: {error}", source))?;
@@ -1040,7 +1036,7 @@ fn download_file(
             .map_err(|error| format!("Could not write {}: {error}", destination.display()))?;
         transfer.advance(read as u64, &source.text());
     }
-    ensure_not_cancelled(cancellation)?;
+    cancellation.check()?;
     transfer.file_done();
     Ok(())
 }
@@ -1411,7 +1407,7 @@ mod live_tests {
             &ServerPath::parse(remote_root).unwrap(),
             overwrite,
             &mut transfer,
-            None,
+            &Cancellation::default(),
         );
         let _ = transfer.finish(result.clone());
         let last = seen.into_inner().pop().unwrap();
@@ -1621,7 +1617,7 @@ mod live_tests {
             &ServerPath::parse(&format!("{dir}/site")).unwrap(),
             true,
             &mut transfer,
-            None,
+            &Cancellation::default(),
         );
 
         let error = result.unwrap_err();
@@ -1716,7 +1712,7 @@ mod live_tests {
             &ServerPath::parse(source).unwrap(),
             &target,
             &mut transfer,
-            None,
+            &Cancellation::default(),
         );
         transfer.finish(result)
     }
@@ -1831,10 +1827,10 @@ mod live_tests {
 
         // Отмена приходит после первой переданной части: к этому времени
         // каталоги назначения и временный каталог уже созданы.
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = Cancellation::default();
         let report = |progress: &TransferProgress| {
             if progress.completed_bytes > 0 {
-                cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancellation.request();
             }
         };
         let mut transfer = Transfer::new("download", "src", &report, None);
@@ -1844,7 +1840,7 @@ mod live_tests {
             &ServerPath::parse(&format!("{dir}/src")).unwrap(),
             &Destination::Into(scratch.join("new/deep")),
             &mut transfer,
-            Some(&cancelled),
+            &cancellation,
         );
 
         assert_eq!(result, Err(AppError::CANCELLED));

@@ -20,7 +20,7 @@ pub(crate) use self::records::{get, list};
 pub(crate) use self::models::*;
 use self::sessions::lock;
 use crate::crash::{survive, CRASHED};
-use crate::ssh::{begin_operation, finish_operation, OperationHandle, SshClient};
+use crate::ssh::{Cancellation, Operation, SshClient};
 use crate::storage::Store;
 use crate::tunnel_failure::{TunnelFailure, TunnelReason};
 use crate::AppError;
@@ -315,11 +315,8 @@ pub(crate) fn start_saved(
     operation_id: Option<&str>,
 ) -> Result<TunnelReport, AppError> {
     let tunnel = get(store, id)?;
-    let operation = begin_operation(operation_id);
-    let cancelled = operation.as_ref().map(OperationHandle::cancellation);
-    let result = start(store, tunnel, cancelled.as_deref());
-    finish_operation(operation);
-    result
+    let operation = Operation::begin(operation_id);
+    start(store, tunnel, operation.cancellation())
 }
 
 /// Запускает туннель и отвечает, когда им можно пользоваться или стало ясно,
@@ -328,7 +325,7 @@ pub(crate) fn start_saved(
 pub(crate) fn start(
     store: &Store,
     config: TunnelConfig,
-    cancelled: Option<&AtomicBool>,
+    cancellation: &Cancellation,
 ) -> Result<TunnelReport, AppError> {
     let shared = {
         let _turn = lock(&REPLACING);
@@ -366,7 +363,7 @@ pub(crate) fn start(
     while !shared.wait(ACCEPT_PAUSE, |progress| {
         !matches!(progress.phase, Phase::Starting)
     }) {
-        if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst)) {
+        if cancellation.is_requested() {
             shared.stop()?;
             return Err(AppError::CANCELLED);
         }
@@ -457,16 +454,16 @@ fn connect(
     mut idle: impl FnMut(),
 ) -> Result<Option<SshClient>, End> {
     let (sender, answer) = channel();
-    let abandoned = Arc::new(AtomicBool::new(false));
+    let abandoned = Cancellation::default();
     let (store, server_id, token) = (
         store.clone(),
         shared.config.server_id.clone(),
         abandoned.clone(),
     );
     thread::spawn(move || {
-        let result = store.get_server(&server_id).and_then(|profile| {
-            SshClient::connect_with_cancellation(&profile, Some(&token), &store)
-        });
+        let result = store
+            .get_server(&server_id)
+            .and_then(|profile| SshClient::connect_with_cancellation(&profile, &token, &store));
         // Если ответа уже не ждут, соединение закрывается вместе со значением.
         let _ = sender.send(result);
     });
@@ -480,7 +477,7 @@ fn connect(
             }
         }
     }
-    abandoned.store(true, Ordering::SeqCst);
+    abandoned.request();
     Ok(None)
 }
 

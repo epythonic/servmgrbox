@@ -13,7 +13,7 @@ use crate::remote_write::{
     SshRemote, Verify,
 };
 use crate::server_path::ServerPath;
-use crate::ssh::{ensure_not_cancelled, with_client};
+use crate::ssh::with_client;
 use crate::storage::Store;
 use crate::AppError;
 use serde::{Deserialize, Serialize};
@@ -154,7 +154,7 @@ pub fn read_file(
         // общая функция чтения возвращает ошибку уже текстом.
         sftp.open(&path)
             .map_err(|error| AppError::from(FileFailure::from_sftp(&error, &path)))?;
-        let bytes = read_remote_bytes(&sftp, &path, EDITOR_LIMIT_BYTES, cancellation.as_ref())
+        let bytes = read_remote_bytes(&sftp, &path, EDITOR_LIMIT_BYTES, &cancellation)
             .map_err(|error| editor_read_failure(error, &path))?;
         let (content, line_ending) =
             decode_text(&bytes).map_err(|reason| FileFailure::new(reason, &path))?;
@@ -205,7 +205,7 @@ pub fn write_file(
             Links::Follow,
             &mut |writer| {
                 for chunk in bytes.chunks(128 * 1024) {
-                    ensure_not_cancelled(cancellation.as_ref())?;
+                    cancellation.check()?;
                     writer
                         .write_all(chunk)
                         .map_err(|error| format!("Could not upload {}: {error}", path))?;
@@ -222,12 +222,8 @@ pub fn write_file(
             ReplaceOutcome::Exists => {
                 // Когда редактор смотрел в прошлый раз, файл был удалён, а
                 // теперь появился снова. Сообщаем, что в нём сейчас.
-                let current = read_remote_bytes(
-                    remote.sftp(),
-                    &path,
-                    REAPPEARED_LIMIT_BYTES,
-                    cancellation.as_ref(),
-                )?;
+                let current =
+                    read_remote_bytes(remote.sftp(), &path, REAPPEARED_LIMIT_BYTES, &cancellation)?;
                 RemoteWriteResult::Changed {
                     current: Some(sha256_hex(&current)),
                 }

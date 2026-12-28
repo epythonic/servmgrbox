@@ -6,6 +6,7 @@
 //! замечает, поэтому сторож визита закрывает само сетевое соединение.
 
 use super::*;
+use crate::ssh::Cancellation;
 use crate::AppError;
 use std::net::Shutdown;
 use std::sync::Condvar;
@@ -52,20 +53,17 @@ impl Shared {
 /// Сторож визита: следит за сроком и отменой. Пока он жив, визит считается
 /// идущей операцией; вместе с ним закрываются соединения визита.
 pub(crate) struct VisitWatch {
-    stop: Arc<AtomicBool>,
+    stop: Cancellation,
     until: Instant,
     shared: Arc<Shared>,
-    _operation: Option<OperationHandle>,
+    _operation: Operation,
 }
 
 impl VisitWatch {
     /// Начинает визит, которому отведено `limit`.
     pub(crate) fn start(operation_id: Option<&str>, limit: Duration) -> Self {
-        let operation = begin_operation(operation_id);
-        let stop = operation
-            .as_ref()
-            .map(OperationHandle::cancellation)
-            .unwrap_or_default();
+        let operation = Operation::begin(operation_id);
+        let stop = operation.cancellation().clone();
         let until = Instant::now() + limit;
         let shared = Arc::<Shared>::default();
         thread::spawn({
@@ -80,12 +78,12 @@ impl VisitWatch {
                     return;
                 }
                 drop(over);
-                let cancelled = stop.load(Ordering::SeqCst);
+                let cancelled = stop.is_requested();
                 if !cancelled && Instant::now() < until {
                     continue;
                 }
                 shared.expired.store(!cancelled, Ordering::SeqCst);
-                stop.store(true, Ordering::SeqCst);
+                stop.request();
                 return shared.cut();
             }
         });
@@ -99,7 +97,7 @@ impl VisitWatch {
 
     /// Почему визит прекращён; `None` — ещё идёт.
     pub(crate) fn ended(&self) -> Option<VisitEnd> {
-        self.stop.load(Ordering::SeqCst).then(|| {
+        self.stop.is_requested().then(|| {
             if self.shared.expired.load(Ordering::SeqCst) {
                 VisitEnd::Expired
             } else {
@@ -144,7 +142,7 @@ impl Drop for VisitWatch {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = true;
         self.shared.wake.notify_all();
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.request();
         self.shared.cut();
     }
 }
@@ -158,13 +156,13 @@ pub(crate) fn connect_for_visit(
 ) -> Result<SshClient, AppError> {
     let mut client = SshClient::connect_profile(
         profile,
-        Some(&watch.stop),
+        &watch.stop,
         store,
         &mut Vec::new(),
         Entry::Fresh,
         Some(watch),
     )?;
-    client.set_cancellation(Some(watch.stop.clone()));
+    client.set_cancellation(watch.stop.clone());
     Ok(client)
 }
 
@@ -190,17 +188,17 @@ pub(crate) fn with_open_client<T>(
     work: impl FnOnce(&mut SshClient) -> Result<T, AppError>,
 ) -> Option<Result<T, AppError>> {
     let shared = open_client(profile)?;
-    let mut client = match lock_client(&shared, Some(&watch.stop)) {
+    let mut client = match lock_client(&shared, &watch.stop) {
         Ok(client) => client,
         Err(error) if error.is_cancelled() => return Some(Err(error)),
         Err(_) => return None,
     };
-    client.set_cancellation(Some(watch.stop.clone()));
+    client.set_cancellation(watch.stop.clone());
     client
         .session
         .set_timeout(OPEN_CLIENT_WAIT.as_millis() as u32);
     let answers = client
-        .exec_with_input_limited_timeout(":", None, Some(1024), CONNECTION_PROBE_TIMEOUT)
+        .exec_bounded_with_timeout(":", 1024, CONNECTION_PROBE_TIMEOUT)
         .is_ok_and(|output| output.exit_code == 0);
     let result = if answers {
         Some(work(&mut client))
@@ -254,6 +252,7 @@ pub(crate) fn too_slow(profile: &ServerProfile) -> ConnectionFailure {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::net::TcpListener;
 
     /// Сторож закрывает соединение, которое ждёт ответа, и отличает срок от
     /// отмены.
@@ -269,7 +268,7 @@ mod tests {
             let _silent = listener.accept().unwrap();
             watch.hold(&socket).unwrap();
             if cancelled {
-                cancel_operation(&id).unwrap();
+                cancel_operation(&id);
             }
             let began = Instant::now();
             assert!(!matches!(socket.read(&mut [0; 8]), Ok(size) if size > 0));

@@ -17,7 +17,7 @@
 use crate::models::ServerProfile;
 use crate::server_files::ServerFiles;
 use crate::server_path::ServerPath;
-use crate::ssh::{ensure_not_cancelled, posix_script_command, SshClient, LONG_COMMAND_TIMEOUT};
+use crate::ssh::{script_command, Cancellation, Limits, SshClient, LONG_COMMAND_TIMEOUT};
 use crate::storage::Store;
 use crate::sudo::run_root_script_with_data;
 use crate::AppError;
@@ -25,7 +25,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, FileStat};
 use std::io::{Read, Write};
-use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -187,7 +186,7 @@ pub(crate) fn read_remote_bytes(
     sftp: &ServerFiles,
     path: &ServerPath,
     limit: usize,
-    cancellation: Option<&Arc<AtomicBool>>,
+    cancellation: &Cancellation,
 ) -> Result<Vec<u8>, AppError> {
     let mut file = sftp
         .open(path)
@@ -195,7 +194,7 @@ pub(crate) fn read_remote_bytes(
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 128 * 1024];
     loop {
-        ensure_not_cancelled(cancellation)?;
+        cancellation.check()?;
         let size = file
             .read(&mut buffer)
             .map_err(|error| format!("Could not read {path}: {error}"))?;
@@ -446,7 +445,7 @@ pub(crate) fn read_optional(
             return Ok(None);
         }
     }
-    read_remote_bytes(&sftp, path, limit, client.cancellation_token().as_ref()).map(Some)
+    read_remote_bytes(&sftp, path, limit, &client.cancellation_token()).map(Some)
 }
 
 /// Заменяет файл, менять который может только root. Содержимое идёт через stdin
@@ -564,13 +563,15 @@ impl<'a> SshRemote<'a> {
         arguments: &[&str],
         idle_timeout: Duration,
     ) -> Result<(i32, String, String), AppError> {
-        let command = posix_script_command("env LC_ALL=C sh -s", arguments);
+        let command = script_command(arguments);
         let output = self.client.exec_raw(
             &command,
             Some(script.as_bytes()),
-            Some(SCRIPT_OUTPUT_LIMIT),
-            idle_timeout,
-            false,
+            Limits {
+                output: SCRIPT_OUTPUT_LIMIT,
+                silence: idle_timeout,
+                cancellable: false,
+            },
         )?;
         Ok((
             output.exit_code,
@@ -1411,7 +1412,13 @@ pub(crate) mod live_tests {
     /// Читает файл с сервера целиком.
     pub(crate) fn get(client: &mut SshClient, path: &str) -> Vec<u8> {
         let sftp = client.sftp().unwrap();
-        read_remote_bytes(&sftp, &ServerPath::new(path), 8 * 1024 * 1024, None).unwrap()
+        read_remote_bytes(
+            &sftp,
+            &ServerPath::new(path),
+            8 * 1024 * 1024,
+            &Cancellation::default(),
+        )
+        .unwrap()
     }
 
     /// Записывает файл так, как это делает загрузка: по частям, со сверкой

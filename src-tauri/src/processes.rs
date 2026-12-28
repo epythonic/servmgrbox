@@ -12,7 +12,7 @@ pub(crate) use self::models::*;
 use crate::models::ServerProfile;
 use crate::process_failure::{ProcessFailure, ProcessReason};
 use crate::script_output::new_mark;
-use crate::ssh::{command_error, posix_script_command, with_client, ExecOutput, SshClient};
+use crate::ssh::{command_error, script_command, with_client, ExecOutput, SshClient};
 use crate::storage::Store;
 use crate::sudo::{root_or_gap, RootGap};
 use crate::AppError;
@@ -75,10 +75,7 @@ pub(crate) fn read(
     with_client(store, server_id, operation_id, |client, _| {
         let mark = new_mark();
         let output = client.exec_with_input(
-            &posix_script_command(
-                "env LC_ALL=C sh -s",
-                &[&pid.to_string(), &started_ticks.to_string()],
-            ),
+            &script_command(&[&pid.to_string(), &started_ticks.to_string()]),
             Some(marked(DETAILS_SCRIPT, &mark).as_bytes()),
         )?;
         match output.exit_code {
@@ -123,7 +120,7 @@ fn send(
         if force { "KILL" } else { "TERM" },
         if access_loss_accepted { "yes" } else { "no" },
     ];
-    let command = posix_script_command("env LC_ALL=C sh -s", &arguments);
+    let command = script_command(&arguments);
     let mut output = client.exec_with_input(&command, Some(SIGNAL_SCRIPT.as_bytes()))?;
     if output.exit_code == NEEDS_ROOT {
         // Отказ — только то, что случилось до запуска скрипта. Ошибка самого
@@ -173,6 +170,7 @@ mod tests {
             stdout: String::new(),
             stderr: "kill: no".to_string(),
             exit_code,
+            truncated: false,
         }
     }
 

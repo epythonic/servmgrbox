@@ -10,8 +10,8 @@ use crate::compose_target::{
 };
 use crate::models::ServerProfile;
 use crate::ssh::{
-    command_error, is_permission_error, posix_script_command, quote_shell, ContainerRuntime,
-    ExecOutput, SshClient, COMMAND_TIMEOUT,
+    command_error, is_permission_error, quote_shell, script_command, ContainerRuntime, ExecOutput,
+    SshClient, COMMAND_TIMEOUT,
 };
 use crate::storage::Store;
 use crate::sudo::run_as;
@@ -300,10 +300,9 @@ impl<'a> Session<'a> {
         let named = source.files.iter().chain(&source.environment_files);
         let mut files = named.map(String::as_str).collect::<Vec<_>>();
         files.extend(found.path.as_deref().filter(|_| source.files.is_empty()));
-        let output = self.client.exec_with_input(
-            &posix_script_command("env LC_ALL=C sh -s", &files),
-            Some(PROBE_SCRIPT.as_bytes()),
-        )?;
+        let output = self
+            .client
+            .exec_with_input(&script_command(&files), Some(PROBE_SCRIPT.as_bytes()))?;
         match output.exit_code {
             0 => Ok(false),
             PROBE_CLOSED_FILE => Ok(true),
@@ -354,6 +353,7 @@ mod tests {
                 stdout: String::new(),
                 stderr,
                 exit_code: 1,
+                truncated: false,
             })
         };
         let python = "Traceback (most recent call last):\n  File \"/usr/bin/podman-compose\", line 6\n    sys.exit(main())\n             ~~~~^^\nyaml.parser.ParserError: while parsing a flow node\n  in \"/srv/shop/compose.yml\", line 3";

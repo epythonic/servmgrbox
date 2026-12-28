@@ -57,7 +57,7 @@ impl Running {
             target_host: "127.0.0.1".to_string(),
             target_port: target,
         };
-        let started = start(&live.store, config.clone(), None);
+        let started = start(&live.store, config.clone(), &Cancellation::default());
         Self {
             config,
             live,
@@ -407,7 +407,7 @@ pub(crate) fn middleman(server_port: u16) -> Wire {
                 Ok(0) => break,
                 Ok(size) if to.write_all(&chunk[..size]).is_err() => break,
                 Ok(_) => {}
-                Err(error) if pump::is_not_ready(&error) => {}
+                Err(error) if crate::ssh::exchange::is_not_ready(&error) => {}
                 Err(_) => break,
             }
         }
@@ -725,7 +725,12 @@ fn live_a_tunnel_restarts_on_its_own_port() {
         target,
     );
     for _ in 0..20 {
-        let report = start(&tunnel.live.store, tunnel.config.clone(), None).unwrap();
+        let report = start(
+            &tunnel.live.store,
+            tunnel.config.clone(),
+            &Cancellation::default(),
+        )
+        .unwrap();
         assert!(
             matches!(report.state, TunnelState::Running { .. }),
             "{report:?}"
@@ -735,7 +740,12 @@ fn live_a_tunnel_restarts_on_its_own_port() {
     TcpStream::connect(("::1", tunnel.port())).unwrap();
     let remote = Running::start_on(TunnelKind::Remote, 18098, 22);
     for _ in 0..10 {
-        let report = start(&remote.live.store, remote.config.clone(), None).unwrap();
+        let report = start(
+            &remote.live.store,
+            remote.config.clone(),
+            &Cancellation::default(),
+        )
+        .unwrap();
         assert!(
             matches!(report.state, TunnelState::Running { .. }),
             "{report:?}"

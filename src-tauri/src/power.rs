@@ -14,9 +14,7 @@ use crate::package_manager;
 use crate::power_failure::{PowerFailure, PowerReason};
 use crate::reboot_need;
 use crate::script_output::{new_mark, over_stdin};
-use crate::ssh::{
-    begin_operation, disconnect_server, finish_operation, with_client, LiveStep, SshClient,
-};
+use crate::ssh::{disconnect_server, with_client, LiveStep, Operation, SshClient};
 use crate::ssh_config_check;
 use crate::ssh_config_check::SshConfigVerdict;
 use crate::storage::Store;
@@ -298,10 +296,9 @@ pub(crate) fn probe(
     operation_id: Option<&str>,
 ) -> Result<BootSign, AppError> {
     let profile = store.get_server(server_id)?;
-    let operation = begin_operation(operation_id);
-    let cancellation = operation.as_ref().map(|handle| handle.cancellation());
-    let result = SshClient::connect_with_cancellation(&profile, cancellation.as_ref(), store)
-        .and_then(|mut client| {
+    let operation = Operation::begin(operation_id);
+    SshClient::connect_with_cancellation(&profile, operation.cancellation(), store).and_then(
+        |mut client| {
             let answer = client.exec_posix_script_bounded(
                 &format!("{BOOT_SCRIPT}\nboot_sign"),
                 &[],
@@ -310,9 +307,8 @@ pub(crate) fn probe(
             let _ = client.disconnect();
             parse::boot_sign(answer?.lines())
                 .ok_or_else(|| "The server did not report its boot".into())
-        });
-    finish_operation(operation);
-    result
+        },
+    )
 }
 
 #[cfg(test)]

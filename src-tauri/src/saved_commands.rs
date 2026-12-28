@@ -384,12 +384,7 @@ fn follow(
     operation_id: &str,
     on_output: &dyn Fn(CommandOutput),
 ) -> Result<CommandRun, Option<String>> {
-    let cancelled = client.cancellation_token();
-    let is_cancelled = || {
-        cancelled
-            .as_ref()
-            .is_some_and(|token| token.load(std::sync::atomic::Ordering::SeqCst))
-    };
+    let cancellation = client.cancellation_token();
     let mut reply = Reply::new(mark);
     let mut heard_at = Instant::now();
     let mut told_at = Instant::now();
@@ -416,7 +411,7 @@ fn follow(
             lost = true;
             return LiveStep::Finish;
         }
-        if stopping_since.is_none() && is_cancelled() {
+        if stopping_since.is_none() && cancellation.is_requested() {
             stopping_since = Some(Instant::now());
             return LiveStep::Send(b"stop\n");
         }
