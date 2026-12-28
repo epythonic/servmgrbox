@@ -2,6 +2,26 @@
 
 The version number is the same as in the app and in the installer. Dates are year-month-day.
 
+## 2.1.1 — 2026-12-28
+
+The oldest part of the code, the one that talks to servers, is written anew. The sections work as before; what you may notice is listed here.
+
+### Changed
+
+- The icons are drawn anew.
+- Screens that open at the same moment share one login. A wrong password is counted by the server once, and ssh-agent asks once.
+- A transfer is checked as a whole before the first file is written. What cannot be downloaded, such as a link that leads nowhere, is named at once, not halfway through a folder.
+- The window may ask the system only for what the app really uses.
+
+### Fixed
+
+- Downloading a named pipe, a socket or a device no longer hangs: the refusal comes at once.
+- Two folders whose names differ only in case are no longer mixed on a disk that ignores case. A file that appears at the destination during a download is not replaced.
+- An action that waited for a connection, or was opening it, does not run after you disconnect the server.
+- A connection that was lost without a word is closed at once. Before, closing it could take up to 35 seconds.
+- Cancelling the first action on a server behind a jump host no longer breaks the connection, and a saved command there really stops.
+- A server whose name contains “otp” is no longer taken for one that asks for a second factor.
+
 ## 2.1.0 — 2026-12-28
 
 ### New

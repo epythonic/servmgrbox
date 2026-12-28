@@ -1,6 +1,6 @@
 [package]
 name = "servmgrbox"
-version = "2.1.0"
+version = "2.1.1"
 description = "Agentless desktop control panel for Linux servers over SSH."
 authors = ["epythonic"]
 license = "MIT"
