@@ -36,13 +36,14 @@ if [ -r /proc/net/if_inet6 ] && grep -q '^00000000000000000000000000000001' /pro
 
 if command -v perl >/dev/null 2>&1; then
   # Порты 5001 (только сервер), 5002 (все адреса, четыре процесса), 5003 (все
-  # адреса IPv6 и IPv4), 5005/udp; к 5001 и 5003 есть соединения.
+  # адреса IPv6 и IPv4), 5005/udp; к 5001 и 5003 есть соединения. Порт 5005
+  # открывается последним: дождаться его — дождаться всех соединений.
   cat > /tmp/serve.pl <<'PERL'
 use Socket qw(:all);
 $SIG{CHLD} = 'IGNORE';
 sub wait4 { my ($address, $port) = @_; socket(my $s, PF_INET, SOCK_STREAM, 0); setsockopt($s, SOL_SOCKET, SO_REUSEADDR, 1); bind($s, sockaddr_in($port, inet_aton($address))) or die; listen($s, 4096); $s }
 my $local = wait4("127.0.0.1", 5001); my $all = wait4("0.0.0.0", 5002);
-socket(my $udp, PF_INET, SOCK_DGRAM, 0); bind($udp, sockaddr_in(5005, INADDR_ANY));
+socket(my $udp, PF_INET, SOCK_DGRAM, 0);
 my $six;
 if ($ARGV[0] eq "yes") { socket($six, PF_INET6, SOCK_STREAM, 0); bind($six, pack_sockaddr_in6(5003, IN6ADDR_ANY)) or die; listen($six, 5) }
 my @keep;
@@ -51,6 +52,7 @@ for my $n (1 .. 3000) { join4($local, "127.0.1." . ($n % 250 + 1), 5001) }
 join4($six, "127.0.0.9", 5003) if $six;
 $0 = 'my "odd) app';
 for (1 .. 3) { if (!fork) { $0 = "worker"; sleep 300; exit } }
+bind($udp, sockaddr_in(5005, INADDR_ANY)) or die;
 sleep 300;
 PERL
   ulimit -n 20000; perl /tmp/serve.pl "$six" & until_open 5005
