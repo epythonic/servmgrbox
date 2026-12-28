@@ -14,6 +14,7 @@ use super::{set_patience, SshClient};
 use crate::models::ServerProfile;
 use crate::server_call::ServerCall;
 use crate::ssh::Limits;
+use crate::storage::Store;
 use crate::AppError;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -269,11 +270,11 @@ impl<C: Pooled> Opening<C> {
                 })
             }
             Err(error) => {
-                // Отменил себя один из ждавших: остальным сервер ещё нужен.
-                self.leaves = Some(if error.is_cancelled() {
-                    State::Vacant
-                } else {
-                    State::Over(Ending::Refused(error.clone()))
+                // Отменил себя один из ждавших, или он читал без человека: остальным
+                // сервер ещё нужен, и подключиться они могут сами.
+                self.leaves = Some(match &error {
+                    AppError::Cancelled { .. } | AppError::NeedsPerson { .. } => State::Vacant,
+                    _ => State::Over(Ending::Refused(error.clone())),
                 });
                 Err(error)
             }
@@ -461,9 +462,9 @@ fn lock<T>(data: &Mutex<T>) -> MutexGuard<'_, T> {
 fn is_worth_another_try(error: &AppError) -> bool {
     match error {
         AppError::ConnectionFailed(failure) => !failure.step.needs_user(),
-        AppError::HostKeyUnknown(_) | AppError::HostKeyMismatch(_) => false,
+        AppError::NeedsPerson { .. } => false,
         AppError::Message { message } => !message.contains(REVOKED),
-        other => !other.is_cancelled() && !other.needs_master_password(),
+        other => !other.is_cancelled() && !other.is_question(),
     }
 }
 
@@ -538,7 +539,30 @@ pub(crate) fn with_client<T>(
     call: &ServerCall,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    with_connection(call, ConnectionUse::Screens, work)
+    with_connection(
+        call,
+        ConnectionUse::Screens,
+        SshClient::connect_with_cancellation,
+        work,
+    )
+}
+
+/// Выполняет чтение на том же соединении, когда у приложения никого нет: не
+/// задаёт вопросов и не просит агента о подписи. Если без этого к серверу не
+/// подключиться, ошибка — `AppError::NEEDS_PERSON`.
+pub(crate) fn with_client_unattended<T>(
+    call: &ServerCall,
+    work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let connect = SshClient::connect_unattended;
+    // Вопрос мог достаться от того, кто открывал соединение для экрана.
+    with_connection(call, ConnectionUse::Screens, connect, work).map_err(|error| {
+        if error.is_question() {
+            AppError::NEEDS_PERSON
+        } else {
+            error
+        }
+    })
 }
 
 /// Выполняет долгую работу на отдельном соединении сервера: пока она идёт,
@@ -548,7 +572,12 @@ pub(crate) fn with_long_work_client<T>(
     call: &ServerCall,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    with_connection(call, ConnectionUse::LongWork, work)
+    with_connection(
+        call,
+        ConnectionUse::LongWork,
+        SshClient::connect_with_cancellation,
+        work,
+    )
 }
 
 /// Выполняет команду, которую написал пользователь, на её собственном
@@ -557,15 +586,21 @@ pub(crate) fn with_command_client<T>(
     call: &ServerCall,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
-    with_connection(call, ConnectionUse::Commands, work)
+    with_connection(
+        call,
+        ConnectionUse::Commands,
+        SshClient::connect_with_cancellation,
+        work,
+    )
 }
 
 /// Выполняет работу операции на соединении сервера для этого назначения.
 /// Отменённая операция отвечает `AppError::CANCELLED`, если не начала замену на
-/// сервере.
+/// сервере. `connect` открывает соединение, если его ещё нет.
 fn with_connection<T>(
     call: &ServerCall,
     purpose: ConnectionUse,
+    connect: fn(&ServerProfile, &Cancellation, &Store) -> Result<SshClient, AppError>,
     work: impl FnOnce(&mut SshClient, &ServerProfile) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     let profile = call.store.get_server(&call.server_id)?;
@@ -579,7 +614,7 @@ fn with_connection<T>(
     let result = CONNECTIONS.run(
         place,
         cancellation,
-        || SshClient::connect_with_cancellation(&profile, cancellation, &call.store),
+        || connect(&profile, cancellation, &call.store),
         |client| client.perform(cancellation, |client| work(client, &profile)),
     );
     if result.is_ok() {

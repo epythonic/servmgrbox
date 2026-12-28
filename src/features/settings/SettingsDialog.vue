@@ -1,4 +1,4 @@
-<!-- Настройки вида и вход в хранилище паролей. Всё применяется сразу, кнопки «Сохранить» нет. -->
+<!-- Настройки вида, проверка серверов при невидимом окне и вход в хранилище паролей. Всё применяется сразу, кнопки «Сохранить» нет. -->
 <script setup lang="ts">
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
@@ -15,6 +15,8 @@ const settings = useSettings();
 const languages: readonly { id: Language | null; name?: string }[] = [{ id: null }, { id: "ru", name: "Русский" }, { id: "en", name: "English" }];
 const themes: readonly Theme[] = ["system", "light", "dark"];
 const smallest = computed(() => settings.scale <= scaleLevels[0]);
+/** Проверяются ли серверы, когда окна не видно; пока не выбирали, проверяются. */
+const watched = computed({ get: () => settings.watchWhileHidden !== false, set: (value) => { settings.watchWhileHidden = value; } });
 const largest = computed(() => settings.scale >= (scaleLevels.at(-1) ?? 100));
 </script>
 
@@ -51,6 +53,14 @@ const largest = computed(() => settings.scale >= (scaleLevels.at(-1) ?? 100));
           <AppButton icon="plus" data-shell="scale-up" :label="t('settings.scaleUp')" :disabled="largest" @click="settings.stepScale(1)" />
           <AppButton v-if="settings.scale !== 100" variant="quiet" @click="settings.resetScale()">{{ t("settings.scaleReset") }}</AppButton>
         </div>
+      </fieldset>
+      <fieldset>
+        <legend>{{ t("settings.watch") }}</legend>
+        <label class="check">
+          <input v-model="watched" type="checkbox" data-shell="watch-hidden" />
+          <span>{{ t("settings.watchHidden") }}</span>
+        </label>
+        <p class="note">{{ t("settings.watchText") }}</p>
       </fieldset>
       <section>
         <h2>{{ t("settings.vault") }}</h2>
@@ -120,6 +130,17 @@ const largest = computed(() => settings.scale >= (scaleLevels.at(-1) ?? 100));
       border-color: var(--acc);
       background: var(--sel);
     }
+
+    input {
+      accent-color: var(--acc);
+    }
+  }
+
+  .check {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    cursor: pointer;
 
     input {
       accent-color: var(--acc);

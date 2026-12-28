@@ -10,7 +10,7 @@ import type { ServerProfile, ServerSummary, SummaryAddress } from "@/shared/api/
 import { createLatestSaver } from "@/shared/lib/latest-saver";
 import { reportSaveFailure } from "@/shared/lib/save-failure";
 import { useProblems } from "./store";
-import { isFresh, marksOf, summarize, type SummaryMarks } from "./summary";
+import { addressFor, isFresh, marksOf, summarize, type SummaryMarks } from "./summary";
 
 /** Сводка, как её показывает строка сервера. */
 export interface ShownSummary {
@@ -72,13 +72,14 @@ export const useSummaries = defineStore("summaries", () => {
   }
 
   /** Запоминает нынешнюю сводку сервера вместе с адресом, по которому он подключён. */
-  function remember({ id, host, port, jumpHostId }: ServerProfile): void {
-    const summary = liveOf(id);
-    if (!summary) return;
+  function remember(server: ServerProfile): void {
+    const { id } = server;
+    const [summary, address] = [liveOf(id), addressFor(server)];
+    if (!summary || !address) return;
     past.value = new Map(past.value).set(id, summary);
     const save = savers.get(id) ?? createLatestSaver((value: { address: SummaryAddress; summary: ServerSummary }) => saveServerSummary(id, value.address, value.summary), reportSaveFailure);
     savers.set(id, save);
-    save({ address: { host, port, jumpHostId: jumpHostId ?? null }, summary });
+    save({ address, summary });
   }
 
   /** Переводит часы. */

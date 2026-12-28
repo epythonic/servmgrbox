@@ -106,9 +106,10 @@ describe("problems of a server", () => {
     answer = () => Promise.reject(Object.assign(new Error("rejected"), { kind: "connectionFailed", step: "authentication", server: "a", host: "a", port: 22, detail: "", target: null }));
     await store.read("a", "system");
     expect(sessions.isConnected("a")).toBe(false);
-    const asked = tauri.invoke.mock.calls.length;
+    const asked = (): number => tauri.invoke.mock.calls.filter(([command]) => command === "read_problem_signals").length;
+    const before = asked();
     await store.read("a", "system");
-    expect(tauri.invoke.mock.calls.length).toBe(asked);
+    expect(asked()).toBe(before);
   });
 });
 

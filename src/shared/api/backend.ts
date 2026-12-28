@@ -1,6 +1,7 @@
 /** Команды бэкенда о самом приложении: запуск, вкладки, настройки вида. */
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, HiddenProblem, InventoryRecord, ProblemLevel, SavedSummary, ServerSummary, StartupError, SummaryAddress, VisitRecord, WorkspaceState } from "./models";
+import { listen } from "@tauri-apps/api/event";
+import type { AppSettings, HiddenProblem, InventoryRecord, ProblemLevel, SavedSummary, ServerMessage, ServerSummary, StartupError, SummaryAddress, VisitRecord, WorkspaceState } from "./models";
 
 /**
  * Удалось ли приложению открыть свои данные. Вызывается первой: если вернулась
@@ -38,6 +39,36 @@ export function getHiddenProblems(): Promise<HiddenProblem[]> {
 /** Скрывает проблему с этим уровнем; `null` забывает, что она скрыта. */
 export function setHiddenProblem(serverId: string, problem: string, level: ProblemLevel | null): Promise<void> {
   return invoke("set_hidden_problem", { serverId, problem, level });
+}
+
+/** Сохранённые сообщения о серверах, новые впереди. */
+export function getServerMessages(): Promise<ServerMessage[]> {
+  return invoke("get_server_messages");
+}
+
+/** Записывает новое сообщение. `address` — откуда оно пришло: за другим адресом может быть другая машина; `null` у общего. */
+export function addServerMessage(message: ServerMessage, address: SummaryAddress | null): Promise<void> {
+  return invoke("add_server_message", { message, address });
+}
+
+/** Меняет записанное сообщение; стёртое не возвращает. */
+export function changeServerMessage(message: ServerMessage): Promise<void> {
+  return invoke("change_server_message", { message });
+}
+
+/** Удаляет все сообщения. */
+export function clearServerMessages(): Promise<void> {
+  return invoke("clear_server_messages");
+}
+
+/** Просит слать толчки, по которым серверы проверяются при невидимом окне, или больше не слать. */
+export function setWatchPulse(active: boolean): Promise<void> {
+  return invoke("set_watch_pulse", { active });
+}
+
+/** Сообщает о каждом толчке. Возвращает функцию отписки. */
+export function onWatchPulse(handler: () => void): Promise<() => void> {
+  return listen("watch-pulse", handler);
 }
 
 /** Последнее известное о состоянии серверов. */

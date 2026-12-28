@@ -36,7 +36,8 @@ pub(crate) use self::operations::{
     cancel_operation, operation_running_since, Cancellation, Operation,
 };
 pub(crate) use self::pool::{
-    disconnect_server, profile_key, with_client, with_command_client, with_long_work_client,
+    disconnect_server, profile_key, with_client, with_client_unattended, with_command_client,
+    with_long_work_client,
 };
 pub(crate) use self::shell::{
     quote_all, quote_shell, script_command, validate_unit_name, POSIX_SHELL,

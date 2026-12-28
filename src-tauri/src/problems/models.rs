@@ -112,3 +112,65 @@ pub struct HiddenProblem {
     pub problem: String,
     pub level: ProblemLevel,
 }
+
+/// Чем закончилось то, о чём сообщение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageOutcome {
+    /// Проблема ещё есть.
+    Going,
+    /// Закончилась, и это видно по проверкам.
+    Ended,
+    /// Закончилась, пока сервер не проверялся: известно только, к какому времени.
+    EndedUnseen,
+    /// Сервер больше не проверяется, и что с проблемой, неизвестно.
+    Unknown,
+}
+
+impl MessageOutcome {
+    /// Слово, которым исход записан в базе.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Going => "going",
+            Self::Ended => "ended",
+            Self::EndedUnseen => "endedUnseen",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Исход по слову из базы; `None` — слово написала другая версия.
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::Going, Self::Ended, Self::EndedUnseen, Self::Unknown]
+            .into_iter()
+            .find(|outcome| outcome.word() == word)
+    }
+}
+
+/// Сообщение о сервере. Время — в миллисекундах по часам приложения.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMessage {
+    /// Номер выбирает интерфейс, поэтому повторная запись второй не создаёт.
+    pub id: String,
+    /// `None` — сообщение обо всех серверах сразу: пропала сеть.
+    pub server_id: Option<String>,
+    /// О чём оно: ключ проблемы (`disk:/var`) или потеря связи.
+    pub topic: String,
+    /// Самый тяжёлый уровень за всё время.
+    pub level: ProblemLevel,
+    /// Факт, из которого интерфейс строит слова на своём языке. Бэкенд его не
+    /// толкует.
+    pub fact: serde_json::Value,
+    pub started_at: i64,
+    /// Когда о ней последний раз было что сказать: она началась, повторилась или
+    /// стала тяжелее. По нему список упорядочен.
+    pub raised_at: i64,
+    /// Когда проблему последний раз видели.
+    pub checked_at: i64,
+    pub ended_at: Option<i64>,
+    pub outcome: MessageOutcome,
+    /// Сколько раз это случилось.
+    pub times: u32,
+    /// Видел ли сообщение пользователь.
+    pub seen: bool,
+}

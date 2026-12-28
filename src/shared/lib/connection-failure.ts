@@ -65,6 +65,11 @@ export function needsUser(step: ConnectionStep): boolean {
   return personal.has(step);
 }
 
+/** Чтение шло при невидимом окне, а заново к серверу без пользователя не подключиться. */
+export function isPersonNeeded(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "kind" in error && error.kind === "needsPerson";
+}
+
 /** Причина сбоя для показа. */
 export type FailureText =
   | {

@@ -16,7 +16,9 @@ import SweepPanel from "@/features/inventory/SweepPanel.vue";
 import NewsStack from "@/features/problems/NewsStack.vue";
 import ServerSummary from "@/features/problems/ServerSummary.vue";
 import { useProblems } from "@/features/problems/store";
+import { useMessages } from "@/features/problems/message-store";
 import { useSummaries } from "@/features/problems/summaries";
+import { addressFor } from "@/features/problems/summary";
 import ConnectCard from "@/features/servers/ConnectCard.vue";
 import ServerCaution from "@/features/servers/ServerCaution.vue";
 import ServerDialog from "@/features/servers/ServerDialog.vue";
@@ -126,7 +128,7 @@ async function start(): Promise<void> {
     unwatchUse ??= watchUse(noteUse);
     await servers.load();
     await useProblems().load();
-    await Promise.all([useSummaries().load(), inventory.load()]);
+    await Promise.all([useSummaries().load(), inventory.load(), useMessages().load((id) => addressFor(servers.find(id)))]);
     await workspace.restore();
   } catch (error) {
     crash.value = errorText(error);

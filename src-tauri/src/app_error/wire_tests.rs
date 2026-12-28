@@ -75,6 +75,7 @@ fn samples() -> Vec<AppError> {
         AppError::Crashed {
             message: crate::crash::CRASHED,
         },
+        AppError::NEEDS_PERSON,
         AppError::VAULT_LOCKED,
         AppError::VAULT_MISSING,
         AppError::VAULT_PASSWORD_REJECTED,
@@ -167,6 +168,8 @@ fn a_refusal_is_found_by_its_type() {
     assert!(PowerFailure::of(&error).is_none());
     assert!(ConnectionFailure::of(&AppError::CANCELLED).is_none());
     assert!(error.is_decided() && AppError::VAULT_LOCKED.needs_master_password());
+    assert!(AppError::unknown_key_of("web").is_question() && AppError::VAULT_MISSING.is_question());
+    assert!(!AppError::NEEDS_PERSON.is_question() && !AppError::CANCELLED.is_question());
 }
 
 /// Ошибка одной строкой годится там, где её хранят текстом.

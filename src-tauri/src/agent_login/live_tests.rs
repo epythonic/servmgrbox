@@ -11,7 +11,8 @@ use crate::models::{ServerDraft, ServerProfile};
 use crate::server_call::ServerCall;
 use crate::ssh::live_tests::Live;
 use crate::ssh::{
-    quote_shell, with_client, Cancellation, ConnectionFailure, ConnectionStep, SshClient,
+    disconnect_server, quote_shell, with_client, with_client_unattended, Cancellation,
+    ConnectionFailure, ConnectionStep, SshClient,
 };
 use crate::ssh_agent::tests::{list_answer, signature_answer, FakeAgent};
 use crate::ssh_agent::{public_line, put, take, AgentKey};
@@ -255,6 +256,25 @@ fn live_a_real_agent_signs_with_every_kind_of_key() {
         let profile = server(&live, NEW, &account.name, line, &agent.path());
         assert_eq!(who(&live, &profile), account.name, "{line}");
     }
+}
+
+/// Пока соединение живо, проверка без человека идёт по нему, а заново к серверу с
+/// агентом она не подключается: агент мог бы показать своё окно.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_an_unattended_read_never_asks_the_agent() {
+    let agent = RealAgent::with_keys(&[&["ed25519"]]);
+    let account = Account::new(NEW, &agent.lines);
+    let live = Live::new();
+    let profile = server(&live, NEW, &account.name, &agent.lines[0], &agent.path());
+    let call = ServerCall::new(&live.store, &profile.id);
+    let read = || with_client_unattended(&call, |client, _| client.exec_ok("id -un"));
+    assert_eq!(read(), Err(AppError::NEEDS_PERSON));
+    let screen = with_client(&call, |client, _| client.exec_ok("id -un"));
+    assert_eq!(screen.unwrap().trim(), account.name);
+    assert_eq!(read().unwrap().trim(), account.name);
+    disconnect_server(&profile.id);
+    assert_eq!(read(), Err(AppError::NEEDS_PERSON));
 }
 
 /// Подпись FIDO доходит до сервера вместе с флагами и счётчиком.

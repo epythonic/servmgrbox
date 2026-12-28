@@ -2,6 +2,19 @@
 
 The version number is the same as in the app and in the installer. Dates are year-month-day.
 
+## 2.2.0 — unreleased
+
+After this version has opened the data of the app, version 2.1.1 cannot open them. Keep a copy if you may want to go back.
+
+### New
+
+- Messages: what happened to the connected servers and how it ended, even while you were away. A service that failed at night and came up again, a disk that filled up, a lost connection. They stand next to the present problems under the same bell, which marks the new ones; a message opens its server. They are kept for 30 days and can be deleted all at once.
+
+### Changed
+
+- Connected servers are also checked while the window is not visible: every 5 minutes, without root and without questions. This can be switched off in the settings.
+- A pop-up about a critical problem that appeared while the window was not visible waits until you are back.
+
 ## 2.1.1 — 2026-12-28
 
 The oldest part of the code, the one that talks to servers, is written anew. The sections work as before; what you may notice is listed here.

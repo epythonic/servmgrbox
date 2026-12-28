@@ -94,6 +94,7 @@ mod tunnel_failure;
 mod tunnels;
 mod unit_list;
 mod utf8_stream;
+mod watch_pulse;
 mod wildcard;
 mod window_place;
 mod workspace;
@@ -153,8 +154,13 @@ pub fn run() {
             commands::connection::cancel_operation,
             commands::connection::disconnect_server,
             commands::overview::read_problem_signals,
+            commands::overview::set_watch_pulse,
             commands::overview::get_hidden_problems,
             commands::overview::set_hidden_problem,
+            commands::overview::get_server_messages,
+            commands::overview::add_server_message,
+            commands::overview::change_server_message,
+            commands::overview::clear_server_messages,
             commands::overview::get_overview,
             commands::inventory::get_server_summaries,
             commands::inventory::save_server_summary,

@@ -62,6 +62,11 @@ pub(crate) enum AppError {
     MasterPasswordInvalid {
         message: &'static str,
     },
+    /// Чтение шло без человека, а заново к серверу без него не подключиться.
+    /// Вопроса интерфейс по этой ошибке не задаёт.
+    NeedsPerson {
+        message: &'static str,
+    },
     /// Сервер встречен впервые: доверять ли его ключу, решает пользователь.
     HostKeyUnknown(Box<UnknownHostKey>),
     /// Ключ сервера не совпал с записанным.
@@ -142,6 +147,11 @@ impl AppError {
         message: "The master password is incorrect or the vault is damaged.",
     };
 
+    /// Чтению без человека не хватило его ответа.
+    pub(crate) const NEEDS_PERSON: Self = Self::NeedsPerson {
+        message: "The server cannot be reached again without the user",
+    };
+
     /// Отменил ли операцию пользователь.
     pub(crate) fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled { .. })
@@ -155,6 +165,13 @@ impl AppError {
                 | Self::MasterPasswordSetupRequired { .. }
                 | Self::MasterPasswordInvalid { .. }
         )
+    }
+
+    /// Ответить на эту ошибку может только человек: интерфейс задал бы вопрос о
+    /// мастер-пароле или о ключе сервера.
+    pub(crate) fn is_question(&self) -> bool {
+        self.needs_master_password()
+            || matches!(self, Self::HostKeyUnknown(_) | Self::HostKeyMismatch(_))
     }
 
     /// Назначило ли причину само приложение. Такую ошибку передают дальше как
@@ -238,6 +255,7 @@ macro_rules! refusals {
                     Self::Message { message } => formatter.write_str(message),
                     Self::Cancelled { message }
                     | Self::Crashed { message }
+                    | Self::NeedsPerson { message }
                     | Self::MasterPasswordRequired { message }
                     | Self::MasterPasswordSetupRequired { message }
                     | Self::MasterPasswordInvalid { message } => formatter.write_str(message),

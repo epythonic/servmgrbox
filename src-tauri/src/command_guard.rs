@@ -11,8 +11,9 @@ use tauri::ipc::Invoke;
 use tauri::Runtime;
 
 /// Команды, которые выполняются сразу, в потоке окна. Их порядок важен (ввод
-/// терминала, подтверждения вывода) или они трогают меню; ждать им нечего.
-const IMMEDIATE: [&str; 13] = [
+/// терминала, подтверждения вывода, начало и конец отсчёта) или они трогают меню;
+/// ждать им нечего.
+const IMMEDIATE: [&str; 14] = [
     "get_startup_error",
     "forecast_cron_schedule",
     "check_new_account",
@@ -26,6 +27,7 @@ const IMMEDIATE: [&str; 13] = [
     "terminal_seen",
     "close_terminal",
     "set_quit_label",
+    "set_watch_pulse",
 ];
 
 /// Обработчик вызовов интерфейса вокруг `commands` — списка из

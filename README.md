@@ -24,7 +24,7 @@ Nothing to install on the servers: SSH is enough.
 
 - **Connections.** A password, a key or ssh-agent, a chain of bastion hosts, import from `~/.ssh/config`. A new or changed host key is shown before the connection goes on.
 - **Terminal and logs.** In a panel below any section. The app asks before it closes a terminal with a running program.
-- **Server state.** CPU, memory, disks, processes, services and open ports. One bell gathers the problems of all connected servers.
+- **Server state.** CPU, memory, disks, processes, services and open ports. One bell gathers the problems of all connected servers and tells what happened while you were away.
 - **Server list.** Groups, notes and cautions. The search finds whose site, database or port is where, even without connecting.
 - **Files and disks.** Browse, edit, upload and download over SFTP; find out what takes the space.
 - **Containers.** Docker, Podman and Docker Compose projects.

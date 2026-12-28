@@ -16,6 +16,10 @@
     "message": "The app failed inside the command; what was done is unknown"
   },
   {
+    "kind": "needsPerson",
+    "message": "The server cannot be reached again without the user"
+  },
+  {
     "kind": "masterPasswordRequired",
     "message": "Unlock the credential vault to continue."
   },

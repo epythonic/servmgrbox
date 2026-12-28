@@ -169,7 +169,8 @@ servmgrbox/
 │   │   ├── authorized_keys.rs # SSH keys: the list, whether a key is accepted, adding and removing
 │   │   ├── key_failure.rs    # the reason reading or changing the SSH keys was refused
 │   │   ├── overview.rs       # connecting and the overview
-│   │   ├── problems.rs       # the facts for the problem center: disks, memory, load, services, containers, fixes
+│   │   ├── problems.rs       # the facts for the problem center: disks, memory, load, services, containers, fixes; the messages about servers
+│   │   ├── watch_pulse.rs    # the time for the checks while the window is not visible
 │   │   ├── memory_load.rs    # memory and load; shared by the overview and the problem center
 │   │   ├── processes.rs      # processes: their current load from /proc, details, ending one
 │   │   ├── process_failure.rs # the reason a process got no signal

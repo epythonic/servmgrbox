@@ -22,6 +22,7 @@ const STEPS: &[Step] = &[
     remember_inventory,
     remember_visits,
     remember_shared_ids,
+    remember_messages,
 ];
 
 /// Почему базу не удалось привести к нужной схеме.
@@ -269,6 +270,27 @@ fn remember_visits(transaction: &Transaction) -> rusqlite::Result<()> {
 /// серверов, заведённых здесь: их файлы знают под собственным номером.
 fn remember_shared_ids(transaction: &Transaction) -> rusqlite::Result<()> {
     transaction.execute_batch("ALTER TABLE servers ADD COLUMN shared_id TEXT;")
+}
+
+/// Версия 11: сообщения о серверах. Без сервера — сообщение обо всех сразу. Слова
+/// интерфейс строит из факта сам, чтобы они следовали за языком.
+fn remember_messages(transaction: &Transaction) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TABLE server_messages (
+            id TEXT PRIMARY KEY NOT NULL,
+            server_id TEXT REFERENCES servers(id) ON DELETE CASCADE,
+            topic TEXT NOT NULL,
+            level TEXT NOT NULL,
+            fact TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            raised_at INTEGER NOT NULL,
+            checked_at INTEGER NOT NULL,
+            ended_at INTEGER,
+            outcome TEXT NOT NULL,
+            times INTEGER NOT NULL,
+            seen INTEGER NOT NULL
+         );",
+    )
 }
 
 #[cfg(test)]
@@ -529,6 +551,21 @@ mod tests {
                 "SELECT COUNT(*) FROM servers WHERE name = 'alpha' AND shared_id IS NULL"
             ),
             1
+        );
+    }
+
+    /// База прошлого выпуска получает пустые сообщения, а серверы остаются.
+    #[test]
+    fn the_previous_release_gets_no_messages() {
+        let mut connection = first_release();
+        run(&mut connection, &STEPS[..10]).unwrap();
+        assert!(!has_table(&connection, "server_messages").unwrap());
+        upgrade(&mut connection).unwrap();
+        assert_eq!(version(&connection).unwrap(), 11);
+        assert_eq!(count(&connection, "SELECT COUNT(*) FROM servers"), 1);
+        assert_eq!(
+            count(&connection, "SELECT COUNT(*) FROM server_messages"),
+            0
         );
     }
 

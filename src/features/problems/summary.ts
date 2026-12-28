@@ -3,7 +3,7 @@
  * это свежо и какая величина связана с проблемой. Чистые функции: ни сервера, ни
  * базы, ни разметки здесь нет.
  */
-import type { FileSystem, ProblemLevel, ServerSummary, SummaryDisk, SystemSignals } from "@/shared/api/models";
+import type { FileSystem, ProblemLevel, ServerProfile, ServerSummary, SummaryAddress, SummaryDisk, SystemSignals } from "@/shared/api/models";
 import { worstOf, type Problem } from "./rules";
 
 /** Как часто читаются величины сводки. */
@@ -18,6 +18,11 @@ export type SummaryMarks = Readonly<Record<"memory" | "disk" | "load", ProblemLe
 export interface SystemFacts {
   signals: SystemSignals;
   at: number;
+}
+
+/** Куда подключаются к серверу: за другим адресом может быть другая машина. */
+export function addressFor(server: ServerProfile | null): SummaryAddress | null {
+  return server && { host: server.host, port: server.port, jumpHostId: server.jumpHostId ?? null };
 }
 
 /** Диск с наибольшей долей занятого места; при равенстве — системный. Молчащие и без размера не участвуют. */

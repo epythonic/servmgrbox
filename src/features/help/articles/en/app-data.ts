@@ -1,10 +1,10 @@
-/** Статья «Данные приложения» на английском. Написана по спецификациям workspace-state, credential-vault, host-keys, server-summary, remote-files, server-list-file. */
+/** Статья «Данные приложения» на английском. Написана по спецификациям workspace-state, credential-vault, host-keys, server-summary, server-messages, remote-files, server-list-file. */
 import { heading, list, text, type Blocks } from "../../article";
 
 export const appData: Blocks = [
   heading("On your computer"),
   list(
-    "`servmgrbox.sqlite3` — servers with their cards and notes, tunnels, saved commands, open tabs, settings, hidden problems, what was last known about the servers and their inventory. There are no passwords in it, but it is not encrypted.",
+    "`servmgrbox.sqlite3` — servers with their cards and notes, tunnels, saved commands, open tabs, settings, hidden problems, messages about the servers, what was last known about the servers and their inventory. There are no passwords in it, but it is not encrypted.",
     "`servmgrbox.credentials` — passwords, passphrases of keys and sudo passwords, encrypted with the master password.",
     "`~/.ssh/known_hosts` — the keys of servers. It is a file of OpenSSH, and the app adds to it when you agree.",
   ),

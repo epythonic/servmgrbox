@@ -1,8 +1,9 @@
-<!-- Одно всплывающее сообщение. Уходит само, если на него не навели указатель и не перевели фокус. -->
+<!-- Одно всплывающее сообщение. Уходит само, если на него не навели указатель и не перевели фокус. Пока окна не видно, отсчёт стоит: сообщение дождётся пользователя. -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from "vue";
 import { useI18n } from "vue-i18n";
 import AppButton from "@/shared/ui/AppButton.vue";
+import { useMessages } from "./message-store";
 import ProblemMark from "./ProblemMark.vue";
 import { placeOf, type Problem } from "./rules";
 import type { ScreenId, SectionTarget } from "@/shared/sections";
@@ -16,6 +17,7 @@ const { item, serverName } = defineProps<{ item: ProblemNews; serverName: string
 const emit = defineEmits<{ open: [serverId: string, section: ScreenId, inside?: SectionTarget] }>();
 const { t } = useI18n();
 const problems = useProblems();
+const messages = useMessages();
 const { problemText } = useProblemWords();
 let timer: number | undefined;
 
@@ -25,6 +27,7 @@ const single = computed<Problem | null>(() => (item.keys.length === 1 ? (problem
 /** Начинает или продолжает отсчёт. */
 function wait(): void {
   window.clearTimeout(timer);
+  if (document.visibilityState !== "visible") return;
   timer = window.setTimeout(() => { problems.dropNews(item.serverId); }, lifetimeMs);
 }
 
@@ -41,12 +44,19 @@ function follow(): void {
     problems.listOpen = true;
     return;
   }
+  messages.markTopicSeen(item.serverId, problem.key);
   const { section, inside } = placeOf(problem);
   emit("open", item.serverId, section, inside);
 }
 
-onMounted(wait);
-onBeforeUnmount(hold);
+onMounted(() => {
+  wait();
+  document.addEventListener("visibilitychange", wait);
+});
+onBeforeUnmount(() => {
+  hold();
+  document.removeEventListener("visibilitychange", wait);
+});
 </script>
 
 <template>

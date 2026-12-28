@@ -11,6 +11,7 @@ import { useContainers } from "@/features/containers/store";
 import { useFiles } from "@/features/files/store";
 import { usePackages } from "@/features/packages/store";
 import { useInventory } from "@/features/inventory/store";
+import { useMessages } from "@/features/problems/message-store";
 import { useSummaries } from "@/features/problems/summaries";
 import { useProcesses } from "@/features/processes/store";
 import { useServices } from "@/features/services/store";
@@ -152,9 +153,13 @@ export const useWorkspace = defineStore("workspace", () => {
     else go(activeId.value, section, inside);
   }
 
-  /** Переходит к разделу другого сервера: туда ведёт список проблем. Вкладка у сервера уже есть. */
-  function openOn(serverId: string, section: ScreenId, inside?: SectionTarget): void {
-    if (tabs.value.some((tab) => tab.serverId === serverId)) go(serverId, section, inside);
+  /**
+   * Переходит к разделу другого сервера: туда ведут список проблем и сообщения.
+   * Без раздела остаётся тот, что был. Сервер, у которого вкладки нет, получает её,
+   * но подключается к нему сам пользователь.
+   */
+  function openOn(serverId: string, section: ScreenId | null, inside?: SectionTarget): void {
+    if (servers.find(serverId) && openTab(serverId) && section) go(serverId, section, inside);
   }
 
   /**
@@ -251,8 +256,9 @@ export const useWorkspace = defineStore("workspace", () => {
   function serverSaved(result: ServerSaveResult, created: boolean, wanted: boolean): void {
     servers.put(result.server);
     result.invalidatedServerIds.forEach(connectionClosed);
-    // Вместе с адресом бэкенд стёр сводки и описи, а каких серверов это коснулось, знает он.
+    // Вместе с адресом бэкенд стёр сводки, описи и сообщения, а каких серверов это коснулось, знает он.
     void useSummaries().load();
+    void useMessages().refresh();
     void useInventory().load();
     if (wanted) connect(result.server.id);
     else if (created) openTab(result.server.id);
@@ -263,6 +269,7 @@ export const useWorkspace = defineStore("workspace", () => {
     result.invalidatedServerIds.forEach(connectionClosed);
     servers.drop(serverId);
     void useSummaries().load();
+    void useMessages().refresh();
     void useInventory().load();
   }
 

@@ -168,3 +168,36 @@ fn live_a_link_that_went_silent_is_noticed_soon() {
     client.close();
     assert!(closing.elapsed() < Duration::from_secs(1));
 }
+
+/// Чтение без человека идёт по открытому соединению и при запертом хранилище, а
+/// заново подключается, только если ни о чём не придётся спрашивать.
+#[test]
+#[ignore = "needs the SSH test servers"]
+fn live_an_unattended_read_asks_nothing() {
+    let live = Live::new();
+    let server = live.trusted_server(PLAIN);
+    let read = || {
+        with_client_unattended(&ServerCall::new(&live.store, &server.id), |client, _| {
+            source_port(client)
+        })
+    };
+    let first = read().unwrap();
+    live.store.credentials().lock();
+    assert_eq!(read(), Ok(first.clone()));
+
+    disconnect_server(&server.id);
+    assert_eq!(read(), Err(AppError::NEEDS_PERSON));
+    // Отказ не остаётся на месте соединения: экран узнаёт настоящую причину.
+    let screen = with_client(&ServerCall::new(&live.store, &server.id), |_, _| Ok(()));
+    assert_eq!(screen, Err(AppError::VAULT_LOCKED));
+
+    live.store
+        .unlock_credentials("master-password-for-tests")
+        .unwrap();
+    assert_ne!(read().unwrap(), first);
+    disconnect_server(&server.id);
+
+    live.write(&[]);
+    assert_eq!(read(), Err(AppError::NEEDS_PERSON));
+    disconnect_server(&server.id);
+}

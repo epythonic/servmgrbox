@@ -210,6 +210,22 @@ impl SshClient {
         Attempt::new(store, cancellation, Entry::Fresh, None).connect(profile)
     }
 
+    /// То же, когда ответить на вопрос некому. Не начинает подключения, если для
+    /// него нужны мастер-пароль или подпись агента, хотя бы на промежуточном
+    /// сервере: агент мог бы показать своё окно, а на вопрос никто не ответит.
+    pub(super) fn connect_unattended(
+        profile: &ServerProfile,
+        cancellation: &Cancellation,
+        store: &Store,
+    ) -> Result<Self, AppError> {
+        let uses_agent = |server: &ServerProfile| server.auth_method == AuthMethod::Agent;
+        if uses_agent(profile) || bastions_of(profile, store)?.iter().any(uses_agent) {
+            return Err(AppError::NEEDS_PERSON);
+        }
+        ensure_login_secrets(profile, store)?;
+        Self::connect_with_cancellation(profile, cancellation, store)
+    }
+
     /// Подключается ещё раз туда же, куда ведёт это соединение: проверка, что
     /// сервер по-прежнему пускает. При подключении через промежуточный сервер
     /// это относится к участку до него.
@@ -375,6 +391,44 @@ mod tests {
             step(&ensure_login_secrets(&behind, &temp.store).unwrap_err()),
             ConnectionStep::AgentKeyMissing
         );
+        assert_eq!(agent.signatures_asked(), 0);
+    }
+
+    /// Без человека агента не спрашивают ни о чём, даже если он нужен только
+    /// промежуточному серверу, а запертое хранилище замечают до звонка серверу.
+    #[cfg(unix)]
+    #[test]
+    fn an_unattended_connection_asks_nobody() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let blob = ssh_agent::tests::blob("ssh-rsa");
+        let agent = ssh_agent::tests::FakeAgent::with_key(&blob, None);
+        let temp = TempStore::new();
+        let answer = |profile: &ServerProfile| {
+            SshClient::connect_unattended(profile, &Cancellation::default(), &temp.store)
+                .err()
+                .unwrap()
+        };
+
+        let gate = save(&temp.store, &agent_draft("gate", port, "ssh-rsa", &agent));
+        assert_eq!(answer(&gate), AppError::NEEDS_PERSON);
+        let behind = save(
+            &temp.store,
+            &server(json!({ "name": "behind", "jumpHostId": gate.id })),
+        );
+        assert_eq!(answer(&behind), AppError::NEEDS_PERSON);
+
+        temp.store.unlock_credentials("master-password").unwrap();
+        let locked = save(
+            &temp.store,
+            &server(json!({
+                "name": "locked", "host": "127.0.0.1", "port": port, "password": "secret",
+            })),
+        );
+        temp.store.credentials().lock();
+        assert_eq!(answer(&locked), AppError::VAULT_LOCKED);
+        assert!(listener.accept().is_err());
         assert_eq!(agent.signatures_asked(), 0);
     }
 }

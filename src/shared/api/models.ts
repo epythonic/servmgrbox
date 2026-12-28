@@ -2307,6 +2307,8 @@ export interface AppSettings {
   dockHeight: number | null;
   /** Через сколько минут простоя запереть хранилище паролей; 0 — никогда, `null` — не выбирали. */
   vaultLockMinutes: number | null;
+  /** Проверять ли серверы, когда окна не видно; `null` — не выбирали, и они проверяются. */
+  watchWhileHidden: boolean | null;
 }
 
 /** Почему приложение не смогло открыть свои данные при запуске. */
@@ -2361,6 +2363,33 @@ export type ProblemLevel = "notice" | "attention" | "critical";
 
 /** Проблема, которую пользователь скрыл, и уровень, который она тогда имела. */
 export interface HiddenProblem { serverId: string; problem: string; level: ProblemLevel }
+
+/** Чем закончилось то, о чём сообщение: ещё есть, закончилось на глазах, закончилось без проверок, неизвестно. */
+export type MessageOutcome = "going" | "ended" | "endedUnseen" | "unknown";
+
+/** Сообщение о сервере, как оно лежит в базе. Время — `Date.now()`. */
+export interface ServerMessage {
+  /** Номер выбирает интерфейс, поэтому повторная запись второй не создаёт. */
+  id: string;
+  /** `null` — сообщение обо всех серверах сразу. */
+  serverId: string | null;
+  /** О чём оно: ключ проблемы (`disk:/var`) или потеря связи. */
+  topic: string;
+  /** Самый тяжёлый уровень за всё время. */
+  level: ProblemLevel;
+  /** Факт, из которого строятся слова; бэкенд его не толкует. */
+  fact: unknown;
+  startedAt: number;
+  /** Когда было что сказать последний раз: началось, повторилось, стало тяжелее. По нему список упорядочен. */
+  raisedAt: number;
+  /** Когда проблему последний раз видели. */
+  checkedAt: number;
+  endedAt: number | null;
+  outcome: MessageOutcome;
+  /** Сколько раз это случилось. */
+  times: number;
+  seen: boolean;
+}
 
 /** Самый заполненный диск в сводке сервера. */
 export interface SummaryDisk { mount: string; percent: number }

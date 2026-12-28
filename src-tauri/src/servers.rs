@@ -9,6 +9,7 @@ use crate::credentials::SecretChange;
 use crate::host_name::{self, HostProblem};
 use crate::inventory::{records, visits};
 use crate::models::{AuthMethod, ServerCard, ServerDraft, ServerProfile, SummaryAddress};
+use crate::problems::messages;
 use crate::server_failure::{ServerFailure, ServerField, ServerReason};
 use crate::server_summaries;
 use crate::ssh;
@@ -265,6 +266,7 @@ fn moved(next: &ServerProfile, servers: &[ServerProfile]) -> Vec<String> {
 /// Забывает собранное на этих серверах: за их адресом может быть другая машина.
 fn forget(connection: &Connection, server_ids: &[String]) -> rusqlite::Result<()> {
     server_summaries::forget(connection, server_ids)?;
+    messages::forget(connection, server_ids)?;
     records::forget(connection, server_ids)
 }
 
@@ -734,10 +736,10 @@ mod tests {
         assert_eq!((changed.agent_key, changed.agent_path), (None, None));
     }
 
-    /// Сводка остаётся, пока за адресом та же машина, и уходит вместе со сводками
-    /// тех, кто подключается через этот сервер. Соседей это не касается.
+    /// Сводка и сообщения остаются, пока за адресом та же машина, и уходят вместе с
+    /// собранным на тех, кто подключается через этот сервер. Соседей это не касается.
     #[test]
-    fn a_summary_is_forgotten_with_the_address() {
+    fn a_summary_and_messages_are_forgotten_with_the_address() {
         let temp = TempStore::new();
         let store = &temp.store;
         let mut gate = draft("gate");
@@ -752,12 +754,14 @@ mod tests {
         let remember_all = || {
             for server in store.list_servers().unwrap() {
                 server_summaries::tests::remember(store, &server);
+                messages::tests::remember(store, &server);
             }
         };
         let left = |mut wanted: Vec<&String>| {
             wanted.sort();
             let found = server_summaries::tests::remembered(store);
             assert_eq!(found.iter().collect::<Vec<_>>(), wanted);
+            assert_eq!(messages::tests::remembered(store), found);
         };
         let all = || vec![&other.id, &inner.id, &deep.id];
 

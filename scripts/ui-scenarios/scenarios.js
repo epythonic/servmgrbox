@@ -6405,7 +6405,7 @@
     check("problems: every part is checked at once after the connection", ["system", "containers", "updates"].every((part) => asked(part).length === 1), JSON.stringify(server.argsOf("read_problem_signals")));
     check("problems: the message names the server and the problem", ["Test", "nginx.service"].every((word) => flat("[data-problem-news]").includes(word)), flat("[data-problem-news]"));
     check("problems: the message does not take the focus", !page.find("[data-problem-news]").contains(page.find("[data-problem-news]").ownerDocument.activeElement));
-    check("problems: notices are not in the count", page.text('[data-problems="count"]') === "3" && page.attr(bell, "aria-label") === "Problems: 3", page.text(bell));
+    check("problems: notices are not in the count", page.text('[data-problems="count"]') === "3" && page.attr(bell, "aria-label").startsWith("Problems: 3."), page.attr(bell, "aria-label"));
     check("problems: the checks do not disturb the operation bar", page.text(".operation-bar").includes("No operations"), page.text(".operation-bar"));
     check("problems: the tab carries the worst mark", page.attr('[data-tab="s1"] [data-problem-mark]', "data-problem-mark") === "critical" && page.count('[data-tab="s2"] [data-problem-mark]') === 0);
     check("problems: a closed group is marked for its section", page.attr('[data-group="system"] [data-problem-mark]', "data-problem-mark") === "critical" && page.attr('[data-section="disk"] [data-problem-mark]', "data-problem-mark") === "attention" && page.count('[data-group="storage"] [data-problem-mark]') === 0);
@@ -6433,6 +6433,7 @@
     await page.click(problem("service:nginx.service"));
     await until(() => page.attr('[aria-selected=true][data-section]', "data-section") === "services", "the services");
     await calm();
+    check("problems: a problem that was opened is read among the messages", server.messages.find(({ topic }) => topic === "service:nginx.service").seen && !server.messages.find(({ topic }) => topic.startsWith("container:")).seen);
     check("problems: a problem leads to its section with the search filled in", page.count(list) === 0 && [...page.find("main").querySelectorAll("input")].some((input) => input.value === "nginx.service"));
 
     // Починили — проверка идёт сразу, ждать минуту не нужно.
@@ -6481,6 +6482,191 @@
     await page.click('[data-commands="add"]');
     await until(() => page.count("dialog[open]") === 1, "the form of a command");
     check("problems: the button waits while a dialog holds the navigation", page.find(bell).closest("[inert]") !== null);
+    page.close();
+  }
+
+  /**
+   * Сообщения о серверах: что было, пока никто не смотрел. Первая часть — список
+   * прошлого запуска, вторая — проверки при невидимом окне.
+   */
+  async function messagesScenarios() {
+    const page = await openFrame("messages", '[data-shell="connect"]');
+    const { fake: server } = page;
+    const bell = '[data-shell="problems"]';
+    const row = (topic) => `[data-message="${topic}"]`;
+    const messagesTab = '[data-problems-tab="messages"]';
+    const flat = (selector) => page.text(selector).replace(/\s+/g, " ").trim();
+    const calm = async () => { await until(() => server.busy() === 0, "the backend to answer"); await pause(120); };
+    const label = () => page.attr(bell, "aria-label");
+    const openList = async () => { if (!page.count('[data-problems="list"]')) await page.click(bell); await page.click(messagesTab); };
+    /** Скрывает или показывает окно кадра. */
+    const show = async (visible) => {
+      Object.defineProperty(page.window.document, "visibilityState", { configurable: true, get: () => (visible ? "visible" : "hidden") });
+      await page.wake();
+      await calm();
+    };
+    let shift = 0;
+    const realNow = page.window.Date.now.bind(page.window.Date);
+    page.window.Date.now = () => realNow() + shift;
+    /** Проходит столько минут при невидимом окне: таймеры стоят, приходят только толчки. */
+    const pass = async (minutes) => {
+      for (let step = 0; step < minutes * 4; step += 1) {
+        shift += 15_000;
+        server.emit("watch-pulse", null);
+        await until(() => server.busy() === 0, "the hidden check");
+        await pause(5);
+      }
+      await calm();
+    };
+    const asked = (id, part = "system") => server.argsOf("read_problem_signals").filter((args) => args.serverId === id && args.part === part);
+
+    // Проблем сейчас нет, а новое есть: кнопка говорит об этом, и открываются сообщения.
+    check("messages: the button tells of the new ones apart from the problems", page.count('[data-problems="count"]') === 0 && page.count('[data-problems="unseen"]') === 1 && label() === "Problems. New messages: 3", label());
+    check("messages: nobody is checked and no pulse is asked for without a connection", server.argsOf("read_problem_signals").length === 0 && server.pulse === false);
+    await page.click(bell);
+    await until(() => page.count('[data-problems="messages"]') === 1, "the messages");
+    check("messages: with new ones and no problems the list opens on them", page.attr(messagesTab, "aria-selected") === "true" && page.count("[data-message]") === 100, String(page.count("[data-message]")));
+    check("messages: the beginning, the end and the repetitions are told", /4 times\. From .+ to .+/.test(flat(`${row("service:nginx.service")} [data-message-when]`)) && flat(row("service:nginx.service")).includes("Test") && flat(row("service:nginx.service")).includes("Critical."), flat(row("service:nginx.service")));
+    check("messages: what was going on before the restart is unknown now", page.attr(row("disk:/var"), "data-outcome") === "unknown" && flat(row("disk:/var")).includes("what happened next is unknown"), flat(row("disk:/var")));
+    check("messages: a lost network belongs to all the servers and leads nowhere", flat(row("network")).startsWith("All connected servers") && page.count(`${row("network")} button`) === 0 && flat(row("network")).includes("Over by"), flat(row("network")));
+    check("messages: a name with markup stays a text", page.count('[data-message^="container:"]') === 1 && page.count('[data-message^="container:"] b b') === 0 && flat('[data-problems="messages"]').includes("<b>api</b> next"));
+    await until(() => page.count('[data-problems="unseen"]') === 0, "the messages to be seen");
+    check("messages: what was shown is read, and stays marked while the list is open", page.attrs('[data-fresh="true"]', "data-message").join() === "service:nginx.service,disk:/var,network" && label() === "Problems", `${page.attrs('[data-fresh="true"]', "data-message").join()} | ${label()}`);
+    await calm();
+    check("messages: that they are read is saved", server.messages.filter(({ seen }) => !seen).length === 0);
+    await page.fill('[data-messages="filter"]', "s3");
+    page.find('[data-messages="filter"]').dispatchEvent(new Event("change", { bubbles: true }));
+    await pause();
+    check("messages: one server can be chosen, the common one stays", page.count("[data-message]") === 2 && page.count(row("network")) === 1, String(page.count("[data-message]")));
+    await page.key('[data-problems="list"]', "Escape");
+    check("messages: Escape closes the list and returns the focus", page.count('[data-problems="list"]') === 0 && page.find(bell) === page.window.document.activeElement);
+
+    // Клавиатура и наименьшее окно.
+    await page.click(bell);
+    check("messages: with nothing new the list opens on the present", page.attr('[data-problems-tab="now"]', "aria-selected") === "true");
+    await page.key('[data-problems-tab="now"]', "ArrowRight");
+    check("messages: an arrow moves to the other tab with the focus", page.attr(messagesTab, "aria-selected") === "true" && page.find(messagesTab) === page.window.document.activeElement && page.count('[data-fresh="true"]') === 0);
+    Object.assign(page.window.frameElement.style, { width: "640px", height: "480px" });
+    await pause(200);
+    const panel = page.rect('[data-problems="list"]');
+    check("messages: in the smallest window the list is inside and scrolls", panel.left >= 0 && panel.right <= 640 && panel.bottom <= 480 && page.find('[role="tabpanel"]').scrollHeight > page.find('[role="tabpanel"]').clientHeight && page.find('[role="tabpanel"]').scrollWidth <= page.find('[role="tabpanel"]').clientWidth, JSON.stringify(panel));
+    Object.assign(page.window.frameElement.style, { width: "1100px", height: "700px" });
+
+    // Переход к серверу, у которого нет вкладки: сам он не подключается.
+    await page.click(`${row("disk:/var")} button`);
+    check("messages: a message opens the tab of its server and connects to nobody", page.count('[data-tab="s2"].active') === 1 && page.count('[data-shell="connect"]') === 1 && server.argsOf("connect_server").length === 0 && page.count('[data-problems="list"]') === 0);
+
+    // Подключились: проблема всё ещё есть, второго сообщения нет.
+    server.signals.s2 = { system: { disks: [{ mount: "/var", otherMounts: [], source: "/dev/sdb", fileSystem: "ext4", kind: "disk", silent: false, inodes: null, space: { totalBytes: 100, usedBytes: 96, availableBytes: 4, reservedBytes: 0, percent: 96 } }] } };
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s2"] .status-dot.connected') === 1, "the second server");
+    await calm();
+    check("messages: a known problem goes on in its old message", server.messages.filter(({ topic }) => topic === "disk:/var").length === 1 && server.messages.find(({ topic }) => topic === "disk:/var").outcome === "going" && server.pulse === true, JSON.stringify(server.messages.filter(({ topic }) => topic === "disk:/var")));
+    await page.click('[data-tab="s1"]');
+    await page.click('[data-shell="connect"]');
+    await until(() => page.count('[data-tab="s1"] .status-dot.connected') === 1, "the first server");
+    await calm();
+
+    // Окна не видно: проверки идут по толчкам и не будят редкую часть.
+    await openList();
+    await show(false);
+    const before = { system: asked("s1").length, updates: asked("s1", "updates").length };
+    await pass(4);
+    check("messages: a hidden window does not check every minute", asked("s1").length === before.system, String(asked("s1").length - before.system));
+    server.signals.s1 = { system: { services: { status: "known", names: ["api.service"] } } };
+    await pass(2);
+    check("messages: five minutes later it checks without the user", asked("s1").length === before.system + 1 && asked("s1").at(-1).unattended === true && asked("s1", "updates").length === before.updates, JSON.stringify(asked("s1").at(-1)));
+    check("messages: the new one waits unread even in the open list", page.count(row("service:api.service")) === 1 && label().includes("New messages: 1"), label());
+    server.signals.s1 = {};
+    await pass(6);
+    check("messages: a service that came up again is over", server.messages.find(({ topic }) => topic === "service:api.service")?.outcome === "ended");
+
+    // Один сервер пропал, другой отвечает.
+    const lost = server.silent;
+    lost.add("s1");
+    const answered = asked("s1").length;
+    while (asked("s1").length === answered) await pass(0.25);
+    check("messages: one failure is not yet a lost connection", server.messages.every(({ topic, serverId }) => topic !== "connection" || serverId !== "s1"));
+    await pass(1.5);
+    const connection = () => server.messages.find(({ topic }) => topic === "connection");
+    check("messages: the second in a row is", connection()?.serverId === "s1" && connection().outcome === "going" && !server.messages.some(({ id, topic }) => topic === "network" && id !== "net"), JSON.stringify(connection()));
+    lost.clear();
+    await pass(6);
+    check("messages: the end of the silence is noted", connection().outcome === "ended");
+
+    // Замолчали оба: сообщение одно.
+    lost.add("s1").add("s2");
+    await pass(8);
+    const network = () => server.messages.find(({ id, topic }) => topic === "network" && id !== "net");
+    check("messages: when everybody is silent there is one message", network()?.outcome === "going" && server.messages.filter(({ topic }) => topic === "connection").length === 1 && server.messages.find(({ topic }) => topic === "disk:/var").outcome === "unknown", JSON.stringify(network()));
+    lost.clear();
+    await pass(6);
+    check("messages: it ends when they answer, and the problems go on", network().outcome === "ended" && server.messages.find(({ topic }) => topic === "disk:/var").outcome === "going");
+
+    // Без человека не подключиться: вопросов нет, проверок до его возвращения тоже.
+    lost.add("s1");
+    server.silence = { kind: "needsPerson", message: "The server cannot be reached again without the user" };
+    await pass(6);
+    const stopped = asked("s1").length;
+    await pass(12);
+    check("messages: a server that needs a person is left alone and asks nothing", asked("s1").length === stopped && page.count("dialog[open]") === 0 && page.count('[data-tab="s1"] .status-dot.connected') === 1, String(asked("s1").length - stopped));
+    lost.clear();
+    await show(true);
+    check("messages: the user is back, and it is checked at once", asked("s1").length === stopped + 1 && asked("s1").at(-1).unattended === false);
+    await until(() => page.count('[data-problems="unseen"]') === 0, "the messages to be seen after the return");
+    check("messages: now the open list counts as read", server.messages.every(({ seen }) => seen));
+
+    // Удаление всех: после вопроса, а нынешняя проблема не возвращает сообщение сама.
+    await page.click('[data-messages="clear"]');
+    check("messages: deleting asks first", page.count('[data-shell="confirm-yes"]') === 1 && server.messages.length > 0);
+    await page.click('[data-shell="confirm-yes"]');
+    await openList();
+    check("messages: an empty list says what will be here and does not promise that all is well", page.count('[data-messages="empty"]') === 1 && flat('[data-messages="empty"]').includes("There have been no messages yet") && server.messages.length === 0, flat('[data-problems="messages"]'));
+    await page.click('[data-problems-tab="now"]');
+    await page.click('[data-problems="check"]');
+    await calm();
+    check("messages: a problem that is still here writes no new one", server.messages.length === 0 && page.text('[data-problems="count"]') === "1");
+    await page.click('[data-problems="close"]');
+
+    // Всплывающая строка ждёт возвращения. Её двенадцать секунд в кадре короче.
+    const realTimeout = page.window.setTimeout.bind(page.window);
+    page.window.setTimeout = (run, ms, ...rest) => realTimeout(run, ms === 12_000 ? 250 : ms, ...rest);
+    await show(false);
+    server.signals.s1 = { system: { services: { status: "known", names: ["db.service"] } } };
+    await pass(6);
+    await pause(500);
+    check("messages: the pop-up does not leave while nobody sees it", page.count("[data-problem-news]") === 1, String(page.count("[data-problem-news]")));
+    await show(true);
+    await until(() => page.count("[data-problem-news]") === 0, "the pop-up to leave after the return");
+    check("messages: after the return it leaves by itself", label().includes("New messages: 1"), label());
+
+    // Русский язык: прежние сообщения на нём же, имена прежние.
+    await page.click('[data-shell="settings"]');
+    await page.click('input[name="language"][value="ru"]');
+    check("messages: the setting is on until it is switched off", page.find('[data-shell="watch-hidden"]').checked);
+    await page.click('[data-shell="watch-hidden"]');
+    await calm();
+    check("messages: switched off, it asks for no pulse and is saved", server.pulse === false && server.settings.watchWhileHidden === false);
+    await page.click('[data-shell="close-settings"]');
+    await openList();
+    check("messages: they follow the language", flat(row("service:db.service")).includes("Служба db.service в сбое") && flat(row("service:db.service")).includes("продолжается"), flat(row("service:db.service")));
+    await page.click('[data-tab="s2"]');
+    await openList();
+    await page.click(`${row("service:db.service")} button`);
+    await until(() => page.attr("[aria-selected=true][data-section]", "data-section") === "services", "the services");
+    check("messages: a message of a connected server opens the section with the search filled in", page.count('[data-tab="s1"].active') === 1 && page.count('[data-problems="list"]') === 0 && [...page.find("main").querySelectorAll("input")].some((input) => input.value === "db.service"));
+    await page.click('[data-section="commands"]');
+    await page.click(bell);
+    await page.click('[data-commands="add"]');
+    await until(() => page.count("dialog[open]") === 1, "the form of a command");
+    check("messages: a dialog closes the list, and nothing leads away from it", page.count('[data-problems="list"]') === 0 && page.find(bell).closest("[inert]") !== null);
+    await page.key("dialog[open]", "Escape");
+    await until(() => page.count("dialog[open]") === 0, "the form to close");
+    await show(false);
+    const off = server.argsOf("read_problem_signals").length;
+    await pass(12);
+    check("messages: switched off, a hidden window checks nothing", server.argsOf("read_problem_signals").length === off);
+    await show(true);
     page.close();
   }
 
@@ -6876,7 +7062,7 @@
     empty.close();
   }
 
-  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, listFileScenarios, problemsScenarios, summaryScenarios, helpScenarios];
+  const framed = [macTerminalScenarios, overviewScenarios, filesScenarios, servicesScenarios, cronScenarios, containersScenarios, composeScenarios, keysScenarios, firewallScenarios, usersScenarios, packagesScenarios, socketsScenarios, tunnelsScenarios, commandsScenarios, processesScenarios, diskScenarios, maintenanceScenarios, securityScenarios, dockScenarios, loginScenarios, cardScenarios, inventoryScenarios, sweepScenarios, quitScenarios, serversScenarios, listFileScenarios, problemsScenarios, messagesScenarios, summaryScenarios, helpScenarios];
 
   /**
    * Выполняет сценарии. Адрес с `#cron` оставляет один набор в кадре: так его
